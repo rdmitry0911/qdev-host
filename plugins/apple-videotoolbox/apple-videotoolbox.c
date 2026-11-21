@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <libvfio-user.h>
 
@@ -229,6 +230,9 @@ static void vt_log(vt_dev *d, int level, const char *fmt, ...)
 }
 
 /* ---- guest memory via the DMA regions (called under d->m) ----------- */
+static int vt_diag_flag(const char *n) { const char *v = getenv(n); return v && *v == '1'; }
+static double vt_now(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+
 static void *vt_map(void *ctx, uint64_t iova, uint64_t len)
 {
     vt_dev *d = ctx;
@@ -567,6 +571,11 @@ static int vt_resolve_buffer(void *ctx, const uint8_t uuid[16], uint64_t mapping
                    (unsigned long long)mapping_id, (unsigned long long)r.base_offset, r.plane_count,
                    y_off, y_stride, uv_off, uv_stride, (unsigned long long)r.alloc_size);
             out->width = w; out->height = h;
+            if (vt_diag_flag("VT_DIAG_LEDGER"))
+                vt_log(d, 1, "DIAG %.3f LEND id=%llu pages=%u gpa0=%#llx gpaN=%#llx contig=%u total=%zu fmt=%#x surf=%ux%u desc=%ux%u",
+                       vt_now(), (unsigned long long)mapping_id, r.page_count, (unsigned long long)r.gpa_pages[0],
+                       (unsigned long long)r.gpa_pages[r.page_count - 1], r.contiguous, land ? land->total : (size_t)0,
+                       r.pixel_format, r.width, r.height, w, h);
             vt_log(d, 3, "mapper id %llu resolved via bridge (%s): gpa %#llx %ux%u y_stride %zu uv@%zu",
                    (unsigned long long)mapping_id, land ? (land->direct ? "scatter, direct" : "scatter") : "contiguous",
                    (unsigned long long)r.gpa_base, w, h, y_stride, uv_off);
@@ -636,10 +645,22 @@ static int vt_land_direct(vt_dev *d, const vtpv_decoded_frame *f, vt_landing *l)
 }
 #endif
 
+/* DIAG (root-2 discriminator, NOT for main): VT_DIAG_NO_LAND=1 = decode and answer as
+ * usual but write no pixel into guest memory; VT_DIAG_LEDGER=1 = one line per lent
+ * surface resolved (wall clock, id, pages). */
+
 static int vt_copy_frame(void *ctx, const vtpv_decoded_frame *f, const aw_out_buffer *b)
 {
     vt_dev *d = ctx;
     int rc;
+    static unsigned long n_frames;
+    n_frames++;
+    if (vt_diag_flag("VT_DIAG_NO_LAND")) {
+        if (n_frames == 1 || n_frames % 50 == 0)
+            vt_log(d, 1, "DIAG %.3f no-land: frame %lu (%ux%u) answered without writing guest memory",
+                   vt_now(), n_frames, f->width, f->height);
+        return 0;
+    }
 #ifdef VTPV_HAVE_LAVC
     if (b->landing && ((const vt_landing *)b->landing)->direct)
         return vt_land_direct(d, f, b->landing);
