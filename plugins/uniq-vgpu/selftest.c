@@ -763,6 +763,28 @@ int main(int argc, char **argv)
         bar0_cb(NULL, (char *)v, 4, PVG_REG_FIFO_SIZE + 1, false);
         CHECK(v16 == 0 && v[0] == 0, "2-byte and unaligned reads return 0");
     }
+    {
+        /* D-ARM64-MAPPER-64 (owner's SMOKE-2 run with gpu0 on pcie.0, 2026-11-29): the stock arm64e
+         * IOSurfaceParavirtMapperDevice::start (AppleParavirtIOSurface 25G342, 0x6ca0-0x6cd0) reads FEATURES with
+         * one 64-bit ldr at mapper+0x1028, writes DESC_ENABLE with one 64-bit str at mapper+0x1030, reads it back
+         * with one 64-bit ldr and stops on a mismatch ("Enabled features register mismatch. Set 0000000000000001
+         * but got back ffffffff00000001").  The bridge maps mapper+0x1000 to BAR0 0x1230 (QMetal's mapper window):
+         * FEATURES 0x1258, DESC_ENABLE 0x1260, DESC_BASE 0x1240.  An 8-byte access there is one 64-bit register. */
+        uint64_t features = 0xdeadbeefdeadbeefull, one = 1, back = 0xdeadbeefdeadbeefull;
+        uint64_t base = 0x0000001234567000ull, got = 0, zero = 0;
+
+        bar0_cb(NULL, (char *)&features, 8, 0x1258, false);
+        CHECK((features >> 32) == 0, "8-byte read of mapper FEATURES (0x1258): 0x%016" PRIx64
+              " (a 64-bit register: no all-ones upper half)", features);
+        bar0_cb(NULL, (char *)&one, 8, 0x1260, true);
+        bar0_cb(NULL, (char *)&back, 8, 0x1260, false);
+        CHECK(back == 1, "8-byte write of 1, then 8-byte read of mapper DESC_ENABLE (0x1260): 0x%016" PRIx64, back);
+        bar0_cb(NULL, (char *)&base, 8, 0x1240, true);
+        bar0_cb(NULL, (char *)&got, 8, 0x1240, false);
+        CHECK(got == base, "8-byte mapper DESC_BASE above 4 GiB round-trips: 0x%016" PRIx64, got);
+        bar0_cb(NULL, (char *)&zero, 8, 0x1240, true);   /* restore the reset state for the later sections */
+        bar0_cb(NULL, (char *)&zero, 8, 0x1260, true);
+    }
 
     /* 6. FIFO in region B (file offset != IOVA): stamps page, then ring */
     {
