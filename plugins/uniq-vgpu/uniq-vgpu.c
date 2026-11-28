@@ -2008,9 +2008,50 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
     pvg_host_work_unref(&owner);
 }
 
+/* D-ARM64-MAPPER-64: QMetal's IOSurface-mapper window (QMetal src/unified/qmu_iosurface_mapper.h WINDOW_BASE/END;
+ * the arm bridge maps the stock mapper's register page +0x1000 onto BAR0 0x1230) holds 64-bit registers at an
+ * 8-byte stride.  The stock arm64e mapper accesses them with single 64-bit loads and stores
+ * (IOSurfaceParavirtMapperDevice::start, AppleParavirtIOSurface 25G342 0x6ca0-0x6cd0: ldr FEATURES, str + ldr
+ * DESC_ENABLE, exact compare), so an 8-byte access there is ONE 64-bit register access, served as such by QMetal
+ * (qmu_mmio_read/write size 8).  Every other BAR0 range keeps 4-byte registers (an 8-byte access = two dwords). */
+#define PVG_MAPPER_WINDOW_BASE 0x1230u
+#define PVG_MAPPER_WINDOW_END  0x1268u
+
+static bool pvg_mapper_window_qword(loff_t off, size_t count)
+{
+    return count == 8 && (uint64_t)off >= PVG_MAPPER_WINDOW_BASE &&
+           (uint64_t)off + 8 <= PVG_MAPPER_WINDOW_END;
+}
+
+static uint64_t pvg_mmio_read64(PvgState *s, uint32_t offset)
+{
+    PvgHostWork owner;
+    PvgMmioCall call = { .state = s, .offset = offset, .size = 8 };
+
+    if (!pvg_mmio_admit(s, &owner)) {
+        return ~0ull;
+    }
+    pvg_host_work_invoke(&owner, pvg_mmio_read_call, &call);
+    pvg_host_work_unref(&owner);
+    return call.value;
+}
+
+static void pvg_mmio_write64(PvgState *s, uint32_t offset, uint64_t value)
+{
+    PvgHostWork owner;
+    PvgMmioCall call = { .state = s, .offset = offset, .value = value, .size = 8 };
+
+    if (!pvg_mmio_admit(s, &owner)) {
+        return;
+    }
+    pvg_host_work_invoke(&owner, pvg_mmio_write_call, &call);
+    pvg_host_work_unref(&owner);
+}
+
 /* BAR0, on the host's vfio-user thread. Fork MemoryRegionOps: valid 4..8
  * bytes, aligned, impl 4 bytes little-endian (an 8-byte access is the low
- * dword at offset, then the high dword at offset + 4). Invalid accesses read
+ * dword at offset, then the high dword at offset + 4), except the 64-bit
+ * IOSurface-mapper window (pvg_mapper_window_qword). Invalid accesses read
  * 0 and drop writes, as QEMU does for a rejected access. */
 static inline void pvg_fw_identity_bar0(PvgState *s, loff_t off, bool is_write);
 
@@ -2030,6 +2071,18 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
         if (++invalid <= AGFX_LOG_INITIAL_COUNT || invalid % AGFX_LOG_INTERVAL == 0) {
             pvg_log(s, "[uniq-vgpu-ml][mmio][WARN] invalid %s off=0x%llx size=%zu (#%" PRIu64 ")\n",
                     is_write ? "write" : "read", (unsigned long long)off, count, invalid);
+        }
+        return (ssize_t)count;
+    }
+    if (pvg_mapper_window_qword(off, count)) {
+        uint64_t q;
+
+        if (is_write) {
+            memcpy(&q, buf, 8);
+            pvg_mmio_write64(s, (uint32_t)off, q);
+        } else {
+            q = pvg_mmio_read64(s, (uint32_t)off);
+            memcpy(buf, &q, 8);
         }
         return (ssize_t)count;
     }
