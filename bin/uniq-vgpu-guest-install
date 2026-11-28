@@ -211,24 +211,59 @@ GL_PRESENT=0; GL_DO=0; WP_PRESENT=0; WP_DO=0
 if [ -d "$SRC" ] && [ -f "$SRC/uniq-vgpu-bundle.json" ]; then
   say "reading uniq-vgpu bundle manifest"
   MF="$SRC/uniq-vgpu-bundle.json"
-  read_json() { # key [block=kext] -> value from that flat block (python3 if present, else grep: kext only)
-    if command -v python3 >/dev/null 2>&1; then
-      python3 - "$MF" "$1" "${2:-kext}" <<'PY' 2>/dev/null
+  # Manifest reader. Owner report 2026-11-28 (osx-over-proxmox lavapipe stand, guest 25G342 installed from Recovery, no Command Line
+  # Tools): /usr/bin/python3 there is the xcode-select stub - `command -v` finds it, running it fails "No developer tools were found" -
+  # so every field read empty and the install stopped at an empty kext path. plutil ships with every macOS and reads JSON, so it is the
+  # primary reader ("$ROOT"/usr/bin/plutil; a scalar by `plutil -extract K raw`; an array by its `raw` element count + `K.<i>` items, because `raw` of an array
+  # prints the count); a python3 that actually RUNS is the second; grep (kext block only) is the last resort. A required field that is
+  # still empty stops, naming the field and the reader.
+  MF_READER=grep; PLUTIL="$ROOT"/usr/bin/plutil
+  if [ -x "$PLUTIL" ] && [ "$("$PLUTIL" -type kext "$MF" 2>/dev/null)" = "dictionary" ]; then MF_READER=plutil
+  elif command -v python3 >/dev/null 2>&1 && python3 -c 1 >/dev/null 2>&1; then MF_READER=python3
+  fi
+  say "manifest reader: $MF_READER"
+  read_json() { # key [block=kext] -> value from that flat block ("a b c" for an array)
+    case "$MF_READER" in
+      plutil)
+        if [ "$("$PLUTIL" -type "${2:-kext}.$1" "$MF" 2>/dev/null)" = "array" ]; then
+          _n="$("$PLUTIL" -extract "${2:-kext}.$1" raw -o - "$MF" 2>/dev/null)"; _v=""; _i=0
+          case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+          while [ "$_i" -lt "$_n" ]; do
+            _v="$_v${_v:+ }$("$PLUTIL" -extract "${2:-kext}.$1.$_i" raw -o - "$MF" 2>/dev/null)"; _i=$((_i + 1))
+          done
+          printf '%s\n' "$_v"
+        else
+          "$PLUTIL" -extract "${2:-kext}.$1" raw -o - "$MF" 2>/dev/null
+        fi ;;
+      python3)
+        python3 - "$MF" "$1" "${2:-kext}" <<'PY' 2>/dev/null
 import json,sys
 m=json.load(open(sys.argv[1])); k=m.get(sys.argv[3],{}) or {}
 v=k.get(sys.argv[2])
 print(" ".join(v) if isinstance(v,list) else (v if v is not None else ""))
 PY
-    elif [ "${2:-kext}" = "kext" ]; then
-      grep -o "\"$1\"[^,}]*" "$MF" | head -1 | sed 's/.*: *//; s/^"//; s/"$//'
-    fi
+        ;;
+      *)
+        if [ "${2:-kext}" = "kext" ]; then   # the first "key": "value" / "key": [..] in the file = the kext block's (it comes first); the indented JSON is read as one line (arrays span lines)
+          tr '\n' ' ' < "$MF" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\(\[[^]]*\]\|\"[^\"]*\"\)" | head -1 \
+            | sed 's/^[^:]*:[[:space:]]*//; s/[][",]/ /g; s/  */ /g; s/^ //; s/ $//'
+        fi ;;
+    esac
   }
   KREL="$(read_json bundle)";   [ -n "$KREL" ] && KEXTDIR="$SRC/$KREL"
   [ -z "$EXPECT_SHA" ]  && EXPECT_SHA="$(read_json binary_sha256)"
   [ -z "$EXPECT_UUID" ] && EXPECT_UUID="$(read_json uuid)"
   VALIDATED_BUILDS="$(read_json validated_builds)"
   _id="$(read_json id)"; [ -n "$_id" ] && KEXT_ID="$_id"
-  # the guest GL bundle block (detected without python3, so an unreadable block fails closed below)
+  # required kext fields: stop naming every empty one and the reader; never continue with an empty path or a silently skipped check
+  MF_EMPTY=""
+  [ -n "$KREL" ]        || MF_EMPTY="$MF_EMPTY kext.bundle"
+  [ -n "$_id" ]         || MF_EMPTY="$MF_EMPTY kext.id"
+  [ -n "$EXPECT_SHA" ]  || MF_EMPTY="$MF_EMPTY kext.binary_sha256"
+  [ -n "$EXPECT_UUID" ] || MF_EMPTY="$MF_EMPTY kext.uuid"
+  if grep -q '"validated_builds"[[:space:]]*:' "$MF" && [ -z "$VALIDATED_BUILDS" ]; then MF_EMPTY="$MF_EMPTY kext.validated_builds"; fi
+  [ -z "$MF_EMPTY" ] || stop "manifest field(s)$MF_EMPTY read empty (reader $MF_READER; $MF)"
+  # the guest GL bundle block (detected with grep, independent of the reader, so an unreadable block fails closed below)
   if grep -q '"gl"[[:space:]]*:' "$MF"; then
     GL_PRESENT=1
     GL_MNAME="$(read_json name gl)";      GL_SHA="$(read_json binary_sha256 gl)"
@@ -325,7 +360,7 @@ if [ "$GL_PRESENT" = "1" ] && [ "$NO_GL" = "1" ]; then
   say "GL: the bundle ships $GL_NAME but --no-gl was given -> GL step SKIPPED (kext only)"
 elif [ "$GL_PRESENT" = "1" ]; then
   [ -n "$GL_MNAME" ] && [ -n "$GL_SHA" ] && [ -n "$GL_TAR_REL" ] && [ -n "$GL_INST_REL" ] \
-    || stop "manifest gl block lacks name/binary_sha256/bundle/installer (or python3 cannot read it); --no-gl installs the kext only"
+    || stop "manifest gl block lacks$([ -n "$GL_MNAME" ] || printf ' gl.name'; [ -n "$GL_SHA" ] || printf ' gl.binary_sha256'; [ -n "$GL_TAR_REL" ] || printf ' gl.bundle'; [ -n "$GL_INST_REL" ] || printf ' gl.installer') (reader $MF_READER$([ "$MF_READER" = grep ] && printf ': the grep fallback reads the kext block only')); --no-gl installs the kext only"
   [ "$GL_MNAME" = "$GL_NAME" ] \
     || stop "manifest gl.name '$GL_MNAME' != $GL_NAME (the GL bundle name the kext publishes); --no-gl installs the kext only"
   GL_TAR="$SRC/$GL_TAR_REL"; GL_INST="$SRC/$GL_INST_REL"
@@ -363,7 +398,7 @@ if [ "$WP_PRESENT" = "1" ] && [ "$NO_WP" = "1" ]; then
   say "wallpaper: the bundle ships the static-picture step but --no-wallpaper was given -> SKIPPED"
 elif [ "$WP_PRESENT" = "1" ]; then
   [ -n "$WP_TOOL_REL" ] && [ -n "$WP_SETTER_REL" ] && [ -n "$WP_PIC" ] \
-    || stop "manifest wallpaper block lacks tool/setter/picture (or python3 cannot read it); --no-wallpaper skips it"
+    || stop "manifest wallpaper block lacks$([ -n "$WP_TOOL_REL" ] || printf ' wallpaper.tool'; [ -n "$WP_SETTER_REL" ] || printf ' wallpaper.setter'; [ -n "$WP_PIC" ] || printf ' wallpaper.picture') (reader $MF_READER$([ "$MF_READER" = grep ] && printf ': the grep fallback reads the kext block only')); --no-wallpaper skips it"
   [ -f "$SRC/$WP_TOOL_REL" ]   || stop "wallpaper tool missing: $SRC/$WP_TOOL_REL"
   [ -f "$SRC/$WP_SETTER_REL" ] || stop "wallpaper setter missing: $SRC/$WP_SETTER_REL"
   if [ -f "$SRC/SHA256SUMS" ]; then

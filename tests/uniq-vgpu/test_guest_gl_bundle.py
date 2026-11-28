@@ -192,12 +192,54 @@ def make_root(tmp, tag):
     return r
 
 
-def run_install(root, args, no_python=False, extra_env=None):
+# The manifest-reader doubles (owner report 2026-11-28: a guest without Command Line Tools has /usr/bin/python3 = the xcode-select
+# stub). XCODE_STUB_PY behaves like that stub: it exists on PATH and fails. PLUTIL_DOUBLE reproduces what /usr/bin/plutil did on a
+# 25C56 guest (warm-hzmain, measured 2026-11-29 on the v80 manifest): `-type K` prints dictionary / array / string; `-extract K raw -o -`
+# prints a string as is and an array's ELEMENT COUNT (2 for kext.validated_builds); `K.<i>` indexes an array; a missing key path prints
+# "Could not extract value ..." on stderr with rc 1. It is a boundary double, not macOS: the guest witness is the real-plutil evidence.
+XCODE_STUB_PY = """#!/bin/sh
+echo "xcode-select: note: No developer tools were found, requesting install." >&2
+echo "If developer tools are located at a non-default location on disk, use sudo xcode-select --switch path." >&2
+exit 1
+"""
+PLUTIL_DOUBLE = """#!%s
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ["FAKE_CALLS"], "a").write("plutil " + " ".join(a[:3]) + "\\n")
+def get(m, kp):
+    for part in kp.split("."):
+        m = m[int(part)] if isinstance(m, list) else m[part]
+    return m
+try:
+    if a[0] == "-type" and len(a) == 3:
+        v = get(json.load(open(a[2])), a[1])
+        print({dict: "dictionary", list: "array", str: "string", bool: "bool", int: "integer", float: "float"}[type(v)]); sys.exit(0)
+    if a[0] == "-extract" and a[2:5] == ["raw", "-o", "-"] and len(a) == 6:
+        v = get(json.load(open(a[5])), a[1])
+        print(len(v) if isinstance(v, (list, dict)) else v); sys.exit(0)
+except (KeyError, IndexError, ValueError, TypeError):
+    sys.stderr.write("%%s: Could not extract value, error: No value at that key path or invalid key path: %%s\\n" %% (a[-1], a[1])); sys.exit(1)
+sys.stderr.write("plutil double: unsupported " + " ".join(a) + "\\n"); sys.exit(64)
+""" % sys.executable
+
+
+def add_reader_doubles(root, plutil=True):
+    """xcode-select python3 stub in root/stubpy (put first on PATH); plutil double at root/usr/bin/plutil (the installer's ROOT path)."""
+    write(os.path.join(root, "stubpy", "python3"), XCODE_STUB_PY, 0o755)
+    if plutil:
+        write(os.path.join(root, "usr/bin/plutil"), PLUTIL_DOUBLE, 0o755)
+    elif os.path.exists(os.path.join(root, "usr/bin/plutil")):
+        os.remove(os.path.join(root, "usr/bin/plutil"))
+
+
+def run_install(root, args, no_python=False, extra_env=None, stub_python=False):
     calls = os.path.join(root, "calls.log")
     env = dict(os.environ)
-    env.update({"UNIQVGPU_GUEST_TEST_ROOT": root, "FAKE_CALLS": calls,
-                "PATH": (os.path.join(root, "minpath") if no_python
-                         else os.path.join(root, "pathbin") + os.pathsep + os.environ["PATH"])})
+    path = (os.path.join(root, "minpath") if no_python
+            else os.path.join(root, "pathbin") + os.pathsep + os.environ["PATH"])
+    if stub_python:   # the xcode-select stub shadows every real python3
+        path = os.path.join(root, "stubpy") + os.pathsep + path
+    env.update({"UNIQVGPU_GUEST_TEST_ROOT": root, "FAKE_CALLS": calls, "PATH": path})
     env.update(extra_env or {})
     p = subprocess.run(["/bin/bash", INSTALL] + args, capture_output=True, text=True, env=env)
     log = open(calls).read() if os.path.exists(calls) else ""
@@ -555,6 +597,42 @@ def main():
     rc, out, calls = run_install(root, [fx_gl, "--no-reboot", "--yes"])
     check("bundle without a wallpaper block: no wp call, no wallpaper output",
           rc == 0 and "wp " not in calls and "wallpaper" not in out, out + calls)
+
+    # ================================================================ manifest reader (owner report 2026-11-28)
+    print("[guest-install: manifest reader - plutil first, a python3 that runs second, grep last; empty fields stop by name]")
+    root = make_root(tmp, "reader")
+    add_reader_doubles(root, plutil=True)
+    rc, out, calls = run_install(root, [fx_wp, "--dry-run"], stub_python=True)
+    check("xcode-select python3 stub + plutil: reader plutil, every kext / gl / wallpaper field read, dry-run passes",
+          rc == 0 and "manifest reader: plutil" in out and "DRY-RUN" in out and "build 25C56 in validated set" in out
+          and "GL: STOP-IF checks passed" in out and "wallpaper: after the GL step it would run" in out, out)
+    check("plutil reads the validated_builds array by count + index (kext.validated_builds, .0)",
+          "plutil -type kext.validated_builds" in calls and "plutil -extract kext.validated_builds.0" in calls, calls)
+    rc, out, _ = run_install(root, [fx_wp, "--dry-run"])
+    check("working python3 + plutil: plutil is still the primary reader", rc == 0 and "manifest reader: plutil" in out, out)
+    add_reader_doubles(root, plutil=False)
+    rc, out, _ = run_install(root, [fx_wp, "--dry-run"])
+    check("no plutil, working python3: reader python3 (the previous behaviour), dry-run passes",
+          rc == 0 and "manifest reader: python3" in out and "DRY-RUN" in out, out)
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run"], stub_python=True)
+    check("xcode-select stub, no plutil: reader grep reads the kext block incl. validated_builds (no --force-build needed)",
+          rc == 0 and "manifest reader: grep" in out and "build 25C56 in validated set" in out, out)
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run"], stub_python=True)
+    check("xcode-select stub, no plutil, gl block: STOP-IF names the gl fields and the grep reader",
+          rc == 2 and "STOP-IF: manifest gl block lacks gl.name gl.binary_sha256 gl.bundle gl.installer (reader grep" in out, out)
+    rc, out, _ = run_install(root, [fx_wp, "--dry-run", "--no-gl"], stub_python=True)
+    check("xcode-select stub, no plutil, wallpaper block: STOP-IF names the wallpaper fields and the reader",
+          rc == 2 and "STOP-IF: manifest wallpaper block lacks wallpaper.tool wallpaper.setter wallpaper.picture (reader grep" in out, out)
+    fx_nobundle = os.path.join(tmp, "fx-nobundle")
+    shutil.copytree(fx_nogl, fx_nobundle)
+    mfp = os.path.join(fx_nobundle, "uniq-vgpu-bundle.json")
+    mf = json.load(open(mfp)); del mf["kext"]["bundle"]; mf["kext"]["uuid"] = ""
+    json.dump(mf, open(mfp, "w"), indent=2)
+    add_reader_doubles(root, plutil=True)
+    rc, out, calls = run_install(root, [fx_nobundle, "--dry-run"], stub_python=True)
+    check("a required field missing / empty: STOP-IF names it and the reader, before any kext path is used",
+          rc == 2 and "STOP-IF: manifest field(s) kext.bundle kext.uuid read empty (reader plutil;" in out
+          and "kext bundle is not a directory" not in out, out)
 
     shutil.rmtree(tmp, ignore_errors=True)
     print()
