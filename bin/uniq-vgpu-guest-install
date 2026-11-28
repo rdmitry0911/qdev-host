@@ -307,13 +307,77 @@ else
   say "  (no expected sha given; binary sha256 $GOT_SHA)"
 fi
 
+# -- Mach-O LC_UUID without developer tools. Owner report 2026-11-29 (v80b on a 25G342 guest without Command Line Tools): /usr/bin/dwarfdump
+# is an xcrun shim there ("No developer tools were found"), so the UUID read empty and STOP-IF 3 compared "" with the manifest UUID. perl
+# ships with every macOS: MACHO_UUID_PL parses the file itself (thin 32/64-bit little-endian, fat and fat64; every offset bounds-checked)
+# and prints the LC_UUID of the slice for this machine (x86_64 cputype 0x01000007; arm64 0x0100000c with arm64e = subtype 2 preferred).
+# The approach follows the owner's macho-lc-uuid.pl (osx-over-proxmox, 2026-11-28); this code is our own. dwarfdump is used only when perl
+# cannot run AND `dwarfdump --version` really runs (a stub fails it). A failure names the reader and the reason.
+MACHO_UUID_PL='
+use strict; use warnings;
+my ($want, $file) = (hex($ARGV[0]), $ARGV[1]);
+open(my $fh, "<:raw", $file) or die "cannot open $file: $!\n";
+my $d = do { local $/; <$fh> }; close $fh; my $len = length $d;
+sub be32 { my ($o) = @_; die "truncated at offset $o\n" if $o + 4 > $len; unpack("N", substr($d, $o, 4)) }
+sub le32 { my ($o) = @_; die "truncated at offset $o\n" if $o + 4 > $len; unpack("V", substr($d, $o, 4)) }
+sub uuid_at { my ($o, $size) = @_;
+  my $m = le32($o);
+  my $hs = $m == 0xfeedfacf ? 32 : $m == 0xfeedface ? 28 : die sprintf("not a little-endian Mach-O (magic %08x)\n", $m);
+  my ($cpu, $sub, $ft, $n, $sc) = map { le32($o + 4 + 4 * $_) } 0 .. 4;
+  die sprintf("slice cputype %08x, want %08x\n", $cpu, $want) if $cpu != $want;
+  my $p = $o + $hs; my $end = $p + $sc;
+  die "load commands outside the slice\n" if $end > $o + $size || $end > $len || $n > 65536;
+  for (1 .. $n) {
+    die "load command outside the slice\n" if $p + 8 > $end;
+    my ($cmd, $cs) = (le32($p), le32($p + 4));
+    die "bad cmdsize $cs\n" if $cs < 8 || $p + $cs > $end;
+    if ($cmd == 0x1b) { die "bad LC_UUID size $cs\n" if $cs < 24; my $h = uc unpack("H32", substr($d, $p + 8, 16));
+      return join("-", substr($h, 0, 8), substr($h, 8, 4), substr($h, 12, 4), substr($h, 16, 4), substr($h, 20, 12)); }
+    $p += $cs; }
+  die "no LC_UUID load command\n"; }
+my $fm = be32(0); my @c;
+if ($fm == 0xcafebabe || $fm == 0xcafebabf) {
+  my $n = be32(4); die "bad fat slice count $n\n" if $n < 1 || $n > 64; my $w = $fm == 0xcafebabe ? 20 : 32;
+  for my $i (0 .. $n - 1) { my $e = 8 + $w * $i; my ($cpu, $sub) = (be32($e), be32($e + 4) & 0x00ffffff); my ($off, $size);
+    if ($w == 20) { ($off, $size) = (be32($e + 8), be32($e + 12)); }
+    else { ($off, $size) = (be32($e + 8) * 4294967296 + be32($e + 12), be32($e + 16) * 4294967296 + be32($e + 20)); }
+    die "fat slice $i outside the file\n" if $off + $size > $len;
+    push @c, [$cpu, $sub, $off, $size]; }
+  my @m = grep { $_->[0] == $want } @c;
+  @m = ((grep { $_->[1] == 2 } @m), (grep { $_->[1] != 2 } @m)) if $want == 0x0100000c;
+  die sprintf("no fat slice for cputype %08x (slices: %s)\n", $want, join(" ", map { sprintf("%08x", $_->[0]) } @c)) unless @m;
+  print uuid_at($m[0][2], $m[0][3]), "\n"; }
+else { print uuid_at(0, $len), "\n"; }
+'
+case "$(uname -m 2>/dev/null)" in arm64|aarch64) UUID_CPU=0x0100000c; UUID_ARCH=arm64 ;; *) UUID_CPU=0x01000007; UUID_ARCH=x86_64 ;; esac
+UUID_READER=none
+if "$ROOT"/usr/bin/perl -e 1 >/dev/null 2>&1; then UUID_READER=perl
+elif "$ROOT"/usr/bin/dwarfdump --version >/dev/null 2>&1; then UUID_READER=dwarfdump
+fi
+UUID_ERR=""; MACHO_UUID=""
+macho_uuid() { # FILE -> MACHO_UUID = the LC_UUID of this machine's slice (rc 0), or "" + UUID_ERR (rc 1); globals, no subshell
+  UUID_ERR=""; MACHO_UUID=""
+  case "$UUID_READER" in
+    perl)
+      _u="$("$ROOT"/usr/bin/perl -e "$MACHO_UUID_PL" "$UUID_CPU" "$1" 2>"$WORK/uuid.err")" \
+        || { UUID_ERR="$(head -1 "$WORK/uuid.err")"; return 1; } ;;
+    dwarfdump)
+      _u="$("$ROOT"/usr/bin/dwarfdump --uuid "$1" 2>/dev/null | awk -v a="$UUID_ARCH" '
+            $3 == "(" a "e)" && a == "arm64" { e = $2 } $3 == "(" a ")" && x == "" { x = $2 } END { print (e != "" ? e : x) }')"
+      [ -n "$_u" ] || { UUID_ERR="dwarfdump --uuid printed no $UUID_ARCH UUID"; return 1; } ;;
+    *) UUID_ERR="no Mach-O reader: perl does not run and dwarfdump is absent or a developer-tools stub"; return 1 ;;
+  esac
+  MACHO_UUID="$_u"; }
+
 # -- STOP-IF 3: binary UUID (if expected)
-GOT_UUID="$("$ROOT"/usr/bin/dwarfdump --uuid "$BIN" 2>/dev/null | awk '{print $2}' | head -1)"
+say "Mach-O UUID reader: $UUID_READER ($UUID_ARCH slice)"
+macho_uuid "$BIN"; GOT_UUID="$MACHO_UUID"
 if [ -n "$EXPECT_UUID" ]; then
-  [ "$GOT_UUID" = "$EXPECT_UUID" ] || stop "LC_UUID $GOT_UUID != expected $EXPECT_UUID"
+  [ -n "$GOT_UUID" ] || stop "LC_UUID of $BIN unreadable (reader $UUID_READER: $UUID_ERR); expected $EXPECT_UUID"
+  [ "$GOT_UUID" = "$EXPECT_UUID" ] || stop "LC_UUID $GOT_UUID != expected $EXPECT_UUID (reader $UUID_READER)"
   ok "binary uuid $GOT_UUID"
 else
-  say "  (binary uuid $GOT_UUID)"
+  say "  (binary uuid ${GOT_UUID:-unreadable: reader $UUID_READER: $UUID_ERR})"
 fi
 
 # -- STOP-IF 4: macOS build in the validated set; decide the KDK flag
@@ -441,7 +505,7 @@ mkdir -p "$BACKUP_DIR"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 PRIOR_EXISTED=0; PRIOR_BACKUP=""; PRIOR_SUMMARY="no prior kext at $DEST"
 if [ -e "$DEST" ]; then
-  PRIOR_UUID="$("$ROOT"/usr/bin/dwarfdump --uuid "$DEST/Contents/MacOS/"* 2>/dev/null | awk '{print $2}' | head -1)"
+  PRIOR_UUID=""; for _pb in "$DEST/Contents/MacOS/"*; do macho_uuid "$_pb" && { PRIOR_UUID="$MACHO_UUID"; break; }; done   # naming only; unreadable = "prior"
   PRIOR_BACKUP="$BACKUP_DIR/$(basename "$DEST").${PRIOR_UUID:-prior}.$TS"
   "$ROOT"/bin/mv "$DEST" "$PRIOR_BACKUP" || stop "could not back up existing kext"
   PRIOR_EXISTED=1

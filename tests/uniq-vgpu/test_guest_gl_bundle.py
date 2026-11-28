@@ -19,7 +19,7 @@ UNIQVGPU_FIXTURE_MKBUNDLE = the mkbundle that builds the guest-install fixtures
 (default: the one under test). UNIQVGPU_REF_BIN_DIR = an older bin/ whose mkbundle
 output for a no-gl bundle must be byte-identical (no-gl path unchanged).
 """
-import hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, textwrap
+import hashlib, io, json, os, shutil, stat, struct, subprocess, sys, tarfile, tempfile, textwrap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.environ.get("UNIQVGPU_BIN_DIR") or os.path.abspath(os.path.join(HERE, "..", "..", "bin"))
@@ -59,12 +59,38 @@ def write(p, data, mode=None):
 
 
 # ------------------------------------------------------------------ fixtures
-def make_kext(d):
+# Mach-O fixtures (owner report 2026-11-29: on a guest without Command Line Tools /usr/bin/dwarfdump is an xcrun shim, so the installer
+# reads LC_UUID itself with perl). A minimal thin little-endian Mach-O: mach_header(_64) + one LC_UUID (cmd 0x1b, cmdsize 24) + padding;
+# fat / fat64 = big-endian fat header + fat_arch(_64) entries + the thin slices at 4096-aligned offsets.
+CPU_X86_64, CPU_ARM64 = 0x01000007, 0x0100000c
+
+
+def macho_thin(uuid, cpu=CPU_X86_64, sub=3, bits=64):
+    lc = struct.pack("<II", 0x1b, 24) + bytes.fromhex(uuid.replace("-", ""))
+    if bits == 64:
+        hdr = struct.pack("<IIIIIIII", 0xfeedfacf, cpu, sub, 0xb, 1, len(lc), 0, 0)
+    else:
+        hdr = struct.pack("<IIIIIII", 0xfeedface, cpu, sub, 0xb, 1, len(lc), 0)
+    return hdr + lc + b"\0" * 32
+
+
+def macho_fat(slices, fat64=False):
+    """slices = [(cpu, sub, thin_bytes)] -> fat (0xcafebabe) or fat64 (0xcafebabf) file bytes"""
+    n = len(slices); hdr = struct.pack(">II", 0xcafebabf if fat64 else 0xcafebabe, n)
+    off = 4096; ents = b""; body = b""
+    for cpu, sub, b in slices:
+        ents += (struct.pack(">IIQQII", cpu, sub, off, len(b), 12, 0) if fat64 else struct.pack(">IIIII", cpu, sub, off, len(b), 12))
+        pad = off - 4096 - len(body); body += b"\0" * pad + b; off = 4096 + len(body); off = (off + 4095) // 4096 * 4096
+    head = hdr + ents
+    return head + b"\0" * (4096 - len(head)) + body
+
+
+def make_kext(d, binary=None):
     k = os.path.join(d, "UniqVGPU.kext")
     write(os.path.join(k, "Contents", "Info.plist"),
           "<plist><dict>\n<key>CFBundleIdentifier</key><string>dev.uniqvgpu.driver</string>\n"
           "<key>CFBundleExecutable</key><string>UniqVGPU</string>\n</dict></plist>\n")
-    write(os.path.join(k, "Contents", "MacOS", "UniqVGPU"), b"\xcf\xfa\xed\xfe fake kext", 0o755)
+    write(os.path.join(k, "Contents", "MacOS", "UniqVGPU"), macho_thin(KUUID) if binary is None else binary, 0o755)
     tarp = os.path.join(d, "UniqVGPU.kext.tar")
     with tarfile.open(tarp, "w") as t:
         t.add(k, arcname="UniqVGPU.kext")
@@ -167,7 +193,13 @@ sed -n "s:.*<key>$key</key><string>\\([^<]*\\)</string>.*:\\1:p" "$3"
     "pathbin/id": "#!/bin/sh\necho 0\n",
 }
 REAL_LINKS = {"usr/bin/mktemp": "mktemp", "usr/bin/tar": "tar", "usr/bin/find": "find",
-              "bin/cp": "cp", "bin/mv": "mv", "bin/bash": "bash"}
+              "bin/cp": "cp", "bin/mv": "mv", "bin/bash": "bash", "usr/bin/perl": "perl"}
+# /usr/bin/dwarfdump on a guest without Command Line Tools (an xcrun shim): every run fails, --version included
+XCRUN_STUB = """#!/bin/sh
+echo "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun" >&2
+echo "No developer tools were found, requesting install." >&2
+exit 1
+"""
 # a PATH without python3 (for the fail-closed gl-block read)
 MIN_PATH_TOOLS = ["awk", "sed", "grep", "head", "mkdir", "rm", "ln", "readlink", "basename", "dirname",
                   "date", "cat", "tr", "ls", "sha256sum", "cut", "cp", "mv", "sh", "bash", "rmdir"]
@@ -633,6 +665,55 @@ def main():
     check("a required field missing / empty: STOP-IF names it and the reader, before any kext path is used",
           rc == 2 and "STOP-IF: manifest field(s) kext.bundle kext.uuid read empty (reader plutil;" in out
           and "kext bundle is not a directory" not in out, out)
+
+    # ================================================================ Mach-O LC_UUID reader (owner report 2026-11-29)
+    print("[guest-install: LC_UUID read by perl (no developer tools); dwarfdump only when it really runs]")
+    X2 = "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"
+    def uuid_fixture(tag, binary):
+        d = os.path.join(tmp, "src-" + tag); os.makedirs(d)
+        _, tp, sh = make_kext(d, binary)
+        fx = os.path.join(tmp, "fx-" + tag)
+        rc, o = mkb(FIX_MKBUNDLE, fx, "--name", "n", "--version", "1", "--envelope", "e", "--kext", tp,
+                    "--kext-sha", sh, "--kext-uuid", KUUID, "--kext-build", "25C56")
+        check("fixture " + tag + " built", rc == 0, o)
+        return fx
+    root = make_root(tmp, "uuid")
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run"])
+    check("thin x86_64 kext: reader perl, LC_UUID read and equal to the manifest uuid",
+          rc == 0 and "Mach-O UUID reader: perl (x86_64 slice)" in out and "OK  binary uuid " + KUUID in out, out)
+    write(os.path.join(root, "usr/bin/dwarfdump"), XCRUN_STUB, 0o755)
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run"], stub_python=True)
+    check("owner case: dwarfdump = xcrun stub, python3 = xcode-select stub -> perl reads the UUID, dry-run passes",
+          rc == 0 and "Mach-O UUID reader: perl" in out and "OK  binary uuid " + KUUID in out and "DRY-RUN" in out, out)
+    fx_fat = uuid_fixture("fat", macho_fat([(CPU_ARM64, 2, macho_thin(X2, CPU_ARM64, 2)), (CPU_X86_64, 3, macho_thin(KUUID))]))
+    rc, out, _ = run_install(root, [fx_fat, "--dry-run"])
+    check("fat arm64e + x86_64 kext: the x86_64 slice's LC_UUID is selected by cputype", rc == 0 and "OK  binary uuid " + KUUID in out, out)
+    fx_fat64 = uuid_fixture("fat64", macho_fat([(CPU_X86_64, 3, macho_thin(KUUID)), (CPU_ARM64, 2, macho_thin(X2, CPU_ARM64, 2))], fat64=True))
+    rc, out, _ = run_install(root, [fx_fat64, "--dry-run"])
+    check("fat64 kext: the x86_64 slice's LC_UUID", rc == 0 and "OK  binary uuid " + KUUID in out, out)
+    fx_32 = uuid_fixture("thin32", macho_thin(KUUID, bits=32))
+    rc, out, _ = run_install(root, [fx_32, "--dry-run"])
+    check("32-bit header (0xfeedface) parses too", rc == 0 and "OK  binary uuid " + KUUID in out, out)
+    fx_arm = uuid_fixture("armonly", macho_thin(KUUID, CPU_ARM64, 2))
+    rc, out, _ = run_install(root, [fx_arm, "--dry-run"])
+    check("arm64-only kext on x86_64: STOP-IF names the reader and the reason, not an empty UUID",
+          rc == 2 and "STOP-IF: LC_UUID of " in out and "unreadable (reader perl: slice cputype 0100000c, want 01000007)" in out, out)
+    fx_junk = uuid_fixture("junk", b"\x7fELF not a mach-o binary at all")
+    rc, out, _ = run_install(root, [fx_junk, "--dry-run"])
+    check("non-Mach-O binary: STOP-IF names the reader and the parse error",
+          rc == 2 and "unreadable (reader perl: not a little-endian Mach-O" in out, out)
+    fx_trunc = uuid_fixture("trunc", macho_thin(KUUID)[:40])
+    rc, out, _ = run_install(root, [fx_trunc, "--dry-run"])
+    check("truncated Mach-O: STOP-IF (bounds-checked), no garbage UUID",
+          rc == 2 and "unreadable (reader perl:" in out and "OK  binary uuid" not in out, out)
+    os.remove(os.path.join(root, "usr/bin/perl"))
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run"])
+    check("no perl + dwarfdump stub: reader none -> STOP-IF naming it",
+          rc == 2 and "Mach-O UUID reader: none" in out and "unreadable (reader none: no Mach-O reader" in out, out)
+    write(os.path.join(root, "usr/bin/dwarfdump"), DOUBLES["usr/bin/dwarfdump"], 0o755)
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run"])
+    check("no perl, a dwarfdump that runs: reader dwarfdump (x86_64 line), dwarfdump only after its --version run",
+          rc == 0 and "Mach-O UUID reader: dwarfdump" in out and "OK  binary uuid " + KUUID in out, out)
 
     shutil.rmtree(tmp, ignore_errors=True)
     print()
