@@ -23,6 +23,21 @@
  *   no F_SEAL_WRITE; page-aligned ranges; /dev/udmabuf openable (else the capture-export
  *   cases are reported SKIP, never PASS).
  *
+ * Contract PVM-TASK-VA-LAZY-01 (owner SMOKE-8, 2026-11-29: arm64 user DEFINE_TASK 16 GiB):
+ *   Reference: ParavirtualizedGraphicsGPUTask (x86_64, pvg-reference-truth 20260622)
+ *   -[PGMappingTask initWithSize:memoryMap:] (0x10000b7b3) takes the task VA with
+ *   mach_vm_allocate(task_self, &address, size, VM_FLAGS_ANYWHERE) and
+ *   -unmapMemoryAtVirtualOffset:length: (0x10000b8e8) re-zeroes a range with
+ *   mach_vm_allocate(..., VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE 0x4000).  A Mach allocation is
+ *   lazily zero-filled: the size of the address range is not a commitment of memory.
+ *   QMetal's LegacyTaskProvider::create takes each task's full length this way (the arm64e
+ *   guest's user tasks are 0x400000000 bytes, as on x86).
+ *   Expected: a task allocation larger than the host's RAM + swap (2 x (RAM + swap) + 16 GiB;
+ *   RAM = the larger of /proc/meminfo and the NUMA nodes' MemTotal) succeeds (overcommit
+ *   heuristic, mode 0), the mapping carries no commit charge (/proc/self/smaps VmFlags "nr",
+ *   any mode but 2, where Linux ignores MAP_NORESERVE: reported SKIP), its pages read zero and
+ *   take writes, a fixed overwrite inside it is zero and uncharged as well, and it deallocates.
+ *
  * Boundary double: pvg_log/pvg_log_direct (the plugin's log sink in uniq-vgpu.c) print to
  * stderr. Everything else is production code.
  *
@@ -379,6 +394,149 @@ static void test_capture_pieces(unsigned k)
     g_free(s);
 }
 
+/* ------------------------------------------------------------- task VA lazy (PVM-TASK-VA-LAZY-01) */
+static uint64_t meminfo_bytes(const char *key)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[256];
+    unsigned long long kib = 0;
+    const size_t n = strlen(key);
+
+    if (!f) {
+        abort();
+    }
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, key, n) && line[n] == ':') {
+            kib = strtoull(line + n + 1, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return (uint64_t)kib * 1024u;
+}
+
+static int overcommit_mode(void)
+{
+    FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
+    int mode = -1;
+
+    if (f) {
+        if (fscanf(f, "%d", &mode) != 1) {
+            mode = -1;
+        }
+        fclose(f);
+    }
+    return mode;
+}
+
+/* The kernel's own RAM: /proc/meminfo is per-container under lxcfs; the NUMA nodes are not. */
+static uint64_t node_ram_bytes(void)
+{
+    uint64_t total = 0;
+
+    for (unsigned node = 0; node < 1024; node++) {
+        char path[96], line[256];
+        FILE *f;
+
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/meminfo", node);
+        f = fopen(path, "r");
+        if (!f) {
+            break;
+        }
+        while (fgets(line, sizeof(line), f)) {
+            const char *at = strstr(line, "MemTotal:");
+
+            if (at) {
+                total += (uint64_t)strtoull(at + 9, NULL, 10) * 1024u;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    return total;
+}
+
+/* /proc/self/smaps VmFlags of the mapping holding `address` (an overwrite of a range may merge
+ * with its neighbours): "nr" = VM_NORESERVE */
+static bool mapping_noreserve(uint64_t address)
+{
+    FILE *f = fopen("/proc/self/smaps", "r");
+    char line[512];
+    bool in = false, nr = false;
+
+    if (!f) {
+        abort();
+    }
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo, hi;
+
+        if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2 && strchr(line, '-') < strchr(line, ' ')) {
+            in = lo <= address && address < hi;
+            continue;
+        }
+        if (in && !strncmp(line, "VmFlags:", 8)) {
+            nr = strstr(line, " nr") != NULL;
+            break;
+        }
+    }
+    fclose(f);
+    return nr;
+}
+
+static void test_task_va_lazy(void)
+{
+    PvgState *s = g_new0(PvgState, 1);
+    AgfxEeeeNativeContext *context;
+    qmu_extended_callbacks cb = { 0 };
+    const uint64_t page = pvg_page_size(), gib = 1ull << 30;
+    const uint64_t ram = MAX(meminfo_bytes("MemTotal"), node_ram_bytes());
+    const uint64_t backed = ram + meminfo_bytes("SwapTotal");
+    /* twice RAM + swap: also above a host swap the container's /proc/meminfo does not show */
+    const uint64_t size = (2 * backed + 16 * gib + gib - 1) / gib * gib;
+    const int mode = overcommit_mode();
+    uint64_t task = 0;
+    int ok;
+
+    fprintf(stderr, "== task VA lazy: RAM+swap %llu MiB, task %llu MiB, vm.overcommit_memory=%d\n",
+            (unsigned long long)(backed >> 20), (unsigned long long)(size >> 20), mode);
+    if (mode == 2 || mode < 0) {
+        fprintf(stderr, "SKIP task VA lazy: overcommit mode %d (Linux ignores MAP_NORESERVE in mode 2)\n", mode);
+        skips++;
+        g_free(s);
+        return;
+    }
+    pvg_memory_init(&s->mem);
+    context = agfx_eeee_native_context_create(s);
+    CHECK(context && agfx_eeee_native_context_acquire(context, &cb));
+    ok = cb.eeee_task_allocate(cb.user_ctx, &task, size, QMU_EEEE_TASK_ALLOCATE_ANYWHERE);
+    /* mode 0: a charged mapping larger than RAM + swap is refused (the owner's 16 GiB task) */
+    CHECK(ok == 1);
+    if (ok == 1) {
+        uint8_t *va = (uint8_t *)(uintptr_t)task;
+        const uint64_t offsets[] = { 0, size / 2, size - page };
+        uint64_t middle = task + (size / 2 / gib) * gib;
+
+        CHECK(mapping_noreserve(task));
+        for (unsigned i = 0; i < G_N_ELEMENTS(offsets); i++) {
+            CHECK(va[offsets[i]] == 0 && va[offsets[i] + page - 1] == 0);
+            va[offsets[i] + 5] = (uint8_t)(0x30 + i);
+            CHECK(va[offsets[i] + 5] == (uint8_t)(0x30 + i));
+        }
+        /* LegacyTaskProvider::unmap: a fixed overwrite re-zeroes, uncharged as well */
+        CHECK(cb.eeee_task_allocate(cb.user_ctx, &middle, gib,
+                                    QMU_EEEE_TASK_ALLOCATE_FIXED_OVERWRITE) == 1);
+        CHECK(va[size / 2 + 5] == 0);
+        CHECK(mapping_noreserve(middle));
+        CHECK(va[5] == 0x30 && va[size - page + 5] == 0x32);
+        CHECK(cb.eeee_task_deallocate(cb.user_ctx, task, size) == 0);
+    }
+    agfx_eeee_native_context_release(context);
+    CHECK(agfx_eeee_native_context_retire(context));
+    g_ptr_array_free(s->mem.live, true);
+    g_free(s->mem.tab);
+    g_free(s);
+}
+
 /* ------------------------------------------------- guest-RAM region bounds (ML-SGR-2) */
 /* qmu_guest_ram_region_v1.h: the bounds of the region holding a GPA, taken without a pin and
  * without a log.  QMetal maps a 4 MiB chunk only when it lies inside the answer; the 4 GiB A/B
@@ -439,6 +597,7 @@ int main(void)
         }
     }
     test_guest_ram_region();
+    test_task_va_lazy();
     fprintf(stderr, "pvg_process_vm_test: %d checks passed, %d failed, %d skipped groups\n",
             passes, failures, skips);
     printf("%s\n", failures ? "FAIL" : "PASS");
