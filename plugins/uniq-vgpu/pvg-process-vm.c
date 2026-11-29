@@ -38,8 +38,9 @@
 typedef struct AgfxEeeePhysicalBacking {
     int references;
     PvgState *state;
-    PvgRegion *region;
-    int fd;                 /* borrowed region->fd */
+    PvgRegion *region;      /* NULL for a host-owned tail (D-ARM64-ALIAS-ROWPAD-TAIL) */
+    int fd;                 /* borrowed region->fd, or the owned tail memfd */
+    bool owns_fd;           /* the tail memfd: closed with the last reference */
     uint64_t file_offset;
 } AgfxEeeePhysicalBacking;
 
@@ -131,7 +132,9 @@ static void agfx_eeee_physical_backing_ref(AgfxEeeePhysicalBacking *backing)
 {
     g_assert_cmpint(pvg_atomic_fetch_inc(&backing->references), >, 0);
     /* Each alias/piece keeps its own region pin, including a split suffix. */
-    pvg_region_ref(backing->state, backing->region);
+    if (backing->region) {
+        pvg_region_ref(backing->state, backing->region);
+    }
 }
 
 static void agfx_eeee_physical_backing_unref(AgfxEeeePhysicalBacking *backing)
@@ -145,7 +148,10 @@ static void agfx_eeee_physical_backing_unref(AgfxEeeePhysicalBacking *backing)
     region = backing->region;
     state = backing->state;
     if (pvg_atomic_fetch_dec(&backing->references) == 1) {
-        g_free(backing);   /* fd is the region's: its last unref closes it */
+        if (backing->owns_fd && backing->fd >= 0) {
+            close(backing->fd);   /* the host-owned tail memfd */
+        }
+        g_free(backing);   /* otherwise fd is the region's: its last unref closes it */
     }
     if (region) {
         pvg_region_unref(state, region);
@@ -1164,7 +1170,7 @@ static void agfx_ordinary_physical_capture(void *opaque,
     AgfxEeeeSourceBacking *source;
 
     if (!output || *output || !request || !context ||
-        request->version != QMU_PRIVATE_ORDINARY_PHYSICAL_CAPTURE_V2_VERSION ||
+        request->version != QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION ||
         request->struct_size != sizeof(*request) || !page ||
         !request->pieces || !request->piece_count ||
         request->piece_count > G_MAXUINT ||
@@ -1176,7 +1182,10 @@ static void agfx_ordinary_physical_capture(void *opaque,
         request->allocation_length > SIZE_MAX - request->allocation_alignment ||
         request->allocation_length % page ||
         request->visible_offset > request->allocation_length ||
-        request->literal_length > request->allocation_length - request->visible_offset) {
+        request->literal_length > request->allocation_length - request->visible_offset ||
+        request->tail_padding_length % page ||
+        request->tail_padding_length > SIZE_MAX - request->allocation_length -
+                                       request->allocation_alignment) {
         return; /* no physical effect or owner was acquired */
     }
     for (uint64_t i = 0; i < request->piece_count; ++i) {
@@ -1201,7 +1210,8 @@ static void agfx_ordinary_physical_capture(void *opaque,
     source = g_new0(AgfxEeeeSourceBacking, 1);
     source->references = 1;
     source->mapping = MAP_FAILED;
-    source->mapped_length = request->allocation_length;
+    /* D-ARM64-ALIAS-ROWPAD-TAIL: the host-owned tail follows the guest pages in the same mapping and export. */
+    source->mapped_length = request->allocation_length + request->tail_padding_length;
     source->view_offset = request->visible_offset;
     source->length = request->literal_length;
     source->pieces = g_array_sized_new(false, false, sizeof(AgfxEeeeSourcePiece),
@@ -1260,6 +1270,34 @@ static void agfx_ordinary_physical_capture(void *opaque,
         backing->fd = region->fd;   /* borrowed: pinned by the reference above */
     }
     pvg_memory_read_leave(s);
+    if (request->tail_padding_length) {
+        /* D-ARM64-ALIAS-ROWPAD-TAIL: sealed, zero-filled host scratch after the guest pages, so a device's laid-out
+         * rows past the surface stay inside the export.  Shrink/grow sealed, writable (udmabuf refuses
+         * F_SEAL_WRITE); never guest memory, never read back. */
+        AgfxEeeePhysicalBacking *tail = g_new0(AgfxEeeePhysicalBacking, 1);
+        AgfxEeeeSourcePiece saved;
+
+        tail->references = 1;
+        tail->state = s;
+        tail->region = NULL;
+        tail->owns_fd = true;
+        tail->file_offset = 0;
+        tail->fd = memfd_create("uniq-vgpu-alias-tail", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        saved = (AgfxEeeeSourcePiece) {
+            .backing = tail,
+            .region_offset = 0,
+            .mapping_offset = request->allocation_length,
+            .length = request->tail_padding_length,
+        };
+        g_array_append_val(source->pieces, saved);   /* owned by the source from here, ready or not */
+        if (tail->fd < 0 || ftruncate(tail->fd, (off_t)request->tail_padding_length) != 0 ||
+            fcntl(tail->fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+            pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] alias tail padding failed errno=%d length=0x%" PRIx64 "\n",
+                    errno, request->tail_padding_length);
+            agfx_ordinary_physical_capture_leave(context);
+            return;   /* the partial owner stays in *output, incomplete */
+        }
+    }
     if (agfx_source_backing_map_pieces(source, request->allocation_alignment)) {
         span->dma_export = agfx_eeee_source_dmabuf_create(source, &span->export_failure);
         span->complete = span->dma_export &&
