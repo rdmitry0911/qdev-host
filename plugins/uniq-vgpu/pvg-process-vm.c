@@ -438,7 +438,12 @@ static int agfx_eeee_task_allocate(void *ctx, uint64_t *address,
     AgfxEeeeProviderState *state = agfx_eeee_state(ctx);
     void *requested = NULL;
     void *mapped;
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    /* PVM-TASK-VA-LAZY-01: the reference's mach_vm_allocate (ANYWHERE: -[PGMappingTask
+     * initWithSize:memoryMap:] 0x10000b7b3; FIXED | OVERWRITE: -unmapMemoryAtVirtualOffset:length:
+     * 0x10000b8e8, x86 GPUTask) is lazily zero-filled and commits no memory.  Without
+     * MAP_NORESERVE the task VA (0x400000000 for every arm64e/x86 user task) is charged in full:
+     * refused under the overcommit heuristic on a host with less RAM + swap (owner SMOKE-8). */
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     AgfxEeeeAllocation *allocation;
     uint64_t mapped_length;
     GPtrArray *retired;
