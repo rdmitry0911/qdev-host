@@ -3209,15 +3209,18 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     pvg_loop_run_sync(s, pvg_initial_mode_call, &mode);
     pvg_pin_libraries();
     s->realized = true;
-    /* DISP-D1 knob state, once, where the host log is routed (the scanout is set up earlier in realize) */
-    pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 dest=%d dmabuf=%d (UVG_DISP_D1_DEST)\n",
-            pvg_disp_d1_dest_enabled(), s->scan.dmabuf_fd);
     pvg_log(s, "[uniq-vgpu-ml] Device realized successfully\n");
     /* No guest access is possible before setup returns: open the window. */
     pthread_mutex_lock(&s->irq_lock);
     s->irq_gate = PVG_IRQ_OPEN;
     pthread_mutex_unlock(&s->irq_lock);
     pvg_atomic_set(&s->host_open, 1);
+    /* DISP-D1 knob state, once, AFTER host_open: pvg_log() only enqueues, and pvg_log_sink() routes a line to the host log only
+     * once host_open is set, so a line enqueued before it reached the host log or stderr depending on when the log thread drained
+     * it (D-QDEV-SELFTEST-DISPD1-LOG-RACE: a faster session create lost the race every time). Enqueued here it always reaches the
+     * host log. (The scanout is set up earlier in realize; the values are unchanged.) */
+    pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 dest=%d dmabuf=%d (UVG_DISP_D1_DEST)\n",
+            pvg_disp_d1_dest_enabled(), s->scan.dmabuf_fd);
     *priv = s;
     return 0;
 
