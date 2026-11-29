@@ -278,13 +278,13 @@ static void test_remap_aliases(unsigned k)
 }
 
 /* ---------------------------------------------------------------- capture pieces */
-static void *capture(struct qmu_ordinary_physical_handoff_v2 *h, PvgState *s,
-                     unsigned k, unsigned first_page)
+static void *capture_tail(struct qmu_ordinary_physical_handoff_v2 *h, PvgState *s,
+                          unsigned k, unsigned first_page, uint64_t tail)
 {
     const uint64_t page = pvg_page_size();
     struct qmu_ordinary_physical_piece_v2 *pieces = g_new0(struct qmu_ordinary_physical_piece_v2, k);
     struct qmu_ordinary_physical_request_v2 request = {
-        .version = QMU_PRIVATE_ORDINARY_PHYSICAL_CAPTURE_V2_VERSION,
+        .version = QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION,
         .struct_size = sizeof(request),
         .task_id = 7, .resource_id = 9,
         .allocation_length = (uint64_t)k * page,
@@ -293,6 +293,7 @@ static void *capture(struct qmu_ordinary_physical_handoff_v2 *h, PvgState *s,
         .allocation_alignment = page,
         .piece_count = k,
         .pieces = pieces,
+        .tail_padding_length = tail,
     };
     PvgRegion *r = ram_region(s);
     void *span = NULL;
@@ -308,6 +309,68 @@ static void *capture(struct qmu_ordinary_physical_handoff_v2 *h, PvgState *s,
     h->capture(h->acquired_context, &request, &span);
     g_free(pieces);
     return span;
+}
+
+static void *capture(struct qmu_ordinary_physical_handoff_v2 *h, PvgState *s,
+                     unsigned k, unsigned first_page)
+{
+    return capture_tail(h, s, k, first_page, 0);
+}
+
+/* D-ARM64-ALIAS-ROWPAD-TAIL: a version-3 request with tail padding exports the guest pieces then one host-owned
+ * sealed memfd tail in the same CREATE_LIST and mapping; the visible span is unchanged, the tail reads zero, the tail
+ * file is closed with the span, and the guest pieces are still the guest pages. */
+static void test_capture_tail(unsigned k, unsigned tail_pages)
+{
+    PvgState *s = g_new0(PvgState, 1);
+    AgfxOrdinaryPhysicalContext *context;
+    struct qmu_ordinary_physical_handoff_v2 h = { 0 };
+    struct qmu_ordinary_physical_view_v2 view = { 0 };
+    const uint64_t page = pvg_page_size();
+    const uint64_t tail = (uint64_t)tail_pages * page;
+    const bool udmabuf = udmabuf_available();
+    const int fds0 = count_fds(NULL);
+    PvgRegion *r;
+    void *span;
+
+    fprintf(stderr, "== capture tail k=%u tail=%u pages (udmabuf %s)\n", k, tail_pages,
+            udmabuf ? "available" : "UNAVAILABLE");
+    pvg_memory_init(&s->mem);
+    register_ram(s);
+    r = ram_region(s);
+    CHECK(r && r->map);
+    context = agfx_ordinary_physical_context_create(s);
+    CHECK(context && agfx_ordinary_physical_context_acquire(context, &h));
+    span = capture_tail(&h, s, k, 0, tail);
+    CHECK(span != NULL);
+    if (!udmabuf) {
+        skips++;
+        fprintf(stderr, "SKIP capture tail cases: /dev/udmabuf not openable\n");
+        CHECK(!h.describe(span, &view));
+    } else {
+        CHECK(h.describe(span, &view));
+        CHECK(view.allocation_length == (uint64_t)k * page + tail);
+        CHECK(view.visible_offset == 0 && view.visible_length == (uint64_t)k * page);
+        CHECK(view.dma_buf_fd >= 0 && view.visible_pointer == view.allocation);
+        CHECK(count_fds("uniq-vgpu-alias-tail") == 1);
+        for (unsigned i = 0; i < k; i++) {   /* the guest pieces are the guest pages */
+            r->map[(uint64_t)(2 * i) * page + 5] = (uint8_t)(0x40 + i);
+            CHECK(((uint8_t *)view.allocation)[(uint64_t)i * page + 5] == (uint8_t)(0x40 + i));
+        }
+        for (uint64_t b = 0; b < tail; b += 512)   /* the tail is zero-filled host scratch */
+            CHECK(((uint8_t *)view.allocation)[(uint64_t)k * page + b] == 0);
+        ((uint8_t *)view.allocation)[(uint64_t)k * page + 1] = 0x77;   /* writable, never guest memory */
+        CHECK(r->map[(uint64_t)(2 * k) * page + 1] != 0x77);
+    }
+    h.release_span(span);
+    CHECK(count_fds("uniq-vgpu-alias-tail") == 0);
+    h.release_context(h.acquired_context);
+    agfx_ordinary_physical_context_retire(context);
+    pvg_memory_dma_unregister(s, ram_region_desc(-1));
+    CHECK(count_fds(NULL) == fds0);
+    g_ptr_array_free(s->mem.live, true);
+    g_free(s->mem.tab);
+    g_free(s);
 }
 
 static void test_capture_pieces(unsigned k)
@@ -596,6 +659,8 @@ int main(void)
             test_capture_pieces(ks[i]);
         }
     }
+    test_capture_tail(1, 1);
+    test_capture_tail(4, 2);
     test_guest_ram_region();
     test_task_va_lazy();
     fprintf(stderr, "pvg_process_vm_test: %d checks passed, %d failed, %d skipped groups\n",

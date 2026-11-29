@@ -8,6 +8,13 @@ extern "C" {
 #endif
 typedef struct qmu_session qmu_session;
 #define QMU_PRIVATE_ORDINARY_PHYSICAL_CAPTURE_V2_VERSION 2u
+/* D-ARM64-ALIAS-ROWPAD-TAIL: the capture REQUEST is version 3 (the handoff/install/API structs stay version 2).  It
+ * adds tail_padding_length: host-owned, sealed scratch bytes (a page multiple, may be 0) that the provider places after
+ * allocation_length in the SAME export and mapping.  The described view's allocation_length is then
+ * allocation_length + tail_padding_length; the visible span (visible_offset, literal_length) and every guest piece are
+ * unchanged.  It keeps a driver's laid-out rows past the guest pages inside the export (lavapipe pads a LINEAR image to
+ * 4 rows) without touching guest memory or coherence. */
+#define QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION 3u
 struct qmu_ordinary_physical_piece_v2 {
     uint64_t gpa, logical_offset, length;
     /* Original map RETURN witness, never an address to reverse-translate. */
@@ -21,6 +28,7 @@ struct qmu_ordinary_physical_request_v2 {
     uint64_t allocation_length, visible_offset, literal_length, allocation_alignment;
     uint64_t piece_count;
     const struct qmu_ordinary_physical_piece_v2 *pieces;
+    uint64_t tail_padding_length; /* request version 3; see QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION */
 };
 struct qmu_ordinary_physical_view_v2 {
     void *allocation;
