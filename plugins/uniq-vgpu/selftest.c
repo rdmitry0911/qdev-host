@@ -20,6 +20,9 @@
  * VK_ICD_FILENAMES. The host services are a test double, not qdev-host.
  *
  * Usage: selftest PLUGIN.so [--personality DEVICE_ID | --fw-identity | --display-ppi N]
+ * With --reload-ppi-noexport N (and --reload CYCLES GOLDEN), the full run boots
+ * with display-ppi=N and step 10g reloads to a copy of GOLDEN without the
+ * qmu_display_set_mode_list export: refused before any teardown.
  * With --display-ppi, the stock personality runs with display-ppi=N: refused
  * values first, then the configured list with the physical size at N
  * pixels per inch (installed at realize) and a UI request at that density
@@ -47,6 +50,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <elf.h>
 #include <time.h>
 #include <unistd.h>
 #include "qdp.h"
@@ -443,6 +447,50 @@ static char *mint_instance(const char *golden, const char *sibdir, int cycle,
     return strdup(out);
 }
 
+/* Step 10g fixture (D-ARM64-DISPLAY-PHYSICAL-SIZE): rename an export of a minted libmlapi copy in place,
+ * inside its .dynstr only (same length, last character -> 'X'), so dlsym finds no export of that name
+ * while every other export binds as before.  The caller picks an export the library never reaches
+ * through a relocation, so the copy still loads with RTLD_NOW.  0, or -1 when the name is not exactly
+ * once in .dynstr. */
+static int hide_dynstr_export(const char *path, const char *name)
+{
+    const size_t nl = strlen(name);
+    uint8_t *buf = NULL;
+    long n;
+    int found = 0, r = -1;
+    FILE *f = fopen(path, "r+b");
+
+    if (!f) { return -1; }
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    buf = malloc(n);
+    if (!buf || fread(buf, 1, n, f) != (size_t)n || n < (long)sizeof(Elf64_Ehdr)) { goto out; }
+    {
+        const Elf64_Ehdr *eh = (const Elf64_Ehdr *)buf;
+        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+            eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > (uint64_t)n) { goto out; }
+        const Elf64_Shdr *sh = (const Elf64_Shdr *)(buf + eh->e_shoff);
+        for (unsigned i = 0; i < eh->e_shnum; i++) {
+            if (sh[i].sh_type != SHT_DYNSYM || sh[i].sh_link >= eh->e_shnum) { continue; }
+            const Elf64_Shdr *ds = &sh[sh[i].sh_link];
+            if (ds->sh_offset + ds->sh_size > (uint64_t)n) { goto out; }
+            uint8_t *t = buf + ds->sh_offset, *hit = NULL;
+            for (uint64_t o = 1; o + nl < ds->sh_size; o++) {
+                if (t[o - 1] == 0 && t[o + nl] == 0 && !memcmp(t + o, name, nl)) { hit = t + o; found++; }
+            }
+            if (found == 1) {
+                hit[nl - 1] = 'X';
+                fseek(f, 0, SEEK_SET);
+                r = fwrite(buf, 1, n, f) == (size_t)n ? 0 : -1;
+            }
+            break;
+        }
+    }
+out:
+    free(buf);
+    fclose(f);
+    return r;
+}
+
 #define MiB (1024ull * 1024)
 #define GUEST_FILE_SIZE (64 * MiB)
 /* Reset evidence snapshot: wait briefly for the log writer thread, then read the counters. */
@@ -579,6 +627,12 @@ int main(int argc, char **argv)
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--reload-unloadable")) reload_unloadable = argv[i + 1];
     }
+    /* --reload-ppi-noexport N : boot with display-ppi=N and, in step 10g, reload to a bindable successor
+     * (a copy of GOLDEN) without qmu_display_set_mode_list (D-ARM64-DISPLAY-PHYSICAL-SIZE). */
+    unsigned reload_ppi_noexport = 0;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--reload-ppi-noexport")) reload_ppi_noexport = strtoul(argv[i + 1], NULL, 0);
+    }
     /* --reload-mapper refuse|handover : step 10e-m (D-MAPPER-RELOAD) with a live iosfc_mapper
      * mapping.  "refuse": the loaded library refuses will_suspend with live mappings (QMetal
      * before the mapper hand-over): the reload must be refused (-EBUSY) and the old Session keep
@@ -645,6 +699,10 @@ int main(int argc, char **argv)
     } else {
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=1,"
                  "log=host,exit-on-disconnect=off,spirv_cache_dir=%s", cache);
+        if (reload_ppi_noexport) {
+            size_t l = strlen(args);
+            snprintf(args + l, sizeof(args) - l, ",display-ppi=%u", reload_ppi_noexport);
+        }
     }
     printf("INFO setup args: %s\n", args);
     t0 = now_s();
@@ -1751,6 +1809,53 @@ int main(int argc, char **argv)
                               "unloadable successor: the next transparent reload hands the live state over (rc=%d, "
                               "protocol %u, FIFO_READ %u)", rg, rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
                         free(good);
+                    }
+                    if (reload_ppi_noexport) {
+                        /* 10g. D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): with display-ppi a
+                         * new Session needs qmu_display_set_mode_list, and the export is optional to the
+                         * binder.  A transparent reload to a bindable successor without it must be refused
+                         * BEFORE any suspend or teardown (the D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK contract of
+                         * qdev-host 778b7278b): the live Session keeps serving, the refusal names the
+                         * missing export, the served library and reload count stay.  Before the fix the old
+                         * Session was torn down and pvg_create_session refused the successor (-ENOTSUP),
+                         * leaving the device without a Session. */
+                        char before_path[512] = "", after_path[512] = "", m91[64];
+                        long reloads_before = -1, reloads_after = -2;
+                        char *nox = mint_instance(reload_golden, sib, 91, root, m91, sizeof(m91));
+                        int hid = nox ? hide_dynstr_export(nox, "qmu_display_set_mode_list") : -1;
+                        CHECK(nox && hid == 0, "no-export successor: %s minted without the qmu_display_set_mode_list "
+                              "export (%d)", nox ? nox : "(mint failed)", hid);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                        { char *p = strstr(rep, "reloads="); if (p) reloads_before = atol(p + 8); }
+                        const uint32_t pos = rd(PVG_REG_FIFO_READ);
+                        r = ops->quiesce(priv);
+                        int rn = (nox && hid == 0) ? ops->reload(priv, nox, 0) : -1;   /* transparent */
+                        ops->resume(priv);
+                        CHECK(rn == -ENOSYS, "no-export successor under display-ppi=%u: the reload is refused before "
+                              "any teardown (rc=%d %s)", reload_ppi_noexport, rn, strerror(rn < 0 ? -rn : 0));
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                        { char *p = strstr(rep, "reloads="); if (p) reloads_after = atol(p + 8); }
+                        CHECK(!strcmp(before_path, after_path) && reloads_after == reloads_before,
+                              "no-export successor: the served library and reload count are unchanged (%s, reloads "
+                              "%ld -> %ld)", after_path, reloads_before, reloads_after);
+                        {
+                            const char *e = strstr(rep, "last_reload_error='");
+                            CHECK(e && strstr(e, "qmu_display_set_mode_list") && strstr(e, "display-ppi"),
+                                  "no-export successor: the backend report names the missing export (%.200s)",
+                                  e ? e : "no last_reload_error");
+                        }
+                        CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos,
+                              "no-export successor: the live Session is untouched (protocol %u, FIFO_READ %u, was %u)",
+                              rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), pos);
+                        uint32_t nop[3] = { 0x03, 12, 0x6ffd };
+                        memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
+                        wr(PVG_REG_FIFO_WRITE, pos + 12);
+                        CHECK(wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
+                              "no-export successor: the live Session consumes new work (FIFO_READ %u)",
+                              rd(PVG_REG_FIFO_READ));
+                        free(nox);
                     }
                     wr(PVG_REG_FIFO_ENABLE, 0);
                 }
