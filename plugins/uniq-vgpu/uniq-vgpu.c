@@ -42,6 +42,19 @@
  *                                 the guest's mode list that one size; fixed:
  *                                 requests are refused. Without a request the
  *                                 list stays xres x yres, 1440x1080, 1280x1024.
+ *   display-ppi=N                 the display's density in pixels per inch, a
+ *                                 whole number >= 1 (VZMacGraphicsDisplay-
+ *                                 Configuration pixelsPerInch). Given, the
+ *                                 guest sees a physical size of the preferred
+ *                                 mode's pixels at N, converted as VZ does
+ *                                 (each side (float)px / ((float)N / 25.46f)
+ *                                 mm, unrounded), on the configured list and
+ *                                 on a UI request without mm. Not given (default): the
+ *                                 size stays QMetal's 400 x 300 mm (reference
+ *                                 QEMU apple-gfx.m) and a UI request without
+ *                                 mm gets 4.8 px/mm. An arm64 guest takes its
+ *                                 native mode from the size's aspect ratio
+ *                                 (D-ARM64-DISPLAY-PHYSICAL-SIZE).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -2642,6 +2655,13 @@ static int pvg_parse_args(PvgState *s, const char *args)
         } else if (!strcmp(tok, "display-modes")) {
             ok = !strcmp(val, "follow") || !strcmp(val, "fixed");
             s->display_modes_follow = !strcmp(val, "follow");
+        } else if (!strcmp(tok, "display-ppi")) {
+            if (!pvg_display_ppi_parse(val, &s->display_ppi)) {
+                fprintf(stderr, "[uniq-vgpu-ml] [ERROR] display-ppi='%s': pixels per inch must be a whole "
+                        "number of at least 1 (as VZMacGraphicsDisplayConfiguration requires)\n", val);
+                r = -EINVAL;
+                break;
+            }
         } else {
             fprintf(stderr, "[uniq-vgpu-ml] [ERROR] unknown arg '%s'\n", tok);
             r = -EINVAL;
@@ -2659,6 +2679,19 @@ static int pvg_parse_args(PvgState *s, const char *args)
         fprintf(stderr, "[uniq-vgpu-ml] [ERROR] bad mode %ux%u or VRAM %u MiB\n",
                 s->display_width, s->display_height, s->vram_size_mb);
         r = -EINVAL;
+    }
+    if (!r && s->display_ppi) {
+        qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+        qmu_display_settings settings;
+        uint32_t count;
+
+        if (pvg_display_configured_install(s->display_width, s->display_height, s->display_ppi, modes,
+                                           &count, &settings) != 1) {
+            fprintf(stderr, "[uniq-vgpu-ml] [ERROR] display-ppi=%u: %ux%u has a physical size above the "
+                    "display page's %u mm\n", s->display_ppi, s->display_width, s->display_height,
+                    PVG_DISPLAY_PAGE_MM_MAX);
+            r = -EINVAL;
+        }
     }
     return r;
 }
@@ -2888,6 +2921,9 @@ static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)
     if (g_pvg_bridge) pvg_mapper_bridge_retract(g_pvg_bridge, mapping_id);
 }
 
+/* defined with the UI size requests below */
+static int pvg_install_configured_mode_list(PvgState *s);
+
 static int pvg_create_session(PvgState *s)
 {
     qmu_extended_callbacks callbacks = {
@@ -2988,6 +3024,11 @@ static int pvg_create_session(PvgState *s)
         config.mode_data[i] = (modes[i].height << 16) | modes[i].width;
     }
 
+    if (s->display_ppi && !qmu_display_set_mode_list) {
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: display-ppi=%u needs qmu_display_set_mode_list, which "
+                "this libmlapi does not export\n", s->display_ppi);
+        return -ENOTSUP;
+    }
     r = pvg_negotiate_peers(s);
     if (r) {
         return r;
@@ -2999,6 +3040,10 @@ static int pvg_create_session(PvgState *s)
     }
     /* The Session's VkInstance has the ICD loaded now. */
     pvg_pin_static_tls_objects(s);
+    r = pvg_install_configured_mode_list(s);
+    if (r) {
+        return r;
+    }
     switch (pvg_install_ordinary_physical(s)) {
     case PVG_INSTALLED:
         break;
@@ -3521,7 +3566,10 @@ static void pvg_dma_unregister(void *priv, const qdp_dma_region *region)
  * EDID and WindowServer re-lays out; the scanout follows the guest's first
  * present at the new size (pvg_mode_change -> pvg_apply_mode_change). A
  * single mode keeps an older saved resolution out of the guest's choice.
- * Physical size: the request's mm, or (provisional policy, to be measured)
+ * Physical size: the request's mm; without them, with display-ppi the
+ * request's pixels at that density as VZ converts them (a VZ resize keeps
+ * pixelsPerInch: -[VZMacGraphicsDisplay reconfigureWithSizeInPixels:error:]
+ * changes only width and height), else (provisional policy, to be measured)
  * 4.8 px/mm, i.e. the reference 1920 px over 400 mm. */
 
 /* NULL when one requested mode can be offered, else the reason. The size
@@ -3591,7 +3639,8 @@ static const char *pvg_ui_info_refusal(const qdp_ui_info *in)
 
 typedef struct PvgModeListCall {
     PvgState *state;
-    qmu_display_mode mode;
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    uint32_t count;
     qmu_display_settings settings;
     qmu_status status;
 } PvgModeListCall;
@@ -3600,8 +3649,41 @@ static void pvg_mode_list_call(void *opaque)
 {
     PvgModeListCall *call = opaque;
 
-    call->status = qmu_display_set_mode_list(call->state->qmu_dev, 0, &call->mode, 1,
+    call->status = qmu_display_set_mode_list(call->state->qmu_dev, 0, call->modes, call->count,
                                              &call->settings);
+}
+
+/* D-ARM64-DISPLAY-PHYSICAL-SIZE: with display-ppi, a new Session (realize,
+ * and every reload or rollback re-creation) gets the configured list again
+ * with the display's physical size at that density, before the guest can see
+ * the display: the list stays pending until the guest's SET_SHARED_STATE, whose
+ * setupSharedState publishes the size (qmu_display_set_mode_list contract). An
+ * accepted UI list replaces it afterwards (pvg_reinstall_ui_info_mode_list).
+ * Without display-ppi nothing is installed: QMetal's 400 x 300 mm stands.
+ * Returns 0, or -errno (the inputs were checked at argument parsing). */
+static int pvg_install_configured_mode_list(PvgState *s)
+{
+    PvgModeListCall call = { .state = s };
+    PvgHostWork owner;
+    int r;
+
+    r = pvg_display_configured_install(s->display_width, s->display_height, s->display_ppi, call.modes,
+                                       &call.count, &call.settings);
+    if (r <= 0) {
+        return r;
+    }
+    owner = pvg_host_work_ref(s, true);
+    pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
+    pvg_host_work_unref(&owner);
+    if (call.status != QMU_OK) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] display-ppi=%u: configured list %ux%u: status %d\n",
+                s->display_ppi, s->display_width, s->display_height, (int)call.status);
+        return -EIO;
+    }
+    pvg_log(s, "[uniq-vgpu-ml][display] display-ppi=%u: configured list [%ux%u, 1440x1080, 1280x1024], "
+            "%.1fx%.1f mm\n", s->display_ppi, s->display_width, s->display_height,
+            (double)call.settings.size_mm_width, (double)call.settings.size_mm_height);
+    return 0;
 }
 
 /* The client's mode list and settings for a normalized, accepted request:
@@ -3632,7 +3714,8 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
                 s->ui_info_last.height);
         return -ENOSYS;
     }
-    (void)pvg_ui_info_mode_list(&s->ui_info_last, 0, &call.mode, &call.settings);
+    (void)pvg_ui_info_mode_list(&s->ui_info_last, s->display_ppi, &call.modes[0], &call.settings);
+    call.count = 1;
     owner = pvg_host_work_ref(s, true);
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
@@ -3673,6 +3756,10 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
         return -ENOTSUP;
     }
     reason = pvg_ui_info_refusal(&req);
+    if (!reason && !pvg_ui_info_mode_list(&req, s->display_ppi, &call.modes[0], &call.settings)) {
+        reason = "a physical size above the display page's 65535 mm at display-ppi";
+    }
+    call.count = 1;
     if (reason) {
         pvg_log(s, "[uniq-vgpu-ml][display][WARN] ui_info %ux%u %ux%umm %u mHz refused: %s\n",
                 req.width, req.height, req.width_mm, req.height_mm, req.refresh_mhz, reason);
@@ -3693,7 +3780,6 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     if (!owner.work) {
         return -ENODEV;
     }
-    (void)pvg_ui_info_mode_list(&req, 0, &call.mode, &call.settings);
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
     if (call.status != QMU_OK) {
@@ -3705,7 +3791,8 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     s->ui_info_accepted = true;
     pvg_log(s, "[uniq-vgpu-ml][display] ui_info: mode list [%ux%u @ %u mHz], %.1fx%.1f mm%s\n",
             req.width, req.height, req.refresh_mhz, (double)call.settings.size_mm_width,
-            (double)call.settings.size_mm_height, mm_given ? "" : " (4.8 px/mm policy)");
+            (double)call.settings.size_mm_height,
+            mm_given ? "" : s->display_ppi ? " (display-ppi)" : " (4.8 px/mm policy)");
     return 0;
 }
 

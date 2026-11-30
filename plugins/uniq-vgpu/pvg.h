@@ -299,6 +299,9 @@ typedef struct PvgState {
     /* display-modes=follow (default): a UI size request (qdp v3 ui_info)
      * replaces the mode list by that one size; fixed: requests are refused */
     bool display_modes_follow;
+    /* display-ppi=: the display's density (pixels per inch, >= 1); 0 = not
+     * given, QMetal's default physical size (D-ARM64-DISPLAY-PHYSICAL-SIZE) */
+    uint32_t display_ppi;
 
     /* last accepted UI size request (host main loop only) */
     bool ui_info_accepted;

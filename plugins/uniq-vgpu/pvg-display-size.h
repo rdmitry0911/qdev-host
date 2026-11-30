@@ -18,7 +18,8 @@
  *   inch, as Virtualization.framework describes a display
  *   (VZMacGraphicsDisplayConfiguration widthInPixels / heightInPixels /
  *   pixelsPerInch, an integer of at least 1: validateWithError:, x86_64 25C56
- *   @0x7ffb165b9eb0).
+ *   @0x7ffb165b9eb0) and converts it in its VM service: (float)px /
+ *   ((float)N / 25.46f) mm, unrounded (pvg_display_mm_at_ppi).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -39,8 +40,8 @@
 /* display-ppi=: a decimal integer of at least 1 (VZ's pixelsPerInch). */
 bool pvg_display_ppi_parse(const char *v, uint32_t *ppi);
 
-/* One side in millimetres: px pixels at ppi pixels per inch. False for px or
- * ppi 0, or a size the page cannot hold. */
+/* One side in millimetres: px pixels at ppi pixels per inch, by VZ's float32
+ * conversion. False for px or ppi 0, or more than the page's 65535 mm. */
 bool pvg_display_mm_at_ppi(uint32_t px, uint32_t ppi, float *mm);
 
 /* The configured list (xres x yres, 1440x1080, 1280x1024, 60 Hz); returns
