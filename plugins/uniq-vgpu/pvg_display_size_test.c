@@ -1,0 +1,217 @@
+/*
+ * Native test of the uniq-vgpu display description (D-ARM64-DISPLAY-PHYSICAL-SIZE):
+ * production pvg-display-size.c, no VM, GPU or libmlapi (QMetal headers only).
+ *
+ * Contract (apple-virgl analysis/20261130-FIX-CANDIDATE-ARM64-DISPLAY-PHYSICAL-SIZE.md):
+ * - the PG host copies the VMM's sizeInMillimeters into the display page
+ *   (-[_PGDisplayNub testUpdateSettings], arm64e 25G83 @0x22c75f754), the guest
+ *   reports (u16 + 9) / 10 cm (createDisplayAttributes, 25G83
+ *   @0xfffffe00084df748), and an arm64 WindowServer takes the native mode from
+ *   that aspect ratio (SMOKE-14: 400 x 300 mm -> native 1440x1080);
+ * - display-ppi not given: nothing is installed, QMetal's default (reference
+ *   QEMU apple-gfx.m 400 x 300 mm) stands, the UI path keeps its 4.8 px/mm;
+ * - display-ppi=N (VZMacGraphicsDisplayConfiguration pixelsPerInch, an integer
+ *   >= 1, validateWithError: x86_64 25C56 @0x7ffb165b9eb0): each side is
+ *   Virtualization's conversion, float32 throughout and unrounded:
+ *   (float)px / ((float)N / 25.46f) (VM service 25C56, arm64e 0x1001626e8,
+ *   x86_64 0x1000fd080; hold H1 closed). The first rounding is PG's store,
+ *   (int)(mm + 0.5) into the page's u16, which QMetal does.
+ * The expected values are the H1 receipt's worked values (apple-virgl
+ * evidence/runs/arm64-display-physical-size-h1-20261130/RECEIPT.txt:71-76) or
+ * the same float32 sequence where the receipt has none (marked).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "pvg-display-size.h"
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+static int checks, failures;
+
+static void check(bool ok, const char *fmt, ...)
+{
+    va_list ap;
+
+    checks++;
+    if (!ok) {
+        failures++;
+    }
+    printf("%s ", ok ? "PASS" : "FAIL");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+}
+
+/* the u16 the PG host stores at +0x14/+0x16, and the guest's whole centimetres */
+static unsigned page_mm(float mm) { return (unsigned)(int)(mm + 0.5f); }
+static unsigned guest_cm(float mm) { return (page_mm(mm) + 9u) / 10u; }
+
+/* the configured mode whose aspect ratio is nearest the physical one */
+static uint32_t nearest_aspect(const qmu_display_mode *modes, uint32_t n, double aspect)
+{
+    uint32_t best = 0;
+
+    for (uint32_t i = 1; i < n; i++) {
+        double a = (double)modes[i].width / modes[i].height;
+        double b = (double)modes[best].width / modes[best].height;
+        if (fabs(a - aspect) < fabs(b - aspect)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void test_unset(void)
+{
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_settings st;
+    uint32_t count = 99, n;
+    int r;
+
+    n = pvg_display_configured_modes(1920, 1080, modes);
+    check(n == 3 && modes[0].width == 1920 && modes[0].height == 1080 && modes[1].width == 1440 &&
+          modes[1].height == 1080 && modes[2].width == 1280 && modes[2].height == 1024 &&
+          modes[0].refresh_hz == 60.0 && modes[2].refresh_hz == 60.0 && !modes[0].flags,
+          "configured list: 1920x1080, 1440x1080, 1280x1024 at 60 Hz (apple-gfx.m:45-49)");
+    memset(&st, 0x5a, sizeof(st));
+    r = pvg_display_configured_install(1920, 1080, 0, modes, &count, &st);
+    check(r == 0 && count == 0,
+          "display-ppi unset: nothing installed (%d, %u modes): QMetal's 400 x 300 mm stands", r, count);
+}
+
+static void test_configured(uint32_t ppi, double want_w, double want_h, unsigned page_w, unsigned page_h,
+                            unsigned cm_w, unsigned cm_h)
+{
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_settings st;
+    uint32_t count = 0;
+    int r;
+
+    memset(&st, 0, sizeof(st));
+    r = pvg_display_configured_install(1920, 1080, ppi, modes, &count, &st);
+    check(r == 1 && count == 3 && modes[0].width == 1920 && modes[0].height == 1080 &&
+          modes[1].width == 1440 && modes[2].height == 1024,
+          "display-ppi=%u: the configured list is installed (%d, %u modes)", ppi, r, count);
+    check(fabs(st.size_mm_width - want_w) < 1e-4 && fabs(st.size_mm_height - want_h) < 1e-4,
+          "display-ppi=%u: 1920x1080 is %.5f x %.5f mm, unrounded (want %.5f x %.5f)", ppi,
+          (double)st.size_mm_width, (double)st.size_mm_height, want_w, want_h);
+    check(page_mm(st.size_mm_width) == page_w && page_mm(st.size_mm_height) == page_h &&
+          guest_cm(st.size_mm_width) == cm_w && guest_cm(st.size_mm_height) == cm_h,
+          "display-ppi=%u: PG's store %u x %u mm, the guest's %u x %u cm (want %u x %u, %u x %u)", ppi,
+          page_mm(st.size_mm_width), page_mm(st.size_mm_height), guest_cm(st.size_mm_width),
+          guest_cm(st.size_mm_height), page_w, page_h, cm_w, cm_h);
+    check(st.serial_num == 1 && st.origin_x == 0xffff && st.origin_y == 0xffff && st.scale_factor == 0,
+          "display-ppi=%u: serial 1, origin none, scale 0", ppi);
+    check(fabs(st.size_mm_width / st.size_mm_height - 16.0 / 9.0) < 0.01,
+          "display-ppi=%u: physical aspect %.4f is 16:9", ppi, (double)(st.size_mm_width / st.size_mm_height));
+    check(r == 1 && nearest_aspect(modes, count, (double)guest_cm(st.size_mm_width) / guest_cm(st.size_mm_height)) == 0,
+          "display-ppi=%u: the guest's %u x %u cm is nearest mode 0 (1920x1080), not 1440x1080", ppi,
+          guest_cm(st.size_mm_width), guest_cm(st.size_mm_height));
+}
+
+static void test_reference_default_is_4_3(void)
+{
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    uint32_t n = pvg_display_configured_modes(1920, 1080, modes);
+
+    /* the SMOKE-14 divergence: 400 x 300 mm (40 x 30 cm) is nearest 1440x1080 */
+    check(nearest_aspect(modes, n, 40.0 / 30.0) == 1,
+          "control: QMetal's 400 x 300 mm (40 x 30 cm) is nearest mode 1 (1440x1080), as WindowServer chose");
+}
+
+static void test_ui(void)
+{
+    qdp_ui_info req;
+    qmu_display_mode m;
+    qmu_display_settings st;
+    bool ok;
+
+    memset(&req, 0, sizeof(req));
+    req.size = sizeof(req);
+    req.width = 2560;
+    req.height = 1440;
+    req.refresh_mhz = 60000;
+    ok = pvg_ui_info_mode_list(&req, 0, &m, &st);
+    check(ok && m.width == 2560 && m.height == 1440 && m.refresh_hz == 60.0 &&
+          st.size_mm_width == 2560.0f / 4.8f && st.size_mm_height == 1440.0f / 4.8f,
+          "UI 2560x1440, display-ppi unset: %.3f x %.3f mm (4.8 px/mm, unchanged)", (double)st.size_mm_width,
+          (double)st.size_mm_height);
+    ok = pvg_ui_info_mode_list(&req, 72, &m, &st);
+    /* not in the receipt: the receipt's float32 sequence gives 905.24445 x 509.19998 */
+    check(ok && m.width == 2560 && m.height == 1440 && fabs(st.size_mm_width - 905.24445) < 1e-4 &&
+          fabs(st.size_mm_height - 509.19998) < 1e-4 && st.serial_num == 1 && st.origin_x == 0xffff &&
+          st.scale_factor == 0,
+          "UI 2560x1440 at display-ppi=72: %.5f x %.5f mm (want 905.24445 x 509.19998)", (double)st.size_mm_width,
+          (double)st.size_mm_height);
+    req.width_mm = 600;
+    req.height_mm = 340;
+    ok = pvg_ui_info_mode_list(&req, 72, &m, &st);
+    check(ok && st.size_mm_width == 600.0f && st.size_mm_height == 340.0f,
+          "UI 2560x1440 with 600 x 340 mm at display-ppi=72: the request's mm (%.1f x %.1f)",
+          (double)st.size_mm_width, (double)st.size_mm_height);
+    req.width_mm = req.height_mm = 0;
+    req.width = 16384;
+    req.height = 1024;
+    ok = pvg_ui_info_mode_list(&req, 1, &m, &st);
+    check(!ok, "UI 16384x1024 at display-ppi=1 (417136.6 mm) is refused: above the page's 65535 mm");
+}
+
+static void test_mm_bounds(void)
+{
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_settings st;
+    uint32_t count = 0;
+    float mm = -1.0f;
+    bool ok;
+    int r;
+
+    ok = pvg_display_mm_at_ppi(1, 1, &mm);
+    check(ok && fabs(mm - 25.459999) < 1e-5, "1 px at 1 ppi: %.6f mm (receipt :75, 25.459999)", (double)mm);
+    /* not in the receipt: the float32 sequence gives 65534.035 for 2574 px, 65559.492 for 2575 px */
+    mm = -1.0f;
+    ok = pvg_display_mm_at_ppi(2574, 1, &mm);
+    check(ok && fabs(mm - 65534.035) < 1e-2, "2574 px at 1 ppi: %.3f mm, the largest that fits the page",
+          (double)mm);
+    check(!pvg_display_mm_at_ppi(2575, 1, &mm), "2575 px at 1 ppi (65559.5 mm) does not fit the page");
+    check(!pvg_display_mm_at_ppi(0, 72, &mm) && !pvg_display_mm_at_ppi(1920, 0, &mm), "0 px or 0 ppi: no size");
+    r = pvg_display_configured_install(16384, 1024, 1, modes, &count, &st);
+    check(r == -ERANGE && count == 0, "display-ppi=1 with 16384x1024: -ERANGE (%d), nothing installed", r);
+}
+
+static void test_parse(void)
+{
+    static const char *bad[] = { "0", "-1", "abc", "", "1.5", "72x", "0x48", " 72", "+72", "4294967296" };
+    static const struct { const char *v; uint32_t want; } good[] = {
+        { "1", 1 }, { "72", 72 }, { "110", 110 }, { "4294967295", 4294967295u },
+    };
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        uint32_t ppi = 7;
+        bool ok = pvg_display_ppi_parse(bad[i], &ppi);
+        check(!ok && ppi == 7, "display-ppi='%s' refused (VZ: a whole number >= 1)", bad[i]);
+    }
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        uint32_t ppi = 0;
+        bool ok = pvg_display_ppi_parse(good[i].v, &ppi);
+        check(ok && ppi == good[i].want, "display-ppi='%s' accepted as %u", good[i].v, ppi);
+    }
+}
+
+int main(void)
+{
+    test_unset();
+    test_reference_default_is_4_3();
+    /* receipt :72-74 */
+    test_configured(72, 678.93329, 381.89999, 679, 382, 68, 39);
+    test_configured(80, 611.03998, 343.70999, 611, 344, 62, 35);
+    test_configured(144, 339.46664, 190.95000, 339, 191, 34, 20);
+    test_ui();
+    test_mm_bounds();
+    test_parse();
+    printf("SUMMARY pvg_display_size_test: %d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

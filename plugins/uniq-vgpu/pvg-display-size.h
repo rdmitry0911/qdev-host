@@ -1,0 +1,65 @@
+/*
+ * uniq-vgpu plugin: the display's mode lists and its physical size
+ * (D-ARM64-DISPLAY-PHYSICAL-SIZE).
+ *
+ * The guest's physical display size is the one the VMM gives the display
+ * (PGDisplayDescriptor.sizeInMillimeters). The PG host copies it unchanged
+ * into the display shared-state page (-[_PGDisplayNub testUpdateSettings],
+ * ParavirtualizedGraphics arm64e 25G83 @0x22c75f754: +0x24/+0x28 float mm,
+ * +0x14/+0x16 = (short)(int)(mm + 0.5)); QMetal's qmu_display_settings is
+ * that description. The guest's AppleParavirtDisplay::createDisplayAttributes
+ * (AppleParavirtGPUIOGPUFamily arm64e 25G83 @0xfffffe00084df748) reports
+ * (u16 + 9) / 10 cm from it, and an arm64 WindowServer takes its native mode
+ * from that aspect ratio.
+ *
+ * - display-ppi not given: nothing here replaces QMetal's default, reference
+ *   QEMU apple-gfx.m's 400 x 300 mm (the x86 reference stack).
+ * - display-ppi=N: the size is the preferred mode's pixels at N pixels per
+ *   inch, as Virtualization.framework describes a display
+ *   (VZMacGraphicsDisplayConfiguration widthInPixels / heightInPixels /
+ *   pixelsPerInch, an integer of at least 1: validateWithError:, x86_64 25C56
+ *   @0x7ffb165b9eb0).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef PVG_DISPLAY_SIZE_H
+#define PVG_DISPLAY_SIZE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "qdp.h"
+#include "qmu/qmetal_unified.h"
+
+/* the configured list: reference apple-gfx.m:45-49, mode 0 the configured one */
+#define PVG_DISPLAY_CONFIGURED_MODES 3u
+
+/* +0x14/+0x16 of the display page hold whole millimetres in 16 bits */
+#define PVG_DISPLAY_PAGE_MM_MAX 65535u
+
+/* display-ppi=: a decimal integer of at least 1 (VZ's pixelsPerInch). */
+bool pvg_display_ppi_parse(const char *v, uint32_t *ppi);
+
+/* One side in millimetres: px pixels at ppi pixels per inch. False for px or
+ * ppi 0, or a size the page cannot hold. */
+bool pvg_display_mm_at_ppi(uint32_t px, uint32_t ppi, float *mm);
+
+/* The configured list (xres x yres, 1440x1080, 1280x1024, 60 Hz); returns
+ * PVG_DISPLAY_CONFIGURED_MODES. */
+uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes);
+
+/* What a new Session gets beyond qmu_extended_config:
+ * 0 - nothing (no display-ppi): QMetal's configured list and default size stand;
+ * 1 - the configured list in modes[0..*count) with settings at ppi;
+ * -ERANGE - display-ppi gives xres x yres a size the page cannot hold. */
+int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
+                                   qmu_display_mode *modes, uint32_t *count,
+                                   qmu_display_settings *settings);
+
+/* The one-mode list and settings for a normalized, accepted UI size request:
+ * the request's mm when it gives both; otherwise the size at ppi when
+ * display-ppi is given, else the provisional 4.8 px/mm. False only when ppi
+ * gives a size the page cannot hold. */
+bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mode *mode,
+                           qmu_display_settings *settings);
+
+#endif

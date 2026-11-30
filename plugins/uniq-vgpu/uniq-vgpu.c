@@ -59,6 +59,7 @@
 #include <unistd.h>
 #include "qmu/pvg_regs.h"
 #include "pvg_backing.h"
+#include "pvg-display-size.h"
 #include "pci_caps/msi.h"
 
 static char *pvg_handle_path(void *h, const char *sym);
@@ -2941,6 +2942,7 @@ static int pvg_create_session(PvgState *s)
          * it off) unless iosfc_map_memory/unmap_memory/raise_irq are all wired (they are). */
         .using_iosurface_mapper = 1,
     };
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
     int r;
 
 #ifdef QMU_EXTENDED_CONFIG_HAS_ROOT_FIFO_SIZE_IS_TOTAL
@@ -2981,10 +2983,10 @@ static int pvg_create_session(PvgState *s)
 #endif
 
     /* reference apple-gfx.m:45-49: three modes, mode 0 the primary one */
-    config.mode_data[0] = (s->display_height << 16) | s->display_width;
-    config.mode_data[1] = (1080u << 16) | 1440u;
-    config.mode_data[2] = (1024u << 16) | 1280u;
-    config.mode_count = 3;
+    config.mode_count = pvg_display_configured_modes(s->display_width, s->display_height, modes);
+    for (uint32_t i = 0; i < config.mode_count; i++) {
+        config.mode_data[i] = (modes[i].height << 16) | modes[i].width;
+    }
 
     r = pvg_negotiate_peers(s);
     if (r) {
@@ -3603,25 +3605,7 @@ static void pvg_mode_list_call(void *opaque)
 }
 
 /* The client's mode list and settings for a normalized, accepted request:
- * one mode, the request's mm or the 4.8 px/mm policy. */
-static void pvg_ui_info_mode_list(const qdp_ui_info *req, qmu_display_mode *mode,
-                                  qmu_display_settings *settings)
-{
-    const bool mm_given = req->width_mm && req->height_mm;
-
-    memset(mode, 0, sizeof(*mode));
-    memset(settings, 0, sizeof(*settings));
-    mode->width = req->width;
-    mode->height = req->height;
-    mode->refresh_hz = req->refresh_mhz / 1000.0;
-    mode->flags = 0;
-    settings->serial_num = 1;
-    settings->size_mm_width = mm_given ? (float)req->width_mm : (float)req->width / 4.8f;
-    settings->size_mm_height = mm_given ? (float)req->height_mm : (float)req->height / 4.8f;
-    settings->origin_x = 0xffff;
-    settings->origin_y = 0xffff;
-    settings->scale_factor = 0;
-}
+ * pvg_ui_info_mode_list (pvg-display-size.c). */
 
 /* -[_PGDisplay setNub:] (26.2 PVG 434CC774, 7ffb1405b4ef): the display CLIENT
  * keeps its modeList and hands it to every Nub it is attached to ("if (nub &&
@@ -3648,7 +3632,7 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
                 s->ui_info_last.height);
         return -ENOSYS;
     }
-    pvg_ui_info_mode_list(&s->ui_info_last, &call.mode, &call.settings);
+    (void)pvg_ui_info_mode_list(&s->ui_info_last, 0, &call.mode, &call.settings);
     owner = pvg_host_work_ref(s, true);
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
@@ -3709,7 +3693,7 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     if (!owner.work) {
         return -ENODEV;
     }
-    pvg_ui_info_mode_list(&req, &call.mode, &call.settings);
+    (void)pvg_ui_info_mode_list(&req, 0, &call.mode, &call.settings);
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
     if (call.status != QMU_OK) {

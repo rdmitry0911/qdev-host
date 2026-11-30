@@ -35,8 +35,10 @@ PLUGINS := plugins/tb-vga/tb-vga.so plugins/test-v2/test-v2.so plugins/test-v2/t
 QMETAL_INCLUDE ?=
 QMETAL_LIBDIR ?=
 QMETAL_RPATH ?= $(QMETAL_LIBDIR)
-UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c)
+UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c \
+                 pvg-display-size.c)
 UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plugins/uniq-vgpu/pvg-intx.h \
+                 plugins/uniq-vgpu/pvg-display-size.h \
                  plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h \
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
@@ -164,6 +166,7 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	UVG_DISP_D1_DEST=1 plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --personality 0xeee1
+	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --display-ppi 72
 
 # Native unit test of the process-VM provider and the ordinary physical capture
 # (production pvg-process-vm.c / pvg-memory.c / pvg-dmabuf.c; no VM, GPU or
@@ -188,6 +191,17 @@ plugins/uniq-vgpu/pvg_intx_test: plugins/uniq-vgpu/pvg_intx_test.c plugins/uniq-
 uniq-vgpu-intx-test: plugins/uniq-vgpu/pvg_intx_test
 	plugins/uniq-vgpu/pvg_intx_test
 
+# Native test of the display description (D-ARM64-DISPLAY-PHYSICAL-SIZE): production pvg-display-size.c
+# (display-ppi, the configured list a new Session gets, the size of a UI request).  No VM, GPU or
+# libmlapi; QMetal headers only.
+plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test.c plugins/uniq-vgpu/pvg-display-size.c plugins/uniq-vgpu/pvg-display-size.h qdp.h $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "pvg_display_size_test needs QMETAL_INCLUDE" >&2; exit 1; }
+	$(CC) $(CFLAGS) -I. -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) -o $@ \
+	    plugins/uniq-vgpu/pvg_display_size_test.c plugins/uniq-vgpu/pvg-display-size.c -lm
+
+uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
+	plugins/uniq-vgpu/pvg_display_size_test
+
 # apple-videotoolbox: the multi-source codec device + libva backend. Explicit
 # rule (overrides the generic plugins/%.so single-source rule).
 $(VT_DIR)/apple-videotoolbox.so: $(VT_SRC) $(VT_HDR) qdp.h $(VFU_DEP)
@@ -208,7 +222,7 @@ install: all
 	install -D -m 644 plugins/tb-vga/edid-1280x800.bin $(DESTDIR)$(PREFIX)/share/qdev-host/edid-1280x800.bin
 
 clean:
-	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
+	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -rf $(VT_DIR)/build
 
 distclean: clean
@@ -216,4 +230,4 @@ distclean: clean
 
 PREFIX ?= /usr/local
 comma := ,
-.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-intx-test ui-info-reply-test qemu-audio-p2p-test
+.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-intx-test uniq-vgpu-display-size-test ui-info-reply-test qemu-audio-p2p-test

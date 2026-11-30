@@ -19,7 +19,11 @@
  * The QMetal library is the real one; select its Vulkan driver with
  * VK_ICD_FILENAMES. The host services are a test double, not qdev-host.
  *
- * Usage: selftest PLUGIN.so [--personality DEVICE_ID | --fw-identity]
+ * Usage: selftest PLUGIN.so [--personality DEVICE_ID | --fw-identity | --display-ppi N]
+ * With --display-ppi, the stock personality runs with display-ppi=N: refused
+ * values first, then the configured list with the physical size at N
+ * pixels per inch (installed at realize) and a UI request at that density
+ * (D-ARM64-DISPLAY-PHYSICAL-SIZE); then it ends as --personality does.
  * With --personality, only the PCI identity is checked (and that a BAR0
  * access and a device reset leave it unchanged), then the client
  * connection is dropped (VFU_RESET_LOST_CONN): the plugin must run its quit
@@ -99,6 +103,9 @@ static char last_refusal[4096];
 /* ui_info refusals: the plugin's "[display][WARN] ui_info ... refused: <reason>" lines */
 static int ui_info_refusals;
 static char last_ui_info_refusal[4096];
+/* display-ppi: the plugin's "[display] display-ppi=" (configured list) and "... (display-ppi)" (UI) lines */
+static int display_ppi_lines;
+static char last_display_ppi[4096];
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int host_irq_trigger(void *host, uint32_t subindex)
@@ -163,6 +170,10 @@ static void host_log(void *host, int level, const char *fmt, ...)
     if (strstr(line, "[uniq-vgpu-ml][display] DISP-D1 dest=")) {
         (void)sscanf(strstr(line, "dest="), "dest=%d dmabuf=%d", &d1_dest_seen, &d1_dmabuf_seen);
     }
+    if (strstr(line, "[uniq-vgpu-ml][display] display-ppi=") || strstr(line, "(display-ppi)")) {
+        display_ppi_lines++;
+        snprintf(last_display_ppi, sizeof(last_display_ppi), "%s", line);
+    }
     if (strstr(line, "[uniq-vgpu-ml][display][WARN] ui_info ") && strstr(line, " refused: ")) {
         ui_info_refusals++;
         snprintf(last_ui_info_refusal, sizeof(last_ui_info_refusal), "%s", line);
@@ -190,8 +201,18 @@ static void *banner_reader(void *arg)
     int rfd = (int)(intptr_t)arg;
     char buf[8192];
     ssize_t n;
-    while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+    while ((n = read(rfd, buf, sizeof(buf) - 1)) > 0) {
         if (banner_real_err >= 0) { (void)!write(banner_real_err, buf, n); }
+        buf[n] = 0;
+        /* setup-time plugin lines go to stderr (the host log opens when setup returns) */
+        char *d = strstr(buf, "[uniq-vgpu-ml][display] display-ppi=");
+        if (d) {
+            char *e = strchr(d, '\n');
+            pthread_mutex_lock(&host_lock);
+            display_ppi_lines++;
+            snprintf(last_display_ppi, sizeof(last_display_ppi), "%.*s", e ? (int)(e - d) : 400, d);
+            pthread_mutex_unlock(&host_lock);
+        }
         char *b = strstr(buf, "libmlapi built");
         if (b) {
             char *e = strchr(b, '\n');
@@ -457,6 +478,27 @@ static uint32_t fw_boot_sequence(uint64_t task_gpa, uint64_t shared_gpa, uint64_
     return pv;
 }
 
+/* As wait_ui_info_refusal, for the display-ppi lines. */
+static bool wait_display_ppi_line(int n, char *out, size_t len)
+{
+    for (int i = 0; i < 2000; i++) {
+        bool seen;
+
+        pthread_mutex_lock(&host_lock);
+        seen = display_ppi_lines > n;
+        if (seen) {
+            snprintf(out, len, "%s", last_display_ppi);
+        }
+        pthread_mutex_unlock(&host_lock);
+        if (seen) {
+            return true;
+        }
+        usleep(1000);
+    }
+    snprintf(out, len, "(no display-ppi line within 2 s)");
+    return false;
+}
+
 static void reset_deadlock_watchdog(int sig)
 {
     (void)sig;
@@ -505,6 +547,12 @@ int main(int argc, char **argv)
 
     if (argc > 3 && !strcmp(argv[2], "--personality")) {
         personality = strtoul(argv[3], NULL, 0);
+    }
+    /* --display-ppi N: the stock personality (0xeeee) with display-ppi=N (D-ARM64-DISPLAY-PHYSICAL-SIZE) */
+    unsigned display_ppi = 0;
+    if (argc > 3 && !strcmp(argv[2], "--display-ppi")) {
+        display_ppi = strtoul(argv[3], NULL, 0);
+        personality = 0xeeee;
     }
     if (argc > 2 && !strcmp(argv[2], "--fw-identity")) {
         fw_identity = true;
@@ -579,6 +627,18 @@ int main(int argc, char **argv)
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,"
                  "vendor-id=0x1b36,device-id=0xeee1,fw-vendor-id=0x106b,fw-device-id=0xeeee,"
                  "spirv_cache_dir=%s", cache);
+    } else if (display_ppi) {
+        banner_capture_start();   /* the realize-time display-ppi line goes to stderr */
+        /* refused before any device state: not a whole number >= 1, or beyond the page's 65535 mm */
+        static const char *bad[] = { "display-ppi=0", "display-ppi=abc", "display-ppi=1.5",
+                                     "xres=2581,yres=1080,display-ppi=1" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(args, sizeof(args), "log=host,%s,spirv_cache_dir=%s", bad[i], cache);
+            r = ops->setup(ctx, args, &env, &priv);
+            CHECK(r == -EINVAL && !priv, "setup with %s refused (%d)", bad[i], r);
+        }
+        snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
+                 "log=host,device-id=0x%x,display-ppi=%u,spirv_cache_dir=%s", personality, display_ppi, cache);
     } else if (personality) {
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
                  "log=host,device-id=0x%x,spirv_cache_dir=%s", personality, cache);
@@ -677,6 +737,40 @@ int main(int argc, char **argv)
         CHECK(r == 0 && IDS() == (0x106b0000u | personality), "device reset leaves IDs %08x", IDS());
         CHECK(reset_done_count() == n0 + 1 && plugin_reset_err == 0,
               "device reset applied the PGDevice reset once (%d)", reset_done_count() - n0);
+    }
+    if (display_ppi) {
+        /* the configured list with the size at display-ppi went to the real Session at realize, and a UI
+         * request without mm gets its size at the same density */
+        char line[4096], want[256];
+        uint32_t m[4];
+        qdp_ui_info ui = { .size = sizeof(ui), .width = 2560, .height = 1440 };
+        int n0, errors0 = get_int(&plugin_errors);
+
+        /* oracle at 72 ppi: Virtualization's conversion (float)px / ((float)ppi / 25.46f), no rounding (H1,
+         * apple-virgl evidence/runs/arm64-display-physical-size-h1-20261130/RECEIPT.txt): 1920x1080 is
+         * 678.93329 x 381.89999 mm (receipt :72), 2560x1440 is 905.24445 x 509.19998 mm (the same float32
+         * sequence); the plugin logs %.1f */
+        CHECK(display_ppi == 72, "display-ppi=%u has an oracle here (72 only)", display_ppi);
+        snprintf(want, sizeof(want), "display-ppi=72: configured list [1920x1080, 1440x1080, 1280x1024], "
+                 "678.9x381.9 mm");
+        CHECK(wait_display_ppi_line(0, line, sizeof(line)) && strstr(line, want),
+              "realize installed '%s' [%s]", want, line);
+        for (uint32_t i = 0; i < 4; i++) {
+            wr(PVG_REG_IOSFC_CMD, i);
+            m[i] = rd(PVG_REG_IOSFC_DATA);
+        }
+        CHECK(m[0] == ((1080u << 16) | 1920u) && m[1] == ((1080u << 16) | 1440u) &&
+              m[2] == ((1024u << 16) | 1280u) && m[3] == 0,
+              "mode list 0x%08x 0x%08x 0x%08x 0x%08x (1920x1080, 1440x1080, 1280x1024)", m[0], m[1], m[2], m[3]);
+        n0 = get_int(&display_ppi_lines);
+        r = ops->ui_info(priv, &ui);
+        snprintf(want, sizeof(want), "ui_info: mode list [2560x1440 @ 60000 mHz], 905.2x509.2 mm (display-ppi)");
+        CHECK(r == 0 && wait_display_ppi_line(n0, line, sizeof(line)) && strstr(line, want),
+              "ui_info 2560x1440 without mm: %d, '%s' [%s]", r, want, line);
+        wr(PVG_REG_IOSFC_CMD, 0);
+        m[0] = rd(PVG_REG_IOSFC_DATA);
+        CHECK(m[0] == ((1440u << 16) | 2560u), "mode list [2560x1440] (0x%08x)", m[0]);
+        CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line with display-ppi=%u", display_ppi);
     }
     if (personality) {
         /* The client goes away: with exit-on-disconnect (default on) the
