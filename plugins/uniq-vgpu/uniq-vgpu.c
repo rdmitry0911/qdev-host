@@ -4211,10 +4211,12 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
      * Refuse such a successor here, before any suspend or teardown, as an unloadable one (778b7278b): the
      * live Session keeps serving.  Without display-ppi the export stays optional. */
     if (s->display_ppi && !nvt->display_set_mode_list) {
+        /* The reason first: last_reload_error is 512 bytes, so a long path is what gets cut, never the
+         * missing symbol or the display-ppi (ruling 20261202T110258Z). */
         g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
-                   "%s lacks qmu_display_set_mode_list, which display-ppi=%u needs", new_path, s->display_ppi);
-        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s lacks qmu_display_set_mode_list, which display-ppi=%u "
-                "needs\n", new_path, s->display_ppi);
+                   "no qmu_display_set_mode_list, which display-ppi=%u needs, in %s", s->display_ppi, new_path);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_display_set_mode_list, which display-ppi=%u needs, in %s\n",
+                s->display_ppi, new_path);
         return -ENOSYS;
     }
     *ns_out = ns;
