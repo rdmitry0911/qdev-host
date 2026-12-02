@@ -67,6 +67,8 @@
  *        completion after a remode or a zero-copy round trip.  N-14 SETCRTC refused (rolled back, set again).
  *   N-15/N-15b frame CREATE / mmap refused at buf[1].  N-16/N-16b a zero-copy slot swap whose import fails.
  *   N-17 no re-arm per zero-copy slot flip.  N-18 a refused re-arm is retried in the next CRTC configuration.
+ *   N-24 a refused mode set: the sink keeps the acknowledged geometry and recovery does not adopt the refused one;
+ *        E-01 checks I9 (the sink's mode is the last acknowledged one) after every step and the scanned mode in the tail.
  *   N-19/N-19b a define without pixels leaves no image.  N-20 a refused flip keeps its damage.  N-21 close clears the
  *        plane before restoring the console.  N-22 zero-copy off releases the import.
  *   E-01 (make kms-cursor-e01): every sequence of up to 3 of 13 events x one refusal at one of 12 sites at one step,
@@ -158,6 +160,7 @@ static struct {
     int no_plane;                  /* a device without cursor support: every legacy cursor ioctl is -ENXIO */
     uint32_t bound_sum;            /* checksum of the bound cursor buffer when the kernel took it */
     uint32_t bound_at_restore;     /* the plane's buffer when the console CRTC was restored */
+    int ack_w, ack_h;              /* the mode of the last acknowledged SETCRTC with an fb (the initial mode before) */
     int restored;
     /* zero-copy (udmabuf, PRIME, AddFB2, GEM_CLOSE) */
     int udmabuf_errno, prime_errno, addfb2_errno;
@@ -236,6 +239,7 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     if (!fb && T.crtc_off_errno) { errno = T.crtc_off_errno; return -T.crtc_off_errno; }
     if (fb && T.crtc_errno) { errno = T.crtc_errno; return -T.crtc_errno; }
     if (fb == 777) { T.restored++; T.bound_at_restore = T.bound; }   /* the console's saved fb (N-21) */
+    else if (fb && m) { T.ack_w = m->hdisplay; T.ack_h = m->vdisplay; }
     for (int i = 0; i < T.nq; i++) T.q[i].stale = true;   /* the modeset completes the flips in flight; events follow */
     T.scan_fb = fb == 777 ? 0 : fb;
     return 0;                      /* the cursor plane's binding is carried over */
@@ -363,6 +367,7 @@ static kms_t *mk_ex(int setcursor2_errno, uint64_t cap, bool scan)
     memset(&T, 0, sizeof(T));
     t_nmodes = 0;
     T.capw = T.caph = cap; T.setcursor2_errno = setcursor2_errno; T.no_plane = setcursor2_errno == ENXIO;
+    T.ack_w = MW; T.ack_h = MH;
     T.fd = memfd_create("kms-cursor-test", MFD_CLOEXEC);
     if (T.fd < 0 || ftruncate(T.fd, (off_t)SLOT * NSLOT) < 0) { perror("memfd"); exit(2); }
     T.mem = mmap(NULL, (size_t)SLOT * NSLOT, PROT_READ | PROT_WRITE, MAP_SHARED, T.fd, 0);
@@ -1315,6 +1320,25 @@ static void test_consult(void)
         CHECK(T.restored == 1 && T.bound_at_restore == 0, "N-21 close: the plane is clear when the console is restored "
               "(bound then %u)", T.bound_at_restore);
     }
+    /* N-24 (ruling 20261202T141626Z): a refused mode set leaves the acknowledged geometry; recovery does not adopt it */
+    {
+        kms_t *k = mk(0, 64);
+        exact_modes(k); k->allow_zc = false;
+        T.crtc_errno = EINVAL;
+        scan(k, 48, 32, true, -1, 0);              /* exact 48x32: refused */
+        T.crtc_errno = 0;
+        CHECK(k->mode.hdisplay == 96 && k->mode.vdisplay == 64, "N-24 after the refused 48x32 mode set the sink keeps the "
+              "acknowledged 96x64 (%ux%u)", k->mode.hdisplay, k->mode.vdisplay);
+        log_begin();
+        scan(k, 64, 48, true, -1, 0);              /* no exact mode: the acknowledged one */
+        settle(k);
+        const char *lg = log_end();
+        int d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(kmw() == 96 && kmh() == 64 && scr_mode(k, 16, 8) == (src[0] & 0xffffff) && d == 0 && !strstr(lg, "48x32"),
+              "N-24 recovery with no exact match scans the acknowledged 96x64 (scanned %dx%d, pixel 16,8 0x%06x, %d differ)",
+              kmw(), kmh(), scr_mode(k, 16, 8), d);
+        done(k);
+    }
     /* N-22: zero-copy off releases the import; a copied on later does not keep it */
     {
         kms_t *k = mk(0, 64);
@@ -1417,6 +1441,8 @@ static const char *e_inv(kms_t *k, const char *lg, bool plane)
     if (!E.on && !T.nq && scanned_lit()) return "I3 the scanned copy is not black after off";
     if (E.on && !T.nq && k->mode_set && !k->zero_copy && scan_handle() && k->buf[k->front].fb != T.scan_fb)
         return "I4 the sink's front buffer is not the one the kernel scans";
+    if (k->mode.hdisplay != T.ack_w || k->mode.vdisplay != T.ack_h)
+        return "I9 the sink's mode is not the last one the kernel acknowledged";
     if (live_cursor_handles() > 2) return "I6 more than two cursor handles";
     if (live_frame_handles() > 2) return "I6 more than two frame handles";
     if (T.zc_live > 1) return "I6 more than one zero-copy import";
@@ -1471,6 +1497,7 @@ static void e01_run(bool plane, const int *seq, int len, int fpos, int f)
         else if (plane && frame_diff(k, NULL, 0, 0, 0, 0)) bad = "I5 the copied frame is not the guest frame";
         else if (!plane && frame_diff(k, G1, 2, 2, 7, 9)) bad = "I5 the copied frame is not the guest frame with the glyph";
         else if (k->buf[k->front].fb != T.scan_fb) bad = "I4 the sink's front buffer is not the one the kernel scans";
+        else if (kmw() != T.ack_w || kmh() != T.ack_h) bad = "I9 the scanned buffer is not of the acknowledged mode";
     }
     if (bad) { e01_report(plane, seq, len, fpos, f, -1, bad); done(k); return; }
     done(k);
