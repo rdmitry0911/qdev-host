@@ -118,13 +118,14 @@ static bool zc_import(kms_t *k, int memfd, uint64_t off, uint64_t len)
     return true;
 }
 
-static bool zc_setup_fb(kms_t *k, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset)
+/* scans the import out in `mode`; the sink's mode is the caller's to commit after this acknowledgement */
+static bool zc_setup_fb(kms_t *k, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset, const drmModeModeInfo *mode)
 {
     uint32_t handles[4] = { k->zc_handle }, pitches[4] = { stride }, offsets[4] = { offset }, fb;
     if (drmModeAddFB2(k->fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) < 0) {
         LOG("zero-copy: drmModeAddFB2 %ux%u pitch %u offset %u: %s", w, h, stride, offset, strerror(errno)); return false;
     }
-    if (drmModeSetCrtc(k->fd, k->crtc_id, fb, 0, 0, &k->conn_id, 1, &k->mode) < 0) {
+    if (drmModeSetCrtc(k->fd, k->crtc_id, fb, 0, 0, &k->conn_id, 1, (drmModeModeInfoPtr)mode) < 0) {
         LOG("zero-copy: drmModeSetCrtc: %s", strerror(errno)); drmModeRmFB(k->fd, fb); return false;
     }
     if (k->zc_fb) drmModeRmFB(k->fd, k->zc_fb);
@@ -258,18 +259,18 @@ const char *kms_connector_status(kms_t *k)
     return buf[0] ? buf : "unknown";
 }
 
-/* copy the dirty part of the scanout into buffer b (with the centering offset) */
-static uint64_t copy_dirty(kms_t *k, dumb_t *b)
+/* copy the dirty part of the scanout into buffer b, placed at ox/oy in a mode of mw x mh */
+static uint64_t copy_dirty_at(kms_t *k, dumb_t *b, int ox, int oy, int mw, int mh)
 {
     if (!b->dirty.any || !k->spix) return 0;
     int x0 = MAX(b->dirty.x0, 0), y0 = MAX(b->dirty.y0, 0);
     int x1 = MIN(b->dirty.x1, (int)k->sw), y1 = MIN(b->dirty.y1, (int)k->sh);
     uint64_t bytes = 0;
     for (int y = y0; y < y1; y++) {
-        int dy = y + k->oy; if (dy < 0 || dy >= k->mode.vdisplay) continue;
-        int dx0 = x0 + k->ox, dx1 = x1 + k->ox;
+        int dy = y + oy; if (dy < 0 || dy >= mh) continue;
+        int dx0 = x0 + ox, dx1 = x1 + ox;
         if (dx0 < 0) { x0 -= dx0; dx0 = 0; }
-        if (dx1 > k->mode.hdisplay) dx1 = k->mode.hdisplay;
+        if (dx1 > mw) dx1 = mw;
         if (dx1 <= dx0) continue;
         size_t n = (size_t)(dx1 - dx0) * 4;
         memcpy(b->map + (size_t)dy * b->pitch + (size_t)dx0 * 4, k->spix + (size_t)y * k->sstride + (size_t)x0 * 4, n);
@@ -278,6 +279,8 @@ static uint64_t copy_dirty(kms_t *k, dumb_t *b)
     b->dirty.any = false;
     return bytes;
 }
+/* ... with the acknowledged geometry */
+static uint64_t copy_dirty(kms_t *k, dumb_t *b) { return copy_dirty_at(k, b, k->ox, k->oy, k->mode.hdisplay, k->mode.vdisplay); }
 
 static void do_flip(kms_t *k)
 {
@@ -407,11 +410,10 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     bool was_zc = k->zero_copy;                    /* zc_import may release the old import before it fails */
     /* zero-copy needs a mode of exactly the guest size and a sealable memfd */
     if (k->allow_zc && exact && memfd >= 0) {
-        drmModeModeInfo prev = k->mode;
-        k->mode = best;                            /* zc_setup_fb sets this mode */
-        if (zc_import(k, memfd, offset, (uint64_t)stride * h) && zc_setup_fb(k, w, h, stride, (uint32_t)(offset - k->zc_off))) {
+        if (zc_import(k, memfd, offset, (uint64_t)stride * h) &&
+            zc_setup_fb(k, w, h, stride, (uint32_t)(offset - k->zc_off), &best)) {
             if (!was_zc || remode || !was_on) k->crtc_epoch++;   /* a same-mode slot swap is not a new configuration */
-            k->ox = ox; k->oy = oy;
+            k->mode = best; k->ox = ox; k->oy = oy;            /* acknowledged */
             if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
             flip_abandon(k);
             for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
@@ -419,7 +421,6 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
             cursor_sync(k);
             return;
         }
-        k->mode = prev;
     }
     if (was_zc || k->zc_handle) {                  /* the copy path from here: no import stays behind */
         zc_release(k);
@@ -427,30 +428,25 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     }
     if (remode) {
         const char *why = NULL;
-        /* the candidate geometry is committed only with SetCrtc's acknowledgement; a refusal restores the last
-         * acknowledged one, so a later scanout without an exact mode never adopts a mode the CRTC refused */
-        drmModeModeInfo ack_mode = k->mode; int ack_ox = k->ox, ack_oy = k->oy;
+        /* the candidate geometry (best, ox, oy) stays local until SetCrtc acknowledges it: buffers of its size, the
+         * first frame placed with it; only then does the sink take it (a refusal leaves the acknowledged geometry) */
         if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
         flip_abandon(k);
         for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
         k->mode_set = false;                       /* until SetCrtc acknowledges the new buffers */
-        k->mode = best; k->ox = ox; k->oy = oy;    /* copy_dirty below places the frame with them */
         int r = 0;
         for (int i = 0; i < 2 && !why; i++) if (!dumb_create(k, &k->buf[i], best.hdisplay, best.vdisplay, &why)) r = -errno;
         if (!why) {
-            k->front = 0;
             k->scan_epoch++;
             rect_add(&k->buf[0].dirty, 0, 0, w, h);
-            copy_dirty(k, &k->buf[0]);
+            copy_dirty_at(k, &k->buf[0], ox, oy, best.hdisplay, best.vdisplay);
             k->buf[0].epoch = k->scan_epoch;
             r = drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &best);
             if (r < 0) why = "setcrtc";
         }
-        if (why) {
-            k->mode = ack_mode; k->ox = ack_ox; k->oy = ack_oy;
-            scanout_drop(k, why, drm_err(r));
-            return;
-        }
+        if (why) { scanout_drop(k, why, drm_err(r)); return; }
+        k->mode = best; k->ox = ox; k->oy = oy;    /* acknowledged */
+        k->front = 0;
         k->mode_set = true;
         k->crtc_epoch++;
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
