@@ -257,6 +257,13 @@ static void vt_log(vt_dev *d, int level, const char *fmt, ...)
 #define VT_HEVC10_DEFAULT 0
 #endif
 
+/* backend=sw (software decode on the host CPU, user decision 2026-12-02 for arm64 hosts with no
+ * usable hardware decoder): libavcodec slice threads when the plugin args do not say (`threads=`,
+ * 0 = libavcodec's choice, 1..VTPV_LAVC_MAX_THREADS). See vtpv_lavc_set_threads. */
+#ifndef VT_SW_THREADS_DEFAULT
+#define VT_SW_THREADS_DEFAULT 1
+#endif
+
 /* ---- guest memory via the DMA regions (called under d->m) ----------- */
 static void *vt_map(void *ctx, uint64_t iova, uint64_t len)
 {
@@ -1080,6 +1087,18 @@ static int vt_parse_identity_irq(vt_dev *d, const char *args)
     return 0;
 }
 
+/* The stream core's name in the "up" line. The software core says so: the x86 vt gate (warmgate) accepts
+ * only "stream decode (libavcodec)", i.e. a hardware stream core. */
+static const char *vt_lavc_name(const vt_dev *d)
+{
+#ifdef VTPV_HAVE_LAVC
+    if (d->lavc && vtpv_lavc_hw_type(d->lavc) == VTPV_LAVC_HW_NONE) return "stream decode (libavcodec, software)";
+#else
+    (void)d;
+#endif
+    return "stream decode (libavcodec)";
+}
+
 static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                     void **priv)
 {
@@ -1121,22 +1140,59 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
      * it keeps the DPB across frames (P/B pictures, HEVC). `backend=` selects:
      * auto (default: NVDEC first), nvdec, vaapi (stream core on that hardware),
      * nvdec-intra / vaapi-intra (the legacy one-frame-intra backends, kept for
-     * comparison). `gpu=<cuda ordinal>` selects the NVIDIA GPU. */
+     * comparison). `gpu=<cuda ordinal>` selects the NVIDIA GPU. `backend=sw` is the
+     * same stream core decoding on the host CPU (user decision 2026-12-02: arm64
+     * hosts with no usable hardware decoder); it is only ever chosen explicitly -
+     * auto never falls back from hardware to software. `threads=` (sw only): slice
+     * threads. */
     {
         char want[16] = "auto";
         const char *gpu = NULL, *q;
-        int try_nvdec, try_vaapi, legacy;
+        int try_nvdec, try_vaapi, legacy, sw;
         if (args && (q = strstr(args, "backend="))) {
             size_t n = strcspn(q + 8, ", ");
             if (n >= sizeof want) n = sizeof want - 1;
             memcpy(want, q + 8, n); want[n] = 0;
         }
         if (args && (q = strstr(args, "gpu=")))     gpu = q + 4;
+        sw        = !strcmp(want, "sw");
         legacy    = strstr(want, "-intra") != NULL;
-        try_nvdec = strncmp(want, "vaapi", 5) != 0; /* auto or nvdec */
-        try_vaapi = strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
+        try_nvdec = !sw && strncmp(want, "vaapi", 5) != 0; /* auto or nvdec */
+        try_vaapi = !sw && strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
+        {
+            /* threads= is a software-core setting: refused with any other backend, and out of
+             * range, rather than ignored */
+            char tv[16];
+            int th = VT_SW_THREADS_DEFAULT;
+            if (vt_arg(args, "threads", tv, sizeof tv)) {
+                char *e = NULL;
+                long l = strtol(tv, &e, 10);
+                if (!sw || !*tv || *e || l < 0 || l > VTPV_LAVC_MAX_THREADS) {
+                    vt_log(d, 1, "bad threads=%s in the plugin args (backend=sw only, 0..%d)", tv,
+                           VTPV_LAVC_MAX_THREADS);
+                    pthread_mutex_destroy(&d->m);
+                    free(d);
+                    return -EINVAL;
+                }
+                th = (int)l;
+            }
 #ifdef VTPV_HAVE_LAVC
-        if (!legacy) {
+            if (sw) {
+                rc = vtpv_lavc_open(VTPV_LAVC_HW_NONE, NULL, &d->lavc, err, sizeof(err));
+                if (rc != 0 || vtpv_lavc_set_threads(d->lavc, th) < 0) {
+                    vt_log(d, 1, "stream core: software decode unavailable: %s; the device will advertise no codecs", err);
+                    VT_LAVC_CLOSE(d);
+                } else {
+                    vt_log(d, 2, "stream core: software decode on the host CPU (backend=sw, slice threads %d%s)",
+                           th, th == 0 ? " = libavcodec's choice" : "");
+                }
+            }
+#else
+            if (sw) vt_log(d, 1, "backend=sw needs libavcodec, and this build has none: the device will advertise no codecs");
+#endif
+        }
+#ifdef VTPV_HAVE_LAVC
+        if (!legacy && !sw) {
             if (try_nvdec) {
                 char ord[16] = "0";
                 if (gpu) { size_t n = strcspn(gpu, ", "); if (n >= sizeof ord) n = sizeof ord - 1; memcpy(ord, gpu, n); ord[n] = 0; }
@@ -1147,6 +1203,8 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                 rc = vtpv_lavc_open(VTPV_LAVC_HW_VAAPI, node, &d->lavc, err, sizeof(err));
                 if (rc != 0) { vt_log(d, 1, "stream core: VA-API unavailable on %s: %s", node, err); d->lavc = NULL; }
             }
+        }
+        if (!legacy) {
             if (d->lavc) {
                 /* `hevc10=0|1` (D-GVA-P010): HEVC Main 10 into 'x420'/'xf20' pools where the
                  * device decodes it. Default VT_HEVC10_DEFAULT; 0 refuses Main 10 at dsta
@@ -1296,7 +1354,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     vt_log(d, 2, "apple-videotoolbox %04x:%04x up (%u virtqueues, irq=%s, %s)",
            d->pci_vendor, d->pci_device, VT_QUEUES,
            d->irq_mode == PVG_IRQ_MODE_INTX ? "intx" : d->irq_mode == PVG_IRQ_MODE_AUTO ? "auto" : "msix",
-           d->lavc ? "stream decode (libavcodec)" : d->nvdec ? "NVDEC intra decode"
+           d->lavc ? vt_lavc_name(d) : d->nvdec ? "NVDEC intra decode"
                     : d->va ? "VA-API intra decode" : d->be ? "stub decode" : "no backend");
     return 0;
 

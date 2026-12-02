@@ -6,7 +6,8 @@
  * surface; the landed planes' packed cropped NV12 MD5 must equal the software
  * oracle's MD5 for that DECODE index (md5.txt), each unit exactly one picture.
  *
- *   test-lavc-payload vaapi|cuda|none DEVICE PAYLOAD_DIR...   (none: the software core, DEVICE ignored)
+ *   test-lavc-payload vaapi|cuda|none DEVICE PAYLOAD_DIR...   (none: the software core, DEVICE ignored;
+ *     the plugin's backend=sw; PAYLOAD_THREADS=n sets its slice threads, threads=n)
  *     DEVICE: render node (vaapi) or CUDA ordinal (cuda), e.g. /dev/dri/renderD128 or 0
  *     PAYLOAD_DIR: codec.txt ("avc1|hvc1 W H N"), record.bin (avcC/hvcC),
  *                  samples.bin (4-byte big-endian length + length-prefixed NAL
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <libavutil/log.h>
 #include <libavutil/md5.h>
@@ -74,6 +76,7 @@ static int run_payload(vtpv_lavc *hw, const char *bk, const char *dir)
 {
     char p[1024], codec[8] = "", exp[MAXU][33];
     int W, H, N, i, ok = 0, emitted = 0, zero = 0, rc, bits = 8, nf;
+    double dec_ms = 0;
     size_t rl = 0, sl = 0, off = 0;
     uint8_t *rec, *smp;
     FILE *f;
@@ -125,7 +128,11 @@ static int run_payload(vtpv_lavc *hw, const char *bk, const char *dir)
         vtpv_lavc_frame fr;
         off += 4;
         if (len > sl - off) break;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         rc = vtpv_lavc_decode(d, smp + off, len, &fr);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        dec_ms += (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
         off += len;
         if (rc != VTPV_OK) { printf("  unit %d: decode rc %d\n", i, rc); continue; }
         emitted++;
@@ -162,8 +169,9 @@ static int run_payload(vtpv_lavc *hw, const char *bk, const char *dir)
         else if (i < 4 || getenv("PAYLOAD_VERBOSE")) printf("  unit %d: md5 %s != oracle %s%s\n", i, hex, exp[i], nz ? "" : " (all-zero luma)");
     }
     vtpv_lavc_close_decoder(d);
-    printf("RESULT: backend=%s payload=%s codec=%s %dx%d bits=%d frames_ok=%d/%d emitted=%d/%d all_zero_luma=%d\n",
-           bk, dir, codec, W, H, bits, ok, N, emitted, N, zero);
+    printf("RESULT: backend=%s payload=%s codec=%s %dx%d bits=%d frames_ok=%d/%d emitted=%d/%d all_zero_luma=%d "
+           "decode_ms_per_unit=%.2f\n",
+           bk, dir, codec, W, H, bits, ok, N, emitted, N, zero, N > 0 ? dec_ms / N : 0.0);
     free(pg); free(perm); free(g_ram); free(ptrs); free(runv); free(row); free(rec); free(smp);
     g_ram = NULL;
     return (N > 0 && ok == N && emitted == N) ? 0 : 1;
@@ -181,6 +189,12 @@ int main(int argc, char **argv)
     if (vtpv_lavc_open(sw ? VTPV_LAVC_HW_NONE : cuda ? VTPV_LAVC_HW_CUDA : VTPV_LAVC_HW_VAAPI, sw ? NULL : argv[2], &hw, err, sizeof(err)) != VTPV_OK) {
         printf("SKIP: %s backend unavailable: %s\n", argv[1], err);
         return 77;
+    }
+    /* PAYLOAD_THREADS=n: the software core's slice threads (the plugin's backend=sw,threads=n) */
+    if (sw && getenv("PAYLOAD_THREADS")) {
+        int th = vtpv_lavc_set_threads(hw, atoi(getenv("PAYLOAD_THREADS")));
+        if (th < 0) { printf("FAIL: PAYLOAD_THREADS=%s refused (%d)\n", getenv("PAYLOAD_THREADS"), th); vtpv_lavc_close(hw); return 1; }
+        printf("  software core: slice threads %d\n", th);
     }
     for (i = 3; i < argc; i++) fails += run_payload(hw, argv[1], argv[i]);
     vtpv_lavc_close(hw);

@@ -38,7 +38,7 @@
 /* VT-DECODE-WORKER: VT_TEST_WORKER=1 runs every stream through the decode worker (the device default since
  * the fix): decode + landing on the worker thread under the single-entry backend lock, every engine call
  * under a mutex standing for the device lock. VT_TEST_HW=cuda opens the stream core on CUDA (argv[1] = the
- * CUDA device ordinal) instead of VA-API. */
+ * CUDA device ordinal) instead of VA-API; VT_TEST_HW=sw the software core (backend=sw, VT_TEST_THREADS=n). */
 static int g_use_worker;
 static pthread_mutex_t g_tm = PTHREAD_MUTEX_INITIALIZER;
 static vt_worker g_wk;
@@ -387,12 +387,21 @@ int main(int argc, char **argv)
 
     av_log_set_level(AV_LOG_QUIET);
     g_use_worker = getenv("VT_TEST_WORKER") && getenv("VT_TEST_WORKER")[0] == '1';
-    const int hw = (getenv("VT_TEST_HW") && !strcmp(getenv("VT_TEST_HW"), "cuda")) ? VTPV_LAVC_HW_CUDA : VTPV_LAVC_HW_VAAPI;
+    /* VT_TEST_HW=sw: the software stream core (the plugin's backend=sw; VT_TEST_THREADS=n its slice threads) */
+    const char *hwn = getenv("VT_TEST_HW");
+    const int hw = (hwn && !strcmp(hwn, "cuda")) ? VTPV_LAVC_HW_CUDA
+                 : (hwn && !strcmp(hwn, "sw")) ? VTPV_LAVC_HW_NONE : VTPV_LAVC_HW_VAAPI;
     if (hw == VTPV_LAVC_HW_CUDA && argc <= 1) node = "0";
-    printf("  configuration: %s, %s\n", g_use_worker ? "WORKER" : "SYNC", hw == VTPV_LAVC_HW_CUDA ? "CUDA" : "VA-API");
-    if (vtpv_lavc_open(hw, node, &g_lavc, err, sizeof err) != VTPV_OK) {
+    printf("  configuration: %s, %s\n", g_use_worker ? "WORKER" : "SYNC",
+           hw == VTPV_LAVC_HW_CUDA ? "CUDA" : hw == VTPV_LAVC_HW_NONE ? "software" : "VA-API");
+    if (vtpv_lavc_open(hw, hw == VTPV_LAVC_HW_NONE ? NULL : node, &g_lavc, err, sizeof err) != VTPV_OK) {
         printf("SKIP: %s\n", err);
         return 77;
+    }
+    if (hw == VTPV_LAVC_HW_NONE && getenv("VT_TEST_THREADS")) {
+        int th = vtpv_lavc_set_threads(g_lavc, atoi(getenv("VT_TEST_THREADS")));
+        CHECK(th >= 0, "VT_TEST_THREADS=%s accepted (%d)", getenv("VT_TEST_THREADS"), th);
+        printf("  software core: slice threads %d\n", th);
     }
 
     /* ENG-REPLAY-01: the guest's own bytes */

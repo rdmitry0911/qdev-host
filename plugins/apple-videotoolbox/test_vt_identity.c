@@ -44,15 +44,28 @@ static int host_trigger(void *host, uint32_t sub)
 }
 static void host_frame(void *host, const qdp_frame_info *f) { (void)host; (void)f; }
 static void host_cursor(void *host) { (void)host; }
+/* every log line of the current case (levels <= 2), for the backend-selection checks */
+static char g_log[16384];
+static size_t g_log_len;
 static void host_log(void *host, int level, const char *fmt, ...)
 {
     va_list ap;
     (void)host;
-    if (!getenv("VT_TEST_LOG") || level > 2) return;
+    if (level > 2) return;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    if (g_log_len < sizeof g_log - 1) {
+        int n = vsnprintf(g_log + g_log_len, sizeof g_log - g_log_len, fmt, ap);
+        if (n > 0) g_log_len += (size_t)n < sizeof g_log - g_log_len ? (size_t)n : sizeof g_log - 1 - g_log_len;
+        if (g_log_len < sizeof g_log - 1) g_log[g_log_len++] = '\n';
+        g_log[g_log_len] = 0;
+    }
     va_end(ap);
+    if (getenv("VT_TEST_LOG")) {
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+        va_end(ap);
+    }
 }
 static const qdp_host_ops host_ops = { .size = sizeof(qdp_host_ops), .host = NULL, .irq_trigger = host_trigger,
                                        .frame_ready = host_frame, .cursor_changed = host_cursor, .log = host_log };
@@ -91,6 +104,8 @@ static int run_case(const qdp_device_ops *ops, const char *dir, const char *args
 
     snprintf(path, sizeof(path), "%s/vt-id-%d.sock", dir, n++);
     unlink(path);
+    g_log_len = 0;
+    g_log[0] = 0;
     *s = (Srv){ .ops = ops, .path = path, .args = args };
     pthread_mutex_init(&s->m, NULL);
     pthread_cond_init(&s->c, NULL);
@@ -166,6 +181,54 @@ int main(int argc, char **argv)
     check(set_irqs(VFIO_PCI_MSIX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, efd) < 0,
           "irq=intx: the client cannot set MSI-X eventfds");
     end_case(&s);
+
+    /* VT-SW-SELECT-01 (user decision 2026-12-02, apple-virgl analysis/20261202-PLAN-VIDEO-ARM64.md): backend=sw is the
+     * libavcodec stream core on the host CPU, chosen only explicitly; a hardware backend that is unavailable never
+     * falls back to it. threads= belongs to backend=sw only. No GPU is touched by any of these cases. */
+    {
+        const char *swbase = "render_node=/nonexistent/renderD999,worker=0,vendor-id=0x106b,device-id=0x1a03,irq=auto";
+        snprintf(args, sizeof(args), "%s,backend=sw", swbase);
+        if (run_case(ops, dir, args, cfg, &s) < 0) {
+            check(false, "backend=sw: setup (rc %d)", s.rc);
+        } else if (strstr(g_log, "this build has none")) {
+            printf("SKIP: backend=sw checks (plugin built without libavcodec)\n");
+            end_case(&s);
+        } else {
+            check(strstr(g_log, "stream decode (libavcodec, software)") != NULL &&
+                  strstr(g_log, "software decode on the host CPU (backend=sw, slice threads 1)") != NULL &&
+                  !strstr(g_log, "VA-API") && !strstr(g_log, "CUDA"),
+                  "backend=sw: the software stream core, 1 slice thread by default, no hardware backend tried");
+            check((cfg[0] | cfg[1] << 8) == 0x106b && (cfg[2] | cfg[3] << 8) == 0x1a03,
+                  "backend=sw: the arm64 identity 106b:1a03 is unchanged");
+            end_case(&s);
+            snprintf(args, sizeof(args), "%s,backend=sw,threads=0", swbase);
+            if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=sw,threads=0: setup (rc %d)", s.rc);
+            else {
+                check(strstr(g_log, "slice threads 0 = libavcodec's choice") != NULL, "backend=sw,threads=0: libavcodec's choice");
+                end_case(&s);
+            }
+            snprintf(args, sizeof(args), "%s,backend=sw,threads=6", swbase);
+            if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=sw,threads=6: setup (rc %d)", s.rc);
+            else {
+                check(strstr(g_log, "slice threads 6)") != NULL, "backend=sw,threads=6: 6 slice threads");
+                end_case(&s);
+            }
+        }
+        /* an unavailable hardware backend stays without codecs: never the software core */
+        snprintf(args, sizeof(args), "%s", nogpu);
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=vaapi without a render node: setup (rc %d)", s.rc);
+        else {
+            check(!strstr(g_log, "software") && strstr(g_log, "no backend") != NULL,
+                  "backend=vaapi without a render node: no backend, no software fallback");
+            end_case(&s);
+        }
+        snprintf(args, sizeof(args), "%s,threads=2", nogpu);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "threads=2 with backend=vaapi: setup refused (sw only)");
+        snprintf(args, sizeof(args), "%s,backend=sw,threads=65", swbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=65: setup refused (0..64)");
+        snprintf(args, sizeof(args), "%s,backend=sw,threads=x", swbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=x: setup refused");
+    }
 
     /* bad args refuse setup */
     snprintf(args, sizeof(args), "%s,irq=msi-x", nogpu);

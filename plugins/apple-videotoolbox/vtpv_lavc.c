@@ -64,6 +64,7 @@ struct vtpv_lavc {
                                     * read mapping */
     int                hevc10;   /* the device decodes HEVC Main 10           */
     int                hevc10_off; /* the integrator refused Main 10 (plugin hevc10=0) */
+    int                sw_threads; /* software core: libavcodec slice threads (1 = none, 0 = auto) */
     uint32_t           next_id;  /* backend-local surface ids                */
     vtpv_lavc_dec     *decs;     /* open decoders (surface id lookup)        */
 };
@@ -125,7 +126,8 @@ int vtpv_lavc_open(vtpv_lavc_hw hw, const char *device, vtpv_lavc **out,
     v->hw = hw;
     v->hw_fmt = AV_PIX_FMT_NONE;
     v->next_id = 1;
-    v->hevc10 = 1;  /* software oracle; CUDA: NVDEC decodes HEVC Main 10 since Pascal */
+    v->hevc10 = 1;  /* software core; CUDA: NVDEC decodes HEVC Main 10 since Pascal */
+    v->sw_threads = 1;
     if (hw == VTPV_LAVC_HW_NONE) { *out = v; return VTPV_OK; }
 
     if (hw == VTPV_LAVC_HW_VAAPI) { type = AV_HWDEVICE_TYPE_VAAPI; v->hw_fmt = AV_PIX_FMT_VAAPI; }
@@ -245,7 +247,7 @@ int vtpv_lavc_query_caps(vtpv_lavc *v, vtpv_caps *out, size_t out_cap)
          * success; keep H.264 at 4096x4080 (driver quirk, plan R-3). */
         if (h264 > 4080 && w264 >= 4096) h264 = 4080;
     } else {
-        /* CUDA/NVDEC (Turing and newer) and the software oracle. */
+        /* CUDA/NVDEC (Turing and newer) and the software core (backend=sw). */
         has264 = has265 = 1;
     }
 
@@ -407,7 +409,17 @@ int vtpv_lavc_open_decoder(vtpv_lavc *v, uint32_t codec, uint32_t width,
     d->ctx->opaque = d;
     d->ctx->width = (int)width;
     d->ctx->height = (int)height;
-    d->ctx->thread_count = 1;      /* keep unit <-> picture capture exact   */
+    if (v->hw == VTPV_LAVC_HW_NONE) {
+        /* software (backend=sw): slice threads only. libavcodec decodes the whole unit
+         * inside avcodec_send_packet (slices / WPP rows / tiles spread over the threads)
+         * and allocates the unit's picture on this thread, so capture_get_buffer2 still
+         * sees exactly the unit's allocations; frame threads would decode the unit on
+         * another thread after the call returns. */
+        d->ctx->thread_type = FF_THREAD_SLICE;
+        d->ctx->thread_count = v->sw_threads;
+    } else {
+        d->ctx->thread_count = 1;  /* keep unit <-> picture capture exact   */
+    }
     d->ctx->get_buffer2 = capture_get_buffer2;
     d->ctx->extra_hw_frames = MAX_UNIT_ALLOCS;
     d->ctx->extradata = av_mallocz(extradata_len + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -471,8 +483,8 @@ fail:
     return VTPV_ERR_BACKEND;
 }
 
-/* Software path (tests/oracle): planar YUV 4:2:0 -> NV12 / P010 in d->conv,
- * cropped to w x h. */
+/* Software path (backend=sw, and the tests' oracle): planar YUV 4:2:0 -> NV12 /
+ * P010 in d->conv, cropped to w x h. */
 static int sw_to_biplanar(vtpv_lavc_dec *d, const AVFrame *f, uint32_t w, uint32_t h,
                           vtpv_lavc_frame *out)
 {
@@ -765,6 +777,14 @@ int vtpv_lavc_coded_size(const vtpv_lavc_dec *d, uint32_t *cw, uint32_t *ch)
     if (cw) *cw = d->coded_w;
     if (ch) *ch = d->coded_h;
     return 0;
+}
+
+int vtpv_lavc_set_threads(vtpv_lavc *v, int n)
+{
+    if (!v || n < 0 || n > VTPV_LAVC_MAX_THREADS) return VTPV_ERR_MALFORMED;
+    if (v->hw != VTPV_LAVC_HW_NONE) return VTPV_ERR_UNSUPPORTED;
+    v->sw_threads = n;
+    return n;
 }
 
 int vtpv_lavc_set_hevc10(vtpv_lavc *v, int on)

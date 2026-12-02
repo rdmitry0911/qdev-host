@@ -19,9 +19,15 @@
  * during the unit, else the post-processed reference of the decoder's picture
  * (vtpv_lavc.c; bundled libavcodec only, vtpv_lavc_cuda_lib_ok).
  *
- * Hardware is mandatory in production: get_format refuses software formats,
- * so a stream the GPU cannot decode fails instead of silently using host CPU.
- * VTPV_LAVC_HW_NONE (software) exists for tests/oracles only.
+ * On a hardware device get_format refuses software formats, so a stream the GPU
+ * cannot decode fails instead of silently using host CPU; the device never falls
+ * back from hardware to software. VTPV_LAVC_HW_NONE (software decode on the host
+ * CPU) is the tests' oracle and, since the user decision of 2026-12-02 (arm64
+ * hosts with no usable hardware decoder: Adreno/Turnip), a production backend
+ * that the integrator selects explicitly (plugin arg backend=sw). It emits the
+ * same decode-order pictures in the same pool formats; it decodes with slice
+ * threads only (vtpv_lavc_set_threads), which keeps the unit <-> picture capture
+ * exact (plan apple-virgl analysis/20261202-PLAN-VIDEO-ARM64.md).
  *
  * Plan: apple-virgl analysis/20261121-APPLEGVA-RESUME-PLAN.md, unit U1.
  * Written from the public libavcodec/libavutil API; reims code not used.
@@ -104,6 +110,16 @@ int vtpv_lavc_coded_size(const vtpv_lavc_dec *d, uint32_t *cw, uint32_t *ch);
  * not decode it. Applies to decoders opened afterwards. Returns the effective
  * state (1 = Main 10 opens). */
 int  vtpv_lavc_set_hevc10(vtpv_lavc *v, int on);
+/* Software core only (VTPV_LAVC_HW_NONE): libavcodec slice threads for decoders
+ * opened afterwards. n = 1 decodes on the calling thread (the default), 0 lets
+ * libavcodec pick (CPU count), 2..VTPV_LAVC_MAX_THREADS that many. Slice threads
+ * run inside the unit's avcodec_send_packet and the picture is allocated on the
+ * calling thread, so the decode-order capture stays exact; frame threads (which
+ * would decode units on other threads, after the call returns) are never used.
+ * Returns the stored count, or VTPV_ERR_MALFORMED (n out of range) /
+ * VTPV_ERR_UNSUPPORTED (a hardware core: it decodes with one thread). */
+#define VTPV_LAVC_MAX_THREADS 64
+int  vtpv_lavc_set_threads(vtpv_lavc *v, int n);
 void vtpv_lavc_close_decoder(vtpv_lavc_dec *d);
 
 /* Copy a frame's cropped planes into destination planes (row by row): luma
