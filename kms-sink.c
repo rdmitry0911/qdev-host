@@ -427,20 +427,30 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     }
     if (remode) {
         const char *why = NULL;
+        /* the candidate geometry is committed only with SetCrtc's acknowledgement; a refusal restores the last
+         * acknowledged one, so a later scanout without an exact mode never adopts a mode the CRTC refused */
+        drmModeModeInfo ack_mode = k->mode; int ack_ox = k->ox, ack_oy = k->oy;
         if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
         flip_abandon(k);
         for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
         k->mode_set = false;                       /* until SetCrtc acknowledges the new buffers */
-        k->mode = best; k->ox = ox; k->oy = oy;
-        for (int i = 0; i < 2; i++)
-            if (!dumb_create(k, &k->buf[i], k->mode.hdisplay, k->mode.vdisplay, &why)) { scanout_drop(k, why, errno); return; }
-        k->front = 0;
-        k->scan_epoch++;
-        rect_add(&k->buf[0].dirty, 0, 0, w, h);
-        copy_dirty(k, &k->buf[0]);
-        k->buf[0].epoch = k->scan_epoch;
-        int r = drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &k->mode);
-        if (r < 0) { scanout_drop(k, "setcrtc", drm_err(r)); return; }
+        k->mode = best; k->ox = ox; k->oy = oy;    /* copy_dirty below places the frame with them */
+        int r = 0;
+        for (int i = 0; i < 2 && !why; i++) if (!dumb_create(k, &k->buf[i], best.hdisplay, best.vdisplay, &why)) r = -errno;
+        if (!why) {
+            k->front = 0;
+            k->scan_epoch++;
+            rect_add(&k->buf[0].dirty, 0, 0, w, h);
+            copy_dirty(k, &k->buf[0]);
+            k->buf[0].epoch = k->scan_epoch;
+            r = drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &best);
+            if (r < 0) why = "setcrtc";
+        }
+        if (why) {
+            k->mode = ack_mode; k->ox = ack_ox; k->oy = ack_oy;
+            scanout_drop(k, why, drm_err(r));
+            return;
+        }
         k->mode_set = true;
         k->crtc_epoch++;
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
