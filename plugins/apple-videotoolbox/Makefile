@@ -226,7 +226,8 @@ ifeq ($(HAVE_VA),1)
 	 elif [ $$rc != 0 ]; then exit $$rc; fi
 	@echo "== plugin ABI smoke =="; $(BUILD)/test-plugin $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory $(BUILD)/test-vt-identity
-	@echo "== PCI identity + irq modes (106b:1a03 for arm64, INTx) =="; $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
+	@echo "== PCI identity + irq modes (106b:1a03 for arm64, INTx) =="; \
+	 VT_TEST_EXPECT_LAVC=$(if $(filter 1,$(HAVE_LAVC)),1,0) $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory test-vt-identity-nolavc
 ifeq ($(HAVE_LAVC),1)
 	@$(MAKE) --no-print-directory $(BUILD)/test-lavc $(BUILD)/test-aw-replay-lavc $(BUILD)/test-lavc-land \
