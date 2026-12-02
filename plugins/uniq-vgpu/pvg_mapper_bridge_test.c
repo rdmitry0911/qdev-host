@@ -137,6 +137,48 @@ static int test_version(void) {
     return 0;
 }
 
+/* VT-ARM64-BRIDGE-PAGESIZE-01: the region's page_size is the size of the pages in gpa_pages. The
+ * writer (uniq-vgpu) creates the region at 4096 before it knows the guest; the mapper publishes
+ * guest pages (QMetal MAPPER-01: pub.page_size = the guest page size, 16 KiB for an arm64 guest).
+ * The stand case (laptop VM 102, 2026-12-02): a 1920x1080 '420v' surface of 3114784 B in 191
+ * scattered 16 KiB pages; the reader saw page_size 4096 (191 x 4096 = 782336 B) and dropped every
+ * lent surface ("191 scattered pages cover less than the 3114784 B surface"). After the publish the
+ * reader must see 16384, so the pages cover the surface; an x86 publish (4096) or one that does
+ * not state its page size (0) leaves 4096. */
+static int test_guest_page_size(void) {
+    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    if (!b) return 1;
+    pvg_mapper_bridge_init(b, 4096);                     /* as uniq-vgpu's pvg_bridge_get */
+    enum { N = 191 };
+    uint64_t pages[N];
+    for (uint32_t i = 0; i < N; i++) pages[i] = 0x80000000ull + (uint64_t)((i * 37u) % N) * 16384u;
+    pvg_bridge_publish_info info;
+    memset(&info, 0, sizeof info);
+    info.pixel_format = 0x34323076; /* '420v' */
+    info.width = 1920; info.height = 1080; info.plane_count = 2;
+    info.alloc_size = 3114784;
+    info.planes[0].offset = 0;       info.planes[0].bytes_per_row = 1920; info.planes[0].size = 1920u * 1080u;
+    info.planes[1].offset = 2073600; info.planes[1].bytes_per_row = 1920; info.planes[1].size = 1920u * 540u;
+    info.page_count = N; info.gpa_pages = pages; info.page_size = 16384;
+    CHECK(pvg_mapper_bridge_publish(b, 20, &info) == 0);
+    pvg_bridge_resolved *r = malloc(sizeof *r);
+    if (!r) { free(b); return 1; }
+    CHECK(pvg_mapper_bridge_lookup(b, 20, r) == 0);
+    CHECK(r->page_count == N && r->contiguous == 0);
+    CHECK(b->page_size == 16384);                         /* what apple-videotoolbox reads */
+    CHECK((uint64_t)r->page_count * b->page_size >= r->alloc_size);
+    /* a publish that does not state its page size keeps the region's */
+    info.page_size = 0;
+    CHECK(pvg_mapper_bridge_publish(b, 21, &info) == 0 && b->page_size == 16384);
+    /* x86: 4 KiB guest pages keep 4096 */
+    pvg_mapper_bridge_init(b, 4096);
+    info.page_size = 4096; info.page_count = 1; info.alloc_size = 4096;
+    CHECK(pvg_mapper_bridge_publish(b, 22, &info) == 0 && b->page_size == 4096);
+    free(r); free(b);
+    printf("ok  arm64 16 KiB guest pages: the region states 16384 after the publish (191 pages cover 3114784 B)\n");
+    return 0;
+}
+
 int main(void) {
     pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
     if (!b) return 2;
@@ -147,6 +189,7 @@ int main(void) {
     rc |= test_misses_and_limits(b);
     rc |= test_4k_p010(b);
     rc |= test_version();
+    rc |= test_guest_page_size();
     free(b);
     if (rc == 0) printf("ALL BRIDGE TESTS PASSED\n");
     return rc;

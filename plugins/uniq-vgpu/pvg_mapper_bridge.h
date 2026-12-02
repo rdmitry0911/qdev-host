@@ -150,6 +150,16 @@ static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mappi
     if (idx < 0) return -1;
     pvg_bridge_slot *s = &b->slots[idx];
 
+    /* VT-ARM64-BRIDGE-PAGESIZE-01: the region's page_size is the size of the pages in gpa_pages,
+     * which readers use for every slot (apple-videotoolbox's coverage check and landing). The
+     * writer creates the region before it knows the guest; a publish that states its page size
+     * (QMetal MAPPER-01: the guest page size, 16 KiB for an arm64 guest) sets it, ahead of the
+     * slot's generation release below. One guest, one page size: a region's slots never mix. */
+    if (info->page_size && info->page_size != b->page_size) {
+        b->page_size = info->page_size;
+        PVG_THREAD_FENCE();
+    }
+
     uint64_t g = PVG_ATOMIC_LOAD(&s->generation);
     PVG_ATOMIC_STORE(&s->generation, g | 1ull); /* odd: write in progress */
     PVG_THREAD_FENCE();
