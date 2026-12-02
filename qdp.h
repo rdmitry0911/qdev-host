@@ -85,7 +85,12 @@ typedef struct qdp_frame_info {
  * valid until the next get_cursor() call; serial changes when the image
  * changes, so the host can skip unchanged images. x, y: position of the
  * image's top-left corner in scanout pixels, i.e. the pointer position minus
- * the hotspot (the host reports x + hot_x, y + hot_y as the pointer). */
+ * the hotspot (the host reports x + hot_x, y + hot_y as the pointer).
+ * A new serial with pixels == NULL (or with a size the host does not take;
+ * qdev-host drops images above 1024x1024) means the cursor has no image: the
+ * host presents nothing - a KMS cursor plane is cleared and a software cursor
+ * composites nothing - until a later serial brings pixels.  visible, x and y
+ * keep their meaning and apply to that next image (KMS-CURSOR R7, C7). */
 typedef struct qdp_cursor {
     bool            visible;
     int32_t         x, y;
