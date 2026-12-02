@@ -1231,6 +1231,10 @@ static void cursor_update(void)
     bool changed = define || c.visible != cur.visible || c.x != cur.x || c.y != cur.y;
     cur.visible = c.visible; cur.x = c.x; cur.y = c.y; cur.have = true;
     if (!changed) return;
+    /* the monitor (--kms): the CRTC's hardware cursor plane */
+    if (kms)
+        kms_cursor(kms, define && cur.img ? g_bytes_get_data(cur.img, NULL) : NULL, cur.w, cur.h, cur.hot_x, cur.hot_y,
+                   define, cur.visible, cur.x, cur.y);
     for (guint i = 0; i < listeners->len; i++) listener_send_cursor(g_ptr_array_index(listeners, i), define);
     hstat.cursor_sent++;
 }

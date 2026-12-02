@@ -49,9 +49,13 @@ struct kms {
     uint32_t sw, sh, sstride; int ox, oy;
     const uint8_t *spix;
     guint ev_watch;
+    /* hardware cursor: two buffers of the driver's cursor size, alternated per image */
+    struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on, failed; uint64_t sets, moves; } cursor;
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
 };
+
+static void cursor_apply(kms_t *k, bool image);
 
 static void zc_release(kms_t *k)
 {
@@ -292,6 +296,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
 {
     k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
     if (!enabled) {
+        if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
         if (k->zero_copy) { drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL); k->zero_copy = false; k->mode_set = false; }
         else if (k->mode_set) { memset(k->buf[k->front].map, 0, k->buf[k->front].size); k->buf[1 - k->front].dirty.any = false; }
         LOG("scanout off, screen blanked");
@@ -316,6 +321,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
         for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
         k->flip_pending = false;
+        k->cursor.on = false; cursor_apply(k, true);
         return;
     }
     if (k->zero_copy) { zc_release(k); k->mode_set = false; remode = true; }
@@ -331,11 +337,75 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
         LOG("mode %ux%u@%u on %s (%s), guest %ux%u at +%d+%d", k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh,
             k->conn_name, exact ? "exact" : "centered in preferred", w, h, k->ox, k->oy);
+        k->cursor.on = false; cursor_apply(k, true);
     } else {
         memset(k->buf[0].map, 0, k->buf[0].size); memset(k->buf[1].map, 0, k->buf[1].size);
     }
     rect_add(&k->buf[1 - k->front].dirty, 0, 0, w, h);
     if (!k->flip_pending) { k->st.t_first_damage = now_s(); do_flip(k); }
+}
+
+/* the cursor buffer in the driver's cursor size (DRM_CAP_CURSOR_WIDTH/HEIGHT;
+ * the legacy cursor ioctls want the whole buffer, the image in its top-left) */
+static bool cursor_bo(kms_t *k, dumb_t *b)
+{
+    if (b->map) return true;
+    uint64_t off;
+    if (drmModeCreateDumbBuffer(k->fd, k->cursor.cw, k->cursor.ch, 32, 0, &b->handle, &b->pitch, &b->size) < 0) {
+        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno)); return false;
+    }
+    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("cursor: map: %s", strerror(errno)); return false; }
+    b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
+    if (b->map == MAP_FAILED) { LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; return false; }
+    return true;
+}
+
+static void cursor_apply(kms_t *k, bool image)
+{
+    if (!k->mode_set || k->cursor.failed) return;
+    if (!k->cursor.visible || !k->cursor.have || !k->enabled) {
+        if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
+        return;
+    }
+    if (image || !k->cursor.on) {
+        dumb_t *b = &k->cursor.bo[k->cursor.cur];
+        if (drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
+                              (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y) < 0) {
+            LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s)",
+                k->cursor.cw, k->cursor.ch, strerror(errno), k->conn_name);
+            k->cursor.failed = true;
+            return;
+        }
+        k->cursor.on = true; k->cursor.sets++;
+    }
+    drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
+    k->cursor.moves++;
+}
+
+void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y,
+                bool define, bool visible, int32_t x, int32_t y)
+{
+    if (!k || k->cursor.failed) return;
+    if (!k->cursor.cw) {
+        uint64_t cw = 64, ch = 64;
+        drmGetCap(k->fd, DRM_CAP_CURSOR_WIDTH, &cw);
+        drmGetCap(k->fd, DRM_CAP_CURSOR_HEIGHT, &ch);
+        k->cursor.cw = (uint32_t)cw; k->cursor.ch = (uint32_t)ch;
+        LOG("cursor: hardware plane %ux%u on %s", k->cursor.cw, k->cursor.ch, k->conn_name);
+    }
+    if (define && argb && w && h) {
+        int next = 1 - k->cursor.cur;               /* the shown buffer stays untouched until the switch */
+        dumb_t *b = &k->cursor.bo[next];
+        if (!cursor_bo(k, b)) { k->cursor.failed = true; return; }
+        memset(b->map, 0, b->size);
+        uint32_t cw = MIN(w, k->cursor.cw), ch = MIN(h, k->cursor.ch);
+        for (uint32_t r = 0; r < ch; r++) memcpy(b->map + (size_t)r * b->pitch, argb + (size_t)r * w, (size_t)cw * 4);
+        if (w > k->cursor.cw || h > k->cursor.ch) LOG("cursor: image %ux%u clipped to the %ux%u plane", w, h, k->cursor.cw, k->cursor.ch);
+        k->cursor.cur = next; k->cursor.w = w; k->cursor.h = h; k->cursor.hot_x = hot_x; k->cursor.hot_y = hot_y;
+        k->cursor.have = true;
+    }
+    k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
+    cursor_apply(k, define && argb);
 }
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
@@ -355,6 +425,9 @@ void kms_stats(kms_t *k, FILE *out, bool reset)
             k->conn_name, k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh, k->zero_copy ? " zero-copy" : "", (unsigned long long)k->st.flips,
             dt > 0 ? k->st.flips / dt : 0.0, k->st.flips ? k->st.lat_sum / k->st.flips * 1e3 : 0.0, k->st.lat_max * 1e3,
             k->st.flips ? k->st.copy_sum / k->st.flips * 1e3 : 0.0, k->st.copy_max * 1e3, k->st.bytes / 1e6);
+    if (k->cursor.cw)
+        fprintf(out, "kms: cursor %ux%u plane: %llu images, %llu moves%s\n", k->cursor.cw, k->cursor.ch,
+                (unsigned long long)k->cursor.sets, (unsigned long long)k->cursor.moves, k->cursor.failed ? " (failed: no hardware cursor)" : "");
     if (reset) { memset(&k->st, 0, sizeof(k->st)); }
     k->st.t_last_print = now;
 }
@@ -383,6 +456,8 @@ void kms_close(kms_t *k)
     else if (k->mode_set)
         drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
     if (k->saved) drmModeFreeCrtc(k->saved);
+    if (k->cursor.on) drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
+    for (int i = 0; i < 2; i++) dumb_destroy(k, &k->cursor.bo[i]);
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
     drmDropMaster(k->fd);
