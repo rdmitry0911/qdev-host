@@ -447,6 +447,27 @@ static void cursor_apply(kms_t *k, bool image)
     k->cursor.moves++;
 }
 
+/* the arrow drawn when the guest's glyph is empty and no earlier glyph was good
+ * ('#' black, 'W' white, ' ' clear), doubled for a HiDPI scanout */
+static const char *const arrow_rows[] = {
+    "W", "WW", "W#W", "W##W", "W###W", "W####W", "W#####W", "W######W", "W#######W", "W########W",
+    "W#####WWWWW", "W##W##W", "W#W W##W", "WW  W##W", "W    W##W", "     W##W", "      WW",
+};
+static void sw_cursor_builtin(kms_t *k)
+{
+    const uint32_t S = 2, W = 11 * S, H = 17 * S;
+    uint32_t *img = calloc((size_t)W * H, 4);
+    if (!img) return;
+    for (uint32_t r = 0; r < 17; r++)
+        for (uint32_t c = 0; arrow_rows[r][c]; c++) {
+            uint32_t v = arrow_rows[r][c] == '#' ? 0xff000000u : arrow_rows[r][c] == 'W' ? 0xffffffffu : 0;
+            for (uint32_t i = 0; i < S * S; i++) img[(r * S + i / S) * W + c * S + i % S] = v;
+        }
+    free(k->cursor.img);
+    k->cursor.img = img; k->cursor.iw = W; k->cursor.ih = H; k->cursor.ihx = S; k->cursor.ihy = S;
+    LOG("cursor: the guest's glyph is empty: drawing a built-in %ux%u arrow", W, H);
+}
+
 static void sw_cursor_damage(kms_t *k, int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
     rect_add(&k->buf[0].dirty, x, y, (int)w, (int)h);
@@ -507,11 +528,17 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
 {
     if (!k) return;
     if (define && argb && w && h) {               /* the software cursor's copy of the image */
+        bool any = false;
+        for (size_t i = 0; i < (size_t)w * h && !any; i++) any = (argb[i] >> 24) != 0;
         k->cursor.gx = hot_x; k->cursor.gy = hot_y;
-        uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
-        if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h;
-                 k->cursor.ihx = hot_x; k->cursor.ihy = hot_y; }
-        else { free(k->cursor.img); k->cursor.img = NULL; LOG("cursor: no memory for a %ux%u image: none drawn", w, h); }
+        if (any) {
+            uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
+            if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h;
+                     k->cursor.ihx = hot_x; k->cursor.ihy = hot_y; }
+            else { free(k->cursor.img); k->cursor.img = NULL; LOG("cursor: no memory for a %ux%u image: none drawn", w, h); }
+        } else if (!k->cursor.img) {
+            sw_cursor_builtin(k);
+        }
     }
     if (k->cursor.sw) { sw_cursor_set(k, visible, x, y); return; }
     if (!k->cursor.cw) {
