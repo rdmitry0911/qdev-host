@@ -26,6 +26,9 @@
  *   H-07 a new mode (remode) re-arms the cursor at the new placement
  *   H-08 SetCursor2 refused (ENXIO): no further cursor ioctls
  *   H-09 the scanout changes size inside the same CRTC mode (centered): the plane follows the new placement
+ *   H-10 the active plane refuses a new image (EIO; also ENXIO once a plane was up): one owner - the plane is cleared,
+ *        the copied frame stays bare (no software cursor), moves issue no ioctls, the next image is tried again
+ *   H-11 no buffer for a new image: the plane is cleared, the frame stays bare, no further cursor ioctls
  *   S  no cursor plane: the cursor in the copied frames (feat KMS-CURSOR-SW); every check compares the whole
  *      scanned-out buffer with the oracle frame (the guest frame, the cursor image "over" it at its top-left)
  *   S-01 SetCursor2 refused with ENXIO: the cursor is composited into the next copied frame
@@ -36,6 +39,8 @@
  *   S-06 a guest frame update under the cursor: the new frame with the cursor over it
  *   S-07 a new image replaces the drawn one
  *   S-08 no cursor-plane ioctls after the refusal
+ *   S-09 a visible glyph defined before the first copied modeset is in the first settled frame (no new cursor event)
+ *   S-10 likewise when a disabled copied scanout is enabled again in the same mode
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -72,6 +77,7 @@ static struct {
     uint8_t *mem;                  /* the test's own view of the dumb-buffer memory */
     uint64_t capw, caph;
     int setcursor2_errno;
+    int cursor_create_errno;       /* refuse CreateDumbBuffer for cursor-sized buffers */
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int n_getcap_w, n_getcap_h, n_create, n_setcursor2, n_off, n_move, n_flip;
     uint32_t s2_crtc, s2_bo, s2_w, s2_h; int32_t s2_hx, s2_hy;
@@ -94,6 +100,7 @@ int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) { T.n_move++; T.mx 
 int t_drmModeCreateDumbBuffer(int fd, uint32_t width, uint32_t height, uint32_t bpp, uint32_t flags,
                               uint32_t *handle, uint32_t *pitch, uint64_t *size)
 {
+    if (T.cursor_create_errno && width == T.capw && height == T.caph) { errno = T.cursor_create_errno; return -1; }
     uint32_t hd = ++T.next_handle, p = width * (bpp / 8) + 64;   /* a pitch wider than the row, as real drivers may */
     if (hd >= NSLOT || (uint64_t)p * height > SLOT) { errno = ENOMEM; return -1; }
     T.bw[hd] = width; T.bh[hd] = height; T.bpitch[hd] = p; T.n_create++;
@@ -147,7 +154,7 @@ static void fill_src(uint32_t salt)
 }
 static void settle(kms_t *k) { for (int i = 0; i < 8 && k->flip_pending; i++) page_flip_handler(k->fd, 0, 0, 0, k); }
 
-static kms_t *mk(int setcursor2_errno, uint64_t cap)
+static kms_t *mk_ex(int setcursor2_errno, uint64_t cap, bool scan)
 {
     memset(&T, 0, sizeof(T));
     t_nmodes = 0;
@@ -161,10 +168,13 @@ static kms_t *mk(int setcursor2_errno, uint64_t cap)
     k->crtc_id = CRTC; k->conn_id = 1; snprintf(k->conn_name, sizeof(k->conn_name), "Test-1");
     k->mode.hdisplay = MW; k->mode.vdisplay = MH; k->mode.vrefresh = 60;
     SW = 64; SH = 48; fill_src(0);
-    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
-    settle(k);
+    if (scan) {
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+        settle(k);
+    }
     return k;
 }
+static kms_t *mk(int setcursor2_errno, uint64_t cap) { return mk_ex(setcursor2_errno, cap, true); }
 static void done(kms_t *k)
 {
     kms_close(k);   /* closes T.fd */
@@ -325,6 +335,53 @@ static void test_hw(void)
           "mode (+%d+%d): the plane follows without a cursor event (%d,%d, want %d,%d)", ox(), oy(), T.mx, T.my,
           5 + ox(), 6 + oy());
     done(k);
+    /* H-10: the active plane refuses a new image */
+    const int refusals[2] = { EIO, ENXIO };
+    for (int i = 0; i < 2; i++) {
+        uint32_t G1 = 0xff00ff00u, C[2 * 2] = { 0xff0000ffu, 0xff0000ffu, 0xff0000ffu, 0xff0000ffu };
+        k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        settle(k);
+        uint32_t shown = T.s2_bo;
+        T.setcursor2_errno = refusals[i];
+        kms_cursor(k, &G1, 1, 1, 0, 0, true, true, 25, 30);
+        settle(k);
+        int d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(T.n_setcursor2 == 2 && T.n_off == 1 && d == 0, "H-10 %s on a new image after the plane showed buffer %u: "
+              "the plane is cleared (SetCursor(0) x%d) and the copied frame stays bare (%d pixels differ)",
+              refusals[i] == EIO ? "EIO" : "ENXIO", shown, T.n_off, d);
+        int moves = T.n_move;
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 26, 31);
+        settle(k);
+        d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(T.n_setcursor2 == 2 && T.n_move == moves && d == 0, "H-10 %s: a move while the image is refused issues no "
+              "cursor ioctl and draws nothing (SetCursor2 %d, moves +%d, %d differ)", refusals[i] == EIO ? "EIO" : "ENXIO",
+              T.n_setcursor2, T.n_move - moves, d);
+        T.setcursor2_errno = 0;
+        kms_cursor(k, C, 2, 2, 0, 0, true, true, 27, 32);
+        settle(k);
+        d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(T.n_setcursor2 == 3 && is_cursor_bo(T.s2_bo) && T.mx == 27 + ox() && T.my == 32 + oy() && d == 0,
+              "H-10 %s: the next image is accepted on the plane again (SetCursor2 x%d, at %d,%d), the frame stays bare",
+              refusals[i] == EIO ? "EIO" : "ENXIO", T.n_setcursor2, T.mx, T.my);
+        done(k);
+    }
+    /* H-11: no buffer for a new image */
+    {
+        uint32_t G1 = 0xff00ff00u;
+        k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        settle(k);
+        T.cursor_create_errno = ENOMEM;
+        kms_cursor(k, &G1, 1, 1, 0, 0, true, true, 25, 30);
+        settle(k);
+        int d = frame_diff(k, NULL, 0, 0, 0, 0), s2 = T.n_setcursor2, mv = T.n_move;
+        CHECK(T.n_off == 1 && d == 0, "H-11 no buffer for a new image: the plane is cleared (SetCursor(0) x%d), the frame "
+              "stays bare (%d differ)", T.n_off, d);
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 26, 31);
+        CHECK(T.n_setcursor2 == s2 && T.n_move == mv && T.n_off == 1, "H-11 then no further cursor ioctls");
+        done(k);
+    }
 }
 
 /* ------------------------------------------------------------------ S: software cursor */
@@ -391,6 +448,25 @@ static void test_sw(void)
     /* S-08 */
     CHECK(T.n_setcursor2 == 1 && T.n_move == 0 && T.n_off == 0, "S-08 no cursor-plane ioctls after the refusal "
           "(SetCursor2 %d, MoveCursor %d, off %d)", T.n_setcursor2, T.n_move, T.n_off);
+    done(k);
+    /* S-09: the glyph arrives before the first copied modeset */
+    k = mk_ex(ENXIO, 64, false);
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, 10, 20);
+    CHECK(T.n_setcursor2 == 1 && d == 0, "S-09 a glyph defined before the first copied modeset is in the first settled "
+          "frame (SetCursor2 %d, %d pixels differ)", T.n_setcursor2, d);
+    done(k);
+    /* S-10: the glyph arrives while the copied scanout is disabled; enabled again in the same mode */
+    k = mk(ENXIO, 64);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, 10, 20);
+    CHECK(T.n_setcursor2 == 1 && d == 0, "S-10 a glyph defined while the copied scanout was off is in the first settled "
+          "frame after it is on again in the same mode (SetCursor2 %d, %d pixels differ)", T.n_setcursor2, d);
     done(k);
 }
 
