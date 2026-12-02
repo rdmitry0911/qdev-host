@@ -67,6 +67,8 @@
  *        completion after a remode or a zero-copy round trip.  N-14 SETCRTC refused (rolled back, set again).
  *   N-15/N-15b frame CREATE / mmap refused at buf[1].  N-16/N-16b a zero-copy slot swap whose import fails.
  *   N-17 no re-arm per zero-copy slot flip.  N-18 a refused re-arm is retried in the next CRTC configuration.
+ *   N-25 at SETCRTC entry (copied and zero-copy) the sink still holds the old geometry; after success the new one,
+ *        after a refusal the old one.  E-01 I10: no SETCRTC is ever entered with an unacknowledged mode in the sink.
  *   N-24 a refused mode set: the sink keeps the acknowledged geometry and recovery does not adopt the refused one;
  *        E-01 checks I9 (the sink's mode is the last acknowledged one) after every step and the scanned mode in the tail.
  *   N-19/N-19b a define without pixels leaves no image.  N-20 a refused flip keeps its damage.  N-21 close clears the
@@ -161,6 +163,9 @@ static struct {
     uint32_t bound_sum;            /* checksum of the bound cursor buffer when the kernel took it */
     uint32_t bound_at_restore;     /* the plane's buffer when the console CRTC was restored */
     int ack_w, ack_h;              /* the mode of the last acknowledged SETCRTC with an fb (the initial mode before) */
+    struct kms *k;                 /* the sink under test: the SETCRTC double looks at it on entry */
+    int early_commit;              /* SETCRTC entered while the sink already held a mode the kernel had not acknowledged */
+    int entry_w, entry_h, entry_ox, entry_oy;   /* the sink's geometry at the last SETCRTC entry with an fb */
     int restored;
     /* zero-copy (udmabuf, PRIME, AddFB2, GEM_CLOSE) */
     int udmabuf_errno, prime_errno, addfb2_errno;
@@ -236,6 +241,10 @@ int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, u
 int t_drmModeRmFB(int fd, uint32_t id) { if (id && id == T.scan_fb) T.scan_fb = 0; return 0; }   /* the CRTC goes dark */
 int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, uint32_t *conn, int n, drmModeModeInfoPtr m)
 {
+    if (fb && fb != 777 && T.k) {  /* R3: the candidate stays local until this call acknowledges it */
+        T.entry_w = T.k->mode.hdisplay; T.entry_h = T.k->mode.vdisplay; T.entry_ox = T.k->ox; T.entry_oy = T.k->oy;
+        if (T.entry_w != T.ack_w || T.entry_h != T.ack_h) T.early_commit++;
+    }
     if (!fb && T.crtc_off_errno) { errno = T.crtc_off_errno; return -T.crtc_off_errno; }
     if (fb && T.crtc_errno) { errno = T.crtc_errno; return -T.crtc_errno; }
     if (fb == 777) { T.restored++; T.bound_at_restore = T.bound; }   /* the console's saved fb (N-21) */
@@ -373,6 +382,7 @@ static kms_t *mk_ex(int setcursor2_errno, uint64_t cap, bool scan)
     T.mem = mmap(NULL, (size_t)SLOT * NSLOT, PROT_READ | PROT_WRITE, MAP_SHARED, T.fd, 0);
     if (T.mem == MAP_FAILED) { perror("mmap"); exit(2); }
     kms_t *k = g_new0(kms_t, 1);
+    T.k = k;
     k->fd = T.fd; k->zc_memfd = -1; k->zc_dmabuf = -1; k->allow_zc = false;
     k->crtc_id = CRTC; k->conn_id = 1; snprintf(k->conn_name, sizeof(k->conn_name), "Test-1");
     k->mode.hdisplay = MW; k->mode.vdisplay = MH; k->mode.vrefresh = 60;
@@ -386,6 +396,7 @@ static kms_t *mk_ex(int setcursor2_errno, uint64_t cap, bool scan)
 static kms_t *mk(int setcursor2_errno, uint64_t cap) { return mk_ex(setcursor2_errno, cap, true); }
 static void done(kms_t *k)
 {
+    T.k = NULL;
     kms_close(k);   /* closes T.fd */
     munmap(T.mem, (size_t)SLOT * NSLOT);
 }
@@ -1339,6 +1350,28 @@ static void test_consult(void)
               kmw(), kmh(), scr_mode(k, 16, 8), d);
         done(k);
     }
+    /* N-25 (ruling 20261202T143043Z): at SETCRTC entry the sink still holds the old geometry (copied and zero-copy),
+     * after success the new one, after a refusal the old one */
+    for (int zc = 0; zc < 2; zc++) {
+        for (int refuse = 0; refuse < 2; refuse++) {
+            kms_t *k = mk(0, 64);
+            exact_modes(k); k->allow_zc = zc;
+            int ox0 = k->ox, oy0 = k->oy;
+            T.early_commit = 0;
+            if (refuse) T.crtc_errno = EINVAL;
+            scan(k, 48, 32, true, zc ? zmem : -1, 0);
+            T.crtc_errno = 0;
+            settle(k);
+            bool entry_old = T.entry_w == 96 && T.entry_h == 64 && T.entry_ox == ox0 && T.entry_oy == oy0 && !T.early_commit;
+            bool after = refuse ? (k->mode.hdisplay == 96 && k->ox == ox0 && k->oy == oy0)
+                                : (k->mode.hdisplay == 48 && k->mode.vdisplay == 32 && k->ox == 0 && k->oy == 0 &&
+                                   (zc ? kms_zero_copy(k) : (kmw() == 48 && frame_diff(k, NULL, 0, 0, 0, 0) == 0)));
+            CHECK(entry_old && after, "N-25 %s mode set %s: at SETCRTC entry the sink holds the old %dx%d +%d+%d; "
+                  "afterwards %ux%u +%d+%d", zc ? "zero-copy" : "copied", refuse ? "refused" : "acknowledged",
+                  T.entry_w, T.entry_h, T.entry_ox, T.entry_oy, k->mode.hdisplay, k->mode.vdisplay, k->ox, k->oy);
+            done(k);
+        }
+    }
     /* N-22: zero-copy off releases the import; a copied on later does not keep it */
     {
         kms_t *k = mk(0, 64);
@@ -1406,7 +1439,7 @@ static bool e_event(kms_t *k, int e)          /* false: the sink was closed */
     case EV_ZC_ON: E.on = true; E.zoff = 0; scan(k, 48, 32, true, zmem, 0); break;
     case EV_ZC_FLIP: E.on = true; E.zoff ^= 65536; scan(k, 48, 32, true, zmem, E.zoff); break;
     case EV_DELIVER: deliver_one(k); break;
-    case EV_CLOSE: kms_close(k); munmap(T.mem, (size_t)SLOT * NSLOT); return false;
+    case EV_CLOSE: T.k = NULL; kms_close(k); munmap(T.mem, (size_t)SLOT * NSLOT); return false;
     }
     return true;
 }
@@ -1443,6 +1476,7 @@ static const char *e_inv(kms_t *k, const char *lg, bool plane)
         return "I4 the sink's front buffer is not the one the kernel scans";
     if (k->mode.hdisplay != T.ack_w || k->mode.vdisplay != T.ack_h)
         return "I9 the sink's mode is not the last one the kernel acknowledged";
+    if (T.early_commit) return "I10 SETCRTC was entered with an unacknowledged mode already in the sink";
     if (live_cursor_handles() > 2) return "I6 more than two cursor handles";
     if (live_frame_handles() > 2) return "I6 more than two frame handles";
     if (T.zc_live > 1) return "I6 more than one zero-copy import";
