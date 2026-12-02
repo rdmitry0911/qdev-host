@@ -26,6 +26,16 @@
  *   H-07 a new mode (remode) re-arms the cursor at the new placement
  *   H-08 SetCursor2 refused (ENXIO): no further cursor ioctls
  *   H-09 the scanout changes size inside the same CRTC mode (centered): the plane follows the new placement
+ *   S  no cursor plane: the cursor in the copied frames (feat KMS-CURSOR-SW); every check compares the whole
+ *      scanned-out buffer with the oracle frame (the guest frame, the cursor image "over" it at its top-left)
+ *   S-01 SetCursor2 refused with ENXIO: the cursor is composited into the next copied frame
+ *   S-02 opaque, half-transparent (premultiplied) and clear cursor pixels
+ *   S-03 a cursor partly outside the scanout is clipped to it; the mode's border outside the scanout stays black
+ *   S-04 moves: the old position shows the guest frame again, in both page-flipped buffers
+ *   S-05 hide restores the guest frame; show draws the cursor again
+ *   S-06 a guest frame update under the cursor: the new frame with the cursor over it
+ *   S-07 a new image replaces the drawn one
+ *   S-08 no cursor-plane ioctls after the refusal
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -164,6 +174,45 @@ static int ox(void) { return (MW - (int)SW) / 2; }
 static int oy(void) { return (MH - (int)SH) / 2; }
 /* the cursor buffer as the device sees it, through the test's own mapping */
 static uint32_t bo_px(uint32_t bo, uint32_t x, uint32_t y) { return *(uint32_t *)(T.mem + (size_t)bo * SLOT + (size_t)y * T.bpitch[bo] + x * 4); }
+/* the scanned-out picture in scanout coordinates (the front buffer at the scanout's placement), RGB only */
+static uint32_t scr(kms_t *k, int x, int y)
+{
+    dumb_t *b = &k->buf[k->front];
+    return *(uint32_t *)(T.mem + (size_t)b->handle * SLOT + (size_t)(y + oy()) * b->pitch + (size_t)(x + ox()) * 4) & 0xffffff;
+}
+static uint32_t scr_mode(kms_t *k, int mx, int my)
+{
+    dumb_t *b = &k->buf[k->front];
+    return *(uint32_t *)(T.mem + (size_t)b->handle * SLOT + (size_t)my * b->pitch + (size_t)mx * 4) & 0xffffff;
+}
+/* Porter-Duff "over", premultiplied source on an opaque destination, per channel rounded half up:
+ * out = s + d * (255 - a) / 255  (computed as (2 d (255 - a) + 255) / 510) */
+static uint32_t over(uint32_t s, uint32_t d)
+{
+    uint32_t a = s >> 24, o = 0;
+    for (int sh = 0; sh < 24; sh += 8) {
+        uint32_t v = ((s >> sh) & 0xff) + (2 * ((d >> sh) & 0xff) * (255 - a) + 255) / 510;
+        o |= (v > 255 ? 255 : v) << sh;
+    }
+    return o;
+}
+/* pixels of the scanned-out buffer that differ from the oracle frame: the guest frame with img (iw x ih, NULL: no
+ * cursor) over it at top-left (tx, ty), clipped to the scanout; the mode outside the scanout black */
+static int frame_diff(kms_t *k, const uint32_t *img, int iw, int ih, int tx, int ty)
+{
+    int bad = 0;
+    for (int my = 0; my < MH; my++)
+        for (int mx = 0; mx < MW; mx++) {
+            int x = mx - ox(), y = my - oy();
+            uint32_t want = 0;
+            if (x >= 0 && y >= 0 && x < (int)SW && y < (int)SH) {
+                want = src[y * SW + x] & 0xffffff;
+                if (img && x >= tx && y >= ty && x < tx + iw && y < ty + ih) want = over(img[(y - ty) * iw + (x - tx)], want);
+            }
+            bad += scr_mode(k, mx, my) != want;
+        }
+    return bad;
+}
 static bool is_cursor_bo(uint32_t bo) { return bo && bo < NSLOT && T.bw[bo] == T.capw && T.bh[bo] == T.caph; }
 
 /* 16x16 test image A: opaque top half, half-transparent premultiplied bottom-left quarter, clear bottom-right */
@@ -278,9 +327,77 @@ static void test_hw(void)
     done(k);
 }
 
+/* ------------------------------------------------------------------ S: software cursor */
+static void test_sw(void)
+{
+    make_A();
+    kms_t *k = mk(ENXIO, 64);
+    int flips = T.n_flip;
+    /* S-01 */
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+    settle(k);
+    int d = frame_diff(k, A, 16, 16, 10, 20);
+    CHECK(T.n_flip > flips && d == 0, "S-01 SetCursor2 refused (ENXIO): the cursor is in the next copied frame (%d pixels "
+          "differ from the oracle frame, %d flips)", d, T.n_flip - flips);
+    /* S-02 */
+    CHECK(scr(k, 10, 20) == 0x112233 && scr(k, 10 + 2, 20 + 9) == over(0x80402010u, src[29 * SW + 12]) &&
+          scr(k, 10 + 12, 20 + 12) == (src[32 * SW + 22] & 0xffffff), "S-02 opaque 0x%06x, half-transparent 0x%06x (want "
+          "0x%06x over 0x%06x), clear 0x%06x (the frame)", scr(k, 10, 20), scr(k, 12, 29), over(0x80402010u, src[29 * SW + 12]),
+          src[29 * SW + 12] & 0xffffff, scr(k, 22, 32));
+    /* S-03 */
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, -5, -6);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, -5, -6);
+    CHECK(d == 0 && scr_mode(k, ox() - 1, oy() - 1) == 0 && scr_mode(k, ox() - 1, oy() + 2) == 0,
+          "S-03 a cursor over the top-left edge is clipped to the scanout, the border stays black (%d differ)", d);
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, SW - 4, SH - 3);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, SW - 4, SH - 3);
+    CHECK(d == 0, "S-03 a cursor over the bottom-right edge is clipped to the scanout (%d differ)", d);
+    /* S-04 */
+    int worst = 0;
+    const int path[][2] = { { 30, 10 }, { 31, 12 }, { 33, 12 }, { 2, 30 }, { 3, 31 } };
+    for (unsigned i = 0; i < sizeof(path) / sizeof(path[0]); i++) {
+        kms_cursor(k, NULL, 16, 16, 3, 4, false, true, path[i][0], path[i][1]);
+        settle(k);
+        d = frame_diff(k, A, 16, 16, path[i][0], path[i][1]);
+        if (d > worst) worst = d;
+    }
+    CHECK(worst == 0, "S-04 five moves: every flipped frame is the guest frame with the cursor only at its new position "
+          "(worst %d differ)", worst);
+    /* S-05 */
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, false, 3, 31);
+    settle(k);
+    d = frame_diff(k, NULL, 0, 0, 0, 0);
+    CHECK(d == 0, "S-05 hide: the guest frame alone (%d differ)", d);
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 31, 12);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, 31, 12);
+    CHECK(d == 0, "S-05 show: the cursor again (%d differ)", d);
+    /* S-06 */
+    for (int y = 8; y < 30; y++)
+        for (int x = 28; x < 48; x++) src[y * SW + x] = 0x00a5a5a5u ^ (uint32_t)(x * 3 + y);
+    kms_update(k, (const uint8_t *)src, SW * 4, 28, 8, 20, 22);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, 31, 12);
+    CHECK(d == 0, "S-06 a frame update under the cursor: the new frame with the cursor over it (%d differ)", d);
+    /* S-07 */
+    uint32_t B[8 * 8];
+    for (int i = 0; i < 64; i++) B[i] = 0xff00ff00u;
+    kms_cursor(k, B, 8, 8, 1, 1, true, true, 31, 12);
+    settle(k);
+    d = frame_diff(k, B, 8, 8, 31, 12);
+    CHECK(d == 0, "S-07 a new image replaces the drawn one (%d differ)", d);
+    /* S-08 */
+    CHECK(T.n_setcursor2 == 1 && T.n_move == 0 && T.n_off == 0, "S-08 no cursor-plane ioctls after the refusal "
+          "(SetCursor2 %d, MoveCursor %d, off %d)", T.n_setcursor2, T.n_move, T.n_off);
+    done(k);
+}
+
 int main(void)
 {
     test_hw();
+    test_sw();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
