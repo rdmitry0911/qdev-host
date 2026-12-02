@@ -29,7 +29,9 @@
 #define LOG(...) do { fprintf(stderr, "kms: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 typedef struct { int x0, y0, x1, y1; bool any; } rect_t;
-typedef struct { uint32_t handle, pitch, fb; uint64_t size; uint8_t *map; rect_t dirty; } dumb_t;
+typedef struct { uint32_t handle, pitch, fb; uint64_t size; uint8_t *map; rect_t dirty; uint64_t epoch; } dumb_t;
+/* who presents the cursor: undecided until the first acknowledged SetCursor2 (plane) or the no-plane ENXIO (software) */
+enum { CUR_PROBE, CUR_PLANE, CUR_SW };
 
 struct kms {
     int fd;
@@ -49,24 +51,37 @@ struct kms {
     uint32_t sw, sh, sstride; int ox, oy;
     const uint8_t *spix;
     guint ev_watch;
+    /* Entry points (kms_scanout, kms_update, kms_cursor) only record the desired state; the checked commits below change
+     * the acknowledged fields (mode_set, zero_copy, mode, front, the cursor's on/bound) and say so in the log.
+     * crtc_epoch: ++ on every acknowledged CRTC configuration (mode set, zero-copy switch, scanout off->on).
+     * scan_epoch: ++ on every geometry or on/off change; a buffer of an older epoch is redrawn whole before it is shown.
+     * flips_abandoned: completions still owed for flips a transition stopped waiting for (swallowed on arrival). */
+    uint64_t crtc_epoch, scan_epoch;
+    uint32_t flips_abandoned;
+    bool flip_failed, off_failed, setup_failed;   /* log latches: one line per failure streak */
     /* hardware cursor: two buffers of the driver's cursor size, alternated per image */
+    /* the cursor: desired (have/cur/hot, visible, x, y) and acknowledged (on, bound, epoch) plane state */
     struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on; uint64_t sets, moves;
-             bool refused;               /* the plane refused the current image: cleared until the next image */
+             int owner;                  /* CUR_PROBE, CUR_PLANE or CUR_SW; never leaves PLANE or SW */
+             bool refused;               /* the plane refused the current image in CRTC configuration refused_epoch */
+             uint64_t refused_epoch;
              int bound;                  /* while on: the buffer the plane holds (kernel-acknowledged), never rewritten */
+             uint64_t epoch;             /* crtc_epoch of the last acknowledged SetCursor2 */
              bool clear_failed;          /* the last clear was refused: the plane still holds bo[bound]; retried */
              bool move_failed;           /* the last MoveCursor was refused (logged once) */
-             /* software cursor (no cursor plane, e.g. simpledrm): blended into the copied frames */
-             bool sw; uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh;
-             uint32_t ihx, ihy;          /* hotspot of the kept image */
-             uint32_t gx, gy; } cursor;  /* hotspot of the guest's latest glyph (position = top-left + it) */
+             bool probed;                /* PROBE without a plane buffer: the no-plane probe was made for this image */
+             bool copy_lost;             /* PROBE: the software copy of the current image could not be kept */
+             /* software cursor (no cursor plane, e.g. simpledrm): its own copy, blended into the copied frames at x, y */
+             uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh; } cursor;
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
 };
 
-static void cursor_apply(kms_t *k, bool image);
+static void cursor_sync(kms_t *k);
 static bool cursor_clear(kms_t *k);
 static void sw_cursor_blend(kms_t *k, dumb_t *b);
-static void sw_cursor_place(kms_t *k, bool visible, int32_t x, int32_t y);
+static void sw_cursor_place(kms_t *k);
+static int drm_err(int r);
 
 static void zc_release(kms_t *k)
 {
@@ -134,14 +149,15 @@ static void rect_add(rect_t *r, int x, int y, int w, int h)
     if (y + h > r->y1) r->y1 = y + h;
 }
 
-static bool dumb_create(kms_t *k, dumb_t *b, uint32_t w, uint32_t h)
+/* a frame buffer of the mode's size; on failure *why names the step (the caller rolls the whole mode set back) */
+static bool dumb_create(kms_t *k, dumb_t *b, uint32_t w, uint32_t h, const char **why)
 {
     uint64_t off;
-    if (drmModeCreateDumbBuffer(k->fd, w, h, 32, 0, &b->handle, &b->pitch, &b->size) < 0) { LOG("create dumb: %s", strerror(errno)); return false; }
-    if (drmModeAddFB(k->fd, w, h, 24, 32, b->pitch, b->handle, &b->fb) < 0) { LOG("addfb: %s", strerror(errno)); return false; }
-    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("map dumb: %s", strerror(errno)); return false; }
+    if (drmModeCreateDumbBuffer(k->fd, w, h, 32, 0, &b->handle, &b->pitch, &b->size) < 0) { *why = "create dumb"; return false; }
+    if (drmModeAddFB(k->fd, w, h, 24, 32, b->pitch, b->handle, &b->fb) < 0) { *why = "addfb"; return false; }
+    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { *why = "map dumb"; return false; }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
-    if (b->map == MAP_FAILED) { LOG("mmap dumb: %s", strerror(errno)); b->map = NULL; return false; }
+    if (b->map == MAP_FAILED) { b->map = NULL; *why = "mmap dumb"; return false; }
     memset(b->map, 0, b->size);
     b->dirty.any = false;
     return true;
@@ -266,22 +282,49 @@ static uint64_t copy_dirty(kms_t *k, dumb_t *b)
 static void do_flip(kms_t *k)
 {
     int back = 1 - k->front;
+    dumb_t *b = &k->buf[back];
     double t0 = now_s();
-    if (k->cursor.sw && k->cursor.dw) rect_add(&k->buf[back].dirty, k->cursor.dx, k->cursor.dy, (int)k->cursor.dw, (int)k->cursor.dh);
-    uint64_t bytes = copy_dirty(k, &k->buf[back]);
-    sw_cursor_blend(k, &k->buf[back]);
+    if (b->epoch != k->scan_epoch) {              /* geometry or on/off changed since b was drawn: redraw it whole */
+        memset(b->map, 0, b->size);
+        rect_add(&b->dirty, 0, 0, (int)k->sw, (int)k->sh);
+        b->epoch = k->scan_epoch;
+    }
+    if (k->cursor.owner == CUR_SW && k->cursor.dw) rect_add(&b->dirty, k->cursor.dx, k->cursor.dy, (int)k->cursor.dw, (int)k->cursor.dh);
+    uint64_t bytes = copy_dirty(k, b);
+    sw_cursor_blend(k, b);
     double tc = now_s() - t0;
     k->st.copy_sum += tc; if (tc > k->st.copy_max) k->st.copy_max = tc; k->st.bytes += bytes;
-    if (drmModePageFlip(k->fd, k->crtc_id, k->buf[back].fb, DRM_MODE_PAGE_FLIP_EVENT, k) < 0) {
-        LOG("page flip: %s", strerror(errno));
+    int r = drmModePageFlip(k->fd, k->crtc_id, b->fb, DRM_MODE_PAGE_FLIP_EVENT, k);
+    if (r < 0) {                                  /* not shown: b keeps its damage for the next flip */
+        if (!k->flip_failed) LOG("page flip: %s (retried on the next update)", strerror(drm_err(r)));
+        k->flip_failed = true;
+        rect_add(&b->dirty, 0, 0, (int)k->sw, (int)k->sh);
         return;
     }
+    k->flip_failed = false;
     k->flip_pending = true;
+}
+
+/* every flip goes through here: none while scanout is off, not set up, or zero-copy */
+static void flip_sync(kms_t *k)
+{
+    if (!k->enabled || !k->mode_set || k->zero_copy) return;
+    if (k->st.t_first_damage == 0) k->st.t_first_damage = now_s();
+    if (k->flip_pending) k->damage_while_pending = true; else do_flip(k);
+}
+
+/* a transition stops waiting for a pending flip: its completion still arrives and is swallowed */
+static void flip_abandon(kms_t *k)
+{
+    k->flips_abandoned += k->flip_pending;
+    k->flip_pending = false;
+    k->damage_while_pending = false;
 }
 
 static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec, void *data)
 {
     kms_t *k = data;
+    if (k->flips_abandoned) { k->flips_abandoned--; return; }
     k->flip_pending = false;
     k->front = 1 - k->front;
     k->st.flips++;
@@ -293,7 +336,7 @@ static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec,
     if (k->damage_while_pending) {
         k->damage_while_pending = false;
         k->st.t_first_damage = now_s();
-        do_flip(k);
+        flip_sync(k);
     }
 }
 
@@ -304,17 +347,51 @@ static gboolean drm_event_cb(gint fd, GIOCondition cond, gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/* a mode set that did not complete: drop every frame buffer and the flips in flight, so nothing is drawn into or
+ * flipped on a CRTC we do not hold; the next kms_scanout sets the mode again */
+static void scanout_drop(kms_t *k, const char *what, int err)
+{
+    if (!k->setup_failed) LOG("%s: %s: no scanout until the mode is set again", what, strerror(err));
+    k->setup_failed = true;
+    if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
+    flip_abandon(k);
+    for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
+    k->mode_set = false;
+}
+
+static void scanout_off(kms_t *k)
+{
+    k->enabled = false;
+    cursor_sync(k);                                /* clears the plane (checked) */
+    if (k->zero_copy) {
+        int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+        if (r < 0) {                               /* the monitor still shows the memfd: retried on the next call */
+            if (!k->off_failed)
+                LOG("scanout off refused: %s; the monitor still shows the device memfd", strerror(drm_err(r)));
+            k->off_failed = true;
+            return;
+        }
+        k->off_failed = false;
+        zc_release(k);                             /* the import goes with the CRTC */
+        k->mode_set = false;
+        k->crtc_epoch++; k->scan_epoch++;
+        LOG("scanout off, screen blanked");
+    } else if (k->mode_set) {
+        /* both buffers black and no further flip: a completion still pending lands on black */
+        for (int i = 0; i < 2; i++) { memset(k->buf[i].map, 0, k->buf[i].size); k->buf[i].dirty.any = false; }
+        k->damage_while_pending = false;
+        k->scan_epoch++;
+        LOG("scanout off, screen blanked");
+    }
+}
+
 void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset)
 {
-    k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
-    if (!enabled) {
-        cursor_clear(k);
-        if (k->zero_copy) { drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL); k->zero_copy = false; k->mode_set = false; }
-        else if (k->mode_set) { memset(k->buf[k->front].map, 0, k->buf[k->front].size); k->buf[1 - k->front].dirty.any = false; }
-        LOG("scanout off, screen blanked");
-        return;
-    }
+    k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride;
+    if (!enabled) { scanout_off(k); return; }
+    bool was_on = k->enabled && !k->off_failed;
+    k->enabled = true;
     /* pick the connector mode: exact size match if available, else keep the preferred one and center */
     drmModeConnector *conn = drmModeGetConnector(k->fd, k->conn_id);
     drmModeModeInfo best = k->mode; bool exact = false;
@@ -326,37 +403,59 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         drmModeFreeConnector(conn);
     }
     bool remode = !k->mode_set || memcmp(&best, &k->mode, sizeof(best)) != 0;
-    k->mode = best;
-    k->ox = ((int)k->mode.hdisplay - (int)w) / 2; k->oy = ((int)k->mode.vdisplay - (int)h) / 2;
+    int ox = ((int)best.hdisplay - (int)w) / 2, oy = ((int)best.vdisplay - (int)h) / 2;
+    bool was_zc = k->zero_copy;                    /* zc_import may release the old import before it fails */
     /* zero-copy needs a mode of exactly the guest size and a sealable memfd */
-    if (k->allow_zc && exact && memfd >= 0 && zc_import(k, memfd, offset, (uint64_t)stride * h) &&
-        zc_setup_fb(k, w, h, stride, (uint32_t)(offset - k->zc_off))) {
-        if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
-        for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
-        k->flip_pending = false;
-        cursor_apply(k, true);   /* SETCRTC may carry the plane's binding over: re-arm, or clear what it holds */
-        return;
+    if (k->allow_zc && exact && memfd >= 0) {
+        drmModeModeInfo prev = k->mode;
+        k->mode = best;                            /* zc_setup_fb sets this mode */
+        if (zc_import(k, memfd, offset, (uint64_t)stride * h) && zc_setup_fb(k, w, h, stride, (uint32_t)(offset - k->zc_off))) {
+            if (!was_zc || remode || !was_on) k->crtc_epoch++;   /* a same-mode slot swap is not a new configuration */
+            k->ox = ox; k->oy = oy;
+            if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
+            flip_abandon(k);
+            for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
+            k->off_failed = false; k->setup_failed = false;
+            cursor_sync(k);
+            return;
+        }
+        k->mode = prev;
     }
-    if (k->zero_copy) { zc_release(k); k->mode_set = false; remode = true; }
+    if (was_zc || k->zc_handle) {                  /* the copy path from here: no import stays behind */
+        zc_release(k);
+        if (was_zc) { k->mode_set = false; remode = true; }
+    }
     if (remode) {
+        const char *why = NULL;
         if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
+        flip_abandon(k);
         for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
-        for (int i = 0; i < 2; i++) if (!dumb_create(k, &k->buf[i], k->mode.hdisplay, k->mode.vdisplay)) return;
-        k->front = 0; k->flip_pending = false;
+        k->mode_set = false;                       /* until SetCrtc acknowledges the new buffers */
+        k->mode = best; k->ox = ox; k->oy = oy;
+        for (int i = 0; i < 2; i++)
+            if (!dumb_create(k, &k->buf[i], k->mode.hdisplay, k->mode.vdisplay, &why)) { scanout_drop(k, why, errno); return; }
+        k->front = 0;
+        k->scan_epoch++;
         rect_add(&k->buf[0].dirty, 0, 0, w, h);
         copy_dirty(k, &k->buf[0]);
-        if (drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &k->mode) < 0) { LOG("setcrtc: %s", strerror(errno)); return; }
+        k->buf[0].epoch = k->scan_epoch;
+        int r = drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &k->mode);
+        if (r < 0) { scanout_drop(k, "setcrtc", drm_err(r)); return; }
         k->mode_set = true;
+        k->crtc_epoch++;
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
         LOG("mode %ux%u@%u on %s (%s), guest %ux%u at +%d+%d", k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh,
             k->conn_name, exact ? "exact" : "centered in preferred", w, h, k->ox, k->oy);
-        cursor_apply(k, true);   /* SETCRTC may carry the plane's binding over: re-arm, or clear what it holds */
     } else {
-        memset(k->buf[0].map, 0, k->buf[0].size); memset(k->buf[1].map, 0, k->buf[1].size);
-        cursor_apply(k, false);   /* the same mode, but the scanout may be placed anew (ox/oy): the plane follows */
+        /* the same mode: the scanout may be placed anew (ox/oy) or come back after off; both buffers are redrawn
+         * whole on their next flip (scan_epoch), the visible one keeps its picture until then */
+        k->ox = ox; k->oy = oy;
+        k->scan_epoch++;
+        if (!was_on) k->crtc_epoch++;
     }
-    rect_add(&k->buf[1 - k->front].dirty, 0, 0, w, h);
-    if (!k->flip_pending) { k->st.t_first_damage = now_s(); do_flip(k); }
+    k->off_failed = false; k->setup_failed = false;
+    cursor_sync(k);
+    flip_sync(k);
 }
 
 /* the cursor buffer in the driver's cursor size (DRM_CAP_CURSOR_WIDTH/HEIGHT;
@@ -402,43 +501,62 @@ static bool cursor_clear(kms_t *k)
     return true;
 }
 
-static void cursor_apply(kms_t *k, bool image)
+/* PROBE -> SW: the device has no cursor plane; the plane buffers are not needed, the software copy takes over */
+static void cursor_to_sw(kms_t *k, int e)
 {
-    if (!k->mode_set || k->cursor.sw) return;
-    if (!k->cursor.visible || !k->cursor.have || !k->enabled) { cursor_clear(k); return; }
-    if (k->cursor.refused) { cursor_clear(k); return; }   /* this image was refused: off until the next image */
-    /* submit unless the plane already holds the desired image (bo[cur]); a remode re-arms it anyway */
-    if (image || !k->cursor.on || k->cursor.bound != k->cursor.cur) {
+    LOG("cursor: %s (no hardware cursor on %s): software cursor in the copied frames%s%s", strerror(e), k->conn_name,
+        k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "",
+        k->cursor.copy_lost ? "; the saved glyph could not be kept (no memory): none drawn until the next image" : "");
+    k->cursor.owner = CUR_SW;
+    for (int i = 0; i < 2; i++) dumb_destroy(k, &k->cursor.bo[i]);   /* never bound: nothing was acknowledged */
+    k->cursor.have = false;
+    sw_cursor_place(k);                          /* drawn by the caller's flip */
+}
+
+/* The one cursor commit: compare the desired cursor with what the plane holds and issue checked calls.  Clears are
+ * not gated on the CRTC state (a held buffer is always released); a submit needs a scanned-out CRTC.  A refusal
+ * belongs to its image and its CRTC configuration (refused_epoch). */
+static void cursor_sync(kms_t *k)
+{
+    if (k->cursor.owner == CUR_SW) { sw_cursor_place(k); return; }
+    bool refused = k->cursor.refused && k->cursor.refused_epoch == k->crtc_epoch;
+    bool live = k->mode_set && k->enabled && k->cursor.visible;
+    if (!live || !k->cursor.have || refused) {
+        cursor_clear(k);
+        /* PROBE with a software copy but no plane buffer: a disable tells a device without a cursor plane (ENXIO,
+         * checked before the handle) from one that has it; once per image */
+        if (live && k->cursor.owner == CUR_PROBE && !k->cursor.have && k->cursor.img && !k->cursor.probed) {
+            k->cursor.probed = true;
+            int r = drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
+            if (r < 0 && drm_err(r) == ENXIO) cursor_to_sw(k, ENXIO);
+        }
+        return;
+    }
+    if (!k->cursor.on || k->cursor.bound != k->cursor.cur || k->cursor.epoch != k->crtc_epoch) {
         dumb_t *b = &k->cursor.bo[k->cursor.cur];
         int r = drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
                                   (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y);
         if (r < 0) {
             int e = drm_err(r);
-            if (e == ENXIO && !k->cursor.sets) {
-                /* the device has no cursor plane (simpledrm): the one case handed to the software cursor */
-                LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s): software cursor in the copied frames%s",
-                    k->cursor.cw, k->cursor.ch, strerror(e), k->conn_name,
-                    k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "");
-                k->cursor.sw = true;
-                /* hand the saved glyph over now: the transition may come from kms_scanout (a copied scanout starting
-                 * or resuming), where no cursor event follows; its own flip, or kms_cursor's, draws it */
-                sw_cursor_place(k, k->cursor.visible, k->cursor.x, k->cursor.y);
-                return;
-            }
-            /* any other refusal, or ENXIO after the plane worked: the plane keeps what it held (the kernel did not
-             * switch); it stays the cursor's only owner and is cleared, never left on the previous image; the next
-             * image is tried again */
-            k->cursor.refused = true;
+            if (e == ENXIO && k->cursor.owner == CUR_PROBE) { cursor_to_sw(k, e); return; }
+            /* any other refusal, or ENXIO once the plane worked: the plane keeps what it held (the kernel did not
+             * switch); it stays the only owner and is cleared, never left on the previous image */
+            k->cursor.refused = true; k->cursor.refused_epoch = k->crtc_epoch;
             if (cursor_clear(k))
-                LOG("cursor: drmModeSetCursor2 %ux%u: %s: the plane is cleared until the next image", k->cursor.cw,
-                    k->cursor.ch, strerror(e));
+                LOG("cursor: drmModeSetCursor2 %ux%u: %s: the plane is cleared until the next image or mode",
+                    k->cursor.cw, k->cursor.ch, strerror(e));
             else
-                LOG("cursor: drmModeSetCursor2 %ux%u: %s: the plane still holds cursor buffer %d", k->cursor.cw, k->cursor.ch,
-                    strerror(e), k->cursor.bound);
+                LOG("cursor: drmModeSetCursor2 %ux%u: %s: the plane still holds cursor buffer %d", k->cursor.cw,
+                    k->cursor.ch, strerror(e), k->cursor.bound);
             return;
         }
-        k->cursor.on = true; k->cursor.bound = k->cursor.cur; k->cursor.sets++;
-        k->cursor.refused = false; k->cursor.clear_failed = false;
+        if (k->cursor.owner == CUR_PROBE) {      /* the plane exists: the software copy is not needed any more */
+            k->cursor.owner = CUR_PLANE;
+            free(k->cursor.img); k->cursor.img = NULL;
+            LOG("cursor: hardware plane %ux%u on %s", k->cursor.cw, k->cursor.ch, k->conn_name);
+        }
+        k->cursor.on = true; k->cursor.bound = k->cursor.cur; k->cursor.epoch = k->crtc_epoch; k->cursor.sets++;
+        k->cursor.clear_failed = false;
     }
     int r = drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
     if (r < 0 && !k->cursor.move_failed)
@@ -456,7 +574,7 @@ static void sw_cursor_damage(kms_t *k, int32_t x, int32_t y, uint32_t w, uint32_
 /* premultiplied ARGB8888 over the XRGB8888 copy of the frame, clipped to the scanout and the mode */
 static void sw_cursor_blend(kms_t *k, dumb_t *b)
 {
-    if (!k->cursor.sw || !k->cursor.dw || !k->cursor.img || !b->map) return;
+    if (k->cursor.owner != CUR_SW || !k->cursor.dw || !k->cursor.img || !b->map) return;
     for (uint32_t r = 0; r < k->cursor.dh; r++) {
         int gy = k->cursor.dy + (int)r, py = gy + k->oy;
         if (gy < 0 || gy >= (int)k->sh || py < 0 || py >= k->mode.vdisplay) continue;
@@ -478,70 +596,64 @@ static void sw_cursor_blend(kms_t *k, dumb_t *b)
     }
 }
 
-/* new state for the software cursor: the old rectangle and the new one are damaged (re-copied, then blended) */
-static void sw_cursor_place(kms_t *k, bool visible, int32_t x, int32_t y)
+/* the software cursor's rectangle for the current state: the old one and the new one are damaged in both buffers
+ * (re-copied from the guest frame, then blended); x, y is the image's top-left (qdp.h) */
+static void sw_cursor_place(kms_t *k)
 {
     if (k->cursor.dw) sw_cursor_damage(k, k->cursor.dx, k->cursor.dy, k->cursor.dw, k->cursor.dh);
-    k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
     k->cursor.dw = k->cursor.dh = 0;
-    if (visible && k->cursor.img) {
-        k->cursor.dx = x + (int32_t)k->cursor.gx - (int32_t)k->cursor.ihx;
-        k->cursor.dy = y + (int32_t)k->cursor.gy - (int32_t)k->cursor.ihy;
+    if (k->cursor.visible && k->cursor.img) {
+        k->cursor.dx = k->cursor.x; k->cursor.dy = k->cursor.y;
         k->cursor.dw = k->cursor.iw; k->cursor.dh = k->cursor.ih;
-        sw_cursor_damage(k, x, y, k->cursor.dw, k->cursor.dh);
+        sw_cursor_damage(k, k->cursor.dx, k->cursor.dy, k->cursor.dw, k->cursor.dh);
     }
     k->cursor.moves++;
 }
 
-/* ... and shown: a flip now, or after the pending one */
-static void sw_cursor_set(kms_t *k, bool visible, int32_t x, int32_t y)
+/* a new glyph, stored only for the owner(s) that may present it: the plane buffer (PROBE, PLANE) and the software copy
+ * (PROBE, SW).  A define without pixels (qdev-host drops absent or oversized images) leaves no image to show. */
+static void cursor_define(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y)
 {
-    sw_cursor_place(k, visible, x, y);
-    if (!k->mode_set || !k->enabled || k->zero_copy) return;
-    if (k->st.t_first_damage == 0) k->st.t_first_damage = now_s();
-    if (!k->flip_pending) do_flip(k); else k->damage_while_pending = true;
+    k->cursor.refused = false; k->cursor.probed = false;
+    k->cursor.have = false;
+    if (!argb || !w || !h) { free(k->cursor.img); k->cursor.img = NULL; k->cursor.copy_lost = false; return; }
+    if (k->cursor.owner != CUR_SW) {
+        if (!k->cursor.cw) {
+            uint64_t cw = 64, ch = 64;
+            drmGetCap(k->fd, DRM_CAP_CURSOR_WIDTH, &cw);
+            drmGetCap(k->fd, DRM_CAP_CURSOR_HEIGHT, &ch);
+            k->cursor.cw = (uint32_t)cw; k->cursor.ch = (uint32_t)ch;
+        }
+        /* never the buffer the plane holds (it stays untouched until the kernel switched away from it) */
+        int next = k->cursor.on ? 1 - k->cursor.bound : 1 - k->cursor.cur;
+        dumb_t *b = &k->cursor.bo[next];
+        if (cursor_bo(k, b)) {
+            memset(b->map, 0, b->size);
+            uint32_t cw = MIN(w, k->cursor.cw), ch = MIN(h, k->cursor.ch);
+            for (uint32_t r = 0; r < ch; r++) memcpy(b->map + (size_t)r * b->pitch, argb + (size_t)r * w, (size_t)cw * 4);
+            if (w > k->cursor.cw || h > k->cursor.ch) LOG("cursor: image %ux%u clipped to the %ux%u plane", w, h, k->cursor.cw, k->cursor.ch);
+            k->cursor.cur = next; k->cursor.w = w; k->cursor.h = h; k->cursor.hot_x = hot_x; k->cursor.hot_y = hot_y;
+            k->cursor.have = true;
+        }
+    }
+    if (k->cursor.owner != CUR_PLANE) {
+        uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
+        if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h; k->cursor.copy_lost = false; }
+        else {
+            free(k->cursor.img); k->cursor.img = NULL; k->cursor.copy_lost = true;
+            if (k->cursor.owner == CUR_SW) LOG("cursor: no memory for a %ux%u image: the software cursor draws none until the next image", w, h);
+        }
+    }
 }
 
 void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y,
                 bool define, bool visible, int32_t x, int32_t y)
 {
     if (!k) return;
-    if (define && argb && w && h) {               /* the software cursor's copy of the image */
-        k->cursor.gx = hot_x; k->cursor.gy = hot_y;
-        uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
-        if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h;
-                 k->cursor.ihx = hot_x; k->cursor.ihy = hot_y; }
-        else { free(k->cursor.img); k->cursor.img = NULL; LOG("cursor: no memory for a %ux%u image: none drawn", w, h); }
-    }
-    if (k->cursor.sw) { sw_cursor_set(k, visible, x, y); return; }
-    if (!k->cursor.cw) {
-        uint64_t cw = 64, ch = 64;
-        drmGetCap(k->fd, DRM_CAP_CURSOR_WIDTH, &cw);
-        drmGetCap(k->fd, DRM_CAP_CURSOR_HEIGHT, &ch);
-        k->cursor.cw = (uint32_t)cw; k->cursor.ch = (uint32_t)ch;
-        LOG("cursor: hardware plane %ux%u on %s", k->cursor.cw, k->cursor.ch, k->conn_name);
-    }
-    if (define && argb && w && h) {
-        /* never the buffer the plane holds (it stays untouched until the kernel switched away from it) */
-        int next = k->cursor.on ? 1 - k->cursor.bound : 1 - k->cursor.cur;
-        dumb_t *b = &k->cursor.bo[next];
-        k->cursor.refused = false;                  /* a refusal belongs to its image: this one gets its own attempt */
-        if (!cursor_bo(k, b)) {                      /* no buffer for this image: no image to show until the next */
-            k->cursor.have = false;
-            k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
-            cursor_clear(k);
-            return;
-        }
-        memset(b->map, 0, b->size);
-        uint32_t cw = MIN(w, k->cursor.cw), ch = MIN(h, k->cursor.ch);
-        for (uint32_t r = 0; r < ch; r++) memcpy(b->map + (size_t)r * b->pitch, argb + (size_t)r * w, (size_t)cw * 4);
-        if (w > k->cursor.cw || h > k->cursor.ch) LOG("cursor: image %ux%u clipped to the %ux%u plane", w, h, k->cursor.cw, k->cursor.ch);
-        k->cursor.cur = next; k->cursor.w = w; k->cursor.h = h; k->cursor.hot_x = hot_x; k->cursor.hot_y = hot_y;
-        k->cursor.have = true;
-    }
     k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
-    cursor_apply(k, define && argb);
-    if (k->cursor.sw) sw_cursor_set(k, visible, x, y);   /* the plane just failed: from now on in software */
+    if (define) cursor_define(k, argb, w, h, hot_x, hot_y);
+    cursor_sync(k);
+    if (k->cursor.owner == CUR_SW) flip_sync(k);   /* the software cursor shows with the next flip */
 }
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
@@ -550,8 +662,7 @@ void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int
     k->spix = pix; k->sstride = stride;
     rect_add(&k->buf[0].dirty, x, y, w, h);
     rect_add(&k->buf[1].dirty, x, y, w, h);
-    if (k->st.t_first_damage == 0) k->st.t_first_damage = now_s();
-    if (!k->flip_pending) do_flip(k); else k->damage_while_pending = true;
+    flip_sync(k);
 }
 
 void kms_stats(kms_t *k, FILE *out, bool reset)
@@ -561,9 +672,11 @@ void kms_stats(kms_t *k, FILE *out, bool reset)
             k->conn_name, k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh, k->zero_copy ? " zero-copy" : "", (unsigned long long)k->st.flips,
             dt > 0 ? k->st.flips / dt : 0.0, k->st.flips ? k->st.lat_sum / k->st.flips * 1e3 : 0.0, k->st.lat_max * 1e3,
             k->st.flips ? k->st.copy_sum / k->st.flips * 1e3 : 0.0, k->st.copy_max * 1e3, k->st.bytes / 1e6);
-    if (k->cursor.cw)
-        fprintf(out, "kms: cursor %ux%u plane: %llu images, %llu moves%s\n", k->cursor.cw, k->cursor.ch,
-                (unsigned long long)k->cursor.sets, (unsigned long long)k->cursor.moves, k->cursor.sw ? " (no plane: software cursor)" : "");
+    if (k->cursor.owner == CUR_PLANE)
+        fprintf(out, "kms: cursor %ux%u plane: %llu images, %llu moves\n", k->cursor.cw, k->cursor.ch,
+                (unsigned long long)k->cursor.sets, (unsigned long long)k->cursor.moves);
+    else if (k->cursor.owner == CUR_SW)
+        fprintf(out, "kms: cursor in the copied frames (no plane): %llu moves\n", (unsigned long long)k->cursor.moves);
     if (reset) { memset(&k->st, 0, sizeof(k->st)); }
     k->st.t_last_print = now;
 }
@@ -587,12 +700,15 @@ void kms_close(kms_t *k)
 {
     if (!k) return;
     if (k->ev_watch) g_source_remove(k->ev_watch);
-    if (k->saved && k->saved->mode_valid)
-        drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
-    else if (k->mode_set)
-        drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-    if (k->saved) drmModeFreeCrtc(k->saved);
+    /* the plane first, so the restored console never shows the guest's glyph */
     int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    int rr = 0;
+    if (k->saved && k->saved->mode_valid)
+        rr = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
+    else if (k->mode_set)
+        rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (rr < 0) LOG("close: restoring the CRTC: %s", strerror(drm_err(rr)));
+    if (k->saved) drmModeFreeCrtc(k->saved);
     if (cr < 0)   /* terminal: the handle of the still-bound buffer is left to the kernel, released with the fd */
         LOG("cursor: close: clearing the plane: %s: cursor buffer %d stays bound; its handle is released with the device",
             strerror(drm_err(cr)), k->cursor.bound);
