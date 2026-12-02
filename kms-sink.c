@@ -51,6 +51,7 @@ struct kms {
     guint ev_watch;
     /* hardware cursor: two buffers of the driver's cursor size, alternated per image */
     struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on, failed; uint64_t sets, moves;
+             bool refused;               /* the plane refused the current image: cleared until the next image */
              /* software cursor (no cursor plane, e.g. simpledrm): blended into the copied frames */
              bool sw; uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh;
              uint32_t ihx, ihy;          /* hotspot of the kept image */
@@ -375,17 +376,29 @@ static void cursor_apply(kms_t *k, bool image)
         if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
         return;
     }
+    if (k->cursor.refused && !image) return;    /* the refused image stays off; the next image is tried */
     if (image || !k->cursor.on) {
         dumb_t *b = &k->cursor.bo[k->cursor.cur];
         if (drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
                               (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y) < 0) {
-            LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s): software cursor in the copied frames%s",
-                k->cursor.cw, k->cursor.ch, strerror(errno), k->conn_name,
-                k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "");
-            k->cursor.sw = true;
+            int e = errno;
+            if (e == ENXIO && !k->cursor.sets) {
+                /* the device has no cursor plane (simpledrm): the one case handed to the software cursor */
+                LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s): software cursor in the copied frames%s",
+                    k->cursor.cw, k->cursor.ch, strerror(e), k->conn_name,
+                    k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "");
+                k->cursor.sw = true;
+                return;
+            }
+            /* any other refusal, or ENXIO after the plane worked: the plane stays the cursor's only owner and is
+             * cleared, never left on the previous image; the next image is tried again */
+            LOG("cursor: drmModeSetCursor2 %ux%u: %s: the plane is cleared until the next image", k->cursor.cw,
+                k->cursor.ch, strerror(e));
+            if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
+            k->cursor.refused = true;
             return;
         }
-        k->cursor.on = true; k->cursor.sets++;
+        k->cursor.on = true; k->cursor.sets++; k->cursor.refused = false;
     }
     drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
     k->cursor.moves++;
@@ -461,7 +474,11 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
     if (define && argb && w && h) {
         int next = 1 - k->cursor.cur;               /* the shown buffer stays untouched until the switch */
         dumb_t *b = &k->cursor.bo[next];
-        if (!cursor_bo(k, b)) { k->cursor.failed = true; return; }
+        if (!cursor_bo(k, b)) {                      /* no buffer: the plane is cleared and not used again */
+            if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
+            k->cursor.failed = true;
+            return;
+        }
         memset(b->map, 0, b->size);
         uint32_t cw = MIN(w, k->cursor.cw), ch = MIN(h, k->cursor.ch);
         for (uint32_t r = 0; r < ch; r++) memcpy(b->map + (size_t)r * b->pitch, argb + (size_t)r * w, (size_t)cw * 4);
