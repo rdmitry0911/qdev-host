@@ -60,6 +60,12 @@
  *   S-08 no cursor-plane ioctls after the refusal
  *   S-09 a visible glyph defined before the first copied modeset is in the first settled frame (no new cursor event)
  *   S-10 likewise when a disabled copied scanout is enabled again in the same mode
+ *   G  software cursor, a glyph without any visible pixel (feat KMS-CURSOR-EMPTY-GLYPH, stand-only; see its commit):
+ *      the pointer is the empty glyph's top-left + its hotspot (qdp.h); the substitute is drawn with its own hotspot there
+ *   G-01 the first glyph empty: a built-in arrow, its hotspot pixel opaque at the pointer
+ *   G-02 an empty glyph after a visible one: the visible one, its hotspot at the pointer
+ *   G-03 a visible glyph after an empty one replaces the substitute
+ *   G-04 scope: on a hardware plane the guest's glyph is shown unchanged (the plane buffer stays clear)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -736,11 +742,53 @@ static void test_owner(void)
     }
 }
 
+/* ------------------------------------------------------------------ G: empty glyph (software cursor) */
+static void test_glyph(void)
+{
+    static uint32_t E[16 * 16];   /* all clear */
+    make_A();
+    /* G-01 */
+    kms_t *k = mk(ENXIO, 64);
+    kms_cursor(k, E, 16, 16, 5, 6, true, true, 10, 20);
+    settle(k);
+    int px = 10 + 5, py = 20 + 6;
+    int d = frame_diff(k, NULL, 0, 0, 0, 0);
+    CHECK(d > 0 && scr(k, px, py) == 0xffffff, "G-01 the first glyph is empty: a built-in arrow is drawn (%d pixels differ "
+          "from the bare frame), opaque white at the pointer %d,%d (0x%06x)", d, px, py, scr(k, px, py));
+    done(k);
+    /* G-02 */
+    k = mk(ENXIO, 64);
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+    kms_cursor(k, E, 16, 16, 5, 6, true, true, 10, 20);
+    settle(k);
+    d = frame_diff(k, A, 16, 16, 10 + 5 - 3, 20 + 6 - 4);
+    CHECK(d == 0, "G-02 an empty glyph after A: A is drawn with its hotspot at the pointer (top-left %d,%d; %d differ)",
+          10 + 5 - 3, 20 + 6 - 4, d);
+    /* G-03 */
+    uint32_t B[8 * 8];
+    for (int i = 0; i < 64; i++) B[i] = 0xff00ff00u;
+    kms_cursor(k, B, 8, 8, 1, 1, true, true, 30, 10);
+    settle(k);
+    d = frame_diff(k, B, 8, 8, 30, 10);
+    CHECK(d == 0, "G-03 a visible glyph after the empty one replaces the substitute (%d differ)", d);
+    done(k);
+    /* G-04 */
+    k = mk(0, 64);
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+    kms_cursor(k, E, 16, 16, 5, 6, true, true, 10, 20);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < 64; y++)
+        for (uint32_t x = 0; x < 64; x++) bad += bo_px(T.s2_bo, x, y) != 0;
+    CHECK(T.n_setcursor2 == 2 && bad == 0, "G-04 a hardware plane shows the guest's empty glyph unchanged (%u set pixels)", bad);
+    done(k);
+}
+
 int main(void)
 {
     test_hw();
     test_sw();
     test_owner();
+    test_glyph();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
