@@ -62,6 +62,7 @@ struct kms {
 
 static void cursor_apply(kms_t *k, bool image);
 static void sw_cursor_blend(kms_t *k, dumb_t *b);
+static void sw_cursor_place(kms_t *k, bool visible, int32_t x, int32_t y);
 
 static void zc_release(kms_t *k)
 {
@@ -388,6 +389,9 @@ static void cursor_apply(kms_t *k, bool image)
                     k->cursor.cw, k->cursor.ch, strerror(e), k->conn_name,
                     k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "");
                 k->cursor.sw = true;
+                /* hand the saved glyph over now: the transition may come from kms_scanout (a copied scanout starting
+                 * or resuming), where no cursor event follows; its own flip, or kms_cursor's, draws it */
+                sw_cursor_place(k, k->cursor.visible, k->cursor.x, k->cursor.y);
                 return;
             }
             /* any other refusal, or ENXIO after the plane worked: the plane stays the cursor's only owner and is
@@ -435,8 +439,8 @@ static void sw_cursor_blend(kms_t *k, dumb_t *b)
     }
 }
 
-/* new state for the software cursor: the old rectangle and the new one are re-copied, then blended */
-static void sw_cursor_set(kms_t *k, bool visible, int32_t x, int32_t y)
+/* new state for the software cursor: the old rectangle and the new one are damaged (re-copied, then blended) */
+static void sw_cursor_place(kms_t *k, bool visible, int32_t x, int32_t y)
 {
     if (k->cursor.dw) sw_cursor_damage(k, k->cursor.dx, k->cursor.dy, k->cursor.dw, k->cursor.dh);
     k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
@@ -448,6 +452,12 @@ static void sw_cursor_set(kms_t *k, bool visible, int32_t x, int32_t y)
         sw_cursor_damage(k, x, y, k->cursor.dw, k->cursor.dh);
     }
     k->cursor.moves++;
+}
+
+/* ... and shown: a flip now, or after the pending one */
+static void sw_cursor_set(kms_t *k, bool visible, int32_t x, int32_t y)
+{
+    sw_cursor_place(k, visible, x, y);
     if (!k->mode_set || !k->enabled || k->zero_copy) return;
     if (k->st.t_first_damage == 0) k->st.t_first_damage = now_s();
     if (!k->flip_pending) do_flip(k); else k->damage_while_pending = true;
