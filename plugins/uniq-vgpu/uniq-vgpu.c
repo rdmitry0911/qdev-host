@@ -4162,7 +4162,8 @@ out:
  * refused before anything is suspended or torn down.  On failure the reason is
  * kept in s->last_reload_error and returned as -errno: -ENOENT/-ENOEXEC from the
  * copy (missing or not an ELF .so with a SONAME), -ELIBACC when dlopen fails
- * (e.g. an undefined symbol), -ENOSYS when a required entry point is missing.  A
+ * (e.g. an undefined symbol), -ENOSYS when a required entry point is missing (with
+ * display-ppi also qmu_display_set_mode_list, which every new Session then needs).  A
  * copy that dlopen'ed but failed the bind stays mapped (it is never used, and its
  * constructors already ran; this is the previous behaviour). */
 static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
@@ -4203,6 +4204,17 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
                    new_path, miss ? miss : "(unknown)");
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s missing %s (not a libmlapi?)\n",
                 new_path, miss ? miss : "(unknown)");
+        return -ENOSYS;
+    }
+    /* D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): the binder takes qmu_display_set_mode_list as
+     * optional, but with display-ppi every new Session needs it (pvg_create_session refuses without it).
+     * Refuse such a successor here, before any suspend or teardown, as an unloadable one (778b7278b): the
+     * live Session keeps serving.  Without display-ppi the export stays optional. */
+    if (s->display_ppi && !nvt->display_set_mode_list) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "%s lacks qmu_display_set_mode_list, which display-ppi=%u needs", new_path, s->display_ppi);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s lacks qmu_display_set_mode_list, which display-ppi=%u "
+                "needs\n", new_path, s->display_ppi);
         return -ENOSYS;
     }
     *ns_out = ns;
