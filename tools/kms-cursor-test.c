@@ -25,6 +25,7 @@
  *   H-06 scanout off takes the cursor off; the next cursor event re-arms it
  *   H-07 a new mode (remode) re-arms the cursor at the new placement
  *   H-08 SetCursor2 refused (ENXIO): no further cursor ioctls
+ *   H-09 the scanout changes size inside the same CRTC mode (centered): the plane follows the new placement
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -264,6 +265,16 @@ static void test_hw(void)
     kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 14, 20);
     CHECK(T.n_setcursor2 == 1 && T.n_move == 0 && T.n_off == 0, "H-08 after SetCursor2 is refused (ENXIO) no further "
           "cursor ioctls (SetCursor2 %d, MoveCursor %d, off %d)", T.n_setcursor2, T.n_move, T.n_off);
+    done(k);
+    /* H-09: no mode of the new size, so the CRTC keeps its mode and the smaller scanout is centered anew */
+    k = mk(0, 64);
+    kms_cursor(k, A, 16, 16, 3, 4, true, true, 5, 6);
+    SW = 48; SH = 32; fill_src(0);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(k);
+    CHECK(k->mode.hdisplay == MW && T.mx == 5 + ox() && T.my == 6 + oy(), "H-09 the scanout is re-centered in the same "
+          "mode (+%d+%d): the plane follows without a cursor event (%d,%d, want %d,%d)", ox(), oy(), T.mx, T.my,
+          5 + ox(), 6 + oy());
     done(k);
 }
 
