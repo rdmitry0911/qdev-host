@@ -25,6 +25,11 @@ void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int
 void kms_stats(kms_t *k, FILE *out, bool reset);
 /* write the buffer currently scanned out as PPM (what the monitor shows) */
 bool kms_dump_front(kms_t *k, const char *path);
+/* The guest's cursor on the CRTC's hardware cursor plane (the scanned-out
+ * picture never carries it). argb: w*h ARGB8888 pixels when the image changed
+ * (define), else NULL; x/y: the image's top-left in scanout coordinates. */
+void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y,
+                bool define, bool visible, int32_t x, int32_t y);
 /* "connected"/"disconnected"/"unknown" from sysfs for the chosen connector */
 const char *kms_connector_status(kms_t *k);
 #endif
