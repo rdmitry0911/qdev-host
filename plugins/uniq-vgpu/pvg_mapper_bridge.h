@@ -42,7 +42,8 @@
  * made the writer refuse its publish. The slot layout changes, so the version does: a reader and a
  * writer of different versions see each other's region as invalid (no bridge), never as slots. */
 #define PVG_BRIDGE_VERSION   2u
-#define PVG_BRIDGE_SLOTS     64u    /* concurrent mapped decode-output surfaces (pools are small) */
+#define PVG_BRIDGE_SLOTS     64u    /* concurrent mapped decode-output surfaces (pools are small; see
+                                      * pvg_mapper_bridge_decode_output_format) */
 #define PVG_BRIDGE_MAX_PAGES 8192u  /* up to 32 MiB: a 4K x420 surface (6075 4 KiB pages) */
 #define PVG_BRIDGE_MAX_PLANES 4u
 
@@ -139,12 +140,43 @@ static inline int pvg_bridge_find_free(const pvg_mapper_bridge *b) {
     return -1;
 }
 
-/* Writer: publish mapping_id -> info. Returns 0, or -1 if the table is full or the surface has too
- * many pages for a slot. Idempotent on the mapping_id (re-publish updates in place). */
+/* Writer: retract a mapping_id (on unmap / teardown). */
+static inline void pvg_mapper_bridge_retract(pvg_mapper_bridge *b, uint32_t mapping_id) {
+    if (!pvg_mapper_bridge_valid(b)) return;
+    int idx = pvg_bridge_find(b, mapping_id);
+    if (idx < 0) return;
+    pvg_bridge_slot *s = &b->slots[idx];
+    uint64_t g = PVG_ATOMIC_LOAD(&s->generation);
+    PVG_ATOMIC_STORE(&s->generation, g | 1ull);
+    PVG_THREAD_FENCE();
+    s->state = 0;
+    s->mapping_id = 0;
+    PVG_THREAD_FENCE();
+    PVG_ATOMIC_STORE(&s->generation, (g | 1ull) + 1ull);
+}
+
+/* VT-ARM64-BRIDGE-SCOPE-01: the bridge holds decode-output surfaces only, the biplanar 4:2:0
+ * formats the video device lands into ('420v'/'420f' 8-bit, 'x420'/'xf20' 10-bit:
+ * apple-videotoolbox vt_land_bpp; Apple's host asks for its pool in these, Dpba). The mapper
+ * publishes every surface the guest maps; on an arm64 guest that is every IOSurface (the stock
+ * driver maps all of them), which filled the 64 slots and left the video pool's surfaces out. */
+static inline int pvg_mapper_bridge_decode_output_format(uint32_t pixel_format) {
+    return pixel_format == 0x34323076u /* '420v' */ || pixel_format == 0x34323066u /* '420f' */ ||
+           pixel_format == 0x78343230u /* 'x420' */ || pixel_format == 0x78663230u /* 'xf20' */;
+}
+
+/* Writer: publish mapping_id -> info. Returns 0 (stored), 1 (not a decode-output surface: not
+ * stored, and a slot the id held before is dropped - the id names another surface now), or -1
+ * if the table is full or the surface has too many pages for a slot. Idempotent on the
+ * mapping_id (re-publish updates in place). */
 static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mapping_id,
                                             const pvg_bridge_publish_info *info) {
     if (!pvg_mapper_bridge_valid(b) || mapping_id == 0) return -1;
     if (info->page_count > PVG_BRIDGE_MAX_PAGES) return -1;
+    if (!pvg_mapper_bridge_decode_output_format(info->pixel_format)) {
+        pvg_mapper_bridge_retract(b, mapping_id);
+        return 1;
+    }
     int idx = pvg_bridge_find(b, mapping_id);
     if (idx < 0) idx = pvg_bridge_find_free(b);
     if (idx < 0) return -1;
@@ -188,21 +220,6 @@ static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mappi
     PVG_THREAD_FENCE();
     PVG_ATOMIC_STORE(&s->generation, (g | 1ull) + 1ull); /* even again: stable */
     return 0;
-}
-
-/* Writer: retract a mapping_id (on unmap / teardown). */
-static inline void pvg_mapper_bridge_retract(pvg_mapper_bridge *b, uint32_t mapping_id) {
-    if (!pvg_mapper_bridge_valid(b)) return;
-    int idx = pvg_bridge_find(b, mapping_id);
-    if (idx < 0) return;
-    pvg_bridge_slot *s = &b->slots[idx];
-    uint64_t g = PVG_ATOMIC_LOAD(&s->generation);
-    PVG_ATOMIC_STORE(&s->generation, g | 1ull);
-    PVG_THREAD_FENCE();
-    s->state = 0;
-    s->mapping_id = 0;
-    PVG_THREAD_FENCE();
-    PVG_ATOMIC_STORE(&s->generation, (g | 1ull) + 1ull);
 }
 
 /* Reader: resolve mapping_id into *out. Returns 0 on a stable hit, -1 on miss. Retries the seqlock

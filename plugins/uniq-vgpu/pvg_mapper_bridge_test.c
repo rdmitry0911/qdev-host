@@ -179,6 +179,48 @@ static int test_guest_page_size(void) {
     return 0;
 }
 
+/* VT-ARM64-BRIDGE-SCOPE-01: the bridge holds decode-output surfaces only - the biplanar 4:2:0 formats the video
+ * device lands into ('420v'/'420f' 8-bit, 'x420'/'xf20' 10-bit; apple-videotoolbox vt_land_bpp). On an arm64 guest
+ * the stock driver maps EVERY IOSurface through the mapper (laptop VM 102, 2026-12-02: 29 RGhA/BGRA/x420 slots live
+ * at an idle desktop, 102 MAPs in a minute), so with every surface published the 64 slots filled and the video
+ * pool's '420v' surface id 70 (MAP logged 13:24:33.051) was never stored: "mapper id 70 is not in the mapper
+ * bridge: frame not landed" x10. Here: 64 non-video publishes take no slot, the '420v' one resolves; every in-scope
+ * format is stored; an id re-published as another format no longer resolves (it names another surface now). */
+static int test_scope(void) {
+    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    if (!b) return 1;
+    pvg_mapper_bridge_init(b, 4096);
+    uint64_t pages[191];
+    for (uint32_t i = 0; i < 191; i++) pages[i] = 0x90000000ull + (uint64_t)i * 16384u;
+    pvg_bridge_publish_info info;
+    memset(&info, 0, sizeof info);
+    info.width = 352; info.height = 352; info.plane_count = 1; info.alloc_size = 61 * 16384;
+    info.page_count = 61; info.gpa_pages = pages; info.page_size = 16384;
+    const uint32_t other[2] = { 0x52476841 /* 'RGhA' */, 0x42475241 /* 'BGRA' */ };
+    for (uint32_t i = 0; i < PVG_BRIDGE_SLOTS; i++) {
+        info.pixel_format = other[i & 1];
+        CHECK(pvg_mapper_bridge_publish(b, 100 + i, &info) == 1);     /* not a decode-output surface: not stored */
+    }
+    pvg_bridge_resolved *r = malloc(sizeof *r);
+    if (!r) { free(b); return 1; }
+    CHECK(pvg_mapper_bridge_lookup(b, 100, r) == -1);
+    info.pixel_format = 0x34323076; /* '420v' 1920x1080, the stand's pool surface */
+    info.width = 1920; info.height = 1080; info.plane_count = 2; info.alloc_size = 3114784; info.page_count = 191;
+    CHECK(pvg_mapper_bridge_publish(b, 70, &info) == 0);
+    CHECK(pvg_mapper_bridge_lookup(b, 70, r) == 0 && r->pixel_format == 0x34323076 && r->page_count == 191);
+    const uint32_t in_scope[3] = { 0x34323066 /* '420f' */, 0x78343230 /* 'x420' */, 0x78663230 /* 'xf20' */ };
+    for (uint32_t i = 0; i < 3; i++) {
+        info.pixel_format = in_scope[i];
+        CHECK(pvg_mapper_bridge_publish(b, 71 + i, &info) == 0 && pvg_mapper_bridge_lookup(b, 71 + i, r) == 0);
+    }
+    info.pixel_format = 0x42475241; /* id 70 unmapped and mapped again as a BGRA surface */
+    CHECK(pvg_mapper_bridge_publish(b, 70, &info) == 1);
+    CHECK(pvg_mapper_bridge_lookup(b, 70, r) == -1);
+    free(r); free(b);
+    printf("ok  decode-output scope: 64 RGhA/BGRA publishes take no slot, '420v'/'420f'/'x420'/'xf20' resolve, a re-used id drops\n");
+    return 0;
+}
+
 int main(void) {
     pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
     if (!b) return 2;
@@ -190,6 +232,7 @@ int main(void) {
     rc |= test_4k_p010(b);
     rc |= test_version();
     rc |= test_guest_page_size();
+    rc |= test_scope();
     free(b);
     if (rc == 0) printf("ALL BRIDGE TESTS PASSED\n");
     return rc;
