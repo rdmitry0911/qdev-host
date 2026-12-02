@@ -28,7 +28,16 @@
  *   H-09 the scanout changes size inside the same CRTC mode (centered): the plane follows the new placement
  *   H-10 the active plane refuses a new image (EIO; also ENXIO once a plane was up): one owner - the plane is cleared,
  *        the copied frame stays bare (no software cursor), moves issue no ioctls, the next image is tried again
- *   H-11 no buffer for a new image: the plane is cleared, the frame stays bare, no further cursor ioctls
+ *   H-11 no buffer for a new image: the plane is cleared, the frame stays bare, moves issue no ioctl
+ *   The plane's binding is modelled as the kernel keeps it (libdrm 2.4.124: the wrappers return -errno): a refused
+ *   SetCursor2 leaves the bound buffer, a refused SetCursor(0) (the atomic disable can fail with -ENOMEM) leaves it
+ *   bound, and SETCRTC carries the cursor binding over.  Ruling 20261202T124301Z:
+ *   H-12 refusal on a new image and the clear refused too: the plane keeps the old buffer (still owned); a later
+ *        hide clears it
+ *   H-13 while the plane still holds a buffer, a new image never goes into that buffer
+ *   H-14 a new CRTC mode whose re-arm is refused: the carried-over binding is cleared (and kept, then cleared later,
+ *        when that clear is refused too)
+ *   H-15 close with the clear refused: the still-bound buffer is not destroyed
  *   S  no cursor plane: the cursor in the copied frames (feat KMS-CURSOR-SW); every check compares the whole
  *      scanned-out buffer with the oracle frame (the guest frame, the cursor image "over" it at its top-left)
  *   S-01 SetCursor2 refused with ENXIO: the cursor is composited into the next copied frame
@@ -78,6 +87,9 @@ static struct {
     uint64_t capw, caph;
     int setcursor2_errno;
     int cursor_create_errno;       /* refuse CreateDumbBuffer for cursor-sized buffers */
+    int clear_errno;               /* refuse SetCursor(0) (atomic plane disable -ENOMEM) */
+    uint32_t bound;                /* the cursor plane's buffer as the kernel holds it (0: none) */
+    int destroyed[48];             /* DestroyDumbBuffer per handle */
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int n_getcap_w, n_getcap_h, n_create, n_setcursor2, n_off, n_move, n_flip;
     uint32_t s2_crtc, s2_bo, s2_w, s2_h; int32_t s2_hx, s2_hy;
@@ -87,13 +99,18 @@ static struct {
 int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h, int32_t hx, int32_t hy)
 {
     T.n_setcursor2++;
-    if (T.setcursor2_errno) { errno = T.setcursor2_errno; return -1; }
+    if (T.setcursor2_errno) { errno = T.setcursor2_errno; return -T.setcursor2_errno; }   /* binding unchanged */
     T.s2_crtc = crtc; T.s2_bo = bo; T.s2_w = w; T.s2_h = h; T.s2_hx = hx; T.s2_hy = hy;
+    T.bound = bo;
     return 0;
 }
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
-    if (!bo) T.n_off++;
+    if (!bo) {
+        T.n_off++;
+        if (T.clear_errno) { errno = T.clear_errno; return -T.clear_errno; }        /* still bound */
+        T.bound = 0;
+    }
     return 0;
 }
 int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) { T.n_move++; T.mx = x; T.my = y; return 0; }
@@ -108,7 +125,7 @@ int t_drmModeCreateDumbBuffer(int fd, uint32_t width, uint32_t height, uint32_t 
     return 0;
 }
 int t_drmModeMapDumbBuffer(int fd, uint32_t handle, uint64_t *offset) { *offset = (uint64_t)handle * SLOT; return 0; }
-int t_drmModeDestroyDumbBuffer(int fd, uint32_t handle) { return 0; }
+int t_drmModeDestroyDumbBuffer(int fd, uint32_t handle) { if (handle < 48) T.destroyed[handle]++; return 0; }
 int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, uint32_t pitch, uint32_t bo, uint32_t *id)
 {
     *id = 1000 + bo;
@@ -379,8 +396,75 @@ static void test_hw(void)
         CHECK(T.n_off == 1 && d == 0, "H-11 no buffer for a new image: the plane is cleared (SetCursor(0) x%d), the frame "
               "stays bare (%d differ)", T.n_off, d);
         kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 26, 31);
-        CHECK(T.n_setcursor2 == s2 && T.n_move == mv && T.n_off == 1, "H-11 then no further cursor ioctls");
+        CHECK(T.n_setcursor2 == s2 && T.n_move == mv && T.n_off == 1 && T.bound == 0, "H-11 then a move issues no cursor "
+              "ioctl and the plane stays clear");
         done(k);
+    }
+    /* H-12 / H-13: the clear is refused too */
+    {
+        uint32_t Gn = 0xff00ff00u, Bl = 0xff0000ffu, Rd = 0xffff0000u;
+        k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        settle(k);
+        uint32_t h1 = T.bound;
+        T.setcursor2_errno = EIO; T.clear_errno = ENOMEM;
+        kms_cursor(k, &Gn, 1, 1, 0, 0, true, true, 25, 30);
+        settle(k);
+        int d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(is_cursor_bo(h1) && T.bound == h1 && bo_px(h1, 0, 0) == A[0] && d == 0, "H-12 refused image, refused clear: "
+              "the plane keeps buffer %u with the old image (0x%08x), still owned; the frame stays bare (%d differ)",
+              T.bound, bo_px(h1, 0, 0), d);
+        /* H-13 */
+        kms_cursor(k, &Bl, 1, 1, 0, 0, true, true, 27, 32);
+        settle(k);
+        CHECK(T.bound == h1 && bo_px(h1, 0, 0) == A[0], "H-13 a newer image while the plane still holds buffer %u is not "
+              "written into it (first pixel 0x%08x, want 0x%08x)", h1, bo_px(h1, 0, 0), A[0]);
+        int offs = T.n_off;
+        T.clear_errno = 0;
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, false, 27, 32);
+        CHECK(T.n_off == offs + 1 && T.bound == 0, "H-12 a later hide retries the clear: the plane holds no buffer "
+              "(SetCursor(0) +%d, bound %u)", T.n_off - offs, T.bound);
+        T.setcursor2_errno = 0;
+        kms_cursor(k, &Rd, 1, 1, 0, 0, true, true, 28, 33);
+        CHECK(is_cursor_bo(T.bound) && bo_px(T.bound, 0, 0) == Rd, "H-12 the next image is shown on the plane again "
+              "(buffer %u, 0x%08x)", T.bound, is_cursor_bo(T.bound) ? bo_px(T.bound, 0, 0) : 0);
+        done(k);
+    }
+    /* H-14: SETCRTC carries the binding over; the re-arm is refused */
+    for (int i = 0; i < 2; i++) {
+        k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 5, 6);
+        settle(k);
+        uint32_t h1 = T.bound;
+        t_modes[0] = k->mode; t_modes[0].type |= DRM_MODE_TYPE_PREFERRED;
+        t_modes[1] = k->mode; t_modes[1].hdisplay = 48; t_modes[1].vdisplay = 32; t_modes[1].type = 0;
+        t_nmodes = 2;
+        T.setcursor2_errno = ENOMEM; T.clear_errno = i ? ENOMEM : 0;
+        int offs = T.n_off;
+        SW = 48; SH = 32; fill_src(0);
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+        settle(k);
+        if (!i) {
+            CHECK(k->mode.hdisplay == 48 && T.n_off == offs + 1 && T.bound == 0, "H-14 new CRTC mode, re-arm refused: the "
+                  "carried-over binding is cleared (SetCursor(0) +%d, bound %u)", T.n_off - offs, T.bound);
+        } else {
+            CHECK(k->mode.hdisplay == 48 && T.n_off == offs + 1 && T.bound == h1 && bo_px(h1, 0, 0) == A[0],
+                  "H-14 new CRTC mode, re-arm and clear refused: buffer %u stays bound and untouched", T.bound);
+            T.clear_errno = 0;
+            kms_cursor(k, NULL, 16, 16, 3, 4, false, false, 5, 6);
+            CHECK(T.bound == 0, "H-14 the clear is retried on the next cursor event (bound %u)", T.bound);
+        }
+        done(k);
+    }
+    /* H-15: close while the clear is refused */
+    {
+        k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 5, 6);
+        uint32_t h1 = T.bound;
+        T.clear_errno = ENOMEM;
+        done(k);
+        CHECK(is_cursor_bo(h1) && T.destroyed[h1] == 0, "H-15 close with the clear refused: the still-bound buffer %u is "
+              "not destroyed (%d)", h1, T.destroyed[h1]);
     }
 }
 
