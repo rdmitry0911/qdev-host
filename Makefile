@@ -115,6 +115,15 @@ tools/scanout-flip-test: tools/scanout-flip-test.c scanout-flip.h qdp.h $(VFU_DE
 scanout-flip-test: tools/scanout-flip-test
 	tools/scanout-flip-test
 
+# Native cases of the guest cursor on a --kms monitor (KMS-CURSOR): the production kms-sink.c compiled into the test
+# with doubles for the DRM calls (no DRM device, no GPU, no VM): "make kms-cursor-test".
+tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS)
+
+.PHONY: kms-cursor-test
+kms-cursor-test: tools/kms-cursor-test
+	tools/kms-cursor-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so
