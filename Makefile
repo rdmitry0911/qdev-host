@@ -120,9 +120,13 @@ scanout-flip-test: tools/scanout-flip-test
 tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS)
 
-.PHONY: kms-cursor-test
+.PHONY: kms-cursor-test kms-cursor-e01
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
+
+# Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
+kms-cursor-e01: tools/kms-cursor-test
+	tools/kms-cursor-test --e01
 
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
