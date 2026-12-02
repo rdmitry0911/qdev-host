@@ -259,9 +259,14 @@ static void vt_log(vt_dev *d, int level, const char *fmt, ...)
 
 /* backend=sw (software decode on the host CPU, user decision 2026-12-02 for arm64 hosts with no
  * usable hardware decoder): libavcodec slice threads when the plugin args do not say (`threads=`,
- * 0 = libavcodec's choice, 1..VTPV_LAVC_MAX_THREADS). See vtpv_lavc_set_threads. */
+ * 0 = libavcodec's choice, 1..VT_SW_THREADS_MAX). See vtpv_lavc_set_threads. */
 #ifndef VT_SW_THREADS_DEFAULT
 #define VT_SW_THREADS_DEFAULT 1
+#endif
+/* the threads= bound, defined here so the no-libavcodec build (VT_LAVC=0) parses the same arguments */
+#define VT_SW_THREADS_MAX 64
+#ifdef VTPV_HAVE_LAVC
+_Static_assert(VT_SW_THREADS_MAX == VTPV_LAVC_MAX_THREADS, "threads= bound = the stream core's");
 #endif
 
 /* ---- guest memory via the DMA regions (called under d->m) ----------- */
@@ -1043,8 +1048,9 @@ static void vt_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, boo
     pthread_mutex_unlock(&d->m);
 }
 
-/* One `key=value` of the plugin args (comma separated), copied into out; false when absent. */
-static bool vt_arg(const char *args, const char *key, char *out, size_t cap)
+/* One `key=value` of the plugin args (comma separated, whole tokens: the key starts the token), copied into out.
+ * 1 = found, 0 = absent, -1 = the value does not fit out (never truncated: the caller refuses it). */
+static int vt_arg(const char *args, const char *key, char *out, size_t cap)
 {
     size_t kl = strlen(key);
     for (const char *p = args; p && *p; ) {
@@ -1052,14 +1058,14 @@ static bool vt_arg(const char *args, const char *key, char *out, size_t cap)
         size_t n = end ? (size_t)(end - p) : strlen(p);
         if (n > kl && !strncmp(p, key, kl) && p[kl] == '=') {
             size_t vl = n - kl - 1;
-            if (vl >= cap) vl = cap - 1;
+            if (vl >= cap) return -1;
             memcpy(out, p + kl + 1, vl);
             out[vl] = 0;
-            return true;
+            return 1;
         }
         p = end ? end + 1 : NULL;
     }
-    return false;
+    return 0;
 }
 
 static int vt_parse_identity_irq(vt_dev *d, const char *args)
@@ -1068,17 +1074,21 @@ static int vt_parse_identity_irq(vt_dev *d, const char *args)
     d->pci_vendor = VT_PCI_VENDOR;
     d->pci_device = VT_PCI_DEVICE;
     d->irq_mode = PVG_IRQ_MODE_MSI;
-    if (vt_arg(args, "vendor-id", v, sizeof v)) {
+    int r;
+    if ((r = vt_arg(args, "vendor-id", v, sizeof v)) < 0) return -EINVAL;
+    if (r) {
         char *e; unsigned long x = strtoul(v, &e, 0);
         if (*e || x == 0 || x > 0xfffe) return -EINVAL;
         d->pci_vendor = (uint16_t)x;
     }
-    if (vt_arg(args, "device-id", v, sizeof v)) {
+    if ((r = vt_arg(args, "device-id", v, sizeof v)) < 0) return -EINVAL;
+    if (r) {
         char *e; unsigned long x = strtoul(v, &e, 0);
         if (*e || x > 0xffff) return -EINVAL;
         d->pci_device = (uint16_t)x;
     }
-    if (vt_arg(args, "irq", v, sizeof v)) {
+    if ((r = vt_arg(args, "irq", v, sizeof v)) < 0) return -EINVAL;
+    if (r) {
         if (!strcmp(v, "msix")) d->irq_mode = PVG_IRQ_MODE_MSI;
         else if (!strcmp(v, "intx")) d->irq_mode = PVG_IRQ_MODE_INTX;
         else if (!strcmp(v, "auto")) d->irq_mode = PVG_IRQ_MODE_AUTO;
@@ -1149,10 +1159,13 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         char want[16] = "auto";
         const char *gpu = NULL, *q;
         int try_nvdec, try_vaapi, legacy, sw;
-        if (args && (q = strstr(args, "backend="))) {
-            size_t n = strcspn(q + 8, ", ");
-            if (n >= sizeof want) n = sizeof want - 1;
-            memcpy(want, q + 8, n); want[n] = 0;
+        /* VT-SW-ARGS-01: the backend key alone selects (a whole `backend=` token; "backend=sw" inside another
+         * argument's value has no authority), and a value that does not fit is refused, never truncated */
+        if (vt_arg(args, "backend", want, sizeof want) < 0) {
+            vt_log(d, 1, "bad backend= in the plugin args (too long)");
+            pthread_mutex_destroy(&d->m);
+            free(d);
+            return -EINVAL;
         }
         if (args && (q = strstr(args, "gpu=")))     gpu = q + 4;
         sw        = !strcmp(want, "sw");
@@ -1160,16 +1173,18 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         try_nvdec = !sw && strncmp(want, "vaapi", 5) != 0; /* auto or nvdec */
         try_vaapi = !sw && strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
         {
-            /* threads= is a software-core setting: refused with any other backend, and out of
-             * range, rather than ignored */
-            char tv[16];
+            /* threads= is a software-core setting: refused with any other backend, and unless the whole
+             * value is 1-2 decimal digits within 0..VT_SW_THREADS_MAX (VT-SW-ARGS-01), rather than ignored */
+            char tv[3];
             int th = VT_SW_THREADS_DEFAULT;
-            if (vt_arg(args, "threads", tv, sizeof tv)) {
-                char *e = NULL;
-                long l = strtol(tv, &e, 10);
-                if (!sw || !*tv || *e || l < 0 || l > VTPV_LAVC_MAX_THREADS) {
-                    vt_log(d, 1, "bad threads=%s in the plugin args (backend=sw only, 0..%d)", tv,
-                           VTPV_LAVC_MAX_THREADS);
+            int tr = vt_arg(args, "threads", tv, sizeof tv);
+            if (tr != 0) {
+                long l = -1;
+                if (tr > 0 && tv[0] >= '0' && tv[0] <= '9' && (!tv[1] || (tv[1] >= '0' && tv[1] <= '9')))
+                    l = strtol(tv, NULL, 10);
+                if (!sw || l < 0 || l > VT_SW_THREADS_MAX) {
+                    vt_log(d, 1, "bad threads=%s in the plugin args (backend=sw only, 0..%d)", tr > 0 ? tv : "(too long)",
+                           VT_SW_THREADS_MAX);
                     pthread_mutex_destroy(&d->m);
                     free(d);
                     return -EINVAL;
