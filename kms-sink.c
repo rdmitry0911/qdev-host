@@ -50,12 +50,17 @@ struct kms {
     const uint8_t *spix;
     guint ev_watch;
     /* hardware cursor: two buffers of the driver's cursor size, alternated per image */
-    struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on, failed; uint64_t sets, moves; } cursor;
+    struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on, failed; uint64_t sets, moves;
+             /* software cursor (no cursor plane, e.g. simpledrm): blended into the copied frames */
+             bool sw; uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh;
+             uint32_t ihx, ihy;          /* hotspot of the kept image */
+             uint32_t gx, gy; } cursor;  /* hotspot of the guest's latest glyph (position = top-left + it) */
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
 };
 
 static void cursor_apply(kms_t *k, bool image);
+static void sw_cursor_blend(kms_t *k, dumb_t *b);
 
 static void zc_release(kms_t *k)
 {
@@ -256,7 +261,9 @@ static void do_flip(kms_t *k)
 {
     int back = 1 - k->front;
     double t0 = now_s();
+    if (k->cursor.sw && k->cursor.dw) rect_add(&k->buf[back].dirty, k->cursor.dx, k->cursor.dy, (int)k->cursor.dw, (int)k->cursor.dh);
     uint64_t bytes = copy_dirty(k, &k->buf[back]);
+    sw_cursor_blend(k, &k->buf[back]);
     double tc = now_s() - t0;
     k->st.copy_sum += tc; if (tc > k->st.copy_max) k->st.copy_max = tc; k->st.bytes += bytes;
     if (drmModePageFlip(k->fd, k->crtc_id, k->buf[back].fb, DRM_MODE_PAGE_FLIP_EVENT, k) < 0) {
@@ -363,7 +370,7 @@ static bool cursor_bo(kms_t *k, dumb_t *b)
 
 static void cursor_apply(kms_t *k, bool image)
 {
-    if (!k->mode_set || k->cursor.failed) return;
+    if (!k->mode_set || k->cursor.failed || k->cursor.sw) return;
     if (!k->cursor.visible || !k->cursor.have || !k->enabled) {
         if (k->cursor.on) { drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0); k->cursor.on = false; }
         return;
@@ -372,9 +379,10 @@ static void cursor_apply(kms_t *k, bool image)
         dumb_t *b = &k->cursor.bo[k->cursor.cur];
         if (drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
                               (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y) < 0) {
-            LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s)",
-                k->cursor.cw, k->cursor.ch, strerror(errno), k->conn_name);
-            k->cursor.failed = true;
+            LOG("cursor: drmModeSetCursor2 %ux%u: %s (no hardware cursor on %s): software cursor in the copied frames%s",
+                k->cursor.cw, k->cursor.ch, strerror(errno), k->conn_name,
+                k->zero_copy ? " - but this scanout is zero-copy, so it stays invisible (use --kms-copy)" : "");
+            k->cursor.sw = true;
             return;
         }
         k->cursor.on = true; k->cursor.sets++;
@@ -383,10 +391,66 @@ static void cursor_apply(kms_t *k, bool image)
     k->cursor.moves++;
 }
 
+static void sw_cursor_damage(kms_t *k, int32_t x, int32_t y, uint32_t w, uint32_t h)
+{
+    rect_add(&k->buf[0].dirty, x, y, (int)w, (int)h);
+    rect_add(&k->buf[1].dirty, x, y, (int)w, (int)h);
+}
+
+/* premultiplied ARGB8888 over the XRGB8888 copy of the frame, clipped to the scanout and the mode */
+static void sw_cursor_blend(kms_t *k, dumb_t *b)
+{
+    if (!k->cursor.sw || !k->cursor.dw || !k->cursor.img || !b->map) return;
+    for (uint32_t r = 0; r < k->cursor.dh; r++) {
+        int gy = k->cursor.dy + (int)r, py = gy + k->oy;
+        if (gy < 0 || gy >= (int)k->sh || py < 0 || py >= k->mode.vdisplay) continue;
+        uint32_t *dst = (uint32_t *)(b->map + (size_t)py * b->pitch);
+        const uint32_t *src = k->cursor.img + (size_t)r * k->cursor.iw;
+        for (uint32_t c = 0; c < k->cursor.dw; c++) {
+            int gx = k->cursor.dx + (int)c, px = gx + k->ox;
+            if (gx < 0 || gx >= (int)k->sw || px < 0 || px >= k->mode.hdisplay) continue;
+            uint32_t sp = src[c], a = sp >> 24;
+            if (!a) continue;
+            if (a == 255) { dst[px] = sp; continue; }
+            uint32_t d = dst[px], o = 0xff000000u;
+            for (int sh = 0; sh < 24; sh += 8) {
+                uint32_t v = ((sp >> sh) & 0xff) + ((((d >> sh) & 0xff) * (255 - a) + 127) / 255);
+                o |= (v > 255 ? 255 : v) << sh;
+            }
+            dst[px] = o;
+        }
+    }
+}
+
+/* new state for the software cursor: the old rectangle and the new one are re-copied, then blended */
+static void sw_cursor_set(kms_t *k, bool visible, int32_t x, int32_t y)
+{
+    if (k->cursor.dw) sw_cursor_damage(k, k->cursor.dx, k->cursor.dy, k->cursor.dw, k->cursor.dh);
+    k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
+    k->cursor.dw = k->cursor.dh = 0;
+    if (visible && k->cursor.img) {
+        k->cursor.dx = x + (int32_t)k->cursor.gx - (int32_t)k->cursor.ihx;
+        k->cursor.dy = y + (int32_t)k->cursor.gy - (int32_t)k->cursor.ihy;
+        k->cursor.dw = k->cursor.iw; k->cursor.dh = k->cursor.ih;
+        sw_cursor_damage(k, x, y, k->cursor.dw, k->cursor.dh);
+    }
+    k->cursor.moves++;
+    if (!k->mode_set || !k->enabled || k->zero_copy) return;
+    if (k->st.t_first_damage == 0) k->st.t_first_damage = now_s();
+    if (!k->flip_pending) do_flip(k); else k->damage_while_pending = true;
+}
+
 void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y,
                 bool define, bool visible, int32_t x, int32_t y)
 {
     if (!k || k->cursor.failed) return;
+    if (define && argb && w && h) {               /* the software cursor's copy of the image */
+        k->cursor.gx = hot_x; k->cursor.gy = hot_y;
+        uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
+        if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h;
+                 k->cursor.ihx = hot_x; k->cursor.ihy = hot_y; }
+    }
+    if (k->cursor.sw) { sw_cursor_set(k, visible, x, y); return; }
     if (!k->cursor.cw) {
         uint64_t cw = 64, ch = 64;
         drmGetCap(k->fd, DRM_CAP_CURSOR_WIDTH, &cw);
@@ -407,6 +471,7 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
     }
     k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
     cursor_apply(k, define && argb);
+    if (k->cursor.sw) sw_cursor_set(k, visible, x, y);   /* the plane just failed: from now on in software */
 }
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
@@ -459,6 +524,7 @@ void kms_close(kms_t *k)
     if (k->saved) drmModeFreeCrtc(k->saved);
     if (k->cursor.on) drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->cursor.bo[i]);
+    free(k->cursor.img);
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
     drmDropMaster(k->fd);
