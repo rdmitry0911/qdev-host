@@ -22,7 +22,8 @@
  * Usage: selftest PLUGIN.so [--personality DEVICE_ID | --fw-identity | --display-ppi N]
  * With --reload-ppi-noexport N (and --reload CYCLES GOLDEN), the full run boots
  * with display-ppi=N and step 10g reloads to a copy of GOLDEN without the
- * qmu_display_set_mode_list export: refused before any teardown.
+ * qmu_display_set_mode_list export: refused before any teardown; 10g-long repeats it with
+ * a successor path of 520 bytes (the reason must survive the 512-byte last_reload_error).
  * With --display-ppi, the stock personality runs with display-ppi=N: refused
  * values first, then the configured list with the physical size at N
  * pixels per inch (installed at realize) and a UI request at that density
@@ -1856,6 +1857,60 @@ int main(int argc, char **argv)
                               "no-export successor: the live Session consumes new work (FIFO_READ %u)",
                               rd(PVG_REG_FIFO_READ));
                         free(nox);
+                        /* 10g-long (ruling 20261202T110258Z, finding 1): last_reload_error is a 512-byte field
+                         * (pvg.h).  For a successor path of 511 bytes or more the report must still name the
+                         * missing export and the display-ppi: the reason comes first, only the path is cut.
+                         * The same no-export copy, minted under a 500-byte directory (path 520 bytes). */
+                        {
+                            char deep[600], ml[64], lrep[2048], lerr[600] = "";
+                            size_t dl = (size_t)snprintf(deep, sizeof(deep), "%s", root);
+                            while (dl < 500) {
+                                size_t seg = 500 - dl - 1;
+                                if (seg > 200) { seg = 200; }
+                                if (seg < 1) { break; }
+                                deep[dl++] = '/';
+                                memset(deep + dl, 'p', seg);
+                                dl += seg;
+                                deep[dl] = '\0';
+                                (void)mkdir(deep, 0700);
+                            }
+                            char *lp = mint_instance(reload_golden, sib, 92, deep, ml, sizeof(ml));
+                            int lh = lp ? hide_dynstr_export(lp, "qmu_display_set_mode_list") : -1;
+                            CHECK(lp && lh == 0 && strlen(lp) >= 511, "long-path no-export successor: minted without the "
+                                  "export, path %zu bytes (>= 511, the field is 512)", lp ? strlen(lp) : 0);
+                            const uint32_t pos2 = rd(PVG_REG_FIFO_READ);
+                            r = ops->quiesce(priv);
+                            int rl = (lp && lh == 0) ? ops->reload(priv, lp, 0) : -1;   /* transparent */
+                            ops->resume(priv);
+                            ops->backend_report(priv, lrep, sizeof(lrep));
+                            {
+                                const char *e = strstr(lrep, "last_reload_error='");
+                                if (e) {
+                                    e += strlen("last_reload_error='");
+                                    const char *q = strrchr(e, '\'');
+                                    if (q && q >= e) { snprintf(lerr, sizeof(lerr), "%.*s", (int)(q - e), e); }
+                                }
+                            }
+                            char want_ppi[32];
+                            snprintf(want_ppi, sizeof(want_ppi), "display-ppi=%u", reload_ppi_noexport);
+                            CHECK(rl == -ENOSYS && strstr(lerr, "qmu_display_set_mode_list") && strstr(lerr, want_ppi) &&
+                                  strlen(lerr) <= 511, "long-path no-export successor: refused (rc=%d) and the report keeps "
+                                  "the missing export and %s (%zu bytes: %.120s...)", rl, want_ppi, strlen(lerr), lerr);
+                            CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos2,
+                                  "long-path no-export successor: the live Session is untouched (protocol %u, FIFO_READ %u)",
+                                  rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
+                            uint32_t nop2[3] = { 0x03, 12, 0x6ffe };
+                            /* a stopped device reads FIFO_READ as all-ones: never write the ring out of bounds */
+                            const bool ring_ok = pos2 <= 0x10000u - 12u;
+                            if (ring_ok) {
+                                memcpy(fifo + 0x1000 + pos2, nop2, sizeof(nop2));
+                                wr(PVG_REG_FIFO_WRITE, pos2 + 12);
+                            }
+                            CHECK(ring_ok && wait_reg(PVG_REG_FIFO_READ, pos2 + 12, 5.0),
+                                  "long-path no-export successor: the live Session consumes new work (FIFO_READ %u)",
+                                  rd(PVG_REG_FIFO_READ));
+                            free(lp);
+                        }
                     }
                     wr(PVG_REG_FIFO_ENABLE, 0);
                 }
