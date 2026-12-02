@@ -11,6 +11,8 @@
  * the shared pvg-intx state, tested in plugins/uniq-vgpu/pvg_intx_test.c.
  *
  * Usage: test_vt_identity PLUGIN.so [SCRATCH_DIR]
+ *   VT_TEST_EXPECT_LAVC=0: the plugin is the no-libavcodec build (VT_LAVC=0); backend=sw must then leave the device
+ *   without codecs (default 1: the libavcodec build, backend=sw opens the software stream core).
  */
 #define _GNU_SOURCE
 #include "qdp.h"
@@ -187,11 +189,15 @@ int main(int argc, char **argv)
      * falls back to it. threads= belongs to backend=sw only. No GPU is touched by any of these cases. */
     {
         const char *swbase = "render_node=/nonexistent/renderD999,worker=0,vendor-id=0x106b,device-id=0x1a03,irq=auto";
+        const bool lavc = !getenv("VT_TEST_EXPECT_LAVC") || strcmp(getenv("VT_TEST_EXPECT_LAVC"), "0") != 0;
         snprintf(args, sizeof(args), "%s,backend=sw", swbase);
         if (run_case(ops, dir, args, cfg, &s) < 0) {
             check(false, "backend=sw: setup (rc %d)", s.rc);
-        } else if (strstr(g_log, "this build has none")) {
-            printf("SKIP: backend=sw checks (plugin built without libavcodec)\n");
+        } else if (!lavc) {
+            /* the no-libavcodec build: the defined refusal state - setup succeeds, the device advertises no codecs */
+            check(strstr(g_log, "backend=sw needs libavcodec") != NULL && strstr(g_log, "no backend)") != NULL &&
+                  !strstr(g_log, "software decode on the host CPU") && !strstr(g_log, "VA-API") && !strstr(g_log, "CUDA"),
+                  "backend=sw without libavcodec (VT_LAVC=0): no codecs, no other backend tried");
             end_case(&s);
         } else {
             check(strstr(g_log, "stream decode (libavcodec, software)") != NULL &&
@@ -228,6 +234,23 @@ int main(int argc, char **argv)
         check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=65: setup refused (0..64)");
         snprintf(args, sizeof(args), "%s,backend=sw,threads=x", swbase);
         check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=x: setup refused");
+        /* QMAC ruling 20261202T121730Z (VT-SW-ARGS-01): keys match whole key=value tokens, and a value is validated whole.
+         * (a) backend=sw inside another argument's value has no authority: the backend key says vaapi. */
+        snprintf(args, sizeof(args), "render_node=/nonexistent/backend=sw,backend=vaapi,worker=0");
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=sw inside render_node's value: setup (rc %d)", s.rc);
+        else {
+            check(!strstr(g_log, "software") && strstr(g_log, "no backend)") != NULL,
+                  "render_node=/nonexistent/backend=sw,backend=vaapi: VA-API selected, no backend, not the software core");
+            end_case(&s);
+        }
+        /* (b) an over-long threads value is refused, not truncated into a valid one */
+        snprintf(args, sizeof(args), "backend=sw,threads=0000000000000000junk,worker=0");
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=0000000000000000junk: setup refused");
+        snprintf(args, sizeof(args), "%s,backend=sw,threads=+4", swbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=sw,threads=+4: setup refused (decimal digits only)");
+        /* (c) an over-long backend value is refused, not truncated */
+        snprintf(args, sizeof(args), "%s,backend=swswswswswswswswsw", swbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=swswswswswswswswsw (over-long): setup refused");
     }
 
     /* bad args refuse setup */

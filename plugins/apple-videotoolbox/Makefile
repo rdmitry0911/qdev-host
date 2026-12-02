@@ -179,6 +179,14 @@ $(BUILD)/test-vt-identity: test_vt_identity.c ../uniq-vgpu/vfu_mini_client.h $(B
 	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_vt_identity.c -L$(VFU_LIBDIR) -lvfio-user \
 	    -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
 
+# The supported no-libavcodec configuration (VT_LAVC=0, no VTPV_HAVE_LAVC): it must build, and the same identity test
+# on it requires backend=sw to leave the device without codecs (QMAC ruling 20261202T121730Z, VT-SW-ARGS-01).
+.PHONY: test-vt-identity-nolavc
+test-vt-identity-nolavc: $(BUILD)/test-vt-identity
+	@$(MAKE) --no-print-directory VT_LAVC=0 BUILD=$(BUILD)/nolavc $(BUILD)/nolavc/apple-videotoolbox.so
+	@echo "== no-libavcodec build (VT_LAVC=0): builds; backend=sw leaves no codecs =="; \
+	 VT_TEST_EXPECT_LAVC=0 $(BUILD)/test-vt-identity $(BUILD)/nolavc/apple-videotoolbox.so
+
 $(BUILD)/test-plugin: test_plugin.c $(BUILD)/apple-videotoolbox.so | $(BUILD)
 	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_plugin.c -ldl
 
@@ -219,6 +227,7 @@ ifeq ($(HAVE_VA),1)
 	@echo "== plugin ABI smoke =="; $(BUILD)/test-plugin $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory $(BUILD)/test-vt-identity
 	@echo "== PCI identity + irq modes (106b:1a03 for arm64, INTx) =="; $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
+	@$(MAKE) --no-print-directory test-vt-identity-nolavc
 ifeq ($(HAVE_LAVC),1)
 	@$(MAKE) --no-print-directory $(BUILD)/test-lavc $(BUILD)/test-aw-replay-lavc $(BUILD)/test-lavc-land \
 	   $(BUILD)/test-lavc-payload $(BUILD)/gva-payload $(BUILD)/test-vt-land-lavc $(BUILD)/test-lavc-hevc10
