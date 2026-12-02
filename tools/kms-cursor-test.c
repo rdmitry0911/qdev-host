@@ -37,7 +37,17 @@
  *   H-13 while the plane still holds a buffer, a new image never goes into that buffer
  *   H-14 a new CRTC mode whose re-arm is refused: the carried-over binding is cleared (and kept, then cleared later,
  *        when that clear is refused too)
- *   H-15 close with the clear refused: the still-bound buffer is not destroyed
+ *   H-15 close with the clear refused: the still-bound buffer is not destroyed, but the sink's mapping of it is gone
+ *   O   the cursor state machine row by row (ruling 20261202T130107Z; the table is in the KMS-CURSOR R6 request):
+ *   O-01 map-offset (MAP_DUMB) refused for a new image: the created handle is destroyed, the slot left empty, no image
+ *        shown; the next image allocates afresh - no handle outlives its slot
+ *   O-02 the same for a refused mmap
+ *   O-03 a glyph defined while hidden, its clear refused, then show only: the new glyph and hotspot go to the plane
+ *   O-04 a refused glyph, then a valid glyph defined while hidden, then show only: the new glyph is submitted
+ *   O-05 MoveCursor refused: binding unchanged; the next move is issued again and lands
+ *   O-06 scanout off with the clear refused: the plane keeps its buffer; the next event retries the clear
+ *   O-07 DRM_CAP_CURSOR_* refused: the 64x64 default
+ *   S-11 no memory for a new software-cursor image: the old image is not drawn in its place; the next image is drawn
  *   S  no cursor plane: the cursor in the copied frames (feat KMS-CURSOR-SW); every check compares the whole
  *      scanned-out buffer with the oracle frame (the guest frame, the cursor image "over" it at its top-left)
  *   S-01 SetCursor2 refused with ENXIO: the cursor is composited into the next copied frame
@@ -55,8 +65,13 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+void *t_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+void *t_realloc(void *p, size_t n);
+#define mmap t_mmap
+#define realloc t_realloc
 
 #define drmModeSetCursor2 t_drmModeSetCursor2
 #define drmModeSetCursor t_drmModeSetCursor
@@ -72,6 +87,8 @@
 #define drmGetCap t_drmGetCap
 #define drmDropMaster t_drmDropMaster
 #include "kms-sink.c"
+#undef mmap
+#undef realloc
 
 static int checks, failures;
 #define CHECK(c, ...) do { checks++; if (c) { printf("PASS "); } else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
@@ -90,6 +107,10 @@ static struct {
     int clear_errno;               /* refuse SetCursor(0) (atomic plane disable -ENOMEM) */
     uint32_t bound;                /* the cursor plane's buffer as the kernel holds it (0: none) */
     int destroyed[48];             /* DestroyDumbBuffer per handle */
+    int map_errno;                 /* refuse MAP_DUMB for cursor-sized buffers */
+    int mmap_fail;                 /* refuse that many mmaps of cursor-sized buffers (ENOMEM) */
+    int move_errno, getcap_errno;
+    int realloc_fail;              /* refuse that many reallocs (the software cursor's image copy) */
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int n_getcap_w, n_getcap_h, n_create, n_setcursor2, n_off, n_move, n_flip;
     uint32_t s2_crtc, s2_bo, s2_w, s2_h; int32_t s2_hx, s2_hy;
@@ -113,7 +134,13 @@ int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t 
     }
     return 0;
 }
-int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) { T.n_move++; T.mx = x; T.my = y; return 0; }
+int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y)
+{
+    T.n_move++;
+    if (T.move_errno) { errno = T.move_errno; return -T.move_errno; }
+    T.mx = x; T.my = y;
+    return 0;
+}
 int t_drmModeCreateDumbBuffer(int fd, uint32_t width, uint32_t height, uint32_t bpp, uint32_t flags,
                               uint32_t *handle, uint32_t *pitch, uint64_t *size)
 {
@@ -124,7 +151,14 @@ int t_drmModeCreateDumbBuffer(int fd, uint32_t width, uint32_t height, uint32_t 
     *handle = hd; *pitch = p; *size = (uint64_t)p * height;
     return 0;
 }
-int t_drmModeMapDumbBuffer(int fd, uint32_t handle, uint64_t *offset) { *offset = (uint64_t)handle * SLOT; return 0; }
+int t_drmModeMapDumbBuffer(int fd, uint32_t handle, uint64_t *offset)
+{
+    if (T.map_errno && handle < NSLOT && T.bw[handle] == T.capw && T.bh[handle] == T.caph) {
+        errno = T.map_errno; return -T.map_errno;
+    }
+    *offset = (uint64_t)handle * SLOT;
+    return 0;
+}
 int t_drmModeDestroyDumbBuffer(int fd, uint32_t handle) { if (handle < 48) T.destroyed[handle]++; return 0; }
 int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, uint32_t pitch, uint32_t bo, uint32_t *id)
 {
@@ -151,9 +185,24 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 }
 int t_drmGetCap(int fd, uint64_t cap, uint64_t *v)
 {
-    if (cap == DRM_CAP_CURSOR_WIDTH) { T.n_getcap_w++; *v = T.capw; return 0; }
-    if (cap == DRM_CAP_CURSOR_HEIGHT) { T.n_getcap_h++; *v = T.caph; return 0; }
+    if (cap == DRM_CAP_CURSOR_WIDTH) { T.n_getcap_w++; if (T.getcap_errno) goto refuse; *v = T.capw; return 0; }
+    if (cap == DRM_CAP_CURSOR_HEIGHT) { T.n_getcap_h++; if (T.getcap_errno) goto refuse; *v = T.caph; return 0; }
     errno = EINVAL; return -1;
+refuse:
+    errno = T.getcap_errno; return -T.getcap_errno;
+}
+void *t_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    uint32_t hd = (uint32_t)(off / SLOT);
+    if (T.mmap_fail > 0 && hd < NSLOT && T.bw[hd] == T.capw && T.bh[hd] == T.caph) {
+        T.mmap_fail--; errno = ENOMEM; return MAP_FAILED;
+    }
+    return mmap(addr, len, prot, flags, fd, off);
+}
+void *t_realloc(void *p, size_t n)
+{
+    if (T.realloc_fail > 0) { T.realloc_fail--; return NULL; }
+    return realloc(p, n);
 }
 int t_drmDropMaster(int fd) { return 0; }
 
@@ -461,10 +510,16 @@ static void test_hw(void)
         k = mk(0, 64);
         kms_cursor(k, A, 16, 16, 3, 4, true, true, 5, 6);
         uint32_t h1 = T.bound;
+        void *bmap = k->cursor.bo[k->cursor.bound].map;
+        size_t bsz = k->cursor.bo[k->cursor.bound].size;
         T.clear_errno = ENOMEM;
         done(k);
+        unsigned char vec[16];
+        int mc = bmap ? mincore(bmap, bsz, vec) : 0, mce = errno;
         CHECK(is_cursor_bo(h1) && T.destroyed[h1] == 0, "H-15 close with the clear refused: the still-bound buffer %u is "
               "not destroyed (%d)", h1, T.destroyed[h1]);
+        CHECK(bmap && mc < 0 && mce == ENOMEM, "H-15 ... but the sink's mapping of it is gone after close (mincore rc %d, "
+              "errno %d)", mc, mce);
     }
 }
 
@@ -554,10 +609,138 @@ static void test_sw(void)
     done(k);
 }
 
+/* ------------------------------------------------------------------ O: the state machine, row by row */
+static uint32_t live_cursor_handles(void)   /* cursor-sized handles created and not destroyed */
+{
+    uint32_t n = 0;
+    for (uint32_t h = 1; h <= T.next_handle && h < NSLOT; h++) n += is_cursor_bo(h) && !T.destroyed[h];
+    return n;
+}
+static void test_owner(void)
+{
+    uint32_t Gn = 0xff00ff00u, Bl = 0xff0000ffu, Rd = 0xffff0000u;
+    make_A();
+    /* O-01 / O-02: a refused MAP_DUMB or mmap for a new image */
+    for (int i = 0; i < 2; i++) {
+        const char *what = i ? "mmap" : "MAP_DUMB";
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        settle(k);
+        uint32_t h1 = T.bound, l0 = live_cursor_handles();
+        for (int n = 0; n < 2; n++) {
+            if (i) T.mmap_fail = 1; else T.map_errno = ENOSPC;
+            kms_cursor(k, &Gn, 1, 1, 0, 0, true, true, 25, 30);
+            settle(k);
+        }
+        int d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(l0 == 1 && live_cursor_handles() == 1 && T.bound == 0 && d == 0, "O-0%d %s refused twice for a new image: each "
+              "created handle is destroyed (live cursor handles %u, want 1: buffer %u), the plane is cleared (bound %u) "
+              "and nothing is drawn (%d differ)", i + 1, what, live_cursor_handles(), h1, T.bound, d);
+        T.map_errno = 0; T.mmap_fail = 0;
+        kms_cursor(k, &Rd, 1, 1, 0, 0, true, true, 26, 31);
+        CHECK(is_cursor_bo(T.bound) && bo_px(T.bound, 0, 0) == Rd && live_cursor_handles() == 2, "O-0%d then the next "
+              "image allocates afresh and is shown (buffer %u, live cursor handles %u)", i + 1, T.bound, live_cursor_handles());
+        done(k);
+        CHECK(live_cursor_handles() == 0, "O-0%d close destroys every cursor handle (%u left)", i + 1, live_cursor_handles());
+    }
+    /* O-03: a glyph defined while hidden, its clear refused, then show only */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        uint32_t h1 = T.bound;
+        T.clear_errno = ENOMEM;
+        kms_cursor(k, NULL, 16, 16, 3, 4, false, false, 10, 20);
+        kms_cursor(k, &Bl, 1, 1, 0, 0, true, false, 27, 32);
+        T.clear_errno = 0;
+        int s2 = T.n_setcursor2;
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 27, 32);
+        CHECK(T.n_setcursor2 == s2 + 1 && T.bound != h1 && is_cursor_bo(T.bound) && bo_px(T.bound, 0, 0) == Bl &&
+              T.s2_hx == 0 && T.s2_hy == 0 && bo_px(h1, 0, 0) == A[0], "O-03 show after a hidden define whose clear was "
+              "refused: the new glyph goes to the plane (buffer %u, pixel 0x%08x, hot %d,%d); the old buffer %u untouched",
+              T.bound, is_cursor_bo(T.bound) ? bo_px(T.bound, 0, 0) : 0, T.s2_hx, T.s2_hy, h1);
+        done(k);
+    }
+    /* O-04: a refused glyph, then a valid glyph defined while hidden, then show only */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        T.setcursor2_errno = EIO;
+        kms_cursor(k, &Gn, 1, 1, 0, 0, true, true, 25, 30);
+        T.setcursor2_errno = 0;
+        kms_cursor(k, &Bl, 1, 1, 0, 0, true, false, 27, 32);
+        int s2 = T.n_setcursor2;
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 27, 32);
+        CHECK(T.n_setcursor2 == s2 + 1 && is_cursor_bo(T.bound) && bo_px(T.bound, 0, 0) == Bl, "O-04 a refusal belongs to "
+              "its image: the next glyph, defined while hidden, is submitted on show (SetCursor2 +%d, buffer %u, 0x%08x)",
+              T.n_setcursor2 - s2, T.bound, is_cursor_bo(T.bound) ? bo_px(T.bound, 0, 0) : 0);
+        done(k);
+    }
+    /* O-05: MoveCursor refused */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        uint32_t h1 = T.bound;
+        int mv = T.n_move;
+        T.move_errno = EIO;
+        kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 11, 21);
+        T.move_errno = 0;
+        kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 12, 22);
+        CHECK(T.n_move == mv + 2 && T.bound == h1 && T.mx == 12 + ox() && T.my == 22 + oy(), "O-05 a refused move leaves the "
+              "binding; the next move is issued and lands (%d,%d)", T.mx, T.my);
+        done(k);
+    }
+    /* O-06: scanout off with the clear refused */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        uint32_t h1 = T.bound;
+        T.clear_errno = ENOMEM;
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);
+        CHECK(T.bound == h1, "O-06 scanout off, clear refused: the plane keeps buffer %u (still owned)", T.bound);
+        T.clear_errno = 0;
+        kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 11, 21);
+        CHECK(T.bound == 0, "O-06 the next cursor event while off retries the clear (bound %u)", T.bound);
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+        settle(k);
+        CHECK(is_cursor_bo(T.bound) && bo_px(T.bound, 0, 0) == A[0] && T.mx == 11 + ox(), "O-06 scanout on shows it again "
+              "(buffer %u at %d,%d)", T.bound, T.mx, T.my);
+        done(k);
+    }
+    /* O-07: DRM_CAP_CURSOR_* refused */
+    {
+        kms_t *k = mk(0, 64);
+        T.getcap_errno = EINVAL;
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        CHECK(T.n_getcap_w == 1 && T.s2_w == 64 && T.s2_h == 64 && is_cursor_bo(T.bound), "O-07 cursor caps refused: the "
+              "64x64 default (%ux%u)", T.s2_w, T.s2_h);
+        done(k);
+    }
+    /* S-11: no memory for a new software-cursor image */
+    {
+        uint32_t B[8 * 8];
+        for (int i = 0; i < 64; i++) B[i] = 0xff00ff00u;
+        kms_t *k = mk(ENXIO, 64);
+        kms_cursor(k, A, 16, 16, 3, 4, true, true, 10, 20);
+        settle(k);
+        T.realloc_fail = 1;
+        kms_cursor(k, B, 8, 8, 1, 1, true, true, 30, 10);
+        settle(k);
+        int d = frame_diff(k, NULL, 0, 0, 0, 0);
+        CHECK(d == 0, "S-11 no memory for a new image: the old image is not drawn in its place (%d differ from the bare "
+              "frame)", d);
+        kms_cursor(k, B, 8, 8, 1, 1, true, true, 30, 10);
+        settle(k);
+        d = frame_diff(k, B, 8, 8, 30, 10);
+        CHECK(d == 0, "S-11 the next image is drawn (%d differ)", d);
+        done(k);
+    }
+}
+
 int main(void)
 {
     test_hw();
     test_sw();
+    test_owner();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
