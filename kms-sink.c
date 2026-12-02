@@ -54,6 +54,7 @@ struct kms {
              bool refused;               /* the plane refused the current image: cleared until the next image */
              int bound;                  /* while on: the buffer the plane holds (kernel-acknowledged), never rewritten */
              bool clear_failed;          /* the last clear was refused: the plane still holds bo[bound]; retried */
+             bool move_failed;           /* the last MoveCursor was refused (logged once) */
              /* software cursor (no cursor plane, e.g. simpledrm): blended into the copied frames */
              bool sw; uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh;
              uint32_t ihx, ihy;          /* hotspot of the kept image */
@@ -365,12 +366,19 @@ static bool cursor_bo(kms_t *k, dumb_t *b)
     if (b->map) return true;
     uint64_t off;
     if (drmModeCreateDumbBuffer(k->fd, k->cursor.cw, k->cursor.ch, 32, 0, &b->handle, &b->pitch, &b->size) < 0) {
-        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno)); return false;
+        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno));
+        memset(b, 0, sizeof(*b));
+        return false;
     }
-    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("cursor: map: %s", strerror(errno)); return false; }
+    /* all or nothing: a handle that cannot be mapped is destroyed, so a later attempt never orphans it */
+    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("cursor: map: %s", strerror(errno)); goto undo; }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
-    if (b->map == MAP_FAILED) { LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; return false; }
+    if (b->map == MAP_FAILED) { LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; goto undo; }
     return true;
+undo:
+    drmModeDestroyDumbBuffer(k->fd, b->handle);
+    memset(b, 0, sizeof(*b));
+    return false;
 }
 
 /* libdrm's mode wrappers return -errno (2.4.124: DRM_IOCTL), older releases -1 with errno set */
@@ -398,8 +406,9 @@ static void cursor_apply(kms_t *k, bool image)
 {
     if (!k->mode_set || k->cursor.sw) return;
     if (!k->cursor.visible || !k->cursor.have || !k->enabled) { cursor_clear(k); return; }
-    if (k->cursor.refused && !image) { cursor_clear(k); return; }   /* the refused image stays off; next image tried */
-    if (image || !k->cursor.on) {
+    if (k->cursor.refused) { cursor_clear(k); return; }   /* this image was refused: off until the next image */
+    /* submit unless the plane already holds the desired image (bo[cur]); a remode re-arms it anyway */
+    if (image || !k->cursor.on || k->cursor.bound != k->cursor.cur) {
         dumb_t *b = &k->cursor.bo[k->cursor.cur];
         int r = drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
                                   (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y);
@@ -431,7 +440,10 @@ static void cursor_apply(kms_t *k, bool image)
         k->cursor.on = true; k->cursor.bound = k->cursor.cur; k->cursor.sets++;
         k->cursor.refused = false; k->cursor.clear_failed = false;
     }
-    drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
+    int r = drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
+    if (r < 0 && !k->cursor.move_failed)
+        LOG("cursor: drmModeMoveCursor: %s: the plane stays where it was until a move is accepted", strerror(drm_err(r)));
+    k->cursor.move_failed = r < 0;
     k->cursor.moves++;
 }
 
@@ -499,6 +511,7 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
         uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
         if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h;
                  k->cursor.ihx = hot_x; k->cursor.ihy = hot_y; }
+        else { free(k->cursor.img); k->cursor.img = NULL; LOG("cursor: no memory for a %ux%u image: none drawn", w, h); }
     }
     if (k->cursor.sw) { sw_cursor_set(k, visible, x, y); return; }
     if (!k->cursor.cw) {
@@ -512,6 +525,7 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
         /* never the buffer the plane holds (it stays untouched until the kernel switched away from it) */
         int next = k->cursor.on ? 1 - k->cursor.bound : 1 - k->cursor.cur;
         dumb_t *b = &k->cursor.bo[next];
+        k->cursor.refused = false;                  /* a refusal belongs to its image: this one gets its own attempt */
         if (!cursor_bo(k, b)) {                      /* no buffer for this image: no image to show until the next */
             k->cursor.have = false;
             k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
@@ -578,8 +592,19 @@ void kms_close(kms_t *k)
     else if (k->mode_set)
         drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
     if (k->saved) drmModeFreeCrtc(k->saved);
-    bool held = !cursor_clear(k);                /* a refused clear: the kernel releases that buffer with the fd */
-    for (int i = 0; i < 2; i++) if (!(held && i == k->cursor.bound)) dumb_destroy(k, &k->cursor.bo[i]);
+    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    if (cr < 0)   /* terminal: the handle of the still-bound buffer is left to the kernel, released with the fd */
+        LOG("cursor: close: clearing the plane: %s: cursor buffer %d stays bound; its handle is released with the device",
+            strerror(drm_err(cr)), k->cursor.bound);
+    for (int i = 0; i < 2; i++) {
+        dumb_t *b = &k->cursor.bo[i];
+        if (cr < 0 && i == k->cursor.bound) {   /* our mapping goes regardless; the GEM handle stays */
+            if (b->map) munmap(b->map, b->size);
+            memset(b, 0, sizeof(*b));
+        } else {
+            dumb_destroy(k, b);
+        }
+    }
     free(k->cursor.img);
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
