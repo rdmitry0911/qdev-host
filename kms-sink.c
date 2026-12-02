@@ -340,6 +340,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->cursor.on = false; cursor_apply(k, true);
     } else {
         memset(k->buf[0].map, 0, k->buf[0].size); memset(k->buf[1].map, 0, k->buf[1].size);
+        cursor_apply(k, false);   /* the same mode, but the scanout may be placed anew (ox/oy): the plane follows */
     }
     rect_add(&k->buf[1 - k->front].dirty, 0, 0, w, h);
     if (!k->flip_pending) { k->st.t_first_damage = now_s(); do_flip(k); }
