@@ -48,6 +48,12 @@
  *   O-06 scanout off with the clear refused: the plane keeps its buffer; the next event retries the clear
  *   O-07 DRM_CAP_CURSOR_* refused: the 64x64 default
  *   S-11 no memory for a new software-cursor image: the old image is not drawn in its place; the next image is drawn
+ *   P   ruling 20261202T131711Z (KMS-CURSOR R6), RED for R7:
+ *   P-01 the plane owns the cursor and only the software copy's allocation fails: the plane takes the new glyph and
+ *        the log does not claim "none drawn" (the copy's failure is not the presentation outcome)
+ *   P-02 zero-copy scanout off with both the cursor clear and the CRTC disable refused: no "screen blanked" claim, and
+ *        the next cursor event while off retries until the plane is clear
+ *   P-03 a software-cursor flip still pending when scanout goes off: the blank screen stays blank after it completes
  *   S  no cursor plane: the cursor in the copied frames (feat KMS-CURSOR-SW); every check compares the whole
  *      scanned-out buffer with the oracle frame (the guest frame, the cursor image "over" it at its top-left)
  *   S-01 SetCursor2 refused with ENXIO: the cursor is composited into the next copied frame
@@ -111,6 +117,7 @@ static struct {
     int mmap_fail;                 /* refuse that many mmaps of cursor-sized buffers (ENOMEM) */
     int move_errno, getcap_errno;
     int realloc_fail;              /* refuse that many reallocs (the software cursor's image copy) */
+    int crtc_off_errno;            /* refuse SETCRTC with fb 0 (disabling the CRTC) */
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int n_getcap_w, n_getcap_h, n_create, n_setcursor2, n_off, n_move, n_flip;
     uint32_t s2_crtc, s2_bo, s2_w, s2_h; int32_t s2_hx, s2_hy;
@@ -168,7 +175,8 @@ int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, u
 int t_drmModeRmFB(int fd, uint32_t id) { return 0; }
 int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, uint32_t *conn, int n, drmModeModeInfoPtr m)
 {
-    return 0;
+    if (!fb && T.crtc_off_errno) { errno = T.crtc_off_errno; return -T.crtc_off_errno; }
+    return 0;                      /* the cursor plane's binding is carried over */
 }
 int t_drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *ud) { T.n_flip++; return 0; }
 /* the connector's modes: none (NULL: kms_scanout keeps the preferred mode and centers the scanout), or t_modes */
@@ -736,11 +744,90 @@ static void test_owner(void)
     }
 }
 
+/* ------------------------------------------------------------------ P: R6 findings (RED for R7) */
+/* the sink's log lines (stderr) during a call sequence */
+static int log_fd = -1, saved_err = -1;
+static void log_begin(void)
+{
+    fflush(stderr);
+    log_fd = memfd_create("kms-cursor-test-log", MFD_CLOEXEC);
+    saved_err = dup(2);
+    dup2(log_fd, 2);
+}
+static const char *log_end(void)
+{
+    static char buf[8192];
+    fflush(stderr);
+    dup2(saved_err, 2); close(saved_err);
+    ssize_t n = pread(log_fd, buf, sizeof(buf) - 1, 0);
+    buf[n > 0 ? n : 0] = 0;
+    close(log_fd);
+    fputs(buf, stderr);            /* keep the lines in the run's output */
+    return buf;
+}
+static int front_lit(kms_t *k)     /* pixels of the scanned-out buffer that are not black */
+{
+    int n = 0;
+    for (int my = 0; my < MH; my++)
+        for (int mx = 0; mx < MW; mx++) n += scr_mode(k, mx, my) != 0;
+    return n;
+}
+static void test_r7(void)
+{
+    uint32_t Rd = 0xffff0000u, Bl = 0xff0000ffu;
+    /* P-01 */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, &Rd, 1, 1, 0, 0, true, true, 10, 20);
+        uint32_t h1 = T.bound;
+        T.realloc_fail = 1;
+        log_begin();
+        kms_cursor(k, &Bl, 1, 1, 0, 0, true, true, 11, 21);
+        const char *lg = log_end();
+        CHECK(is_cursor_bo(T.bound) && T.bound != h1 && bo_px(T.bound, 0, 0) == Bl && !strstr(lg, "none drawn"),
+              "P-01 the plane takes the new glyph (buffer %u, 0x%08x) and the log does not say \"none drawn\" for the "
+              "software copy's allocation failure", T.bound, is_cursor_bo(T.bound) ? bo_px(T.bound, 0, 0) : 0);
+        done(k);
+    }
+    /* P-02 */
+    {
+        kms_t *k = mk(0, 64);
+        kms_cursor(k, &Rd, 1, 1, 0, 0, true, true, 10, 20);
+        uint32_t h1 = T.bound;
+        k->zero_copy = true;       /* the scanout as zero-copy (the fixture has no dma-buf import) */
+        T.clear_errno = ENOMEM; T.crtc_off_errno = ENOMEM;
+        log_begin();
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);
+        const char *lg = log_end();
+        CHECK(T.bound == h1 && !strstr(lg, "screen blanked"), "P-02 zero-copy off with the clear and the CRTC disable "
+              "refused: buffer %u stays bound and the log does not claim \"screen blanked\"", T.bound);
+        T.clear_errno = 0; T.crtc_off_errno = 0;
+        int offs = T.n_off;
+        kms_cursor(k, NULL, 1, 1, 0, 0, false, true, 11, 21);
+        CHECK(T.n_off == offs + 1 && T.bound == 0, "P-02 the next cursor event while off retries the clear (SetCursor(0) "
+              "+%d, bound %u)", T.n_off - offs, T.bound);
+        done(k);
+    }
+    /* P-03 */
+    {
+        kms_t *k = mk(ENXIO, 64);
+        kms_cursor(k, &Bl, 1, 1, 0, 0, true, true, 10, 20);    /* a cursor-only flip is now pending */
+        int pending = k->flip_pending;
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);
+        settle(k);
+        int lit = front_lit(k);
+        CHECK(pending && lit == 0, "P-03 a cursor flip pending at scanout off: the screen stays blank after it completes "
+              "(%d lit pixels, cursor pixel 0x%06x)", lit, scr(k, 10, 20));
+        done(k);
+    }
+}
+
 int main(void)
 {
     test_hw();
     test_sw();
     test_owner();
+    test_r7();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
