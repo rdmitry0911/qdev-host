@@ -40,7 +40,11 @@ FAMILIES = {"gl": ("UniqVGPUGL", FAMILY_GL), "avd": ("UVGAVD", FAMILY_AVD)}   # 
 TOKENS = {b"gl": FAMILY_GL, b"avd": FAMILY_AVD}
 HEADER = "# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust\n"
 MACHO_CPUS = {0x01000007: "x86_64", 0x0100000c: "arm64"}   # thin MH_MAGIC_64 executables the identity is qualified for
-IPSW_CDHASH = re.compile(r"CDHash:\s*([0-9a-fA-F]+)")
+# The qualified ipsw output has a complete CDHash field on its own line,
+# with an optional "(computed)" suffix.  Count named fields before parsing
+# their values so an additional malformed field cannot hide ambiguity.
+IPSW_CDHASH_FIELD = re.compile(r"[ \t]*CDHash:(.*)")
+IPSW_CDHASH_VALUE = re.compile(r"[ \t]*([0-9a-f]{40,})(?:[ \t]+\(computed\))?[ \t]*")
 
 
 class TrustError(Exception):
@@ -175,14 +179,14 @@ def cdhash_of_exe(exe, ipsw=None):
         raise TrustError(f"ipsw macho info --sig {exe}: {e}")
     if p.returncode != 0:
         raise TrustError(f"ipsw macho info --sig {exe} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
-    found = IPSW_CDHASH.findall(p.stdout)
-    if len(found) != 1:
-        raise TrustError(f"ipsw printed {len(found)} CDHash lines for {exe} (exactly one is an unambiguous identity; "
+    fields = [m.group(1) for line in p.stdout.splitlines() if (m := IPSW_CDHASH_FIELD.fullmatch(line))]
+    if len(fields) != 1:
+        raise TrustError(f"ipsw printed {len(fields)} CDHash lines for {exe} (exactly one is an unambiguous identity; "
                          "unsigned or multi-directory signature?)")
-    full = found[0]
-    if len(full) < 40 or full != full.lower():
-        raise TrustError(f"ipsw CDHash {full!r} for {exe} is not >= 40 lower-case hex")
-    return full[:40]
+    match = IPSW_CDHASH_VALUE.fullmatch(fields[0])
+    if not match:
+        raise TrustError(f"ipsw CDHash field {fields[0]!r} for {exe} is not a supported complete lower-case digest")
+    return match.group(1)[:40]
 
 
 def _norm(name):

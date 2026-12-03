@@ -1,0 +1,19 @@
+PASS valid64 rc=0
+PASS valid40 rc=0
+FAIL other_field rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-trust-fields-U5MDgB/other_field.txt: 1 row(s)
+
+FAIL attached_suffix rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-trust-fields-U5MDgB/attached_suffix.txt: 1 row(s)
+
+FAIL attached_punctuation rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-trust-fields-U5MDgB/attached_punctuation.txt: 1 row(s)
+
+FAIL duplicate_invalid rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-trust-fields-U5MDgB/duplicate_invalid.txt: 1 row(s)
+
+PASS duplicate_valid rc=1
+PASS short rc=1
+PASS nonzero rc=1
+PASS real_ipsw rc=0
+RESULT 6 passed, 4 failed
