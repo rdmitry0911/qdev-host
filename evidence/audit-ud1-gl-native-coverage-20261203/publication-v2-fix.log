@@ -1,0 +1,5 @@
+PASS normal atomic publication rc=0
+PASS file sync refusal preserves predecessor rc=1
+PASS directory sync reports visible uncertain update rc=2
+PASS aliases share publication lock rc=0
+RESULT 4 passed, 0 failed

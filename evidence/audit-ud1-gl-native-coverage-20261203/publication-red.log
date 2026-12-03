@@ -1,0 +1,9 @@
+PASS normal atomic publication rc=0
+PASS file sync refusal preserves predecessor rc=1
+FAIL directory sync reports visible uncertain update rc=1
+  uniq-vgpu-gl-trust: publishing /tmp/gl-publication-native-ON9uag/after/trust.txt: [Errno 5] Input/output error
+
+FAIL aliases share publication lock rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-publication-native-ON9uag/route/../trust.txt: 2 row(s)
+
+RESULT 2 passed, 2 failed
