@@ -1444,7 +1444,8 @@ static struct {
     int lfd;
     pthread_t thread;
     _Atomic int stopped, stops, conts, drop, accepts;
-    _Atomic bool pretty, io_error, invalid_status;
+    _Atomic bool pretty, io_error, invalid_status, suspended, suspend_on_cont;
+    _Atomic bool drop_status, drop_status_on_cont, invalid_after_cont;
 } qmp;
 
 static void *qmp_thread(void *arg)
@@ -1474,8 +1475,13 @@ static void *qmp_thread(void *arg)
             line[n] = '\0';
             n = 0;
             if (strstr(line, "query-status")) {
+                if (qmp.drop_status) {
+                    qmp.drop_status = false;
+                    break;
+                }
                 const char *running = qmp.invalid_status ? "\"true\"" : qmp.stopped ? "false" : "true";
-                const char *status = qmp.io_error ? "io-error" : qmp.stopped ? "paused" : "running";
+                const char *status = qmp.suspended ? "suspended" : qmp.io_error ? "io-error" :
+                                     qmp.stopped ? "paused" : "running";
                 char reply[160];
 
                 snprintf(reply, sizeof(reply), qmp.pretty ?
@@ -1501,9 +1507,25 @@ static void *qmp_thread(void *arg)
                     break;                     /* applied, reply lost */
                 }
             } else if (strstr(line, "\"cont\"")) {
-                qmp.stopped = 0;
-                qmp.io_error = false;
                 qmp.conts++;
+                if (qmp.suspend_on_cont) {
+                    /* QEMU qmp_cont succeeds without vm_start when SUSPENDED. */
+                    qmp.suspend_on_cont = false;
+                    qmp.suspended = true;
+                    qmp.stopped = 1;
+                } else {
+                    qmp.stopped = 0;
+                    qmp.io_error = false;
+                    qmp.suspended = false;
+                }
+                if (qmp.drop_status_on_cont) {
+                    qmp.drop_status_on_cont = false;
+                    qmp.drop_status = true;
+                }
+                if (qmp.invalid_after_cont) {
+                    qmp.invalid_after_cont = false;
+                    qmp.invalid_status = true;
+                }
                 if (qmp.drop & QMP_DROP_CONT) {
                     qmp.drop &= ~QMP_DROP_CONT;
                     break;
@@ -1735,6 +1757,37 @@ static void test_control_qmp_outcomes(void)
         check(sl && starts(reply, "err ") && strstr(reply, "StatusInfo") && qmp.stops == 0 &&
               qmp.conts == 0 && sl->control == ctl0,
               "S5b.14 invalid typed query-status refuses without dispatch: %s", reply);
+        qmp.invalid_status = false;
+
+        /* QEMU accepts cont without starting a VM that became suspended. */
+        qmp.stopped = 0;
+        qmp.io_error = qmp.suspended = false;
+        qmp.stops = qmp.conts = 0;
+        qmp.suspend_on_cont = true;
+        ctl(&h, "core --vm-stopped flags");
+        check(starts(reply, "err ") && strstr(reply, "suspended") && qmp.stops == 1 && qmp.conts == 1 &&
+              qmp.stopped && qmp.suspended,
+              "S5b.15 successful cont with a suspended VM is not reported as continued: %s", reply);
+
+        /* A lost post-cont status is reconciled on the same monitor. */
+        qmp.stopped = 0;
+        qmp.suspended = false;
+        qmp.stops = qmp.conts = 0;
+        qmp.drop_status_on_cont = true;
+        ctl(&h, "core --vm-stopped flags");
+        check(!strcmp(reply, "ok flags=6") && qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped &&
+              !qmp.drop_status && !qmp.drop_status_on_cont,
+              "S5b.16 lost post-cont status is reconciled while the VM runs: %s", reply);
+
+        /* A status that stays invalid after reconnect cannot confirm running. */
+        qmp.stopped = 0;
+        qmp.drop_status = qmp.drop_status_on_cont = false;
+        qmp.stops = qmp.conts = 0;
+        qmp.invalid_after_cont = true;
+        ctl(&h, "core --vm-stopped flags");
+        check(starts(reply, "err ") && strstr(reply, "unknown") && qmp.stops == 1 && qmp.conts == 1 &&
+              !qmp.stopped && qmp.invalid_status,
+              "S5b.17 invalid post-cont status does not establish continuation: %s", reply);
         qmp.invalid_status = false;
         client_close();
         usleep(200 * 1000);

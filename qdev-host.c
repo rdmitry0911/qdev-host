@@ -1014,20 +1014,21 @@ done:
     return NULL;
 }
 
-/* Cont outcomes: answered = continued; refused = definite failure (paused); not sent = reconciled and, when the guest
- * is still paused, sent once more on the reconciled connection; sent without a reply = reconciled: running ->
- * continued, paused -> a definite failure, unknown -> cont_unknown. */
+/* A cont reply alone does not establish that the guest runs: for example QEMU
+ * accepts cont in the suspended state without starting vCPUs. Qualify an OK
+ * reply with query-status, reconnecting to the same monitor if needed. */
 static void *reload_job_cont_thread(void *data)
 {
     reload_job_t *j = data;
     enum vmqmp_rc rc = j->fd >= 0 ? vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", NULL) : VMQMP_NOT_SENT;
     enum vmqmp_state st;
+    bool running_confirmed = false;
 
     if (rc == VMQMP_NOT_SENT) {
         if (j->fd < 0) snprintf(j->err, sizeof(j->err), "no monitor connection for cont");
         st = vmqmp_reconcile(j, "QMP cont (not sent)");
         if (st == VMQMP_PAUSED) rc = vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", NULL);
-        else if (st == VMQMP_RUNNING) rc = VMQMP_OK;
+        else if (st == VMQMP_RUNNING) { rc = VMQMP_OK; running_confirmed = true; }
     }
     if (rc == VMQMP_LOST) {
         st = vmqmp_reconcile(j, "QMP cont");
@@ -1035,6 +1036,7 @@ static void *reload_job_cont_thread(void *data)
             LOG("%s %s: the QMP cont reply was lost (%s); the guest runs on the same monitor (pid %d)",
                 j->core ? "core" : "reload", j->path, j->err, (int)j->mon_pid);
             rc = VMQMP_OK;
+            running_confirmed = true;
         } else if (st == VMQMP_PAUSED) {
             char e[256];
             snprintf(e, sizeof(e), "%s", j->err);
@@ -1042,6 +1044,17 @@ static void *reload_job_cont_thread(void *data)
                      "same monitor", e);
         } else if (st == VMQMP_UNKNOWN) {
             j->cont_unknown = true;
+        }
+    }
+    if (rc == VMQMP_OK && !running_confirmed) {
+        st = vmqmp_query_state(j);
+        if (st == VMQMP_UNKNOWN) st = vmqmp_reconcile(j, "QMP status after cont");
+        if (st != VMQMP_RUNNING) {
+            if (st == VMQMP_PAUSED)
+                snprintf(j->err, sizeof(j->err), "QMP cont replied OK, but the guest is still paused");
+            else if (st == VMQMP_UNKNOWN)
+                j->cont_unknown = true;
+            rc = VMQMP_REFUSED;
         }
     }
     j->cont_ok = rc == VMQMP_OK;

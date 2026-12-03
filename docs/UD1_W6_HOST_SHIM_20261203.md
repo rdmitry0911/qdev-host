@@ -252,7 +252,7 @@ allocation faults `probe_state_alloc`, `state_alloc`, `path_alloc`, `cursor_allo
 | `retire` | 0 / > 0 | dlclose / kept resident, `teardown(NULL)` at exit |
 | QMP connect | path empty or too long / connect, greeting, caps or status fails | definite refusal, nothing stopped |
 | QMP stop | OK / REFUSED or NOT_SENT / LOST: found paused / found running / unknown | proceed / definite refusal / refused, cont runs / definite refusal / -EIO "stop outcome unknown, the guest may be paused" |
-| QMP cont | OK / REFUSED / LOST: found running / found paused / unknown | the command's result / -EIO VM left paused / the command's result / -EIO VM left paused / -EIO "cont outcome unknown" |
+| QMP cont | OK and status running / OK but non-running / REFUSED / LOST: found running / found paused / unknown | the command's result / -EIO with the reported state / -EIO / the command's result / -EIO VM left paused / -EIO "cont outcome unknown". An unavailable post-cont status is reconciled on the same monitor. |
 | v4 job end | any | `reload_job` cleared and the monitor fd closed before the client's queued lines |
 
 ### 8.c Identities that come from a name or a symbol
