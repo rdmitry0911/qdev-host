@@ -2647,6 +2647,16 @@ static void test_admitted_paths(void)
                     ctl(&h, "backend");
                     check(loaded && strstr(reply, lib) && bar0(0) == 0xD0B1E000u,
                           "S6f.9 existing long qmu path is the loaded image, including its suffix");
+                    if (loaded) {
+                        bool continued = starts(ctl(&h, "reload core:%s --vm-paused", real_core),
+                                                "ok reloaded core:");
+
+                        ctl(&h, "backend");
+                        check(continued && strstr(reply, lib) && bar0(0) == 0xD0B1E000u,
+                              "S6f.10 a core reload preserves the full long predecessor qmu hint");
+                    } else {
+                        check(false, "S6f.10 long predecessor qmu fixture unavailable");
+                    }
                     unlink(full);
                 }
                 client_close();
