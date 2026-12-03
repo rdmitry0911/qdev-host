@@ -1,0 +1,21 @@
+PASS GNU tar valid rc=0
+PASS writer valid rc=0
+PASS packager valid rc=0
+PASS GNU tar parent_component rc=2
+PASS writer parent_component rc=1
+PASS packager parent_component rc=1
+PASS GNU tar ancestor_first rc=2
+PASS writer ancestor_first rc=1
+PASS packager ancestor_first rc=1
+PASS GNU tar ancestor_last rc=2
+PASS writer ancestor_last rc=1
+PASS packager ancestor_last rc=1
+PASS writer valid_directory rc=0
+PASS packager valid_directory rc=0
+PASS writer symlink_root rc=1
+PASS packager symlink_root rc=1
+PASS writer fifo_member rc=1
+PASS packager fifo_member rc=1
+PASS writer unreadable_subtree rc=1
+PASS packager unreadable_subtree rc=1
+RESULT 20 passed, 0 failed

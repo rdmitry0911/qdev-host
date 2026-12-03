@@ -212,8 +212,8 @@ def cdhash_of_exe(exe, ipsw=None):
 
 
 def _norm(name):
-    """a tar member name as an extractor places it: './' and '//' folded; None when absolute or escaping"""
-    if name.startswith("/"):
+    """a tar member name as an extractor places it: './' and '//' folded; no absolute or parent components"""
+    if name.startswith("/") or ".." in name.split("/"):
         return None
     n = posixpath.normpath(name)
     if n == ".." or n.startswith("../"):
@@ -235,10 +235,11 @@ def archive_executable(tar_path, name):
             # after fstat.  closefd=False leaves the outer guard responsible for it.
             with os.fdopen(fd, "rb", closefd=False) as source, tarfile.open(fileobj=source, mode="r:*") as t:
                 seen, exe = {}, None
+                regulars, ancestors = set(), set()
                 for m in t.getmembers():
                     n = _norm(m.name)
                     if n is None:
-                        raise TrustError(f"{tar_path}: member {m.name!r} is absolute or escapes the extraction directory")
+                        raise TrustError(f"{tar_path}: member {m.name!r} is absolute or contains a parent component")
                     if n == "":
                         if not m.isdir():
                             raise TrustError(f"{tar_path}: member {m.name!r} is not a directory")
@@ -251,6 +252,16 @@ def archive_executable(tar_path, name):
                     if n in seen:
                         raise TrustError(f"{tar_path}: members {seen[n]!r} and {m.name!r} name the same path {n} "
                                          "(the extracted bytes would depend on the extractor)")
+                    parent = n.rpartition("/")[0]
+                    while parent:
+                        if parent in regulars:
+                            raise TrustError(f"{tar_path}: regular member {seen[parent]!r} is an ancestor of {m.name!r}")
+                        ancestors.add(parent)
+                        parent = parent.rpartition("/")[0]
+                    if m.isreg():
+                        if n in ancestors:
+                            raise TrustError(f"{tar_path}: regular member {m.name!r} is an ancestor of another member")
+                        regulars.add(n)
                     seen[n] = m.name
                     if n == want:
                         if not m.isreg():
@@ -267,13 +278,30 @@ def archive_executable(tar_path, name):
 
 def directory_executable(src, name):
     """(exe path) of a <name>.bundle directory: no symbolic link anywhere in it, a regular Contents/MacOS/<name>"""
-    if os.path.basename(src.rstrip("/")) != f"{name}.bundle":
+    root_path = src.rstrip("/") or "/"
+    if os.path.basename(root_path) != f"{name}.bundle":
         raise TrustError(f"{src}: not a {name}.bundle directory")
-    for root, dirs, files in os.walk(src):
+    try:
+        root_mode = os.lstat(root_path).st_mode
+    except OSError as e:
+        raise TrustError(f"{src}: cannot inspect bundle root: {e.strerror}") from e
+    if not stat.S_ISDIR(root_mode):
+        raise TrustError(f"{src}: bundle root is not a real directory")
+
+    def walk_error(e):
+        raise TrustError(f"{e.filename or src}: cannot inspect bundle directory: {e.strerror}") from e
+
+    for root, dirs, files in os.walk(root_path, onerror=walk_error):
         for e in dirs + files:
             p = os.path.join(root, e)
-            if os.path.islink(p):
+            try:
+                mode = os.lstat(p).st_mode
+            except OSError as error:
+                raise TrustError(f"{p}: cannot inspect bundle entry: {error.strerror}") from error
+            if stat.S_ISLNK(mode):
                 raise TrustError(f"{p} is a symbolic link (not part of a supported bundle)")
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise TrustError(f"{p} is not a regular file or directory")
     exe = os.path.join(src, "Contents", "MacOS", name)
     if not os.path.isfile(exe) or os.path.islink(exe):
         raise TrustError(f"{src}: no regular Contents/MacOS/{name}")
