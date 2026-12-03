@@ -2086,6 +2086,7 @@ static void test_record_qualification(void)
         /* r4 item 5: framing and geometry outside the v1 domain, qualified in the wire domain before adoption */
         { "wide_stride", "stride" }, { "wide_offset", "offset" }, { "wide_ui", "ui_info" }, { "wide_fb", "display" },
         { "bad_bool", "IRQ" }, { "wide_cursor", "cursor" }, { "footer_flags", "flags" }, { "entry_pad", "padding" },
+        { "single_scanout_slot", "scanout ring" }, { "undersized_scanout_ring", "scanout ring" },
     };
 
     printf("== S6c T-HA-SCHEMA: required tags and fields of the production record\n");
@@ -2111,7 +2112,7 @@ static void test_record_qualification(void)
               "S6c.%zua %s: refused by the successor and by the rollback, the device is down: %.300s", i + 1,
               cases[i][0], reply);
         check(bar0(0) == 0xffffffffu && host_alive(&h), "S6c.%zub BAR0 all-ones, qdev-host alive", i + 1);
-        check(!log_after(&h, "double: libmlapi built", "creating the device from a"),
+        check(!log_has(&h, "creating the device from a"),
               "S6c.%zuc refused before any creation began (no device state, nothing of the record used)", i + 1);
         client_close();
         usleep(200 * 1000);
