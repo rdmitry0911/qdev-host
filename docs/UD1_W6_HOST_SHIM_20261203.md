@@ -1,6 +1,6 @@
 # UD1-W6: uniq-vgpu as a frozen shim plus a reloadable core; qdp v5 control passthrough (L9c)
 
-Status: r2 (rework of audit ruling 20261203T104337Z, section 6), source-complete with tier-1 native evidence. Tier 2 (real libmlapi on a GPU) and every runtime gate are open.
+Status: r3 (rework of rulings 20261203T112705Z and 20261203T114909Z, section 7; r2 section 6), source-complete with tier-1 native evidence. Tier 2 (real libmlapi on a GPU) and every runtime gate are open.
 Design: apple-virgl `analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md` (H-A); plan `analysis/20261203-UD1-PLAN-LOCKED.md`
 sections 2-7.1. Lane receipt: apple-virgl `evidence/runs/ud1-w6-host-shim-20261203/RECEIPT.md`. QMAC gate receipts:
 apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w6/`.
@@ -109,3 +109,52 @@ whose path or SONAME is already loaded (`RTLD_NOLOAD`) is now skipped.
 
 r2 identities: RED 9fed2da (186 checks, 45 failures on the r1 implementation), test adjustments 9cb2fc6, GREEN 198b95e
 (tier 1 187/0). New seams (test builds and the libmlapi double only): one-shot faults under `UVG_TEST_FAULT_DIR`.
+
+## 7. r3: rulings 20261203T112705Z and 20261203T114909Z (complete list), the W7K cross-component item, tier 2
+
+Each item, as implemented (tier-1 case ids in `shim_core_test.c`):
+
+1. **Producer ownership.** Only an OK producer barrier authorizes `qmu_destroy` (QMetal ec9e59932). In the export and the
+   refused-creation unwind the core does not rethrow mid-reload: a non-OK status keeps the Session, its backing and the
+   core's state (stuck list), the reload answers an explicit terminal (device down), and the stored exception is
+   rethrown unchanged at process exit: the shim calls `teardown(NULL)` on each retired core it kept mapped (uvg-core.h).
+   A failed creation whose Session is stuck returns `-ENOTRECOVERABLE`: the shim marks the record adopted (its backing
+   pinned), never rolls back onto it. S6d.1-S6d.9.
+2. **Partial worker start.** Render threads are counted when started and joined exactly. S6b.16/17.
+3. **DMA replay.** The shim keeps copies of the host's regions; a lost registry entry refuses core reloads; the
+   successor maps every replayed region strictly or refuses. S5c.5, S6b.18.
+4. **Rollback labels.** "ROLLBACK OK" only for a rollback that resumed saved state; a reset record or a LOST record
+   rolls back as a fresh start, reported as such. S3.20/21/27/28, S6b.6/7.
+5. **Record identities.** fd/map counts and indices, scanout slots inside the record-owned memfd, front/held, frame
+   inside a slot, udmabuf extent, VRAM map length against CONFIG, IRQ index, display geometry, accepted ui_info,
+   absolute QMU_INSTANCE path; checked before any creation. S6c.
+6. **Load identity.** One read of a donor, flags checked on that snapshot, exactly those bytes written to a private
+   `O_EXCL` image that is loaded (boot core too) and checked by inode after `dlopen`. Every libmlapi load keeps its
+   image descriptor (the base instance's verified against `/proc/self/maps`); the record carries it (QMU_INSTANCE v1 =
+   path + image index) and a rollback loads those bytes, never a reread of the path. S2/S2b/S2c, S6.20, S6b.19.
+7. **Display mode.** A failed re-install of the accepted ui_info list refuses a creation and clears the accepted state.
+   **W7K cross-component:** before a resume from a libmlapi that exports `qmu_display_attach` (its suspend state carries
+   the client's whole list, QMetal UD2-W7K r3 tag 7 format 2) the core re-installs nothing; a fresh Session or an older
+   instance re-installs the single accepted mode. Chosen over re-installing the full list: the core holds only the single
+   accepted mode, the list is QMetal device state. S6b.8b/c, S6e.
+8. **No fake quiesce.** qdev-host refuses `core --quiesced` for a plugin without a quiesce op. S5c.1/2.
+9. **Allocations.** Shim allocations are checked (refusals before any hand-over; no silent default-core fallback); the
+   Session-state copy is a checked allocation whose failure is LOST; tag lengths qualified before narrowing; the UVGH
+   reader checks padded lengths in 64 bits. S5c.3/4, S6b.14/15.
+10. **Retirement.** A clean retirement frees the PvgMemory live wrapper and dlcloses a swap's descriptor. S6b.20/21.
+11. **Harness.** VT smoke expects ABI 4. The tier-2 selftest uses stamped root commands (CmdMapMemory2 0x39: QMetal
+    signals its stamp; NOP 0x03 is the reference CmdDeprecated selector), checks target stamps, held IRQ delivery after
+    resume, scanout resource identity (inode), mode and contents, counts private core images in the residue and requires
+    >= 30 cycles; a missing nested-reload path fails.
+
+Test seams (never in a shipped build): one-shot faults under `UVG_TEST_FAULT_DIR` in the libmlapi double (with a C++
+half for the exact stored exception), the -extra core and the shim's test build `uniq-vgpu-shim-faults.so`; the
+test-v2 variant `test-v5-noquiesce.so`; the W7K-shaped double `test-mlapi-w7k`.
+
+Tier 2 (RX 6600, RADV, real libmlapi QMetal ec9e59932; apple-virgl `evidence/runs/ud1-w6-tier2-20261203/`): the selftest
+with 30 core reloads (T-HA-LIVE), 15 nested libmlapi reloads (T-HA-NEST), residue flat (T-HA-RESIDUE-GPU), 10d and 10e-m as
+core reloads (T-HA-INFLIGHT, T-HA-MAPPER handover) and T-HA-RB-GPU: 430 checks, 0 failures. VM145 (25G342) live: eight
+reloads through the shim on both routes (N->N twice, N->N', nested libmlapi, back to N, a refusing successor with ROLLBACK
+OK, the v5 route, the v5 reset refusal): WindowServer pid and boot time unchanged, frames advancing after R2-R8.
+Open: after R1 (the first reload, ~86 s after boot) no frame was counted in the 6.6 s window (R2-R8 ~40-48 frames/s, v83
+control ~46 frames/s idle); unattributed. RTX 4080 tier 2 not run.
