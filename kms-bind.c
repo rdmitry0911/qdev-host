@@ -299,10 +299,14 @@ kmsb_t *kmsb_new(const kmsb_feed *feed)
 void kmsb_set_sysroot(kmsb_t *b, const char *root) { snprintf(b->sysroot, sizeof(b->sysroot), "%s", root ? root : ""); }
 kms_t *kmsb_kms(kmsb_t *b) { return b->k; }
 
-static const char *errname(int e)
+#define ERRNAME_BUFSIZE 16
+static const char *errname(int e, char buf[ERRNAME_BUFSIZE])
 {
-    const char *s = e ? strerrorname_np(e) : NULL;
-    return s ? s : "0";
+    if (!e) return "0";
+    const char *s = strerrorname_np(e);
+    if (s) return s;
+    snprintf(buf, ERRNAME_BUFSIZE, "%d", e);
+    return buf;
 }
 
 static gboolean poll_cb(gpointer data) { kmsb_poll(data); return G_SOURCE_CONTINUE; }
@@ -428,9 +432,11 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
         kms_close_ex(k, &rep);                                     /* the route back, DropMaster, close */
         app(msg, n, &w, "%s:%s: the scan-out could not be set up (%s: %s); nothing is bound", kc, kn,
             map_error ? "scanout map" : (ks.setup_step[0] ? ks.setup_step : "setup"), strerror(e));
-        if (rep.cursor_err || rep.crtc_err || rep.dpms_err)
-            app(msg, n, &w, " (restore degraded: cursor=%s crtc=%s dpms=%s)", errname(rep.cursor_err),
-                errname(rep.crtc_err), errname(rep.dpms_err));
+        if (rep.cursor_err || rep.crtc_err || rep.dpms_err) {
+            char errors[3][ERRNAME_BUFSIZE];
+            app(msg, n, &w, " (restore degraded: cursor=%s crtc=%s dpms=%s)", errname(rep.cursor_err, errors[0]),
+                errname(rep.crtc_err, errors[1]), errname(rep.dpms_err, errors[2]));
+        }
         BLOG("attach %s refused: %s", spec, msg);
         return -e;
     }
@@ -491,9 +497,11 @@ int kmsb_detach(kmsb_t *b, char *msg, size_t n)
     b->status[0] = 0;
     bool degraded = rep.cursor_err || rep.crtc_err || rep.dpms_err;
     app(msg, n, &w, "%s %s:%s", degraded ? "detached-degraded" : "detached", b->card, b->conn);
-    if (degraded)
+    if (degraded) {
+        char errors[3][ERRNAME_BUFSIZE];
         app(msg, n, &w, " restore refused: cursor=%s crtc=%s dpms=%s (master dropped, the card is free)",
-            errname(rep.cursor_err), errname(rep.crtc_err), errname(rep.dpms_err));
+            errname(rep.cursor_err, errors[0]), errname(rep.crtc_err, errors[1]), errname(rep.dpms_err, errors[2]));
+    }
     if (ks.flips_in_flight)
         app(msg, n, &w, " (%u flip%s in flight abandoned)", ks.flips_in_flight, ks.flips_in_flight == 1 ? "" : "s");
     BLOG("%s", msg);
@@ -660,12 +668,12 @@ void kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n)
                      (unsigned long long)st.attaches, (unsigned long long)st.detaches);
             return;
         }
-        char mode[48], zc[48], setup[48];
+        char mode[48], zc[48], setup[48], error[ERRNAME_BUFSIZE];
         if (st.mode_set) snprintf(mode, sizeof(mode), "%ux%u@%u", st.mode_w, st.mode_h, st.mode_hz);
         else snprintf(mode, sizeof(mode), "none");
-        if (st.zc_errno) snprintf(zc, sizeof(zc), "%s:%s", st.zc_step, errname(st.zc_errno));
+        if (st.zc_errno) snprintf(zc, sizeof(zc), "%s:%s", st.zc_step, errname(st.zc_errno, error));
         else snprintf(zc, sizeof(zc), "none");
-        if (st.setup_errno) snprintf(setup, sizeof(setup), "%s:%s", st.setup_step, errname(st.setup_errno));
+        if (st.setup_errno) snprintf(setup, sizeof(setup), "%s:%s", st.setup_step, errname(st.setup_errno, error));
         else snprintf(setup, sizeof(setup), "none");
         for (char *p = setup; *p; p++) if (*p == ' ') *p = '-';
         snprintf(reply, n, "ok attached %s status=%s mode=%s exact=%d path=%s zc=%s setup=%s follow=%d size_owner=%d copy=%d "

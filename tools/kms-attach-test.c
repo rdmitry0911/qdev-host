@@ -191,7 +191,7 @@ static struct {
      * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id, unknown_conn_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
-    int fail_dpms_on, fail_prop_id, fail_blob, dpms_first;
+    int fail_dpms_on, fail_prop_id, fail_blob, dpms_first, unknown_zc_errno;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
     uint8_t edid[256], edid_alt[256]; uint32_t edid_len, current_edid_blob;
     bool swap_edid_after_connector, expire_old_edid;
@@ -423,6 +423,7 @@ int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t
     TR("dpms %llu", (unsigned long long)v);
     if (prop == PROP_DPMS && v == DRM_MODE_DPMS_ON && D.fail_dpms_on == 2) { errno = EIO; return -EACCES; }
     if (prop == PROP_DPMS && v == DRM_MODE_DPMS_ON && D.fail_dpms_on) { errno = EPERM; return -1; }
+    if (prop == PROP_DPMS && v != DRM_MODE_DPMS_ON && D.fail_dpms_set == 2) { errno = EIO; return -514; }
     if (prop == PROP_DPMS && v != DRM_MODE_DPMS_ON && D.fail_dpms_set) { errno = EIO; return -EIO; }
     if (prop == PROP_DPMS) D.dpms = v;
     return 0;
@@ -434,6 +435,7 @@ int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
     TR("setcursor %u", bo);
+    if (!bo && D.fail_cursor_clear == 3) { errno = EIO; return -512; }
     if (!bo && D.fail_cursor_clear == 2) { errno = EPERM; return -1; }
     if (!bo && D.fail_cursor_clear) { errno = ENOMEM; return -ENOMEM; }
     if (!bo) D.bound = 0;
@@ -461,6 +463,7 @@ int t_drmModeAddFB2(int fd, uint32_t w, uint32_t h, uint32_t fmt, const uint32_t
     *id = 0;
     TR("addfb2");
     bool imported = bo[0] < NSLOT && D.zc_handle[bo[0]];
+    if (imported && D.unknown_zc_errno) { errno = EIO; return -D.unknown_zc_errno; }
     /* amdgpu v7.0: an imported dma-buf without GTT in the supported domains -> -EINVAL; linear pitch/offset % 256 */
     if (imported && !D.prof.import_scanout) { errno = EINVAL; return -EINVAL; }
     if (pitches[0] % D.prof.pitch_align || offsets[0] % D.prof.pitch_align) { errno = EINVAL; return -EINVAL; }
@@ -480,6 +483,7 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     uint32_t i = crtc_index(crtc);
     if (i > 1) { errno = EINVAL; return -EINVAL; }
     if (fb && D.fail_setcrtc_on) { errno = EINVAL; return -EINVAL; }
+    if (!fb && D.fail_setcrtc_off == 3) { errno = EIO; return -513; }
     if (!fb && D.fail_setcrtc_off == 2) { errno = EACCES; return -1; }
     if (!fb && D.fail_setcrtc_off) { errno = EACCES; return -EACCES; }
     if (fb == CONSOLE_FB && D.fail_restore_console_errno) { errno = D.fail_restore_console_errno; return -1; }
@@ -887,6 +891,15 @@ static void qh09(void)
         CHECK(D.render_opens == 0, "QH-KMS-09 %s: the render device is never opened (the memfd is device-neutral)", profs[i]->name);
         kmsb_free(b);
     }
+    /* A synthetic unnamed errno remains distinct from success in the public status. */
+    reset(&P_IMPORT_OK);
+    D.unknown_zc_errno = 512;
+    kmsb_t *probe = mkb();
+    int prc = attach(probe, "", r, sizeof(r));
+    kmsb_control(probe, "status", r, sizeof(r));
+    CHECK(prc == 0 && strstr(r, "zc=addfb2:512") && !strstr(r, "zc=addfb2:0"),
+          "QH-KMS-09b unnamed zero-copy refusal is reported numerically: %s", r);
+    kmsb_free(probe);
     /* a pitch that is not a multiple of 256 bytes on an import-capable device: copy */
     reset(&P_IMPORT_OK);
     make_frame(60, 48);
@@ -1059,6 +1072,15 @@ static void qh01_setup_failures(void)
     CHECK(F.sink_adds == 1 && F.sink_removes == 1 && F.mon_events == 0 && nothing_held() && D.opens == D.closes,
           "QH-KMS-01e failed mapping removes the sink and releases ownership without an event");
     kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.fail_dumb_at = 1; D.fail_dpms_set = 2;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "restore degraded: cursor=0 crtc=0 dpms=514") &&
+          !kmsb_kms(b) && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-01f unnamed restore error stays nonzero on failed attach: rc %d, %s", rc, r);
+    kmsb_free(b);
 }
 
 /* item 3: a refused restore step is a degraded detach, released and named */
@@ -1115,6 +1137,20 @@ static void qh03_degraded(void)
           strstr(m, "dpms=0") && tr_first("setcrtc 52 fb 0", mark) >= 0 &&
           tr_first("setcrtc 51 fb 777", mark) >= 0 && !kmsb_kms(b) && nothing_held(),
           "QH-KMS-03e both route calls run, first failure EACCES retained; released: %s", m);
+    kmsb_free(b);
+
+    /* Different unnamed errors must not alias each other or the zero-success marker. */
+    reset(&P_AMDGPU_DGPU);
+    for (int i = 0; i < 64; i++) F.glyph[i] = 0xff00ff00u;
+    F.cur = (kmsb_cursor){ .have = true, .visible = true, .argb = F.glyph, .w = 8, .h = 8, .x = 3, .y = 4 };
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && D.bound && kmsb_kms(b), "QH-KMS-03f precondition: an attached visible hardware cursor (%s)", r);
+    D.fail_cursor_clear = 3; D.fail_setcrtc_off = 3; D.fail_dpms_set = 2;
+    rc = kmsb_detach(b, m, sizeof(m));
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(m, "cursor=512") && strstr(m, "crtc=513") &&
+          strstr(m, "dpms=514") && !kmsb_kms(b) && nothing_held(),
+          "QH-KMS-03f distinct unnamed errors remain distinct and nonzero: %s", m);
     kmsb_free(b);
 }
 

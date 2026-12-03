@@ -129,6 +129,14 @@ and `EIO` independently and retaining the first CRTC error. Test source SHA-256 
 AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/errno-red/` and `errno-green/`. These are component-double
 observations, not real DRM, monitor, guest or E2E evidence.
 
+An errno without a symbolic name is reported as its decimal number; `0` is reserved for success. Separate buffers
+keep simultaneous unnamed errors distinct in the attach-cleanup and detach replies. QH-KMS-01f, 03f and 09b use
+synthetic DRM errors to check both replies and status: the unchanged native test returned 170 pass / 3 fail on
+`291ae0b` and 173/173 after the repair; qdev-host also built. The identical test source SHA-256 is
+`78e11f5faac4ad128bffaeaa527f5cfc9af337045b42fdbd474ed3320164e8eb`. The bounded source and run receipts are in
+AppleVirgl `evidence/runs/audit-w7h-review-holds-20261203T225232Z/errno-red/` and `errno-green/`. These synthetic
+numbers do not establish that a real DRM device has returned them.
+
 ### Auditor follow-up: a failed scanout map is not an absent picture
 
 qdev-host now retains the errno when an enabled plugin scanout cannot be mapped. Its internal KMS feed carries that
