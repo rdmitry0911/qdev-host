@@ -362,6 +362,12 @@ static void pvg_enqueue_log_owned(PvgState *s, char *text)
     PvgLogEntry *entry;
 
     if (!text) {
+        if (s && s->log_started) {
+            pthread_mutex_lock(&s->log_lock);
+            s->log_dropped++;
+            pthread_cond_signal(&s->log_cond);
+            pthread_mutex_unlock(&s->log_lock);
+        }
         return;
     }
     if (!s || !s->log_started) {
@@ -445,8 +451,15 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
             base = slash + 1;
         }
     }
-    if (vasprintf(&body, fmt, args) < 0) {
+    if (PVG_TEST_FAULT("qmu_log_body_alloc") || vasprintf(&body, fmt, args) < 0) {
         body = NULL;
+    }
+    if (level == QMU_LOG_ERROR) {
+        s->qmu_error_count++;
+    }
+    if (!body) {
+        pvg_enqueue_log_owned(s, NULL);
+        return;
     }
     /* Health + identity taps for the reload gate: record the per-instance build
      * banner the renderer prints on create, and count errors / GPU restarts. */
@@ -457,14 +470,12 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
             char *nl = strchr(s->backend_banner, '\n');
             if (nl) { *nl = '\0'; }
         }
-        if (level == QMU_LOG_ERROR) {
-            s->qmu_error_count++;
-        }
         if (strstr(body, "gpuRestart") || strstr(body, "GPU_HANG") || strstr(body, "gpu_hang")) {
             s->qmu_gpu_restart_count++;
         }
     }
-    if (asprintf(&full, "[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s\n", qmu_log_level_name(level),
+    if (PVG_TEST_FAULT("qmu_log_full_alloc") ||
+        asprintf(&full, "[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s\n", qmu_log_level_name(level),
                  qmu_log_category_name(category), base ? base : "?", line, func ? func : "?", body ? body : "") < 0) {
         full = NULL;
     }

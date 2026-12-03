@@ -236,7 +236,7 @@ allocation faults `probe_state_alloc`, `state_alloc`, `path_alloc`, `cursor_allo
 | core export | rollback image descriptor (fcntl dup) | before willSuspend | REFUSED (S6f.7) |
 | nested reload | predecessor path, successor path, rollback image | before willSuspend | refused, nothing changed |
 | nested reload | Session state copy | checked | a loss as a failed finishSuspend (S6g.8) |
-| core log | line (vasprintf), queue entry | checked | the line is dropped and counted (`log_dropped`) |
+| core log | body/final line formatting, queue entry | checked | the line is dropped and counted (`log_dropped`); QMetal error severity is counted even when formatting fails (S6h) |
 | host dma_register (runtime, not a refusal path) | region, live, table | aborting allocator, as on main | out of this domain |
 | callback jobs (runtime) | device-loop / render / cursor jobs | aborting allocator, as on main | out of this domain |
 | Session construction | `qmu_create_extended` (QMetal C++), the ported owner contexts of `pvg-process-vm.c` | not changed | **hold D-W6-SESSION-ALLOC**: inside QMetal/fork-owned construction; a refusal needs those owners' contracts |
