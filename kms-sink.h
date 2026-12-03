@@ -31,6 +31,9 @@ bool kms_dump_front(kms_t *k, const char *path);
  * (define), else NULL; x/y: the image's top-left in scanout coordinates. */
 void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y,
                 bool define, bool visible, int32_t x, int32_t y);
+/* After replaying a nonempty visible cursor with an enabled scanout: 0 if its plane or software flip is accepted or
+ * queued, else -errno. This is a submission result, not a physical-display acknowledgement. */
+int kms_cursor_replay_error(kms_t *k);
 /* "connected"/"disconnected"/"unknown" from sysfs for the chosen connector */
 const char *kms_connector_status(kms_t *k);
 

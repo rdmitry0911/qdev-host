@@ -353,6 +353,23 @@ and `7a5098168194f32e926f300f9019ca6231330e14915102a5bcdf363ecba1d70f`. The roll
 PVE display suite 23/23. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/options-red/` and `options-green/`
 contain inputs and bounded logs. No real DRM or guest was exercised.
 
+### Auditor follow-up: visible cursor replay at attach
+
+When an enabled scanout has a current nonempty visible cursor, attach now checks whether its replay was accepted or
+queued. A missing hardware plane on a zero-copy scanout cannot use software composition and is refused; cursor buffer,
+submit, move and software-flip failures are also refused with their captured error. The sink is removed and the
+existing route/DPMS restore runs, with any degraded restore reported separately. A no-plane device can use the existing
+copied-frame path. Hidden and empty images and a missing scanout do not require a visible cursor at admission.
+
+QH-KMS-07b–j exercise the production binding and sink with a DRM double. Identical tests on `0cb1d49` returned
+183 pass / 5 fail; after repair they returned 188/0. Test SHA-256
+`a3fb71df817e52818e3503a7a17427a786faa9cbfe1a1ca4f78c6896c29f433f`. The existing cursor suite passed 98/0 and
+qdev-host compiled on the same production sources before the final test-double-only correction. The affected E-01
+cursor state-machine gate passed 171,366/0 in 74.4 seconds. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/cursor-red3/`, `cursor-green/`, `cursor-green2/` and `cursor-e01/` contain
+inputs and bounded logs. A queued flip is not evidence that a physical screen showed it. Cursor changes after an initially
+hidden or absent image, and R0/R1 visible-presentation checks, remain open.
+
 ### Auditor follow-up: persistence failure context
 
 After a live move, a failed destination save or source clear now reports the failed operation and unconfirmed saved

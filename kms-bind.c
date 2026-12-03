@@ -449,8 +449,25 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
         return -e;
     }
     kmsb_cursor c;
-    if (b->feed.get_cursor && b->feed.get_cursor(b->feed.ctx, &c) && c.have)
+    if (b->feed.get_cursor && b->feed.get_cursor(b->feed.ctx, &c) && c.have) {
         kms_cursor(k, c.argb, c.w, c.h, c.hot_x, c.hot_y, true, c.visible, c.x, c.y);
+        /* An empty or hidden image, or no scanout yet, needs no visible cursor presentation at admission. */
+        int cr = have_scan && s.enabled && c.visible && c.argb && c.w && c.h ? kms_cursor_replay_error(k) : 0;
+        if (cr < 0) {
+            char kc[32], kn[32], errors[3][ERRNAME_BUFSIZE];
+            snprintf(kc, sizeof(kc), "%s", kms_card_name(k)); snprintf(kn, sizeof(kn), "%s", kms_connector_name(k));
+            if (b->feed.sink_remove) b->feed.sink_remove(b->feed.ctx, k);
+            kms_close_report rep;
+            kms_close_ex(k, &rep);
+            app(msg, n, &w, "%s:%s: the cursor replay could not be presented (%s); nothing is bound", kc, kn,
+                strerror(-cr));
+            if (rep.cursor_err || rep.crtc_err || rep.dpms_err)
+                app(msg, n, &w, " (restore degraded: cursor=%s crtc=%s dpms=%s)", errname(rep.cursor_err, errors[0]),
+                    errname(rep.crtc_err, errors[1]), errname(rep.dpms_err, errors[2]));
+            BLOG("attach %s refused: %s", spec, msg);
+            return cr;
+        }
+    }
     /* Bound: retain the admitted path and selected connector (also for a card-only start-time spec). */
     b->k = k;
     b->opts = *o;

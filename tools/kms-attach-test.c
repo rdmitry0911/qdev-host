@@ -193,6 +193,7 @@ static struct {
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id, unknown_conn_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
     int fail_dpms_on, fail_prop_id, fail_blob, dpms_first, unknown_zc_errno;
+    int cursor_submit_errno, cursor_move_errno, pageflip_errno;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
     uint8_t edid[256], edid_alt[256]; uint32_t edid_len, current_edid_blob;
     bool swap_edid_after_connector, expire_old_edid;
@@ -431,7 +432,9 @@ int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t
 }
 int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h, int32_t hx, int32_t hy)
 {
-    TR("setcursor2"); D.s2++; D.bound = (int)bo; return 0;
+    TR("setcursor2"); D.s2++;
+    if (D.cursor_submit_errno) { errno = EIO; return -D.cursor_submit_errno; }
+    D.bound = (int)bo; return 0;
 }
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
@@ -442,7 +445,12 @@ int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t 
     if (!bo) D.bound = 0;
     return 0;
 }
-int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) { TR("movecursor"); D.moves++; D.mx = x; D.my = y; return 0; }
+int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y)
+{
+    TR("movecursor"); D.moves++; D.mx = x; D.my = y;
+    if (D.cursor_move_errno) { errno = D.cursor_move_errno; return -D.cursor_move_errno; }
+    return 0;
+}
 int t_drmModeCreateDumbBuffer(int fd, uint32_t w, uint32_t h, uint32_t bpp, uint32_t fl, uint32_t *hd, uint32_t *pitch, uint64_t *size)
 {
     uint32_t n = ++D.next_handle, p = w * (bpp / 8) + 64;
@@ -497,6 +505,7 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
 int t_drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *ud)
 {
     TR("pageflip");
+    if (D.pageflip_errno) { errno = EIO; return -D.pageflip_errno; }
     if (!am_master(fd)) { errno = EACCES; return -EACCES; }
     for (int k = 0; k < D.nq; k++) if (!D.q[k].stale) { errno = EBUSY; return -EBUSY; }
     if (D.nq < 8) { D.q[D.nq].fb = fb; D.q[D.nq].stale = false; D.nq++; }
@@ -834,6 +843,7 @@ static void qh06(void)
     kmsb_free(b);
     feed.ui_info = f_ui_info;
 }
+static bool nothing_held(void);
 static void qh07(void)
 {
     reset(&P_AMDGPU_DGPU);
@@ -848,6 +858,68 @@ static void qh07(void)
     b = mkb();
     attach(b, "", r, sizeof(r));
     CHECK(D.s2 == 0 && D.moves == 0, "QH-KMS-07 no cursor yet: no cursor ioctl");
+    kmsb_free(b);
+}
+
+/* A visible replay must have a viable presentation path before attach can acknowledge it. */
+static void qh07_visible_result(void)
+{
+    char m[512]; kmsb_attach_opts opts = {0};
+    for (int i = 0; i < 64; i++) F.glyph[i] = 0xffff0000u;
+    const kmsb_cursor visible = { .have = true, .visible = true, .argb = F.glyph, .w = 8, .h = 8, .x = 10, .y = 20 };
+
+    reset(&P_IMPORT_OK); F.cur = visible; D.cursor_submit_errno = ENXIO;
+    kmsb_t *b = mkb();
+    int rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == -ENXIO && strstr(m, "cursor") && !kmsb_kms(b) && F.sink_adds == 1 && F.sink_removes == 1 &&
+          F.mon_events == 0 && nothing_held(), "QH-KMS-07b zero-copy and no plane refuse, restore and release: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; D.cursor_submit_errno = EACCES; D.fail_dpms_set = 1;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == -EACCES && strstr(m, "cursor") && strstr(m, "restore degraded") && strstr(m, "dpms=EIO") &&
+          !kmsb_kms(b) && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-07c refused submit retains EACCES and separately reports restoration EIO: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; D.cursor_move_errno = EPERM;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == -EPERM && strstr(m, "cursor") && !kmsb_kms(b) && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-07d refused cursor move retains EPERM and releases: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; D.fail_dumb_at = 1;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == -ENOMEM && strstr(m, "cursor") && !kmsb_kms(b) && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-07e unavailable cursor buffer retains ENOMEM and releases: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU); F.cur = visible; D.cursor_submit_errno = ENXIO;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == 0 && kmsb_kms(b) && kmsb_kms(b)->cursor.owner == CUR_SW && !kms_zero_copy(kmsb_kms(b)) &&
+          !kmsb_kms(b)->flip_failed, "QH-KMS-07f no plane with copied frame submits software cursor: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU); F.cur = visible; D.cursor_submit_errno = ENXIO; D.pageflip_errno = ENOSPC;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == -ENOSPC && strstr(m, "cursor") && !kmsb_kms(b) && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-07g refused software cursor flip retains ENOSPC and releases: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; F.cur.visible = false; D.cursor_submit_errno = EIO;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == 0 && kmsb_kms(b) && D.s2 == 0, "QH-KMS-07h hidden cursor does not require presentation: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; F.cur.argb = NULL; F.cur.w = F.cur.h = 0; D.cursor_submit_errno = EIO;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == 0 && kmsb_kms(b) && D.s2 == 0, "QH-KMS-07i empty cursor image remains a valid no-image state: %d %s", rc, m);
+    kmsb_free(b);
+
+    reset(&P_IMPORT_OK); F.cur = visible; F.have_scan = false; D.cursor_submit_errno = EIO;
+    b = mkb(); rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, m, sizeof(m));
+    CHECK(rc == 0 && kmsb_kms(b) && !D.s2 && strstr(m, "no-scanout"),
+          "QH-KMS-07j no scanout defers cursor presentation without a false refusal: %d %s", rc, m);
     kmsb_free(b);
 }
 static void qh08(void)
@@ -1814,7 +1886,7 @@ int main(int argc, char **argv)
     snprintf(sysroot, sizeof(sysroot), "/tmp/kms-attach-test-%d", getpid());
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
-    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
+    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);

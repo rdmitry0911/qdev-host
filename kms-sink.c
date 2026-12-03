@@ -73,6 +73,7 @@ struct kms {
     uint64_t crtc_epoch, scan_epoch;
     uint32_t flips_abandoned;
     bool flip_failed, off_failed, setup_failed;   /* log latches: one line per failure streak */
+    int flip_errno;                              /* the most recent refused flip */
     /* hardware cursor: two buffers of the driver's cursor size, alternated per image */
     /* the cursor: desired (have/cur/hot, visible, x, y) and acknowledged (on, bound, epoch) plane state */
     struct { dumb_t bo[2]; int cur; uint32_t cw, ch, w, h, hot_x, hot_y; int32_t x, y; bool have, visible, on; uint64_t sets, moves;
@@ -85,6 +86,7 @@ struct kms {
              bool move_failed;           /* the last MoveCursor was refused (logged once) */
              bool probed;                /* PROBE without a plane buffer: the no-plane probe was made for this image */
              bool copy_lost;             /* PROBE: the software copy of the current image could not be kept */
+             int error;                  /* last failed cursor allocation, submit or move */
              /* software cursor (no cursor plane, e.g. simpledrm): its own copy, blended into the copied frames at x, y */
              uint32_t *img, iw, ih; int32_t dx, dy; uint32_t dw, dh; } cursor;
     /* stats */
@@ -593,12 +595,15 @@ static void do_flip(kms_t *k)
     k->st.copy_sum += tc; if (tc > k->st.copy_max) k->st.copy_max = tc; k->st.bytes += bytes;
     int r = drmModePageFlip(k->fd, k->crtc_id, b->fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r < 0) {                                  /* not shown: b keeps its damage for the next flip */
-        if (!k->flip_failed) LOG("page flip: %s (retried on the next update)", strerror(drm_err(r)));
+        k->flip_errno = drm_err(r);
+        if (!k->flip_errno) k->flip_errno = EIO;
+        if (!k->flip_failed) LOG("page flip: %s (retried on the next update)", strerror(k->flip_errno));
         k->flip_failed = true;
         rect_add(&b->dirty, 0, 0, (int)k->sw, (int)k->sh);
         return;
     }
     k->flip_failed = false;
+    k->flip_errno = 0;
     k->flip_pending = true;
 }
 
@@ -766,15 +771,24 @@ static bool cursor_bo(kms_t *k, dumb_t *b)
 {
     if (b->map) return true;
     uint64_t off;
-    if (drmModeCreateDumbBuffer(k->fd, k->cursor.cw, k->cursor.ch, 32, 0, &b->handle, &b->pitch, &b->size) < 0) {
-        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno));
+    int r = drmModeCreateDumbBuffer(k->fd, k->cursor.cw, k->cursor.ch, 32, 0, &b->handle, &b->pitch, &b->size);
+    if (r < 0) {
+        k->cursor.error = drm_err(r); if (!k->cursor.error) k->cursor.error = EIO;
+        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(k->cursor.error));
         memset(b, 0, sizeof(*b));
         return false;
     }
     /* all or nothing: a handle that cannot be mapped is destroyed, so a later attempt never orphans it */
-    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("cursor: map: %s", strerror(errno)); goto undo; }
+    r = drmModeMapDumbBuffer(k->fd, b->handle, &off);
+    if (r < 0) {
+        k->cursor.error = drm_err(r); if (!k->cursor.error) k->cursor.error = EIO;
+        LOG("cursor: map: %s", strerror(k->cursor.error)); goto undo;
+    }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
-    if (b->map == MAP_FAILED) { LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; goto undo; }
+    if (b->map == MAP_FAILED) {
+        k->cursor.error = errno ? errno : EIO;
+        LOG("cursor: mmap: %s", strerror(k->cursor.error)); b->map = NULL; goto undo;
+    }
     return true;
 undo:
     drmModeDestroyDumbBuffer(k->fd, b->handle);
@@ -830,7 +844,11 @@ static void cursor_sync(kms_t *k)
         if (live && k->cursor.owner == CUR_PROBE && !k->cursor.have && k->cursor.img && !k->cursor.probed) {
             k->cursor.probed = true;
             int r = drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
-            if (r < 0 && drm_err(r) == ENXIO) cursor_to_sw(k, ENXIO);
+            if (r < 0) {
+                int e = drm_err(r);
+                if (e == ENXIO) cursor_to_sw(k, e);
+                else if (!k->cursor.error) k->cursor.error = e ? e : EIO;
+            }
         }
         return;
     }
@@ -840,6 +858,7 @@ static void cursor_sync(kms_t *k)
                                   (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y);
         if (r < 0) {
             int e = drm_err(r);
+            k->cursor.error = e ? e : EIO;
             if (e == ENXIO && k->cursor.owner == CUR_PROBE) { cursor_to_sw(k, e); return; }
             /* any other refusal, or ENXIO once the plane worked: the plane keeps what it held (the kernel did not
              * switch); it stays the only owner and is cleared, never left on the previous image */
@@ -861,8 +880,11 @@ static void cursor_sync(kms_t *k)
         k->cursor.clear_failed = false;
     }
     int r = drmModeMoveCursor(k->fd, k->crtc_id, k->cursor.x + k->ox, k->cursor.y + k->oy);
-    if (r < 0 && !k->cursor.move_failed)
-        LOG("cursor: drmModeMoveCursor: %s: the plane stays where it was until a move is accepted", strerror(drm_err(r)));
+    if (r < 0) {
+        k->cursor.error = drm_err(r); if (!k->cursor.error) k->cursor.error = EIO;
+        if (!k->cursor.move_failed)
+            LOG("cursor: drmModeMoveCursor: %s: the plane stays where it was until a move is accepted", strerror(k->cursor.error));
+    } else k->cursor.error = 0;
     k->cursor.move_failed = r < 0;
     k->cursor.moves++;
 }
@@ -917,6 +939,7 @@ static void sw_cursor_place(kms_t *k)
 static void cursor_define(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y)
 {
     k->cursor.refused = false; k->cursor.probed = false;
+    k->cursor.error = 0;
     k->cursor.have = false;
     if (!argb || !w || !h) { free(k->cursor.img); k->cursor.img = NULL; k->cursor.copy_lost = false; return; }
     if (k->cursor.owner != CUR_SW) {
@@ -942,6 +965,7 @@ static void cursor_define(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
         uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
         if (n) { memcpy(n, argb, (size_t)w * h * 4); k->cursor.img = n; k->cursor.iw = w; k->cursor.ih = h; k->cursor.copy_lost = false; }
         else {
+            if (!k->cursor.error) k->cursor.error = errno ? errno : ENOMEM;
             free(k->cursor.img); k->cursor.img = NULL; k->cursor.copy_lost = true;
             if (k->cursor.owner == CUR_SW) LOG("cursor: no memory for a %ux%u image: the software cursor draws none until the next image", w, h);
         }
@@ -956,6 +980,20 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
     if (define) cursor_define(k, argb, w, h, hot_x, hot_y);
     cursor_sync(k);
     if (k->cursor.owner == CUR_SW) flip_sync(k);   /* the software cursor shows with the next flip */
+}
+
+int kms_cursor_replay_error(kms_t *k)
+{
+    if (!k || !k->mode_set || !k->enabled || !k->cursor.visible) return 0;
+    if (k->cursor.owner == CUR_SW) {
+        if (k->zero_copy) return -ENXIO;           /* software composition cannot modify the imported frame */
+        if (k->cursor.copy_lost || !k->cursor.img) return -(k->cursor.error ? k->cursor.error : ENOMEM);
+        if (k->flip_failed) return -(k->flip_errno ? k->flip_errno : EIO);
+        return 0;                                 /* a software flip is submitted or queued behind one */
+    }
+    if (!k->cursor.on || k->cursor.refused || k->cursor.move_failed)
+        return -(k->cursor.error ? k->cursor.error : EIO);
+    return 0;
 }
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
