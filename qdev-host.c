@@ -36,6 +36,7 @@
 #include <glib-unix.h>
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
+#include <json-c/json.h>
 #include "qdp.h"
 #include "scanout-flip.h" /* IDLE-PATH-1a */
 #include "dbus/dbus-display1.h"
@@ -763,37 +764,75 @@ enum vmqmp_rc {
     VMQMP_LOST,        /* sent (or partly sent), no reply: applied or not, unknown */
 };
 
-/* one QMP command: send, then read lines until its "return" or "error" (greeting/events skipped) */
-static enum vmqmp_rc vmqmp_cmd(reload_job_t *j, const char *cmd, char *reply, size_t max)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(json_object, json_object_put)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(json_tokener, json_tokener_free)
+
+/* A QMP message is one JSON object. Pretty monitors can put newlines inside it. Read only
+ * through the end of the object so that the next command can still see the next message. */
+static enum vmqmp_rc vmqmp_cmd(reload_job_t *j, const char *cmd, json_object **result)
 {
+    const char *what = cmd ? cmd : "greeting";
+    const char *failure = "cannot allocate JSON decoder";
+    g_autoptr(json_tokener) tok = json_tokener_new();
+    size_t bytes = 0;
+    bool sent = false;
+
+    if (!tok) goto failed;
+    json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
     if (cmd) {
-        ssize_t w = send(j->fd, cmd, strlen(cmd), MSG_NOSIGNAL);
-        if (w != (ssize_t)strlen(cmd)) {
-            snprintf(j->err, sizeof(j->err), "QMP send %.*s: %s", (int)MIN(strcspn(cmd, "\n"), 40), cmd,
-                     w < 0 ? strerror(errno) : "short write");
-            return w <= 0 ? VMQMP_NOT_SENT : VMQMP_LOST;
+        size_t len = strlen(cmd);
+        ssize_t w = send(j->fd, cmd, len, MSG_NOSIGNAL);
+
+        sent = w > 0;
+        if (w != (ssize_t)len) {
+            failure = w < 0 ? strerror(errno) : "short write";
+            goto failed;
         }
     }
-    size_t n = 0;
-    for (;;) {
+    while (bytes < 4096) {
         char ch;
         ssize_t r = read(j->fd, &ch, 1);
+        enum json_tokener_error error;
+        json_object *value;
+
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
-            const char *what = cmd ? cmd : "greeting";
-            snprintf(j->err, sizeof(j->err), "QMP %.*s: %s", (int)MIN(strcspn(what, "\n"), 40), what,
-                     r < 0 ? strerror(errno) : "monitor closed the connection");
-            return cmd ? VMQMP_LOST : VMQMP_NOT_SENT;
+            failure = r < 0 ? strerror(errno) : "monitor closed the connection";
+            goto failed;
         }
-        if (ch != '\n') { if (n + 1 < max) reply[n++] = ch; continue; }
-        reply[n] = 0; n = 0;
-        if (!cmd) { if (strstr(reply, "\"QMP\"")) return VMQMP_OK; continue; }
-        if (strstr(reply, "\"event\"")) continue;
-        if (strstr(reply, "\"error\"")) {
-            snprintf(j->err, sizeof(j->err), "QMP %.*s: %.180s", (int)MIN(strcspn(cmd, "\n"), 40), cmd, reply);
+        bytes++;
+        g_autoptr(json_object) message = json_tokener_parse_ex(tok, &ch, 1);
+        error = json_tokener_get_error(tok);
+        if (error == json_tokener_continue) continue;
+        if (error != json_tokener_success || !json_object_is_type(message, json_type_object)) {
+            failure = "invalid JSON response";
+            goto failed;
+        }
+        if (json_object_object_get_ex(message, "event", &value)) {
+            json_tokener_reset(tok);
+            bytes = 0;
+            continue;
+        }
+        if (!cmd && json_object_object_get_ex(message, "QMP", &value) &&
+            json_object_is_type(value, json_type_object)) return VMQMP_OK;
+        if (cmd && json_object_object_get_ex(message, "error", &value) &&
+            json_object_is_type(value, json_type_object)) {
+            snprintf(j->err, sizeof(j->err), "QMP %.*s: %.180s", (int)MIN(strcspn(what, "\n"), 40), what,
+                     json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN));
             return VMQMP_REFUSED;
         }
-        if (strstr(reply, "\"return\"")) return VMQMP_OK;
+        if (cmd && json_object_object_get_ex(message, "return", &value)) {
+            if (result) *result = json_object_get(value);
+            return VMQMP_OK;
+        }
+        failure = "unexpected QMP message";
+        goto failed;
     }
+    failure = "QMP message exceeds 4096 bytes";
+
+failed:
+    snprintf(j->err, sizeof(j->err), "QMP %.*s: %s", (int)MIN(strcspn(what, "\n"), 40), what, failure);
+    return sent ? VMQMP_LOST : VMQMP_NOT_SENT;
 }
 
 /* The monitor's socket path, whole: a path sun_path cannot hold is refused, never truncated (a truncated path names
@@ -822,7 +861,6 @@ static int vmqmp_open(reload_job_t *j, pid_t *pid)
     struct timeval tv = { .tv_sec = 30 };          /* vCPUs leave KVM_RUN within ms; a stuck monitor fails the reload */
     struct ucred cr;
     socklen_t crl = sizeof(cr);
-    char line[4096];
     const char *path = vmqmp_path(j, &a);
     int fd;
 
@@ -839,8 +877,8 @@ static int vmqmp_open(reload_job_t *j, pid_t *pid)
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &crl) == 0 && crl == sizeof(cr)) *pid = cr.pid;
     int old = j->fd;
     j->fd = fd;
-    if (vmqmp_cmd(j, NULL, line, sizeof(line)) != VMQMP_OK ||
-        vmqmp_cmd(j, "{\"execute\":\"qmp_capabilities\"}\n", line, sizeof(line)) != VMQMP_OK) {
+    if (vmqmp_cmd(j, NULL, NULL) != VMQMP_OK ||
+        vmqmp_cmd(j, "{\"execute\":\"qmp_capabilities\"}\n", NULL) != VMQMP_OK) {
         j->fd = old;
         close(fd);
         return -1;
@@ -849,28 +887,53 @@ static int vmqmp_open(reload_job_t *j, pid_t *pid)
     return fd;
 }
 
-/* query-status on j->fd: 1 running, 0 not running, -1 no answer */
-static int vmqmp_running(reload_job_t *j)
+enum vmqmp_state {
+    VMQMP_UNKNOWN, VMQMP_RUNNING, VMQMP_PAUSED, VMQMP_PRELAUNCH, VMQMP_OTHER,
+};
+
+/* QEMU qapi/run-state.json: StatusInfo has both a bool and a RunState. Only
+ * 'paused' can be the result of our stop. Keep other nonrunning reasons distinct. */
+static enum vmqmp_state vmqmp_query_state(reload_job_t *j)
 {
-    char line[4096];
-    if (vmqmp_cmd(j, "{\"execute\":\"query-status\"}\n", line, sizeof(line)) != VMQMP_OK) return -1;
-    return (strstr(line, "\"running\": true") || strstr(line, "\"running\":true")) ? 1 : 0;
+    g_autoptr(json_object) result = NULL;
+    json_object *running, *status;
+    const char *name;
+    bool is_running;
+
+    if (vmqmp_cmd(j, "{\"execute\":\"query-status\"}\n", &result) != VMQMP_OK) return VMQMP_UNKNOWN;
+    if (!json_object_object_get_ex(result, "running", &running) ||
+        !json_object_is_type(running, json_type_boolean) ||
+        !json_object_object_get_ex(result, "status", &status) ||
+        !json_object_is_type(status, json_type_string)) goto invalid;
+    name = json_object_get_string(status);
+    is_running = strcmp(name, "running") == 0;
+    if (strlen(name) != (size_t)json_object_get_string_len(status) ||
+        is_running != (bool)json_object_get_boolean(running)) goto invalid;
+    if (is_running) return VMQMP_RUNNING;
+    if (strcmp(name, "paused") == 0) return VMQMP_PAUSED;
+    snprintf(j->err, sizeof(j->err), "QMP query-status reported VM state %.100s", name);
+    return strcmp(name, "prelaunch") == 0 ? VMQMP_PRELAUNCH : VMQMP_OTHER;
+
+invalid:
+    snprintf(j->err, sizeof(j->err), "QMP query-status returned invalid StatusInfo");
+    return VMQMP_UNKNOWN;
 }
 
-/* A command sent without a reply: reconcile on the ORIGINAL monitor (same path, same peer pid as the first connect):
- * 1 the guest runs, 0 it does not, -1 unknown (j->err says why).  On 0/1 j->fd is the new connection. */
-static int vmqmp_reconcile(reload_job_t *j, const char *what)
+/* Reconcile on the original monitor (same path and peer pid). Keep its new connection
+ * only for the running or paused states that can close this bracket. */
+static enum vmqmp_state vmqmp_reconcile(reload_job_t *j, const char *what)
 {
     char lost[256];
     pid_t pid;
-    int fd, st;
+    int fd;
+    enum vmqmp_state st;
 
     snprintf(lost, sizeof(lost), "%s", j->err);
     if (j->fd >= 0) { close(j->fd); j->fd = -1; }
     if (!j->mon_pid) {
         snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.120s); the monitor's identity was not known at connect: "
                  "the guest's state cannot be reconciled", what, lost);
-        return -1;
+        return VMQMP_UNKNOWN;
     }
     fd = vmqmp_open(j, &pid);
     if (fd < 0) {
@@ -878,24 +941,24 @@ static int vmqmp_reconcile(reload_job_t *j, const char *what)
         snprintf(e, sizeof(e), "%s", j->err);
         snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.60s); reconnect to the monitor failed (%.100s)", what,
                  lost, e);
-        return -1;
+        return VMQMP_UNKNOWN;
     }
     if (pid != j->mon_pid) {
         close(fd);
         snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.120s); the monitor now answering is another process (pid %d, "
                  "was %d)", what, lost, (int)pid, (int)j->mon_pid);
-        return -1;
+        return VMQMP_UNKNOWN;
     }
     j->fd = fd;
-    st = vmqmp_running(j);
-    if (st < 0) {
+    st = vmqmp_query_state(j);
+    if (st != VMQMP_RUNNING && st != VMQMP_PAUSED) {
         char e[256];
         snprintf(e, sizeof(e), "%s", j->err);
-        snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.60s); query-status on the same monitor failed (%.100s)",
+        snprintf(j->err, sizeof(j->err), "%.24s unconfirmed (%.60s); same monitor: %.100s",
                  what, lost, e);
         close(j->fd);
         j->fd = -1;
-        return -1;
+        return st;
     }
     snprintf(j->err, sizeof(j->err), "%.200s", lost);
     return st;
@@ -904,50 +967,49 @@ static int vmqmp_reconcile(reload_job_t *j, const char *what)
 static gboolean reload_job_done(gpointer data);
 static gboolean reload_job_stopped(gpointer data);
 
-/* Stop outcomes (item 2): not connected / no status / stop refused or not sent = a definite refusal, the guest runs;
- * stop answered = stopped; stop sent without a reply = reconciled on the same monitor: paused -> stopped (stop_lost:
- * the command is still refused, the continuation runs cont), running -> a definite refusal, unknown -> stop_unknown. */
+/* Only a confirmed 'paused' state after STOP grants continuation ownership. A lost STOP
+ * reply still refuses the plugin operation even if reconciliation qualifies the pause. */
 static void *reload_job_stop_thread(void *data)
 {
     reload_job_t *j = data;
-    char line[4096];
-    int st;
+    enum vmqmp_state st;
+    enum vmqmp_rc rc;
 
     j->fd = vmqmp_open(j, &j->mon_pid);
-    if (j->fd >= 0 && (st = vmqmp_running(j)) >= 0) {
-        j->was_running = st == 1;
-        if (!j->was_running) {
-            j->err[0] = 0;
-        } else {
-            switch (vmqmp_cmd(j, "{\"execute\":\"stop\"}\n", line, sizeof(line))) {
-            case VMQMP_OK:
-                j->stopped = true;
-                j->err[0] = 0;
-                break;
-            case VMQMP_REFUSED:
-            case VMQMP_NOT_SENT:
-                break;                   /* definite: the guest was not stopped */
-            case VMQMP_LOST:
-                st = vmqmp_reconcile(j, "QMP stop");
-                if (st == 0) {
-                    j->stopped = true;   /* our stop was applied: the continuation must continue the guest */
-                    j->stop_lost = true;
-                    char e[256];
-                    snprintf(e, sizeof(e), "%s", j->err);
-                    snprintf(j->err, sizeof(j->err), "the QMP stop reply was lost (%.100s) and the guest was then found "
-                             "stopped on the same monitor (pid %d)", e, (int)j->mon_pid);
-                } else if (st == 1) {
-                    char e[256];
-                    snprintf(e, sizeof(e), "%s", j->err);
-                    snprintf(j->err, sizeof(j->err), "the QMP stop reply was lost (%.100s) and the guest still runs on "
-                             "the same monitor (pid %d): not stopped", e, (int)j->mon_pid);
-                } else {
-                    j->stop_unknown = true;
-                }
-                break;
-            }
-        }
+    if (j->fd < 0) goto done;
+    st = vmqmp_query_state(j);
+    if (st == VMQMP_PAUSED || st == VMQMP_PRELAUNCH) {
+        j->err[0] = 0;
+        goto done;
     }
+    if (st != VMQMP_RUNNING) goto done;
+
+    j->was_running = true;
+    rc = vmqmp_cmd(j, "{\"execute\":\"stop\"}\n", NULL);
+    if (rc == VMQMP_LOST) {
+        st = vmqmp_reconcile(j, "QMP stop");
+    } else if (rc == VMQMP_OK) {
+        st = vmqmp_query_state(j);
+        if (st == VMQMP_UNKNOWN) st = vmqmp_reconcile(j, "QMP status after stop");
+    } else {
+        goto done;
+    }
+    if (st == VMQMP_PAUSED) {
+        j->stopped = true;
+        j->stop_lost = rc == VMQMP_LOST;
+        if (j->stop_lost) {
+            snprintf(j->err, sizeof(j->err), "the QMP stop reply was lost and the guest was then found paused on "
+                     "the same monitor (pid %d)", (int)j->mon_pid);
+        } else {
+            j->err[0] = 0;
+        }
+    } else if (st == VMQMP_RUNNING) {
+        snprintf(j->err, sizeof(j->err), "the guest still runs after QMP stop (pid %d): not stopped",
+                 (int)j->mon_pid);
+    } else if (st == VMQMP_UNKNOWN) {
+        j->stop_unknown = true;
+    }
+done:
     g_idle_add(reload_job_stopped, j);
     return NULL;
 }
@@ -958,28 +1020,27 @@ static void *reload_job_stop_thread(void *data)
 static void *reload_job_cont_thread(void *data)
 {
     reload_job_t *j = data;
-    char line[4096];
-    enum vmqmp_rc rc = j->fd >= 0 ? vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", line, sizeof(line)) : VMQMP_NOT_SENT;
-    int st;
+    enum vmqmp_rc rc = j->fd >= 0 ? vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", NULL) : VMQMP_NOT_SENT;
+    enum vmqmp_state st;
 
     if (rc == VMQMP_NOT_SENT) {
         if (j->fd < 0) snprintf(j->err, sizeof(j->err), "no monitor connection for cont");
         st = vmqmp_reconcile(j, "QMP cont (not sent)");
-        if (st == 0) rc = vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", line, sizeof(line));
-        else if (st == 1) rc = VMQMP_OK;
+        if (st == VMQMP_PAUSED) rc = vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", NULL);
+        else if (st == VMQMP_RUNNING) rc = VMQMP_OK;
     }
     if (rc == VMQMP_LOST) {
         st = vmqmp_reconcile(j, "QMP cont");
-        if (st == 1) {
+        if (st == VMQMP_RUNNING) {
             LOG("%s %s: the QMP cont reply was lost (%s); the guest runs on the same monitor (pid %d)",
                 j->core ? "core" : "reload", j->path, j->err, (int)j->mon_pid);
             rc = VMQMP_OK;
-        } else if (st == 0) {
+        } else if (st == VMQMP_PAUSED) {
             char e[256];
             snprintf(e, sizeof(e), "%s", j->err);
             snprintf(j->err, sizeof(j->err), "the QMP cont reply was lost (%.100s) and the guest is still paused on the "
                      "same monitor", e);
-        } else {
+        } else if (st == VMQMP_UNKNOWN) {
             j->cont_unknown = true;
         }
     }
@@ -1076,7 +1137,7 @@ static gboolean reload_job_done(gpointer data)
     if (j->stopped && !j->cont_ok)
         cont = j->cont_unknown ?
             g_strdup_printf("QMP cont outcome unknown, the guest may still be paused (%s)", j->err) :
-            g_strdup_printf("the guest's vCPUs could not be continued over QMP (%s): VM left paused", j->err);
+            g_strdup_printf("the guest's vCPUs could not be continued over QMP (%s)", j->err);
     if (j->stopped) {
         if (cont) LOG("%s %s: QMP cont FAILED: %s", j->core ? "core" : "reload", j->path, cont);
         else LOG("%s %s: guest vCPUs continued after %.0f ms stopped", j->core ? "core" : "reload", j->path,
