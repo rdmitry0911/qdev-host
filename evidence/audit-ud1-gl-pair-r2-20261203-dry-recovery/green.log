@@ -1,0 +1,8 @@
+PASS dry rollback projects interrupted flip without writes rc=0
+PASS live rollback resolves same interrupted flip rc=0
+PASS dry install projects unflipped pending without writes rc=0
+PASS live install resolves same unflipped pending rc=0
+PASS dry install refuses unresolved pending without writes rc=2
+PASS dry install refuses nonregular pending without writes rc=2
+PASS dry rollback refuses nonregular state destination without writes rc=2
+RESULT 7 passed, 0 failed

@@ -145,11 +145,12 @@ gl_out_field() { printf '%s\n' "$GLOUT" | awk -v k="GPU_BUNDLE_$1" -v n="$GL_NAM
 # KEY="value" from a GL-live record (state or pending): read, never sourced
 gl_kv() { sed -n "s/^$2=\"\\([^\"]*\\)\"\$/\\1/p" "$1" 2>/dev/null | tail -1; }
 gl_live_get() { gl_kv "$GL_LIVE_STATE" "$1"; }
+gl_record_dest_ok() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
 # stdin -> FILE through a uniquely named file in FILE's directory, renamed over FILE (never a fixed ".new" name)
 gl_kv_publish() {
   # In particular, mv FILE DIR succeeds by placing FILE *inside* DIR, which
   # does not publish the record at the requested path. Do not follow links.
-  { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; } || return 1
+  gl_record_dest_ok "$1" || return 1
   _t="$("$ROOT"/usr/bin/mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX" 2>/dev/null)" || return 1
   [ -n "$_t" ] && [ -f "$_t" ] && [ ! -L "$_t" ] || return 1
   if cat > "$_t" && "$ROOT"/bin/mv -f "$_t" "$1" && [ -f "$1" ] && [ ! -L "$1" ] \
@@ -275,8 +276,9 @@ gl_pending_remove() {
   fi
   return 0
 }
-# -> 0 committed, 1 nothing flipped (record discarded), 2 unresolved; GL_TERM describes the observed record
-gl_terminal() {
+# Read-only pending classification used by both the live terminal and dry-run.
+# On success sets GL_PEND_CASE and the _p* fields used for the proposed state.
+gl_pending_classify() {
   { [ -f "$GL_LIVE_PENDING" ] && [ ! -L "$GL_LIVE_PENDING" ]; } \
     || { GL_TERM="pending record $GL_LIVE_PENDING is not a regular file"; return 2; }
   _po="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_OP)"
@@ -287,16 +289,34 @@ gl_terminal() {
     || { GL_TERM="the pending record $GL_LIVE_PENDING is unreadable"; return 2; }
   set -- $(gl_link_now)
   if [ "$1" = "$_pt" ] && [ "$2" = "$_pts" ]; then
+    GL_PEND_CASE=target; return 0
+  fi
+  if [ "$1" = "$_pf" ] && [ "$2" = "$_pfs" ]; then
+    GL_PEND_CASE=source; return 0
+  fi
+  GL_TERM="$GL_LINK holds '$1' (sha $2), neither the transition's source $_pf nor its target $_pt"; return 2
+}
+# -> 0 committed, 1 nothing flipped (record discarded), 2 unresolved; GL_TERM describes the observed record
+gl_terminal() {
+  gl_pending_classify || return 2
+  if [ "$GL_PEND_CASE" = target ]; then
     gl_state_write "$_pt" "$_pts" "$_pf" "$_pfs" "$_pi" "$_pis" "$_po" \
       || { GL_TERM="$GL_LINK holds $_pt, but $GL_LIVE_STATE could not be written"; return 2; }
     gl_pending_remove || { GL_TERM="$GL_LINK holds $_pt and $GL_LIVE_STATE was written, but $GL_REMOVE"; return 2; }
     GL_TERM="committed: active $_pt, previous $_pf"; return 0
   fi
-  if [ "$1" = "$_pf" ] && [ "$2" = "$_pfs" ]; then
-    gl_pending_remove || { GL_TERM="$GL_LINK still holds $_pf, but $GL_REMOVE"; return 2; }
-    GL_TERM="the link still holds $_pf: nothing flipped"; return 1
+  gl_pending_remove || { GL_TERM="$GL_LINK still holds $_pf, but $GL_REMOVE"; return 2; }
+  GL_TERM="the link still holds $_pf: nothing flipped"; return 1
+}
+gl_live_preview() {
+  GL_PREVIEW_CASE=none
+  { [ -e "$GL_LIVE_PENDING" ] || [ -L "$GL_LIVE_PENDING" ]; } || return 0
+  gl_pending_classify || stop "GL-live pending transition unresolved: $GL_TERM; nothing changed; $GL_HINT"
+  if [ "$GL_PEND_CASE" = target ] && ! gl_record_dest_ok "$GL_LIVE_STATE"; then
+    stop "GL-live pending transition would need $GL_LIVE_STATE, which is not a regular file destination; nothing changed; $GL_HINT"
   fi
-  GL_TERM="$GL_LINK holds '$1' (sha $2), neither the transition's source $_pf nor its target $_pt"; return 2
+  GL_PREVIEW_CASE="$GL_PEND_CASE"
+  say "  pending transition would be resolved from the link ($GL_PREVIEW_CASE); dry-run leaves its records unchanged"
 }
 gl_live_recover() {
   { [ -e "$GL_LIVE_PENDING" ] || [ -L "$GL_LIVE_PENDING" ]; } || return 0
@@ -523,16 +543,20 @@ if [ "$GL_ROLLBACK" = "1" ]; then
   WORK="$("$ROOT"/usr/bin/mktemp -d "$ROOT"/tmp/uniqvgpu-install.XXXXXX 2>/dev/null)"
   { [ -n "$WORK" ] && [ -d "$WORK" ]; } || stop "could not create a private work directory under $ROOT/tmp; $GL_HINT"
   if [ "$DRY_RUN" = "1" ]; then
-    [ -f "$GL_LIVE_PENDING" ] && say "  (a pending transition is recorded in $GL_LIVE_PENDING: a live run resolves it first)"
+    gl_live_preview
   else
     gl_lock
     TS="$(date -u +%Y%m%dT%H%M%SZ)"
     gl_live_recover
   fi
-  [ -f "$GL_LIVE_STATE" ] || stop "no GL-live state at $GL_LIVE_STATE (--gl-rollback undoes a --gl-only install); nothing changed"
-  _act="$(gl_live_get GL_LIVE_ACTIVE)"; _prev="$(gl_live_get GL_LIVE_PREVIOUS)"
-  _asha="$(gl_live_get GL_LIVE_ACTIVE_SHA)"; _psha="$(gl_live_get GL_LIVE_PREVIOUS_SHA)"
-  _inst="$(gl_live_get GL_LIVE_INSTALLER)"; _isha="$(gl_live_get GL_LIVE_INSTALLER_SHA)"
+  if [ "$DRY_RUN" = "1" ] && [ "$GL_PREVIEW_CASE" = target ]; then
+    _act="$_pt"; _prev="$_pf"; _asha="$_pts"; _psha="$_pfs"; _inst="$_pi"; _isha="$_pis"
+  else
+    [ -f "$GL_LIVE_STATE" ] || stop "no GL-live state at $GL_LIVE_STATE (--gl-rollback undoes a --gl-only install); nothing changed"
+    _act="$(gl_live_get GL_LIVE_ACTIVE)"; _prev="$(gl_live_get GL_LIVE_PREVIOUS)"
+    _asha="$(gl_live_get GL_LIVE_ACTIVE_SHA)"; _psha="$(gl_live_get GL_LIVE_PREVIOUS_SHA)"
+    _inst="$(gl_live_get GL_LIVE_INSTALLER)"; _isha="$(gl_live_get GL_LIVE_INSTALLER_SHA)"
+  fi
   { gl_token_ok "$_act" && gl_token_ok "$_prev"; } \
     || stop "GL-live state $GL_LIVE_STATE is unreadable (active '$_act', previous '$_prev'); nothing changed"
   [ "$_prev" != "none" ] \
@@ -704,7 +728,7 @@ if [ "$GL_ONLY" = "1" ]; then
     || stop "GL CDHash $GL_CDHASH is not in the manifest gl.trusted_cdhashes (the package was not built for a trust list that admits it); $GL_HINT"
   ok "package declaration: CDHash $GL_CDHASH is in gl.trusted_cdhashes"
   if [ "$DRY_RUN" = "1" ]; then
-    [ -f "$GL_LIVE_PENDING" ] && say "  (a pending transition is recorded in $GL_LIVE_PENDING: a live run resolves it first)"
+    gl_live_preview
   else
     gl_lock
     TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -723,7 +747,9 @@ if [ "$GL_ONLY" = "1" ]; then
     say "GL: $GL_NAME $GL_ID (sha $GL_SHA) is already active: nothing to change; the link, the installer and the GL-live state are left as they are"
     exit 0
   fi
-  if [ -f "$GL_LIVE_STATE" ] && [ "$(gl_live_get GL_LIVE_ACTIVE)" != "$_from" ]; then
+  if [ "$DRY_RUN" = "1" ] && [ "$GL_PREVIEW_CASE" = target ]; then
+    : # the projected state already names the observed source
+  elif [ -f "$GL_LIVE_STATE" ] && [ "$(gl_live_get GL_LIVE_ACTIVE)" != "$_from" ]; then
     say "  note: the GL-live state records active '$(gl_live_get GL_LIVE_ACTIVE)', the link holds '$_from' (changed outside --gl-only); this update records the observed source"
   fi
   # GL-5: the live trust at the activation boundary (one ioreg snapshot: IOGLBundleName + UniqVGPUTrustedGLBundles)
