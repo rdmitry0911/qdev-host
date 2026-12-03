@@ -30,6 +30,7 @@
 #include <glib.h>
 
 #include "qdp.h"
+#include "uvg-core.h"
 #include "qmu/qmetal_unified.h"
 #include "qmu/qmu_owned_display_frame.h"
 #include "qmu-private/qmu_guest_ram_region_v1.h"
@@ -309,6 +310,10 @@ typedef struct PvgState {
 
     vfu_ctx_t *vfu;
     const qdp_host_ops *host_ops;
+    /* UD-1 H-A: the shim this core runs under (its libvfio-user trampolines, region registry, quiesce state) */
+    const uvg_shim_services *svc;
+    bool exported;                /* export_state() handed the device to a successor: only retire() follows */
+    uint64_t core_generation;     /* core reloads this device has been through */
     /* qdp v2: host services only between setup() returning and teardown() */
     int host_open;                /* atomic */
 
@@ -462,6 +467,9 @@ void pvg_memory_dma_unregister(PvgState *s, const qdp_dma_region *r);
 void pvg_memory_quiesce(PvgState *s);
 void pvg_memory_resume(PvgState *s);
 void pvg_memory_reopen_after_lost_conn(PvgState *s);
+/* UD-1 H-A: drop every table entry of a device handed to a successor core (whose own table is replayed by the shim);
+ * returns the regions still pinned (a mapping QMetal did not unmap) */
+unsigned pvg_memory_release_all(PvgState *s);
 
 /* table read section (the fork's RCU read section); nests per thread */
 void pvg_memory_read_enter(PvgState *s);

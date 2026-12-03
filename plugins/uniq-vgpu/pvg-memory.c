@@ -546,3 +546,26 @@ void pvg_memory_reopen_after_lost_conn(PvgState *s)
 {
     pvg_memory_resume(s);
 }
+
+/* UD-1 H-A (core reload): the exported device's table goes; the successor maps the same regions itself from the
+ * shim's registry.  A region a pin still holds stays mapped until its unmap (the fork's MemoryRegion reference). */
+unsigned pvg_memory_release_all(PvgState *s)
+{
+    PvgMemory *m = &s->mem;
+    unsigned pinned;
+
+    if (m->quiesced) {
+        pvg_memory_resume(s);
+    }
+    pthread_rwlock_wrlock(&m->tab_lock);
+    while (m->ntab) {
+        pvg_table_remove_at(s, m->ntab - 1);
+    }
+    pthread_rwlock_unlock(&m->tab_lock);
+    g_free(m->tab);
+    m->tab = NULL;
+    pthread_mutex_lock(&m->live_lock);
+    pinned = m->live ? m->live->len : 0;
+    pthread_mutex_unlock(&m->live_lock);
+    return pinned;
+}
