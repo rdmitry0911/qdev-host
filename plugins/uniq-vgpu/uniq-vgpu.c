@@ -153,7 +153,9 @@ static bool pvg_module_residue;
 #define AGFX_QUIT_STOP_LIMIT_MS 20000
 #define AGFX_QUIT_NOTICE_LIMIT_MS 1000
 #define PIXMAN_x8r8g8b8 0x20020888u
-#define PVG_SCANOUT_SLOTS 3
+/* The back buffer must coexist with a front and a distinct held buffer. */
+#define PVG_SCANOUT_MIN_SLOTS 3
+#define PVG_SCANOUT_SLOTS PVG_SCANOUT_MIN_SLOTS
 
 /* The live device of this core copy (one device per process).  libvfio-user's callbacks reach the core through the
  * shim's trampolines with the device as priv (UD-1 H-A); g only guards against a second device. */
@@ -5282,7 +5284,8 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_p_u64(w, 0);                                         /* fds[0]: the memfd */
     uvg_p_u64(w, s->scan.dmabuf_fd >= 0 ? 1 : UINT64_MAX);   /* fds[1]: the DISP-D1 udmabuf, if any */
     uvg_p_u64(w, wide_offset ? (1ull << 31) : s->scan.slot_size);
-    uvg_p_u64(w, s->scan.nslots);
+    uvg_p_u64(w, PVG_TEST_FAULT("single_scanout_slot") ? 1 :
+                 PVG_TEST_FAULT("undersized_scanout_ring") ? PVG_SCANOUT_SLOTS - 1 : s->scan.nslots);
     uvg_p_u64(w, wide_stride ? 1024 : s->scan.width);
     uvg_p_u64(w, wide_stride ? 8 : s->scan.height);
     uvg_p_u64(w, wide_stride ? (1ull << 61) : s->scan.stride);
@@ -5801,7 +5804,12 @@ static int pvg_record_identities(const uvg_record *rec, const uvg_tag_view *tv, 
         g_snprintf(why, whylen, "the record's scanout fds (%" PRIu64 ", %" PRIu64 ") are not record fds", fdi, dmi);
         return -EPROTO;
     }
-    if (!slot || slot % pvg_page_size() || !nslots || nslots > 32 || slot > SIZE_MAX / nslots ||
+    if (nslots < PVG_SCANOUT_MIN_SLOTS) {
+        g_snprintf(why, whylen, "the record's scanout ring has %" PRIu64 " slots; at least %u are required",
+                   nslots, PVG_SCANOUT_MIN_SLOTS);
+        return -EPROTO;
+    }
+    if (!slot || slot % pvg_page_size() || nslots > 32 || slot > SIZE_MAX / nslots ||
         fstat(rec->fds[fdi], &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size < slot * nslots) {
         g_snprintf(why, whylen, "the record's scanout backing (%" PRIu64 " x %" PRIu64 " bytes) is not inside its memfd",
                    nslots, slot);

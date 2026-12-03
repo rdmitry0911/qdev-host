@@ -277,7 +277,7 @@ allocation faults `probe_state_alloc`, `state_alloc`, `path_alloc`, `cursor_allo
 | footer | flags / body length | 0 / the container |
 | every entry | padded length (64 bits) / padding | inside the body / zero |
 | IDENT | build id, envelope | fit 160 / 64 bytes, no NUL inside |
-| SCANOUT | fd indexes, slot, nslots | record fds; page multiple; 1..32; slot x nslots inside the memfd (and the udmabuf) |
+| SCANOUT | fd indexes, slot, nslots | record fds; page multiple; 3..32 (front, held and back); slot x nslots inside the memfd (and the udmabuf) |
 | SCANOUT | slot offsets | (nslots - 1) x slot <= UINT32_MAX (qdp_scanout.offset) |
 | SCANOUT | width, height, stride, front, held | <= 16384; stride <= UINT32_MAX, >= width x 4, <= slot / height; -1 or < nslots |
 | IRQ | gate, flags, index | 0..2 (OPEN/HELD/DROP); booleans 0/1; -1..VFU_DEV_NUM_IRQS-1 |
