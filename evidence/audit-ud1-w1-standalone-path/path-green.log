@@ -1,0 +1,5 @@
+PASS direct directory identity rc=0
+PASS symlink-parent directory identity rc=0
+PASS direct archive identity rc=0
+PASS symlink-parent archive identity rc=0
+RESULT 4 passed, 0 failed

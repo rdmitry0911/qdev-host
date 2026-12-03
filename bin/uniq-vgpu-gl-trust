@@ -249,7 +249,8 @@ def directory_executable(src, name):
 def cdhash_of_bundle(src, family, ipsw=None):
     """the qualified cdhash of a reviewed bundle (directory or tar) of FAMILY"""
     name = FAMILIES[family][0]
-    src = os.path.abspath(src)
+    # Preserve the caller's spelling: lexical abspath would collapse a '..'
+    # before the kernel follows a preceding symlink, selecting another object.
     if os.path.isdir(src):
         return cdhash_of_exe(directory_executable(src, name), ipsw)
     data = archive_executable(src, name)

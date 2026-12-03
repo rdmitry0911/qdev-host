@@ -1,0 +1,3 @@
+w1-native-path-build	2026-12-03T23:39:42Z	2026-12-03T23:39:43Z	0.8s	rc=0	group-leftovers=0	gk LIMIT=60 GRACE=5 setsid c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/uniq-vgpu/test_gl_trust_path_native.cpp -o /srv/project/_audit_evidence_ud1_w1_standalone_20261203T2340Z/test-gl-trust-path
+w1-native-path-red-77120f3	2026-12-03T23:39:43Z	2026-12-03T23:39:43Z	0.2s	rc=1	group-leftovers=0	gk LIMIT=90 GRACE=5 setsid env PYTHONDONTWRITEBYTECODE=1 /srv/project/_audit_evidence_ud1_w1_standalone_20261203T2340Z/test-gl-trust-path
+w1-native-path-green	2026-12-03T23:39:54Z	2026-12-03T23:39:54Z	0.2s	rc=0	group-leftovers=0	gk LIMIT=90 GRACE=5 setsid env PYTHONDONTWRITEBYTECODE=1 /srv/project/_audit_evidence_ud1_w1_standalone_20261203T2340Z/test-gl-trust-path

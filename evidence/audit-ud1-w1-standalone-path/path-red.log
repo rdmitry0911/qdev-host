@@ -1,0 +1,11 @@
+PASS direct directory identity rc=0
+FAIL symlink-parent directory identity rc=0
+# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb gl
+
+PASS direct archive identity rc=0
+FAIL symlink-parent archive identity rc=0
+# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb gl
+
+RESULT 2 passed, 2 failed
