@@ -2253,6 +2253,10 @@ int main(int argc, char **argv)
         }
         sample_residue(&c0);
         print_residue("core-before", 0, &c0);
+        /* core reloads done before 10h (--core-shapes in 10d / 10e-m) */
+        int core_base = 0;
+        ops->backend_report(priv, crep, sizeof(crep));
+        { char *p = strstr(crep, " core_reloads="); if (p) core_base = atoi(p + 14); }
         for (int cyc = 1; cyc <= core_reload_n; cyc++) {
             qdp_scanout so0, so1;
             qdp_cursor cu0, cu1;
@@ -2290,7 +2294,7 @@ int main(int argc, char **argv)
             CHECK(cu1.serial >= cu0.serial, "core reload %d: cursor serial %llu -> %llu (monotonic)", cyc,
                   (unsigned long long)cu0.serial, (unsigned long long)cu1.serial);
             { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hs1); }
-            snprintf(want, sizeof(want), " core_reloads=%d", cyc);
+            snprintf(want, sizeof(want), " core_reloads=%d", core_base + cyc);
             CHECK(strstr(crep, want) && !strcmp(hs0, hs1) && strstr(crep, " state_handover=1 "),
                   "core reload %d: backend reports%s, no handshake bump (%s -> %s)", cyc, want, hs0, hs1);
             if (core_reload_nest && cyc % 2 == 0) {
