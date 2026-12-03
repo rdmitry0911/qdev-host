@@ -51,6 +51,10 @@ struct kms {
     uint32_t sw, sh, sstride; int ox, oy;
     const uint8_t *spix;
     guint ev_watch;
+    /* the connector as last read (kms_open_ex / kms_refresh_connector): its modes and physical size (the provider) */
+    drmModeModeInfo *modes; int nmodes; uint16_t mm_w, mm_h; bool connected;
+    /* the last zero-copy refusal: the step that refused and its errno (kms_get_state; the cross-GPU comparison) */
+    int zc_errno; char zc_step[24];
     /* Entry points (kms_scanout, kms_update, kms_cursor) only record the desired state; the checked commits below change
      * the acknowledged fields (mode_set, zero_copy, mode, front, the cursor's on/bound) and say so in the log.
      * crtc_epoch: ++ on every acknowledged CRTC configuration (mode set, zero-copy switch, scanout off->on).
@@ -83,6 +87,12 @@ static void sw_cursor_blend(kms_t *k, dumb_t *b);
 static void sw_cursor_place(kms_t *k);
 static int drm_err(int r);
 
+static void zc_refused(kms_t *k, const char *step, int err)
+{
+    k->zc_errno = err;
+    snprintf(k->zc_step, sizeof(k->zc_step), "%s", step);
+}
+
 static void zc_release(kms_t *k)
 {
     if (k->zc_fb) { drmModeRmFB(k->fd, k->zc_fb); k->zc_fb = 0; }
@@ -99,21 +109,30 @@ static bool zc_import(kms_t *k, int memfd, uint64_t off, uint64_t len)
     if (k->zc_memfd == memfd && k->zc_handle && k->zc_off == aoff && k->zc_len == alen) return true;
     zc_release(k);
     struct stat st;
-    if (fstat(memfd, &st) < 0) return false;
-    if (aoff + alen > (uint64_t)st.st_size) { LOG("zero-copy: scanout beyond the memfd"); return false; }
+    if (fstat(memfd, &st) < 0) { zc_refused(k, "fstat", errno); return false; }
+    if (aoff + alen > (uint64_t)st.st_size) { LOG("zero-copy: scanout beyond the memfd"); zc_refused(k, "range", ERANGE); return false; }
     int seals = fcntl(memfd, F_GET_SEALS);
     if (seals < 0 || !(seals & F_SEAL_SHRINK)) {
-        if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) { LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(errno)); return false; }
+        if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
+            LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(errno)); zc_refused(k, "seal", errno); return false;
+        }
     }
     int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-    if (ufd < 0) { LOG("zero-copy: /dev/udmabuf: %s", strerror(errno)); return false; }
+    if (ufd < 0) { LOG("zero-copy: /dev/udmabuf: %s", strerror(errno)); zc_refused(k, "udmabuf", errno); return false; }
     /* only the scanout region: udmabuf refuses buffers above its size_limit_mb (64 MB by default) */
     struct udmabuf_create c = { .memfd = memfd, .flags = UDMABUF_FLAGS_CLOEXEC, .offset = aoff, .size = alen };
     int dmabuf = ioctl(ufd, UDMABUF_CREATE, &c);
     close(ufd);
-    if (dmabuf < 0) { LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(errno)); return false; }
+    if (dmabuf < 0) {
+        LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(errno));
+        zc_refused(k, "udmabuf", errno); return false;
+    }
     uint32_t handle;
-    if (drmPrimeFDToHandle(k->fd, dmabuf, &handle) < 0) { LOG("zero-copy: drmPrimeFDToHandle: %s", strerror(errno)); close(dmabuf); return false; }
+    int pr = drmPrimeFDToHandle(k->fd, dmabuf, &handle);
+    if (pr < 0) {
+        int e = drm_err(pr);
+        LOG("zero-copy: drmPrimeFDToHandle: %s", strerror(e)); zc_refused(k, "prime-import", e); close(dmabuf); return false;
+    }
     k->zc_memfd = memfd; k->zc_dmabuf = dmabuf; k->zc_handle = handle; k->zc_off = aoff; k->zc_len = alen;
     return true;
 }
@@ -122,11 +141,16 @@ static bool zc_import(kms_t *k, int memfd, uint64_t off, uint64_t len)
 static bool zc_setup_fb(kms_t *k, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset, const drmModeModeInfo *mode)
 {
     uint32_t handles[4] = { k->zc_handle }, pitches[4] = { stride }, offsets[4] = { offset }, fb;
-    if (drmModeAddFB2(k->fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) < 0) {
-        LOG("zero-copy: drmModeAddFB2 %ux%u pitch %u offset %u: %s", w, h, stride, offset, strerror(errno)); return false;
+    int ar = drmModeAddFB2(k->fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0);
+    if (ar < 0) {
+        int e = drm_err(ar);
+        LOG("zero-copy: drmModeAddFB2 %ux%u pitch %u offset %u: %s", w, h, stride, offset, strerror(e));
+        zc_refused(k, "addfb2", e); return false;
     }
-    if (drmModeSetCrtc(k->fd, k->crtc_id, fb, 0, 0, &k->conn_id, 1, (drmModeModeInfoPtr)mode) < 0) {
-        LOG("zero-copy: drmModeSetCrtc: %s", strerror(errno)); drmModeRmFB(k->fd, fb); return false;
+    int sr = drmModeSetCrtc(k->fd, k->crtc_id, fb, 0, 0, &k->conn_id, 1, (drmModeModeInfoPtr)mode);
+    if (sr < 0) {
+        int e = drm_err(sr);
+        LOG("zero-copy: drmModeSetCrtc: %s", strerror(e)); zc_refused(k, "setcrtc", e); drmModeRmFB(k->fd, fb); return false;
     }
     if (k->zc_fb) drmModeRmFB(k->fd, k->zc_fb);
     k->zc_fb = fb; k->zero_copy = true; k->mode_set = true;
@@ -172,7 +196,7 @@ static void dumb_destroy(kms_t *k, dumb_t *b)
     memset(b, 0, sizeof(*b));
 }
 
-static void find_edid(kms_t *k, drmModeConnector *c)
+static void read_edid(kms_t *k, drmModeConnector *c, bool dpms_on)
 {
     drmModeObjectProperties *props = drmModeObjectGetProperties(k->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR);
     if (!props) return;
@@ -180,30 +204,108 @@ static void find_edid(kms_t *k, drmModeConnector *c)
         drmModePropertyRes *p = drmModeGetProperty(k->fd, props->props[i]);
         if (!p) continue;
         if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB)) {
-            drmModePropertyBlobRes *b = drmModeGetPropertyBlob(k->fd, props->prop_values[i]);
+            drmModePropertyBlobRes *b = props->prop_values[i] ? drmModeGetPropertyBlob(k->fd, props->prop_values[i]) : NULL;
+            g_free(k->edid); k->edid = NULL; k->edid_len = 0;
             if (b && b->length >= 128) { k->edid = g_memdup2(b->data, b->length); k->edid_len = b->length; }
             if (b) drmModeFreePropertyBlob(b);
         }
-        if (!strcmp(p->name, "DPMS")) drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
+        if (dpms_on && !strcmp(p->name, "DPMS")) drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
 }
+static void find_edid(kms_t *k, drmModeConnector *c) { read_edid(k, c, true); }
+
+/* the connector's modes, physical size and connection as the provider reports them */
+static void keep_connector(kms_t *k, drmModeConnector *c)
+{
+    g_free(k->modes);
+    k->modes = c->count_modes > 0 ? g_memdup2(c->modes, sizeof(drmModeModeInfo) * (size_t)c->count_modes) : NULL;
+    k->nmodes = c->count_modes > 0 ? c->count_modes : 0;
+    k->mm_w = (uint16_t)MIN(c->mmWidth, 0xffffu); k->mm_h = (uint16_t)MIN(c->mmHeight, 0xffffu);
+    k->connected = c->connection == DRM_MODE_CONNECTED;
+}
+
+/* A CRTC this connector may take: its current one unless that lights another connector, else the first possible
+ * CRTC that lights no other connector (0: none).  Another connector's CRTC is its encoder's crtc_id. */
+static uint32_t free_crtc_for(kms_t *k, drmModeRes *res, drmModeConnector *conn, char *why, size_t n)
+{
+    uint32_t busy[32]; int nbusy = 0; char who[32][32];
+    for (int i = 0; i < res->count_connectors && nbusy < 32; i++) {
+        if (res->connectors[i] == conn->connector_id) continue;
+        drmModeConnector *o = drmModeGetConnector(k->fd, res->connectors[i]);
+        if (!o) continue;
+        drmModeEncoder *e = o->encoder_id ? drmModeGetEncoder(k->fd, o->encoder_id) : NULL;
+        if (e && e->crtc_id) {
+            busy[nbusy] = e->crtc_id;
+            snprintf(who[nbusy], sizeof(who[0]), "%s-%u", drmModeGetConnectorTypeName(o->connector_type) ?: "Unknown",
+                     o->connector_type_id);
+            nbusy++;
+        }
+        if (e) drmModeFreeEncoder(e);
+        drmModeFreeConnector(o);
+    }
+    uint32_t pick = 0;
+    drmModeEncoder *cur = conn->encoder_id ? drmModeGetEncoder(k->fd, conn->encoder_id) : NULL;
+    if (cur && cur->crtc_id) {
+        bool taken = false;
+        for (int b = 0; b < nbusy; b++) taken |= busy[b] == cur->crtc_id;
+        if (!taken) pick = cur->crtc_id;
+    }
+    if (cur) drmModeFreeEncoder(cur);
+    for (int i = 0; i < conn->count_encoders && !pick; i++) {
+        drmModeEncoder *e = drmModeGetEncoder(k->fd, conn->encoders[i]);
+        if (!e) continue;
+        for (int c = 0; c < res->count_crtcs && !pick; c++) {
+            if (!(e->possible_crtcs & (1u << c))) continue;
+            bool taken = false;
+            for (int b = 0; b < nbusy; b++) taken |= busy[b] == res->crtcs[c];
+            if (!taken) pick = res->crtcs[c];
+        }
+        drmModeFreeEncoder(e);
+    }
+    if (!pick) {
+        GString *g = g_string_new(NULL);
+        for (int b = 0; b < nbusy; b++) g_string_append_printf(g, "%s%s on CRTC %u", b ? ", " : "", who[b], busy[b]);
+        snprintf(why, n, "no free CRTC for %s: every CRTC it can use lights another connector (%s)", k->conn_name,
+                 g->len ? g->str : "none listed");
+        g_string_free(g, TRUE);
+    }
+    return pick;
+}
 
 kms_t *kms_open(const char *spec, bool verbose)
 {
+    kms_open_opts o = { .verbose = verbose };
+    return kms_open_ex(spec, &o, NULL, 0, NULL);
+}
+
+kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t errlen, int *code)
+{
+#define OPEN_FAIL(c, ...) do { char m_[256]; snprintf(m_, sizeof(m_), __VA_ARGS__); LOG("%s", m_); \
+                               if (err && errlen) { snprintf(err, errlen, "%s", m_); } \
+                               if (code) { *code = (c); } \
+                               goto fail; } while (0)
     g_autofree char *path = g_strdup(spec);
     char *want = strchr(path, ':');
     if (want) *want++ = 0;
     kms_t *k = g_new0(kms_t, 1);
-    k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;
-    k->fd = open(path, O_RDWR | O_CLOEXEC);
-    if (k->fd < 0) { LOG("open %s: %s", path, strerror(errno)); goto fail; }
-    snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
-    if (drmSetMaster(k->fd) < 0) { LOG("drmSetMaster %s: %s (another compositor/X server holds the device?)", path, strerror(errno)); goto fail; }
-    drmModeRes *res = drmModeGetResources(k->fd);
-    if (!res) { LOG("%s: no mode resources (not a KMS device?)", path); goto fail; }
+    bool master = false;
+    drmModeRes *res = NULL;
     drmModeConnector *conn = NULL;
+    k->verbose = o->verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;
+    k->fd = open(path, O_RDWR | O_CLOEXEC);
+    if (k->fd < 0) { int e = errno; OPEN_FAIL(-e, "open %s: %s", path, strerror(e)); }
+    snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+    int mr = drmSetMaster(k->fd);
+    if (mr < 0) {
+        int e = drm_err(mr);
+        OPEN_FAIL(-e, "drmSetMaster %s: %s (another DRM master - a compositor, X server or qdev-host - holds the device?)",
+                  path, strerror(e));
+    }
+    master = true;
+    res = drmModeGetResources(k->fd);
+    if (!res) OPEN_FAIL(-ENODEV, "%s: no mode resources (not a KMS device?)", path);
     for (int i = 0; i < res->count_connectors && !conn; i++) {
         drmModeConnector *c = drmModeGetConnector(k->fd, res->connectors[i]);
         if (!c) continue;
@@ -213,35 +315,76 @@ kms_t *kms_open(const char *spec, bool verbose)
         if (match) { conn = c; snprintf(k->conn_name, sizeof(k->conn_name), "%s", name); }
         else drmModeFreeConnector(c);
     }
-    if (!conn) { LOG("%s: connector %s not found", path, want ? want : "(any connected)"); drmModeFreeResources(res); goto fail; }
-    if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) LOG("%s: %s is not connected (yet)", path, k->conn_name);
-    k->conn_id = conn->connector_id;
-    /* crtc: the connector's current encoder, else the first possible one */
-    drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(k->fd, conn->encoder_id) : NULL;
-    if (enc && enc->crtc_id) k->crtc_id = enc->crtc_id;
-    if (!k->crtc_id) {
-        for (int i = 0; i < conn->count_encoders && !k->crtc_id; i++) {
-            drmModeEncoder *e = drmModeGetEncoder(k->fd, conn->encoders[i]);
-            if (!e) continue;
-            for (int c = 0; c < res->count_crtcs; c++) if (e->possible_crtcs & (1u << c)) { k->crtc_id = res->crtcs[c]; break; }
-            drmModeFreeEncoder(e);
-        }
+    if (!conn) OPEN_FAIL(-ENOENT, "%s: connector %s not found", path, want ? want : "(any connected)");
+    if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) {
+        if (o->require_connected) OPEN_FAIL(-ENOTCONN, "%s: %s is disconnected", path, k->conn_name);
+        LOG("%s: %s is not connected (yet)", path, k->conn_name);
     }
-    if (enc) drmModeFreeEncoder(enc);
-    if (!k->crtc_id) { LOG("no CRTC for %s", k->conn_name); drmModeFreeConnector(conn); drmModeFreeResources(res); goto fail; }
+    k->conn_id = conn->connector_id;
+    if (o->free_crtc) {
+        char why[256] = "";
+        k->crtc_id = free_crtc_for(k, res, conn, why, sizeof(why));
+        if (!k->crtc_id) OPEN_FAIL(-EBUSY, "%s", why);
+    } else {
+        /* crtc: the connector's current encoder, else the first possible one */
+        drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(k->fd, conn->encoder_id) : NULL;
+        if (enc && enc->crtc_id) k->crtc_id = enc->crtc_id;
+        if (!k->crtc_id) {
+            for (int i = 0; i < conn->count_encoders && !k->crtc_id; i++) {
+                drmModeEncoder *e = drmModeGetEncoder(k->fd, conn->encoders[i]);
+                if (!e) continue;
+                for (int c = 0; c < res->count_crtcs; c++) if (e->possible_crtcs & (1u << c)) { k->crtc_id = res->crtcs[c]; break; }
+                drmModeFreeEncoder(e);
+            }
+        }
+        if (enc) drmModeFreeEncoder(enc);
+        if (!k->crtc_id) OPEN_FAIL(-ENODEV, "no CRTC for %s", k->conn_name);
+    }
     k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
     find_edid(k, conn);
+    keep_connector(k, conn);
     if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
     for (int i = 0; i < conn->count_modes; i++) if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { k->mode = conn->modes[i]; break; }
     LOG("%s %s: crtc %u, %d modes, preferred %ux%u@%u, EDID %u bytes", k->card, k->conn_name, k->crtc_id,
         conn->count_modes, k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh, k->edid_len);
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
+    if (code) *code = 0;
     return k;
 fail:
+    if (conn) drmModeFreeConnector(conn);
+    if (res) drmModeFreeResources(res);
+    if (master) drmDropMaster(k->fd);
     if (k->fd >= 0) close(k->fd);
+    g_free(k->edid);
+    g_free(k->modes);
     g_free(k);
     return NULL;
+#undef OPEN_FAIL
+}
+
+bool kms_refresh_connector(kms_t *k)
+{
+    drmModeConnector *c = drmModeGetConnector(k->fd, k->conn_id);
+    if (!c) return false;
+    read_edid(k, c, false);
+    keep_connector(k, c);
+    drmModeFreeConnector(c);
+    return true;
+}
+int kms_modes(kms_t *k, const struct _drmModeModeInfo **modes) { *modes = k->modes; return k->nmodes; }
+void kms_mm(kms_t *k, uint16_t *w, uint16_t *h) { *w = k->mm_w; *h = k->mm_h; }
+const char *kms_card_name(kms_t *k) { return k->card; }
+void kms_get_state(kms_t *k, kms_state *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->mode_set = k->mode_set; st->enabled = k->enabled; st->zero_copy = k->zero_copy;
+    st->mode_w = k->mode.hdisplay; st->mode_h = k->mode.vdisplay; st->mode_hz = k->mode.vrefresh;
+    st->exact = k->mode_set && k->mode.hdisplay == k->sw && k->mode.vdisplay == k->sh;
+    st->ox = k->ox; st->oy = k->oy;
+    st->zc_errno = k->zc_errno; snprintf(st->zc_step, sizeof(st->zc_step), "%s", k->zc_step);
+    st->flips_in_flight = (uint32_t)k->flip_pending + k->flips_abandoned;
+    st->crtc_id = k->crtc_id;
 }
 
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
@@ -733,5 +876,6 @@ void kms_close(kms_t *k)
     drmDropMaster(k->fd);
     close(k->fd);
     g_free(k->edid);
+    g_free(k->modes);
     g_free(k);
 }
