@@ -1,0 +1,232 @@
+  PASS companion writer bin/uniq-vgpu-gl-trust wrote the host trust file (mixed families)
+[mkbundle: no --gl-bundle -> no gl block, SHA256SUMS over every file]
+  PASS no-gl mkbundle rc 0
+  PASS no-gl manifest keys unchanged
+  PASS no-gl SHA256SUMS covers exactly the bundle files
+  PASS no-gl bundle byte-identical to the reference (pre-change) mkbundle
+[mkbundle: --gl-bundle DIR -> gl block + gl/ payload in SHA256SUMS]
+  PASS gl mkbundle rc 0
+  PASS gl manifest block exact (gl.cdhash = ipsw CDHash first 40 hex, gl.id = its first 16; no --gl-trust -> no trusted_cdhashes)
+  PASS gl tar + installer in SHA256SUMS with correct sums
+  PASS gl tar holds UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL (sha, exec, root:wheel)
+  PASS gl installer copied verbatim + executable
+  PASS gl tar deterministic across runs
+[mkbundle: --gl-bundle TAR, gates]
+  PASS gl from .tar: rc 0, same gl block (sha + cdhash read from the tar member), tar copied verbatim
+  PASS wrong --gl-sha refused
+  PASS --gl-bundle without --gl-sha refused
+  PASS --gl-bundle without --gl-installer refused
+[mkbundle: gl.cdhash / gl.id / gl.trusted_cdhashes (UD1-GLL)]
+  PASS --gl-trust bare-GL form: trusted_cdhashes = the file's cdhashes (lower-case, file order, duplicates once; '#'/blank skipped)
+  PASS --gl-trust with the companion writer's canonical mixed-family file: trusted_cdhashes = its gl-family rows (row order; the avd-only row left out)
+  PASS --gl-trust not listing the shipped build's own cdhash refused, no manifest
+  PASS --gl-trust line that is not 40 hex refused (file and line named), no manifest
+  PASS --gl-trust listing the shipped build only with the avd family: refused (no gl-family row), no manifest
+  PASS --gl-trust the Session refuses (VT is no separator): refused like the Session, no manifest
+  PASS --gl-cdhash equal to the ipsw CDHash accepted (case-insensitive), recorded lower-case
+  PASS --gl-cdhash different from the ipsw CDHash refused (cross-check), no manifest
+  PASS no ipsw + --gl-cdhash: recorded as given, output says it was not cross-checked
+  PASS no ipsw and no --gl-cdhash: refused (no gl block without a cdhash), no manifest
+  PASS ipsw prints no CDHash (unsigned executable): refused, no manifest
+[mkbundle r2: qualified identity of the final shipped bytes (item 4)]
+  PASS GL tar with a second executable member ('./UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL'): refused as ambiguous, no manifest
+  PASS GL tar with a second executable member ('UniqVGPUGL.bundle/Contents//MacOS/UniqVGPUGL'): refused as ambiguous, no manifest
+  PASS --extra gl/UniqVGPUGL.bundle.tar: refused (an owned package path or outside OUTDIR), nothing written
+  PASS --extra uniq-vgpu-bundle.json: refused (an owned package path or outside OUTDIR), nothing written
+  PASS --extra SHA256SUMS: refused (an owned package path or outside OUTDIR), nothing written
+  PASS --extra ../outside: refused (an owned package path or outside OUTDIR), nothing written
+  PASS --extra ./gl/../gl/x: refused (an owned package path or outside OUTDIR), nothing written
+  PASS ipsw exits 1 after printing a CDHash: refused, no manifest
+  PASS ipsw prints two CDHash lines: refused, no manifest
+  PASS a GL executable that is not a thin supported Mach-O (ipsw): refused, no manifest
+  PASS a GL executable that is not a thin supported Mach-O (given): refused, no manifest
+  PASS control inputs present (reviewed GL tar, real ipsw)
+  PASS control: the reviewed thin GL tar with the real ipsw -> gl.cdhash = the gpugate floor pin, gl.id = its first 16
+  PASS --gl-cdhash that is not 40 hex refused
+  PASS --gl-cdhash without --gl-bundle refused
+  PASS --gl-trust without --gl-bundle refused
+[mkbundle: guest-only bundle, kext block carried verbatim from an older manifest]
+  PASS guest-only: keys schema,name,version,kext,gl (no envelope/kind)
+  PASS guest-only: kext block verbatim (order + values; bundle path re-derived)
+  PASS --kext-manifest conflicting --kext-sha refused
+  PASS --envelope still required with --backing
+[guest-install fixtures (built with the fixture mkbundle)]
+  PASS fixtures built
+[guest-install --dry-run]
+  PASS no-gl dry-run passes, no GL step
+  PASS gl dry-run passes the GL STOP-IF checks
+  PASS gl dry-run makes no change (no installer call, no GPUBundles)
+  PASS gl dry-run: manifest sha != tar exe sha -> STOP-IF (rc 2)
+  PASS gl dry-run: tar not matching SHA256SUMS -> STOP-IF (rc 2)
+  PASS gl dry-run: installer missing -> STOP-IF (rc 2)
+  PASS --no-gl skips the GL gate (kext only)
+  PASS gl block unreadable without python3 -> STOP-IF, not a silent skip
+  PASS no-gl dry-run without python3 still passes (kext grep fallback)
+[guest-install: gl bundle, fresh guest -> kext, AuxKC, then GL; --rollback removes GL]
+  PASS install rc 0
+  PASS GL installer called with install UniqVGPUGL <extracted> <sha>
+  PASS GL step runs AFTER kmutil create + inspect
+  PASS layout: link -> the installed version dir with the bundle's exe
+  PASS rollback state records GL prior = none + GL_MANAGED=1
+  PASS no reboot with --no-reboot; no retire without AppleVirglGL
+  PASS rollback removes the GL link + real dir and the kext
+[guest-install: a prior UniqVGPUGL existed -> backed up; --rollback restores it]
+  PASS install over a prior GL rc 0, new exe live through the link, prior dir kept intact
+  PASS state: prior real dir backed up, prior link target recorded
+  PASS rollback restores the prior GL bundle + link
+[guest-install: leftover AppleVirglGL is retired; failing GL installer stops before reboot]
+  PASS retire AppleVirglGL called + recorded
+  PASS GL installer failure -> STOP-IF rc 2, no reboot
+  PASS rollback after the GL failure restores the guest (kext + GL absent)
+[guest-install: no-gl bundle and --no-gl install the kext only, exactly as before]
+  PASS nogl: kext installed, no GL call, no GL state
+  PASS nogl: rollback as before
+  PASS optout: kext installed, no GL call, no GL state
+  PASS optout: rollback as before
+[mkbundle: --wallpaper-tool -> wallpaper block + wallpaper/ files in SHA256SUMS]
+  PASS wp mkbundle rc 0
+  PASS wp manifest block exact (default static picture)
+  PASS wp tool + setter in SHA256SUMS, verbatim, tool executable
+  PASS --wallpaper-picture recorded
+  PASS --wallpaper-picture without --wallpaper-tool refused
+  PASS --wallpaper-tool dir without the tool refused
+  PASS wallpaper-only guest bundle needs no envelope
+  PASS gl bundle without --wallpaper-tool has no wallpaper block
+[guest-install: wallpaper step]
+  PASS wp fixture built
+  PASS wp dry-run passes the wallpaper STOP-IF and makes no change
+  PASS wp tool not matching SHA256SUMS -> STOP-IF (rc 2)
+  PASS wp tampered tool stops BEFORE any change (no kext, no GL, no wp call)
+  PASS wp block unreadable without python3 -> STOP-IF, not a silent skip
+  PASS wp install rc 0 + OK line
+  PASS wp tool called with apply <picture> from the bundle
+  PASS wp step runs AFTER the GL install
+  PASS rollback state records WALLPAPER_MANAGED=1
+  PASS rollback runs the installed tool's revert, then the kext rollback
+  PASS --no-wallpaper: kext + GL installed, no wp call, no wallpaper state
+  PASS --no-wallpaper: rollback makes no wp call
+  PASS wp failure is a WARN: rc 0, kext + GL installed, reboot proceeds, state lets --rollback revert
+  PASS bundle without a wallpaper block: no wp call, no wallpaper output
+[guest-install: manifest reader - plutil first, a python3 that runs second, grep last; empty fields stop by name]
+  PASS xcode-select python3 stub + plutil: reader plutil, every kext / gl / wallpaper field read, dry-run passes
+  PASS plutil reads the validated_builds array by count + index (kext.validated_builds, .0)
+  PASS working python3 + plutil: plutil is still the primary reader
+  PASS no plutil, working python3: reader python3 (the previous behaviour), dry-run passes
+  PASS xcode-select stub, no plutil: reader grep reads the kext block incl. validated_builds (no --force-build needed)
+  PASS xcode-select stub, no plutil, gl block: STOP-IF names the gl fields and the grep reader
+  PASS xcode-select stub, no plutil, wallpaper block: STOP-IF names the wallpaper fields and the reader
+  PASS a required field missing / empty: STOP-IF names it and the reader, before any kext path is used
+[guest-install: LC_UUID read by perl (no developer tools); dwarfdump only when it really runs]
+  PASS thin x86_64 kext: reader perl, LC_UUID read and equal to the manifest uuid
+  PASS owner case: dwarfdump = xcrun stub, python3 = xcode-select stub -> perl reads the UUID, dry-run passes
+  PASS fixture fat built
+  PASS fat arm64e + x86_64 kext: the x86_64 slice's LC_UUID is selected by cputype
+  PASS fixture fat64 built
+  PASS fat64 kext: the x86_64 slice's LC_UUID
+  PASS fixture thin32 built
+  PASS 32-bit header (0xfeedface) parses too
+  PASS fixture armonly built
+  PASS arm64-only kext on x86_64: STOP-IF names the reader and the reason, not an empty UUID
+  PASS fixture junk built
+  PASS non-Mach-O binary: STOP-IF names the reader and the parse error
+  PASS fixture trunc built
+  PASS truncated Mach-O: STOP-IF (bounds-checked), no garbage UUID
+  PASS no perl + dwarfdump stub: reader none -> STOP-IF naming it
+  PASS no perl, a dwarfdump that runs: reader dwarfdump (x86_64 line), dwarfdump only after its --version run
+[guest-install --gl-only fixtures (UD1-GLL; built with the fixture mkbundle)]
+  PASS live fixtures built (kext+gl bundle; guest-only gl bundle without a kext block)
+[QI-GL-01 guest-install --gl-only: live GL update, no kext/AuxKC/reboot step, previous id recorded]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS --gl-only --dry-run: every GL STOP-IF passes, nothing changes (no installer call, link on N, no GL-live state)
+  PASS --gl-only rc 0
+  PASS no kext/AuxKC/reboot step even with --yes: no kmutil, no ditto, no reboot; no kext, no AuxKC; kext rollback state untouched
+  PASS GL installer called once: install UniqVGPUGL <extracted bundle> <gl.binary_sha256> <gl.cdhash>
+  PASS UNIQVGPU_GL_TRUST = the guest's LIVE GL-family rows (UniqVGPUTrustedGLBundles), not the manifest declaration
+  PASS IOGLBundleName read with ioreg -l -w0, CDHash with codesign -dvvv of the extracted bundle, before the install
+  PASS layout: the link flipped to UniqVGPUGL-<gl.id>.bundle; build N kept intact
+  PASS GL-live state: active = gl.id + its sha, previous = N's id + N's sha (observed before the flip), UTC timestamp
+  PASS the qualified installer saved content-addressed (install-gpu-bundle.<sha>.sh = its bytes), recorded in the state
+  PASS no pending record and no lock left after a completed --gl-only
+  PASS output: GPU_BUNDLE_OK/ACTIVE/PREVIOUS shown; live now, new GL processes load it, running ones keep their image, no reboot
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS guest-only GL bundle (no kext block), plutil reader (python3 = xcode-select stub): --gl-only dry-run passes
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS installer reports an ACTIVE id other than gl.id while the link flipped: STOP-IF rc 2 naming the report; the state records the link's truth (active N+1, previous N), no pending record
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS installer fails before the flip -> STOP-IF rc 2 naming GPU_BUNDLE_OK, link on N, no GL-live state or pending record, lock released, no kext step
+[QI-GL-02 guest-install --gl-only: STOP-IF before any change]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS IOGLBundleName not published this boot (reboot-class): STOP-IF rc 2, nothing changed
+  PASS IOGLBundleName names another bundle: STOP-IF rc 2, nothing changed
+  PASS extracted bundle CDHash != manifest gl.cdhash: STOP-IF rc 2, nothing changed
+  PASS CDHash not in gl.trusted_cdhashes: STOP-IF rc 2, nothing changed
+  PASS manifest without gl.trusted_cdhashes: STOP-IF rc 2, nothing changed
+  PASS manifest without gl.cdhash: STOP-IF rc 2, nothing changed
+  PASS gl.id != the first 16 hex of gl.cdhash: STOP-IF rc 2, nothing changed
+  PASS codesign reads no CDHash (unsigned build): STOP-IF rc 2, nothing changed
+  PASS gl tar not matching SHA256SUMS: STOP-IF rc 2, nothing changed
+  PASS bundle without a gl block: STOP-IF rc 2, nothing changed
+  PASS live trust lacks the build (host has not served N+1): STOP-IF rc 2, nothing changed
+  PASS live row for the build carries only the AVD family: STOP-IF rc 2, nothing changed
+  PASS the kext publishes no UniqVGPUTrustedGLBundles: STOP-IF rc 2, nothing changed
+  PASS UniqVGPUTrustGeneration missing: STOP-IF rc 2, nothing changed
+  PASS UniqVGPUTrustGeneration 0: STOP-IF rc 2, nothing changed
+  PASS trust rows not a multiple of 24 bytes: STOP-IF rc 2, nothing changed
+  PASS trust row with a reserved flag bit: STOP-IF rc 2, nothing changed
+  PASS codesign exits 1 after printing a CDHash: STOP-IF rc 2, nothing changed
+  PASS bundle without SHA256SUMS: STOP-IF rc 2, nothing changed
+  PASS manifest changed after packaging (not in SHA256SUMS): STOP-IF rc 2, nothing changed
+  PASS GL tar that matches SHA256SUMS but cannot be extracted: STOP-IF rc 2, nothing changed
+  PASS --gl-only with --no-gl: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-only with --rollback: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-only with --gl-rollback: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-only on a .kext dir: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-only on a .tar: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-only without a source: STOP-IF rc 2, nothing changed (kext state too)
+[QI-GL-03 guest-install --gl-rollback: activate the recorded previous, swap the state]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS setup: --gl-only installed N+1
+  PASS --gl-rollback rc 0; the saved installer runs exactly `activate UniqVGPUGL <previous id>`
+  PASS activate runs with UNIQVGPU_GL_TRUST = the live GL rows (r2 item 2)
+  PASS link back on N, N+1 kept; no kext/AuxKC/reboot step
+  PASS state swapped: GL_LIVE_ACTIVE = N, GL_LIVE_PREVIOUS = N+1
+  PASS output: rolled back live, no reboot
+  PASS a second --gl-rollback flips forward to N+1 (one-flip both ways)
+  PASS migration: --gl-only over today's legacy layout records GL_LIVE_PREVIOUS=legacy
+  PASS --gl-rollback to legacy: activate UniqVGPUGL legacy, link back on the legacy dir
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS --gl-rollback without GL-live state: STOP-IF rc 2, nothing changed
+  PASS --gl-rollback when the previous is none: STOP-IF rc 2, no installer call
+  PASS --gl-rollback with --rollback: STOP-IF rc 2, nothing changed (kext state too)
+  PASS --gl-rollback with a bundle dir: STOP-IF rc 2, nothing changed (kext state too)
+[r2 item 3: the live install runs and saves only the qualified (staged) bytes]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS source installer + tar replaced after qualification: the staged installer runs (no TAMPERED call), the staged build is installed, the saved installer is the qualified bytes
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS the private work directory cannot be created: STOP-IF rc 2 before any use of WORK, nothing changed
+[r2 item 5: one qualified transition - same id, post-flip error, interrupted save, overlap]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS setup r2-same: --gl-only installed N+1
+  PASS --gl-only of the active build: rc 0 'already active', no installer call, link + state + lock unchanged
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS installer fails AFTER the flip: STOP-IF rc 2; the state records the link's truth (active N+1 + sha, previous N + sha), no pending record, lock released
+  PASS ... and --gl-rollback from that state returns to N
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS the wrapper killed right after the flip: link on N+1, the pending record names N -> N+1 with both shas
+  PASS the next live run takes over the stale lock, commits the pending transition from the link, then rolls back to N: link on N, state active N / previous N+1, no pending record
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS overlapping live operations: while the first holds the GL-live lock in its installer, a second --gl-only and a --gl-rollback stop (rc 2, nothing changed); the first completes and its state matches the link
+[r2 items 2, 5, 6: --gl-rollback checks the exact previous target and live trust before any change]
+  PASS seed: build N installed by the install-gpu-bundle.sh double
+  PASS setup r2-rb: --gl-only installed N+1
+  PASS previous build's row removed from the live trust: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS IOGLBundleName not published this boot: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS previous version directory holds other bytes than recorded: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS link changed outside --gl-only/--gl-rollback (state records another active): STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS saved installer bytes changed: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS --rollback (kext) with --dry-run: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact
+  PASS --gl-rollback --dry-run: rc 0, every check reported, no installer call, link + state + lock unchanged
+  PASS --gl-rollback --check: rc 0, every check reported, no installer call, link + state + lock unchanged
+  PASS activate reports a predecessor other than the recorded active: STOP-IF rc 2 naming it; the state records the observed transition (active N, previous N+1), never the reported id
+
+RESULT: 207 passed, 0 failed

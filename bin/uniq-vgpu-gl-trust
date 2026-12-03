@@ -99,7 +99,7 @@ def read_trust_file(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise TrustError(f"{path} is not a regular file: not read")
-        if st.st_size > MAX_BYTES:
+        if st.st_size < 0 or st.st_size > MAX_BYTES:
             raise TrustError(f"{path} is larger than 64 KiB")
         data = b""
         while True:
@@ -113,8 +113,13 @@ def read_trust_file(path):
             if len(data) > MAX_BYTES:
                 raise TrustError(f"{path} grew past 64 KiB while read")
         return data
+    except OSError as e:
+        raise TrustError(f"cannot read {path}: {e.strerror}") from e
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass                       # the native loader's descriptor guard also ignores close errors
 
 
 def load_trust_file(path):
@@ -205,33 +210,41 @@ def archive_executable(tar_path, name):
     <name>.bundle/Contents/MacOS/<name>.  TrustError otherwise."""
     want = f"{name}.bundle/Contents/MacOS/{name}"
     try:
-        with tarfile.open(tar_path) as t:
-            seen, exe = {}, None
-            for m in t.getmembers():
-                n = _norm(m.name)
-                if n is None:
-                    raise TrustError(f"{tar_path}: member {m.name!r} is absolute or escapes the extraction directory")
-                if n == "":
-                    if not m.isdir():
-                        raise TrustError(f"{tar_path}: member {m.name!r} is not a directory")
-                    continue
-                if n != f"{name}.bundle" and not n.startswith(f"{name}.bundle/"):
-                    raise TrustError(f"{tar_path}: member {m.name!r} is outside {name}.bundle/")
-                if not (m.isreg() or m.isdir()):
-                    raise TrustError(f"{tar_path}: member {m.name!r} is not a regular file or directory "
-                                     "(links and special files are not part of a supported bundle archive)")
-                if n in seen:
-                    raise TrustError(f"{tar_path}: members {seen[n]!r} and {m.name!r} name the same path {n} "
-                                     "(the extracted bytes would depend on the extractor)")
-                seen[n] = m.name
-                if n == want:
-                    if not m.isreg():
-                        raise TrustError(f"{tar_path}: {want} is not a regular file")
-                    exe = m
-            if exe is None:
-                raise TrustError(f"{tar_path}: no {want}")
-            return t.extractfile(exe).read()
-    except tarfile.TarError as e:
+        fd = os.open(tar_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise TrustError(f"{tar_path}: archive is not a regular file")
+            # Inspect the descriptor that was qualified; do not reopen the path
+            # after fstat.  closefd=False leaves the outer guard responsible for it.
+            with os.fdopen(fd, "rb", closefd=False) as source, tarfile.open(fileobj=source, mode="r:*") as t:
+                seen, exe = {}, None
+                for m in t.getmembers():
+                    n = _norm(m.name)
+                    if n is None:
+                        raise TrustError(f"{tar_path}: member {m.name!r} is absolute or escapes the extraction directory")
+                    if n == "":
+                        if not m.isdir():
+                            raise TrustError(f"{tar_path}: member {m.name!r} is not a directory")
+                        continue
+                    if n != f"{name}.bundle" and not n.startswith(f"{name}.bundle/"):
+                        raise TrustError(f"{tar_path}: member {m.name!r} is outside {name}.bundle/")
+                    if not (m.isreg() or m.isdir()):
+                        raise TrustError(f"{tar_path}: member {m.name!r} is not a regular file or directory "
+                                         "(links and special files are not part of a supported bundle archive)")
+                    if n in seen:
+                        raise TrustError(f"{tar_path}: members {seen[n]!r} and {m.name!r} name the same path {n} "
+                                         "(the extracted bytes would depend on the extractor)")
+                    seen[n] = m.name
+                    if n == want:
+                        if not m.isreg():
+                            raise TrustError(f"{tar_path}: {want} is not a regular file")
+                        exe = m
+                if exe is None:
+                    raise TrustError(f"{tar_path}: no {want}")
+                return t.extractfile(exe).read()
+        finally:
+            os.close(fd)
+    except (OSError, EOFError, tarfile.TarError) as e:
         raise TrustError(f"{tar_path}: not a readable tar: {e}")
 
 

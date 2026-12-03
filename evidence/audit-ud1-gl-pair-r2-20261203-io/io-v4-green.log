@@ -1,0 +1,30 @@
+PASS oracle regular control rc=0 timeout=0
+PASS writer check regular control rc=0 timeout=0
+PASS packager trust regular control rc=0 timeout=0
+PASS oracle fstat refused rc=0 timeout=0
+PASS writer check fstat rc=1 timeout=0
+PASS writer keep fstat rc=1 timeout=0
+PASS packager trust fstat rc=1 timeout=0
+PASS oracle read refused rc=0 timeout=0
+PASS writer check read rc=1 timeout=0
+PASS writer keep read rc=1 timeout=0
+PASS packager trust read rc=1 timeout=0
+PASS oracle negative_size refused rc=0 timeout=0
+PASS writer check negative_size rc=1 timeout=0
+PASS writer keep negative_size rc=1 timeout=0
+PASS packager trust negative_size rc=1 timeout=0
+PASS oracle ignores trust close error rc=0 timeout=0
+PASS writer check ignores trust close error rc=0 timeout=0
+PASS writer keep ignores trust close error rc=0 timeout=0
+PASS packager ignores trust close error rc=0 timeout=0
+PASS writer archive fstat EIO rc=1 timeout=0
+PASS packager archive fstat EIO rc=1 timeout=0
+PASS writer archive read EIO rc=1 timeout=0
+PASS packager archive read EIO rc=1 timeout=0
+PASS writer archive close EIO rc=1 timeout=0
+PASS packager archive close EIO rc=1 timeout=0
+PASS writer rejects absent archive rc=1 timeout=0
+PASS packager rejects absent archive rc=1 timeout=0
+PASS writer rejects FIFO archive promptly rc=1 timeout=0
+PASS packager rejects FIFO archive promptly rc=1 timeout=0
+RESULT 29 passed, 0 failed
