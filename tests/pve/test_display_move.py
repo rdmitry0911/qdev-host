@@ -10,6 +10,13 @@ qdev_pve and qdevctl run as is. Each VM's device process is a DOUBLE scoped to t
 per-card DRM master registry shared by all doubles: an attach while another process holds the card is refused as
 drmSetMaster's EBUSY is.  So a move that attached before the detach completed would fail here.  The semantic KMS
 cases are native (tools/kms-attach-test.c); these doubles are NOT evidence for DRM, qdev-host or PVE.
+
+r3 (ruling 20261203T115254Z items 1 and 5): the double speaks the r3 grammar (gen=N pins, "ok detached-degraded",
+canonical specs, size_owner); it can lose a reply after or instead of acting, answer a bare "ok", or report an older
+device's card-only spec.  Cases: the strict policy saved and replayed by build_args (older configs stay legacy), an
+explicit device ID that takes no monitor, legacy input refused before any mutation, a delivered refusal, both lost
+replies reconciled, a malformed reply, pinned generations, the B-first config transition on a save refusal and a
+private temporary file.
 """
 import importlib.machinery, importlib.util, json, os, shutil, socket, sys, tempfile, threading, unittest
 from contextlib import redirect_stdout
@@ -27,8 +34,10 @@ LOCK = threading.Lock()
 class FakeDevice:
     def __init__(self, vmid, path, core=False):
         self.vmid, self.path, self.core = vmid, str(path), core
-        self.attached, self.opts = None, ""
+        self.attached, self.opts, self.gen = None, "", 0
         self.refuse_attach = None            # an "err ..." reply for every attach
+        self.lose = {}                       # verb -> "done" (act, then close without a reply) | "notdone" | "bare-ok"
+        self.degraded = False                # detach answers "ok detached-degraded ..."
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.path); self.srv.listen(8); self.srv.settimeout(0.2)
@@ -52,7 +61,9 @@ class FakeDevice:
                         break
                     buf += d
                 line = buf.decode().strip()
-                c.sendall((self.reply(line) + "\n").encode())
+                r = self.reply(line)
+                if r is not None:
+                    c.sendall((r + "\n").encode())
 
     def reply(self, line):
         with LOCK:
@@ -67,30 +78,47 @@ class FakeDevice:
             w = w[1:]
             if w == ["status"]:
                 if not self.attached:
-                    return "ok detached gen=0 attaches=0 detaches=0"
+                    return f"ok detached gen={self.gen} attaches=0 detaches=0"
                 o = self.opts.split()
                 return (f"ok attached {self.attached} status=connected mode=64x48@60 exact=1 path=copy zc=addfb2:EINVAL "
-                        f"follow={int('follow' in o)} copy={int('copy' in o)} take_console={int('take-console' in o)} "
-                        f"flips=0 gen=1 attaches=1 detaches=0")
-            if w[:1] == ["attach"] and len(w) >= 2:
+                        f"setup=none follow={int('follow' in o)} size_owner={int('follow' in o)} copy={int('copy' in o)} "
+                        f"take_console={int('take-console' in o)} legacy=0 flips=0 gen={self.gen} attaches=1 detaches=0")
+            verb = w[0] if w else ""
+            pins = [x for x in w[1:] if x.startswith("gen=")]
+            if pins and int(pins[0][4:]) != self.gen:
+                return f"err stale: the binding is at gen={self.gen}, not {pins[0][4:]} (read kms status again)"
+            args = [x for x in w if not x.startswith("gen=")]
+            mode = self.lose.pop(verb, None)
+            if mode == "notdone":
+                return None
+            if verb == "attach" and len(args) >= 2:
                 if self.attached:
                     return f"err already attached to {self.attached} (detach first)"
                 if self.refuse_attach:
                     return self.refuse_attach
-                card = w[1].split(":")[0]
+                card = args[1].split(":")[0]
                 holder = MASTERS.get(card)
                 if holder is not None and holder is not self:
                     return f"err drmSetMaster {card}: Device or resource busy (another DRM master holds the device?)"
                 MASTERS[card] = self
-                self.attached, self.opts = w[1], " ".join(w[2:])
-                return f"ok attached {w[1].split('/')[-1]} 64x48@60 exact copy"
-            if w == ["detach"]:
+                self.attached, self.opts = args[1], " ".join(args[2:])
+                self.gen += 1
+                r = f"ok attached {args[1].split('/')[-1]} 64x48@60 exact copy"
+            elif args == ["detach"]:
                 if not self.attached:
                     return "err not attached"
                 MASTERS.pop(self.attached.split(":")[0], None)
                 spec, self.attached, self.opts = self.attached, None, ""
-                return f"ok detached {spec.split('/')[-1]}"
-            return "err usage"
+                self.gen += 1
+                r = (f"ok detached-degraded {spec.split('/')[-1]} restore refused: cursor=0 crtc=EACCES dpms=0"
+                     if self.degraded else f"ok detached {spec.split('/')[-1]}")
+            else:
+                return "err usage"
+            if mode == "done":
+                return None
+            if mode == "bare-ok":
+                return "ok"
+            return r
 
 
 def load(name, path):
@@ -128,6 +156,17 @@ class Node:
         d = json.loads((self.Q.CONF_DIR / f"{vmid}.json").read_text())["devices"][0]
         return d.get("kms"), d.get("kms_copy")
 
+    def conf_policy(self, vmid):
+        return json.loads((self.Q.CONF_DIR / f"{vmid}.json").read_text())["devices"][0].get("kms_policy")
+
+    def cli_err(self, *argv):
+        err = StringIO(); old = sys.stderr; sys.stderr = err
+        try:
+            rc, out = self.cli(*argv)
+        finally:
+            sys.stderr = old
+        return rc, out, err.getvalue()
+
     def cli(self, *argv):
         old = sys.argv
         sys.argv = ["qdevctl"] + [str(a) for a in argv]
@@ -151,11 +190,13 @@ class DisplayMove(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(kms_calls(), [(145, f"kms attach {SPEC} copy follow")])
         self.assertEqual(n.conf_kms(145), (SPEC, True))
+        self.assertEqual(n.conf_policy(145), "strict,follow")
         args = n.Q.build_args(145, n.Q.find_device(n.Q.load_conf(145), "pvg0"))
         self.assertIn("--kms", args); self.assertEqual(args[args.index("--kms") + 1], SPEC); self.assertIn("--kms-copy", args)
+        self.assertEqual(args[args.index("--kms-policy") + 1], "strict,follow")
         rc, out = n.cli("display-detach", 145)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(n.conf_kms(145), (None, False))
+        self.assertEqual(n.conf_kms(145), (None, False)); self.assertIsNone(n.conf_policy(145))
         self.assertNotIn("--kms", n.Q.build_args(145, n.Q.find_device(n.Q.load_conf(145), "pvg0")))
 
     def test_move_order_and_persist(self):
@@ -165,7 +206,7 @@ class DisplayMove(unittest.TestCase):
         rc, out = n.cli("display-move", 145, 103)
         self.assertEqual(rc, 0, out)
         # A is detached (and its master dropped) before B attaches; B inherits A's options
-        self.assertEqual(kms_calls(), [(145, "kms detach"), (103, f"kms attach {SPEC} follow")], CALLS)
+        self.assertEqual(kms_calls(), [(145, "kms detach gen=1"), (103, f"kms attach {SPEC} follow gen=0")], CALLS)
         self.assertIsNone(n.dev[145].attached); self.assertEqual(n.dev[103].attached, SPEC)
         self.assertEqual(n.conf_kms(145)[0], None); self.assertEqual(n.conf_kms(103)[0], SPEC)
 
@@ -189,8 +230,8 @@ class DisplayMove(unittest.TestCase):
         rc, _ = n.cli("display-move", 145, 103)
         self.assertEqual(rc, 1)
         # B gets A's options (copy); B's refusal re-attaches A with its own options
-        self.assertEqual(kms_calls(), [(145, "kms detach"), (103, f"kms attach {SPEC} copy no-follow"),
-                                       (145, f"kms attach {SPEC} copy no-follow")], CALLS)
+        self.assertEqual(kms_calls(), [(145, "kms detach gen=1"), (103, f"kms attach {SPEC} copy no-follow gen=0"),
+                                       (145, f"kms attach {SPEC} copy no-follow gen=2")], CALLS)
         self.assertEqual(n.dev[145].attached, SPEC)
         self.assertEqual(n.conf_kms(145), (SPEC, True)); self.assertEqual(n.conf_kms(103)[0], None)
 
@@ -223,8 +264,8 @@ class DisplayMove(unittest.TestCase):
         n.cli("display-attach", 145, SPEC)
         n.cli("display-move", 145, 103, "--take-console")
         self.assertTrue(all(l.startswith("core kms ") for _, l in CALLS), CALLS)
-        self.assertEqual([l for _, l in kms_calls()], [f"core kms attach {SPEC} no-follow", "core kms detach",
-                                                       f"core kms attach {SPEC} no-follow take-console"])
+        self.assertEqual([l for _, l in kms_calls()], [f"core kms attach {SPEC} no-follow", "core kms detach gen=1",
+                                                       f"core kms attach {SPEC} no-follow take-console gen=0"])
 
     def test_status(self):
         n = Node(self)
@@ -233,6 +274,146 @@ class DisplayMove(unittest.TestCase):
         st = json.loads(out)
         self.assertTrue(st["attached"]); self.assertEqual(st["spec"], SPEC); self.assertEqual(st["follow"], "1")
         self.assertEqual(st["via"], "kms"); self.assertEqual(st["path"], "copy")
+
+
+class DisplayMoveR3(unittest.TestCase):
+    """W7H r3: ruling 20261203T115254Z items 1 (persistence) and 5 (move)."""
+
+    def test_strict_policy_saved_and_replayed(self):
+        n = Node(self)
+        rc, out = n.cli("display-attach", 145, SPEC, "--take-console")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(n.conf_policy(145), "strict,no-follow,take-console")
+        args = n.Q.build_args(145, n.Q.find_device(n.Q.load_conf(145), "pvg0"))
+        self.assertEqual(args[args.index("--kms") + 1:args.index("--kms") + 2], [SPEC])
+        self.assertEqual(args[args.index("--kms-policy") + 1], "strict,no-follow,take-console")
+        self.assertNotIn("--kms-copy", args)
+
+    def test_older_config_stays_legacy(self):
+        n = Node(self)
+        conf = n.Q.load_conf(103); conf["devices"][0]["kms"] = "/dev/dri/card7"   # an older saved start-time --kms
+        n.Q.save_conf(conf)
+        args = n.Q.build_args(103, n.Q.find_device(n.Q.load_conf(103), "pvg0"))
+        self.assertEqual(args[args.index("--kms") + 1], "/dev/dri/card7")
+        self.assertNotIn("--kms-policy", args)
+
+    def test_explicit_id_must_take_a_monitor(self):
+        n = Node(self)
+        conf = n.Q.load_conf(145)
+        conf["devices"].append({"id": "net0", "plugin": "tb-net", "args": "virtio,bridge=vmbr0", "bus": "pcie.0",
+                                "display": False, "kms": None, "persistent": False, "extra": []})
+        n.Q.save_conf(conf)
+        rc, _, err = n.cli_err("display-attach", 145, SPEC, "--id", "net0")
+        self.assertEqual(rc, 1); self.assertIn("takes no monitor", err); self.assertEqual(kms_calls(), [])
+        n.cli("display-attach", 103, SPEC)
+        CALLS.clear()
+        rc, _, err = n.cli_err("display-move", 103, 145, "--dst-id", "net0")
+        self.assertEqual(rc, 1); self.assertIn("takes no monitor", err); self.assertEqual(kms_calls(), [])
+
+    def test_legacy_card_only_source_refused_before_mutation(self):
+        n = Node(self)
+        n.dev[145].attached = "/dev/dri/card7"           # an older device process: a card-only start-time --kms
+        MASTERS["/dev/dri/card7"] = n.dev[145]
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("not a /dev/dri/cardN:CONNECTOR", err)
+        self.assertEqual(kms_calls(), []); self.assertEqual(n.dev[145].attached, "/dev/dri/card7")
+
+    def test_source_detach_reply_lost_after_detaching(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[145].lose["detach"] = "done"
+        CALLS.clear()
+        rc, out = n.cli("display-move", 145, 103)
+        self.assertEqual(rc, 0, out); self.assertIn("detach reply lost", out)
+        self.assertIsNone(n.dev[145].attached); self.assertEqual(n.dev[103].attached, SPEC)
+        self.assertEqual(n.conf_kms(103)[0], SPEC); self.assertIsNone(n.conf_kms(145)[0])
+
+    def test_source_detach_reply_lost_without_detaching(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[145].lose["detach"] = "notdone"
+        CALLS.clear()
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("nothing was moved", err)
+        self.assertEqual(n.dev[145].attached, SPEC); self.assertIsNone(n.dev[103].attached)
+        self.assertNotIn((103, f"kms attach {SPEC} no-follow gen=0"), CALLS)
+        self.assertEqual(n.conf_kms(145)[0], SPEC)
+
+    def test_dest_attach_reply_lost_after_attaching(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[103].lose["attach"] = "done"
+        rc, out = n.cli("display-move", 145, 103)
+        self.assertEqual(rc, 0, out); self.assertIn("attach reply lost", out)
+        self.assertEqual(n.dev[103].attached, SPEC); self.assertIsNone(n.dev[145].attached)
+        self.assertEqual(n.conf_kms(103)[0], SPEC); self.assertIsNone(n.conf_kms(145)[0])
+
+    def test_dest_attach_reply_lost_without_attaching_rolls_back(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[103].lose["attach"] = "notdone"
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("rolled back", err)
+        self.assertEqual(n.dev[145].attached, SPEC); self.assertIsNone(n.dev[103].attached)
+        self.assertEqual(n.conf_kms(145)[0], SPEC); self.assertIsNone(n.conf_kms(103)[0])
+
+    def test_bare_ok_is_not_success(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[103].lose["attach"] = "bare-ok"            # acted, but the reply does not say what
+        rc, out = n.cli("display-move", 145, 103)
+        self.assertEqual(rc, 0, out); self.assertIn("unexpected reply 'ok'", out)   # reconciled from the status
+        self.assertEqual(n.dev[103].attached, SPEC)
+        n2 = Node(self)
+        n2.dev[145].lose["attach"] = "bare-ok"
+        rc, _, err = n2.cli_err("display-attach", 145, SPEC)
+        self.assertEqual(rc, 1); self.assertIn("unexpected reply", err)
+        self.assertIsNone(n2.conf_kms(145)[0])           # an unknown outcome is not saved
+
+    def test_delivered_refusal_and_stale_generation(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[145].gen = 7                               # another caller changed the binding after our status read
+        orig = n.Q.display_status
+        def racing(cp, prefix=None):
+            st = orig(cp, prefix)
+            if str(cp).find("145") >= 0 and st["attached"]:
+                n.dev[145].gen += 1
+            return st
+        n.Q.display_status = racing
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("stale", err); self.assertIn("nothing was changed", err)
+        self.assertEqual(n.dev[145].attached, SPEC); self.assertIsNone(n.dev[103].attached)
+
+    def test_degraded_detach_is_released(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[145].degraded = True
+        rc, out = n.cli("display-move", 145, 103)
+        self.assertEqual(rc, 0, out); self.assertIn("detached-degraded", out)
+        self.assertEqual(n.dev[103].attached, SPEC)
+
+    def test_config_save_refused_keeps_an_owner(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC, "--follow")
+        real = n.Q.save_conf
+        def refuse_103(conf):
+            if conf["vmid"] == 103:
+                raise PermissionError(13, "Permission denied")
+            real(conf)
+        n.Q.save_conf = refuse_103
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("done live", err); self.assertIn("still names", err)
+        self.assertEqual(n.dev[103].attached, SPEC)      # the live move stands
+        self.assertEqual(n.conf_kms(145)[0], SPEC)       # the saved owner is still A, never nobody
+        self.assertEqual(n.conf_policy(145), "strict,follow")
+
+    def test_save_conf_private_temporary(self):
+        n = Node(self)
+        (n.Q.CONF_DIR / "145.tmp").mkdir()               # another writer's fixed temporary path is in the way
+        rc, out = n.cli("display-attach", 145, SPEC)
+        self.assertEqual(rc, 0, out); self.assertEqual(n.conf_kms(145)[0], SPEC)
+        self.assertEqual([p.name for p in n.Q.CONF_DIR.iterdir() if p.name.endswith(".tmp")], ["145.tmp"])
 
 
 if __name__ == "__main__":

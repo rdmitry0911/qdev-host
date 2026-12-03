@@ -33,6 +33,13 @@ static void unit_case(int r, unsigned w, unsigned h, const char *name, const cha
     check(ok, what, e, got);
 }
 
+static void ctl_case(int r, int has, const char *want, const char *what)
+{
+    char got[256];
+    ui_info_ctl_reply(r, 1600, 900, has, has ? 4 : 2, got, sizeof(got));
+    check(!strcmp(got, want), what, NULL, got);
+}
+
 static int unit(void)
 {
     unit_case(0, 1630, 572, NULL, "", "0 (accepted)");
@@ -46,6 +53,19 @@ static int unit(void)
               "-EIO (qmu_display_set_mode_list failed)");
     unit_case(7, 1600, 900, DISPLAY1_ERROR_FAILED, "1600x900: unexpected ui_info result 7",
               "an undefined positive result");
+    /* UD-2 D1 S3 (W7H r3 item 4): the host's own refusal is told apart from a plugin's -EBUSY */
+    unit_case(UI_INFO_MONITOR_OWNED, 1600, 900, DISPLAY1_ERROR_FAILED,
+              "1600x900 refused: the guest size follows the bound monitor (kms detach, or kms attach ... no-follow)",
+              "UI_INFO_MONITOR_OWNED (a following monitor owns the size)");
+    unit_case(-EBUSY, 1600, 900, DISPLAY1_ERROR_FAILED, "1600x900: Device or resource busy",
+              "-EBUSY from the plugin: a plugin refusal, not the monitor");
+    ctl_case(0, 1, "ok queued 1600x900", "control: 0");
+    ctl_case(QDP_UI_INFO_UNCHANGED, 1, "ok unchanged 1600x900", "control: unchanged");
+    ctl_case(UI_INFO_MONITOR_OWNED, 1, "err 1600x900 refused: the guest size follows the bound monitor (kms detach, or "
+             "kms attach ... no-follow)", "control: the monitor owns the size");
+    ctl_case(-EBUSY, 1, "err 1600x900 refused: Device or resource busy", "control: a plugin's -EBUSY");
+    ctl_case(-ENOTSUP, 0, "err plugin has no ui_info (ABI 2)", "control: no ui_info");
+    ctl_case(-ENOTSUP, 1, "err 1600x900 refused: Operation not supported", "control: ui_info refuses (fixed)");
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

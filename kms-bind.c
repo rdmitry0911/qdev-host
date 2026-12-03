@@ -312,7 +312,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
             if (!p && b->mon.nmodes) p = &b->mon.modes[0];
             if (p) {
                 b->follow_active = true;
-                int r = b->feed.ui_info(b->feed.ctx, p->width, p->height, b->mon.width_mm, b->mon.height_mm);
+                int r = b->feed.ui_info(b->feed.ctx, p->width, p->height, b->mon.width_mm, b->mon.height_mm, 0);
                 w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " follow %ux%u %s", p->width, p->height,
                               r == 0 ? "queued" : r > 0 ? "unchanged" : strerror(-r));
             } else {
@@ -402,6 +402,10 @@ int kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n)
     if (!rec || rec->size < sizeof(*rec) || !rec->attached) { snprintf(msg, n, "detached"); return 0; }
     return kmsb_attach(b, rec->spec, &rec->opts, msg, n);
 }
+
+/* RED r3: the interface only (the behaviour is in the GREEN commit) */
+int kmsb_policy_parse(const char *csv, kmsb_attach_opts *o) { (void)csv; (void)o; return -ENOSYS; }
+int kmsb_follow_retry(kmsb_t *b, char *msg, size_t n) { (void)b; snprintf(msg, n, "not implemented"); return -ENOSYS; }
 
 /* ---------------------------------------------------------------- the control line */
 #define KMSB_USAGE "usage: kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] | kms detach | " \

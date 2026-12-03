@@ -2385,7 +2385,7 @@ static bool kms_feed_cursor(void *ctx, kmsb_cursor *o)
 }
 static void kms_feed_sink_add(void *ctx, kms_t *k) { g_ptr_array_add(disp.sinks, &kms_sink); }
 static void kms_feed_sink_remove(void *ctx, kms_t *k) { g_ptr_array_remove(disp.sinks, &kms_sink); }
-static int kms_feed_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm)
+static int kms_feed_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, uint32_t refresh_mhz)
 {
     return host_ui_info(w, h, wmm, hmm, "kms");
 }

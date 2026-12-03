@@ -26,6 +26,11 @@
 #define DISPLAY1_ERROR_INVALID     "org.qemu.Display1.Error.Invalid"
 #define DISPLAY1_ERROR_UNSUPPORTED "org.qemu.Display1.Error.Unsupported"
 
+/* host_ui_info's own refusal (UD-2 D1, S3): a monitor bound with follow owns the guest size, so the request never
+ * reached the plugin.  Outside the -errno range, so a plugin's -EBUSY stays a plugin refusal. */
+#define UI_INFO_MONITOR_OWNED (-0x10000)
+#define UI_INFO_MONITOR_OWNED_TEXT "the guest size follows the bound monitor (kms detach, or kms attach ... no-follow)"
+
 /* NULL: complete SetUIInfo normally (0 accepted, QDP_UI_INFO_UNCHANGED).
  * Otherwise the D-Bus error name to answer with, its message in msg:
  *   -ENOTSUP  Unsupported, QEMU's text: the plugin has no ui_info, or does not
@@ -56,6 +61,23 @@ static inline const char *ui_info_dbus_error(int r, unsigned w, unsigned h, char
         snprintf(msg, len, "%ux%u: unexpected ui_info result %d", w, h, r);
     }
     return DISPLAY1_ERROR_FAILED;
+}
+
+/* RED r3: the interface with the r2 control mapping (qdev-host.c ctl_command: -EBUSY = the monitor) */
+static inline void ui_info_ctl_reply(int r, unsigned w, unsigned h, int plugin_ui_info, unsigned abi, char *out,
+                                     size_t len)
+{
+    if (r == 0) {
+        snprintf(out, len, "ok queued %ux%u", w, h);
+    } else if (r == QDP_UI_INFO_UNCHANGED) {
+        snprintf(out, len, "ok unchanged %ux%u", w, h);
+    } else if (r == -ENOTSUP && !plugin_ui_info) {
+        snprintf(out, len, "err plugin has no ui_info (ABI %u)", abi);
+    } else if (r == -EBUSY) {
+        snprintf(out, len, "err %ux%u refused: " UI_INFO_MONITOR_OWNED_TEXT, w, h);
+    } else {
+        snprintf(out, len, "err %ux%u refused: %s", w, h, strerror(r < 0 ? -r : EINVAL));
+    }
 }
 
 #endif
