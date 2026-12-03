@@ -1371,11 +1371,15 @@ static void test_control_noquiesce_and_alloc(void)
 }
 
 /* ------------------------------------------------------------------------------------------------ QMP double
- * A VM monitor double for qdev-host's --vm-qmp: greeting, qmp_capabilities, query-status (running), stop, cont. */
+ * A VM monitor double for qdev-host's --vm-qmp: greeting, qmp_capabilities, query-status (running), stop, cont.
+ * drop (r4, item 2): QMP_DROP_STOP / QMP_DROP_CONT apply the next stop / cont and then close the connection without
+ * its reply (the reply is lost; the command took effect), once each. */
+#define QMP_DROP_STOP 1
+#define QMP_DROP_CONT 2
 static struct {
     int lfd;
     pthread_t thread;
-    volatile int stopped, stops, conts;
+    volatile int stopped, stops, conts, drop, accepts;
 } qmp;
 
 static void *qmp_thread(void *arg)
@@ -1388,6 +1392,7 @@ static void *qmp_thread(void *arg)
         if (fd < 0) {
             return NULL;
         }
+        qmp.accepts++;
         ctl_send(fd, "{\"QMP\": {\"version\": {}, \"capabilities\": []}}\n");
         for (;;) {
             char c;
@@ -1411,9 +1416,17 @@ static void *qmp_thread(void *arg)
             if (strstr(line, "\"stop\"")) {
                 qmp.stopped = 1;
                 qmp.stops++;
+                if (qmp.drop & QMP_DROP_STOP) {
+                    qmp.drop &= ~QMP_DROP_STOP;
+                    break;                     /* applied, reply lost */
+                }
             } else if (strstr(line, "\"cont\"")) {
                 qmp.stopped = 0;
                 qmp.conts++;
+                if (qmp.drop & QMP_DROP_CONT) {
+                    qmp.drop &= ~QMP_DROP_CONT;
+                    break;
+                }
             }
             ctl_send(fd, "{\"return\": {}}\n");
         }
@@ -1498,6 +1511,106 @@ static void test_control_vm_stopped(void)
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
+    shutdown(qmp.lfd, SHUT_RDWR);
+    close(qmp.lfd);
+    pthread_join(qmp.thread, NULL);
+}
+
+/* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
+ * ownership when the same client's queued lines run. */
+static void test_control_qmp_outcomes(void)
+{
+    Host h = { 0 };
+    char args[600], qpath[200], longpath[256], line[1024];
+    stub_slot *sl;
+    uint64_t ctl0;
+    int c1;
+
+    printf("== S5b T-HA-CTL (r4): the QMP bracket's address, lost stop/cont replies, v4 job release\n");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+
+    /* (1) an overlong monitor path: its 107-byte prefix is a live decoy monitor that must never be stopped */
+    snprintf(qpath, sizeof(qpath), "%s/", rundir);
+    while (strlen(qpath) < 107) {
+        strcat(qpath, "d");
+    }
+    snprintf(longpath, sizeof(longpath), "%sZ", qpath);
+    qmp.stops = qmp.conts = qmp.stopped = qmp.drop = qmp.accepts = 0;
+    qmp_start(qpath);
+    host_extra[0] = "--vm-qmp";
+    host_extra[1] = longpath;
+    host_start(&h, "qmplong", args, NULL);
+    host_extra[0] = host_extra[1] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S5b.6 qdev-host up with an overlong --vm-qmp");
+    } else {
+        client_connect(&h);
+        ctl(&h, "core --vm-stopped flags");
+        check(starts(reply, "err ") && strstr(reply, "too long") && qmp.stops == 0 && qmp.accepts == 0,
+              "S5b.6 an overlong monitor path is refused before connect (no truncated decoy reached: %d connects, %d "
+              "stops): %s", qmp.accepts, qmp.stops, reply);
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+    }
+    shutdown(qmp.lfd, SHUT_RDWR);
+    close(qmp.lfd);
+    pthread_join(qmp.thread, NULL);
+    unlink(qpath);
+
+    /* (2)-(4) one monitor */
+    snprintf(qpath, sizeof(qpath), "%s/qmp2.sock", rundir);
+    qmp.stops = qmp.conts = qmp.stopped = qmp.drop = qmp.accepts = 0;
+    qmp_start(qpath);
+    host_extra[0] = "--vm-qmp";
+    host_extra[1] = qpath;
+    host_start(&h, "qmpout", args, NULL);
+    host_extra[0] = host_extra[1] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S5b.7 qdev-host up with --vm-qmp");
+    } else {
+        client_connect(&h);
+        sl = slot_of(bar0(0));
+        ctl0 = sl ? sl->control : 0;
+        qmp.drop = QMP_DROP_STOP;
+        ctl(&h, "core --vm-stopped flags");
+        check(sl && starts(reply, "err ") && strstr(reply, "stop reply was lost") && strstr(reply, "continued") &&
+              qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped && sl->control == ctl0,
+              "S5b.7 a stop applied with its reply lost: reconciled on the same monitor, the guest continued, nothing "
+              "sent to the plugin (stops %d conts %d stopped %d, control %+d): %s", qmp.stops, qmp.conts, qmp.stopped,
+              sl ? (int)(sl->control - ctl0) : -99, reply);
+        qmp.stopped = 0;              /* independent of S5b.7's outcome: the guest runs again */
+        qmp.stops = qmp.conts = 0;
+        qmp.drop = QMP_DROP_CONT;
+        ctl(&h, "core --vm-stopped flags");
+        check(!strcmp(reply, "ok flags=6") && qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+              "S5b.8 a cont applied with its reply lost: reconciled (the guest runs), the command's result stands: %s",
+              reply);
+        /* (4) the v4 reload verb's job, then a bracketed core line queued behind it on the same client */
+        qmp.stopped = 0;
+        qmp.drop = 0;
+        c1 = ctl_open(&h);
+        {
+            char two[1200];
+
+            snprintf(two, sizeof(two), "reload core:%s --allow-guest-gpu-loss\ncore --quiesced --vm-paused flags\n",
+                     stub("B"));
+            ctl_send(c1, two);
+        }
+        {
+            bool r1 = ctl_read_line(c1, line, sizeof(line), 10000) && starts(line, "ok reloaded core:");
+            char l1[1024];
+
+            snprintf(l1, sizeof(l1), "%s", line);
+            check(r1 && ctl_read_line(c1, line, sizeof(line), 10000) && starts(line, "ok flags=") && !qmp.stopped,
+                  "S5b.9 a bracketed core line queued behind a completed v4 reload job on the same client is served "
+                  "(%s | %s)", l1, line);
+        }
+        close(c1);
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+    }
     shutdown(qmp.lfd, SHUT_RDWR);
     close(qmp.lfd);
     pthread_join(qmp.thread, NULL);
@@ -2054,6 +2167,7 @@ int main(int argc, char **argv)
     test_residue();
     test_control();
     test_control_vm_stopped();
+    test_control_qmp_outcomes();
     test_control_noquiesce_and_alloc();
     if (real_core) {
         test_real_core_outgoing();
