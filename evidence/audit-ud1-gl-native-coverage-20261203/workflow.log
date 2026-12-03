@@ -1,0 +1,12 @@
+CXX="g++" tests/uniq-vgpu/run-gl-native-contracts.sh
+PASS writer directory rc=0
+PASS packager directory rc=0
+PASS writer archive rc=0
+PASS packager archive rc=0
+PASS packager output directory rc=0
+RESULT 5 passed, 0 failed
+PASS normal atomic publication rc=0
+PASS file sync refusal preserves predecessor rc=1
+PASS directory sync reports visible uncertain update rc=2
+PASS aliases share publication lock rc=0
+RESULT 4 passed, 0 failed

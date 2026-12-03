@@ -115,6 +115,11 @@ tools/scanout-flip-test: tools/scanout-flip-test.c scanout-flip.h qdp.h $(VFU_DE
 scanout-flip-test: tools/scanout-flip-test
 	tools/scanout-flip-test
 
+# Production CLI filesystem contracts with scoped Linux test boundaries; no GPU or guest.
+.PHONY: gl-native-contracts
+gl-native-contracts:
+	CXX="$(CXX)" tests/uniq-vgpu/run-gl-native-contracts.sh
+
 # Native cases of the guest cursor on a --kms monitor (KMS-CURSOR): the production kms-sink.c compiled into the test
 # with doubles for the DRM calls (no DRM device, no GPU, no VM): "make kms-cursor-test".
 tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h
