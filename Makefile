@@ -181,6 +181,58 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --personality 0xeee1
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --display-ppi 72
 
+# ---------------------------------------------------------------- UD-1 H-A: shim / reloadable core (W6a)
+# Tier-1 native tests (no GPU, no VM, no QMetal): the qdev-host binary + the shim uniq-vgpu.so driven by an in-test
+# vfio-user client, with stub cores (stub_core.c variants) and, for T-HA-OUT, the production core over a libmlapi
+# double (mlapi_double.c).  "make uniq-vgpu-shim-test QMETAL_INCLUDE=... QMETAL_LIBDIR=...".
+UVG_TDIR := plugins/uniq-vgpu/test-stubs
+UVG_STUB_VARIANTS := A B badmajor small nosym env statictls failcreate busy extraopt extramu resident
+UVG_STUBS := $(foreach v,$(UVG_STUB_VARIANTS),$(UVG_TDIR)/stub_$(v).so)
+STUB_FLAGS_A          := -DSTUB_ID='"A"'
+STUB_FLAGS_B          := -DSTUB_ID='"B"'
+STUB_FLAGS_badmajor   := -DSTUB_ID='"badmajor"' -DSTUB_ABI_MAJOR=2
+STUB_FLAGS_small      := -DSTUB_ID='"small"' -DSTUB_SMALL_OPS
+STUB_FLAGS_nosym      := -DSTUB_ID='"nosym"' -DSTUB_NO_SYMBOL
+STUB_FLAGS_env        := -DSTUB_ID='"env"' -DSTUB_ENVELOPE='"pvg-envelope-2"'
+STUB_FLAGS_statictls  := -DSTUB_ID='"statictls"' -DSTUB_STATIC_TLS -ftls-model=initial-exec
+STUB_FLAGS_failcreate := -DSTUB_ID='"failcreate"' -DSTUB_FAIL_CREATE
+STUB_FLAGS_busy       := -DSTUB_ID='"busy"' -DSTUB_EXPORT_BUSY
+STUB_FLAGS_extraopt   := -DSTUB_ID='"extraopt"' -DSTUB_EXTRA_OPT
+STUB_FLAGS_extramu    := -DSTUB_ID='"extramu"' -DSTUB_EXTRA_MU
+STUB_FLAGS_resident   := -DSTUB_ID='"resident"' -DSTUB_RESIDENT
+UVG_STUB_SRC := plugins/uniq-vgpu/stub_core.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/pvg-intx.c
+UVG_STUB_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
+                plugins/uniq-vgpu/pvg-intx.h qdp.h
+$(UVG_TDIR)/stub_%.so: $(UVG_STUB_SRC) $(UVG_STUB_HDR) $(VFU_DEP)
+	@mkdir -p $(UVG_TDIR)
+	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) $(STUB_FLAGS_$*) \
+	    -Wl,-soname,uniq-vgpu-stub-core.so -o $@ $(UVG_STUB_SRC) $(VFU_LIBS)
+
+# the libmlapi double (SONAME libmlapi.so, found through LD_LIBRARY_PATH by the production core under test)
+plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c
+	@test -n "$(QMETAL_INCLUDE)" || { echo "the libmlapi double needs QMETAL_INCLUDE" >&2; exit 1; }
+	@mkdir -p plugins/uniq-vgpu/test-mlapi
+	$(CC) $(CFLAGS) -fPIC -shared -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) \
+	    -Wl,-soname,libmlapi.so -o $@ $<
+
+plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uniq-vgpu/uvg-record.c \
+                                  plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
+                                  plugins/uniq-vgpu/vfu_mini_client.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
+	    plugins/uniq-vgpu/uvg-record.c
+
+UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test
+UVG_SHIM_TEST_REAL := $(wildcard plugins/uniq-vgpu/uvg-shim.c)
+ifneq ($(UVG_SHIM_TEST_REAL),)
+UVG_SHIM_TEST_DEPS += plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so \
+                      plugins/uniq-vgpu/test-mlapi/libmlapi.so
+UVG_SHIM_TEST_ARGS = plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so plugins/uniq-vgpu/test-mlapi
+endif
+.PHONY: uniq-vgpu-shim-test uvg-stubs
+uvg-stubs: $(UVG_STUBS)
+uniq-vgpu-shim-test: $(UVG_SHIM_TEST_DEPS)
+	timeout 600 plugins/uniq-vgpu/shim_core_test ./qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_TDIR) $(UVG_SHIM_TEST_ARGS)
+
 # Native unit test of the process-VM provider and the ordinary physical capture
 # (production pvg-process-vm.c / pvg-memory.c / pvg-dmabuf.c; no VM, GPU or
 # libmlapi; QMetal headers only): descriptor ownership per mapped range
@@ -236,7 +288,8 @@ install: all
 
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
-	rm -rf $(VT_DIR)/build
+	rm -rf $(VT_DIR)/build plugins/uniq-vgpu/test-stubs plugins/uniq-vgpu/test-mlapi
+	rm -f plugins/uniq-vgpu/shim_core_test
 
 distclean: clean
 	rm -rf build
