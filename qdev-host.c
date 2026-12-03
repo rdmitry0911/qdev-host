@@ -96,6 +96,10 @@ static struct {
 static struct {
     int  (*ui_info)(void *, const qdp_ui_info *);
 } v3;
+/* v5: the generic control passthrough (control socket "core ..."), NULL for an older plugin */
+static struct {
+    int  (*control)(void *, const char *, uint32_t, const qdp_control_reply *);
+} v5;
 
 /* counters shown by SIGUSR2/--stats-interval and the control socket "stats";
  * the irq ones are bumped from plugin threads (atomics) */
@@ -285,6 +289,7 @@ static void load_plugin(void)
     if (abi >= 3) v3.ui_info = ops->ui_info;
     if (abi >= 3) { v2.abi_tag = ops->abi_tag; v2.swap = ops->swap; }
     if (abi >= 4) { v2.reload = ops->reload; v2.backend_report = ops->backend_report; }
+    if (abi >= 5) v5.control = ops->control;
     LOG("plugin %s %s (ABI %u%s)", ops->name, ops->version, abi, PLUGIN_DAMAGE ? ", plugin damage" : "");
 }
 
@@ -641,6 +646,8 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  *                    size in mm) -> "ok queued WxH", "ok unchanged WxH" (same as
  *                    the last accepted request) or "err <reason>"; "frame"
  *                    shows the size once the guest presents at it
+ *   core [--vm-stopped|--vm-paused] [--quiesced] LINE  LINE to the plugin's
+ *                    qdp v5 control() -> "ok <text>" / "err <text>" (see core_command)
  * Errors: "err <reason>". A client's commands are answered in order: while its
  * screendump waits, its later lines stay queued. */
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
@@ -716,17 +723,30 @@ static void disp_presented(uint64_t seq)
  * that it stopped them (reload ... --vm-paused).  The QMP exchange runs in a worker thread on its
  * own short connection to the monitor (a QEMU QMP socket serves one client at a time, so it must
  * not be the --qemu-qmp input relay's monitor). */
+typedef struct core_req core_req_t;
 typedef struct {
     ctl_t *c;
-    char *path;
+    char *path;                      /* the backend path, or the core command line of a --vm-stopped "core" */
     uint32_t flags;
     int fd;
     bool was_running, stopped, cont_ok;
     int r;
     char err[256];
     double t0, t_stopped, t_reloaded;
+    core_req_t *core;                /* a "core --vm-stopped" request instead of a reload (qdp v5 control) */
 } reload_job_t;
 static reload_job_t *reload_job;
+/* a "core" request (qdp v5 control; see core_command) */
+struct core_req {
+    ctl_t *c;                        /* NULL once the client is gone */
+    char *line;
+    uint32_t flags;                  /* QDP_CONTROL_VM_STOPPED from --vm-paused or a stop job */
+    bool quiesce;
+    qdp_control_reply reply;         /* handed to the plugin; lives until the reply was taken */
+    int status;
+    char *text;
+    reload_job_t *job;               /* the vCPU stop of --vm-stopped */
+};
 
 static void reload_job_forget_ctl(ctl_t *c) { if (reload_job && reload_job->c == c) reload_job->c = NULL; }
 
@@ -830,32 +850,67 @@ static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, cons
     }
 }
 
-static gboolean reload_job_stopped(gpointer data)
+/* after the work: continue the vCPUs if this job stopped them, then finish */
+static gboolean reload_job_continue(reload_job_t *j)
 {
-    reload_job_t *j = data;
     pthread_t t;
-    j->t_stopped = now_s();
-    if (j->err[0]) {
-        LOG("reload %s refused: the guest's vCPUs could not be stopped (%s); nothing reloaded", j->path, j->err);
-        if (j->c) ctl_reply(j->c, "err reload refused: the guest's vCPUs could not be stopped over QMP: %s", j->err);
-        j->r = 2;
-        if (j->stopped) goto cont;
-        return reload_job_done(j);
-    }
-    LOG("reload %s: guest vCPUs %s (%.0f ms); reloading", j->path,
-        j->was_running ? "stopped over QMP" : "already stopped", (j->t_stopped - j->t0) * 1e3);
-    j->r = reload_run(j->path, j->flags);
-    j->t_reloaded = now_s();
     if (!j->stopped) return reload_job_done(j);
-cont:
     if (pthread_create(&t, NULL, reload_job_cont_thread, j) != 0) { j->cont_ok = false; return reload_job_done(j); }
     pthread_detach(t);
     return G_SOURCE_REMOVE;
 }
 
+static void core_dispatch(core_req_t *q);
+static void core_req_set(core_req_t *q, int status, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+
+static gboolean reload_job_stopped(gpointer data)
+{
+    reload_job_t *j = data;
+    j->t_stopped = now_s();
+    if (j->err[0]) {
+        if (j->core) {
+            LOG("core %s refused: the guest's vCPUs could not be stopped (%s); nothing sent to the plugin", j->path, j->err);
+            core_req_set(j->core, -EBUSY, "core refused: the guest's vCPUs could not be stopped over QMP: %s", j->err);
+        } else {
+            LOG("reload %s refused: the guest's vCPUs could not be stopped (%s); nothing reloaded", j->path, j->err);
+            if (j->c) ctl_reply(j->c, "err reload refused: the guest's vCPUs could not be stopped over QMP: %s", j->err);
+        }
+        j->r = 2;
+        return reload_job_continue(j);
+    }
+    LOG("%s %s: guest vCPUs %s (%.0f ms); %s", j->core ? "core" : "reload", j->path,
+        j->was_running ? "stopped over QMP" : "already stopped", (j->t_stopped - j->t0) * 1e3,
+        j->core ? "sending it to the plugin" : "reloading");
+    if (j->core) {
+        core_dispatch(j->core);          /* the plugin's reply continues the job (core_reply_main) */
+        return G_SOURCE_REMOVE;
+    }
+    j->r = reload_run(j->path, j->flags);
+    j->t_reloaded = now_s();
+    return reload_job_continue(j);
+}
+
+static void core_req_answer(core_req_t *q);
 static gboolean reload_job_done(gpointer data)
 {
     reload_job_t *j = data;
+    if (j->core) {
+        core_req_t *q = j->core;
+        if (j->stopped && !j->cont_ok) {
+            LOG("core %s: QMP cont FAILED (%s): the guest stays paused", j->path, j->err[0] ? j->err : "?");
+            if (j->r != 2)
+                core_req_set(q, -EIO, "core: %s, but the guest's vCPUs could not be continued over QMP (%s): VM left paused",
+                             q->status == 0 ? "command done" : "command failed", j->err);
+        } else if (j->stopped) {
+            LOG("core %s: guest vCPUs continued after %.0f ms stopped", j->path, (now_s() - j->t_stopped) * 1e3);
+        }
+        q->job = NULL;
+        if (j->fd >= 0) close(j->fd);
+        reload_job = NULL;
+        g_free(j->path); g_free(j);
+        core_req_answer(q);
+        return G_SOURCE_REMOVE;
+    }
     if (j->stopped && !j->cont_ok) {
         LOG("reload %s: QMP cont FAILED (%s): the guest stays paused", j->path, j->err[0] ? j->err : "?");
         if (j->c && j->r != 2) ctl_reply(j->c, "err reload: %s, but the guest's vCPUs could not be continued over QMP (%s): VM left paused",
@@ -886,6 +941,140 @@ static void reload_job_start(ctl_t *c, const char *path, uint32_t flags)
         return;
     }
     pthread_detach(t);
+}
+
+/* ------------------------------------------- generic control passthrough (qdp v5 control, UD-1 L9c)
+ * "core [--vm-stopped|--vm-paused] [--quiesced] LINE": LINE goes to the plugin's control() as it is; this host parses
+ * no verb of it.  The plugin replies once, from any thread, before or after control() returns; the reply is moved to
+ * this main loop (g_idle_add, thread-safe) and written as "ok TEXT" / "err TEXT", on one line, the text cut at
+ * QDP_CONTROL_REPLY_MAX - 1 bytes.  The client's later lines wait for it (one request in flight per client, as for a
+ * reload); other clients and the device keep being served meanwhile.  The brackets are opt-in:
+ *   --quiesced    quiesce before the call and resume right after it returns, as reload does (the main loop does not
+ *                 serve the vfio-user socket inside the call); a quiesced command does its device work in the call;
+ *   --vm-stopped  under an attached guest, stop its vCPUs over --vm-qmp first (the reload job's QMP stop) and continue
+ *                 them once the reply has arrived; with no guest attached there is nothing to stop;
+ *   --vm-paused   the caller states that it stopped the vCPUs itself.
+ * The plugin sees the resulting state in its QDP_CONTROL_* flags. */
+static GPtrArray *core_reqs;
+
+static void core_req_set(core_req_t *q, int status, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    g_free(q->text);
+    q->text = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    q->status = status;
+}
+static void core_req_forget_ctl(ctl_t *c)
+{
+    for (guint i = 0; core_reqs && i < core_reqs->len; i++) {
+        core_req_t *q = g_ptr_array_index(core_reqs, i);
+        if (q->c == c) q->c = NULL;
+    }
+}
+static void core_req_free(core_req_t *q)
+{
+    g_ptr_array_remove(core_reqs, q);
+    g_free(q->line); g_free(q->text); g_free(q);
+}
+/* write the reply and release the client */
+static void core_req_answer(core_req_t *q)
+{
+    ctl_t *c = q->c;
+    if (c) {
+        if (q->status == 0) ctl_reply(c, "ok %s", q->text ? q->text : "");
+        else ctl_reply(c, "err %s", q->text && *q->text ? q->text : strerror(q->status < 0 ? -q->status : EIO));
+        c->busy = false;
+    }
+    core_req_free(q);
+    if (c) ctl_resume(c);
+}
+static gboolean core_reply_main(gpointer data)
+{
+    core_req_t *q = data;
+    if (q->job) {                    /* --vm-stopped: continue the vCPUs first */
+        q->job->t_reloaded = now_s();
+        return reload_job_continue(q->job);
+    }
+    core_req_answer(q);
+    return G_SOURCE_REMOVE;
+}
+/* the plugin's reply, from any of its threads */
+static void core_reply_fn(void *host, int status, const char *text)
+{
+    core_req_t *q = host;
+    char *t = g_strndup(text ? text : "", QDP_CONTROL_REPLY_MAX - 1);
+    for (char *p = t; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+    q->text = t;
+    q->status = status > 0 ? -status : status;
+    g_idle_add(core_reply_main, q);
+}
+static void core_dispatch(core_req_t *q)
+{
+    uint32_t flags = q->flags | (attached ? QDP_CONTROL_ATTACHED : QDP_CONTROL_VM_STOPPED);
+    int r;
+    if (q->quiesce) {
+        if (v2.quiesce && quiesce_cb(vfu) != 0) {
+            core_req_set(q, -EBUSY, "quiesce refused");
+            g_idle_add(core_reply_main, q);
+            return;
+        }
+        flags |= QDP_CONTROL_QUIESCED;
+    }
+    q->reply = (qdp_control_reply){ .size = sizeof(q->reply), .host = q, .fn = core_reply_fn };
+    r = v5.control(priv, q->line, flags, &q->reply);
+    if (q->quiesce) plugin_resume();
+    if (r != 0) {                    /* refused: the plugin never calls the reply */
+        core_req_set(q, r < 0 ? r : -r, "%s", strerror(r < 0 ? -r : r));
+        g_idle_add(core_reply_main, q);
+    }
+}
+static void core_command(ctl_t *c, char *line)
+{
+    static const char usage[] = "err usage: core [--vm-stopped|--vm-paused] [--quiesced] LINE";
+    bool vm_stop = false, vm_paused = false, quiesce = false;
+    char *p = line;
+    for (;;) {
+        size_t n;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "--", 2)) break;
+        n = strcspn(p, " \t");
+        if (n == 12 && !strncmp(p, "--vm-stopped", n)) vm_stop = true;
+        else if (n == 11 && !strncmp(p, "--vm-paused", n)) vm_paused = true;
+        else if (n == 10 && !strncmp(p, "--quiesced", n)) quiesce = true;
+        else { ctl_reply(c, "%s (unknown option %.*s)", usage, (int)n, p); return; }
+        p += n;
+    }
+    if (!*p || (vm_stop && vm_paused)) { ctl_reply(c, "%s", usage); return; }
+    if (!v5.control) { ctl_reply(c, "err plugin has no control (ABI %u)", abi); return; }
+    if (vm_stop && attached && !opt.vm_qmp) {
+        LOG("core %s refused: --vm-stopped under an attached guest needs --vm-qmp", p);
+        ctl_reply(c, "err core refused: a vfio-user client (guest) is attached and --vm-stopped needs qdev-host's "
+                  "--vm-qmp PATH (or stop the VM and give --vm-paused)");
+        return;
+    }
+    if (vm_stop && attached && reload_job) { ctl_reply(c, "err core busy: a reload or another --vm-stopped command is in progress"); return; }
+    core_req_t *q = g_new0(core_req_t, 1);
+    q->c = c; q->line = g_strdup(p); q->quiesce = quiesce;
+    if (vm_paused) q->flags |= QDP_CONTROL_VM_STOPPED;
+    if (!core_reqs) core_reqs = g_ptr_array_new();
+    g_ptr_array_add(core_reqs, q);
+    c->busy = true;                  /* this client's later lines wait for the reply */
+    if (vm_stop && attached) {
+        reload_job_t *j = g_new0(reload_job_t, 1);
+        pthread_t t;
+        j->core = q; j->path = g_strdup(p); j->fd = -1; j->t0 = now_s();
+        q->job = j; q->flags |= QDP_CONTROL_VM_STOPPED;
+        reload_job = j;
+        if (pthread_create(&t, NULL, reload_job_stop_thread, j) != 0) {
+            snprintf(j->err, sizeof(j->err), "thread: %s", strerror(errno));
+            reload_job_stopped(j);
+            return;
+        }
+        pthread_detach(t);
+        return;
+    }
+    core_dispatch(q);
 }
 
 static void ctl_command(ctl_t *c, char *line)
@@ -996,7 +1185,7 @@ static void ctl_command(ctl_t *c, char *line)
          * --allow-unflushed (or --allow-guest-gpu-loss, which accepts more). */
         bool handover = false, handover_flush = false;
         if (attached && !(flags & QDP_RELOAD_RESET) && abi >= 4 && v2.backend_report) {
-            char rep[512];
+            char rep[2048];
             if (v2.backend_report(priv, rep, sizeof(rep))) {
                 handover = strstr(rep, " state_handover=1 ") != NULL;
                 handover_flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
@@ -1041,14 +1230,17 @@ static void ctl_command(ctl_t *c, char *line)
         reload_reply(c, r, arg, flags, NULL);
     } else if (!strcmp(line, "backend")) {
         /* Backend health/identity report for the reload health-gate (v4). */
-        char buf[512];
+        char buf[4096];
         if (abi >= 4 && v2.backend_report && v2.backend_report(priv, buf, sizeof(buf)))
             ctl_reply(c, "ok %s", buf);
         else
             ctl_reply(c, "err backend report unsupported by plugin");
+    } else if (!strncmp(line, "core", 4) && (line[4] == ' ' || line[4] == '\t' || line[4] == 0)) {
+        core_command(c, line + 4);
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
-                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend)");
+                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
+                  "core [--vm-stopped|--vm-paused] [--quiesced] LINE)");
     }
 }
 static void ctl_process(ctl_t *c)
@@ -1065,6 +1257,7 @@ static void reload_job_forget_ctl(ctl_t *c);
 static void ctl_free(ctl_t *c)
 {
     reload_job_forget_ctl(c);
+    core_req_forget_ctl(c);
     if (c->watch) g_source_remove(c->watch);
     if (c->shot_timer) g_source_remove(c->shot_timer);
     close(c->fd); g_string_free(c->in, TRUE); g_free(c->shot);
