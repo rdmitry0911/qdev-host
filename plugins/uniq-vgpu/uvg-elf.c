@@ -35,8 +35,15 @@ static bool in_file(uint64_t off, uint64_t len, uint64_t size)
 
 #define BAD(...) do { snprintf(detail, sizeof(detail), __VA_ARGS__); rc = -ENOEXEC; goto malformed; } while (0)
 
-int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, char *out, size_t outsz,
-                         uvg_elf_info *info, char *why, size_t whylen)
+bool uvg_elf_same_file(const char *path, int fd)
+{
+    struct stat a, b;
+
+    return fd >= 0 && stat(path, &a) == 0 && fstat(fd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, bool refuse_unloadable, char *out,
+                         size_t outsz, int *fd_out, uvg_elf_info *info, char *why, size_t whylen)
 {
     unsigned char *buf = NULL;
     char detail[256] = "";
@@ -50,7 +57,8 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
     size_t dync = 0, ndyn = 0;
 
     memset(info, 0, sizeof(*info));
-    if (out && outsz) {
+    *fd_out = -1;
+    if (outsz) {
         out[0] = '\0';
     }
     fd = open(src, O_RDONLY | O_CLOEXEC);
@@ -162,7 +170,7 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
             BAD("the dynamic table has no DT_NULL inside PT_DYNAMIC");
         }
     }
-    if (info->has_soname || new_soname) {
+    if (info->has_soname) {
         bool mapped = false;
 
         if (!have_strtab || !have_strsz || !strsz) {
@@ -190,18 +198,25 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
                 (unsigned long long)strsz);
         }
     }
-    if (!new_soname) {
-        rc = 0;
+    if (refuse_unloadable && (info->dt_flags & DF_STATIC_TLS)) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "%s uses the static TLS model (DF_STATIC_TLS): it could never be unloaded "
+                 "(D-RELOAD-VKCTX)", src);
+        goto out;
+    }
+    if (refuse_unloadable && (info->dt_flags_1 & DF_1_NODELETE)) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "%s is linked NODELETE: it could never be unloaded", src);
         goto out;
     }
 
-    /* ---- the private copy */
-    if (!info->has_soname) {
+    /* ---- the private image of exactly these bytes */
+    if (new_soname && !info->has_soname) {
         rc = -ENOEXEC;
         snprintf(why, whylen, "%s has no DT_SONAME (a unique co-resident copy needs one)", src);
         goto out;
     }
-    {
+    if (new_soname) {
         char *oldname = (char *)(buf + strtab_fo + soname_off);
         size_t oldlen = strlen(oldname), nl = strlen(new_soname);
 
@@ -248,6 +263,8 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
         out[0] = '\0';
         goto out;
     }
+    *fd_out = ofd;            /* the image's identity for uvg_elf_same_file after the load */
+    ofd = -1;
     rc = 0;
     goto out;
 malformed:
