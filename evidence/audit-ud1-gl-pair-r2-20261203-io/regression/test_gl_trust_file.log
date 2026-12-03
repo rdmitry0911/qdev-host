@@ -1,0 +1,163 @@
+  PASS tool present
+  PASS real GL tar present
+[TF-01 cdhash of the reviewed bundle]
+  PASS tar form rc 0
+  PASS tar form row = pin, family gl
+  PASS directory form = tar form
+[TF-02 format]
+  PASS header comment first
+  PASS merge rc 0
+  PASS sorted, one row per cdhash, families merged
+[TF-03 N -> {N, N+1} -> {N+1}]
+  PASS {N, N+1}
+  PASS {N+1} after the rewrite
+[TF-04 refusals]
+  PASS nine rows: refused
+  PASS nine rows: OUT untouched
+  PASS short hash: refused
+  PASS short hash: OUT untouched
+  PASS unknown family: refused
+  PASS unknown family: OUT untouched
+  PASS tar without the executable: refused
+  PASS tar without the executable: OUT untouched
+  PASS nothing to write: refused
+  PASS nothing to write: OUT untouched
+  PASS --check accepts a written file
+  PASS --check accepts 8 rows
+  PASS --check refuses 9 rows
+[TF-05 one grammar: --check and --keep against the QMetal Session's load_trust_file]
+  PASS fixture limit-65536 is 65536 bytes
+  PASS fixture limit-65537 is 65537 bytes
+  PASS oracle: trust_grammar_oracle.cpp builds against the QMetal Session header (-Werror)
+  PASS oracle canonical: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check canonical: same verdict and rows as the Session
+  PASS --keep canonical: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle bare-is-gl: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check bare-is-gl: same verdict and rows as the Session
+  PASS --keep bare-is-gl: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle uppercase-hex: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check uppercase-hex: same verdict and rows as the Session
+  PASS --keep uppercase-hex: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle crlf: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check crlf: same verdict and rows as the Session
+  PASS --keep crlf: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle tabs: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check tabs: same verdict and rows as the Session
+  PASS --keep tabs: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle commas: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check commas: same verdict and rows as the Session
+  PASS --keep commas: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle space-families: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check space-families: same verdict and rows as the Session
+  PASS --keep space-families: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle inline-comment: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check inline-comment: same verdict and rows as the Session
+  PASS --keep inline-comment: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle hash-glued-comment: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check hash-glued-comment: same verdict and rows as the Session
+  PASS --keep hash-glued-comment: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle no-final-newline: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check no-final-newline: same verdict and rows as the Session
+  PASS --keep no-final-newline: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle repeat-ors-first: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check repeat-ors-first: same verdict and rows as the Session
+  PASS --keep repeat-ors-first: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle non-utf8-comment: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check non-utf8-comment: same verdict and rows as the Session
+  PASS --keep non-utf8-comment: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle empty: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check empty: same verdict and rows as the Session
+  PASS --keep empty: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle comments-only: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check comments-only: same verdict and rows as the Session
+  PASS --keep comments-only: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle eight-rows: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check eight-rows: same verdict and rows as the Session
+  PASS --keep eight-rows: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle nine-rows: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check nine-rows: same verdict and rows as the Session
+  PASS --keep nine-rows: refused like the Session, OUT untouched
+  PASS oracle nine-lines-eight-rows: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check nine-lines-eight-rows: same verdict and rows as the Session
+  PASS --keep nine-lines-eight-rows: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle vt-separator: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check vt-separator: same verdict and rows as the Session
+  PASS --keep vt-separator: refused like the Session, OUT untouched
+  PASS oracle ff-separator: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check ff-separator: same verdict and rows as the Session
+  PASS --keep ff-separator: refused like the Session, OUT untouched
+  PASS oracle nbsp-separator: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check nbsp-separator: same verdict and rows as the Session
+  PASS --keep nbsp-separator: refused like the Session, OUT untouched
+  PASS oracle u2028-separator: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check u2028-separator: same verdict and rows as the Session
+  PASS --keep u2028-separator: refused like the Session, OUT untouched
+  PASS oracle nel-separator: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check nel-separator: same verdict and rows as the Session
+  PASS --keep nel-separator: refused like the Session, OUT untouched
+  PASS oracle uppercase-family: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check uppercase-family: same verdict and rows as the Session
+  PASS --keep uppercase-family: refused like the Session, OUT untouched
+  PASS oracle unknown-family: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check unknown-family: same verdict and rows as the Session
+  PASS --keep unknown-family: refused like the Session, OUT untouched
+  PASS oracle short-39: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check short-39: same verdict and rows as the Session
+  PASS --keep short-39: refused like the Session, OUT untouched
+  PASS oracle long-41: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check long-41: same verdict and rows as the Session
+  PASS --keep long-41: refused like the Session, OUT untouched
+  PASS oracle non-hex: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check non-hex: same verdict and rows as the Session
+  PASS --keep non-hex: refused like the Session, OUT untouched
+  PASS oracle nul-byte: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check nul-byte: same verdict and rows as the Session
+  PASS --keep nul-byte: refused like the Session, OUT untouched
+  PASS oracle 0x-prefix: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check 0x-prefix: same verdict and rows as the Session
+  PASS --keep 0x-prefix: refused like the Session, OUT untouched
+  PASS oracle limit-65536: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check limit-65536: same verdict and rows as the Session
+  PASS --keep limit-65536: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle limit-65537: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check limit-65537: same verdict and rows as the Session
+  PASS --keep limit-65537: refused like the Session, OUT untouched
+  PASS oracle fifo: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check fifo: same verdict and rows as the Session
+  PASS --keep fifo: refused like the Session, OUT untouched
+  PASS oracle directory: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check directory: same verdict and rows as the Session
+  PASS --keep directory: refused like the Session, OUT untouched
+  PASS oracle symlink-to-regular: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check symlink-to-regular: same verdict and rows as the Session
+  PASS --keep symlink-to-regular: accepted, the canonical rows equal the Session's (and the Session reads them back)
+  PASS oracle missing: the Session's verdict is the expectation read from qmu_host_channel.h
+  PASS --check missing: same verdict and rows as the Session
+  PASS --keep missing: refused like the Session, OUT untouched
+[TF-06 a qualified inspection: exit 0, exactly one CDHash, a thin supported Mach-O]
+  PASS ipsw exits 1 after printing a CDHash: refused, nothing published
+  PASS ipsw prints two CDHash lines: refused, nothing published
+  PASS ipsw exits 0 and prints no CDHash: refused, nothing published
+  PASS a fat/universal executable: refused (no unambiguous supported identity), nothing published
+  PASS a non-Mach-O executable: refused (no unambiguous supported identity), nothing published
+  PASS a Mach-O for an unsupported CPU: refused (no unambiguous supported identity), nothing published
+[TF-07 archive / directory identity: one supported executable entry]
+  PASS tar with a second member ./<exe> with other bytes: refused, nothing published
+  PASS tar with a second member <exe> with //: refused, nothing published
+  PASS tar with a second member .../MacOS/./<exe>: refused, nothing published
+  PASS tar with a member escaping the extraction directory: refused, nothing published
+  PASS tar with an absolute member: refused, nothing published
+  PASS tar with a member outside UniqVGPUGL.bundle/: refused, nothing published
+  PASS tar with a symbolic link member: refused, nothing published
+  PASS tar with a hard link member: refused, nothing published
+  PASS tar whose executable is a symbolic link: refused
+  PASS directory whose executable is a symbolic link: refused (the packaged tar would hold a link)
+[TF-08 publication: unique publish file, ordered read -> merge -> publish, complete versions]
+  PASS a planted OUT.tmp symlink is never written through (unique publish file)
+  PASS two concurrent --keep writers of one OUT: both succeed and the result keeps the predecessor row and both additions
+  PASS an open reader keeps the complete predecessor; a new reader sees the complete successor (atomic rename)
+  PASS a failed update (9 rows) leaves OUT byte-identical and no publish-file residue
+  PASS an unwritable directory: refused, OUT byte-identical, no residue
+[TF-09 the help names the Session's transport]
+  PASS --help names QMU_GL_TRUST (the variable the Session reads) and no device argument gl_trust=
+test_gl_trust_file: 153 passed, 0 failed
