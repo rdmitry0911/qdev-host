@@ -28,6 +28,11 @@
  * values first, then the configured list with the physical size at N
  * pixels per inch (installed at realize) and a UI request at that density
  * (D-ARM64-DISPLAY-PHYSICAL-SIZE); then it ends as --personality does.
+ * With --core-reload CYCLES CORE [--core-reload-nest] (UD-1 H-A tier 2: T-HA-LIVE, T-HA-NEST,
+ * T-HA-RESIDUE-GPU), step 10h replaces the shim's core CYCLES times (a fresh unique copy of CORE each
+ * time) under a live Session with root-FIFO work before and after every reload; with
+ * --core-reload-nest every second cycle also hands the Session over to a fresh copy of the current
+ * libmlapi (the nested libmlapi reload).  PLUGIN is then the shim (uniq-vgpu.so).
  * With --personality, only the PCI identity is checked (and that a BAR0
  * access and a device reset leave it unchanged), then the client
  * connection is dropped (VFU_RESET_LOST_CONN): the plugin must run its quit
@@ -643,6 +648,18 @@ int main(int argc, char **argv)
     for (int i = 2; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--reload-mapper")) reload_mapper = argv[i + 1];
     }
+    /* --core-reload N CORE [--core-reload-nest] : step 10h (UD-1 H-A tier 2) */
+    int core_reload_n = 0;
+    const char *core_reload_path = NULL;
+    bool core_reload_nest = false;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--core-reload") && i + 2 < argc) {
+            core_reload_n = atoi(argv[i + 1]);
+            core_reload_path = argv[i + 2];
+        }
+        if (!strcmp(argv[i], "--core-reload-nest")) core_reload_nest = true;
+    }
+    if (core_reload_n > 200) core_reload_n = 200;   /* the 10h ring holds 200 chunks */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     /* 1. plugin ABI */
@@ -2173,6 +2190,128 @@ int main(int argc, char **argv)
                 free(b2);
             }
         }
+    }
+
+    /* 10h. CORE RELOAD (UD-1 H-A; apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md section 4,
+     * tier 2).  The shim replaces its core under a live Session, as "reload core:PATH" does in qdev-host:
+     * quiesce -> reload("core:CORE") -> resume.  Every cycle: the serving core consumes a chunk of root-FIFO
+     * NOPs; after the reload the new core continues the old one's FIFO_READ without a re-handshake
+     * (PROTOCOL_VERSION 6, the DSGP state adopted: T-HA-LIVE), the scanout keeps its memfd, offset and
+     * geometry (qdev-host keeps reading the same buffer), the cursor serial does not go back, the handshake
+     * generation does not move and no [ERROR] line appears.  --core-reload-nest: every second cycle also
+     * reloads the current libmlapi in the new core (T-HA-NEST).  Residue (T-HA-RESIDUE-GPU): after the
+     * warm-up cycles the thread count, the GPU device fds and the mapped core/libmlapi copies stay flat and
+     * RSS within the 10b' bound per cycle (>= RESIDUE_MIN_CYCLES cycles; NVIDIA failed at 26 before
+     * D-RELOAD-VKCTX, so >= 30 is the gate). */
+    if (core_reload_n > 0 && core_reload_path) {
+        const uint64_t root_gpa = B_IOVA + 0x1f0000, fifo_gpa = B_IOVA + 0x200000;
+        uint8_t *fifo = guest + B_FILE_OFF + 0x200000;
+        const uint32_t per = 20;
+        qdp_dma_region b = { B_IOVA, B_LEN, guest + B_FILE_OFF, memfd, B_FILE_OFF, PROT_READ | PROT_WRITE };
+        char spec[1200], crep[4096], hs0[64] = "", hs1[64] = "", lib[1024] = "";
+        struct residue c0, cwarm = { 0 }, clast = { 0 };
+        uint32_t wrp = 0;
+        int ok = 0, nested = 0, errs0 = get_int(&qmetal_errors), perr0 = get_int(&plugin_errors);
+
+        snprintf(spec, sizeof(spec), "core:%s", core_reload_path);
+        r = ops->quiesce(priv); ops->dma_register(priv, &b); ops->resume(priv);
+        wr(PVG_REG_FIFO_ENABLE, 0);
+        memset(guest + B_FILE_OFF + 0x1f0000, 0, 0x1000);
+        wr(PVG_REG_PROTOCOL_VERSION, 6);
+        wr(PVG_REG_SHARED_STATE_PFN, (uint32_t)(root_gpa >> 12));
+        wr(PVG_REG_FIFO_PFN, (uint32_t)(fifo_gpa >> 12));
+        wr(PVG_REG_FIFO_OFFSET, 0x1000);
+        wr(PVG_REG_FIFO_SIZE, 0x10000);
+        wr(PVG_REG_FIFO_ENABLE, 1);
+        for (uint32_t i = 0; i < (uint32_t)(core_reload_n + 1) * per; i++) {
+            uint32_t nop[3] = { 0x03, 12, 0x7000 + i };
+            memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
+        }
+        sample_residue(&c0);
+        print_residue("core-before", 0, &c0);
+        for (int cyc = 1; cyc <= core_reload_n; cyc++) {
+            qdp_scanout so0, so1;
+            qdp_cursor cu0, cu1;
+            double t0r;
+            int rr;
+            char want[64];
+
+            wrp += per * 12;
+            wr(PVG_REG_FIFO_WRITE, wrp);
+            CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core reload %d: the serving core consumed its chunk "
+                  "(FIFO_READ %u)", cyc, rd(PVG_REG_FIFO_READ));
+            ops->get_scanout(priv, &so0);
+            ops->get_cursor(priv, &cu0);
+            ops->backend_report(priv, crep, sizeof(crep));
+            { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hs0); }
+            t0r = now_s();
+            r = ops->quiesce(priv);
+            rr = ops->reload(priv, spec, 0);         /* transparent: the Session state hand-over */
+            ops->resume(priv);
+            ops->backend_report(priv, crep, sizeof(crep));
+            CHECK(r == 0 && rr == 0, "core reload %d: quiesce + reload %s + resume rc=%d/%d in %.0f ms%s%s", cyc, spec,
+                  r, rr, (now_s() - t0r) * 1000.0, rr ? ": " : "", rr ? crep : "");
+            if (r || rr) {
+                break;
+            }
+            CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == wrp,
+                  "core reload %d: no re-handshake (PROTOCOL_VERSION %u), the new core continues FIFO_READ %u",
+                  cyc, rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
+            ops->get_scanout(priv, &so1);
+            CHECK(so1.fd == so0.fd && so1.offset == so0.offset && so1.width == so0.width &&
+                  so1.height == so0.height && so1.enabled == so0.enabled,
+                  "core reload %d: scanout memfd %d, offset %u, %ux%u kept (no remap, no black frame)", cyc, so1.fd,
+                  so1.offset, so1.width, so1.height);
+            ops->get_cursor(priv, &cu1);
+            CHECK(cu1.serial >= cu0.serial, "core reload %d: cursor serial %llu -> %llu (monotonic)", cyc,
+                  (unsigned long long)cu0.serial, (unsigned long long)cu1.serial);
+            { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hs1); }
+            snprintf(want, sizeof(want), " core_reloads=%d", cyc);
+            CHECK(strstr(crep, want) && !strcmp(hs0, hs1) && strstr(crep, " state_handover=1 "),
+                  "core reload %d: backend reports%s, no handshake bump (%s -> %s)", cyc, want, hs0, hs1);
+            if (core_reload_nest && cyc % 2 == 0) {
+                char *p = strstr(crep, " path=");
+
+                if (p && sscanf(p + 6, "%1023s", lib) == 1) {
+                    r = ops->quiesce(priv);
+                    rr = ops->reload(priv, lib, 0);
+                    ops->resume(priv);
+                    CHECK(r == 0 && rr == 0, "core reload %d: nested libmlapi reload of %s in the new core rc=%d/%d",
+                          cyc, lib, r, rr);
+                    nested += r == 0 && rr == 0;
+                }
+            }
+            ok++;
+            if (cyc == RESIDUE_WARM_CYCLES) {
+                sample_residue(&cwarm);
+                print_residue("core-warm", cyc, &cwarm);
+            }
+        }
+        wrp += per * 12;
+        wr(PVG_REG_FIFO_WRITE, wrp);
+        CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core reload: the last core consumes the last chunk (FIFO_READ %u)",
+              rd(PVG_REG_FIFO_READ));
+        sample_residue(&clast);
+        print_residue("core-after", core_reload_n, &clast);
+        printf("INFO core reload: %d/%d cycles OK, %d nested libmlapi reloads\n", ok, core_reload_n, nested);
+        CHECK(get_int(&qmetal_errors) == errs0 && get_int(&plugin_errors) == perr0,
+              "core reload: 0 new QMU and plugin [ERROR] lines (%d, %d)", get_int(&qmetal_errors) - errs0,
+              get_int(&plugin_errors) - perr0);
+        if (ok == core_reload_n && core_reload_n >= RESIDUE_MIN_CYCLES) {
+            const int span = core_reload_n - RESIDUE_WARM_CYCLES;
+            const long rss_per = (clast.rss_kb - cwarm.rss_kb) / span;
+
+            CHECK(clast.threads <= cwarm.threads, "core reload residue: threads %ld -> %ld", cwarm.threads,
+                  clast.threads);
+            CHECK(clast.gpu_fds <= cwarm.gpu_fds, "core reload residue: GPU device fds %d -> %d", cwarm.gpu_fds,
+                  clast.gpu_fds);
+            CHECK(clast.copy_maps <= cwarm.copy_maps, "core reload residue: libmlapi copy mappings %d -> %d",
+                  cwarm.copy_maps, clast.copy_maps);
+            CHECK(rss_per <= RESIDUE_RSS_KB_PER_CYCLE, "core reload residue: RSS %ld -> %ld kB = %ld kB/cycle (bound %d)",
+                  cwarm.rss_kb, clast.rss_kb, rss_per, RESIDUE_RSS_KB_PER_CYCLE);
+        }
+        wr(PVG_REG_FIFO_ENABLE, 0);
+        r = ops->quiesce(priv); ops->dma_unregister(priv, &b); ops->resume(priv);
     }
 
     /* Warm-swap / renderer-reload non-regression: neither flow is a guest-visible device reset, so
