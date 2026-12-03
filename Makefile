@@ -135,6 +135,15 @@ kms-cursor-test: tools/kms-cursor-test
 kms-cursor-e01: tools/kms-cursor-test
 	tools/kms-cursor-test --e01
 
+# Native cases of binding a monitor to a running device and unbinding it (UD-2 D1, QH-KMS-01..13): the production
+# kms-sink.c and kms-bind.c with a DRM card double and a fixture sysfs tree (no DRM device, GPU or VM): "make kms-attach-test".
+tools/kms-attach-test: tools/kms-attach-test.c kms-bind.c kms-bind.h kms-sink.c kms-sink.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -lm
+
+.PHONY: kms-attach-test
+kms-attach-test: tools/kms-attach-test
+	tools/kms-attach-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so
