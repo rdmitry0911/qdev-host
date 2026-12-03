@@ -1,0 +1,46 @@
+test_packager_reads_the_resolved_bundle (__main__.BundlePathTest.test_packager_reads_the_resolved_bundle) ... FAIL
+test_packager_writes_to_the_resolved_output_directory (__main__.BundlePathTest.test_packager_writes_to_the_resolved_output_directory) ... FAIL
+test_trust_writer_inspects_the_resolved_bundle (__main__.BundlePathTest.test_trust_writer_inspects_the_resolved_bundle) ... FAIL
+test_writer_and_packager_read_the_resolved_archive (__main__.BundlePathTest.test_writer_and_packager_read_the_resolved_archive) ... FAIL
+
+======================================================================
+FAIL: test_packager_reads_the_resolved_bundle (__main__.BundlePathTest.test_packager_reads_the_resolved_bundle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_bundle_input_alias.py", line 64, in test_packager_reads_the_resolved_bundle
+    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : --gl-sha mismatch: /tmp/gl-bundle-alias-lny7ot36/UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL sha256 6e3ce61c8d50282cea02453f1e823fbdfe321be150385d36546d01375fda49d3 != 7d597a2c7837dc8560fb598797500c4ba9da7b66f21cf939aea59cdac8777f64
+
+
+======================================================================
+FAIL: test_packager_writes_to_the_resolved_output_directory (__main__.BundlePathTest.test_packager_writes_to_the_resolved_output_directory)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_bundle_input_alias.py", line 92, in test_packager_writes_to_the_resolved_output_directory
+    self.assertTrue((self.physical / "package-output/uniq-vgpu-bundle.json").is_file())
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_trust_writer_inspects_the_resolved_bundle (__main__.BundlePathTest.test_trust_writer_inspects_the_resolved_bundle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_bundle_input_alias.py", line 53, in test_trust_writer_inspects_the_resolved_bundle
+    self.assertIn("a" * 40 + " gl\n", out.read_text())
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa gl\n' not found in '# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb gl\n'
+
+======================================================================
+FAIL: test_writer_and_packager_read_the_resolved_archive (__main__.BundlePathTest.test_writer_and_packager_read_the_resolved_archive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_bundle_input_alias.py", line 73, in test_writer_and_packager_read_the_resolved_archive
+    self.assertIn("a" * 40 + " gl\n", out.read_text())
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa gl\n' not found in '# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb gl\n'
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.325s
+
+FAILED (failures=4)
