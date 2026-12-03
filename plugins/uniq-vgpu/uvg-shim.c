@@ -404,8 +404,10 @@ static void shim_note_record(const uvg_record *rec)
 /* The orchestrator (FIX_CANDIDATE 2.5).  Runs inside the host's quiesce, with the guest's vCPUs stopped. */
 static int shim_core_reload(const char *spec, uint32_t flags)
 {
-    char path[PATH_MAX], opts[1024] = "", why[768] = "", why2[768] = "", hint[1024] = "";
+    char path[PATH_MAX], why[768] = "", why2[768] = "", hint[1024] = "";
     const char *comma = strchr(spec, ',');
+    /* probe() is synchronous: the caller's spec remains live throughout it. */
+    const char *opts = comma ? comma + 1 : "";
     ShimCore *old = sh.active, *nw = NULL;
     void *old_priv = sh.priv, *np = NULL;
     uint32_t tags[SHIM_MAX_TAGS];
@@ -417,9 +419,6 @@ static int shim_core_reload(const char *spec, uint32_t flags)
     int r;
 
     snprintf(path, sizeof(path), "%.*s", comma ? (int)(comma - spec) : (int)strlen(spec), spec);
-    if (comma) {
-        snprintf(opts, sizeof(opts), "%s", comma + 1);
-    }
     sh.last_core_error[0] = '\0';
     if (!path[0]) {
         shim_core_fail("reload core: names no core file");

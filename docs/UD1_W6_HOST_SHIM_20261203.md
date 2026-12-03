@@ -176,7 +176,8 @@ Tier-1 case ids in `shim_core_test.c`; tier 2 in `selftest.c` step 10h.
    monitor fd before the client's queued lines run. S5b.6-9; outcome table in 8.b.
 3. **Admitted library path.** Every libmlapi load (probe `qmu=`, hint, nested reload, rollback) admits one absolute path
    (`pvg_admit_path`: a relative spelling resolved against the working directory once, before the read); the image is
-   read from it, `QMU_INSTANCE` carries it, rollbacks load the kept image under it. S6f.1-4.
+   read from it, `QMU_INSTANCE` carries it, rollbacks load the kept image under it. An explicit `qmu=` option reaches
+   synchronous probe without truncation. S6f.1-4, S6f.8.
 4. **Rollback image before the cut.** `uvg_elf_handle_is_file(handle, fd)`: the mapping of this process that holds the
    object's own dynamic section (its link map's `l_ld`) has the image's device and inode; no pathname spelling takes part.
    It qualifies the base instance (`pvg_open_mapped_image`), every libmlapi copy and every core image. `export_state`
