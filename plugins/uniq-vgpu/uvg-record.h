@@ -6,8 +6,8 @@
  *   footer := u32 magic "UVGH" | u16 version (1) | u16 flags (0) | u32 body length | u32 crc32 (IEEE, of the body)
  *
  * All little-endian.  tag bit 31 (UVG_TAG_MUST_UNDERSTAND): a reader that does not know the tag must refuse the
- * record; an unknown tag without it is skipped (and logged).  A version, length or CRC mismatch is a refusal, never
- * silent.  The QMetal Session blob (DSGP v2 + QMXT) travels as one opaque tag.
+ * record; an unknown tag without it is skipped (and logged).  A version, length or CRC mismatch, nonzero footer flags
+ * or a nonzero padding byte is a refusal, never silent (the v1 framing, ruling 20261203T131554Z item 5).  The QMetal Session blob (DSGP v2 + QMXT) travels as one opaque tag.
  *
  * Payloads are field lists: each field a u64 (uvg_p_u64) or a length-prefixed byte string (uvg_p_bytes), in an order
  * fixed per tag; a later writer appends fields, a reader takes the fields it knows and ignores the rest.  A field the
@@ -59,7 +59,8 @@ typedef struct uvg_tag_view {
     const uint8_t *payload;
 } uvg_tag_view;
 
-/* Footer, version, CRC and entry framing of a whole container.  0 and the body length, or -EPROTO (why says what). */
+/* Footer (magic, version, flags 0, body length), CRC and entry framing (headers, padded lengths in 64 bits, zero
+ * padding) of a whole container.  0 and the body length, or -EPROTO (why says what). */
 int  uvg_r_check(const uint8_t *p, size_t len, size_t *body_len, char *why, size_t whylen);
 /* The next entry of a checked body at *off: 1 (got *t), 0 (end). */
 int  uvg_r_next(const uint8_t *body, size_t body_len, size_t *off, uvg_tag_view *t);

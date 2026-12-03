@@ -179,7 +179,7 @@ static unsigned live_regions(PvgState *s)
     unsigned n;
 
     pthread_mutex_lock(&s->mem.live_lock);
-    n = s->mem.live->len;
+    n = s->mem.nlive;
     pthread_mutex_unlock(&s->mem.live_lock);
     return n;
 }
@@ -279,7 +279,7 @@ static void test_remap_aliases(unsigned k)
 
     agfx_eeee_native_context_release(context);
     CHECK(agfx_eeee_native_context_retire(context));
-    g_ptr_array_free(s->mem.live, true);
+    free(s->mem.live);
     g_free(s->mem.tab);
     g_free(s);
 }
@@ -375,7 +375,7 @@ static void test_capture_tail(unsigned k, unsigned tail_pages)
     agfx_ordinary_physical_context_retire(context);
     pvg_memory_dma_unregister(s, ram_region_desc(-1));
     CHECK(count_fds(NULL) == fds0);
-    g_ptr_array_free(s->mem.live, true);
+    free(s->mem.live);
     g_free(s->mem.tab);
     g_free(s);
 }
@@ -459,7 +459,7 @@ static void test_capture_pieces(unsigned k)
 
     h.release_context(h.acquired_context);
     agfx_ordinary_physical_context_retire(context);
-    g_ptr_array_free(s->mem.live, true);
+    free(s->mem.live);
     g_free(s->mem.tab);
     g_free(s);
 }
@@ -602,7 +602,7 @@ static void test_task_va_lazy(void)
     }
     agfx_eeee_native_context_release(context);
     CHECK(agfx_eeee_native_context_retire(context));
-    g_ptr_array_free(s->mem.live, true);
+    free(s->mem.live);
     g_free(s->mem.tab);
     g_free(s);
 }
@@ -649,7 +649,7 @@ static void test_guest_ram_region(void)
     pvg_memory_dma_unregister(s, ram_region_desc(-1));
     CHECK(pvg_guest_ram_region(s, RAM_IOVA + page, &base, &length) == 0);
     CHECK(live_regions(s) == 0);
-    g_ptr_array_free(s->mem.live, true);
+    free(s->mem.live);
     g_free(s->mem.tab);
     g_free(s);
 }

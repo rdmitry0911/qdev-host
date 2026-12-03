@@ -189,16 +189,53 @@ static int shim_elf_prepare(const char *src, bool unique, char *out, size_t outs
     uvg_elf_info info;
 
     if (unique) {
-        snprintf(soname, sizeof(soname), "uvgc%06" PRIx64 ".so", __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED) & 0xffffff);
+        uint64_t id = __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED);
+
+        if (id > 0xffffff) {
+            /* the name has six hex digits: never a wrapped (and so reused) unique SONAME (r4 sweep, numeric bounds) */
+            snprintf(why, whylen, "core %.600s: the process has used every unique core SONAME (cold restart)", src);
+            return -EEXIST;
+        }
+        snprintf(soname, sizeof(soname), "uvgc%06" PRIx64 ".so", id);
     }
     return uvg_elf_private_copy(src, "uvgc", unique ? soname : NULL, true, out, outsz, fd, &info, why, whylen);
 }
 
-/* Load a core and check its ops; nothing of the running core is touched.  copy: a unique co-resident copy (every
- * reload); the boot core is loaded from its own file. */
-static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why, size_t whylen)
+/* Item 7 (ruling 20261203T131554Z): the one explicit path a load uses from snapshot to dlopen.  An absolute path as
+ * given; a relative one (a bare name included) resolved against the working directory here, once: the snapshot is read
+ * from it, the private image is written beside it and dlopen() gets the image's absolute path (a name without a slash
+ * would be searched in the library path instead). */
+static int shim_admit_path(const char *in, char *out, size_t outsz, char *why, size_t whylen)
 {
-    char uniq[PATH_MAX];
+    char cwd[PATH_MAX];
+    int n;
+
+    if (!in || !in[0]) {
+        snprintf(why, whylen, "no core file named");
+        return -EINVAL;
+    }
+    if (in[0] == '/') {
+        n = snprintf(out, outsz, "%s", in);
+    } else if (!getcwd(cwd, sizeof(cwd))) {
+        int e = errno;
+
+        snprintf(why, whylen, "core %.300s: the working directory cannot be resolved (%s)", in, strerror(e));
+        return -e;
+    } else {
+        n = snprintf(out, outsz, "%s/%s", strcmp(cwd, "/") ? cwd : "", in);
+    }
+    if (n < 0 || (size_t)n >= outsz) {
+        snprintf(why, whylen, "core path %.300s is too long", in);
+        return -ENAMETOOLONG;
+    }
+    return 0;
+}
+
+/* Load a core and check its ops; nothing of the running core is touched.  copy: a unique co-resident copy (every
+ * reload); the boot core keeps its DT_SONAME.  given: the path as the operator spelled it. */
+static int shim_load_core(const char *given, bool copy, ShimCore **out, char *why, size_t whylen)
+{
+    char uniq[PATH_MAX], path[PATH_MAX];
     int ifd = -1;
     bool same;
     uvg_core_v1_fn fn;
@@ -209,19 +246,23 @@ static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why
     struct { const char *name; const void *fn; } need[16];
     size_t nneed = 0;
 
+    r = shim_admit_path(given, path, sizeof(path), why, whylen);
+    if (r) {
+        return r;
+    }
     r = shim_elf_prepare(path, copy, uniq, sizeof(uniq), &ifd, why, whylen);
     if (r) {
         return r;
     }
     /* the checked image, never the donor path (boot included): a donor replaced meanwhile changes nothing */
     h = dlopen(uniq, RTLD_NOW | RTLD_LOCAL);
-    same = uvg_elf_same_file(uniq, ifd);
+    same = h && uvg_elf_handle_is_file(h, ifd);   /* the handle's own mapping is the checked image (item 4) */
     unlink(uniq);                 /* the mapping survives; loads do not accumulate files */
     close(ifd);
     if (!h) {
         const char *e = dlerror();
 
-        snprintf(why, whylen, "dlopen core %s: %s", path, e ? e : "(no dlerror)");
+        snprintf(why, whylen, "dlopen core %.600s: %s", path, e ? e : "(no dlerror)");
         return -ELIBACC;
     }
     if (!same) {
@@ -232,18 +273,18 @@ static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why
     fn = (uvg_core_v1_fn)dlsym(h, UVG_CORE_SYMBOL);
     ops = fn ? fn() : NULL;
     if (!ops) {
-        snprintf(why, whylen, "%s exports no %s (not a uniq-vgpu core)", path, UVG_CORE_SYMBOL);
+        snprintf(why, whylen, "%.600s exports no %s (not a uniq-vgpu core)", path, UVG_CORE_SYMBOL);
         r = -ENOEXEC;
         goto refuse;
     }
     if (ops->abi_major != UVG_CORE_ABI_MAJOR) {
-        snprintf(why, whylen, "core %s speaks core ABI major %u, this shim major %u", path, ops->abi_major,
+        snprintf(why, whylen, "core %.600s speaks core ABI major %u, this shim major %u", path, ops->abi_major,
                  UVG_CORE_ABI_MAJOR);
         r = -EPROTO;
         goto refuse;
     }
     if (ops->size < sizeof(uvg_core_ops)) {
-        snprintf(why, whylen, "core %s ops size %u below the v1 size %zu", path, ops->size, sizeof(uvg_core_ops));
+        snprintf(why, whylen, "core %.600s ops size %u below the v1 size %zu", path, ops->size, sizeof(uvg_core_ops));
         r = -EPROTO;
         goto refuse;
     }
@@ -254,13 +295,13 @@ static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why
 #undef NEED
     for (size_t i = 0; i < nneed; i++) {
         if (!need[i].fn) {
-            snprintf(why, whylen, "core %s lacks the mandatory op %s", path, need[i].name);
+            snprintf(why, whylen, "core %.600s lacks the mandatory op %s", path, need[i].name);
             r = -EPROTO;
             goto refuse;
         }
     }
     if (!ops->envelope || (sh.envelope[0] && strcmp(ops->envelope, sh.envelope))) {
-        snprintf(why, whylen, "core %s serves envelope %s, the device has %s (a guest-visible change: cold restart)",
+        snprintf(why, whylen, "core %.500s serves envelope %.60s, the device has %s (a guest-visible change: cold restart)",
                  path, ops->envelope ? ops->envelope : "(none)", sh.envelope);
         r = -EPROTO;
         goto refuse;
@@ -544,6 +585,8 @@ static int shim_core_reload(const char *spec, uint32_t flags)
 }
 
 /* ------------------------------------------------------------------------------------------------ qdp ops */
+/* Item 7: the default core is the one sibling of this shim's own file, uniq-vgpu-core.so beside it: NULL when that
+ * file's directory is unknown or no memory holds its path (setup then refuses; never another basename). */
 static char *shim_default_core(void)
 {
     Dl_info di;
@@ -557,7 +600,7 @@ static char *shim_default_core(void)
             path = NULL;
         }
     }
-    return path ? path : strdup(SHIM_CORE_FILE);
+    return path;
 }
 
 static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, void **priv)
@@ -617,8 +660,10 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         core = shim_default_core();
     }
     if (!core) {
-        /* never another core than the one asked for (or the default): no memory for its path is a refusal */
-        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] no memory for the core path\n");
+        /* never another core than the one asked for (or the default sibling): no memory for its path, or no known
+         * directory of this shim, is a refusal */
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] no memory for the core path (or no directory of the shim to find "
+                "%s in): setup refused\n", SHIM_CORE_FILE);
         free(sh.args);
         free(sh.edid);
         sh.args = NULL;
@@ -640,6 +685,11 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     free(core);
     snprintf(sh.envelope, sizeof(sh.envelope), "%s", m->ops->envelope);
     r = m->ops->create(&m->svc, NULL, &cpriv, why, sizeof(why));
+    if (r == 0 && !cpriv) {
+        /* uvg-core.h create: success is 0 AND a non-NULL *priv; the boot is held to it as a reload is */
+        snprintf(why, sizeof(why), "core %.600s returned success from create without a device", m->path);
+        r = -EPROTO;
+    }
     if (r) {
         /* qdev-host exits on a failed setup.  The core stays mapped (a failed creation may leave threads, as the
          * former plugin did); the shim forgets its state, so a host may call setup() again. */
