@@ -800,6 +800,15 @@ def _reconcile(cp, prefix: str, who: str) -> dict:
         raise QdevError(f"{who}: the reply was lost and its status cannot be read ({e}): the state is UNKNOWN; "
                         f"check qdevctl display-status before anything else")
 
+def _matches_attach(st: dict, spec: str, copy: bool, follow: bool, take_console: bool) -> bool:
+    expected = {"copy": str(int(copy)), "follow": str(int(follow)),
+                "take_console": str(int(take_console)), "legacy": "0"}
+    return st["attached"] and st["spec"] == spec and all(st.get(k) == v for k, v in expected.items())
+
+def _observed_attach(st: dict) -> str:
+    return (f"{st['spec']} (copy={st['copy']} follow={st['follow']} "
+            f"take_console={st['take_console']} legacy={st['legacy']})")
+
 def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id: str | None = None,
                  follow: bool | None = None, take_console: bool = False, persist: bool = True) -> list[str]:
     """Move the monitor VM A -> VM B: both ends qualified first (devices that take a monitor, A drives a canonical
@@ -853,10 +862,10 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
             back = display_attach(cp_a, spec, copy_a, follow_a, take_a, prefix=pa, gen=now["gen"])
         except KmsUnknown as e2:
             back_st = _reconcile(cp_a, pa, f"VM {src_vmid}")
-            if back_st["attached"] and back_st["spec"] == spec:
+            if _matches_attach(back_st, spec, copy_a, follow_a, take_a):
                 raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back (VM {src_vmid}'s reply was "
                                 f"lost, its status says attached)")
-            observed = (f"VM {src_vmid} now drives {back_st['spec']}" if back_st["attached"]
+            observed = (f"VM {src_vmid} now drives {_observed_attach(back_st)}" if back_st["attached"]
                         else f"VM {src_vmid} reports detached")
             raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid}: {e2}; {observed}; "
                             f"ownership of {spec} is UNKNOWN; check both device statuses before retrying "
@@ -871,11 +880,11 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
         out.append(f"VM {dst_vmid}: {r}")
     except KmsUnknown as e:
         now = _reconcile(cp_b, pb, f"VM {dst_vmid}")
-        if now["attached"] and now["spec"] == spec:
+        if _matches_attach(now, spec, copy_a, follow_b, take_b):
             out.append(f"VM {dst_vmid}: attach reply lost ({e}); its status says attached {spec} (gen {now['gen']})")
         elif now["attached"]:
-            raise QdevError(f"move {spec}: VM {dst_vmid}'s attach reply was lost and it drives {now['spec']}: the state "
-                            f"is UNKNOWN; VM {src_vmid} was detached")
+            raise QdevError(f"move {spec}: VM {dst_vmid}'s attach reply was lost and it drives {_observed_attach(now)}: "
+                            f"the state is UNKNOWN; VM {src_vmid} was detached")
         else:
             rollback(f"attach reply lost ({e}) and not attached")
     except QdevError as e:

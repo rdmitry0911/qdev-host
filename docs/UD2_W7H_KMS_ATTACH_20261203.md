@@ -339,6 +339,20 @@ ownership assertion was corrected: it returned 21/22 before and 22/22 after. App
 `evidence/runs/audit-ud2-w7h-r4-20261203/rollback-red/` and `rollback-green/` contain inputs and bounded logs. No
 real monitor or guest was exercised.
 
+### Auditor follow-up: compare options after a lost attach reply
+
+When a destination attach or source rollback reply is lost, the PVE move now requires the status's copy, follow,
+console-consent and strict-admission values to match the requested options as well as the output. A differing
+attachment is reported with its observed options as an unknown outcome, and the move does not update persistence.
+Matching status still does not establish process or operation identity; that remains a separate hold.
+
+A compiled native test drives the production move with scoped status/control/config doubles. Identical tests returned
+1 pass / 5 fail on `a1093ad` and 6/6 after repair, including each differing destination option and a differing
+rollback option. Test and driver SHA-256 values were `ea0fb22c12fc73d65361527c040c0ae3524c587666c3958da5786b9d71faa98f`
+and `7a5098168194f32e926f300f9019ca6231330e14915102a5bcdf363ecba1d70f`. The rollback-report test passed 3/3 and the
+PVE display suite 23/23. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/options-red/` and `options-green/`
+contain inputs and bounded logs. No real DRM or guest was exercised.
+
 ### Auditor follow-up: persistence failure context
 
 After a live move, a failed destination save or source clear now reports the failed operation and unconfirmed saved

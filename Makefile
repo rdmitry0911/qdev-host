@@ -207,6 +207,13 @@ tools/pve-detach-identity-test: tools/pve-detach-identity-test.c tests/pve/detac
 pve-detach-identity-test: tools/pve-detach-identity-test
 	tools/pve-detach-identity-test
 
+# Native assertions for options in lost-reply reconciliation.
+tools/pve-reconcile-options-test: tools/pve-reconcile-options-test.c tests/pve/reconcile_options_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-reconcile-options-test
+pve-reconcile-options-test: tools/pve-reconcile-options-test
+	tools/pve-reconcile-options-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so
