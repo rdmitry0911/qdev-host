@@ -3,130 +3,351 @@
 """uniq-vgpu-gl-trust: write the host GL trust file the uniq-vgpu Session serves to the guest as UQTL.
 
 UD1-W1 CH-1 / CH-f (apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-CHANNEL.md section 4 CH-1 "Host"; USER
-"Список от хоста": the trust list comes from the host). The QMetal Session reads the file named by the plugin argument
-gl_trust=<path> at Session creation (a reload refreshes it) and serves its rows in the UQTL sub-block (BAR0
-0x2400..0x24FF); the guest kext publishes them and PVGPluginFix admits a row's cdhash only inside the install family
-the row names (paths are never served).
+"Список от хоста": the trust list comes from the host). The QMetal Session reads the file named by the environment
+variable QMU_GL_TRUST at Session creation (a reload re-reads it) and serves its rows in the UQTL sub-block (BAR0
+0x2400..0x24FF); the guest kext publishes them and PVGPluginFix admits a row's cdhash only inside the install family the
+row names (paths are never served). A qdev-host device argument for the path is not part of this tool's transport (the
+uniq-vgpu core binding is the UD1-W6 / QH-03 hold); the unit environment sets QMU_GL_TRUST.
 
-  uniq-vgpu-gl-trust OUT --gl UniqVGPUGL.bundle[.tar] [--gl ...] [--avd UVGAVD.bundle[.tar] ...] [--keep OLD]
+  uniq-vgpu-gl-trust OUT --gl UniqVGPUGL.bundle[.tar] [--gl ...] [--avd UVGAVD.bundle[.tar] ...] [--keep OLD ...]
+  uniq-vgpu-gl-trust FILE --check          the Session's verdict on FILE (exit 1 when it would serve nothing)
 
-Each --gl/--avd is a reviewed bundle (a directory or a tar of one, as shipped by uniq-vgpu-mkbundle); its executable's
-cdhash is computed with gpugate/gen-allow.sh's method: ipsw `macho info --sig` CDHash, first 40 hex (the kernel
-csb_cdhash, 20 bytes). Hashes are never typed by hand: --keep carries the rows of an earlier file this tool wrote (the
-live update N -> {N, N+1} -> {N+1}: write {N, N+1} with --keep, reload + doorbell, install N+1, then rewrite with N+1
-alone). At most 8 rows (UQTL capacity); the same cdhash in two families is one row with both tokens.
+Each --gl/--avd is a reviewed bundle (a directory or a tar of one, as shipped by uniq-vgpu-mkbundle). Its executable is
+the archive's ONE regular member <Name>.bundle/Contents/MacOS/<Name> (the archive holds only regular files and
+directories under <Name>.bundle/, no duplicate normalized names), a thin 64-bit Mach-O for x86_64 or arm64. Its cdhash
+is gpugate/gen-allow.sh's value: ipsw `macho info --sig` must exit 0 and print exactly one CDHash, whose first 40 hex
+are the kernel csb_cdhash. Hashes are never typed by hand: --keep carries the rows of an earlier trust file (the live
+update N -> {N, N+1} -> {N+1}: write {N, N+1} with --keep, reload + doorbell, install N+1, then rewrite with N+1 alone).
 
-File format (one row per line, sorted, '#' comments): <40 lowercase hex> <family>[,<family>]   family = gl | avd
+Grammar (one for the Session, --check, --keep and uniq-vgpu-mkbundle --gl-trust; the QMetal parse_trust_text and
+load_trust_file contract): a regular file of at most 65536 bytes; lines end at LF; '#' starts a comment; TAB, CR and ','
+are separators like SPACE (no other byte is); the first token is a cdhash of exactly 40 hex digits (either case), each
+further token is the family `gl` or `avd` (lower case), none = gl; a repeated cdhash ORs its families into its first
+row; at most 8 distinct cdhashes. Written form (canonical, a subset): a header comment, then sorted rows
+`<40 lowercase hex> <family>[,<family>]`. The written bytes are re-read with the same grammar before publication.
+
+Publication: OUT is replaced by rename(2) from a uniquely named file in OUT's directory, under an exclusive lock
+(.<OUT>.lock beside it) held from reading the --keep files to the rename, so concurrent writers of one OUT serialize
+read -> merge -> publish; a reader sees the old or the new complete file; a failed update leaves OUT as it was.
 """
-import argparse, os, re, shutil, subprocess, sys, tarfile, tempfile
+import argparse, errno, fcntl, os, posixpath, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile
 
 MAX_ROWS = 8                      # AVGL_HP_TL_MAX_ENTRIES
-FAMILIES = {"gl": ("UniqVGPUGL", 1), "avd": ("UVGAVD", 2)}   # name, UQTL flag bit (AVGL_HP_TL_FAMILY_*)
-HEX40 = re.compile(r"^[0-9a-f]{40}$")
+MAX_BYTES = 64 * 1024             # qmu::host_channel::kTrustFileMaxBytes
+FAMILY_GL, FAMILY_AVD = 1, 2      # AVGL_HP_TL_FAMILY_GL / _AVD (UQTL flag bits)
+FAMILIES = {"gl": ("UniqVGPUGL", FAMILY_GL), "avd": ("UVGAVD", FAMILY_AVD)}   # token -> (bundle name, flag bit)
+TOKENS = {b"gl": FAMILY_GL, b"avd": FAMILY_AVD}
 HEADER = "# uniq-vgpu GL trust file (UQTL rows): <cdhash 40 hex> <families>; written by uniq-vgpu-gl-trust\n"
+MACHO_CPUS = {0x01000007: "x86_64", 0x0100000c: "arm64"}   # thin MH_MAGIC_64 executables the identity is qualified for
+IPSW_CDHASH = re.compile(r"CDHash:\s*([0-9a-fA-F]+)")
+
+
+class TrustError(Exception):
+    """a refusal: the message names the input and the first problem"""
+
+
+# ------------------------------------------------------------------ the grammar (QMetal parse_trust_text, byte exact)
+def parse_trust_bytes(data):
+    """[(cdhash40 lowercase, flags)] in first-occurrence order, exactly as qmu::host_channel::parse_trust_text admits
+    them; raises TrustError('line N: why') where it would refuse."""
+    if len(data) > MAX_BYTES:
+        raise TrustError("line 0: file larger than 64 KiB")
+    rows, index = [], {}
+    sep = bytes.maketrans(b"\t\r,", b"   ")
+    for n, line in enumerate(data.split(b"\n"), 1):
+        line = line.split(b"#", 1)[0].translate(sep)
+        tok = [t for t in line.split(b" ") if t]
+        if not tok:
+            continue
+        if len(tok[0]) != 40:
+            raise TrustError(f"line {n}: cdhash must be exactly 40 hex digits (got {len(tok[0])})")
+        if any(c not in b"0123456789abcdefABCDEF" for c in tok[0]):
+            raise TrustError(f"line {n}: cdhash is not hexadecimal")
+        flags = 0
+        for t in tok[1:]:
+            if t not in TOKENS:
+                raise TrustError(f"line {n}: unknown family {t.decode('latin-1')!r} (gl, avd)")
+            flags |= TOKENS[t]
+        cd = tok[0].decode("ascii").lower()
+        if cd in index:
+            rows[index[cd]][1] |= flags or FAMILY_GL
+            continue
+        if len(rows) >= MAX_ROWS:
+            raise TrustError(f"line {n}: more than {MAX_ROWS} cdhashes")
+        index[cd] = len(rows)
+        rows.append([cd, flags or FAMILY_GL])
+    return [(cd, f) for cd, f in rows]
+
+
+def read_trust_file(path):
+    """the bytes the Session's load_trust_file would parse: a regular file (after following links) of at most 64 KiB,
+    opened non-blocking; anything else raises TrustError"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError as e:
+        raise TrustError(f"cannot open {path}: {e.strerror}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TrustError(f"{path} is not a regular file: not read")
+        if st.st_size > MAX_BYTES:
+            raise TrustError(f"{path} is larger than 64 KiB")
+        data = b""
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_BYTES:
+                raise TrustError(f"{path} grew past 64 KiB while read")
+        return data
+    finally:
+        os.close(fd)
+
+
+def load_trust_file(path):
+    """read_trust_file + parse_trust_bytes; TrustError names the file"""
+    data = read_trust_file(path)
+    try:
+        return parse_trust_bytes(data)
+    except TrustError as e:
+        raise TrustError(f"{path}: {e}")
+
+
+def family_tokens(flags):
+    return ",".join(t for t in sorted(FAMILIES) if flags & FAMILIES[t][1])
+
+
+def gl_cdhashes(rows):
+    """the GL-family rows' cdhashes, in row order (the projection the GL bundle gate and the packager use)"""
+    return [cd for cd, f in rows if f & FAMILY_GL]
+
+
+def render(rows):
+    """canonical text for {cdhash: flags}; re-read with the grammar before it is returned"""
+    if len(rows) > MAX_ROWS:
+        raise TrustError(f"{len(rows)} rows > {MAX_ROWS} (UQTL capacity); drop old builds first")
+    text = HEADER + "".join(f"{cd} {family_tokens(f)}\n" for cd, f in sorted(rows.items()))
+    data = text.encode("ascii")
+    if dict(parse_trust_bytes(data)) != rows:          # also enforces the 64 KiB limit on the published bytes
+        raise TrustError("internal: the rendered file does not re-read as the same rows")
+    return data
+
+
+# ------------------------------------------------------------------ executable identity
+def check_macho(data, what):
+    """a thin little-endian 64-bit Mach-O executable for a supported CPU, else TrustError"""
+    if len(data) < 32:
+        raise TrustError(f"{what}: too short for a Mach-O header")
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if struct.unpack_from(">I", data, 0)[0] in (0xcafebabe, 0xcafebabf):
+        raise TrustError(f"{what}: a fat/universal Mach-O; only a thin executable has one qualified cdhash")
+    if magic != 0xfeedfacf:
+        raise TrustError(f"{what}: not a thin 64-bit little-endian Mach-O (magic {magic:08x})")
+    cpu, _sub, ftype = struct.unpack_from("<III", data, 4)
+    if cpu not in MACHO_CPUS:
+        raise TrustError(f"{what}: Mach-O cputype {cpu:08x} is not a supported executable CPU (x86_64, arm64)")
+    if ftype != 0x8 and ftype != 0x6 and ftype != 0x2:   # MH_BUNDLE, MH_DYLIB, MH_EXECUTE
+        raise TrustError(f"{what}: Mach-O filetype {ftype} is not an executable image")
 
 
 def ipsw_path():
     return os.environ.get("IPSW") or shutil.which("ipsw") or "/home/dima/bin/ipsw"
 
 
-def cdhash_of_exe(exe):
-    """First 40 hex of ipsw's CDHash for a thin Mach-O executable (gen-allow.sh method)."""
+def cdhash_of_exe(exe, ipsw=None):
+    """the qualified csb_cdhash of a thin Mach-O executable file: the Mach-O check, then ipsw `macho info --sig` must
+    exit 0 and print exactly one CDHash of >= 40 hex (gen-allow.sh's method under its pipefail); first 40 hex"""
+    with open(exe, "rb") as f:
+        check_macho(f.read(64), exe)
+    tool = ipsw or ipsw_path()
     try:
-        out = subprocess.run([ipsw_path(), "macho", "info", "--sig", exe], capture_output=True, text=True,
-                             timeout=120).stdout
+        p = subprocess.run([tool, "macho", "info", "--sig", exe], capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
-        sys.exit(f"uniq-vgpu-gl-trust: ipsw failed on {exe}: {e}")
-    m = re.search(r"CDHash:\s*([0-9a-f]{40,})", out)
-    if not m:
-        sys.exit(f"uniq-vgpu-gl-trust: no CDHash from ipsw for {exe} (unsigned or not a thin Mach-O?)")
-    return m.group(1)[:40]
+        raise TrustError(f"ipsw macho info --sig {exe}: {e}")
+    if p.returncode != 0:
+        raise TrustError(f"ipsw macho info --sig {exe} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
+    found = IPSW_CDHASH.findall(p.stdout)
+    if len(found) != 1:
+        raise TrustError(f"ipsw printed {len(found)} CDHash lines for {exe} (exactly one is an unambiguous identity; "
+                         "unsigned or multi-directory signature?)")
+    full = found[0]
+    if len(full) < 40 or full != full.lower():
+        raise TrustError(f"ipsw CDHash {full!r} for {exe} is not >= 40 lower-case hex")
+    return full[:40]
 
 
-def cdhash_of_bundle(src, family):
+def _norm(name):
+    """a tar member name as an extractor places it: './' and '//' folded; None when absolute or escaping"""
+    if name.startswith("/"):
+        return None
+    n = posixpath.normpath(name)
+    if n == ".." or n.startswith("../"):
+        return None
+    return "" if n == "." else n
+
+
+def archive_executable(tar_path, name):
+    """(exe bytes) of the ONE executable member of a <name>.bundle tar: every member a regular file or directory under
+    <name>.bundle/, no absolute or '..' names, no two members at one normalized path, exactly one regular member at
+    <name>.bundle/Contents/MacOS/<name>.  TrustError otherwise."""
+    want = f"{name}.bundle/Contents/MacOS/{name}"
+    try:
+        with tarfile.open(tar_path) as t:
+            seen, exe = {}, None
+            for m in t.getmembers():
+                n = _norm(m.name)
+                if n is None:
+                    raise TrustError(f"{tar_path}: member {m.name!r} is absolute or escapes the extraction directory")
+                if n == "":
+                    if not m.isdir():
+                        raise TrustError(f"{tar_path}: member {m.name!r} is not a directory")
+                    continue
+                if n != f"{name}.bundle" and not n.startswith(f"{name}.bundle/"):
+                    raise TrustError(f"{tar_path}: member {m.name!r} is outside {name}.bundle/")
+                if not (m.isreg() or m.isdir()):
+                    raise TrustError(f"{tar_path}: member {m.name!r} is not a regular file or directory "
+                                     "(links and special files are not part of a supported bundle archive)")
+                if n in seen:
+                    raise TrustError(f"{tar_path}: members {seen[n]!r} and {m.name!r} name the same path {n} "
+                                     "(the extracted bytes would depend on the extractor)")
+                seen[n] = m.name
+                if n == want:
+                    if not m.isreg():
+                        raise TrustError(f"{tar_path}: {want} is not a regular file")
+                    exe = m
+            if exe is None:
+                raise TrustError(f"{tar_path}: no {want}")
+            return t.extractfile(exe).read()
+    except tarfile.TarError as e:
+        raise TrustError(f"{tar_path}: not a readable tar: {e}")
+
+
+def directory_executable(src, name):
+    """(exe path) of a <name>.bundle directory: no symbolic link anywhere in it, a regular Contents/MacOS/<name>"""
+    if os.path.basename(src.rstrip("/")) != f"{name}.bundle":
+        raise TrustError(f"{src}: not a {name}.bundle directory")
+    for root, dirs, files in os.walk(src):
+        for e in dirs + files:
+            p = os.path.join(root, e)
+            if os.path.islink(p):
+                raise TrustError(f"{p} is a symbolic link (not part of a supported bundle)")
+    exe = os.path.join(src, "Contents", "MacOS", name)
+    if not os.path.isfile(exe) or os.path.islink(exe):
+        raise TrustError(f"{src}: no regular Contents/MacOS/{name}")
+    return exe
+
+
+def cdhash_of_bundle(src, family, ipsw=None):
+    """the qualified cdhash of a reviewed bundle (directory or tar) of FAMILY"""
     name = FAMILIES[family][0]
-    member = f"{name}.bundle/Contents/MacOS/{name}"
     src = os.path.abspath(src)
     if os.path.isdir(src):
-        if os.path.basename(src.rstrip("/")) != f"{name}.bundle":
-            sys.exit(f"uniq-vgpu-gl-trust: --{family} must be a {name}.bundle directory or tar: {src}")
-        exe = os.path.join(src, "Contents", "MacOS", name)
-        if not os.path.isfile(exe):
-            sys.exit(f"uniq-vgpu-gl-trust: no {member} in {src}")
-        return cdhash_of_exe(exe)
-    tmp = tempfile.mkdtemp(prefix="uniq-vgpu-gl-trust-")
+        return cdhash_of_exe(directory_executable(src, name), ipsw)
+    data = archive_executable(src, name)
+    with tempfile.TemporaryDirectory(prefix="uniq-vgpu-gl-trust-") as td:
+        exe = os.path.join(td, name)
+        with open(exe, "wb") as f:
+            f.write(data)
+        return cdhash_of_exe(exe, ipsw)
+
+
+# ------------------------------------------------------------------ publication
+def publish(out, compute):
+    """lock OUT, compute(predecessor reads happen inside) -> bytes, write a unique same-directory file, fsync, rename
+    over OUT, fsync the directory.  OUT is unchanged on any failure."""
+    d = os.path.dirname(os.path.abspath(out))
+    lock = os.path.join(d, "." + os.path.basename(out) + ".lock")
     try:
-        with tarfile.open(src) as t:
-            m = next((m for m in t.getmembers() if m.name in (member, "./" + member)), None)
-            if m is None or not m.isfile():
-                sys.exit(f"uniq-vgpu-gl-trust: tar has no {member}: {src}")
-            exe = os.path.join(tmp, name)
-            with open(exe, "wb") as f:
-                f.write(t.extractfile(m).read())
-        return cdhash_of_exe(exe)
-    except tarfile.TarError as e:
-        sys.exit(f"uniq-vgpu-gl-trust: --{family} is neither a {name}.bundle dir nor a readable tar: {src}: {e}")
+        lfd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o644)
+    except OSError as e:
+        raise TrustError(f"cannot open the publication lock {lock}: {e.strerror}")
+    tmp = None
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        data = compute()
+        try:
+            fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(out) + ".", suffix=".new", dir=d)
+        except OSError as e:
+            raise TrustError(f"cannot create a publish file in {d}: {e.strerror}")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            os.fsync(f.fileno())
+        os.replace(tmp, out)
+        tmp = None
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        raise TrustError(f"publishing {out}: {e}")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def parse_rows(text, origin):
-    """{cdhash: set(families)} from a trust file; refuses anything the Session would refuse."""
-    rows = {}
-    for n, line in enumerate(text.splitlines(), 1):
-        line = line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) > 2 or not HEX40.match(parts[0]):
-            sys.exit(f"uniq-vgpu-gl-trust: {origin}:{n}: not '<40 lowercase hex> [families]': {line!r}")
-        fams = set(parts[1].split(",")) if len(parts) == 2 else {"gl"}
-        if not fams <= set(FAMILIES):
-            sys.exit(f"uniq-vgpu-gl-trust: {origin}:{n}: unknown family in {parts[1]!r}")
-        rows.setdefault(parts[0], set()).update(fams)
-    return rows
-
-
-def render(rows):
-    if len(rows) > MAX_ROWS:
-        sys.exit(f"uniq-vgpu-gl-trust: {len(rows)} rows > {MAX_ROWS} (UQTL capacity); drop old builds first")
-    body = "".join(f"{cd} {','.join(sorted(f))}\n" for cd, f in sorted(rows.items()))
-    return HEADER + body
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        os.close(lfd)              # releases the lock
 
 
 def main():
     ap = argparse.ArgumentParser(prog="uniq-vgpu-gl-trust", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("out", help="trust file to write ('-' = stdout)")
+    ap.add_argument("out", help="trust file to write ('-' = stdout), or to check with --check")
     ap.add_argument("--gl", action="append", default=[], help="a UniqVGPUGL.bundle dir or tar (repeatable)")
     ap.add_argument("--avd", action="append", default=[], help="a UVGAVD.bundle dir or tar (repeatable)")
     ap.add_argument("--keep", action="append", default=[], help="an earlier trust file whose rows are kept")
-    ap.add_argument("--check", action="store_true", help="only validate OUT (exit 1 if the Session would refuse it)")
+    ap.add_argument("--check", action="store_true",
+                    help="print the rows the Session would serve from OUT; exit 1 when it would serve nothing")
     a = ap.parse_args()
-    if a.check:
-        rows = parse_rows(open(a.out).read(), a.out)
-        render(rows)
-        print(f"uniq-vgpu-gl-trust: {a.out}: {len(rows)} row(s) OK")
-        return
-    if not (a.gl or a.avd or a.keep):
-        ap.error("nothing to write: give --gl, --avd or --keep")
-    rows = {}
-    for k in a.keep:
-        for cd, f in parse_rows(open(k).read(), k).items():
-            rows.setdefault(cd, set()).update(f)
-    for fam, srcs in (("gl", a.gl), ("avd", a.avd)):
-        for s in srcs:
-            rows.setdefault(cdhash_of_bundle(s, fam), set()).add(fam)
-    text = render(rows)
-    if a.out == "-":
-        sys.stdout.write(text)
-    else:
-        tmp = a.out + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(text)
-        os.replace(tmp, a.out)
-        print(f"uniq-vgpu-gl-trust: wrote {a.out}: {len(rows)} row(s)")
+    try:
+        if a.check:
+            if a.gl or a.avd or a.keep:
+                ap.error("--check takes no --gl/--avd/--keep")
+            rows = load_trust_file(a.out)
+            for cd, f in rows:
+                print(f"row {cd} {family_tokens(f)}")
+            print(f"uniq-vgpu-gl-trust: {a.out}: {len(rows)} row(s) OK")
+            return 0
+        if not (a.gl or a.avd or a.keep):
+            ap.error("nothing to write: give --gl, --avd or --keep")
+        built = {}
+        for fam, srcs in (("gl", a.gl), ("avd", a.avd)):
+            for s in srcs:
+                cd = cdhash_of_bundle(s, fam)
+                built[cd] = built.get(cd, 0) | FAMILIES[fam][1]
+
+        def compute():   # runs under OUT's lock: the --keep predecessors are read here
+            rows = {}
+            for k in a.keep:
+                for cd, f in load_trust_file(k):
+                    rows[cd] = rows.get(cd, 0) | f
+            for cd, f in built.items():
+                rows[cd] = rows.get(cd, 0) | f
+            return render(rows), len(rows)
+
+        if a.out == "-":
+            data, n = compute()
+            sys.stdout.write(data.decode("ascii"))
+            return 0
+        result = {}
+
+        def compute_bytes():
+            data, result["n"] = compute()
+            return data
+        publish(a.out, compute_bytes)
+        print(f"uniq-vgpu-gl-trust: wrote {a.out}: {result['n']} row(s)")
+        return 0
+    except TrustError as e:
+        print(f"uniq-vgpu-gl-trust: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
