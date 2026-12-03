@@ -1,0 +1,15 @@
+c29ea098dcc349d10f5ba0fb34fa5e0a30dd50e06fc51cb3bf5f434e534ec77c  /srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/hzbp-fwdcap-20261127/bundle/UniqVGPUGL.bundle.tar
+8c5ce2d182c77d2e89e2700eba70b542c5d756137545b5b4efc395a747aecb24  /srv/project/_audit_evidence_ud1_gl_pair_20261203T2210Z/reviewed-executable
+4023c0b75f6dfa6d87cbfbe7bb4da55a1cd53507d974a5981e76cc9f2408a00c  /home/dima/bin/ipsw
+Version: 3.1.668, BuildCommit: 30a28a3623bfc2ad9ba641b008a3d38db19241ac
+Code Directory (2224 bytes)
+	Version:     ExecSeg
+	Flags:       0x2 (adhoc)
+	CodeLimit:   0x3e7b0
+	Identifier:  dev.uniqvgpu.UniqVGPUGL (@0x58)
+	CDHash:      8f1864f5bba88c957318c72577d36013c8aadfb26d641d74d25b003d652562da (computed)
+	# of hashes: 63 code (4096 pages) + 3 special
+	Hashes @208 size: 32 Type: Sha256
+Requirement Set (12 bytes) with 1 requirement
+	0: RequirementType(0) (@0, 12 bytes): empty requirement set
+
