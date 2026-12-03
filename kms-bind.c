@@ -2,13 +2,18 @@
  * kms-bind: a monitor bound to and unbound from a running device at runtime (UD-2 D1; FIX_CANDIDATE UD2-DISP
  * section 3, UD-1 design 2.7 K-core).  See kms-bind.h for the contract.
  *
- * attach SPEC: sysfs probe (connector present and connected; no fbcon console on the card unless take-console) ->
- *   kms_open_ex (open, SetMaster - EBUSY while another master holds the card -, a CRTC that lights no other
- *   connector) -> the sink joins the feed -> the current scanout and cursor are replayed -> the 1 s connector poll ->
- *   the provider event -> follow (ui_info of the preferred size).
- * detach: the poll stops, the sink leaves the feed (no frame, cursor or flip reaches it afterwards), kms_close
- *   (cursor plane cleared, CRTC restored, imports and buffers released, DropMaster, close), the provider event.
- *   The device and the guest are untouched; the guest keeps its current size (S3, recommended default).
+ * attach SPEC: the card probe (the path is a DRM character device; its card name comes from sysfs for that device
+ *   number, not from the path) -> connector present and connected -> no fbcon console on that card, where a state
+ *   that cannot be read counts as a console, unless take-console -> kms_open_ex (open, the opened file is the probed
+ *   device, SetMaster - EBUSY while another master holds the card -, a CRTC from a qualified inventory that lights no
+ *   other connector, the original route kept) -> the sink joins the feed -> the current scanout is replayed and must
+ *   set up, else everything is undone and the attach refused -> the cursor -> the 1 s connector poll -> the provider
+ *   event -> follow (ui_info of the preferred progressive mode with its refresh; the monitor owns the guest size only
+ *   once the device accepted it).
+ * detach: the poll stops, the sink leaves the feed (no frame, cursor or flip reaches it afterwards), kms_close_ex
+ *   (cursor plane cleared, the original route and DPMS restored, imports and buffers released, DropMaster, close), the
+ *   provider event.  A restore step the kernel refuses makes it "detached-degraded" (released, named).  The device
+ *   and the guest are untouched; the guest keeps its current size (S3, recommended default).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -17,11 +22,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <linux/fb.h>
 #include <glib.h>
 #include <xf86drmMode.h>
@@ -29,19 +37,32 @@
 
 #define BLOG(...) do { fprintf(stderr, "kms: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 #define CON_MAX 63                  /* MAX_NR_CONSOLES: FBIOGET_CON2FBMAP takes consoles 1..63 */
+#define DRM_CHAR_MAJOR 226          /* include/uapi/drm/drm.h DRM_MAJOR */
+#define FB_MAX_SCAN 8               /* fbdev nodes of one card considered (more: the console state is unknown) */
 
 struct kmsb {
     kmsb_feed feed;
     char sysroot[256];
     kms_t *k;
-    char spec[96], card[32], conn[32];
+    char spec[KMSB_SPEC_MAX], card[32], conn[32];
     kmsb_attach_opts opts;
-    bool follow_active;             /* follow asked and the device has ui_info: the monitor owns the guest size */
+    bool follow_active;             /* follow accepted by the device: the monitor owns the guest size */
+    bool refresh_failed;            /* the last status change could not be re-read (logged once, retried) */
     guint poll_id;
-    char status[32];                /* the connector's last sysfs status */
+    char status[32];                /* the connector's last published sysfs status */
     uint64_t generation, attaches, detaches;
     kmsb_monitor_info mon;          /* the last provider snapshot */
 };
+
+/* bounded append: *w never passes n - 1, whatever vsnprintf would have written */
+static void app(char *buf, size_t n, size_t *w, const char *fmt, ...)
+{
+    if (!n || *w >= n - 1) return;
+    va_list ap; va_start(ap, fmt);
+    int r = vsnprintf(buf + *w, n - *w, fmt, ap);
+    va_end(ap);
+    if (r > 0) *w = MIN(*w + (size_t)r, n - 1);
+}
 
 /* ---------------------------------------------------------------- sysfs */
 static bool read_line(const kmsb_t *b, const char *rel, char *buf, size_t n)
@@ -62,38 +83,88 @@ static bool connector_status(const kmsb_t *b, const char *card, const char *conn
     return read_line(b, rel, out, n);
 }
 
-/* Is an fbcon console on this card?  1 yes (why says which), 0 no, never "unknown": a map that cannot be read
- * counts as yes (the console must not be disturbed).  The card's fbdev emulation registers
- * /sys/class/drm/CARD/device/graphics/fbN; fbcon draws only when a frame-buffer vtconsole is bound; which fb each
- * console uses is fbcon's con2fb map (FBIOGET_CON2FBMAP, consoles 1..63). */
+/* The card behind a path: a DRM character device (major 226) whose sysfs entry /sys/dev/char/MAJ:MIN names a
+ * primary node cardN.  The name comes from the device number, so a path that names another card cannot select the
+ * console/connector checks of a different device; kms_open_ex then requires the opened file to be that rdev. */
+static int probe_card(const kmsb_t *b, const char *path, char *card, size_t cn, uint64_t *rdev, char *why, size_t n)
+{
+    struct stat st;
+    if (stat(path, &st) < 0) { int e = errno; snprintf(why, n, "%s: %s", path, strerror(e)); return -e; }
+    if (!S_ISCHR(st.st_mode) || major(st.st_rdev) != DRM_CHAR_MAJOR) {
+        snprintf(why, n, "%s is not a DRM device", path);
+        return -ENODEV;
+    }
+    g_autofree char *lnk = g_strdup_printf("%s/sys/dev/char/%u:%u", b->sysroot, major(st.st_rdev), minor(st.st_rdev));
+    char target[512];
+    ssize_t l = readlink(lnk, target, sizeof(target) - 1);
+    if (l <= 0) {
+        int e = l < 0 ? errno : EIO;
+        snprintf(why, n, "%s (%u:%u): its sysfs entry cannot be read (%s): which card it is is unknown", path,
+                 major(st.st_rdev), minor(st.st_rdev), strerror(e));
+        return -ENODEV;
+    }
+    target[l] = 0;
+    const char *base = strrchr(target, '/') ? strrchr(target, '/') + 1 : target;
+    unsigned num; char tail;
+    if (sscanf(base, "card%u%c", &num, &tail) != 1 || strlen(base) >= cn) {
+        snprintf(why, n, "%s (%u:%u) is %.40s, not a primary card node", path, major(st.st_rdev), minor(st.st_rdev), base);
+        return -ENODEV;
+    }
+    snprintf(card, cn, "%s", base);
+    *rdev = (uint64_t)st.st_rdev;
+    return 0;
+}
+
+/* Is an fbcon console on this card?  1 yes, 0 no, -1 unknown (why says which for 1 and -1); the caller refuses on
+ * both 1 and -1 (the console must not be disturbed).  The card's fbdev emulation registers
+ * /sys/class/drm/CARD/device/graphics/fbN (no graphics directory under a readable device directory: no fbdev); fbcon
+ * draws only when a frame-buffer vtconsole is bound (/sys/class/vtconsole/vtconN/{name,bind}, every entry readable);
+ * which fb each console uses is fbcon's con2fb map (FBIOGET_CON2FBMAP, consoles 1..63). */
 static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t n)
 {
-    g_autofree char *gdir = g_strdup_printf("%s/sys/class/drm/%s/device/graphics", b->sysroot, card);
-    int fbs[8], nfb = 0;
+    g_autofree char *ddir = g_strdup_printf("%s/sys/class/drm/%s/device", b->sysroot, card);
+    g_autofree char *gdir = g_strdup_printf("%s/graphics", ddir);
+    int fbs[FB_MAX_SCAN], nfb = 0;
     DIR *d = opendir(gdir);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) && nfb < 8) {
-            int idx; char tail;
-            if (sscanf(e->d_name, "fb%d%c", &idx, &tail) == 1) fbs[nfb++] = idx;
-        }
-        closedir(d);
+    if (!d) {
+        int e = errno;
+        struct stat st;
+        if (e == ENOENT && stat(ddir, &st) == 0 && S_ISDIR(st.st_mode)) return 0;   /* no fbdev on this card */
+        snprintf(why, n, "the fbdev nodes of %s cannot be listed (%s)", card, strerror(e));
+        return -1;
     }
+    struct dirent *e;
+    bool over = false;
+    while ((e = readdir(d))) {
+        int idx; char tail;
+        if (sscanf(e->d_name, "fb%d%c", &idx, &tail) != 1) continue;
+        if (nfb == FB_MAX_SCAN) { over = true; break; }
+        fbs[nfb++] = idx;
+    }
+    closedir(d);
+    if (over) { snprintf(why, n, "%s has more than %d fbdev nodes", card, FB_MAX_SCAN); return -1; }
     if (!nfb) return 0;                                       /* no fbdev on this card: no console can be on it */
     bool bound = false;
     g_autofree char *vdir = g_strdup_printf("%s/sys/class/vtconsole", b->sysroot);
     d = opendir(vdir);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) && !bound) {
-            if (strncmp(e->d_name, "vtcon", 5)) continue;
-            char name[128] = "", bind[8] = "";
-            g_autofree char *rn = g_strdup_printf("/sys/class/vtconsole/%s/name", e->d_name);
-            g_autofree char *rb = g_strdup_printf("/sys/class/vtconsole/%s/bind", e->d_name);
-            if (read_line(b, rn, name, sizeof(name)) && read_line(b, rb, bind, sizeof(bind)))
-                bound = strstr(name, "frame buffer") && !strcmp(bind, "1");
+    if (!d) { snprintf(why, n, "the vtconsoles cannot be listed (%s)", strerror(errno)); return -1; }
+    int unknown = 0;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "vtcon", 5)) continue;
+        char name[128] = "", bind[8] = "";
+        g_autofree char *rn = g_strdup_printf("/sys/class/vtconsole/%s/name", e->d_name);
+        g_autofree char *rb = g_strdup_printf("/sys/class/vtconsole/%s/bind", e->d_name);
+        if (!read_line(b, rn, name, sizeof(name)) || !read_line(b, rb, bind, sizeof(bind))) {
+            if (!unknown++) snprintf(why, n, "%.64s cannot be read", e->d_name);
+            continue;
         }
-        closedir(d);
+        bound |= strstr(name, "frame buffer") && !strcmp(bind, "1");
+    }
+    closedir(d);
+    if (unknown && !bound) {
+        char tmp[96]; snprintf(tmp, sizeof(tmp), "%s", why);
+        snprintf(why, n, "whether fbcon is bound is unknown (%s)", tmp);
+        return -1;
     }
     if (!bound) return 0;                                     /* fbcon is not drawing on any frame buffer */
     for (int i = 0; i < nfb; i++) {
@@ -102,7 +173,7 @@ static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t 
         if (fd < 0) {
             snprintf(why, n, "fbcon's console map cannot be read (%s: %s): assuming the console is on %s", dev,
                      strerror(errno), card);
-            return 1;
+            return -1;
         }
         for (uint32_t c = 1; c <= CON_MAX; c++) {
             struct fb_con2fbmap m = { .console = c };
@@ -110,7 +181,7 @@ static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t 
                 snprintf(why, n, "fbcon's console map cannot be read (FBIOGET_CON2FBMAP on %s: %s): assuming the console "
                          "is on %s", dev, strerror(errno), card);
                 close(fd);
-                return 1;
+                return -1;
             }
             if ((int)m.framebuffer == fbs[i]) {
                 snprintf(why, n, "the host console (tty%u) is on fb%d of %s", c, fbs[i], card);
@@ -157,7 +228,7 @@ static void snapshot(kmsb_t *b)
     m->generation = b->generation;
     if (!b->k) return;
     m->attached = true;
-    m->connected = !strcmp(b->status, "connected");
+    m->connected = kms_connected(b->k);                     /* the same DRM read as the modes and EDID */
     snprintf(m->card, sizeof(m->card), "%s", b->card);
     snprintf(m->connector, sizeof(m->connector), "%s", b->conn);
     kms_mm(b->k, &m->width_mm, &m->height_mm);
@@ -220,18 +291,33 @@ kmsb_t *kmsb_new(const kmsb_feed *feed)
 void kmsb_set_sysroot(kmsb_t *b, const char *root) { snprintf(b->sysroot, sizeof(b->sysroot), "%s", root ? root : ""); }
 kms_t *kmsb_kms(kmsb_t *b) { return b->k; }
 
+static const char *errname(int e)
+{
+    const char *s = e ? strerrorname_np(e) : NULL;
+    return s ? s : "0";
+}
+
 static gboolean poll_cb(gpointer data) { kmsb_poll(data); return G_SOURCE_CONTINUE; }
 
+/* A status change is published only with a connector read of the same moment (modes, size, EDID, connection); a read
+ * that fails publishes nothing and leaves the old status, so the next poll tries again. */
 void kmsb_poll(kmsb_t *b)
 {
     if (!b->k) return;
     char st[32];
     if (!connector_status(b, b->card, b->conn, st, sizeof(st))) snprintf(st, sizeof(st), "unknown");
     if (!strcmp(st, b->status)) return;
+    if (!kms_refresh_connector(b->k)) {
+        if (!b->refresh_failed)
+            BLOG("%s:%s: %s -> %s, but the connector cannot be re-read: nothing published, retried in 1 s", b->card, b->conn,
+                 b->status[0] ? b->status : "?", st);
+        b->refresh_failed = true;
+        return;
+    }
+    b->refresh_failed = false;
     BLOG("%s:%s: %s -> %s", b->card, b->conn, b->status[0] ? b->status : "?", st);
     snprintf(b->status, sizeof(b->status), "%s", st);
     if (b->feed.connector_status) b->feed.connector_status(b->feed.ctx, st);
-    kms_refresh_connector(b->k);
     b->generation++;
     announce(b);
 }
@@ -241,6 +327,8 @@ static bool parse_spec(const char *spec, char *path, size_t pn, char *card, size
     const char *colon = strchr(spec, ':');
     size_t plen = colon ? (size_t)(colon - spec) : strlen(spec);
     if (!plen || plen >= pn) return false;
+    if (colon && strlen(colon + 1) >= on) return false;
+    if (colon && strchr(colon + 1, ':')) return false;
     memcpy(path, spec, plen); path[plen] = 0;
     const char *slash = strrchr(path, '/');
     snprintf(card, cn, "%.31s", slash ? slash + 1 : path);
@@ -248,108 +336,159 @@ static bool parse_spec(const char *spec, char *path, size_t pn, char *card, size
     return card[0] != 0;
 }
 
+/* follow: the preferred progressive mode (kmsb_guest_modes' first) with its refresh; the monitor owns the guest
+ * size only when the device accepted (0) or already has (KMSB_UI_UNCHANGED) that request.  Returns 0 or -errno. */
+static int follow_step(kmsb_t *b, char *msg, size_t n, size_t *w)
+{
+    b->follow_active = false;
+    if (!b->opts.follow) return 0;
+    if (!b->feed.ui_info) { app(msg, n, w, " follow unsupported (the device has no ui_info)"); return -ENOTSUP; }
+    kmsb_guest_mode g;
+    if (!kmsb_guest_modes(&b->mon, &g, 1)) { app(msg, n, w, " follow refused: the monitor lists no progressive mode"); return -ENOENT; }
+    double mhz_d = floor(g.refresh_hz * 1000.0 + 0.5);
+    if (!(mhz_d >= 1.0 && mhz_d <= 4294967295.0)) {
+        app(msg, n, w, " follow %ux%u refused: refresh %.3f Hz out of range", g.width, g.height, g.refresh_hz);
+        return -ERANGE;
+    }
+    uint32_t mhz = (uint32_t)mhz_d;
+    int r = b->feed.ui_info(b->feed.ctx, g.width, g.height, b->mon.width_mm, b->mon.height_mm, mhz);
+    if (r == 0 || r == KMSB_UI_UNCHANGED) {
+        b->follow_active = true;
+        app(msg, n, w, " follow %ux%u@%u.%03u %s", g.width, g.height, mhz / 1000, mhz % 1000, r ? "unchanged" : "queued");
+        return 0;
+    }
+    app(msg, n, w, " follow %ux%u@%u.%03u refused: %s (the guest size stays free)", g.width, g.height, mhz / 1000,
+        mhz % 1000, r < 0 ? strerror(-r) : "unexpected result");
+    return r < 0 ? r : -EPROTO;
+}
+
 int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *msg, size_t n)
 {
-    char path[96], card[32], conn[32], st[32] = "";
+    char path[96], card[32], conn[32], st[32] = "", why[256] = "";
+    uint64_t rdev = 0;
+    size_t w = 0;
+    if (n) msg[0] = 0;
     if (b->k) { snprintf(msg, n, "already attached to %s (detach first)", b->spec); return -EALREADY; }
-    if (!spec || strlen(spec) >= sizeof(b->spec) || !parse_spec(spec, path, sizeof(path), card, sizeof(card), conn, sizeof(conn))) {
-        snprintf(msg, n, "bad output %s: give /dev/dri/cardN:CONNECTOR", spec ? spec : "(none)");
+    if (!spec || !parse_spec(spec, path, sizeof(path), card, sizeof(card), conn, sizeof(conn))) {
+        snprintf(msg, n, "bad output %.100s: give /dev/dri/cardN:CONNECTOR", spec ? spec : "(none)");
         return -EINVAL;
     }
     if (!o->legacy) {
         if (!conn[0]) { snprintf(msg, n, "bad output %s: give /dev/dri/cardN:CONNECTOR", spec); return -EINVAL; }
+        int r = probe_card(b, path, card, sizeof(card), &rdev, why, sizeof(why));
+        if (r < 0) { snprintf(msg, n, "%s", why); return r; }
         if (!connector_status(b, card, conn, st, sizeof(st))) {
             snprintf(msg, n, "no connector %s-%s on this host", card, conn);
             return -ENOENT;
         }
         if (strcmp(st, "connected")) { snprintf(msg, n, "%s:%s is %s", card, conn, st); return -ENOTCONN; }
-        char why[256] = "";
-        if (!o->take_console && console_on_card(b, card, why, sizeof(why))) {
-            snprintf(msg, n, "%s: refused before opening %s (DRM master is per card and would stop the console); "
-                     "take-console overrides", why, card);
+        int c = console_on_card(b, card, why, sizeof(why));
+        if (c && !o->take_console) {
+            snprintf(msg, n, "%s%s: refused before opening %s (DRM master is per card and would stop the console); "
+                     "take-console overrides", c < 0 ? "the host console's state is unknown: " : "", why, card);
             return -EBUSY;
         }
     }
-    kms_open_opts ko = { .verbose = o->verbose, .require_connected = !o->legacy, .free_crtc = !o->legacy };
+    kms_open_opts ko = { .verbose = o->verbose, .require_connected = !o->legacy, .free_crtc = !o->legacy,
+                         .check_rdev = !o->legacy, .rdev = rdev, .card_name = o->legacy ? NULL : card };
     char err[256] = "";
     int code = 0;
     kms_t *k = kms_open_ex(spec, &ko, err, sizeof(err), &code);
     if (!k) { snprintf(msg, n, "%s", err[0] ? err : "kms open failed"); return code ? code : -EIO; }
     kms_set_allow_zero_copy(k, !o->copy);
-    b->k = k;
-    b->opts = *o;
-    snprintf(b->spec, sizeof(b->spec), "%s", spec);
-    snprintf(b->card, sizeof(b->card), "%s", kms_card_name(k));
-    snprintf(b->conn, sizeof(b->conn), "%s", kms_connector_name(k));
-    if (!st[0] && !connector_status(b, b->card, b->conn, st, sizeof(st))) snprintf(st, sizeof(st), "unknown");
-    snprintf(b->status, sizeof(b->status), "%s", st);
-    b->attaches++;
-    b->generation++;
-    /* the sink joins the feed, then the device's current picture and cursor are replayed into it */
+    /* the sink joins the feed, then the device's current picture is replayed into it: it must reach the CRTC */
     if (b->feed.sink_add) b->feed.sink_add(b->feed.ctx, k);
     kmsb_scanout s;
     bool have_scan = b->feed.get_scanout && b->feed.get_scanout(b->feed.ctx, &s);
     if (have_scan) kms_scanout(k, s.pix, s.width, s.height, s.stride, s.enabled, s.fd, s.offset);
+    kms_state ks; kms_get_state(k, &ks);
+    if (have_scan && s.enabled && !ks.mode_set) {
+        int e = ks.setup_errno ? ks.setup_errno : EIO;
+        char kc[32], kn[32];
+        snprintf(kc, sizeof(kc), "%s", kms_card_name(k)); snprintf(kn, sizeof(kn), "%s", kms_connector_name(k));
+        if (b->feed.sink_remove) b->feed.sink_remove(b->feed.ctx, k);
+        kms_close_report rep;
+        kms_close_ex(k, &rep);                                     /* the route back, DropMaster, close */
+        app(msg, n, &w, "%s:%s: the scan-out could not be set up (%s: %s); nothing is bound", kc, kn,
+            ks.setup_step[0] ? ks.setup_step : "setup", strerror(e));
+        if (rep.cursor_err || rep.crtc_err || rep.dpms_err)
+            app(msg, n, &w, " (restore degraded: cursor=%s crtc=%s dpms=%s)", errname(rep.cursor_err),
+                errname(rep.crtc_err), errname(rep.dpms_err));
+        BLOG("attach %s refused: %s", spec, msg);
+        return -e;
+    }
     kmsb_cursor c;
     if (b->feed.get_cursor && b->feed.get_cursor(b->feed.ctx, &c) && c.have)
         kms_cursor(k, c.argb, c.w, c.h, c.hot_x, c.hot_y, true, c.visible, c.x, c.y);
+    /* bound: the canonical spec names the connector the sink drives (a card-only start-time spec included) */
+    b->k = k;
+    b->opts = *o;
+    snprintf(b->card, sizeof(b->card), "%s", kms_card_name(k));
+    snprintf(b->conn, sizeof(b->conn), "%s", kms_connector_name(k));
+    snprintf(b->spec, sizeof(b->spec), "%s:%s", path, b->conn);
+    if (!st[0] && !connector_status(b, b->card, b->conn, st, sizeof(st))) snprintf(st, sizeof(st), "unknown");
+    snprintf(b->status, sizeof(b->status), "%s", st);
+    b->refresh_failed = false;
+    b->attaches++;
+    b->generation++;
     b->poll_id = g_timeout_add(1000, poll_cb, b);
     announce(b);
-    /* the reply: the mode and path the CRTC acknowledged */
-    kms_state ks; kms_get_state(k, &ks);
-    int w = snprintf(msg, n, "attached %s:%s", b->card, b->conn);
-    if (ks.mode_set) w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " %ux%u@%u %s %s", ks.mode_w, ks.mode_h, ks.mode_hz,
-                                   ks.exact ? "exact" : "centered", ks.zero_copy ? "zero-copy" : "copy");
-    else w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " %s", have_scan ? "no-mode" : "no-scanout (mode set with the first frame)");
-    /* follow: the guest is asked for the monitor's preferred size; while it follows, the size is the monitor's (S3) */
-    b->follow_active = false;
-    if (o->follow) {
-        if (!b->feed.ui_info) {
-            w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " follow unsupported (the device has no ui_info)");
-        } else {
-            const kmsb_mode *p = NULL;
-            for (uint32_t i = 0; i < b->mon.nmodes && !p; i++) if (b->mon.modes[i].preferred) p = &b->mon.modes[i];
-            if (!p && b->mon.nmodes) p = &b->mon.modes[0];
-            if (p) {
-                b->follow_active = true;
-                int r = b->feed.ui_info(b->feed.ctx, p->width, p->height, b->mon.width_mm, b->mon.height_mm, 0);
-                w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " follow %ux%u %s", p->width, p->height,
-                              r == 0 ? "queued" : r > 0 ? "unchanged" : strerror(-r));
-            } else {
-                w += snprintf(msg + w, n > (size_t)w ? n - w : 0, " follow: the monitor lists no mode");
-            }
-        }
-    }
+    /* the reply: the mode and path the CRTC acknowledged, or no-scanout (the mode is set with the first frame) */
+    app(msg, n, &w, "attached %s:%s", b->card, b->conn);
+    if (ks.mode_set) app(msg, n, &w, " %ux%u@%u %s %s", ks.mode_w, ks.mode_h, ks.mode_hz, ks.exact ? "exact" : "centered",
+                         ks.zero_copy ? "zero-copy" : "copy");
+    else app(msg, n, &w, " no-scanout (mode set with the first frame)");
+    follow_step(b, msg, n, &w);
     BLOG("%s", msg);
     return 0;
 }
 
+int kmsb_follow_retry(kmsb_t *b, char *msg, size_t n)
+{
+    size_t w = 0;
+    if (n) msg[0] = 0;
+    if (!b->k) { snprintf(msg, n, "not attached"); return -ENOENT; }
+    if (!b->opts.follow) { snprintf(msg, n, "%s:%s: no follow requested", b->card, b->conn); return -ENOENT; }
+    if (b->follow_active) { snprintf(msg, n, "%s:%s: the monitor already owns the guest size", b->card, b->conn); return 0; }
+    app(msg, n, &w, "%s:%s:", b->card, b->conn);
+    int r = follow_step(b, msg, n, &w);
+    BLOG("%s", msg);
+    return r;
+}
+
 int kmsb_detach(kmsb_t *b, char *msg, size_t n)
 {
+    size_t w = 0;
+    if (n) msg[0] = 0;
     if (!b->k) { snprintf(msg, n, "not attached"); return -ENOENT; }
     kms_t *k = b->k;
     if (b->poll_id) { g_source_remove(b->poll_id); b->poll_id = 0; }
     if (b->feed.sink_remove) b->feed.sink_remove(b->feed.ctx, k);   /* nothing reaches k after this */
     kms_state ks; kms_get_state(k, &ks);
-    kms_close(k);                                                  /* plane, CRTC restore, releases, DropMaster, close */
+    kms_close_report rep;
+    kms_close_ex(k, &rep);                                         /* plane, route and DPMS, releases, DropMaster, close */
     b->k = NULL;
     b->follow_active = false;
+    b->refresh_failed = false;
     b->detaches++;
     b->generation++;
     b->status[0] = 0;
-    int w = snprintf(msg, n, "detached %s:%s", b->card, b->conn);
+    bool degraded = rep.cursor_err || rep.crtc_err || rep.dpms_err;
+    app(msg, n, &w, "%s %s:%s", degraded ? "detached-degraded" : "detached", b->card, b->conn);
+    if (degraded)
+        app(msg, n, &w, " restore refused: cursor=%s crtc=%s dpms=%s (master dropped, the card is free)",
+            errname(rep.cursor_err), errname(rep.crtc_err), errname(rep.dpms_err));
     if (ks.flips_in_flight)
-        snprintf(msg + w, n > (size_t)w ? n - w : 0, " (%u flip%s in flight abandoned)", ks.flips_in_flight,
-                 ks.flips_in_flight == 1 ? "" : "s");
+        app(msg, n, &w, " (%u flip%s in flight abandoned)", ks.flips_in_flight, ks.flips_in_flight == 1 ? "" : "s");
     BLOG("%s", msg);
     announce(b);
-    return 0;
+    return degraded ? KMSB_DETACH_DEGRADED : 0;
 }
 
 void kmsb_free(kmsb_t *b)
 {
     if (!b) return;
-    char m[128];
+    char m[256];
     if (b->k) kmsb_detach(b, m, sizeof(m));
     g_free(b);
 }
@@ -362,10 +501,12 @@ void kmsb_get_status(kmsb_t *b, kmsb_status *st)
     if (!b->k) return;
     snprintf(st->spec, sizeof(st->spec), "%s", b->spec);
     st->opts = b->opts;
+    st->size_owner = b->follow_active;
     kms_state ks; kms_get_state(b->k, &ks);
     st->mode_set = ks.mode_set; st->mode_w = ks.mode_w; st->mode_h = ks.mode_h; st->mode_hz = ks.mode_hz;
     st->exact = ks.exact; st->zero_copy = ks.zero_copy; st->zc_errno = ks.zc_errno;
     snprintf(st->zc_step, sizeof(st->zc_step), "%s", ks.zc_step);
+    st->setup_errno = ks.setup_errno; snprintf(st->setup_step, sizeof(st->setup_step), "%s", ks.setup_step);
     st->flips_in_flight = ks.flips_in_flight;
 }
 
@@ -393,52 +534,109 @@ void kmsb_export(kmsb_t *b, kmsb_record *rec)
     rec->attached = true;
     snprintf(rec->spec, sizeof(rec->spec), "%s", b->spec);
     rec->opts = b->opts;
-    char m[160];
+    char m[256];
     kmsb_detach(b, m, sizeof(m));
 }
 
 int kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n)
 {
-    if (!rec || rec->size < sizeof(*rec) || !rec->attached) { snprintf(msg, n, "detached"); return 0; }
+    if (!rec) { snprintf(msg, n, "no record"); return -EINVAL; }
+    if (rec->size != sizeof(*rec)) {
+        snprintf(msg, n, "record of %u bytes, this binding reads %zu: refused", rec->size, sizeof(*rec));
+        return -EINVAL;
+    }
+    bool term = memchr(rec->spec, 0, sizeof(rec->spec)) != NULL;
+    if (!rec->attached) {
+        if (!term || rec->spec[0]) { snprintf(msg, n, "a detached record that names an output: refused"); return -EINVAL; }
+        snprintf(msg, n, "detached");
+        return 0;
+    }
+    if (!term || !rec->spec[0]) { snprintf(msg, n, "the record's output is not a terminated name: refused"); return -EINVAL; }
     return kmsb_attach(b, rec->spec, &rec->opts, msg, n);
 }
 
-/* RED r3: the interface only (the behaviour is in the GREEN commit) */
-int kmsb_policy_parse(const char *csv, kmsb_attach_opts *o) { (void)csv; (void)o; return -ENOSYS; }
-int kmsb_follow_retry(kmsb_t *b, char *msg, size_t n) { (void)b; snprintf(msg, n, "not implemented"); return -ENOSYS; }
-
 /* ---------------------------------------------------------------- the control line */
-#define KMSB_USAGE "usage: kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] | kms detach | " \
-                   "kms status | kms monitor"
+#define KMSB_USAGE "usage: kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N] | " \
+                   "kms detach [gen=N] | kms status | kms monitor"
 
-static const char *errname(int e)
+static bool parse_gen(const char *a, uint64_t *g)
 {
-    const char *s = e ? strerrorname_np(e) : NULL;
-    return s ? s : "0";
+    if (strncmp(a, "gen=", 4) || !a[4]) return false;
+    char *end; errno = 0;
+    unsigned long long v = strtoull(a + 4, &end, 10);
+    if (errno || *end || a[4] == '-' || a[4] == '+') return false;
+    *g = v;
+    return true;
+}
+
+/* the attach options of the control line and of --kms-policy: 0, or -EINVAL for an unknown, repeated or conflicting
+ * word; gen (if not NULL) takes gen=N */
+static int parse_opts(const char *const *a, int na, kmsb_attach_opts *o, bool allow_strict, bool *strict,
+                      uint64_t *gen, bool *have_gen)
+{
+    bool seen_follow = false, seen_copy = false, seen_take = false, seen_verbose = false, seen_strict = false;
+    for (int i = 0; i < na; i++) {
+        bool *seen = NULL;
+        if (!strcmp(a[i], "copy")) { seen = &seen_copy; o->copy = true; }
+        else if (!strcmp(a[i], "follow")) { seen = &seen_follow; o->follow = true; }
+        else if (!strcmp(a[i], "no-follow")) { seen = &seen_follow; o->follow = false; }
+        else if (!strcmp(a[i], "take-console")) { seen = &seen_take; o->take_console = true; }
+        else if (!strcmp(a[i], "verbose")) { seen = &seen_verbose; o->verbose = true; }
+        else if (allow_strict && !strcmp(a[i], "strict")) { seen = &seen_strict; *strict = true; }
+        else if (gen && parse_gen(a[i], gen)) { if (*have_gen) return -EINVAL; *have_gen = true; continue; }
+        else return -EINVAL;
+        if (*seen) return -EINVAL;
+        *seen = true;
+    }
+    return 0;
+}
+
+int kmsb_policy_parse(const char *csv, kmsb_attach_opts *o)
+{
+    g_auto(GStrv) tok = g_strsplit(csv ? csv : "", ",", -1);
+    int na = (int)g_strv_length(tok);
+    if (na < 1 || na > KMSB_MAX_ARGS) return -EINVAL;
+    for (int i = 0; i < na; i++) if (!tok[i][0]) return -EINVAL;
+    kmsb_attach_opts t = { 0 };
+    bool strict = false;
+    if (parse_opts((const char *const *)tok, na, &t, true, &strict, NULL, NULL) < 0 || !strict || t.copy) return -EINVAL;
+    o->legacy = false; o->follow = t.follow; o->take_console = t.take_console;
+    if (t.verbose) o->verbose = true;
+    return 0;
 }
 
 void kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n)
 {
     g_auto(GStrv) tok = g_strsplit_set(line ? line : "", " \t", -1);
-    const char *argv[16]; int argc = 0;
-    for (int i = 0; tok[i] && argc < 16; i++) if (tok[i][0]) argv[argc++] = tok[i];
-    char msg[512] = "";
+    const char *argv[KMSB_MAX_ARGS]; int argc = 0;
+    for (int i = 0; tok[i]; i++) {
+        if (!tok[i][0]) continue;
+        if (argc == KMSB_MAX_ARGS) { snprintf(reply, n, "err too many arguments; " KMSB_USAGE); return; }
+        argv[argc++] = tok[i];
+    }
+    char msg[640] = "";
+    uint64_t gen = 0; bool have_gen = false;
     if (argc >= 1 && !strcmp(argv[0], "attach")) {
         if (argc < 2) { snprintf(reply, n, "err " KMSB_USAGE); return; }
         kmsb_attach_opts o = { 0 };
-        for (int i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "copy")) o.copy = true;
-            else if (!strcmp(argv[i], "follow")) o.follow = true;
-            else if (!strcmp(argv[i], "no-follow")) o.follow = false;
-            else if (!strcmp(argv[i], "take-console")) o.take_console = true;
-            else if (!strcmp(argv[i], "verbose")) o.verbose = true;
-            else { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        if (parse_opts(argv + 2, argc - 2, &o, false, NULL, &gen, &have_gen) < 0) { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        if (have_gen && gen != b->generation) {
+            snprintf(reply, n, "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
+                     (unsigned long long)b->generation, (unsigned long long)gen);
+            return;
         }
         int r = kmsb_attach(b, argv[1], &o, msg, sizeof(msg));
         snprintf(reply, n, "%s %s", r ? "err" : "ok", msg);
-    } else if (argc == 1 && !strcmp(argv[0], "detach")) {
+    } else if (argc >= 1 && !strcmp(argv[0], "detach")) {
+        if (argc > 2 || (argc == 2 && !parse_gen(argv[1], &gen))) { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        have_gen = argc == 2;
+        if (have_gen && gen != b->generation) {
+            snprintf(reply, n, "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
+                     (unsigned long long)b->generation, (unsigned long long)gen);
+            return;
+        }
         int r = kmsb_detach(b, msg, sizeof(msg));
-        snprintf(reply, n, "%s %s", r ? "err" : "ok", msg);
+        snprintf(reply, n, "%s %s", r < 0 ? "err" : "ok", msg);
     } else if (argc == 1 && !strcmp(argv[0], "status")) {
         kmsb_status st; kmsb_get_status(b, &st);
         if (!st.attached) {
@@ -446,16 +644,19 @@ void kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n)
                      (unsigned long long)st.attaches, (unsigned long long)st.detaches);
             return;
         }
-        char mode[48], zc[48];
+        char mode[48], zc[48], setup[48];
         if (st.mode_set) snprintf(mode, sizeof(mode), "%ux%u@%u", st.mode_w, st.mode_h, st.mode_hz);
         else snprintf(mode, sizeof(mode), "none");
         if (st.zc_errno) snprintf(zc, sizeof(zc), "%s:%s", st.zc_step, errname(st.zc_errno));
         else snprintf(zc, sizeof(zc), "none");
-        snprintf(reply, n, "ok attached %s status=%s mode=%s exact=%d path=%s zc=%s follow=%d copy=%d take_console=%d "
-                 "flips=%u gen=%llu attaches=%llu detaches=%llu", st.spec, b->status, mode, st.exact,
-                 st.zero_copy ? "zero-copy" : st.mode_set ? "copy" : "none", zc, b->follow_active, st.opts.copy,
-                 st.opts.take_console, st.flips_in_flight, (unsigned long long)st.generation,
-                 (unsigned long long)st.attaches, (unsigned long long)st.detaches);
+        if (st.setup_errno) snprintf(setup, sizeof(setup), "%s:%s", st.setup_step, errname(st.setup_errno));
+        else snprintf(setup, sizeof(setup), "none");
+        for (char *p = setup; *p; p++) if (*p == ' ') *p = '-';
+        snprintf(reply, n, "ok attached %s status=%s mode=%s exact=%d path=%s zc=%s setup=%s follow=%d size_owner=%d copy=%d "
+                 "take_console=%d legacy=%d flips=%u gen=%llu attaches=%llu detaches=%llu", st.spec, b->status, mode,
+                 st.exact, st.zero_copy ? "zero-copy" : st.mode_set ? "copy" : "none", zc, setup, st.opts.follow,
+                 st.size_owner, st.opts.copy, st.opts.take_console, st.opts.legacy, st.flips_in_flight,
+                 (unsigned long long)st.generation, (unsigned long long)st.attaches, (unsigned long long)st.detaches);
     } else if (argc == 1 && !strcmp(argv[0], "monitor")) {
         if (!b->k) { snprintf(reply, n, "ok detached gen=%llu", (unsigned long long)b->generation); return; }
         const kmsb_monitor_info *m = &b->mon;

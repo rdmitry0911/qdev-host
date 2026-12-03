@@ -7,7 +7,7 @@ node's own PVE::QemuServer::Monitor (mon_cmd) for QMP, systemd for the device
 processes, and the standard guest hookscript mechanism for VM start/stop.
 """
 from __future__ import annotations
-import json, os, re, shlex, shutil, socket, subprocess, sys, time
+import json, os, re, shlex, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 CONF_DIR = Path("/etc/qdev-host/vms")
@@ -128,6 +128,10 @@ def clamp_to_fields(dev: dict) -> None:
         dev["display"] = False
     if not f["kms"]:
         dev["kms"] = None
+    if not dev.get("kms"):
+        dev.pop("kms_policy", None)
+        if "kms_copy" in dev:
+            dev["kms_copy"] = False
     if not f["persistent"]:
         dev["persistent"] = False
 
@@ -185,12 +189,23 @@ def load_conf(vmid: int) -> dict:
     return json.loads(p.read_text())
 
 def save_conf(conf: dict) -> None:
+    """Atomic: a private temporary file in the same directory, then rename (concurrent writers never share it)."""
     CONF_DIR.mkdir(parents=True, exist_ok=True)
     p = conf_path(conf["vmid"])
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(conf, indent=2) + "\n")
-    tmp.chmod(0o640)
-    os.replace(tmp, p)
+    fd, tmp = tempfile.mkstemp(prefix=f".{conf['vmid']}.", suffix=".tmp", dir=CONF_DIR)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(conf, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def find_device(conf: dict, dev_id: str) -> dict | None:
     for d in conf["devices"]:
@@ -590,79 +605,135 @@ def device_reload(control_path, path: str, reset: bool = True,
 # without touching the guest: "kms attach|detach|status|monitor" on its control socket (qdev-host's own binding),
 # or "core kms ..." when the device's reloadable core carries it (K-core, through the qdp control passthrough).
 # DRM master is per card: two VMs never drive one card at once, so a move detaches first, then attaches.
+# Every mutation is pinned to the generation read just before (gen=N; a change in between is refused), and every
+# reply is typed: "ok attached|detached ..." is done, "err ..." is a refusal that changed nothing, and a lost or
+# malformed reply is UNKNOWN: the device may have changed, so the caller reads its status again (reconciliation).
+
+class KmsUnknown(QdevError):
+    """The reply to a mutation was lost or malformed: the device may or may not have changed."""
+
+_KV_RE = re.compile(r"^[a-z_]+=\S+$")
 
 def kms_prefix(control_path) -> str:
     """The verb that reaches the device's monitor binding: "core kms" (K-core) if it answers, else "kms"."""
     r = control_cmd(control_path, "core kms status")
-    if r.startswith("ok"):
+    if r.startswith("ok "):
         return "core kms"
     r2 = control_cmd(control_path, "kms status")
-    if r2.startswith("ok"):
+    if r2.startswith("ok "):
         return "kms"
     raise QdevError(f"the device has no monitor binding (core kms status: {r}; kms status: {r2})")
 
 def parse_kms_status(reply: str) -> dict:
-    """'ok attached SPEC k=v ...' / 'ok detached k=v ...' -> {attached, spec, k: v}; QdevError on 'err'."""
-    if not reply.startswith("ok "):
-        raise QdevError(f"kms status: {reply}")
-    words = reply[3:].split()
-    st = {"attached": bool(words) and words[0] == "attached", "spec": None}
-    rest = words[1:]
-    if st["attached"] and rest and "=" not in rest[0]:
+    """'ok attached SPEC k=v ...' / 'ok detached k=v ...' -> {attached, spec, gen, k: v}.  QdevError on 'err' and on
+    anything else (a status that cannot be read exactly is not a state)."""
+    words = reply.split()
+    if len(words) < 2 or words[0] != "ok" or words[1] not in ("attached", "detached"):
+        raise QdevError(f"kms status: {reply or '(no reply)'}")
+    attached = words[1] == "attached"
+    rest = words[2:]
+    st = {"attached": attached, "spec": None}
+    if attached:
+        if not rest or "=" in rest[0]:
+            raise QdevError(f"kms status: malformed (no output): {reply}")
         st["spec"] = rest.pop(0)
     for w in rest:
-        if "=" in w:
-            k, v = w.split("=", 1)
-            st[k] = v
+        if not _KV_RE.match(w):
+            raise QdevError(f"kms status: malformed word {w!r}: {reply}")
+        k, v = w.split("=", 1)
+        st[k] = v
+    need = ("gen", "follow", "copy", "take_console") if attached else ("gen",)
+    if any(k not in st for k in need) or not st["gen"].isdigit():
+        raise QdevError(f"kms status: malformed (needs {', '.join(need)}): {reply}")
+    st["gen"] = int(st["gen"])
     return st
 
-def display_status(control_path) -> dict:
-    p = kms_prefix(control_path)
+def display_status(control_path, prefix: str | None = None) -> dict:
+    p = prefix or kms_prefix(control_path)
     st = parse_kms_status(control_cmd(control_path, f"{p} status"))
     st["via"] = p
     return st
 
-def _attach_line(prefix: str, spec: str, copy: bool, follow: bool, take_console: bool) -> str:
-    return " ".join([prefix, "attach", spec] + (["copy"] if copy else []) + (["follow"] if follow else ["no-follow"]) +
-                    (["take-console"] if take_console else []))
+def _short(spec: str) -> str:
+    return spec.rsplit("/", 1)[-1]
 
-def display_attach(control_path, spec: str, copy: bool = False, follow: bool = False,
-                   take_console: bool = False, timeout: float = 15.0) -> str:
+def _attach_line(prefix: str, spec: str, copy: bool, follow: bool, take_console: bool, gen: int | None) -> str:
+    return " ".join([prefix, "attach", spec] + (["copy"] if copy else []) + (["follow"] if follow else ["no-follow"]) +
+                    (["take-console"] if take_console else []) + ([f"gen={gen}"] if gen is not None else []))
+
+def _mutate(control_path, line: str, ok_re, timeout: float) -> str:
+    """One mutation: its 'ok ...' reply; QdevError for a delivered refusal; KmsUnknown for a lost/malformed reply."""
+    try:
+        r = control_cmd(control_path, line, timeout=timeout)
+    except QdevError as e:
+        raise KmsUnknown(f"{line}: no reply ({e})")
+    if r.startswith("err "):
+        raise QdevError(r[4:])
+    if not ok_re.match(r):
+        raise KmsUnknown(f"{line}: unexpected reply {r!r}")
+    return r
+
+def display_attach(control_path, spec: str, copy: bool = False, follow: bool = False, take_console: bool = False,
+                   timeout: float = 15.0, prefix: str | None = None, gen: int | None = None) -> str:
     """Bind the monitor SPEC to the running device; returns the device's reply ('ok attached ...')."""
     if not KMS_RE.match(spec or ""):
         raise QdevError("KMS output must look like /dev/dri/cardN:CONNECTOR")
-    p = kms_prefix(control_path)
-    r = control_cmd(control_path, _attach_line(p, spec, copy, follow, take_console), timeout=timeout)
-    if not r.startswith("ok"):
-        raise QdevError(f"attach {spec}: {r}")
-    return r
+    p = prefix or kms_prefix(control_path)
+    ok_re = re.compile(rf"^ok attached {re.escape(_short(spec))}( |$)")
+    try:
+        return _mutate(control_path, _attach_line(p, spec, copy, follow, take_console, gen), ok_re, timeout)
+    except KmsUnknown:
+        raise
+    except QdevError as e:
+        raise QdevError(f"attach {spec}: {e}")
 
-def display_detach(control_path, timeout: float = 15.0) -> str:
-    """Unbind the device's monitor: console restored, DRM master dropped; returns 'ok detached ...'."""
-    p = kms_prefix(control_path)
-    r = control_cmd(control_path, f"{p} detach", timeout=timeout)
-    if not r.startswith("ok"):
-        raise QdevError(f"detach: {r}")
-    return r
+def display_detach(control_path, timeout: float = 15.0, prefix: str | None = None, gen: int | None = None) -> str:
+    """Unbind the device's monitor (master dropped); 'ok detached ...' or 'ok detached-degraded ...' (released, a
+    restore step refused: the reply names it)."""
+    p = prefix or kms_prefix(control_path)
+    ok_re = re.compile(r"^ok detached(-degraded)? \S")
+    try:
+        return _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout)
+    except KmsUnknown:
+        raise
+    except QdevError as e:
+        raise QdevError(f"detach: {e}")
 
 def display_device(vmid: int, dev_id: str | None = None) -> tuple[dict, dict]:
-    """(conf, device) of VMID that takes a KMS output: dev_id, or the only such device."""
+    """(conf, device) of VMID that takes a KMS output: dev_id (which must take one), or the only such device."""
     conf = load_conf(vmid)
+    takes = lambda d: dev_kind(d) == "vfio-user" and plugin_fields(d["plugin"]).get("kms")
     if dev_id:
         dev = find_device(conf, dev_id)
         if not dev:
             raise QdevError(f"VM {vmid} has no device {dev_id}")
+        if not takes(dev):
+            raise QdevError(f"VM {vmid} {dev_id} ({dev['plugin']}) takes no monitor")
         return conf, dev
-    cands = [d for d in conf["devices"] if dev_kind(d) == "vfio-user" and plugin_fields(d["plugin"]).get("kms")]
+    cands = [d for d in conf["devices"] if takes(d)]
     if len(cands) != 1:
         raise QdevError(f"VM {vmid} has {len(cands)} devices that take a monitor; give the device ID")
     return conf, cands[0]
 
-def _persist_kms(conf: dict, dev: dict, spec: str | None, copy: bool | None = None) -> None:
-    """The binding survives a cold start: build_args passes --kms SPEC (and --kms-copy)."""
+def kms_policy(follow: bool, take_console: bool) -> str:
+    """The saved runtime attach (qdev-host --kms-policy): a cold start probes and refuses as 'kms attach' does."""
+    return ",".join(["strict", "follow" if follow else "no-follow"] + (["take-console"] if take_console else []))
+
+def _set_kms(dev: dict, spec: str | None, copy: bool = False, follow: bool = False, take_console: bool = False) -> None:
+    """The binding survives a cold start: build_args passes --kms SPEC [--kms-copy] --kms-policy strict,..."""
     dev["kms"] = spec or None
-    if copy is not None:
-        dev["kms_copy"] = bool(copy) if spec else False
+    dev["kms_copy"] = bool(copy) if spec else False
+    if spec:
+        dev["kms_policy"] = kms_policy(follow, take_console)
+    else:
+        dev.pop("kms_policy", None)
+
+def _persist_kms(vmid: int, dev_id: str, spec: str | None, **kw) -> None:
+    conf = load_conf(vmid)
+    dev = find_device(conf, dev_id)
+    if not dev:
+        raise QdevError(f"VM {vmid} has no device {dev_id} any more")
+    _set_kms(dev, spec, **kw)
     save_conf(conf)
 
 def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = False, follow: bool = False,
@@ -671,8 +742,8 @@ def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = Fal
     r = display_attach(device_control(vmid, dev["id"]), spec, copy, follow, take_console)
     out = [f"VM {vmid} {dev['id']}: {r}"]
     if persist:
-        _persist_kms(conf, dev, spec, copy)
-        out.append(f"VM {vmid} {dev['id']}: kms={spec} saved (kept across a cold start)")
+        _persist_kms(vmid, dev["id"], spec, copy=copy, follow=follow, take_console=take_console)
+        out.append(f"VM {vmid} {dev['id']}: kms={spec} {kms_policy(follow, take_console)} saved (kept across a cold start)")
     return out
 
 def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> list[str]:
@@ -680,43 +751,113 @@ def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> li
     r = display_detach(device_control(vmid, dev["id"]))
     out = [f"VM {vmid} {dev['id']}: {r}"]
     if persist:
-        _persist_kms(conf, dev, None, False)
+        _persist_kms(vmid, dev["id"], None)
         out.append(f"VM {vmid} {dev['id']}: kms cleared")
     return out
 
+def _reconcile(cp, prefix: str, who: str) -> dict:
+    try:
+        return display_status(cp, prefix)
+    except QdevError as e:
+        raise QdevError(f"{who}: the reply was lost and its status cannot be read ({e}): the state is UNKNOWN; "
+                        f"check qdevctl display-status before anything else")
+
 def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id: str | None = None,
                  follow: bool | None = None, take_console: bool = False, persist: bool = True) -> list[str]:
-    """Move the monitor VM A -> VM B: detach on A and wait for its 'ok' (DRM master dropped), attach on B; if B
-    refuses, attach A again (rollback).  Neither guest is touched.  The saved kms= follows only a completed move."""
+    """Move the monitor VM A -> VM B: both ends qualified first (devices that take a monitor, A drives a canonical
+    output, B drives none, their generations read), then A detached (pinned, its master dropped), then B attached
+    with A's options (pinned); if B refuses, A is attached again (rollback).  A lost or malformed reply is reconciled
+    from the device's status.  Neither guest is touched.  The saved kms= follows only a completed move: B's config
+    is written before A's is cleared, so at every point at least one config names the output."""
     conf_a, dev_a = display_device(src_vmid, src_id)
     conf_b, dev_b = display_device(dst_vmid, dst_id)
+    if src_vmid == dst_vmid and dev_a["id"] == dev_b["id"]:
+        raise QdevError(f"VM {src_vmid} {dev_a['id']} is both the source and the destination")
     cp_a, cp_b = device_control(src_vmid, dev_a["id"]), device_control(dst_vmid, dev_b["id"])
-    st_a, st_b = display_status(cp_a), display_status(cp_b)
+    pa, pb = kms_prefix(cp_a), kms_prefix(cp_b)
+    st_a, st_b = display_status(cp_a, pa), display_status(cp_b, pb)
     if not st_a["attached"]:
         raise QdevError(f"VM {src_vmid} {dev_a['id']} drives no monitor")
     if st_b["attached"]:
         raise QdevError(f"VM {dst_vmid} {dev_b['id']} already drives {st_b['spec']}: detach it first")
     spec = st_a["spec"]
+    if not KMS_RE.match(spec or ""):
+        raise QdevError(f"VM {src_vmid} {dev_a['id']} drives {spec}, which is not a /dev/dri/cardN:CONNECTOR output "
+                        f"(a start-time --kms of an older device process): nothing was changed; detach it and attach "
+                        f"the output by its connector")
     copy_a, follow_a = st_a.get("copy") == "1", st_a.get("follow") == "1"
     take_a = st_a.get("take_console") == "1"
+    follow_b = follow_a if follow is None else follow
+    take_b = take_console or take_a
     out = [f"move {spec}: VM {src_vmid} {dev_a['id']} -> VM {dst_vmid} {dev_b['id']}"]
-    out.append(f"VM {src_vmid}: {display_detach(cp_a)}")
+    # 1. A lets go of the card
     try:
-        r = display_attach(cp_b, spec, copy_a, follow_a if follow is None else follow, take_console or take_a)
+        out.append(f"VM {src_vmid}: {display_detach(cp_a, prefix=pa, gen=st_a['gen'])}")
+    except KmsUnknown as e:
+        now = _reconcile(cp_a, pa, f"VM {src_vmid}")
+        if now["attached"]:
+            raise QdevError(f"move {spec}: VM {src_vmid}'s detach reply was lost ({e}) and it still drives "
+                            f"{now['spec']} (gen {now['gen']}): nothing was moved")
+        out.append(f"VM {src_vmid}: detach reply lost ({e}); its status says detached (gen {now['gen']})")
     except QdevError as e:
+        raise QdevError(f"move {spec}: VM {src_vmid} refused to detach: {e}; nothing was changed")
+    # 2. B takes it; a refusal gives it back to A
+    def rollback(why: str) -> None:
+        now = _reconcile(cp_a, pa, f"VM {src_vmid}")
         try:
-            back = display_attach(cp_a, spec, copy_a, follow_a, take_a)
+            back = display_attach(cp_a, spec, copy_a, follow_a, take_a, prefix=pa, gen=now["gen"])
+        except KmsUnknown as e2:
+            back_st = _reconcile(cp_a, pa, f"VM {src_vmid}")
+            if back_st["attached"] and back_st["spec"] == spec:
+                raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back (VM {src_vmid}'s reply was "
+                                f"lost, its status says attached)")
+            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid}: {e2}; no VM drives "
+                            f"{spec} now (VM {src_vmid}'s saved kms= is unchanged)")
         except QdevError as e2:
-            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {e}; rollback to VM {src_vmid} failed too: {e2}; "
-                            f"no VM drives {spec} now (VM {src_vmid}'s saved kms= is unchanged)")
-        raise QdevError(f"move {spec} refused by VM {dst_vmid}: {e}; rolled back, VM {src_vmid}: {back}")
-    out.append(f"VM {dst_vmid}: {r}")
+            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid} failed too: {e2}; no "
+                            f"VM drives {spec} now (VM {src_vmid}'s saved kms= is unchanged)")
+        raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back, VM {src_vmid}: {back}")
+    try:
+        r = display_attach(cp_b, spec, copy_a, follow_b, take_b, prefix=pb, gen=st_b["gen"])
+        out.append(f"VM {dst_vmid}: {r}")
+    except KmsUnknown as e:
+        now = _reconcile(cp_b, pb, f"VM {dst_vmid}")
+        if now["attached"] and now["spec"] == spec:
+            out.append(f"VM {dst_vmid}: attach reply lost ({e}); its status says attached {spec} (gen {now['gen']})")
+        elif now["attached"]:
+            raise QdevError(f"move {spec}: VM {dst_vmid}'s attach reply was lost and it drives {now['spec']}: the state "
+                            f"is UNKNOWN; VM {src_vmid} was detached")
+        else:
+            rollback(f"attach reply lost ({e}) and not attached")
+    except QdevError as e:
+        rollback(str(e))
+    # 3. the saved owner: B first, then A (a failure leaves at least one config naming the output)
     if persist:
-        _persist_kms(conf_a, dev_a, None, False)
-        conf_b = load_conf(dst_vmid) if dst_vmid == src_vmid else conf_b
-        dev_b = find_device(conf_b, dev_b["id"])
-        _persist_kms(conf_b, dev_b, spec, copy_a)
-        out.append(f"saved: VM {src_vmid} {dev_a['id']} kms cleared, VM {dst_vmid} {dev_b['id']} kms={spec}")
+        if src_vmid == dst_vmid:
+            conf = load_conf(src_vmid)
+            da, db = find_device(conf, dev_a["id"]), find_device(conf, dev_b["id"])
+            _set_kms(db, spec, copy=copy_a, follow=follow_b, take_console=take_b)
+            _set_kms(da, None)
+            try:
+                save_conf(conf)
+            except OSError as e:
+                raise QdevError(f"move {spec} done live; VM {src_vmid}'s config could not be saved ({e}): it still names "
+                                f"{dev_a['id']} (a cold start gives the output back to it)")
+        else:
+            try:
+                _persist_kms(dst_vmid, dev_b["id"], spec, copy=copy_a, follow=follow_b, take_console=take_b)
+            except OSError as e:
+                raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config could not be saved ({e}); VM "
+                                f"{src_vmid}'s saved kms= still names {spec} (a cold start gives it back to VM "
+                                f"{src_vmid}); run display-attach on VM {dst_vmid} again to save it")
+            try:
+                _persist_kms(src_vmid, dev_a["id"], None)
+            except OSError as e:
+                raise QdevError(f"move {spec} done live, VM {dst_vmid} saved; VM {src_vmid}'s kms= could not be cleared "
+                                f"({e}): both configs name {spec} (the second to start is refused the card): run "
+                                f"qdevctl display-detach {src_vmid} --id {dev_a['id']} once it runs, or edit the device")
+        out.append(f"saved: VM {dst_vmid} {dev_b['id']} kms={spec} {kms_policy(follow_b, take_b)}, VM {src_vmid} "
+                   f"{dev_a['id']} kms cleared")
     return out
 
 def gpu_socket(vmid: int, dev_id: str) -> Path:
@@ -739,6 +880,8 @@ def build_args(vmid: int, dev: dict) -> list[str]:
         args += ["--display-p2p", str(device_display(vmid, dev["id"]))]
     if dev.get("kms"):
         args += ["--kms", dev["kms"]] + (["--kms-copy"] if dev.get("kms_copy") else [])
+        if dev.get("kms_policy"):            # a saved runtime attach; without it the legacy start-time --kms
+            args += ["--kms-policy", dev["kms_policy"]]
     qsm = Path(QSM_BUS.format(vmid=vmid))
     if dev.get("display", True) and qsm.exists():
         args += ["--qemu-display", f"unix:path={qsm}", "--qemu-display-dest", "org.qemu", "--qemu-console", "0"]
@@ -1426,6 +1569,9 @@ def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | No
     if args is not None:
         new["args"] = args
     if kms is not None:
+        if (kms or None) != dev.get("kms"):      # another output: the saved runtime attach options were for the old one
+            new.pop("kms_policy", None)
+            new["kms_copy"] = False
         new["kms"] = kms or None
     if display is not None:
         new["display"] = bool(display)

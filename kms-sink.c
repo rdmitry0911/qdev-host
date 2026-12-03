@@ -20,6 +20,7 @@
 #include <glib-unix.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <linux/udmabuf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -55,6 +56,15 @@ struct kms {
     drmModeModeInfo *modes; int nmodes; uint16_t mm_w, mm_h; bool connected;
     /* the last zero-copy refusal: the step that refused and its errno (kms_get_state; the cross-GPU comparison) */
     int zc_errno; char zc_step[24];
+    /* the last scan-out setup the kernel refused (kms_get_state; a runtime attach refuses on it), 0: none */
+    int setup_errno; char setup_step[16];
+    /* the route before this sink changed anything (kms_open_ex with free_crtc), restored by kms_close:
+     * orig_crtc lit the connector (0: it was dark) together with orig_conns (the connector and its clones) in
+     * orig_saved's mode/fb; crtc_touched: a SetCrtc of ours put the connector on crtc_id.  DPMS: the connector's value
+     * before open (dpms_prop 0: no DPMS property; dpms_set: open changed it). */
+    bool route_kept, crtc_touched;
+    uint32_t orig_crtc; drmModeCrtc *orig_saved; uint32_t *orig_conns; int norig_conns;
+    uint32_t dpms_prop; uint64_t dpms_orig; bool dpms_set;
     /* Entry points (kms_scanout, kms_update, kms_cursor) only record the desired state; the checked commits below change
      * the acknowledged fields (mode_set, zero_copy, mode, front, the cursor's on/bound) and say so in the log.
      * crtc_epoch: ++ on every acknowledged CRTC configuration (mode set, zero-copy switch, scanout off->on).
@@ -153,6 +163,7 @@ static bool zc_setup_fb(kms_t *k, uint32_t w, uint32_t h, uint32_t stride, uint3
         LOG("zero-copy: drmModeSetCrtc: %s", strerror(e)); zc_refused(k, "setcrtc", e); drmModeRmFB(k->fd, fb); return false;
     }
     if (k->zc_fb) drmModeRmFB(k->fd, k->zc_fb);
+    k->crtc_touched = true;
     k->zc_fb = fb; k->zero_copy = true; k->mode_set = true;
     drmModeCrtc *c = drmModeGetCrtc(k->fd, k->crtc_id);
     LOG("zero-copy: %s scans out the device memfd directly: CRTC fb %u (ours %u), %ux%u pitch %u offset %u",
@@ -196,25 +207,42 @@ static void dumb_destroy(kms_t *k, dumb_t *b)
     memset(b, 0, sizeof(*b));
 }
 
-static void read_edid(kms_t *k, drmModeConnector *c, bool dpms_on)
+/* The connector's EDID blob (out, len; NULL/0: the connector has none) and its DPMS property.  False when a property
+ * or the blob cannot be read (out then holds what could be read: open keeps it, a refresh discards it).  dpms_on (open): DPMS on, the previous value kept for
+ * kms_close. */
+static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out, uint32_t *len)
 {
+    *out = NULL; *len = 0;
     drmModeObjectProperties *props = drmModeObjectGetProperties(k->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR);
-    if (!props) return;
+    if (!props) return false;
+    bool ok = true;
     for (uint32_t i = 0; i < props->count_props; i++) {
         drmModePropertyRes *p = drmModeGetProperty(k->fd, props->props[i]);
-        if (!p) continue;
-        if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB)) {
-            drmModePropertyBlobRes *b = props->prop_values[i] ? drmModeGetPropertyBlob(k->fd, props->prop_values[i]) : NULL;
-            g_free(k->edid); k->edid = NULL; k->edid_len = 0;
-            if (b && b->length >= 128) { k->edid = g_memdup2(b->data, b->length); k->edid_len = b->length; }
+        if (!p) { ok = false; continue; }
+        if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB) && props->prop_values[i]) {
+            drmModePropertyBlobRes *b = drmModeGetPropertyBlob(k->fd, props->prop_values[i]);
+            if (!b) ok = false;
+            else if (b->length >= 128) { g_free(*out); *out = g_memdup2(b->data, b->length); *len = b->length; }
             if (b) drmModeFreePropertyBlob(b);
         }
-        if (dpms_on && !strcmp(p->name, "DPMS")) drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
+        if (dpms_on && !strcmp(p->name, "DPMS")) {
+            k->dpms_prop = p->prop_id; k->dpms_orig = props->prop_values[i];
+            if (k->dpms_orig != DRM_MODE_DPMS_ON &&
+                drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON) == 0)
+                k->dpms_set = true;
+        }
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
+    return ok;
 }
-static void find_edid(kms_t *k, drmModeConnector *c) { read_edid(k, c, true); }
+/* open: the EDID as far as it can be read (the start-time --kms behaviour), DPMS on */
+static void find_edid(kms_t *k, drmModeConnector *c)
+{
+    uint8_t *e; uint32_t n;
+    read_edid(k, c, true, &e, &n);
+    g_free(k->edid); k->edid = e; k->edid_len = n;
+}
 
 /* the connector's modes, physical size and connection as the provider reports them */
 static void keep_connector(kms_t *k, drmModeConnector *c)
@@ -226,51 +254,99 @@ static void keep_connector(kms_t *k, drmModeConnector *c)
     k->connected = c->connection == DRM_MODE_CONNECTED;
 }
 
-/* A CRTC this connector may take: its current one unless that lights another connector, else the first possible
- * CRTC that lights no other connector (0: none).  Another connector's CRTC is its encoder's crtc_id. */
-static uint32_t free_crtc_for(kms_t *k, drmModeRes *res, drmModeConnector *conn, char *why, size_t n)
+/* A CRTC this connector may take, from a qualified inventory: every other connector and every encoder that lights
+ * something must be read, else the occupancy is unknown and nothing is taken (*code -EIO).  A CRTC is occupied when
+ * another connector's encoder drives it (several connectors may share one: clones).  The pick is the connector's
+ * current CRTC when no other connector shares it, else the first CRTC that one of its encoders can drive
+ * (possible_crtcs: bit i = res->crtcs[i], i < 32) and that lights no connector (*code -EBUSY when none).
+ * The route before any change is kept for kms_close: the current CRTC, its state and every connector it lights. */
+static int crtc_index_of(drmModeRes *res, uint32_t id)
 {
-    uint32_t busy[32]; int nbusy = 0; char who[32][32];
-    for (int i = 0; i < res->count_connectors && nbusy < 32; i++) {
+    for (int i = 0; i < res->count_crtcs; i++) if (res->crtcs[i] == id) return i;
+    return -1;
+}
+static uint32_t free_crtc_for(kms_t *k, drmModeRes *res, drmModeConnector *conn, char *why, size_t n, int *code)
+{
+    int nc = res->count_crtcs > 0 ? res->count_crtcs : 0;
+    uint32_t *lit = g_new0(uint32_t, nc ? nc : 1);           /* per CRTC index: how many other connectors it lights */
+    g_autofree char *first = g_new0(char, (size_t)(nc ? nc : 1) * 32);   /* per CRTC index: the first of them */
+    uint32_t *peers = g_new0(uint32_t, res->count_connectors + 1);       /* other connectors and their CRTC */
+    uint32_t *peer_crtc = g_new0(uint32_t, res->count_connectors + 1);
+    int npeers = 0;
+    uint32_t pick = 0, cur_crtc = 0;
+    *code = -EIO;
+    for (int i = 0; i < res->count_connectors; i++) {
         if (res->connectors[i] == conn->connector_id) continue;
         drmModeConnector *o = drmModeGetConnector(k->fd, res->connectors[i]);
-        if (!o) continue;
-        drmModeEncoder *e = o->encoder_id ? drmModeGetEncoder(k->fd, o->encoder_id) : NULL;
-        if (e && e->crtc_id) {
-            busy[nbusy] = e->crtc_id;
-            snprintf(who[nbusy], sizeof(who[0]), "%s-%u", drmModeGetConnectorTypeName(o->connector_type) ?: "Unknown",
-                     o->connector_type_id);
-            nbusy++;
+        if (!o) { snprintf(why, n, "connector %u cannot be read: which CRTCs are free is unknown", res->connectors[i]); goto out; }
+        uint32_t crtc = 0;
+        if (o->encoder_id) {
+            drmModeEncoder *e = drmModeGetEncoder(k->fd, o->encoder_id);
+            if (!e) {
+                snprintf(why, n, "encoder %u of connector %u cannot be read: which CRTCs are free is unknown", o->encoder_id,
+                         o->connector_id);
+                drmModeFreeConnector(o);
+                goto out;
+            }
+            crtc = e->crtc_id;
+            drmModeFreeEncoder(e);
         }
-        if (e) drmModeFreeEncoder(e);
+        if (crtc) {
+            int x = crtc_index_of(res, crtc);
+            if (x < 0) {
+                snprintf(why, n, "connector %u is lit by CRTC %u, which the card does not list", o->connector_id, crtc);
+                drmModeFreeConnector(o);
+                goto out;
+            }
+            if (!lit[x]++)
+                snprintf(first + (size_t)x * 32, 32, "%s-%u", drmModeGetConnectorTypeName(o->connector_type) ?: "Unknown",
+                         o->connector_type_id);
+            peers[npeers] = o->connector_id; peer_crtc[npeers] = crtc; npeers++;
+        }
         drmModeFreeConnector(o);
     }
-    uint32_t pick = 0;
-    drmModeEncoder *cur = conn->encoder_id ? drmModeGetEncoder(k->fd, conn->encoder_id) : NULL;
-    if (cur && cur->crtc_id) {
-        bool taken = false;
-        for (int b = 0; b < nbusy; b++) taken |= busy[b] == cur->crtc_id;
-        if (!taken) pick = cur->crtc_id;
+    if (conn->encoder_id) {
+        drmModeEncoder *cur = drmModeGetEncoder(k->fd, conn->encoder_id);
+        if (!cur) { snprintf(why, n, "the current encoder %u of %s cannot be read", conn->encoder_id, k->conn_name); goto out; }
+        cur_crtc = cur->crtc_id;
+        drmModeFreeEncoder(cur);
     }
-    if (cur) drmModeFreeEncoder(cur);
+    if (cur_crtc) {
+        int x = crtc_index_of(res, cur_crtc);
+        if (x < 0) { snprintf(why, n, "%s is lit by CRTC %u, which the card does not list", k->conn_name, cur_crtc); goto out; }
+        if (!lit[x]) pick = cur_crtc;
+    }
     for (int i = 0; i < conn->count_encoders && !pick; i++) {
         drmModeEncoder *e = drmModeGetEncoder(k->fd, conn->encoders[i]);
-        if (!e) continue;
-        for (int c = 0; c < res->count_crtcs && !pick; c++) {
-            if (!(e->possible_crtcs & (1u << c))) continue;
-            bool taken = false;
-            for (int b = 0; b < nbusy; b++) taken |= busy[b] == res->crtcs[c];
-            if (!taken) pick = res->crtcs[c];
-        }
+        if (!e) continue;                                     /* an encoder that cannot be read is not used */
+        for (int c = 0; c < nc && c < 32 && !pick; c++)
+            if ((e->possible_crtcs & (1u << c)) && !lit[c]) pick = res->crtcs[c];
         drmModeFreeEncoder(e);
     }
     if (!pick) {
         GString *g = g_string_new(NULL);
-        for (int b = 0; b < nbusy; b++) g_string_append_printf(g, "%s%s on CRTC %u", b ? ", " : "", who[b], busy[b]);
+        for (int c = 0; c < nc; c++)
+            if (lit[c]) g_string_append_printf(g, "%s%s%s on CRTC %u", g->len ? ", " : "", first + (size_t)c * 32,
+                                               lit[c] > 1 ? " and clones" : "", res->crtcs[c]);
         snprintf(why, n, "no free CRTC for %s: every CRTC it can use lights another connector (%s)", k->conn_name,
                  g->len ? g->str : "none listed");
         g_string_free(g, TRUE);
+        *code = -EBUSY;
+        goto out;
     }
+    /* the route to restore: the current CRTC (if any), its state and every connector it lights */
+    k->route_kept = true;
+    k->orig_crtc = cur_crtc;
+    if (cur_crtc) {
+        k->orig_saved = drmModeGetCrtc(k->fd, cur_crtc);
+        if (!k->orig_saved) { snprintf(why, n, "CRTC %u cannot be read: the route to restore is unknown", cur_crtc); pick = 0; goto out; }
+        k->orig_conns = g_new0(uint32_t, npeers + 1);
+        k->orig_conns[k->norig_conns++] = conn->connector_id;
+        for (int i = 0; i < npeers; i++) if (peer_crtc[i] == cur_crtc) k->orig_conns[k->norig_conns++] = peers[i];
+    }
+    *code = 0;
+out:
+    g_free(lit); g_free(peers); g_free(peer_crtc);
     return pick;
 }
 
@@ -296,7 +372,14 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
     k->verbose = o->verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;
     k->fd = open(path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { int e = errno; OPEN_FAIL(-e, "open %s: %s", path, strerror(e)); }
-    snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+    if (o->check_rdev) {   /* the file opened is the card the caller probed (a path changed since: closed again) */
+        struct stat st;
+        if (fstat(k->fd, &st) < 0 || !S_ISCHR(st.st_mode) || (uint64_t)st.st_rdev != o->rdev)
+            OPEN_FAIL(-ENODEV, "%s is not the probed device %s (%u:%u)", path, o->card_name ? o->card_name : "",
+                      major((dev_t)o->rdev), minor((dev_t)o->rdev));
+    }
+    if (o->card_name && o->card_name[0]) snprintf(k->card, sizeof(k->card), "%s", o->card_name);
+    else snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
     int mr = drmSetMaster(k->fd);
     if (mr < 0) {
         int e = drm_err(mr);
@@ -323,8 +406,9 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
     k->conn_id = conn->connector_id;
     if (o->free_crtc) {
         char why[256] = "";
-        k->crtc_id = free_crtc_for(k, res, conn, why, sizeof(why));
-        if (!k->crtc_id) OPEN_FAIL(-EBUSY, "%s", why);
+        int fc = 0;
+        k->crtc_id = free_crtc_for(k, res, conn, why, sizeof(why), &fc);
+        if (!k->crtc_id) OPEN_FAIL(fc ? fc : -EBUSY, "%s", why);
     } else {
         /* crtc: the connector's current encoder, else the first possible one */
         drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(k->fd, conn->encoder_id) : NULL;
@@ -354,8 +438,12 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
 fail:
     if (conn) drmModeFreeConnector(conn);
     if (res) drmModeFreeResources(res);
+    if (k->dpms_set) drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
     if (master) drmDropMaster(k->fd);
     if (k->fd >= 0) close(k->fd);
+    if (k->orig_saved) drmModeFreeCrtc(k->orig_saved);
+    if (k->saved) drmModeFreeCrtc(k->saved);
+    g_free(k->orig_conns);
     g_free(k->edid);
     g_free(k->modes);
     g_free(k);
@@ -367,7 +455,9 @@ bool kms_refresh_connector(kms_t *k)
 {
     drmModeConnector *c = drmModeGetConnector(k->fd, k->conn_id);
     if (!c) return false;
-    read_edid(k, c, false);
+    uint8_t *e; uint32_t n;
+    if (!read_edid(k, c, false, &e, &n)) { g_free(e); drmModeFreeConnector(c); return false; }
+    g_free(k->edid); k->edid = e; k->edid_len = n;   /* one probe: connection, modes, size and EDID together */
     keep_connector(k, c);
     drmModeFreeConnector(c);
     return true;
@@ -375,9 +465,7 @@ bool kms_refresh_connector(kms_t *k)
 int kms_modes(kms_t *k, const struct _drmModeModeInfo **modes) { *modes = k->modes; return k->nmodes; }
 void kms_mm(kms_t *k, uint16_t *w, uint16_t *h) { *w = k->mm_w; *h = k->mm_h; }
 const char *kms_card_name(kms_t *k) { return k->card; }
-/* RED r3: the interface only (the behaviour is in the GREEN commit) */
 bool kms_connected(kms_t *k) { return k->connected; }
-void kms_close_ex(kms_t *k, kms_close_report *rep) { if (rep) memset(rep, 0, sizeof(*rep)); kms_close(k); }
 void kms_get_state(kms_t *k, kms_state *st)
 {
     memset(st, 0, sizeof(*st));
@@ -388,6 +476,7 @@ void kms_get_state(kms_t *k, kms_state *st)
     st->zc_errno = k->zc_errno; snprintf(st->zc_step, sizeof(st->zc_step), "%s", k->zc_step);
     st->flips_in_flight = (uint32_t)k->flip_pending + k->flips_abandoned;
     st->crtc_id = k->crtc_id;
+    st->setup_errno = k->setup_errno; snprintf(st->setup_step, sizeof(st->setup_step), "%s", k->setup_step);
 }
 
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
@@ -502,6 +591,7 @@ static void scanout_drop(kms_t *k, const char *what, int err)
 {
     if (!k->setup_failed) LOG("%s: %s: no scanout until the mode is set again", what, strerror(err));
     k->setup_failed = true;
+    k->setup_errno = err ? err : EIO; snprintf(k->setup_step, sizeof(k->setup_step), "%s", what);
     if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
     flip_abandon(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
@@ -563,7 +653,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
             if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
             flip_abandon(k);
             for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
-            k->off_failed = false; k->setup_failed = false;
+            k->off_failed = false; k->setup_failed = false; k->setup_errno = 0; k->setup_step[0] = 0;
             cursor_sync(k);
             return;
         }
@@ -594,6 +684,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->mode = best; k->ox = ox; k->oy = oy;    /* acknowledged */
         k->front = 0;
         k->mode_set = true;
+        k->crtc_touched = true;
         k->crtc_epoch++;
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
         LOG("mode %ux%u@%u on %s (%s), guest %ux%u at +%d+%d", k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh,
@@ -605,7 +696,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->scan_epoch++;
         if (!was_on) k->crtc_epoch++;
     }
-    k->off_failed = false; k->setup_failed = false;
+    k->off_failed = false; k->setup_failed = false; k->setup_errno = 0; k->setup_step[0] = 0;
     cursor_sync(k);
     flip_sync(k);
 }
@@ -848,19 +939,64 @@ bool kms_dump_front(kms_t *k, const char *path)
     return true;
 }
 
-void kms_close(kms_t *k)
+/* The route back: the cursor plane first (the restored picture never shows the guest's glyph), then the CRTCs:
+ *   - kms_open_ex with free_crtc (route_kept): if our SetCrtc moved the connector off its own CRTC (a clone, or it was
+ *     dark), the CRTC we took is switched off and the original CRTC gets its mode, frame buffer and every connector it
+ *     lit before (orig_conns); if we used the connector's own CRTC, that CRTC gets its saved state back;
+ *   - otherwise (start-time --kms) the CRTC we used gets its saved state, or is switched off;
+ * then DPMS as it was, the buffers, DropMaster, close.  Every refused step is reported (rep), none stops the rest. */
+static int restore_route(kms_t *k)
 {
-    if (!k) return;
-    if (k->ev_watch) g_source_remove(k->ev_watch);
-    /* the plane first, so the restored console never shows the guest's glyph */
-    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
     int rr = 0;
+    if (k->route_kept) {
+        if (!k->crtc_touched) return 0;                       /* nothing of ours reached a CRTC */
+        if (k->orig_crtc != k->crtc_id) {
+            rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            if (rr < 0) LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(drm_err(rr)));
+        }
+        if (k->orig_crtc && k->orig_saved && k->orig_saved->mode_valid) {
+            int r2 = drmModeSetCrtc(k->fd, k->orig_crtc, k->orig_saved->buffer_id, k->orig_saved->x, k->orig_saved->y,
+                                    k->orig_conns, k->norig_conns, &k->orig_saved->mode);
+            if (r2 < 0) LOG("close: restoring CRTC %u with %d connector%s: %s", k->orig_crtc, k->norig_conns,
+                            k->norig_conns == 1 ? "" : "s", strerror(drm_err(r2)));
+            if (r2 < 0 && rr >= 0) rr = r2;
+        } else if (k->orig_crtc == k->crtc_id) {              /* our own CRTC was dark: dark again */
+            rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            if (rr < 0) LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(drm_err(rr)));
+        }
+        return rr;
+    }
     if (k->saved && k->saved->mode_valid)
         rr = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
     else if (k->mode_set)
         rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
     if (rr < 0) LOG("close: restoring the CRTC: %s", strerror(drm_err(rr)));
+    return rr;
+}
+
+void kms_close(kms_t *k) { kms_close_ex(k, NULL); }
+
+void kms_close_ex(kms_t *k, kms_close_report *rep)
+{
+    if (rep) memset(rep, 0, sizeof(*rep));
+    if (!k) return;
+    if (k->ev_watch) g_source_remove(k->ev_watch);
+    /* the plane first, so the restored console never shows the guest's glyph */
+    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    int rr = restore_route(k);
+    int dr = 0;
+    if (k->dpms_set) {
+        dr = drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
+        if (dr < 0) LOG("close: restoring DPMS %llu: %s", (unsigned long long)k->dpms_orig, strerror(drm_err(dr)));
+    }
+    if (rep) {
+        rep->cursor_err = cr < 0 ? drm_err(cr) : 0;
+        rep->crtc_err = rr < 0 ? drm_err(rr) : 0;
+        rep->dpms_err = dr < 0 ? drm_err(dr) : 0;
+    }
     if (k->saved) drmModeFreeCrtc(k->saved);
+    if (k->orig_saved) drmModeFreeCrtc(k->orig_saved);
+    g_free(k->orig_conns);
     if (cr < 0)   /* terminal: the handle of the still-bound buffer is left to the kernel, released with the fd */
         LOG("cursor: close: clearing the plane: %s: cursor buffer %d stays bound; its handle is released with the device",
             strerror(drm_err(cr)), k->cursor.bound);

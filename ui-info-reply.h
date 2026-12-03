@@ -38,6 +38,7 @@
  *             qmu_display_set_mode_list);
  *   -EINVAL   Invalid "<W>x<H> refused: ...": outside the device's limits (the
  *             plugin logs which one; the qdp ABI carries no reason);
+ *   UI_INFO_MONITOR_OWNED  Failed "<W>x<H> refused: the guest size follows the bound monitor ...";
  *   other     Failed, the errno text (-ENODEV stopped, -EIO, ...). */
 static inline const char *ui_info_dbus_error(int r, unsigned w, unsigned h, char *msg, size_t len)
 {
@@ -46,6 +47,10 @@ static inline const char *ui_info_dbus_error(int r, unsigned w, unsigned h, char
             msg[0] = 0;
         }
         return NULL;
+    }
+    if (r == UI_INFO_MONITOR_OWNED) {
+        snprintf(msg, len, "%ux%u refused: " UI_INFO_MONITOR_OWNED_TEXT, w, h);
+        return DISPLAY1_ERROR_FAILED;
     }
     if (r == -ENOTSUP) {
         snprintf(msg, len, "SetUIInfo is not supported");
@@ -63,7 +68,8 @@ static inline const char *ui_info_dbus_error(int r, unsigned w, unsigned h, char
     return DISPLAY1_ERROR_FAILED;
 }
 
-/* RED r3: the interface with the r2 control mapping (qdev-host.c ctl_command: -EBUSY = the monitor) */
+/* The control socket's "uiinfo" reply (qdev-host.c ctl_command) for host_ui_info's result r; plugin_ui_info: the
+ * plugin has a ui_info operation (else -ENOTSUP names the ABI). */
 static inline void ui_info_ctl_reply(int r, unsigned w, unsigned h, int plugin_ui_info, unsigned abi, char *out,
                                      size_t len)
 {
@@ -71,10 +77,10 @@ static inline void ui_info_ctl_reply(int r, unsigned w, unsigned h, int plugin_u
         snprintf(out, len, "ok queued %ux%u", w, h);
     } else if (r == QDP_UI_INFO_UNCHANGED) {
         snprintf(out, len, "ok unchanged %ux%u", w, h);
+    } else if (r == UI_INFO_MONITOR_OWNED) {
+        snprintf(out, len, "err %ux%u refused: " UI_INFO_MONITOR_OWNED_TEXT, w, h);
     } else if (r == -ENOTSUP && !plugin_ui_info) {
         snprintf(out, len, "err plugin has no ui_info (ABI %u)", abi);
-    } else if (r == -EBUSY) {
-        snprintf(out, len, "err %ux%u refused: " UI_INFO_MONITOR_OWNED_TEXT, w, h);
     } else {
         snprintf(out, len, "err %ux%u refused: %s", w, h, strerror(r < 0 ? -r : EINVAL));
     }
