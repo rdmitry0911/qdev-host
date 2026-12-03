@@ -34,6 +34,11 @@ typedef struct uvg_elf_info {
 int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, bool refuse_unloadable, char *out,
                          size_t outsz, int *fd_out, uvg_elf_info *info, char *why, size_t whylen);
 
+/* the same, from an open descriptor of the exact image (src names it for messages and gives the copy's directory) */
+int uvg_elf_private_copy_fd(int src_fd, const char *src, const char *tag, const char *new_soname,
+                            bool refuse_unloadable, char *out, size_t outsz, int *fd_out, uvg_elf_info *info,
+                            char *why, size_t whylen);
+
 /* path still names the file fd refers to (same device and inode): the object dlopen() mapped from the path is the
  * private image that was written and checked. */
 bool uvg_elf_same_file(const char *path, int fd);

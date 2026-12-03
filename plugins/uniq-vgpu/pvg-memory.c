@@ -420,7 +420,21 @@ static void pvg_table_remove_at(PvgState *s, unsigned i)
     pvg_region_unref(s, r);
 }
 
+static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, bool strict);
+
 void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
+{
+    (void)pvg_memory_dma_register_ex(s, in, false);
+}
+
+/* the core-reload replay: 0, or -errno when the region is invalid or a region with an fd could not be duplicated or
+ * mapped; nothing is inserted then (no unmapped tuple stands in for a region the predecessor had mapped) */
+int pvg_memory_dma_register_checked(PvgState *s, const qdp_dma_region *in)
+{
+    return pvg_memory_dma_register_ex(s, in, true);
+}
+
+static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, bool strict)
 {
     PvgMemory *m = &s->mem;
     PvgRegion *r;
@@ -428,7 +442,7 @@ void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
 
     if (!in || in->len == 0 || in->iova > UINT64_MAX - in->len) {
         pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] dma_register: invalid region\n");
-        return;
+        return -EINVAL;
     }
     r = g_new0(PvgRegion, 1);
     r->refs = 1;                    /* the table */
@@ -458,6 +472,12 @@ void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
             } else {
                 r->map = (uint8_t *)map + delta;
             }
+        }
+        if (strict && !r->map) {
+            int e = errno ? -errno : -EIO;
+
+            g_free(r);
+            return e;
         }
     }
 
@@ -494,6 +514,7 @@ void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
             r->iova, r->len, r->map ? "yes" : "no", r->fd_offset,
             (r->prot & PROT_READ) ? "r" : "-", (r->prot & PROT_WRITE) ? "w" : "-",
             m->ntab);
+    return 0;
 }
 
 void pvg_memory_dma_unregister(PvgState *s, const qdp_dma_region *in)
@@ -568,4 +589,16 @@ unsigned pvg_memory_release_all(PvgState *s)
     pinned = m->live ? m->live->len : 0;
     pthread_mutex_unlock(&m->live_lock);
     return pinned;
+}
+
+/* the state is being freed and nothing pins a region: the live wrapper goes too (never while an owner may still look
+ * a region up through it) */
+void pvg_memory_free_live(PvgState *s)
+{
+    PvgMemory *m = &s->mem;
+
+    if (m->live && m->live->len == 0) {
+        g_ptr_array_free(m->live, TRUE);
+        m->live = NULL;
+    }
 }

@@ -44,12 +44,32 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef UVG_SHIM_TEST_FAULTS
+/* TEST ONLY (the shim's test build, never shipped): one-shot allocation faults under UVG_TEST_FAULT_DIR, as the cores'
+ * (shim_core_alloc, shim_registry_grow, shim_control_args). */
+static bool shim_test_fault(const char *point)
+{
+    const char *dir = getenv("UVG_TEST_FAULT_DIR");
+    char path[512];
+
+    if (!dir) {
+        return false;
+    }
+    snprintf(path, sizeof(path), "%s/%s", dir, point);
+    return unlink(path) == 0;
+}
+#define SHIM_TEST_FAULT(point) shim_test_fault(point)
+#else
+#define SHIM_TEST_FAULT(point) false
+#endif
+
 #define SHIM_NAME        "uniq-vgpu"
 #define SHIM_VERSION     "0.4-shim"
 #define SHIM_CORE_FILE   "uniq-vgpu-core.so"
 #define SHIM_MAX_TAGS    64
 
 typedef struct ShimCore {
+    struct ShimCore    *next_resident;  /* retired cores kept mapped (teardown(NULL) at process exit) */
     void               *handle;
     const uvg_core_ops *ops;
     char               *path;          /* as given */
@@ -65,6 +85,7 @@ static struct {
     uint32_t            edid_len;
     char               *args;            /* the plugin args without core= */
     ShimCore           *active;          /* NULL: the device is down (a core reload and its rollback both failed) */
+    ShimCore           *residents;       /* retired cores whose retire() kept them mapped */
     void               *priv;            /* the active core's device */
     char                envelope[64];    /* frozen at setup */
     bool                quiesced;        /* between the host's quiesce() and resume() */
@@ -244,10 +265,18 @@ static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why
         r = -EPROTO;
         goto refuse;
     }
-    m = calloc(1, sizeof(*m));
+    m = SHIM_TEST_FAULT("shim_core_alloc") ? NULL : calloc(1, sizeof(*m));
+    if (m) {
+        m->path = strdup(path);
+    }
+    if (!m || !m->path) {
+        free(m);
+        snprintf(why, whylen, "no memory for the core %.300s (refused before any hand-over)", path);
+        r = -ENOMEM;
+        goto refuse;
+    }
     m->handle = h;
     m->ops = ops;
-    m->path = strdup(path);
     m->serial = ++sh.loads;
     m->svc = (uvg_shim_services){
         .size = sizeof(uvg_shim_services), .abi_major = UVG_SHIM_ABI_MAJOR, .abi_minor = UVG_SHIM_ABI_MINOR,
@@ -283,6 +312,8 @@ static void shim_release(ShimCore *m, void *priv, const char *what)
         shim_unload(m);
     } else {
         sh.resident++;
+        m->next_resident = sh.residents;
+        sh.residents = m;
         shim_log(1, "core %s (#%" PRIu64 ", %s) retired with residue (%d): it stays mapped (%" PRIu64 " resident)",
                  m->path, m->serial, what, rr, sh.resident);
     }
@@ -531,6 +562,7 @@ static char *shim_default_core(void)
 static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, void **priv)
 {
     char why[768] = "", *core = NULL;
+    bool core_given = false;
     size_t alen = args ? strlen(args) : 0;
     ShimCore *m;
     void *cpriv = NULL;
@@ -549,11 +581,22 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     sh.host_ops = env->host_ops;
     if (env->edid && env->edid_len) {
         sh.edid = malloc(env->edid_len);
+        if (!sh.edid) {
+            fprintf(stderr, "[uniq-vgpu][shim] [ERROR] no memory for the EDID copy\n");
+            return -ENOMEM;
+        }
         memcpy(sh.edid, env->edid, env->edid_len);
         sh.edid_len = env->edid_len;
     }
     /* core=PATH is the shim's; the rest goes to the core as it is */
     sh.args = calloc(1, alen + 1);
+    if (!sh.args) {
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] no memory for the plugin args\n");
+        free(sh.edid);
+        sh.edid = NULL;
+        sh.edid_len = 0;
+        return -ENOMEM;
+    }
     for (const char *p = args; p && *p;) {
         const char *e = strchr(p, ',');
         size_t n = e ? (size_t)(e - p) : strlen(p);
@@ -561,6 +604,7 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         if (n > 5 && !strncmp(p, "core=", 5)) {
             free(core);
             core = strndup(p + 5, n - 5);
+            core_given = true;
         } else if (n) {
             size_t l = strlen(sh.args);
 
@@ -568,8 +612,18 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         }
         p = e ? e + 1 : p + n;
     }
-    if (!core) {
+    if (!core && !core_given) {
         core = shim_default_core();
+    }
+    if (!core) {
+        /* never another core than the one asked for (or the default): no memory for its path is a refusal */
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] no memory for the core path\n");
+        free(sh.args);
+        free(sh.edid);
+        sh.args = NULL;
+        sh.edid = NULL;
+        sh.edid_len = 0;
+        return -ENOMEM;
     }
     r = shim_load_core(core, false, &m, why, sizeof(why));
     if (r) {
@@ -610,6 +664,11 @@ static void shim_teardown(void *priv)
 {
     if (sh.active) {
         sh.active->ops->teardown(sh.priv);
+    }
+    /* uvg-core.h: a retired core kept mapped gets teardown(NULL) at process exit (a Session it kept because its
+     * producers never reached their barrier delivers the stored exception here, before the PCI parent goes) */
+    for (ShimCore *m = sh.residents; m; m = m->next_resident) {
+        m->ops->teardown(NULL);
     }
 }
 
@@ -653,7 +712,7 @@ static void shim_dma_register(void *priv, const qdp_dma_region *region)
 {
     if (sh.nregions == sh.cap) {
         size_t cap = sh.cap ? sh.cap * 2 : 16;
-        qdp_dma_region *n = realloc(sh.regions, cap * sizeof(*n));
+        qdp_dma_region *n = SHIM_TEST_FAULT("shim_registry_grow") ? NULL : realloc(sh.regions, cap * sizeof(*n));
 
         if (!n) {
             sh.registry_lost = true;     /* core reloads are refused from now on: a successor would miss it */
@@ -877,8 +936,12 @@ static int shim_control(void *priv, const char *line, uint32_t flags, const qdp_
         return 0;
     }
     if (!strncmp(line, "reload", 6) && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
-        char *args = strdup(line + 6);
+        char *args = SHIM_TEST_FAULT("shim_control_args") ? NULL : strdup(line + 6);
 
+        if (!args) {
+            reply->fn(reply->host, -ENOMEM, "reload refused: no memory for its arguments (nothing changed)");
+            return 0;
+        }
         shim_control_reload(args, flags, reply);
         free(args);
         return 0;

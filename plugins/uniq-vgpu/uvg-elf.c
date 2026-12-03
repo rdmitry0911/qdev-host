@@ -45,6 +45,13 @@ bool uvg_elf_same_file(const char *path, int fd)
 int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, bool refuse_unloadable, char *out,
                          size_t outsz, int *fd_out, uvg_elf_info *info, char *why, size_t whylen)
 {
+    return uvg_elf_private_copy_fd(-1, src, tag, new_soname, refuse_unloadable, out, outsz, fd_out, info, why, whylen);
+}
+
+int uvg_elf_private_copy_fd(int src_fd, const char *src, const char *tag, const char *new_soname,
+                            bool refuse_unloadable, char *out, size_t outsz, int *fd_out, uvg_elf_info *info,
+                            char *why, size_t whylen)
+{
     unsigned char *buf = NULL;
     char detail[256] = "";
     int fd = -1, ofd = -1, rc;
@@ -61,10 +68,11 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
     if (outsz) {
         out[0] = '\0';
     }
-    fd = open(src, O_RDONLY | O_CLOEXEC);
+    /* src_fd: the exact image an earlier load kept (read from offset 0, the descriptor stays the caller's) */
+    fd = src_fd >= 0 ? fcntl(src_fd, F_DUPFD_CLOEXEC, 0) : open(src, O_RDONLY | O_CLOEXEC);
     if (fd < 0 || fstat(fd, &st) != 0) {
         rc = -errno;
-        snprintf(why, whylen, "cannot open %s: %s", src, strerror(-rc));
+        snprintf(why, whylen, "cannot open %s%s: %s", src, src_fd >= 0 ? " (its kept image)" : "", strerror(-rc));
         goto out;
     }
     size = (uint64_t)st.st_size;
@@ -80,7 +88,7 @@ int uvg_elf_private_copy(const char *src, const char *tag, const char *new_sonam
         goto out;
     }
     for (size_t got = 0; got < (size_t)size;) {
-        ssize_t n = read(fd, buf + got, (size_t)size - got);
+        ssize_t n = pread(fd, buf + got, (size_t)size - got, (off_t)got);
 
         if (n < 0 && errno == EINTR) {
             continue;
