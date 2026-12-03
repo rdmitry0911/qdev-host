@@ -290,6 +290,22 @@ native fixture passed 172/0 and qdev-host compiled. Test and PVE driver SHA-256 
 `evidence/runs/audit-ud2-w7h-r4-20261203/alias-red/` and `alias-green/` contain inputs and bounded logs. The
 unchanged PVE framing/terminal/display receipts retain their original identities. No real DRM or guest was exercised.
 
+### Auditor follow-up: rollback ownership reporting
+
+When destination attach and source rollback both fail, the client now reports the target monitor's ownership as
+unknown and asks for both device statuses. If the rollback reply is lost, it includes the source status it actually
+observed, including a different attached output or a detached source. The earlier unconditional claim that no VM
+drives the target was unsupported. Mutation ordering is unchanged; correlation of a same-output lost reply with the
+requested operation remains open.
+
+A compiled native test drives the production move function with control doubles for a refused rollback and two lost
+rollback replies. The unchanged test returned 0/3 on `1051e5d` and 3/3 after the repair. Test and driver SHA-256
+values were `7e2fec3cdad2bbff9ad864dfd9d293589194f22f41fa2ff1fd85d71c47a6ea77` and
+`27d05b7c4d8590b96445316b36d59651fa31dbff7a3b578cb10baa68de90bcf6`. The existing socket-double PVE suite's false
+ownership assertion was corrected: it returned 21/22 before and 22/22 after. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/rollback-red/` and `rollback-green/` contain inputs and bounded logs. No
+real monitor or guest was exercised.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`

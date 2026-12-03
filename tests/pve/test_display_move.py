@@ -250,7 +250,8 @@ class DisplayMove(unittest.TestCase):
         finally:
             sys.stderr = old
         self.assertEqual(rc, 1)
-        self.assertIn("no VM drives", err.getvalue())
+        self.assertIn("ownership of /dev/dri/card7:DP-1 is UNKNOWN", err.getvalue())
+        self.assertNotIn("no VM drives", err.getvalue())
         self.assertEqual(n.conf_kms(145)[0], SPEC)      # the saved owner is unchanged: a cold start takes it back
 
     def test_move_preconditions(self):

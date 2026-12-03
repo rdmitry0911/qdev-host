@@ -186,6 +186,13 @@ tools/pve-control-terminal-test: tools/pve-control-terminal-test.c tests/pve/con
 pve-control-terminal-test: tools/pve-control-terminal-test
 	tools/pve-control-terminal-test
 
+# Native assertions for truthful move-rollback outcome reporting.
+tools/pve-rollback-outcome-test: tools/pve-rollback-outcome-test.c tests/pve/rollback_outcome_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-rollback-outcome-test
+pve-rollback-outcome-test: tools/pve-rollback-outcome-test
+	tools/pve-rollback-outcome-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

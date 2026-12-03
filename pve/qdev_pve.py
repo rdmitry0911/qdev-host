@@ -833,11 +833,15 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
             if back_st["attached"] and back_st["spec"] == spec:
                 raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back (VM {src_vmid}'s reply was "
                                 f"lost, its status says attached)")
-            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid}: {e2}; no VM drives "
-                            f"{spec} now (VM {src_vmid}'s saved kms= is unchanged)")
+            observed = (f"VM {src_vmid} now drives {back_st['spec']}" if back_st["attached"]
+                        else f"VM {src_vmid} reports detached")
+            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid}: {e2}; {observed}; "
+                            f"ownership of {spec} is UNKNOWN; check both device statuses before retrying "
+                            f"(this move did not update VM {src_vmid}'s saved kms=)")
         except QdevError as e2:
-            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid} failed too: {e2}; no "
-                            f"VM drives {spec} now (VM {src_vmid}'s saved kms= is unchanged)")
+            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid} failed too: {e2}; "
+                            f"ownership of {spec} is UNKNOWN; check both device statuses before retrying "
+                            f"(this move did not update VM {src_vmid}'s saved kms=)")
         raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back, VM {src_vmid}: {back}")
     try:
         r = display_attach(cp_b, spec, copy_a, follow_b, take_b, prefix=pb, gen=st_b["gen"])
