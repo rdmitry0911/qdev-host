@@ -9,7 +9,10 @@
  * Variants (-D): STUB_ID "A"; STUB_ABI_MAJOR; STUB_SMALL_OPS (ops size below v1); STUB_NO_SYMBOL; STUB_ENVELOPE;
  * STUB_FAIL_CREATE (create from a record refuses); STUB_EXPORT_BUSY (export refuses, -EBUSY); STUB_EXTRA_OPT (exports
  * one more, optional, tag); STUB_EXTRA_MU (exports a must-understand tag the other stubs do not know); STUB_RESIDENT
- * (retire reports residue); STUB_STATIC_TLS (initial-exec TLS: DF_STATIC_TLS, must be refused).
+ * (retire reports residue); STUB_STATIC_TLS (initial-exec TLS: DF_STATIC_TLS, must be refused); STUB_NO_OP (a mandatory
+ * op, retire, is NULL: must be refused); STUB_EXPORT_LOST (export passes its point of no return and returns
+ * UVG_EXPORT_LOST with a complete record); STUB_EXPORT_DOWN (UVG_EXPORT_LOST with its resources but no record bytes).
+ * The NODELETE variant is stub A linked with -z nodelete (must be refused).
  *
  * BAR0: read 0x0 = 0xC0DE0000 | slot; read 0x4 = scanout inode low 32 bits; write 0x10 = raise one IRQ (latched while
  * quiesced, delivered by resume).
@@ -410,6 +413,11 @@ static int stub_export(void *priv, uint32_t flags, uvg_record *out, char *why, s
     if (r) {
         return r;
     }
+#ifdef STUB_EXPORT_DOWN
+    free(out->bytes);              /* past the point of no return: not even a record */
+    out->bytes = NULL;
+    out->len = 0;
+#endif
     out->fds[0] = s->scan_fd;      /* ownership moves to the record */
     out->nfds = 1;
     s->scan_fd = -1;
@@ -418,7 +426,12 @@ static int stub_export(void *priv, uint32_t flags, uvg_record *out, char *why, s
         me->records_made++;
         me->alive--;
     }
+#if defined(STUB_EXPORT_LOST) || defined(STUB_EXPORT_DOWN)
+    snprintf(why, whylen, "stub %s lost the state past its point of no return", STUB_ID);
+    return UVG_EXPORT_LOST;
+#else
     return 0;
+#endif
 }
 
 static void stub_free_record(uvg_record *rec)
@@ -440,7 +453,7 @@ static void stub_free_record(uvg_record *rec)
     }
 }
 
-static int stub_retire(void *priv)
+__attribute__((unused)) static int stub_retire(void *priv)
 {
     Stub *s = priv;
 
@@ -707,7 +720,11 @@ static const uvg_core_ops stub_ops = {
     .create = stub_create,
     .export_state = stub_export,
     .free_record = stub_free_record,
+#ifdef STUB_NO_OP
+    .retire = NULL,
+#else
     .retire = stub_retire,
+#endif
     .teardown = stub_teardown,
     .bar0_access = stub_bar0,
     .intx_state = stub_intx,

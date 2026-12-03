@@ -22,6 +22,7 @@
 #include "stub_core_shm.h"
 #include "vfu_mini_client.h"
 #include <dirent.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -79,6 +80,7 @@ typedef struct Host {
 } Host;
 
 static const char *host_extra[4];   /* extra qdev-host args of the next host_start (NULL-terminated) */
+static const char *host_env[4];     /* extra "K=V" environment of the next host_start (NULL-terminated) */
 
 static void host_start(Host *h, const char *name, const char *plugin_args, const char *ld_path)
 {
@@ -98,6 +100,9 @@ static void host_start(Host *h, const char *name, const char *plugin_args, const
         setenv("UVG_STUB_SHM", shmpath, 1);
         if (ld_path) {
             setenv("LD_LIBRARY_PATH", ld_path, 1);
+        }
+        for (int i = 0; i < 4 && host_env[i]; i++) {
+            putenv((char *)host_env[i]);
         }
         {
             const char *argv[16] = { qdev_host, "--plugin", shim, "--plugin-args", plugin_args, "--socket", h->sock,
@@ -266,6 +271,69 @@ static const char *ctl(Host *h, const char *fmt, ...)
 static bool starts(const char *s, const char *prefix)
 {
     return !strncmp(s, prefix, strlen(prefix));
+}
+
+/* the unsigned value of "key=" in a reply line (UINT64_MAX when absent) */
+static uint64_t kv_u64(const char *line, const char *key)
+{
+    const char *p = line;
+    size_t kl = strlen(key);
+
+    while ((p = strstr(p, key))) {
+        if ((p == line || p[-1] == ' ') && p[kl] == '=') {
+            return strtoull(p + kl + 1, NULL, 0);
+        }
+        p += kl;
+    }
+    return UINT64_MAX;
+}
+
+/* a one-shot fault for the next pass through POINT (UVG_TEST_FAULT_DIR = rundir/faults) */
+static void arm_fault(const char *point)
+{
+    char path[256];
+    int fd;
+
+    snprintf(path, sizeof(path), "%s/faults/%s", rundir, point);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static bool fault_consumed(const char *point)
+{
+    char path[256];
+    struct stat st;
+
+    snprintf(path, sizeof(path), "%s/faults/%s", rundir, point);
+    return stat(path, &st) != 0;
+}
+
+/* whole-file contents equal */
+static bool file_is(const char *path, const char *content)
+{
+    char buf[256];
+    FILE *f = fopen(path, "r");
+    size_t n;
+
+    if (!f) {
+        return false;
+    }
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return !strcmp(buf, content);
+}
+
+static void file_put(const char *path, const char *content)
+{
+    FILE *f = fopen(path, "w");
+
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------ vfio-user client */
@@ -488,6 +556,36 @@ static void test_codec(void)
     rec[len - UVGH_FOOTER_LEN + 4] = 1;
     check(uvg_r_check(rec, len - 1, &body, why, sizeof(why)) == -EPROTO, "S0.9 a truncated container is refused (%s)",
           why);
+    uvg_r_check(rec, len, &body, why, sizeof(why));
+    check(uvg_r_unique(rec, body, why, sizeof(why)) == 0, "S0.10 every tag id once: unique");
+    off = 0;
+    uvg_r_next(rec, body, &off, &t);
+    uvg_f_init(&f, &t);
+    (void)uvg_f_req_u64(&f);
+    (void)uvg_f_req_str(&f, s, sizeof(s));
+    check(uvg_f_ok(&f), "S0.11 the two v1 fields of tag 1 read as required: ok");
+    (void)uvg_f_u64(&f, 5);
+    check(uvg_f_ok(&f), "S0.12 an absent field read with a versioned default leaves the payload ok");
+    (void)uvg_f_req_u64(&f);
+    check(f.missing && !uvg_f_ok(&f), "S0.13 an absent REQUIRED field marks the payload incomplete");
+    free(rec);
+    /* a well-framed container whose tag 1 appears twice, and one whose required payload is short */
+    uvg_w_init(&w);
+    uvg_w_begin(&w, 1u | UVG_TAG_MUST_UNDERSTAND);
+    uvg_p_u64(&w, 1);
+    uvg_w_end(&w);
+    uvg_w_begin(&w, 1u | UVG_TAG_MUST_UNDERSTAND);
+    uvg_p_u64(&w, 2);
+    uvg_w_end(&w);
+    uvg_w_tag(&w, 2u | UVG_TAG_MUST_UNDERSTAND, "\x07\x00\x00", 3);   /* a u64 field cut to 3 bytes */
+    uvg_w_finish(&w, &rec, &len);
+    check(uvg_r_check(rec, len, &body, why, sizeof(why)) == 0, "S0.14 the container itself is valid (CRC, framing)");
+    check(uvg_r_unique(rec, body, why, sizeof(why)) == -EPROTO && strstr(why, "more than once"),
+          "S0.15 a repeated tag id is refused: %s", why);
+    check(uvg_r_find(rec, body, 2, &t), "S0.16 tag 2 found");
+    uvg_f_init(&f, &t);
+    (void)uvg_f_req_u64(&f);
+    check(f.bad && !uvg_f_ok(&f), "S0.17 a field cut short marks the payload bad");
     free(rec);
 }
 
@@ -623,6 +721,73 @@ static void test_boot_route_dma_quiesce(void)
     close(mem2);
 }
 
+/* copy SRC to DST and break one ELF header field (kind: phent = e_phentsize 0x20, phoff = e_phoff past the end with
+ * wrap-around, dynsz = PT_DYNAMIC 8 bytes (no DT_NULL), soname = DT_SONAME past DT_STRSZ); 0 or -1 */
+static int make_bad_elf(const char *src, const char *dst, const char *kind)
+{
+    int fd = open(src, O_RDONLY);
+    struct stat st;
+    unsigned char *b;
+    Elf64_Ehdr *eh;
+    Elf64_Phdr *ph;
+    int rc = -1;
+
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        return -1;
+    }
+    b = malloc((size_t)st.st_size);
+    if (read(fd, b, (size_t)st.st_size) != st.st_size) {
+        goto out;
+    }
+    eh = (Elf64_Ehdr *)b;
+    ph = (Elf64_Phdr *)(b + eh->e_phoff);
+    if (!strcmp(kind, "phent")) {
+        eh->e_phentsize = 0x20;
+    } else if (!strcmp(kind, "phoff")) {
+        eh->e_phoff = UINT64_MAX - 0x10;
+    } else {
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (ph[i].p_type != PT_DYNAMIC) {
+                continue;
+            }
+            if (!strcmp(kind, "dynsz")) {
+                ph[i].p_filesz = 8;
+            } else {
+                Elf64_Dyn *d = (Elf64_Dyn *)(b + ph[i].p_offset);
+                uint64_t strsz = 0;
+
+                for (size_t k = 0; d[k].d_tag != DT_NULL; k++) {
+                    if (d[k].d_tag == DT_STRSZ) {
+                        strsz = d[k].d_un.d_val;
+                    }
+                }
+                for (size_t k = 0; d[k].d_tag != DT_NULL; k++) {
+                    if (d[k].d_tag == DT_SONAME) {
+                        d[k].d_un.d_val = strsz + 64;
+                    }
+                }
+            }
+        }
+    }
+    close(fd);
+    fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    rc = fd >= 0 && write(fd, b, (size_t)st.st_size) == st.st_size ? 0 : -1;
+out:
+    free(b);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return rc;
+}
+
+static int copy_file(const char *src, const char *dst)
+{
+    char cmd[1200];
+
+    snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", src, dst);
+    return system(cmd);
+}
+
 static void test_abi_refusals(void)
 {
     Host h = { 0 };
@@ -630,7 +795,7 @@ static void test_abi_refusals(void)
     stub_slot *a;
     const char *bad[][2] = {
         { "badmajor", "major" }, { "small", "size" }, { "nosym", "uvg_core_v1" }, { "env", "envelope" },
-        { "statictls", "static TLS" },
+        { "statictls", "static TLS" }, { "nodelete", "NODELETE" }, { "noop", "mandatory op retire" },
     };
 
     printf("== S2 T-HA-ABI: refused cores never touch the running one\n");
@@ -655,6 +820,24 @@ static void test_abi_refusals(void)
     }
     ctl(&h, "reload core:/nonexistent-uvg/uniq-vgpu-core.so --vm-paused");
     check(starts(reply, "err reload") && strstr(reply, "No such file"), "S2.7 a missing core file is refused: %s", reply);
+    {
+        /* hand-made malformed ELF headers of a real core file: refused by the loader's own checks, before loading */
+        const char *kind[] = { "phent", "phoff", "dynsz", "soname" };
+
+        for (size_t i = 0; i < sizeof(kind) / sizeof(kind[0]); i++) {
+            char bad_core[256];
+
+            snprintf(bad_core, sizeof(bad_core), "%s/bad-%s.so", rundir, kind[i]);
+            if (make_bad_elf(stub("B"), bad_core, kind[i]) != 0) {
+                check(false, "S2.7%c could not craft %s", (char)('a' + i), kind[i]);
+                continue;
+            }
+            ctl(&h, "reload core:%s --vm-paused", bad_core);
+            check(starts(reply, "err reload") && strstr(reply, "malformed ELF"),
+                  "S2.7%c a core with a malformed ELF (%s) is refused by the loader: %.240s", (char)('a' + i), kind[i],
+                  reply);
+        }
+    }
     check(a->export_calls == 0 && a->describe == 0, "S2.8 export was never called on the running core (describe %llu)",
           (unsigned long long)a->describe);
     check(slot_of(bar0(0)) == a, "S2.9 stub A still serves BAR0 after the refusals");
@@ -663,6 +846,63 @@ static void test_abi_refusals(void)
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
+}
+
+/* T-HA-ABI isolation: every core load writes a PRIVATE sibling file (no other process's or earlier file is ever
+ * truncated, overwritten or unlinked), and two qdev-host processes reloading one donor path at once do not interfere. */
+static void test_loader_isolation(void)
+{
+    Host x = { 0 }, y = { 0 };
+    char args[600], iso[160], donor[256], s1[300], s2[300], line[1024];
+    int okx = 0, oky = 0, cx, cy;
+    const int n = 12;
+
+    printf("== S2b T-HA-ABI: a private file per core load; two processes share one donor path\n");
+    snprintf(iso, sizeof(iso), "%s/iso", rundir);
+    mkdir(iso, 0700);
+    snprintf(donor, sizeof(donor), "%s/core.so", iso);
+    copy_file(stub("B"), donor);
+    snprintf(s1, sizeof(s1), "%s.uvgc000001", donor);
+    snprintf(s2, sizeof(s2), "%s.uvgc000002", donor);
+    file_put(s1, "OTHER-PROCESS-1");
+    file_put(s2, "OTHER-PROCESS-2");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&x, "isox", args, NULL);
+    host_start(&y, "isoy", args, NULL);
+    if (!host_alive(&x) || !host_alive(&y)) {
+        check(false, "S2b.0 two qdev-hosts up");
+        host_stop(&x);
+        host_stop(&y);
+        return;
+    }
+    check(starts(ctl(&x, "reload core:%s", donor), "ok reloaded") &&
+          starts(ctl(&x, "reload core:%s", donor), "ok reloaded"), "S2b.1 two reloads of the donor: %s", reply);
+    check(file_is(s1, "OTHER-PROCESS-1") && file_is(s2, "OTHER-PROCESS-2"),
+          "S2b.2 files beside the donor that another process may be writing are never truncated or unlinked");
+    cx = ctl_open(&x);
+    cy = ctl_open(&y);
+    {
+        char batch[8192] = "";
+
+        for (int i = 0; i < n; i++) {
+            snprintf(batch + strlen(batch), sizeof(batch) - strlen(batch), "reload core:%s\n", donor);
+        }
+        ctl_send(cx, batch);
+        ctl_send(cy, batch);
+    }
+    for (int i = 0; i < n; i++) {
+        okx += ctl_read_line(cx, line, sizeof(line), 30000) && starts(line, "ok reloaded");
+        oky += ctl_read_line(cy, line, sizeof(line), 30000) && starts(line, "ok reloaded");
+    }
+    close(cx);
+    close(cy);
+    check(okx == n && oky == n, "S2b.3 two processes reload the same donor path %d times each at once: %d + %d ok", n,
+          okx, oky);
+    check(count_dir(iso) == 3 && file_is(s1, "OTHER-PROCESS-1") && file_is(s2, "OTHER-PROCESS-2"),
+          "S2b.4 no copy is left and no foreign file touched (%d entries beside the donor, 3 expected)", count_dir(iso));
+    check(host_alive(&x) && host_alive(&y), "S2b.5 both processes alive");
+    host_stop(&x);
+    host_stop(&y);
 }
 
 static void test_schema_and_rollback(void)
@@ -745,6 +985,71 @@ static void test_schema_and_rollback(void)
     check(old && slot_of(bar0(0)) == old && old->export_calls == 1 && old->records_made == 0,
           "S3.14 the refusing core keeps serving, nothing exported");
     check(nw && nw->probe == 1 && nw->create == 0 && nw->unloaded, "S3.15 the probed successor was retired and dlclosed");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (e) export passes its point of no return and loses the state (UVG_EXPORT_LOST): never reported ok, never kept
+     * active; the successor is created from the LOST record, the exporter's record is freed once by its allocator */
+    snprintf(args, sizeof(args), "core=%s", stub("exportlost"));
+    host_start(&h, "lost1", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.16 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --vm-paused", stub("B"));
+    nw = slot_of(bar0(0));
+    check(starts(reply, "err reload") && strstr(reply, "guest GPU state lost"),
+          "S3.16 a LOST export is an error, never 'ok reloaded': %.240s", reply);
+    check(nw && !strcmp(nw->id, "B") && !strcmp(nw->from, "exportlost") && nw->create == 1,
+          "S3.17 the successor B serves, created from the LOST record");
+    check(old && old->records_made == 1 && old->records_freed == 1 && old->foreign_free == 0 && old->retire_calls == 1 &&
+          old->unloaded, "S3.18 the LOST core is not active: its record freed once by itself, retired, dlclosed");
+    check(starts(ctl(&h, "core status"), "ok core=") && strstr(reply, "stub_B") && strstr(reply, "guest GPU state lost"),
+          "S3.19 status: B active, the last error names the loss: %.300s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (f) LOST export and the successor refuses the record: the rollback re-creates the exporter from the LOST record,
+     * which restores no state: an error, never 'ROLLBACK OK' */
+    host_start(&h, "lost2", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.20 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --vm-paused", stub("failcreate"));
+    check(starts(reply, "err reload") && strstr(reply, "guest GPU state lost") && !strstr(reply, "ROLLBACK OK"),
+          "S3.20 LOST + a refusing successor: an error naming the loss: %.240s", reply);
+    check(old && slot_of(bar0(0)) == old && old->create == 2 && !log_has(&h, "ROLLBACK OK"),
+          "S3.21 the exporter was re-created from its LOST record and serves; the log never says ROLLBACK OK");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (g) LOST without a record: nothing can be created; the device goes down explicitly, resources released once */
+    snprintf(args, sizeof(args), "core=%s", stub("exportdown"));
+    host_start(&h, "down", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.22 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --vm-paused", stub("B"));
+    nw = last_slot();
+    check(starts(reply, "err reload") && strstr(reply, "device is down"),
+          "S3.22 a LOST export without a record: the device is down, explicitly: %.240s", reply);
+    check(bar0(0) == 0xffffffffu, "S3.23 BAR0 reads all-ones with the device down");
+    check(old && old->records_freed == 1 && old->foreign_free == 0 && old->retire_calls == 1 && nw && nw->create == 0 &&
+          nw->retire_calls == 1, "S3.24 the exporter's resources freed once by itself; the successor never created");
+    check(starts(ctl(&h, "reload core:%s --vm-paused", stub("A")), "err reload") && strstr(reply, "device is down"),
+          "S3.25 a later reload is refused: cold restart: %.200s", reply);
+    check(host_alive(&h), "S3.26 qdev-host alive");
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
@@ -851,6 +1156,21 @@ static void test_control(void)
     check(starts(ctl(&h, "core ident"), "ok id=B") && strstr(reply, "from=A"), "S5.16 B serves, created from A: %s", reply);
     check(starts(ctl(&h, "core status"), "ok core=") && strstr(reply, "core_reloads=1") && strstr(reply, "record_len="),
           "S5.17 status: %.400s", reply);
+    {
+        stub_slot *b = slot_of(bar0(0));
+        uint64_t exports = b ? b->export_calls : 0;
+
+        /* the qdp v5 route applies the v4 admission: an attached --reset loses the guest's GPU state */
+        check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s --reset", stub("A")), "err") &&
+              strstr(reply, "--allow-guest-gpu-loss"),
+              "S5.18 an attached --reset through the passthrough needs --allow-guest-gpu-loss: %.200s", reply);
+        check(b && slot_of(bar0(0)) == b && b->export_calls == exports && starts(ctl(&h, "core ident"), "ok id=B"),
+              "S5.19 the refusal changed nothing: B serves, never exported");
+        check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s --reset --allow-guest-gpu-loss", stub("A")),
+                     "ok reloaded core:") && strstr(reply, "(reset)"),
+              "S5.20 with --allow-guest-gpu-loss the attached reset proceeds: %s", reply);
+        check(starts(ctl(&h, "core ident"), "ok id=A"), "S5.21 A serves after the consented reset: %s", reply);
+    }
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
@@ -955,10 +1275,30 @@ static void test_control_vm_stopped(void)
           "S5b.2 the vCPUs stay stopped until the asynchronous reply arrived, then continue (%s, %.0f ms)", line,
           (now_s() - t0) * 1e3);
     close(c1);
+    {
+        /* reload ownership is exclusive while a QMP stop job is open: bracketed core lines are refused, plain ones pass */
+        int c2;
+        bool b1, b2, b3, b4;
+
+        c1 = ctl_open(&h);
+        c2 = ctl_open(&h);
+        ctl_send(c1, "core --vm-stopped async 800\n");
+        usleep(300 * 1000);
+        b1 = starts(ctl(&h, "core --quiesced --vm-paused flags"), "err core busy");
+        b2 = starts(ctl(&h, "core --vm-paused flags"), "err core busy");
+        b3 = starts(ctl(&h, "core --quiesced --vm-paused reload core:%s", stub("A")), "err core busy");
+        b4 = starts(ctl(&h, "core ident"), "ok id=A");
+        check(b1 && b2 && b3 && b4, "S5b.2b while the stop job is open: bracketed core lines busy (%d %d %d), a plain "
+              "one served (%d)", b1, b2, b3, b4);
+        check(ctl_read_line(c1, line, sizeof(line), 10000) && !strcmp(line, "ok async after 800 ms") && !qmp.stopped,
+              "S5b.2c the job's own reply and cont: %s", line);
+        close(c1);
+        close(c2);
+    }
     check(log_has(&h, "core flags: guest vCPUs stopped over QMP") && log_has(&h, "core flags: guest vCPUs continued"),
           "S5b.3 the host log names the stop and the cont");
     check(starts(ctl(&h, "core --vm-stopped --quiesced reload core:%s", stub("B")), "ok reloaded core:") &&
-          qmp.conts == 3 && !qmp.stopped, "S5b.4 core --vm-stopped --quiesced reload core:B (the passthrough reload "
+          qmp.conts == 4 && !qmp.stopped, "S5b.4 core --vm-stopped --quiesced reload core:B (the passthrough reload "
           "inside the QMP stop): %s", reply);
     check(starts(ctl(&h, "core ident"), "ok id=B"), "S5b.5 B serves: %s", reply);
     client_close();
@@ -1005,9 +1345,19 @@ static void test_real_core_outgoing(void)
     uint8_t cfg[256];
     int agfx0;
 
+    char faults[160], sentinel[700], info0[2048];
+    uint64_t gen0, ino0, dma0;
+
     printf("== S6 T-HA-OUT: the production core's outgoing half over the libmlapi double\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    host_env[0] = "UVG_DISP_D1_DEST=1";      /* the scanout's DISP-D1 udmabuf is a record fd too */
+    host_env[1] = faults;
+    /* a file beside the libmlapi donor (as another process's copy in flight) must survive every nested copy */
+    snprintf(sentinel, sizeof(sentinel), "%s/libmlapi.so.pvgns000001", mlapi_dir);
+    file_put(sentinel, "OTHER-PROCESS-ML");
     snprintf(args, sizeof(args), "core=%s,log=host", real_core);
     host_start(&h, "out", args, mlapi_dir);
+    host_env[0] = host_env[1] = NULL;
     check(host_alive(&h), "S6.1 qdev-host up with the shim and the production core (libmlapi double)");
     if (!host_alive(&h)) {
         return;
@@ -1026,6 +1376,14 @@ static void test_real_core_outgoing(void)
     check(bar0(0) == 0xD0B1E000u, "S6.4 BAR0 reaches the core's QMetal MMIO (double): 0x%08x", bar0(0));
     agfx0 = threads_named(h.pid, "agfx-main");
     check(agfx0 == 1, "S6.5 one device loop thread (agfx-main) after boot (%d)", agfx0);
+    /* nonzero display state for the round trip: a UI size request the core accepts */
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok queued"), "S6.5b ui_info 1280x800 300x190 mm: %s", reply);
+    snprintf(info0, sizeof(info0), "%s", ctl(&h, "core info"));
+    gen0 = kv_u64(info0, "generation");
+    ino0 = kv_u64(info0, "scan_ino");
+    dma0 = kv_u64(info0, "dmabuf_ino");
+    check(starts(info0, "ok build=") && strstr(info0, " ui=1280x800 ui_mm=300x190 ui_accepted=1") && ino0 && ino0 != UINT64_MAX &&
+          dma0 && dma0 != UINT64_MAX, "S6.5c the boot device: %.400s", info0);
 
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"),
           "S6.6 N -> N (a unique copy of the same core): %s", reply);
@@ -1036,6 +1394,12 @@ static void test_real_core_outgoing(void)
           "S6.7b the successor's Session runs on a fresh libmlapi copy (that copy's first Session), not the "
           "predecessor's instance");
     check(bar0(0) == 0xD0B1E000u, "S6.8 BAR0 served after the reload: 0x%08x", bar0(0));
+    ctl(&h, "core info");
+    check(kv_u64(reply, "generation") == gen0 + 1 && kv_u64(reply, "scan_ino") == ino0 &&
+          kv_u64(reply, "dmabuf_ino") == dma0 && strstr(reply, " ui=1280x800 ui_mm=300x190 ui_accepted=1") &&
+          kv_u64(reply, "handshake_gen") == kv_u64(info0, "handshake_gen"),
+          "S6.8b the round trip: generation +1, the same scanout memfd and DISP-D1 udmabuf, the display client and the "
+          "handshake generation crossed: %.400s", reply);
     ctl(&h, "core status");
     tags_except(reply, false, d1, sizeof(d1));
     tags_except(reply, true, d1s, sizeof(d1s));
@@ -1048,6 +1412,7 @@ static void test_real_core_outgoing(void)
     tags_except(reply, true, d2s, sizeof(d2s));
     check(!strcmp(d1s, d2s), "S6.11 T-HA-OUT: export N -> create N -> re-export gives equal bytes (counters and the "
           "per-instance strings excepted): %s", d2s);
+    check(kv_u64(ctl(&h, "core info"), "generation") == gen0 + 2, "S6.11b generation +1 per reload: %.120s", reply);
 
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"),
           "S6.12 N -> N' (a successor that writes one more optional tag): %s", reply);
@@ -1074,6 +1439,19 @@ static void test_real_core_outgoing(void)
         check(starts(ctl(&h, "reload %s --vm-paused", lib), "ok reloaded ") && log_has(&h, "RELOAD #2 OK") &&
               bar0(0) == 0xD0B1E000u, "S6.16e and a libmlapi reload in that core: %s", reply);
     }
+    /* the qdp v5 route applies the same admission: an attached --reset without consent changes nothing */
+    {
+        char before[2048];
+
+        snprintf(before, sizeof(before), "%s", ctl(&h, "core info"));
+        check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s --reset", real_core), "err") &&
+              strstr(reply, "--allow-guest-gpu-loss"), "S6.16e2 an attached --reset through core ... reload is refused "
+              "without --allow-guest-gpu-loss: %.200s", reply);
+        ctl(&h, "core info");
+        check(kv_u64(reply, "generation") == kv_u64(before, "generation") &&
+              kv_u64(reply, "handshake_gen") == kv_u64(before, "handshake_gen") && bar0(0) == 0xD0B1E000u,
+              "S6.16e3 the refusal left the active core, its generation and the Session's handshake generation intact");
+    }
     /* --reset: no hand-over; the successor starts the guest protocol fresh (handshake bump) */
     check(starts(ctl(&h, "reload core:%s --reset --vm-paused", real_core), "err reload refused"),
           "S6.16f a --reset core reload under an attached guest needs --allow-guest-gpu-loss: %.120s", reply);
@@ -1095,6 +1473,124 @@ static void test_real_core_outgoing(void)
     client_close();
     usleep(300 * 1000);
     host_stop(&h);
+    check(file_is(sentinel, "OTHER-PROCESS-ML"), "S6.20 the file beside the libmlapi donor was never truncated or "
+          "unlinked by the nested copies");
+    unlink(sentinel);
+}
+
+/* T-HA-RB / T-HA-OUT: the production core's terminal outcomes past willSuspend, over one-shot faults of the libmlapi
+ * double (finishSuspend fails, the callback producers do not quiesce, willResume refuses) and of the -extra test core
+ * (its record writer fails once). */
+static void test_real_core_faults(void)
+{
+    Host h = { 0 };
+    char args[1200], faults[160], info0[2048];
+    uint64_t hs0, res0;
+
+    printf("== S6b T-HA-RB / T-HA-OUT: terminal outcomes of the production core's export\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    host_env[0] = "UVG_DISP_D1_DEST=1";
+    host_env[1] = faults;
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_start(&h, "outfault", args, mlapi_dir);
+    host_env[0] = host_env[1] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6b.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    snprintf(info0, sizeof(info0), "%s", ctl(&h, "core info"));
+    hs0 = kv_u64(info0, "handshake_gen");
+
+    /* (a) willResume of the successor refuses: rollback from the same record restores the state; the record-owned
+     * scanout memfd, DISP-D1 udmabuf and VRAM stay the old core's */
+    arm_fault("will_resume");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume") && starts(reply, "err reload") && strstr(reply, "ROLLBACK OK"),
+          "S6b.1 the successor refused the state (willResume): rollback: %.240s", reply);
+    ctl(&h, "core info");
+    check(kv_u64(reply, "scan_ino") == kv_u64(info0, "scan_ino") &&
+          kv_u64(reply, "dmabuf_ino") == kv_u64(info0, "dmabuf_ino") && kv_u64(reply, "vram") == kv_u64(info0, "vram"),
+          "S6b.2 after the rollback the old core holds the same scanout memfd, DISP-D1 udmabuf and VRAM: %.300s", reply);
+    check(kv_u64(reply, "handshake_gen") == hs0 && log_count(&h, "double: willResume adopted") >= 1 && bar0(0) == 0xD0B1E000u,
+          "S6b.3 the rollback resumed the saved state (no handshake bump) and serves");
+
+    /* (b) finishSuspend fails after willSuspend: LOST, an error; the successor starts the guest protocol fresh */
+    arm_fault("finish_suspend");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("finish_suspend") && starts(reply, "err reload") && strstr(reply, "guest GPU state lost"),
+          "S6b.4 finishSuspend failed: an error naming the loss, never 'ok reloaded': %.240s", reply);
+    ctl(&h, "core info");
+    check(kv_u64(reply, "handshake_gen") == hs0 + 1 && kv_u64(reply, "scan_ino") == kv_u64(info0, "scan_ino") &&
+          bar0(0) == 0xD0B1E000u, "S6b.5 the successor serves a fresh Session (handshake +1) on the same scanout: %.200s",
+          reply);
+
+    /* (c) the callback producers do not quiesce: LOST; the core's own workers joined; the exporter stays mapped */
+    res0 = (uint64_t)log_count(&h, "retired with residue");
+    arm_fault("quiesce_producers");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("quiesce_producers") && starts(reply, "err reload") && strstr(reply, "guest GPU state lost"),
+          "S6b.6 the producers did not quiesce: an error naming the loss: %.240s", reply);
+    check(threads_named(h.pid, "agfx-render") == 2 && threads_named(h.pid, "agfx-present") == 1 &&
+          threads_named(h.pid, "agfx-main") == 1, "S6b.7 one set of device threads: the exporter's workers were joined");
+    check((uint64_t)log_count(&h, "retired with residue") == res0 + 1 && bar0(0) == 0xD0B1E000u,
+          "S6b.8 the exporter whose producers did not quiesce was retired with residue (stays mapped); the successor "
+          "serves");
+
+    /* (d) the outgoing core's record writer fails once (the -extra test core): LOST with a minimal record */
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"), "S6b.9 N -> N': %s",
+          reply);
+    hs0 = kv_u64(ctl(&h, "core info"), "handshake_gen");
+    arm_fault("record_write");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("record_write") && starts(reply, "err reload") && strstr(reply, "guest GPU state lost"),
+          "S6b.10 the record writer failed: an error naming the loss: %.240s", reply);
+    ctl(&h, "core info");
+    check(kv_u64(reply, "handshake_gen") == hs0 + 1 && kv_u64(reply, "scan_ino") == kv_u64(info0, "scan_ino") &&
+          bar0(0) == 0xD0B1E000u, "S6b.11 the successor serves a fresh Session on the same scanout: %.200s", reply);
+    check(host_alive(&h), "S6b.12 qdev-host alive");
+    client_close();
+    usleep(300 * 1000);
+    host_stop(&h);
+}
+
+/* T-HA-SCHEMA on the production reader: a valid container with an incomplete or ambiguous required payload is never
+ * adopted (the -extra test core writes it; neither the successor nor the rollback takes it: the device goes down),
+ * and a LOST export without any record takes the device down explicitly. */
+static void test_record_qualification(void)
+{
+    const char *cases[][2] = {
+        { "short_config", "CONFIG" }, { "dup_tag", "more than once" }, { "no_counters", "COUNTERS" },
+        { "record_write_all", "device is down" },
+    };
+
+    printf("== S6c T-HA-SCHEMA: required tags and fields of the production record\n");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        Host h = { 0 };
+        char args[1200], faults[160], name[32];
+
+        snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+        host_env[0] = faults;
+        snprintf(args, sizeof(args), "core=%s,log=host", real_core_extra);
+        snprintf(name, sizeof(name), "qual%zu", i);
+        host_start(&h, name, args, mlapi_dir);
+        host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S6c.%zu qdev-host up", i + 1);
+            continue;
+        }
+        client_connect(&h);
+        arm_fault(cases[i][0]);
+        ctl(&h, "reload core:%s --vm-paused", real_core);
+        check(fault_consumed(cases[i][0]) && starts(reply, "err reload") && strstr(reply, cases[i][1]) &&
+              strstr(reply, "device is down"),
+              "S6c.%zua %s: refused by the successor and by the rollback, the device is down: %.300s", i + 1,
+              cases[i][0], reply);
+        check(bar0(0) == 0xffffffffu && host_alive(&h), "S6c.%zub BAR0 all-ones, qdev-host alive", i + 1);
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+    }
 }
 
 int main(int argc, char **argv)
@@ -1118,6 +1614,12 @@ int main(int argc, char **argv)
     }
     snprintf(rundir, sizeof(rundir), "/tmp/uvgst-%d", (int)getpid());
     mkdir(rundir, 0700);
+    {
+        char fd_dir[96];
+
+        snprintf(fd_dir, sizeof(fd_dir), "%s/faults", rundir);
+        mkdir(fd_dir, 0700);
+    }
     snprintf(shmpath, sizeof(shmpath), "%s/stub.shm", rundir);
     fd = open(shmpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0 || ftruncate(fd, sizeof(stub_shm)) < 0) {
@@ -1130,12 +1632,15 @@ int main(int argc, char **argv)
     test_codec();
     test_boot_route_dma_quiesce();
     test_abi_refusals();
+    test_loader_isolation();
     test_schema_and_rollback();
     test_residue();
     test_control();
     test_control_vm_stopped();
     if (real_core) {
         test_real_core_outgoing();
+        test_real_core_faults();
+        test_record_qualification();
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }

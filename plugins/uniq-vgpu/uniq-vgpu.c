@@ -4790,6 +4790,27 @@ static bool pvg_core_knows(uint32_t tag)
     return id >= UVGT_IDENT && id <= UVGT_VRAM;
 }
 
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+/* TEST ONLY (the -extra test build): one-shot fault points of the outgoing half (W6 rework).  With UVG_TEST_FAULT_DIR
+ * set, a file named after the point makes the next pass through it fail, and is removed: record_write (the record writer
+ * fails once), record_write_all (every record write of that export fails), short_config (CONFIG lacks its last v1 field),
+ * dup_tag (CURSOR is written twice), no_counters (COUNTERS is not written). */
+static bool pvg_test_fault(const char *point)
+{
+    const char *dir = getenv("UVG_TEST_FAULT_DIR");
+    char path[512];
+
+    if (!dir) {
+        return false;
+    }
+    g_snprintf(path, sizeof(path), "%s/%s", dir, point);
+    return unlink(path) == 0;
+}
+#define PVG_TEST_FAULT(point) pvg_test_fault(point)
+#else
+#define PVG_TEST_FAULT(point) false
+#endif
+
 /* the cookie that marks a record this core copy allocated (free_record) */
 static int pvg_record_cookie;
 
@@ -5004,7 +5025,9 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
     uvg_p_u64(&w, s->fw_identity);
     uvg_p_u64(&w, s->guest_page_shift);
     uvg_p_u64(&w, (uint64_t)s->irq_mode);
-    uvg_p_u64(&w, s->display_ppi);
+    if (!PVG_TEST_FAULT("short_config")) {
+        uvg_p_u64(&w, s->display_ppi);
+    }
     uvg_w_end(&w);
     if (blob) {
         uvg_w_tag(&w, UVGT_QMU_STATE | UVG_MU, blob, (uint32_t)blob_len);
@@ -5053,6 +5076,11 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
     uvg_p_u64(&w, s->cursor_display_id);
     uvg_p_u64(&w, (uint64_t)pvg_atomic_read(&s->cursor_show));
     uvg_w_end(&w);
+    if (PVG_TEST_FAULT("dup_tag")) {
+        uvg_w_begin(&w, UVGT_CURSOR | UVG_MU);
+        uvg_p_u64(&w, 0);
+        uvg_w_end(&w);
+    }
     pthread_mutex_unlock(&s->cursor.lock);
     uvg_w_begin(&w, UVGT_DISPLAY | UVG_MU);
     uvg_p_u64(&w, s->fb_width);
@@ -5070,6 +5098,9 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
     uvg_p_u64(&w, s->ui_info_last.refresh_mhz);
     uvg_p_u64(&w, s->ui_info_last.flags);
     uvg_w_end(&w);
+    bool no_counters = PVG_TEST_FAULT("no_counters");
+
+    if (!no_counters) {
     uvg_w_begin(&w, UVGT_COUNTERS);
     uvg_p_u64(&w, s->reload_count);
     uvg_p_u64(&w, s->handshake_generation);
@@ -5088,6 +5119,7 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
     uvg_p_u64(&w, line.intx.held);
     uvg_p_u64(&w, s->core_generation + 1);
     uvg_w_end(&w);
+    }
     uvg_w_begin(&w, UVGT_STRINGS);
     uvg_p_str(&w, s->backend_banner);
     uvg_p_str(&w, s->backing_tag);
@@ -5103,6 +5135,12 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
 #endif
     g_free(blob);
     r = uvg_w_finish(&w, &out->bytes, &out->len);
+    if (!r && (PVG_TEST_FAULT("record_write") || PVG_TEST_FAULT("record_write_all"))) {
+        free(out->bytes);
+        out->bytes = NULL;
+        out->len = 0;
+        r = -ENOMEM;
+    }
     if (r) {
         /* past finishSuspend nothing can be given back: the successor re-creates without the state */
         pvg_log(s, "[uniq-vgpu-ml][core][ERROR] the hand-over record could not be written: %s\n", strerror(-r));
@@ -5556,11 +5594,19 @@ static int pvg_core_control(void *priv, const char *line, uint32_t flags, const 
     char text[1024];
 
     if (!strcmp(line, "info")) {
+        struct stat st_scan, st_dmabuf;
+        unsigned long scan_ino = s->scan.fd >= 0 && fstat(s->scan.fd, &st_scan) == 0 ? (unsigned long)st_scan.st_ino : 0;
+        unsigned long dmabuf_ino = s->scan.dmabuf_fd >= 0 && fstat(s->scan.dmabuf_fd, &st_dmabuf) == 0 ?
+                                   (unsigned long)st_dmabuf.st_ino : 0;
+
         g_snprintf(text, sizeof(text), "build=%s generation=%" PRIu64 " reloads=%" PRIu64 " qmu=%s irqs=%" PRIu64
-                   " irqs_dropped=%" PRIu64 " regions=%u scanout=%ux%u seq=%" PRIu64, PVG_CORE_BUILD_ID,
-                   s->core_generation, s->reload_count, s->qmu_path ? s->qmu_path : "?",
+                   " irqs_dropped=%" PRIu64 " regions=%u scanout=%ux%u seq=%" PRIu64 " scan_ino=%lu dmabuf_ino=%lu"
+                   " vram=%p handshake_gen=%" PRIu64 " ui=%ux%u ui_mm=%ux%u ui_accepted=%d cursor_serial=%" PRIu64,
+                   PVG_CORE_BUILD_ID, s->core_generation, s->reload_count, s->qmu_path ? s->qmu_path : "?",
                    (uint64_t)pvg_atomic_read(&s->irq_count), s->irq_dropped, s->mem.ntab, s->scan.width,
-                   s->scan.height, s->scan.seq);
+                   s->scan.height, s->scan.seq, scan_ino, dmabuf_ino, (void *)s->vram, s->handshake_generation,
+                   s->ui_info_last.width, s->ui_info_last.height, s->ui_info_last.width_mm, s->ui_info_last.height_mm,
+                   (int)s->ui_info_accepted, s->cursor.serial);
         reply->fn(reply->host, 0, text);
         return 0;
     }
