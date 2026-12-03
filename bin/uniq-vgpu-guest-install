@@ -14,6 +14,8 @@
 #   sudo uniq-vgpu-guest-install --rollback               restore the prior kext + rebuild AuxKC
 #   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --no-gl     kext only: skip the bundle's GL step
 #   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --no-wallpaper   keep the guest's desktop picture
+#   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --gl-only [--dry-run]   LIVE GL bundle update: no kext, no reboot
+#   sudo uniq-vgpu-guest-install --gl-rollback            LIVE: re-activate the GL version before the last --gl-only
 #
 # <KEXT> is a .kext directory, a .tar of one, OR a `uniq-vgpu` bundle directory
 # (the manifest's kext block supplies id / expected sha / uuid / validated builds).
@@ -28,6 +30,20 @@
 # AppleVirglGL is retired). The kext publishes IOGLBundleName only when that path
 # is a directory at accelerator start, hence the same reboot. --rollback also puts
 # the prior GL layout back. A manifest without "gl" installs the kext only.
+#
+# Live GL update (--gl-only; UD1-GLL, apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-GL-LAYOUT.md
+# §4.3/§4.4): NO kext, AuxKC, kmutil or reboot step; the kext rollback state is never touched.
+# <BUNDLE-DIR> must be a bundle directory whose manifest has a gl block with gl.cdhash + gl.id
+# (uniq-vgpu-mkbundle). STOP-IF before any change: SHA256SUMS of the GL tar + installer and the
+# binary sha256 (as for the kext path), the extracted bundle's CDHash (codesign -dvvv) == gl.cdhash,
+# IOGLBundleName = "UniqVGPUGL" already published this boot (ioreg; if not, the GL change is
+# reboot-class: use the kext path and reboot), and the trust precondition (the CDHash is listed in
+# gl.trusted_cdhashes). Then `install-gpu-bundle.sh install UniqVGPUGL <bundle> <sha> <cdhash>`,
+# with UNIQVGPU_GL_TRUST = that list, flips /Library/GPUBundles/UniqVGPUGL.bundle atomically to the
+# immutable version directory UniqVGPUGL-<id>.bundle: new GL processes load it, running ones keep
+# the image they mapped. The installer copy and the GL-live state (active + previous version) live
+# in /var/db/uniqvgpu-kext-backups/gl-live; --gl-rollback runs that installer's
+# `activate UniqVGPUGL <previous>` (live too) and swaps active and previous.
 #
 # Static desktop picture (DEFAULT when the manifest has a "wallpaper" block,
 # uniq-vgpu-mkbundle --wallpaper-tool; user decision 2026-11-21): the default
@@ -72,6 +88,10 @@ GL_LINK_DIR="$ROOT"/Library/GPUBundles
 GL_REAL="$GL_REAL_DIR/$GL_NAME.bundle"
 GL_LINK="$GL_LINK_DIR/$GL_NAME.bundle"
 GL_OLD_NAMES="AppleVirglGL"   # former name; retired by the installer if still present
+# --gl-only / --gl-rollback (live GL): the saved installer + the GL-live state; never the kext rollback state
+GL_LIVE_DIR="$BACKUP_DIR/gl-live"
+GL_LIVE_STATE="$GL_LIVE_DIR/state.sh"
+GL_LIVE_INST="$GL_LIVE_DIR/install-gpu-bundle.sh"
 # static desktop picture tool, installed copy (apple-virgl tools/guest/uniqvgpu-wallpaper.sh apply copies itself here)
 WP_SUPPORT="$ROOT/Library/Application Support/UniqVGPU/wallpaper/uniqvgpu-wallpaper.sh"
 
@@ -106,10 +126,70 @@ gl_snapshot() { # TAG PATH
     printf 'GL_PRIOR_%s_KIND=none\n' "$1" >> "$ROLLBACK_STATE"
   fi
 }
+# a GL version token as install-gpu-bundle.sh reports it (<id> | legacy | none): the UD1-GLL §4.1 V rule, no ".."
+gl_token_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]]; }
+# the last "GPU_BUNDLE_<KIND> UniqVGPUGL <value> ..." value in the installer output $GLOUT
+gl_out_field() { printf '%s\n' "$GLOUT" | awk -v k="GPU_BUNDLE_$1" -v n="$GL_NAME" '$1 == k && $2 == n { v = $3 } END { print v }'; }
+# KEY="value" from the GL-live state: read, never sourced
+gl_live_get() { sed -n "s/^$1=\"\\([^\"]*\\)\"\$/\\1/p" "$GL_LIVE_STATE" 2>/dev/null | tail -1; }
+gl_live_write() { # ACTIVE PREVIOUS ACTIVE_SHA PREVIOUS_SHA WHAT -> the GL-live state, replaced atomically
+  mkdir -p "$GL_LIVE_DIR" || return 1
+  { echo "# uniq-vgpu-guest-install GL-live state ($5, $TS); read, never sourced, by --gl-rollback"
+    echo "GL_LIVE_ACTIVE=\"$1\""; echo "GL_LIVE_PREVIOUS=\"$2\""
+    echo "GL_LIVE_ACTIVE_SHA=\"$3\""; echo "GL_LIVE_PREVIOUS_SHA=\"$4\""; echo "GL_LIVE_TS=\"$TS\""; } > "$GL_LIVE_STATE.new" \
+    && "$ROOT"/bin/mv -f "$GL_LIVE_STATE.new" "$GL_LIVE_STATE"
+}
+# Trust precondition, second source (UD1-GLL §4.4 step 3: "in UniqVGPUTrustedGLBundles or in the list shipped in the
+# manifest"): the kext-published UniqVGPUTrustedGLBundles property (UD1 CH-1, "OSData, packed entries").
+# HOOK, NOT READ: that property's format is owned by sub-lane W1 and is not fixed yet, so nothing is parsed here.
+# TODO(UD1-W1 UniqVGPUTrustedGLBundles): read it (ioreg) and print its GL-family (flag bit 0) cdhashes, 40 hex, one per
+# line; they join the manifest list below. Until then the manifest gl.trusted_cdhashes is the only source (debt).
+GL_KEXT_TRUST_STATUS="not read (format pending, UD1 W1)"
+gl_kext_trusted_cdhashes() { :; }
+# STOP-IF 6 (kext path) / the --gl-only preflight: the manifest gl block, GL tar + installer against SHA256SUMS, the
+# extracted bundle's binary sha256; sets GL_TAR GL_INST GL_SRC GL_GOT GL_DO=1. Checked before ANY change.
+gl_preflight() {
+  _lack=""
+  [ -n "$GL_MNAME" ] || _lack="$_lack gl.name";          [ -n "$GL_SHA" ] || _lack="$_lack gl.binary_sha256"
+  [ -n "$GL_TAR_REL" ] || _lack="$_lack gl.bundle";       [ -n "$GL_INST_REL" ] || _lack="$_lack gl.installer"
+  if [ "$GL_ONLY" = "1" ]; then [ -n "$GL_CDHASH" ] || _lack="$_lack gl.cdhash"; [ -n "$GL_ID" ] || _lack="$_lack gl.id"; fi
+  [ -z "$_lack" ] \
+    || stop "manifest gl block lacks$_lack (reader $MF_READER$([ "$MF_READER" = grep ] && printf ': the grep fallback reads the kext block only')); $GL_HINT"
+  [ "$GL_MNAME" = "$GL_NAME" ] \
+    || stop "manifest gl.name '$GL_MNAME' != $GL_NAME (the GL bundle name the kext publishes); $GL_HINT"
+  GL_TAR="$SRC/$GL_TAR_REL"; GL_INST="$SRC/$GL_INST_REL"
+  [ -f "$GL_TAR" ]  || stop "GL bundle tar missing: $GL_TAR"
+  [ -f "$GL_INST" ] || stop "GL installer missing: $GL_INST"
+  # the installer runs as root: it and the tar must match the bundle's SHA256SUMS
+  if [ -f "$SRC/SHA256SUMS" ]; then
+    for _rel in "$GL_TAR_REL" "$GL_INST_REL"; do
+      _want="$(awk -v p="./$_rel" '$2 == p {print $1}' "$SRC/SHA256SUMS")"
+      _got="$("$ROOT"/usr/bin/shasum -a 256 "$SRC/$_rel" | awk '{print $1}')"
+      [ -n "$_want" ] || stop "SHA256SUMS has no entry for ./$_rel"
+      [ "$_got" = "$_want" ] || stop "$_rel sha256 $_got != SHA256SUMS $_want"
+    done
+    ok "GL tar + installer match SHA256SUMS"
+  else
+    say "  (bundle has no SHA256SUMS: GL tar/installer not sum-checked)"
+  fi
+  mkdir -p "$WORK/gl"
+  "$ROOT"/usr/bin/tar xf "$GL_TAR" -C "$WORK/gl" || stop "GL tar extract failed: $GL_TAR_REL"
+  GL_SRC="$WORK/gl/$GL_NAME.bundle"
+  [ -d "$GL_SRC" ] || stop "no $GL_NAME.bundle inside $GL_TAR_REL"
+  GL_GOT="$("$ROOT"/usr/bin/shasum -a 256 "$GL_SRC/Contents/MacOS/$GL_NAME" 2>/dev/null | awk '{print $1}')"
+  [ "$GL_GOT" = "$GL_SHA" ] || stop "GL binary sha256 ${GL_GOT:-<no Contents/MacOS/$GL_NAME>} != expected $GL_SHA"
+  ok "GL bundle $GL_NAME sha256 $GL_GOT (installer $GL_INST_REL)"
+  for _p in "$GL_REAL" "$GL_LINK"; do
+    if [ -e "$_p" ] && [ ! -L "$_p" ] && [ ! -d "$_p" ]; then
+      stop "$_p exists but is neither a link nor a directory; $GL_HINT_LINK"
+    fi
+  done
+  GL_DO=1
+}
 
 # ------------------------------------------------------------------ args
 SRC=""
-DO_ROLLBACK=0; DRY_RUN=0; NO_REBOOT=0; ASSUME_YES=0; FORCE_BUILD=0; NO_GL=0; NO_WP=0
+DO_ROLLBACK=0; DRY_RUN=0; NO_REBOOT=0; ASSUME_YES=0; FORCE_BUILD=0; NO_GL=0; NO_WP=0; GL_ONLY=0; GL_ROLLBACK=0
 EXPECT_SHA=""; EXPECT_UUID=""; KEXT_ID="$KEXT_ID_DEFAULT"; VALIDATED_BUILDS=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -123,12 +203,31 @@ while [ $# -gt 0 ]; do
     --id)          KEXT_ID="$2"; shift ;;
     --no-gl)       NO_GL=1 ;;
     --no-wallpaper) NO_WP=1 ;;
-    -h|--help)     sed -n '3,52p' "$0"; exit 0 ;;
+    --gl-only)     GL_ONLY=1 ;;
+    --gl-rollback) GL_ROLLBACK=1 ;;
+    -h|--help)     awk 'NR > 2 && /^#/ { print; next } NR > 2 { exit }' "$0"; exit 0 ;;
     -*)            stop "unknown option: $1" ;;
     *)             SRC="$1" ;;
   esac
   shift
 done
+
+# the live GL modes exclude the kext modes; --gl-only takes a bundle directory only (no .kext, no .tar)
+if [ "$GL_ONLY" = "1" ]; then
+  [ "$NO_GL" = "1" ]       && stop "--gl-only and --no-gl exclude each other"
+  [ "$DO_ROLLBACK" = "1" ] && stop "--gl-only and --rollback exclude each other (--gl-rollback undoes a --gl-only install)"
+  [ "$GL_ROLLBACK" = "1" ] && stop "--gl-only and --gl-rollback exclude each other"
+  [ -z "$EXPECT_SHA$EXPECT_UUID" ] || stop "--expect-sha/--expect-uuid are kext checks; --gl-only checks the manifest gl block"
+  { [ -n "$SRC" ] && [ -d "$SRC" ] && [ -f "$SRC/uniq-vgpu-bundle.json" ]; } \
+    || stop "--gl-only needs a uniq-vgpu bundle directory with uniq-vgpu-bundle.json (not a .kext, not a .tar): '${SRC}'"
+  GL_HINT="--gl-only changed nothing"; GL_HINT_LINK="resolve it by hand; --gl-only changed nothing"
+else
+  GL_HINT="--no-gl installs the kext only"; GL_HINT_LINK="resolve it by hand or pass --no-gl"
+fi
+if [ "$GL_ROLLBACK" = "1" ]; then
+  [ "$DO_ROLLBACK" = "1" ] && stop "--gl-rollback and --rollback exclude each other (--rollback undoes a kext install)"
+  [ -z "$SRC" ] || stop "--gl-rollback takes no <KEXT>/<BUNDLE-DIR> (it activates the version recorded in $GL_LIVE_STATE)"
+fi
 
 DEST="$DEST_DIR/UniqVGPU.kext"   # refined once we know the bundle basename
 
@@ -197,6 +296,43 @@ if [ "$DO_ROLLBACK" = "1" ]; then
   exit 0
 fi
 
+# ====================================================================== GL-ROLLBACK (live; UD1-GLL QI-GL-03)
+# The saved installer's `activate UniqVGPUGL <GL_LIVE_PREVIOUS>`: an atomic flip, no kext/AuxKC/reboot step.
+if [ "$GL_ROLLBACK" = "1" ]; then
+  [ -f "$GL_LIVE_STATE" ] || stop "no GL-live state at $GL_LIVE_STATE (--gl-rollback undoes a --gl-only install); nothing changed"
+  _act="$(gl_live_get GL_LIVE_ACTIVE)"; _prev="$(gl_live_get GL_LIVE_PREVIOUS)"
+  _asha="$(gl_live_get GL_LIVE_ACTIVE_SHA)"; _psha="$(gl_live_get GL_LIVE_PREVIOUS_SHA)"
+  { gl_token_ok "$_act" && gl_token_ok "$_prev"; } \
+    || stop "GL-live state $GL_LIVE_STATE is unreadable (active '$_act', previous '$_prev'); nothing changed"
+  [ "$_prev" != "none" ] \
+    || stop "GL-live state records no previous GL version ($_act was installed over none): nothing to roll back to; nothing changed"
+  [ -f "$GL_LIVE_INST" ] || stop "saved GL installer $GL_LIVE_INST missing; nothing changed"
+  [[ "$_psha" =~ ^([0-9a-f]{64})?$ ]] || _psha=""
+  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+  say "GL rollback (live): bash $GL_LIVE_INST activate $GL_NAME $_prev (active now: $_act)"
+  GLOUT="$("$ROOT"/bin/bash "$GL_LIVE_INST" activate "$GL_NAME" "$_prev" 2>&1)"; GRC=$?
+  printf '%s\n' "$GLOUT" | sed 's/^/    gl| /'
+  _okre='[0-9a-f]{64}'; [ -n "$_psha" ] && _okre="$_psha"   # the exact sha when the state knows it
+  _okre="^GPU_BUNDLE_OK $GL_NAME $_okre\$"
+  { [ "$GRC" -eq 0 ] && printf '%s\n' "$GLOUT" | grep -qE "$_okre"; } \
+    || stop "GL activate did not report 'GPU_BUNDLE_OK $GL_NAME ${_psha:-<sha256>}' (rc=$GRC); GL-live state unchanged; check: sudo bash $GL_LIVE_INST verify $GL_NAME"
+  _got="$(gl_out_field ACTIVE)"
+  [ "$_got" = "$_prev" ] \
+    || stop "GL activate reported GPU_BUNDLE_ACTIVE $GL_NAME '$_got' != $_prev (rc=$GRC); GL-live state unchanged; check: sudo bash $GL_LIVE_INST verify $GL_NAME"
+  _nprev="$(gl_out_field PREVIOUS)"
+  gl_token_ok "$_nprev" \
+    || stop "GL activate reported no valid 'GPU_BUNDLE_PREVIOUS $GL_NAME' line ('$_nprev'): $_prev is active, the GL-live state is unchanged"
+  [ "$_nprev" = "$_act" ] || say "  note: the installer reports previous $_nprev (the GL-live state had $_act active); recording $_nprev"
+  _rsha="$(printf '%s\n' "$GLOUT" | awk -v n="$GL_NAME" '$1 == "GPU_BUNDLE_OK" && $2 == n { v = $3 } END { print v }')"
+  _nsha=""; [ "$_nprev" = "$_act" ] && _nsha="$_asha"
+  gl_live_write "$_prev" "$_nprev" "$_rsha" "$_nsha" "--gl-rollback" \
+    || stop "$GL_NAME $_prev is active, but the GL-live state $GL_LIVE_STATE could not be updated"
+  ok "GL-live state: active $_prev, previous $_nprev"
+  say "GL ROLLED BACK: $GL_NAME $_prev is active now ($GL_LINK -> $(readlink "$GL_LINK" 2>/dev/null || echo '?')); new GL processes load it, running GL processes keep the image they already mapped. No reboot needed."
+  say "undo (live): sudo uniq-vgpu-guest-install --gl-rollback (activates $_nprev)"
+  exit 0
+fi
+
 # ====================================================================== INSTALL
 [ -n "$SRC" ] || stop "need a <KEXT> (a .kext, a .tar, or a uniq-vgpu bundle dir)"
 [ -e "$SRC" ] || stop "kext source not found: $SRC"
@@ -207,7 +343,7 @@ trap cleanup EXIT
 
 # -- resolve the .kext bundle + expected metadata (bundle manifest / .tar / dir)
 KEXTDIR=""
-GL_PRESENT=0; GL_DO=0; WP_PRESENT=0; WP_DO=0
+GL_PRESENT=0; GL_DO=0; WP_PRESENT=0; WP_DO=0; GL_CDHASH=""; GL_ID=""; GL_TRUSTED=""
 if [ -d "$SRC" ] && [ -f "$SRC/uniq-vgpu-bundle.json" ]; then
   say "reading uniq-vgpu bundle manifest"
   MF="$SRC/uniq-vgpu-bundle.json"
@@ -218,7 +354,8 @@ if [ -d "$SRC" ] && [ -f "$SRC/uniq-vgpu-bundle.json" ]; then
   # prints the count); a python3 that actually RUNS is the second; grep (kext block only) is the last resort. A required field that is
   # still empty stops, naming the field and the reader.
   MF_READER=grep; PLUTIL="$ROOT"/usr/bin/plutil
-  if [ -x "$PLUTIL" ] && [ "$("$PLUTIL" -type kext "$MF" 2>/dev/null)" = "dictionary" ]; then MF_READER=plutil
+  MF_PROBE=kext; [ "$GL_ONLY" = "1" ] && MF_PROBE=gl   # --gl-only reads the gl block only (a GL-only bundle has no kext block)
+  if [ -x "$PLUTIL" ] && [ "$("$PLUTIL" -type "$MF_PROBE" "$MF" 2>/dev/null)" = "dictionary" ]; then MF_READER=plutil
   elif command -v python3 >/dev/null 2>&1 && python3 -c 1 >/dev/null 2>&1; then MF_READER=python3
   fi
   say "manifest reader: $MF_READER"
@@ -250,6 +387,7 @@ PY
         fi ;;
     esac
   }
+  if [ "$GL_ONLY" != "1" ]; then   # --gl-only never reads, checks or installs the kext block
   KREL="$(read_json bundle)";   [ -n "$KREL" ] && KEXTDIR="$SRC/$KREL"
   [ -z "$EXPECT_SHA" ]  && EXPECT_SHA="$(read_json binary_sha256)"
   [ -z "$EXPECT_UUID" ] && EXPECT_UUID="$(read_json uuid)"
@@ -263,11 +401,15 @@ PY
   [ -n "$EXPECT_UUID" ] || MF_EMPTY="$MF_EMPTY kext.uuid"
   if grep -q '"validated_builds"[[:space:]]*:' "$MF" && [ -z "$VALIDATED_BUILDS" ]; then MF_EMPTY="$MF_EMPTY kext.validated_builds"; fi
   [ -z "$MF_EMPTY" ] || stop "manifest field(s)$MF_EMPTY read empty (reader $MF_READER; $MF)"
+  fi
   # the guest GL bundle block (detected with grep, independent of the reader, so an unreadable block fails closed below)
   if grep -q '"gl"[[:space:]]*:' "$MF"; then
     GL_PRESENT=1
     GL_MNAME="$(read_json name gl)";      GL_SHA="$(read_json binary_sha256 gl)"
     GL_TAR_REL="$(read_json bundle gl)";  GL_INST_REL="$(read_json installer gl)"
+    if [ "$GL_ONLY" = "1" ]; then   # UD1-GLL identity + package trust list (uniq-vgpu-mkbundle)
+      GL_CDHASH="$(read_json cdhash gl)"; GL_ID="$(read_json id gl)"; GL_TRUSTED="$(read_json trusted_cdhashes gl)"
+    fi
   fi
   # the static desktop picture block (same fail-closed detection)
   if grep -q '"wallpaper"[[:space:]]*:' "$MF"; then
@@ -277,6 +419,75 @@ PY
   fi
 else
   KEXTDIR="$SRC"
+fi
+
+# ====================================================================== GL-ONLY (live; UD1-GLL QI-GL-01/02)
+# No kext, AuxKC, kmutil, kext snapshot or reboot step; every STOP-IF below runs before any change.
+if [ "$GL_ONLY" = "1" ]; then
+  [ "$GL_PRESENT" = "1" ] || stop "--gl-only: the bundle manifest has no gl block (uniq-vgpu-mkbundle --gl-bundle); $GL_HINT"
+  gl_preflight
+  # GL-1: the manifest identity (uniq-vgpu-mkbundle: gl.cdhash = ipsw CDHash first 40 hex, gl.id = its first 16)
+  [[ "$GL_CDHASH" =~ ^[0-9a-f]{40}$ ]] || stop "manifest gl.cdhash '$GL_CDHASH' is not 40 lower-case hex; $GL_HINT"
+  [ "$GL_ID" = "${GL_CDHASH:0:16}" ] || stop "manifest gl.id '$GL_ID' != the first 16 hex of gl.cdhash $GL_CDHASH; $GL_HINT"
+  # GL-2: the extracted build's CDHash (codesign -dvvv "CDHash=" = the kernel csb_cdhash) equals gl.cdhash
+  CSOUT="$("$ROOT"/usr/bin/codesign -dvvv "$GL_SRC" 2>&1)"
+  GL_GOT_CD="$(printf '%s\n' "$CSOUT" | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p' | head -1)"
+  if [ -z "$GL_GOT_CD" ]; then
+    printf '%s\n' "$CSOUT" | tail -3 | sed 's/^/    codesign| /'
+    stop "codesign -dvvv printed no CDHash for the extracted $GL_NAME.bundle (unsigned build?); $GL_HINT"
+  fi
+  [ "$GL_GOT_CD" = "$GL_CDHASH" ] || stop "GL bundle CDHash $GL_GOT_CD != manifest gl.cdhash $GL_CDHASH; $GL_HINT"
+  ok "GL CDHash $GL_GOT_CD = manifest gl.cdhash (version id $GL_ID)"
+  # GL-3: IOGLBundleName is decided once per boot, at accelerator start (apple-virgl src/AppleVirgl.cpp:13120-13136)
+  if "$ROOT"/usr/sbin/ioreg -l -w0 2>/dev/null | grep -qF "\"IOGLBundleName\" = \"$GL_NAME\""; then
+    ok "IOGLBundleName = \"$GL_NAME\" published this boot"
+  else
+    stop "IOGLBundleName = \"$GL_NAME\" is not published this boot: the kext publishes it only at accelerator start, when $GL_LINK is a directory, so this GL change is reboot-class (UD1 coupling C3): install with 'sudo uniq-vgpu-guest-install $SRC' (kext path) and reboot; $GL_HINT"
+  fi
+  # GL-4: trust precondition (UD1-GLL §4.4 step 3): the build's CDHash must be trusted, else LV GL clients lose GL
+  GL_TRUST_LIST=""
+  set -f   # the list is split on whitespace, never glob-expanded
+  for _c in $GL_TRUSTED $(gl_kext_trusted_cdhashes); do
+    [[ "$_c" =~ ^[0-9a-f]{40}$ ]] || stop "trusted cdhash '$_c' (manifest gl.trusted_cdhashes) is not 40 lower-case hex; $GL_HINT"
+    GL_TRUST_LIST="$GL_TRUST_LIST$_c"$'\n'
+  done
+  set +f
+  say "trust sources: manifest gl.trusted_cdhashes ($(printf '%s' "$GL_TRUST_LIST" | grep -c .) cdhash(es)); kext UniqVGPUTrustedGLBundles: $GL_KEXT_TRUST_STATUS"
+  printf '%s' "$GL_TRUST_LIST" | grep -qx "$GL_CDHASH" \
+    || stop "GL CDHash $GL_CDHASH is not in the manifest gl.trusted_cdhashes (the package trust list): the GL gate would refuse it in library-validating clients; $GL_HINT"
+  ok "trust precondition: CDHash $GL_CDHASH is in gl.trusted_cdhashes"
+  if [ "$DRY_RUN" = "1" ]; then
+    say "DRY-RUN (--gl-only): GL STOP-IF checks passed (SHA256SUMS, sha256, CDHash, IOGLBundleName, trust); no changes made."
+    say "  would run: UNIQVGPU_GL_TRUST=<the trusted list> bash $GL_INST_REL install $GL_NAME <extracted bundle> $GL_SHA $GL_CDHASH"
+    if [ -L "$GL_LINK" ]; then say "  current GL: $GL_LINK -> $(readlink "$GL_LINK")"
+    elif [ -d "$GL_LINK" ]; then say "  current GL: $GL_LINK (a real directory)"
+    else say "  current GL: $GL_LINK absent"; fi
+    exit 0
+  fi
+  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+  printf '%s' "$GL_TRUST_LIST" > "$WORK/gl-trust" || stop "could not write the trust list to $WORK; $GL_HINT"
+  say "installing GL bundle live: UNIQVGPU_GL_TRUST=<trusted list> bash $GL_INST_REL install $GL_NAME <extracted bundle> $GL_SHA $GL_CDHASH"
+  GLOUT="$(UNIQVGPU_GL_TRUST="$WORK/gl-trust" "$ROOT"/bin/bash "$GL_INST" install "$GL_NAME" "$GL_SRC" "$GL_SHA" "$GL_CDHASH" 2>&1)"; GRC=$?
+  printf '%s\n' "$GLOUT" | sed 's/^/    gl| /'
+  { [ "$GRC" -eq 0 ] && printf '%s\n' "$GLOUT" | grep -qx "GPU_BUNDLE_OK $GL_NAME $GL_SHA"; } \
+    || stop "GL install did not report 'GPU_BUNDLE_OK $GL_NAME $GL_SHA' (rc=$GRC); no GL-live state recorded; check: sudo bash $SRC/$GL_INST_REL verify $GL_NAME"
+  _act="$(gl_out_field ACTIVE)"; _prev="$(gl_out_field PREVIOUS)"
+  [ "$_act" = "$GL_ID" ] \
+    || stop "GL install reported GPU_BUNDLE_ACTIVE $GL_NAME '$_act' != gl.id $GL_ID (rc=$GRC); no GL-live state recorded; check: sudo bash $SRC/$GL_INST_REL verify $GL_NAME"
+  gl_token_ok "$_prev" \
+    || stop "GL install reported no valid 'GPU_BUNDLE_PREVIOUS $GL_NAME' line ('$_prev'): $GL_NAME $GL_ID is active, but no GL-live state is recorded (no --gl-rollback)"
+  _psha=""
+  if [ -f "$GL_LIVE_STATE" ] && [ "$(gl_live_get GL_LIVE_ACTIVE)" = "$_prev" ]; then
+    _psha="$(gl_live_get GL_LIVE_ACTIVE_SHA)"; [[ "$_psha" =~ ^[0-9a-f]{64}$ ]] || _psha=""
+  fi
+  { mkdir -p "$GL_LIVE_DIR" && "$ROOT"/bin/cp "$GL_INST" "$GL_LIVE_INST.new" && "$ROOT"/bin/mv -f "$GL_LIVE_INST.new" "$GL_LIVE_INST" \
+      && gl_live_write "$GL_ID" "$_prev" "$GL_SHA" "$_psha" "--gl-only $(basename "$SRC" | tr -cd 'A-Za-z0-9._+-')"; } \
+    || stop "$GL_NAME $GL_ID is active, but the GL-live state could not be written to $GL_LIVE_DIR (no --gl-rollback); roll back by hand: sudo bash $SRC/$GL_INST_REL activate $GL_NAME $_prev"
+  ok "GL-live state: active $GL_ID, previous $_prev ($GL_LIVE_STATE; installer saved to $GL_LIVE_INST)"
+  say "GL LIVE: $GL_NAME $GL_ID is active now ($GL_LINK -> $(readlink "$GL_LINK" 2>/dev/null || echo '?')); new GL processes load it, running GL processes keep the image they already mapped. No reboot needed."
+  if [ "$_prev" = "none" ]; then say "no previous GL version: --gl-rollback has nothing to activate"
+  else say "GL rollback anytime (live): sudo uniq-vgpu-guest-install --gl-rollback (activates $_prev)"; fi
+  exit 0
 fi
 
 # a .tar (or .kext.tar) -> extract
@@ -423,38 +634,7 @@ fi
 if [ "$GL_PRESENT" = "1" ] && [ "$NO_GL" = "1" ]; then
   say "GL: the bundle ships $GL_NAME but --no-gl was given -> GL step SKIPPED (kext only)"
 elif [ "$GL_PRESENT" = "1" ]; then
-  [ -n "$GL_MNAME" ] && [ -n "$GL_SHA" ] && [ -n "$GL_TAR_REL" ] && [ -n "$GL_INST_REL" ] \
-    || stop "manifest gl block lacks$([ -n "$GL_MNAME" ] || printf ' gl.name'; [ -n "$GL_SHA" ] || printf ' gl.binary_sha256'; [ -n "$GL_TAR_REL" ] || printf ' gl.bundle'; [ -n "$GL_INST_REL" ] || printf ' gl.installer') (reader $MF_READER$([ "$MF_READER" = grep ] && printf ': the grep fallback reads the kext block only')); --no-gl installs the kext only"
-  [ "$GL_MNAME" = "$GL_NAME" ] \
-    || stop "manifest gl.name '$GL_MNAME' != $GL_NAME (the GL bundle name the kext publishes); --no-gl installs the kext only"
-  GL_TAR="$SRC/$GL_TAR_REL"; GL_INST="$SRC/$GL_INST_REL"
-  [ -f "$GL_TAR" ]  || stop "GL bundle tar missing: $GL_TAR"
-  [ -f "$GL_INST" ] || stop "GL installer missing: $GL_INST"
-  # the installer runs as root: it and the tar must match the bundle's SHA256SUMS
-  if [ -f "$SRC/SHA256SUMS" ]; then
-    for _rel in "$GL_TAR_REL" "$GL_INST_REL"; do
-      _want="$(awk -v p="./$_rel" '$2 == p {print $1}' "$SRC/SHA256SUMS")"
-      _got="$("$ROOT"/usr/bin/shasum -a 256 "$SRC/$_rel" | awk '{print $1}')"
-      [ -n "$_want" ] || stop "SHA256SUMS has no entry for ./$_rel"
-      [ "$_got" = "$_want" ] || stop "$_rel sha256 $_got != SHA256SUMS $_want"
-    done
-    ok "GL tar + installer match SHA256SUMS"
-  else
-    say "  (bundle has no SHA256SUMS: GL tar/installer not sum-checked)"
-  fi
-  mkdir -p "$WORK/gl"
-  "$ROOT"/usr/bin/tar xf "$GL_TAR" -C "$WORK/gl" || stop "GL tar extract failed: $GL_TAR_REL"
-  GL_SRC="$WORK/gl/$GL_NAME.bundle"
-  [ -d "$GL_SRC" ] || stop "no $GL_NAME.bundle inside $GL_TAR_REL"
-  GL_GOT="$("$ROOT"/usr/bin/shasum -a 256 "$GL_SRC/Contents/MacOS/$GL_NAME" 2>/dev/null | awk '{print $1}')"
-  [ "$GL_GOT" = "$GL_SHA" ] || stop "GL binary sha256 ${GL_GOT:-<no Contents/MacOS/$GL_NAME>} != expected $GL_SHA"
-  ok "GL bundle $GL_NAME sha256 $GL_GOT (installer $GL_INST_REL)"
-  for _p in "$GL_REAL" "$GL_LINK"; do
-    if [ -e "$_p" ] && [ ! -L "$_p" ] && [ ! -d "$_p" ]; then
-      stop "$_p exists but is neither a link nor a directory; resolve it by hand or pass --no-gl"
-    fi
-  done
-  GL_DO=1
+  gl_preflight
 fi
 
 # -- STOP-IF 7: the static desktop picture tool (manifest "wallpaper" block), checked before ANY change
