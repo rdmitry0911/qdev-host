@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "uvg-core.h"
 #include "uvg-record.h"
+#include "uvg-elf.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
@@ -151,171 +152,39 @@ static void tramp_intx(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask
 }
 
 /* ------------------------------------------------------------------------------------------------ loader */
-/* Read an ELF64 shared object, refuse what could never be unloaded (DF_STATIC_TLS, DF_1_NODELETE) and, with `copy`,
- * write a private copy beside it whose DT_SONAME is unique (glibc aliases objects by SONAME, so a copy of a loaded
- * core would otherwise return the loaded one), the same edit uniq-vgpu.c pvg_stamp_unique_soname_copy makes for
- * libmlapi.  Returns 0 (and the copy's path in out), or -errno with the reason in why. */
+/* Check a core file (uvg-elf.c: headers, tables and strings inside the file), refuse what could never be unloaded
+ * (DF_STATIC_TLS, DF_1_NODELETE) and, with `copy`, write a PRIVATE copy beside it (O_EXCL, "<src>.uvgc-XXXXXX": no other
+ * qdev-host process's or earlier load's file is ever touched; $ORIGIN still resolves) whose DT_SONAME is unique in this
+ * process (glibc aliases objects by SONAME, so a copy of a loaded core would otherwise return the loaded one).  Returns
+ * 0 (and the copy's path in out), or -errno with the reason in why; the caller unlinks the copy after dlopen. */
 static int shim_elf_prepare(const char *src, bool copy, char *out, size_t outsz, char *why, size_t whylen)
 {
-    static uint64_t ctr;
-    unsigned char *buf = NULL;
-    int fd = -1, ofd = -1, rc;
-    struct stat st;
-    Elf64_Ehdr *eh;
-    Elf64_Phdr *ph;
-    Elf64_Dyn *dyn = NULL;
-    size_t dync = 0;
-    Elf64_Addr strtab_va = 0;
-    Elf64_Xword soname_off = 0, flags = 0, flags1 = 0;
-    bool has_soname = false;
+    static uint64_t ctr;   /* the shim is never reloaded: unique for the life of the process */
+    char soname[32];
+    uvg_elf_info info;
+    int rc;
 
-    fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || fstat(fd, &st) != 0) {
-        rc = -errno;
-        snprintf(why, whylen, "cannot open core %s: %s", src, strerror(-rc));
-        goto out;
+    if (copy) {
+        snprintf(soname, sizeof(soname), "uvgc%06" PRIx64 ".so", __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED) & 0xffffff);
     }
-    if (st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
-        rc = -ENOEXEC;
-        snprintf(why, whylen, "core %s is not an ELF64 shared object", src);
-        goto out;
+    /* checked first, written only after the flags passed */
+    rc = uvg_elf_private_copy(src, "uvgc", NULL, NULL, 0, &info, why, whylen);
+    if (rc) {
+        return rc;
     }
-    buf = malloc((size_t)st.st_size);
-    if (!buf) {
-        rc = -ENOMEM;
-        snprintf(why, whylen, "no memory for %s", src);
-        goto out;
-    }
-    for (size_t got = 0; got < (size_t)st.st_size;) {
-        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
-
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            rc = n < 0 ? -errno : -EIO;
-            snprintf(why, whylen, "cannot read core %s: %s", src, strerror(-rc));
-            goto out;
-        }
-        got += (size_t)n;
-    }
-    eh = (Elf64_Ehdr *)buf;
-    if (memcmp(buf, ELFMAG, SELFMAG) || buf[EI_CLASS] != ELFCLASS64 || !eh->e_phoff ||
-        eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > (uint64_t)st.st_size) {
-        rc = -ENOEXEC;
-        snprintf(why, whylen, "core %s is not an ELF64 shared object", src);
-        goto out;
-    }
-    ph = (Elf64_Phdr *)(buf + eh->e_phoff);
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type == PT_DYNAMIC && ph[i].p_offset + ph[i].p_filesz <= (uint64_t)st.st_size) {
-            dyn = (Elf64_Dyn *)(buf + ph[i].p_offset);
-            dync = ph[i].p_filesz / sizeof(Elf64_Dyn);
-        }
-    }
-    for (size_t i = 0; dyn && i < dync && dyn[i].d_tag != DT_NULL; i++) {
-        if (dyn[i].d_tag == DT_STRTAB) {
-            strtab_va = dyn[i].d_un.d_ptr;
-        } else if (dyn[i].d_tag == DT_SONAME) {
-            soname_off = dyn[i].d_un.d_val;
-            has_soname = true;
-        } else if (dyn[i].d_tag == DT_FLAGS) {
-            flags = dyn[i].d_un.d_val;
-        } else if (dyn[i].d_tag == DT_FLAGS_1) {
-            flags1 = dyn[i].d_un.d_val;
-        }
-    }
-    if (!dyn) {
-        rc = -ENOEXEC;
-        snprintf(why, whylen, "core %s has no dynamic section", src);
-        goto out;
-    }
-    if (flags & DF_STATIC_TLS) {
-        rc = -ENOEXEC;
+    if (info.dt_flags & DF_STATIC_TLS) {
         snprintf(why, whylen, "core %s uses the static TLS model (DF_STATIC_TLS): it could never be unloaded "
                  "(D-RELOAD-VKCTX)", src);
-        goto out;
+        return -ENOEXEC;
     }
-    if (flags1 & DF_1_NODELETE) {
-        rc = -ENOEXEC;
+    if (info.dt_flags_1 & DF_1_NODELETE) {
         snprintf(why, whylen, "core %s is linked NODELETE: it could never be unloaded", src);
-        goto out;
+        return -ENOEXEC;
     }
     if (!copy) {
-        rc = 0;
-        goto out;
+        return 0;
     }
-    if (!has_soname || !strtab_va) {
-        rc = -ENOEXEC;
-        snprintf(why, whylen, "core %s has no DT_SONAME (a unique co-resident copy needs one)", src);
-        goto out;
-    }
-    {
-        uint64_t strtab_fo = 0, id = __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED) & 0xffffff;
-        bool found = false;
-        char *oldname, newname[32];
-        size_t maxlen, oldlen;
-        int nl;
-
-        for (int i = 0; i < eh->e_phnum; i++) {
-            if (ph[i].p_type == PT_LOAD && strtab_va >= ph[i].p_vaddr && strtab_va < ph[i].p_vaddr + ph[i].p_filesz) {
-                strtab_fo = ph[i].p_offset + (strtab_va - ph[i].p_vaddr);
-                found = true;
-                break;
-            }
-        }
-        if (!found || strtab_fo + soname_off >= (uint64_t)st.st_size) {
-            rc = -ENOEXEC;
-            snprintf(why, whylen, "core %s: DT_SONAME outside the file", src);
-            goto out;
-        }
-        oldname = (char *)(buf + strtab_fo + soname_off);
-        maxlen = (size_t)st.st_size - (strtab_fo + soname_off);
-        oldlen = strnlen(oldname, maxlen);
-        nl = snprintf(newname, sizeof(newname), "uvgc%06" PRIx64 ".so", id);
-        if (oldlen == maxlen || nl < 0 || (size_t)nl > oldlen) {
-            rc = -ENOEXEC;
-            snprintf(why, whylen, "core %s: DT_SONAME too short for a unique copy name", src);
-            goto out;
-        }
-        memset(oldname, 0, oldlen + 1);
-        memcpy(oldname, newname, (size_t)nl);
-        if ((size_t)snprintf(out, outsz, "%s.uvgc%06" PRIx64, src, id) >= outsz) {
-            rc = -ENAMETOOLONG;
-            snprintf(why, whylen, "core path %s too long", src);
-            goto out;
-        }
-        ofd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
-        if (ofd < 0) {
-            rc = -errno;
-            snprintf(why, whylen, "cannot write the unique copy %.200s: %s", out, strerror(-rc));
-            goto out;
-        }
-        for (size_t put = 0; put < (size_t)st.st_size;) {
-            ssize_t n = write(ofd, buf + put, (size_t)st.st_size - put);
-
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n < 0) {
-                rc = -errno;
-                snprintf(why, whylen, "cannot write the unique copy %.200s: %s", out, strerror(-rc));
-                unlink(out);
-                goto out;
-            }
-            put += (size_t)n;
-        }
-        rc = 0;
-    }
-out:
-    free(buf);
-    if (fd >= 0) {
-        close(fd);
-    }
-    if (ofd >= 0) {
-        close(ofd);
-    }
-    return rc;
+    return uvg_elf_private_copy(src, "uvgc", soname, out, outsz, &info, why, whylen);
 }
 
 /* Load a core and check its ops; nothing of the running core is touched.  copy: a unique co-resident copy (every
@@ -438,6 +307,19 @@ static void shim_core_fail(const char *fmt, ...)
     shim_log(1, "core reload refused: %s", sh.last_core_error);
 }
 
+/* an error outcome that is not a refusal (the guest GPU state was lost, or the device went down) */
+static void shim_core_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void shim_core_error(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(sh.last_core_error, sizeof(sh.last_core_error), fmt, ap);
+    va_end(ap);
+    sh.core_error_pending = true;
+    shim_log(0, "[ERROR] core reload: %s", sh.last_core_error);
+}
+
 static void shim_note_record(const uvg_record *rec)
 {
     size_t body;
@@ -464,6 +346,8 @@ static int shim_core_reload(const char *spec, uint32_t flags)
     uvg_record rec;
     size_t ntags;
     double t0;
+    bool lost = false;
+    char lost_why[768] = "";
     int r;
 
     snprintf(path, sizeof(path), "%.*s", comma ? (int)(comma - spec) : (int)strlen(spec), spec);
@@ -509,14 +393,30 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         shim_release(nw, NULL, "probe refused");
         return r;
     }
-    /* 3. the running core suspends and serializes; a refusal changes nothing */
+    /* 3. the running core suspends and serializes (uvg-core.h: REFUSED < 0 changed nothing; EXPORTED 0; LOST: the
+     *    state is gone, the core is exported all the same and never stays active) */
     memset(&rec, 0, sizeof(rec));
     rec.size = sizeof(rec);
     r = old->ops->export_state(old_priv, (flags & QDP_RELOAD_RESET) ? UVG_EXPORT_RESET : 0, &rec, why, sizeof(why));
-    if (r) {
+    if (r < 0) {
         shim_core_fail("the running core %s refused to export its state: %s", old->path, why[0] ? why : strerror(-r));
         shim_release(nw, NULL, "export refused");
         return r;
+    }
+    lost = r != 0;               /* UVG_EXPORT_LOST, or any other positive result: never trusted as a hand-over */
+    if (lost) {
+        snprintf(lost_why, sizeof(lost_why), "%s", why[0] ? why : "no reason given");
+    }
+    if (lost && !rec.bytes) {
+        /* nothing can be created from it: the device goes down, the exporter's resources are released once */
+        old->ops->free_record(&rec);
+        sh.active = NULL;
+        sh.priv = NULL;
+        shim_release(nw, NULL, "no record to create from");
+        shim_core_error("the running core %s lost the guest GPU state at export (%s) and wrote no record: the device "
+                        "is down: cold restart", old->path, lost_why);
+        shim_release(old, old_priv, "export lost, no record");
+        return -ENOTRECOVERABLE;
     }
     shim_note_record(&rec);
     shim_log(2, "core %s exported a %zu-byte record (crc %08x, tags %s, %u fds, %u maps)", old->path, rec.len,
@@ -533,6 +433,13 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         old->ops->free_record(&rec);
         sh.reloads++;
         clock_gettime(CLOCK_MONOTONIC, &ts);
+        if (lost) {
+            shim_core_error("the running core %s lost the guest GPU state at export (%s): %s serves with a fresh "
+                            "Session, the guest GPU protocol restarts (guest GPU state lost)", old->path, lost_why,
+                            nw->path);
+            shim_release(old, old_priv, "replaced after a lost export");
+            return -ENOTRECOVERABLE;
+        }
         shim_log(2, "CORE RELOAD #%" PRIu64 " OK: %s (#%" PRIu64 ", %s) -> %s (#%" PRIu64 ", %s) in %.0f ms",
                  sh.reloads, old->path, old->serial, old->ops->build_id ? old->ops->build_id : "?", nw->path,
                  nw->serial, nw->ops->build_id ? nw->ops->build_id : "?", (ts.tv_sec + ts.tv_nsec / 1e9 - t0) * 1e3);
@@ -551,6 +458,13 @@ static int shim_core_reload(const char *spec, uint32_t flags)
             sh.priv = again;
             old->ops->free_record(&rec);
             (void)old->ops->retire(old_priv);     /* frees the exported device; the module serves on */
+            if (lost) {
+                /* the record holds no state to restore: never reported as ROLLBACK OK */
+                shim_core_error("core %s refused the record at create (%s); the rollback re-created %s from its LOST "
+                                "record with a fresh Session (export: %s): guest GPU state lost", path, why, old->path,
+                                lost_why);
+                return -ENOTRECOVERABLE;
+            }
             shim_core_fail("core %s refused the record at create (%s); ROLLBACK OK: %s re-created from its own record",
                            path, why, old->path);
             shim_log(2, "ROLLBACK OK: core %s re-created from its own record, reload of %s refused", old->path, path);
@@ -559,10 +473,8 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         old->ops->free_record(&rec);
         sh.active = NULL;
         sh.priv = NULL;
-        shim_core_fail("core %s refused the record at create (%s) and the rollback to %s failed (%s): guest GPU state "
-                       "lost, the device is down", path, why, old->path, why2);
-        shim_log(0, "[ERROR] core reload: rollback to %s failed (%s): guest GPU state lost, the device is down",
-                 old->path, why2);
+        shim_core_error("core %s refused the record at create (%s) and the rollback to %s failed (%s): guest GPU state "
+                        "lost, the device is down: cold restart", path, why, old->path, why2);
         shim_release(old, old_priv, "rollback failed");
         return r2 < 0 ? r2 : -EIO;
     }
@@ -858,6 +770,14 @@ static void shim_control_reload(char *args, uint32_t flags, const qdp_control_re
     if ((flags & QDP_CONTROL_ATTACHED) && !(flags & QDP_CONTROL_VM_STOPPED)) {
         reply->fn(reply->host, -EBUSY, "reload under an attached guest needs its vCPUs stopped: core --vm-stopped "
                   "(or --vm-paused) --quiesced reload ...");
+        return;
+    }
+    /* the admission of qdev-host's reload verb (qdev-host.c ctl_command "reload"), applied on this route too: an
+     * attached --reset starts the guest protocol fresh and loses the guest's GPU state, so it needs the operator's
+     * --allow-guest-gpu-loss exactly as there; checked before anything is loaded */
+    if ((flags & QDP_CONTROL_ATTACHED) && reset && !allow_loss) {
+        reply->fn(reply->host, -EPERM, "reload refused: the guest is attached and --reset starts its GPU protocol "
+                  "fresh (guest GPU state lost, RELOAD-LIVE-REINIT); add --allow-guest-gpu-loss to override");
         return;
     }
     if ((flags & QDP_CONTROL_ATTACHED) && !reset) {

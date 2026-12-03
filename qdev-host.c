@@ -1053,7 +1053,13 @@ static void core_command(ctl_t *c, char *line)
                   "--vm-qmp PATH (or stop the VM and give --vm-paused)");
         return;
     }
-    if (vm_stop && attached && reload_job) { ctl_reply(c, "err core busy: a reload or another --vm-stopped command is in progress"); return; }
+    /* Reload ownership is exclusive while a reload or a --vm-stopped job holds the guest's QMP stop: a bracketed
+     * line (quiesce, vCPU stop or the operator's paused declaration) could reload or quiesce inside another owner's
+     * bracket, so it waits for that job like the reload verb does.  A plain line touches no bracket and passes. */
+    if ((vm_stop || vm_paused || quiesce) && reload_job) {
+        ctl_reply(c, "err core busy: a reload or another --vm-stopped command is in progress");
+        return;
+    }
     core_req_t *q = g_new0(core_req_t, 1);
     q->c = c; q->line = g_strdup(p); q->quiesce = quiesce;
     if (vm_paused) q->flags |= QDP_CONTROL_VM_STOPPED;
