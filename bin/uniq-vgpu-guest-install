@@ -195,7 +195,7 @@ gl_cdhash() {
 # accelerator start this boot, else the GL change is reboot-class: coupling C3) and the kext's host-channel trust
 # (UD1 CH-1, apple-virgl avgl_host_profile.h): exactly one "UniqVGPUTrustedGLBundles" = <OSData> of 24-byte rows
 # (cdhash[20], flags LE u32 with only the GL bit 0 and the AVD bit 1, at most 8) and exactly one
-# "UniqVGPUTrustGeneration" > 0. Sets GL_LIVE_ROWS (the GL-family cdhashes, one per line) and GL_LIVE_GEN. The
+# "UniqVGPUTrustGeneration" in 1..UINT32_MAX. Sets GL_LIVE_ROWS (the GL-family cdhashes, one per line) and GL_LIVE_GEN. The
 # manifest's gl.trusted_cdhashes is a package declaration, never evidence of the guest's current trust.
 gl_live_trust() {
   _io="$("$ROOT"/usr/sbin/ioreg -l -w0 2>/dev/null)" || stop "ioreg -l -w0 failed; $GL_HINT"
@@ -205,9 +205,11 @@ gl_live_trust() {
   _n="$(printf '%s\n' "$_io" | grep -c '"UniqVGPUTrustedGLBundles" = ')"
   [ "$_n" = 1 ] || stop "the guest shows $_n UniqVGPUTrustedGLBundles properties (the UniqVGPU kext publishes one when the host serves a trust list, UD1 CH-1): no live trust evidence; $GL_HINT_TRUST"
   _hex="$(printf '%s\n' "$_io" | sed -n 's/.*"UniqVGPUTrustedGLBundles" = <\([0-9a-fA-F]*\)>[[:space:]]*$/\1/p' | tr 'A-F' 'a-f')"
+  _ng="$(printf '%s\n' "$_io" | grep -o '"UniqVGPUTrustGeneration"[[:space:]]*=' | wc -l | tr -d '[:space:]')"
   _gen="$(printf '%s\n' "$_io" | sed -n 's/.*"UniqVGPUTrustGeneration" = \([0-9][0-9]*\)[[:space:]]*$/\1/p')"
-  { [ "$(printf '%s\n' "$_gen" | grep -c .)" = 1 ] && [ "${#_gen}" -le 10 ] && [ "$_gen" -gt 0 ]; } \
-    || stop "UniqVGPUTrustGeneration is missing, repeated or 0 ('$(printf '%s' "$_gen" | tr '\n' ' ')'): no live trust evidence; $GL_HINT_TRUST"
+  { [ "$_ng" = 1 ] && [ "$(printf '%s\n' "$_gen" | grep -c .)" = 1 ] && [ "${#_gen}" -le 10 ] \
+      && [ "$_gen" -gt 0 ] && [ "$_gen" -le 4294967295 ]; } \
+    || stop "UniqVGPUTrustGeneration is missing, repeated or outside 1..4294967295 ('$(printf '%s' "$_gen" | tr '\n' ' ')'): no live trust evidence; $GL_HINT_TRUST"
   _len=${#_hex}
   { [ "$_len" -gt 0 ] && [ $((_len % 48)) -eq 0 ] && [ "$_len" -le 384 ]; } \
     || stop "UniqVGPUTrustedGLBundles is not 1..8 rows of 24 bytes ($((_len / 2)) bytes): no live trust evidence; $GL_HINT_TRUST"
@@ -216,7 +218,7 @@ gl_live_trust() {
     _cd="${_hex:$_i:40}"; _fl="${_hex:$((_i + 40)):8}"
     case "$_fl" in
       01000000|03000000) GL_LIVE_ROWS="$GL_LIVE_ROWS$_cd"$'\n' ;;
-      02000000) ;;
+      00000000|02000000) ;;  # no GL family, as in avgl_host_trust_unpack
       *) stop "UniqVGPUTrustedGLBundles row $((_i / 48)) has flags $_fl (only GL bit 0 / AVD bit 1): malformed live trust; $GL_HINT_TRUST" ;;
     esac
     _i=$((_i + 48))
