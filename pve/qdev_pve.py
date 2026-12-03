@@ -452,7 +452,7 @@ def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
         while b"\n" not in buf:
             chunk = s.recv(4096)
             if not chunk:
-                break
+                raise QdevError(f"control socket {control_path}: reply ended before newline")
             buf += chunk
         return buf.decode(errors="replace").split("\n", 1)[0].strip()
     except OSError as e:

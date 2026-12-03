@@ -165,6 +165,13 @@ tools/pve-legacy-move-test: tools/pve-legacy-move-test.c tests/pve/legacy_move_d
 pve-legacy-move-test: tools/pve-legacy-move-test
 	tools/pve-legacy-move-test
 
+# Native socket peer for the production PVE control client's reply framing.
+tools/pve-control-frame-test: tools/pve-control-frame-test.c tests/pve/control_frame_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-control-frame-test
+pve-control-frame-test: tools/pve-control-frame-test
+	tools/pve-control-frame-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

@@ -227,6 +227,20 @@ legacy case, went from 21 pass / 1 fail to 22/0 using the same test source. Appl
 `evidence/runs/audit-ud2-w7h-r4-20261203/legacy-red2/`, `legacy-green2/`, `legacy-red/` and `legacy-green/` contain
 the source identities, bounded commands and logs. These doubles do not establish monitor or guest behavior.
 
+### Auditor follow-up: control reply framing
+
+qdev-host terminates each control reply with a newline. The PVE client now treats EOF before that newline as an
+incomplete reply. Mutation callers receive the existing unknown outcome and status callers receive no state. A
+complete success or refusal, including a reply split across reads, keeps its existing behavior.
+
+A native Unix-socket peer drove the production client with complete, empty and unterminated replies. The unchanged
+test on `6b614b6` returned 4 pass / 3 fail; after the repair it returned 7/0, and the PVE display suite passed 22/22.
+The test and driver SHA-256 values were `b386e9d49175ea989b256ab09f88e9ed3171acd5c963a84f20994aa0f65b2101` and
+`e15b1eb487da3f4c538dd38602e5796792dad586a644faef9559d66ec0d0c90b`. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/frame-red/` and `frame-green/` contain inputs and bounded logs. The
+complete-terminal grammar, typed status, identity and reconciliation findings remain open; this local socket test
+does not establish DRM or guest behavior.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
