@@ -99,7 +99,9 @@ def trust_module():
         sys.exit(f"--gl-bundle needs uniq-vgpu-gl-trust beside this tool (the trust grammar and identity): {path}")
     loader = importlib.machinery.SourceFileLoader("uniq_vgpu_gl_trust", path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(mod)
+    # The reviewed source is authoritative.  Compile its bytes directly so a
+    # stale adjacent bytecode cache is neither consumed nor generated.
+    exec(loader.source_to_code(loader.get_data(path), path), mod.__dict__)
     return mod
 
 
