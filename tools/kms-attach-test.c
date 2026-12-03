@@ -191,6 +191,7 @@ static struct {
      * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
+    int fail_dpms_on, fail_prop_id, fail_blob, dpms_first;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
     uint8_t edid[256]; uint32_t edid_len;
     profile_t prof;
@@ -376,15 +377,17 @@ drmModeCrtcPtr t_drmModeGetCrtc(int fd, uint32_t id)
 }
 drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uint32_t type)
 {
-    if (D.fail_props) { D.fail_props--; return NULL; }
+    if (D.fail_props) { D.fail_props--; errno = EIO; return NULL; }
     drmModeObjectPropertiesPtr p = calloc(1, sizeof(*p));
     p->count_props = 2; p->props = calloc(2, sizeof(uint32_t)); p->prop_values = calloc(2, sizeof(uint64_t));
-    p->props[0] = PROP_EDID; p->prop_values[0] = D.edid_len ? BLOB_EDID : 0;
-    p->props[1] = PROP_DPMS; p->prop_values[1] = D.dpms;
+    const int d = D.dpms_first ? 0 : 1, e = 1 - d;
+    p->props[e] = PROP_EDID; p->prop_values[e] = D.edid_len ? BLOB_EDID : 0;
+    p->props[d] = PROP_DPMS; p->prop_values[d] = D.dpms;
     return p;
 }
 drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
 {
+    if (D.fail_prop_id == (int)id) { errno = EACCES; return NULL; }
     drmModePropertyPtr p = calloc(1, sizeof(*p));
     p->prop_id = id;
     if (id == PROP_EDID) { snprintf(p->name, sizeof(p->name), "EDID"); p->flags = DRM_MODE_PROP_BLOB; }
@@ -393,6 +396,7 @@ drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
 }
 drmModePropertyBlobPtr t_drmModeGetPropertyBlob(int fd, uint32_t id)
 {
+    if (D.fail_blob) { errno = EIO; return NULL; }
     if (id != BLOB_EDID || !D.edid_len) return NULL;
     drmModePropertyBlobPtr b = calloc(1, sizeof(*b));
     b->id = id; b->length = D.edid_len; b->data = malloc(D.edid_len); memcpy(b->data, D.edid, D.edid_len);
@@ -401,6 +405,8 @@ drmModePropertyBlobPtr t_drmModeGetPropertyBlob(int fd, uint32_t id)
 int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t v)
 {
     TR("dpms %llu", (unsigned long long)v);
+    if (prop == PROP_DPMS && v == DRM_MODE_DPMS_ON && D.fail_dpms_on == 2) { errno = EIO; return -EACCES; }
+    if (prop == PROP_DPMS && v == DRM_MODE_DPMS_ON && D.fail_dpms_on) { errno = EPERM; return -1; }
     if (prop == PROP_DPMS && v != DRM_MODE_DPMS_ON && D.fail_dpms_set) { errno = EIO; return -EIO; }
     if (prop == PROP_DPMS) D.dpms = v;
     return 0;
@@ -1090,6 +1096,83 @@ static void qh03_degraded(void)
     kmsb_free(b);
 }
 
+/* Strict admission requires readable DPMS metadata and a successful requested DPMS-on operation. */
+static void qh_strict_dpms_admission(void)
+{
+    char msg[512];
+    kmsb_attach_opts strict = {0}, legacy = { .legacy = true };
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false;
+    D.fail_props = 1;
+    kmsb_t *b = mkb();
+    int rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EIO && strstr(msg, "connector properties") && !kmsb_kms(b) && F.sink_adds == 0 &&
+          F.mon_events == 0 && nothing_held() && D.opens == D.closes,
+          "QH-KMS-16a unreadable property list refuses strict attach and releases ownership: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.fail_dpms_on = 1;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EPERM && strstr(msg, "connector properties") && !kmsb_kms(b) && F.sink_adds == 0 &&
+          tr_count("setcrtc") == 0 && D.dpms == DRM_MODE_DPMS_OFF && nothing_held(),
+          "QH-KMS-16b refused DPMS-on returns EPERM before scanout and releases ownership: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.dpms_first = 1; D.fail_prop_id = PROP_EDID;  /* the later unreadable name could be another DPMS property */
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EACCES && strstr(msg, "connector properties") && !kmsb_kms(b) && F.sink_adds == 0 &&
+          D.dpms == DRM_MODE_DPMS_OFF && tr_count("dpms 0") == 1 && tr_count("dpms 3") == 1 && nothing_held(),
+          "QH-KMS-16c unreadable descriptor refuses and restores the earlier DPMS-on: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.dpms_first = 1; D.fail_prop_id = PROP_EDID; D.fail_dpms_set = 1;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EACCES && strstr(msg, "restore refused") && strstr(msg, strerror(EIO)) && !kmsb_kms(b) &&
+          F.sink_adds == 0 && D.dpms == DRM_MODE_DPMS_ON && nothing_held(),
+          "QH-KMS-16d reports both metadata and restore errors while releasing ownership: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false; D.fail_props = 1;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &legacy, msg, sizeof(msg));
+    CHECK(rc == 0 && kmsb_kms(b) && strstr(msg, "no-scanout"),
+          "QH-KMS-16e legacy no-picture admission retains its prior property-read behavior: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false; D.fail_blob = 1;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == 0 && kmsb_kms(b) && strstr(msg, "no-scanout"),
+          "QH-KMS-16f EDID blob refusal alone does not make readable DPMS metadata unknown: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.dpms_first = 1; D.fail_dpms_on = 1; D.fail_prop_id = PROP_EDID;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EPERM && strstr(msg, "connector properties") && !kmsb_kms(b) && F.sink_adds == 0 &&
+          D.dpms == DRM_MODE_DPMS_OFF && nothing_held(),
+          "QH-KMS-16g the first DPMS-on EPERM survives a later metadata EACCES: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.fail_dpms_on = 2;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EACCES && strstr(msg, "connector properties") && !kmsb_kms(b) && F.sink_adds == 0 &&
+          D.dpms == DRM_MODE_DPMS_OFF && nothing_held(),
+          "QH-KMS-16h negative errno return beats unrelated errno: rc %d, %s", rc, msg);
+    kmsb_free(b);
+}
+
 /* item 4: the follow owner only after acceptance; the request is the preferred progressive mode with its refresh */
 static void qh06_follow_outcomes(void)
 {
@@ -1502,7 +1585,7 @@ int main(int argc, char **argv)
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
-    qh01_setup_failures(); qh03_degraded(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure();
+    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);

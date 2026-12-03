@@ -36,10 +36,11 @@ const char *kms_connector_status(kms_t *k);
 
 /* kms_open with a runtime attach's checks (kms-bind.c): require_connected refuses a disconnected connector;
  * free_crtc never takes a CRTC that lights another connector (its current CRTC if free, else the first free possible
- * one).  On failure NULL, err the reason, *code -errno; master acquired here is dropped and the fd closed.
+ * one); strict_dpms refuses unreadable connector property metadata or a refused DPMS-on operation. On failure NULL,
+ * err the reason, *code -errno; master acquired here is dropped and the fd closed.
  * kms_open(spec, verbose) is kms_open_ex with both off (the start-time --kms behaviour). */
 typedef struct {
-    bool verbose, require_connected, free_crtc;
+    bool verbose, require_connected, free_crtc, strict_dpms;
     /* check_rdev: the opened file must be the character device rdev (checked after open, which alone cannot prevent
      * automatic master acquisition).  card_name is the probed card name ("card1"), NULL = the path's basename.
      * When use_path_fd is true, reopen the caller-owned

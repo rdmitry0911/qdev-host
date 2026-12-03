@@ -403,6 +403,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
         }
     }
     kms_open_opts ko = { .verbose = o->verbose, .require_connected = !o->legacy, .free_crtc = !o->legacy,
+                         .strict_dpms = !o->legacy,
                          .check_rdev = !o->legacy, .rdev = rdev, .card_name = o->legacy ? NULL : card,
                          .use_path_fd = !o->legacy, .path_fd = path_fd };
     char err[256] = "";

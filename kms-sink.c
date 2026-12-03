@@ -210,15 +210,24 @@ static void dumb_destroy(kms_t *k, dumb_t *b)
 /* The connector's EDID blob (out, len; NULL/0: the connector has none) and its DPMS property.  False when a property
  * or the blob cannot be read (out then holds what could be read: open keeps it, a refresh discards it).  dpms_on (open): DPMS on, the previous value kept for
  * kms_close. */
-static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out, uint32_t *len)
+static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out, uint32_t *len, int *dpms_error)
 {
     *out = NULL; *len = 0;
+    if (dpms_error) *dpms_error = 0;
+    errno = 0;
     drmModeObjectProperties *props = drmModeObjectGetProperties(k->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR);
-    if (!props) return false;
+    if (!props) {
+        if (dpms_error) *dpms_error = errno ? errno : EIO;
+        return false;
+    }
     bool ok = true;
     for (uint32_t i = 0; i < props->count_props; i++) {
+        errno = 0;
         drmModePropertyRes *p = drmModeGetProperty(k->fd, props->props[i]);
-        if (!p) { ok = false; continue; }
+        if (!p) {
+            if (dpms_error && !*dpms_error) *dpms_error = errno ? errno : EIO;
+            ok = false; continue;
+        }
         if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB) && props->prop_values[i]) {
             drmModePropertyBlobRes *b = drmModeGetPropertyBlob(k->fd, props->prop_values[i]);
             if (!b) ok = false;
@@ -227,9 +236,15 @@ static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out
         }
         if (dpms_on && !strcmp(p->name, "DPMS")) {
             k->dpms_prop = p->prop_id; k->dpms_orig = props->prop_values[i];
-            if (k->dpms_orig != DRM_MODE_DPMS_ON &&
-                drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON) == 0)
-                k->dpms_set = true;
+            if (k->dpms_orig != DRM_MODE_DPMS_ON) {
+                errno = 0;
+                int r = drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
+                if (r == 0) k->dpms_set = true;
+                else if (dpms_error && !*dpms_error) {
+                    int e = r < 0 ? drm_err(r) : EIO;
+                    *dpms_error = e ? e : EIO;
+                }
+            }
         }
         drmModeFreeProperty(p);
     }
@@ -237,11 +252,13 @@ static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out
     return ok;
 }
 /* open: the EDID as far as it can be read (the start-time --kms behaviour), DPMS on */
-static void find_edid(kms_t *k, drmModeConnector *c)
+static int find_edid(kms_t *k, drmModeConnector *c, bool strict_dpms)
 {
     uint8_t *e; uint32_t n;
-    read_edid(k, c, true, &e, &n);
+    int dpms_error = 0;
+    read_edid(k, c, true, &e, &n, strict_dpms ? &dpms_error : NULL);
     g_free(k->edid); k->edid = e; k->edid_len = n;
+    return dpms_error;
 }
 
 /* the connector's modes, physical size and connection as the provider reports them */
@@ -431,7 +448,9 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
         if (!k->crtc_id) OPEN_FAIL(-ENODEV, "no CRTC for %s", k->conn_name);
     }
     k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
-    find_edid(k, conn);
+    int property_error = find_edid(k, conn, o->strict_dpms);
+    if (property_error) OPEN_FAIL(-property_error, "%s: %s: connector properties or DPMS-on: %s",
+                                  path, k->conn_name, strerror(property_error));
     keep_connector(k, conn);
     if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
     for (int i = 0; i < conn->count_modes; i++) if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { k->mode = conn->modes[i]; break; }
@@ -444,7 +463,17 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
 fail:
     if (conn) drmModeFreeConnector(conn);
     if (res) drmModeFreeResources(res);
-    if (k->dpms_set) drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
+    if (k->dpms_set) {
+        int r = drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
+        if (r < 0) {
+            int e = drm_err(r);
+            LOG("open: restoring DPMS %llu: %s", (unsigned long long)k->dpms_orig, strerror(e));
+            if (err && errlen) {
+                size_t used = strnlen(err, errlen);
+                if (used < errlen) snprintf(err + used, errlen - used, " (DPMS restore refused: %s)", strerror(e));
+            }
+        }
+    }
     if (master) drmDropMaster(k->fd);
     if (k->fd >= 0) close(k->fd);
     if (k->orig_saved) drmModeFreeCrtc(k->orig_saved);
@@ -462,7 +491,7 @@ bool kms_refresh_connector(kms_t *k)
     drmModeConnector *c = drmModeGetConnector(k->fd, k->conn_id);
     if (!c) return false;
     uint8_t *e; uint32_t n;
-    if (!read_edid(k, c, false, &e, &n)) { g_free(e); drmModeFreeConnector(c); return false; }
+    if (!read_edid(k, c, false, &e, &n, NULL)) { g_free(e); drmModeFreeConnector(c); return false; }
     g_free(k->edid); k->edid = e; k->edid_len = n;   /* one probe: connection, modes, size and EDID together */
     keep_connector(k, c);
     drmModeFreeConnector(c);

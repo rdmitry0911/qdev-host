@@ -164,6 +164,22 @@ scoped source and outputs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-2026
 and `startup-green2/`. This test does not open a DRM device; the existing binding tests separately exercise detach and
 restore with their DRM double. Real monitor restoration and E2E behavior remain unmeasured.
 
+### Auditor follow-up: strict DPMS admission failures
+
+Strict admission now refuses when the connector property list or a property descriptor cannot be read, or when the
+requested DPMS-on operation is refused. It returns the first actual errno before publishing a sink. If DPMS-on already
+succeeded before a later metadata failure, open cleanup attempts to restore the saved value; a refused restore is
+reported separately while the original error remains the return value. The legacy admission path retains its earlier
+behavior, and failure to read an EDID blob alone is not treated as unknown DPMS metadata.
+
+QH-KMS-16a–h use the production binding and sink with a DRM/sysfs double: unreadable property lists and descriptors,
+`-1`/errno and negative-errno setter refusals, restoration success and failure, error ordering, the legacy no-picture
+control and an EDID-only failure. The unchanged test at `106b850` returned 150 pass / 6 fail; the repair returned
+156/0. Test SHA-256 `c9d9e80f5f26ead881507ce998b3a09569097c8ab63989cc9d84c6f8d41b1ccf`; qdev-host built and the
+cursor suite passed 98/0 on the same production sources before the final test-only expansion. The exact source,
+commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/dpms-red2/`, `dpms-green/` and
+`dpms-green2/`. This is component-double evidence, not a real DRM or E2E run.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
@@ -175,6 +191,8 @@ restore with their DRM double. Real monitor restoration and E2E behavior remain 
   replaced and the pinned name unlinked. It does not exercise a DRM device or prove hotplug-generation identity.
   RED and GREEN receipts are under apple-virgl `evidence/runs/audit-ud2-w7h-r4-20261203/` and identify their own
   source and test inputs.
+- A connector with no readable DPMS property, and legacy restoration when a later modeset can change DPMS after a
+  refused explicit DPMS-on, remain unqualified. The strict cases above do not establish those outcomes.
 - K-core feed adapter: the binding inside the reloadable core behind `core kms` (UVGH tag `KMSB`, core-side display
   feed, S3 inside the core) is not written here; it is a debt. Until then the binding lives in qdev-host. Its
   production handover must qualify the provider's event count/rate bounds and callback reentrancy (the feed callbacks
