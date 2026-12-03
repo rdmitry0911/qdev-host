@@ -53,7 +53,7 @@ Example (VT host-backend warm bundle from increment 1's backing):
   uniq-vgpu-mkbundle /tmp/vt-hevc --name vt-hevc --version 0.3-warmswapB \
       --envelope vtpv-envelope-1 --backing .../build/backing_B.so
 """
-import argparse, hashlib, importlib.machinery, importlib.util, json, os, posixpath, re, shutil, sys, tarfile, tempfile
+import argparse, hashlib, importlib.machinery, importlib.util, json, os, posixpath, re, shutil, stat, sys, tarfile, tempfile
 
 MANIFEST = "uniq-vgpu-bundle.json"
 SCHEMA = "uniq-vgpu-bundle/1"
@@ -186,10 +186,53 @@ def extra_rel(rel):
     n = posixpath.normpath(rel) if rel else ""
     if not n or n.startswith("/") or n == "." or n == ".." or n.startswith("../"):
         sys.exit(f"--extra RELPATH must stay inside OUTDIR: {rel!r}")
-    if n in (MANIFEST, "SHA256SUMS") or n.split("/", 1)[0] in OWNED_TOP:
+    if n.split("/", 1)[0] in (MANIFEST, "SHA256SUMS") + OWNED_TOP:
         sys.exit(f"--extra {rel!r} collides with a path the packager owns ({MANIFEST}, SHA256SUMS, "
                  f"{'/, '.join(OWNED_TOP)}/)")
     return n
+
+
+def preflight_gl_output(out, files, directories):
+    """Refuse an already occupied GL output namespace before writing payloads."""
+    root = out.rstrip("/") or "/"
+    while root.endswith("/."):
+        root = root[:-2].rstrip("/") or "/"
+    try:
+        mode = os.lstat(root).st_mode
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        sys.exit(f"cannot inspect output {out}: {e.strerror}")
+    if not stat.S_ISDIR(mode):
+        sys.exit(f"output {out} is not a real directory")
+
+    def walk_error(e):
+        sys.exit(f"cannot inspect output {e.filename or out}: {e.strerror}")
+
+    for current, dirs, entries in os.walk(root, onerror=walk_error):
+        for name in dirs + entries:
+            path = os.path.join(current, name)
+            try:
+                entry_mode = os.lstat(path).st_mode
+            except OSError as e:
+                sys.exit(f"cannot inspect output {path}: {e.strerror}")
+            if not (stat.S_ISDIR(entry_mode) or stat.S_ISREG(entry_mode)):
+                sys.exit(f"output entry {path} is not a real directory or regular file")
+
+    for rel, want_dir in [(name, False) for name in files] + [(name, True) for name in directories]:
+        parts = rel.split(os.sep)
+        path = root
+        for i, part in enumerate(parts):
+            path = os.path.join(path, part)
+            try:
+                entry_mode = os.lstat(path).st_mode
+            except FileNotFoundError:
+                break
+            except OSError as e:
+                sys.exit(f"cannot inspect output {path}: {e.strerror}")
+            needs_dir = i < len(parts) - 1 or want_dir
+            if not (stat.S_ISDIR(entry_mode) if needs_dir else stat.S_ISREG(entry_mode)):
+                sys.exit(f"output path {path} has an incompatible type")
 
 
 def main():
@@ -279,6 +322,17 @@ def main():
 
     # Preserve symlink/.. path semantics for the output directory as well.
     out = a.outdir
+    if a.gl_bundle:
+        output_files = [MANIFEST, "SHA256SUMS", GL_TAR, GL_INSTALLER] + [rel for rel, _ in extras]
+        output_dirs = ["gl"]
+        if a.backing:
+            output_files.append(os.path.join("backing", os.path.basename(a.backing)))
+        if a.kext:
+            kext_path = os.path.join("kext", os.path.basename(a.kext))
+            (output_dirs if os.path.isdir(a.kext) else output_files).append(kext_path)
+        if a.wallpaper_tool:
+            output_files.extend([WP_TOOL, WP_SETTER])
+        preflight_gl_output(out, output_files, output_dirs)
     os.makedirs(out, exist_ok=True)
     manifest = {"schema": SCHEMA, "name": a.name, "version": a.version}
     if a.envelope:
