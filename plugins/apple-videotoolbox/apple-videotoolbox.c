@@ -1477,7 +1477,7 @@ static void vt_resume(void *priv)
 }
 
 static const qdp_device_ops ops = {
-    .abi_version = QDP_ABI_VERSION,
+    .abi_version = 4,        /* the ABI it implements (no v5 control): a qdev-host of ABI 4 or later loads it */
     .name = "apple-videotoolbox",
     .version = "0.2-inc2",
     .setup = vt_setup,
