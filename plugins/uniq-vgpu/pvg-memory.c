@@ -444,7 +444,7 @@ static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, boo
         pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] dma_register: invalid region\n");
         return -EINVAL;
     }
-    r = g_new0(PvgRegion, 1);
+    r = g_malloc0(strict && pvg_test_fault_point("region_alloc") ? SIZE_MAX >> 1 : sizeof(PvgRegion));
     r->refs = 1;                    /* the table */
     r->iova = in->iova;
     r->len = in->len;
@@ -498,9 +498,13 @@ static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, boo
     }
     pthread_mutex_lock(&m->live_lock);
     r->serial = m->next_serial++;
+    if (strict && pvg_test_fault_point("live_alloc")) {
+        (void)g_malloc(SIZE_MAX >> 1);     /* the registry's growth, exhausted */
+    }
     g_ptr_array_add(m->live, r);
     pthread_mutex_unlock(&m->live_lock);
-    m->tab = g_renew(PvgRegion *, m->tab, m->ntab + 1);
+    m->tab = g_realloc(m->tab, strict && pvg_test_fault_point("table_alloc") ? SIZE_MAX >> 1 :
+                       (m->ntab + 1) * sizeof(*m->tab));
     for (i = m->ntab; i > 0 && m->tab[i - 1]->iova > r->iova; i--) {
         m->tab[i] = m->tab[i - 1];
     }

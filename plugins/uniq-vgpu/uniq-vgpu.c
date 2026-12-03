@@ -90,7 +90,16 @@ static char *pvg_handle_path(void *h, const char *sym);
  * second render thread does not start), replay_region (a guest RAM region of the replay cannot be mapped),
  * bad_held (SCANOUT names held slot == nslots), bad_map_len (the VRAM map is handed over at half its size),
  * resume_refuse (the creator refuses the Session state before resuming
- * it: tier-2 T-HA-RB-GPU on a real libmlapi). */
+ * it: tier-2 T-HA-RB-GPU on a real libmlapi).
+ * r4 (ruling 20261203T131554Z): image_pin (the boot finds no mapped image of its libmlapi), image_dup (the export cannot
+ * reserve the rollback image descriptor); writer faults outside the v1 domain: wide_stride (SCANOUT 1024x8 stride 2^61:
+ * stride x height wraps), wide_offset (SCANOUT slots of 2 GiB, the memfd grown to hold them: a front offset past 32
+ * bits), wide_ui (an accepted ui_info width 2^32 + 1280), wide_fb (DISPLAY stride 2^32 + 7680), bad_bool (IRQ pending
+ * 2), wide_cursor (CURSOR x 2^40), footer_flags (footer flags 1), entry_pad (a nonzero padding byte, CRC recomputed),
+ * with_cursor (a 2x2 cursor image); allocation exhaustion (the request is made unsatisfiable, SIZE_MAX / 2):
+ * probe_state_alloc / state_alloc (the device state at probe / at create), cursor_alloc (the cursor image import),
+ * path_alloc (the libmlapi path at create), region_alloc / live_alloc / table_alloc (the strict DMA replay's region,
+ * live registry and table), nested_blob_alloc (the libmlapi reload's copy of the Session state). */
 static bool pvg_test_fault(const char *point)
 {
     const char *dir = getenv("UVG_TEST_FAULT_DIR");
@@ -103,9 +112,20 @@ static bool pvg_test_fault(const char *point)
     return unlink(path) == 0;
 }
 #define PVG_TEST_FAULT(point) pvg_test_fault(point)
+bool pvg_test_fault_point(const char *point)
+{
+    return pvg_test_fault(point);
+}
 #else
 #define PVG_TEST_FAULT(point) false
+bool pvg_test_fault_point(const char *point)
+{
+    (void)point;
+    return false;
+}
 #endif
+/* an allocation request made unsatisfiable at a fault point (the test build's resource exhaustion) */
+#define PVG_TEST_ALLOC(point, n) (PVG_TEST_FAULT(point) ? (SIZE_MAX >> 1) : (size_t)(n))
 
 /* tentative definitions (UD1-W6; defined with the core ops below): the states kept for their stuck producers and
  * whether this core copy must stay mapped */
@@ -3182,7 +3202,7 @@ static int pvg_open_mapped_image(PvgState *s, const char *path)
     return fd;
 }
 
-static PvgState *pvg_state_new(const uvg_shim_services *svc, char *why, size_t whylen)
+static PvgState *pvg_state_new(const uvg_shim_services *svc, const char *alloc_point, char *why, size_t whylen)
 {
     const char *args = svc->args;
     PvgState *s;
@@ -3192,7 +3212,7 @@ static PvgState *pvg_state_new(const uvg_shim_services *svc, char *why, size_t w
         snprintf(why, whylen, "one device per process");
         return NULL;
     }
-    s = g_new0(PvgState, 1);
+    s = g_malloc0(PVG_TEST_ALLOC(alloc_point, sizeof(PvgState)));
     s->qmu_image_fd = -1;
     s->qmu_prev_image_fd = -1;
     s->vram_size_mb = UNIQ_VGPU_ML_DEFAULT_VRAM_MB;
@@ -3266,7 +3286,7 @@ static int pvg_core_boot(const uvg_shim_services *svc, void **priv, char *why, s
     vfu_ctx_t *ctx = svc->vfu;
     int r;
 
-    s = pvg_state_new(svc, why, whylen);
+    s = pvg_state_new(svc, "boot_state_alloc", why, whylen);
     if (!s) {
         fprintf(stderr, "[uniq-vgpu-ml] [ERROR] %s\n", why);
         return -EINVAL;
@@ -3339,7 +3359,7 @@ static int pvg_core_boot(const uvg_shim_services *svc, void **priv, char *why, s
                     "a rollback to it cannot be re-created\n");
             s->qmu_path = g_strdup("libmlapi.so");
         }
-        s->qmu_image_fd = pvg_open_mapped_image(s, s->qmu_path);
+        s->qmu_image_fd = PVG_TEST_FAULT("image_pin") ? -1 : pvg_open_mapped_image(s, s->qmu_path);
     }
 
     r = pvg_create_session(s);
@@ -4560,7 +4580,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
         }
         q = pvg_qvt->session_finish_suspend(s->qmu_dev, &owned, &blob_len);
         if (q == 0 && owned) {
-            blob = g_memdup2(owned, blob_len);        /* plugin-owned copy */
+            blob = g_memdup2(owned, PVG_TEST_ALLOC("nested_blob_alloc", blob_len));   /* plugin-owned copy */
             pvg_qvt->suspend_state_free(owned);       /* released by the instance that made it */
         }
         if (q != 0 || !blob) {
@@ -5003,7 +5023,7 @@ static int pvg_core_probe(const uvg_shim_services *svc, const char *opts, const 
         return -EINVAL;
     }
     pvg_probed_release();
-    t = pvg_state_new(svc, why, whylen);
+    t = pvg_state_new(svc, "probe_state_alloc", why, whylen);
     if (!t) {
         return -EINVAL;
     }
@@ -5068,20 +5088,25 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_p_str(w, PVG_TEST_FAULT("rel_lib") ? "libmlapi.so" : s->qmu_path);
     uvg_p_u64(w, qmu_image_index);                    /* fds[i]: the exact libmlapi image, UINT64_MAX: unknown */
     uvg_w_end(w);
+    bool wide_stride = PVG_TEST_FAULT("wide_stride"), wide_offset = PVG_TEST_FAULT("wide_offset");
+
+    if (wide_offset && ftruncate(s->scan.fd, (off_t)((uint64_t)s->scan.nslots << 31)) != 0) {
+        wide_offset = false;
+    }
     uvg_w_begin(w, UVGT_SCANOUT | UVG_MU);
     uvg_p_u64(w, 0);                                         /* fds[0]: the memfd */
     uvg_p_u64(w, s->scan.dmabuf_fd >= 0 ? 1 : UINT64_MAX);   /* fds[1]: the DISP-D1 udmabuf, if any */
-    uvg_p_u64(w, s->scan.slot_size);
+    uvg_p_u64(w, wide_offset ? (1ull << 31) : s->scan.slot_size);
     uvg_p_u64(w, s->scan.nslots);
-    uvg_p_u64(w, s->scan.width);
-    uvg_p_u64(w, s->scan.height);
-    uvg_p_u64(w, s->scan.stride);
+    uvg_p_u64(w, wide_stride ? 1024 : s->scan.width);
+    uvg_p_u64(w, wide_stride ? 8 : s->scan.height);
+    uvg_p_u64(w, wide_stride ? (1ull << 61) : s->scan.stride);
     uvg_p_u64(w, PVG_TEST_FAULT("bad_front") ? (uint64_t)s->scan.nslots : (uint64_t)(int64_t)s->scan.front);
     uvg_p_u64(w, PVG_TEST_FAULT("bad_held") ? (uint64_t)s->scan.nslots : (uint64_t)(int64_t)s->scan.held);
     uvg_w_end(w);
     uvg_w_begin(w, UVGT_IRQ | UVG_MU);
     uvg_p_u64(w, (uint64_t)gate);
-    uvg_p_u64(w, pending);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_bool") ? 2 : pending);
     uvg_p_u64(w, PVG_TEST_FAULT("bad_irq_index") ? 99u : (uint64_t)(int64_t)line.index);
     uvg_p_u64(w, line.intx.masked);
     uvg_p_u64(w, line.intx.asserted);
@@ -5099,13 +5124,22 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_w_begin(w, UVGT_CURSOR | UVG_MU);
     uvg_p_u64(w, s->cursor.defined);
     uvg_p_u64(w, s->cursor.visible);
-    uvg_p_u64(w, (uint64_t)(int64_t)s->cursor.x);
+    uvg_p_u64(w, PVG_TEST_FAULT("wide_cursor") ? (1ull << 40) : (uint64_t)(int64_t)s->cursor.x);
     uvg_p_u64(w, (uint64_t)(int64_t)s->cursor.y);
     uvg_p_u64(w, s->cursor.hot_x);
     uvg_p_u64(w, s->cursor.hot_y);
-    uvg_p_u64(w, s->cursor.width);
-    uvg_p_u64(w, s->cursor.height);
-    uvg_p_bytes(w, s->cursor.data, s->cursor.data ? s->cursor.width * s->cursor.height * 4u : 0);
+    {
+        static const uint8_t px2x2[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        bool with_cursor = PVG_TEST_FAULT("with_cursor");
+
+        uvg_p_u64(w, with_cursor ? 2 : s->cursor.width);
+        uvg_p_u64(w, with_cursor ? 2 : s->cursor.height);
+        if (with_cursor) {
+            uvg_p_bytes(w, px2x2, sizeof(px2x2));
+        } else {
+            uvg_p_bytes(w, s->cursor.data, s->cursor.data ? s->cursor.width * s->cursor.height * 4u : 0);
+        }
+    }
     uvg_p_u64(w, s->cursor_display_id);
     uvg_p_u64(w, (uint64_t)pvg_atomic_read(&s->cursor_show));
     uvg_w_end(w);
@@ -5118,20 +5152,20 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_w_begin(w, UVGT_DISPLAY | UVG_MU);
     uvg_p_u64(w, s->fb_width);
     uvg_p_u64(w, s->fb_height);
-    uvg_p_u64(w, s->fb_stride);
+    uvg_p_u64(w, PVG_TEST_FAULT("wide_fb") ? (1ull << 32) + 7680 : s->fb_stride);
     uvg_p_u64(w, s->rendering_frame_width);
     uvg_p_u64(w, s->rendering_frame_height);
     uvg_p_u64(w, s->fb_iosurface_pixel_format);
     uvg_p_u64(w, s->fb_protection_requirements);
-    bool bad_ui = PVG_TEST_FAULT("bad_ui");
+    bool bad_ui = PVG_TEST_FAULT("bad_ui"), wide_ui = PVG_TEST_FAULT("wide_ui");
 
-    uvg_p_u64(w, bad_ui ? 1 : s->ui_info_accepted);
-    uvg_p_u64(w, bad_ui ? 0 : s->ui_info_last.width);
-    uvg_p_u64(w, s->ui_info_last.height);
-    uvg_p_u64(w, s->ui_info_last.width_mm);
-    uvg_p_u64(w, s->ui_info_last.height_mm);
-    uvg_p_u64(w, s->ui_info_last.refresh_mhz);
-    uvg_p_u64(w, s->ui_info_last.flags);
+    uvg_p_u64(w, bad_ui || wide_ui ? 1 : s->ui_info_accepted);
+    uvg_p_u64(w, bad_ui ? 0 : wide_ui ? (1ull << 32) + 1280 : s->ui_info_last.width);
+    uvg_p_u64(w, wide_ui ? 800 : s->ui_info_last.height);
+    uvg_p_u64(w, wide_ui ? 300 : s->ui_info_last.width_mm);
+    uvg_p_u64(w, wide_ui ? 190 : s->ui_info_last.height_mm);
+    uvg_p_u64(w, wide_ui ? 60000 : s->ui_info_last.refresh_mhz);
+    uvg_p_u64(w, wide_ui ? 0 : s->ui_info_last.flags);
     uvg_w_end(w);
     bool no_counters = PVG_TEST_FAULT("no_counters");
 
@@ -5169,6 +5203,19 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_w_tag(w, UVGT_TEST_EXTRA, "test-extra", 10);
 #endif
     r = uvg_w_finish(w, bytes, len);
+    if (!r && *len >= UVGH_FOOTER_LEN + 8 && PVG_TEST_FAULT("footer_flags")) {
+        (*bytes)[*len - UVGH_FOOTER_LEN + 6] = 1;                     /* footer flags: not covered by the CRC */
+    }
+    if (!r && *len >= UVGH_FOOTER_LEN + 8 && PVG_TEST_FAULT("entry_pad")) {
+        size_t body = *len - UVGH_FOOTER_LEN;
+        uint32_t crc;
+
+        (*bytes)[body - 1] = 0x5a;                                     /* the last entry's padding (test-extra: 6) */
+        crc = uvg_crc32(*bytes, body);
+        for (int i = 0; i < 4; i++) {
+            (*bytes)[*len - 4 + i] = (uint8_t)(crc >> (8 * i));
+        }
+    }
     if (!r && test_fail) {
         free(*bytes);
         *bytes = NULL;
@@ -5313,7 +5360,7 @@ static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *wh
         blob_len = 0;
     }
     {
-        int img = s->qmu_image_fd >= 0 ? fcntl(s->qmu_image_fd, F_DUPFD_CLOEXEC, 0) : -1;
+        int img = s->qmu_image_fd >= 0 && !PVG_TEST_FAULT("image_dup") ? fcntl(s->qmu_image_fd, F_DUPFD_CLOEXEC, 0) : -1;
 
         qidx = img >= 0 ? (s->scan.dmabuf_fd >= 0 ? 2u : 1u) : UINT64_MAX;
         out_img = img;
@@ -5757,7 +5804,7 @@ static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *
         return -EPROTO;
     }
 
-    s = pvg_state_new(svc, why, whylen);
+    s = pvg_state_new(svc, "state_alloc", why, whylen);
     if (!s) {
         return -EINVAL;
     }
@@ -5857,7 +5904,7 @@ static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *
         const uint8_t *px = uvg_f_bytes(&f, &n);
 
         if (px && n && n == s->cursor.width * s->cursor.height * 4u) {
-            s->cursor.data = g_memdup2(px, n);
+            s->cursor.data = g_memdup2(px, PVG_TEST_ALLOC("cursor_alloc", n));
         }
     }
     s->cursor_display_id = (uint32_t)uvg_f_u64(&f, 0);
@@ -5954,7 +6001,8 @@ static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *
     pvg_qvt = &s->qvt_storage;
     s->qmu_ns = pvg_probed.ns;
     s->qmu_lmid = pvg_probed.lmid;
-    s->qmu_path = g_strdup(pvg_probed.path);
+    s->qmu_path = g_malloc(PVG_TEST_ALLOC("path_alloc", strlen(pvg_probed.path) + 1));
+    memcpy(s->qmu_path, pvg_probed.path, strlen(pvg_probed.path) + 1);
     s->qmu_image_fd = pvg_probed.img_fd;
     pvg_probed.img_fd = -1;
     pvg_probed.ready = false;          /* the device owns the instance now */

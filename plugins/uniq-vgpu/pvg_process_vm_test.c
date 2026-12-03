@@ -78,6 +78,13 @@ void pvg_log_direct(PvgState *s, const char *text)
     fputs(text, stderr);
 }
 
+/* boundary double: the core's test-build fault points (none here) */
+bool pvg_test_fault_point(const char *point)
+{
+    (void)point;
+    return false;
+}
+
 /* descriptors of this process whose target contains `needle` (NULL: all) */
 static int count_fds(const char *needle)
 {

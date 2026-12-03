@@ -26,3 +26,4 @@ tools/kms-cursor-test
 plugins/uniq-vgpu/shim_core_test
 plugins/uniq-vgpu/test-stubs/
 plugins/uniq-vgpu/test-mlapi/
+plugins/uniq-vgpu/test-mlapi-w7k/

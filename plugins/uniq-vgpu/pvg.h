@@ -477,6 +477,8 @@ void pvg_memory_reopen_after_lost_conn(PvgState *s);
 unsigned pvg_memory_release_all(PvgState *s);
 void pvg_memory_free_live(PvgState *s);
 int pvg_memory_dma_register_checked(PvgState *s, const qdp_dma_region *r);
+/* the core's test build: a one-shot fault point under UVG_TEST_FAULT_DIR (false in a shipped core) */
+bool pvg_test_fault_point(const char *point);
 
 /* table read section (the fork's RCU read section); nests per thread */
 void pvg_memory_read_enter(PvgState *s);

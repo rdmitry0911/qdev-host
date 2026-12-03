@@ -11,7 +11,8 @@
  * one more, optional, tag); STUB_EXTRA_MU (exports a must-understand tag the other stubs do not know); STUB_RESIDENT
  * (retire reports residue); STUB_STATIC_TLS (initial-exec TLS: DF_STATIC_TLS, must be refused); STUB_NO_OP (a mandatory
  * op, retire, is NULL: must be refused); STUB_EXPORT_LOST (export passes its point of no return and returns
- * UVG_EXPORT_LOST with a complete record); STUB_EXPORT_DOWN (UVG_EXPORT_LOST with its resources but no record bytes).
+ * UVG_EXPORT_LOST with a complete record); STUB_EXPORT_DOWN (UVG_EXPORT_LOST with its resources but no record bytes);
+ * STUB_NULL_PRIV (the boot creation returns 0 without a device, r4 item 7).
  * The NODELETE variant is stub A linked with -z nodelete (must be refused).
  *
  * BAR0: read 0x0 = 0xC0DE0000 | slot; read 0x4 = scanout inode low 32 bits; write 0x10 = raise one IRQ (latched while
@@ -355,6 +356,12 @@ static int stub_create(const uvg_shim_services *svc, const uvg_record *rec, void
             me->scan_ino = st.st_ino;
         }
     }
+#ifdef STUB_NULL_PRIV
+    if (!rec) {
+        *priv = NULL;     /* success without a device: the shim must refuse it at boot as at a reload */
+        return 0;
+    }
+#endif
     *priv = s;
     return 0;
 fail:

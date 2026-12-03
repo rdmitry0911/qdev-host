@@ -46,7 +46,7 @@
 
 #ifdef UVG_SHIM_TEST_FAULTS
 /* TEST ONLY (the shim's test build, never shipped): one-shot allocation faults under UVG_TEST_FAULT_DIR, as the cores'
- * (shim_core_alloc, shim_registry_grow, shim_control_args). */
+ * (shim_core_alloc, shim_registry_grow, shim_control_args, shim_default_alloc: the default core's path). */
 static bool shim_test_fault(const char *point)
 {
     const char *dir = getenv("UVG_TEST_FAULT_DIR");
@@ -552,7 +552,8 @@ static char *shim_default_core(void)
     if (dladdr((const void *)shim_default_core, &di) && di.dli_fname) {
         const char *slash = strrchr(di.dli_fname, '/');
 
-        if (slash && asprintf(&path, "%.*s/%s", (int)(slash - di.dli_fname), di.dli_fname, SHIM_CORE_FILE) < 0) {
+        if (slash && (SHIM_TEST_FAULT("shim_default_alloc") ||
+                      asprintf(&path, "%.*s/%s", (int)(slash - di.dli_fname), di.dli_fname, SHIM_CORE_FILE) < 0)) {
             path = NULL;
         }
     }
