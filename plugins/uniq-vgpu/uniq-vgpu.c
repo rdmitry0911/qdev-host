@@ -4368,8 +4368,17 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, int src_fd, voi
  * re-create the Session on it (re-adopting the parked PvgState).  Caller holds
  * backing_lock and has torn the previous Session down; on failure the device is
  * down. */
+/* A libmlapi whose suspend state carries the display client's mode list (QMetal UD2-W7K: QMXT kExtDisplayAttach
+ * format 2, restored at resume) exports qmu_display_attach.  Its resume restores the full list; a single-mode re-install
+ * of the accepted ui_info before it would replace that list under its newest-input rule.  So the re-install runs only
+ * for a fresh Session or an instance without that export (as before). */
+static bool pvg_instance_restores_display_list(const struct pvg_qmu_vt *vt)
+{
+    return vt && vt->handle && dlsym(vt->handle, "qmu_display_attach") != NULL;
+}
+
 static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *ns,
-                                       const struct pvg_qmu_vt *nvt, long lmid, int img_fd)
+                                       const struct pvg_qmu_vt *nvt, long lmid, int img_fd, bool will_resume)
 {
     int r;
 
@@ -4419,22 +4428,25 @@ static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *
         return r;   /* device dead; caller rolls back */
     }
     /* The display client's accepted mode list goes to the new Session before
-     * any resume (setNub: -> setModeList:).  A failure is logged; the Session
-     * then keeps its configured list, as before this step. */
-    (void)pvg_reinstall_ui_info_mode_list(s, new_path);
+     * any resume (setNub: -> setModeList:), unless the resume restores the client's
+     * whole list itself (pvg_instance_restores_display_list).  A failure is logged
+     * and clears the accepted state; the Session keeps its configured list. */
+    if (!(will_resume && pvg_instance_restores_display_list(pvg_qvt))) {
+        (void)pvg_reinstall_ui_info_mode_list(s, new_path);
+    }
     return 0;
 }
 
 /* Preload + adopt in one step: the rollback path, whose library served the guest
  * a moment ago.  On failure the device is down. */
-static int pvg_reload_load_and_create(PvgState *s, const char *new_path, int src_fd)
+static int pvg_reload_load_and_create(PvgState *s, const char *new_path, int src_fd, bool will_resume)
 {
     struct pvg_qmu_vt nvt;
     void *ns = NULL;
     long lmid = -1;
     int img = -1, r = pvg_reload_preload(s, new_path, src_fd, &ns, &nvt, &lmid, &img);
 
-    return r ? r : pvg_reload_adopt_and_create(s, new_path, ns, &nvt, lmid, img);
+    return r ? r : pvg_reload_adopt_and_create(s, new_path, ns, &nvt, lmid, img, will_resume);
 }
 
 /* Plan Q4-Q6 / H1 (apple-virgl analysis/20261118-QMETAL-PLAN-SUSPEND-RESUME-RELOAD.md
@@ -4604,7 +4616,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     }
     g_assert(!s->qmu_dev);
 
-    r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid, pre_img);
+    r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid, pre_img, blob != NULL);
     if (!r && blob) {
         r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
         if (r && old_path) {
@@ -4617,7 +4629,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
             }
             pvg_reload_teardown(s);
             /* the predecessor's exact image (kept at its load), never a reread of old_path */
-            rb = s->qmu_prev_image_fd >= 0 ? pvg_reload_load_and_create(s, old_path, s->qmu_prev_image_fd) : -ENOENT;
+            rb = s->qmu_prev_image_fd >= 0 ? pvg_reload_load_and_create(s, old_path, s->qmu_prev_image_fd, true) : -ENOENT;
             if (!rb) rb = pvg_resume_from_blob(s, blob, blob_len, old_path);
             if (!rb) {
                 g_free(s->qmu_path);
@@ -5951,7 +5963,10 @@ static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *
     if (r) {
         PVG_REFUSE(r, "Session on %s: %s", s->qmu_path, strerror(-r));
     }
-    r = pvg_reinstall_ui_info_mode_list(s, "core reload");
+    /* the accepted ui_info list: re-installed for a fresh Session, or before a resume whose state does not carry the
+     * client's list; a resume that restores the whole list (QMetal UD2-W7K tag 7) is not overridden by one mode */
+    r = (qs.payload && pvg_instance_restores_display_list(pvg_qvt)) ? 0 :
+        pvg_reinstall_ui_info_mode_list(s, "core reload");
     if (r) {
         PVG_REFUSE(r, "re-install of the accepted ui_info mode list %ux%u on %s failed (%s)", s->ui_info_last.width,
                    s->ui_info_last.height, s->qmu_path, strerror(-r));
