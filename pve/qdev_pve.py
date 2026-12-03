@@ -585,6 +585,140 @@ def device_reload(control_path, path: str, reset: bool = True,
     out.append(f"backend now: {rep1.get('banner', '?')}")
     return out
 
+# ------------------------------------------------- monitor binding (UD-2 D1)
+# A KMS output (a monitor on /dev/dri/cardN:CONNECTOR) is bound to and unbound from a running device process
+# without touching the guest: "kms attach|detach|status|monitor" on its control socket (qdev-host's own binding),
+# or "core kms ..." when the device's reloadable core carries it (K-core, through the qdp control passthrough).
+# DRM master is per card: two VMs never drive one card at once, so a move detaches first, then attaches.
+
+def kms_prefix(control_path) -> str:
+    """The verb that reaches the device's monitor binding: "core kms" (K-core) if it answers, else "kms"."""
+    r = control_cmd(control_path, "core kms status")
+    if r.startswith("ok"):
+        return "core kms"
+    r2 = control_cmd(control_path, "kms status")
+    if r2.startswith("ok"):
+        return "kms"
+    raise QdevError(f"the device has no monitor binding (core kms status: {r}; kms status: {r2})")
+
+def parse_kms_status(reply: str) -> dict:
+    """'ok attached SPEC k=v ...' / 'ok detached k=v ...' -> {attached, spec, k: v}; QdevError on 'err'."""
+    if not reply.startswith("ok "):
+        raise QdevError(f"kms status: {reply}")
+    words = reply[3:].split()
+    st = {"attached": bool(words) and words[0] == "attached", "spec": None}
+    rest = words[1:]
+    if st["attached"] and rest and "=" not in rest[0]:
+        st["spec"] = rest.pop(0)
+    for w in rest:
+        if "=" in w:
+            k, v = w.split("=", 1)
+            st[k] = v
+    return st
+
+def display_status(control_path) -> dict:
+    p = kms_prefix(control_path)
+    st = parse_kms_status(control_cmd(control_path, f"{p} status"))
+    st["via"] = p
+    return st
+
+def _attach_line(prefix: str, spec: str, copy: bool, follow: bool, take_console: bool) -> str:
+    return " ".join([prefix, "attach", spec] + (["copy"] if copy else []) + (["follow"] if follow else ["no-follow"]) +
+                    (["take-console"] if take_console else []))
+
+def display_attach(control_path, spec: str, copy: bool = False, follow: bool = False,
+                   take_console: bool = False, timeout: float = 15.0) -> str:
+    """Bind the monitor SPEC to the running device; returns the device's reply ('ok attached ...')."""
+    if not KMS_RE.match(spec or ""):
+        raise QdevError("KMS output must look like /dev/dri/cardN:CONNECTOR")
+    p = kms_prefix(control_path)
+    r = control_cmd(control_path, _attach_line(p, spec, copy, follow, take_console), timeout=timeout)
+    if not r.startswith("ok"):
+        raise QdevError(f"attach {spec}: {r}")
+    return r
+
+def display_detach(control_path, timeout: float = 15.0) -> str:
+    """Unbind the device's monitor: console restored, DRM master dropped; returns 'ok detached ...'."""
+    p = kms_prefix(control_path)
+    r = control_cmd(control_path, f"{p} detach", timeout=timeout)
+    if not r.startswith("ok"):
+        raise QdevError(f"detach: {r}")
+    return r
+
+def display_device(vmid: int, dev_id: str | None = None) -> tuple[dict, dict]:
+    """(conf, device) of VMID that takes a KMS output: dev_id, or the only such device."""
+    conf = load_conf(vmid)
+    if dev_id:
+        dev = find_device(conf, dev_id)
+        if not dev:
+            raise QdevError(f"VM {vmid} has no device {dev_id}")
+        return conf, dev
+    cands = [d for d in conf["devices"] if dev_kind(d) == "vfio-user" and plugin_fields(d["plugin"]).get("kms")]
+    if len(cands) != 1:
+        raise QdevError(f"VM {vmid} has {len(cands)} devices that take a monitor; give the device ID")
+    return conf, cands[0]
+
+def _persist_kms(conf: dict, dev: dict, spec: str | None, copy: bool | None = None) -> None:
+    """The binding survives a cold start: build_args passes --kms SPEC (and --kms-copy)."""
+    dev["kms"] = spec or None
+    if copy is not None:
+        dev["kms_copy"] = bool(copy) if spec else False
+    save_conf(conf)
+
+def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = False, follow: bool = False,
+                      take_console: bool = False, persist: bool = True) -> list[str]:
+    conf, dev = display_device(vmid, dev_id)
+    r = display_attach(device_control(vmid, dev["id"]), spec, copy, follow, take_console)
+    out = [f"VM {vmid} {dev['id']}: {r}"]
+    if persist:
+        _persist_kms(conf, dev, spec, copy)
+        out.append(f"VM {vmid} {dev['id']}: kms={spec} saved (kept across a cold start)")
+    return out
+
+def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> list[str]:
+    conf, dev = display_device(vmid, dev_id)
+    r = display_detach(device_control(vmid, dev["id"]))
+    out = [f"VM {vmid} {dev['id']}: {r}"]
+    if persist:
+        _persist_kms(conf, dev, None, False)
+        out.append(f"VM {vmid} {dev['id']}: kms cleared")
+    return out
+
+def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id: str | None = None,
+                 follow: bool | None = None, take_console: bool = False, persist: bool = True) -> list[str]:
+    """Move the monitor VM A -> VM B: detach on A and wait for its 'ok' (DRM master dropped), attach on B; if B
+    refuses, attach A again (rollback).  Neither guest is touched.  The saved kms= follows only a completed move."""
+    conf_a, dev_a = display_device(src_vmid, src_id)
+    conf_b, dev_b = display_device(dst_vmid, dst_id)
+    cp_a, cp_b = device_control(src_vmid, dev_a["id"]), device_control(dst_vmid, dev_b["id"])
+    st_a, st_b = display_status(cp_a), display_status(cp_b)
+    if not st_a["attached"]:
+        raise QdevError(f"VM {src_vmid} {dev_a['id']} drives no monitor")
+    if st_b["attached"]:
+        raise QdevError(f"VM {dst_vmid} {dev_b['id']} already drives {st_b['spec']}: detach it first")
+    spec = st_a["spec"]
+    copy_a, follow_a = st_a.get("copy") == "1", st_a.get("follow") == "1"
+    take_a = st_a.get("take_console") == "1"
+    out = [f"move {spec}: VM {src_vmid} {dev_a['id']} -> VM {dst_vmid} {dev_b['id']}"]
+    out.append(f"VM {src_vmid}: {display_detach(cp_a)}")
+    try:
+        r = display_attach(cp_b, spec, copy_a, follow_a if follow is None else follow, take_console or take_a)
+    except QdevError as e:
+        try:
+            back = display_attach(cp_a, spec, copy_a, follow_a, take_a)
+        except QdevError as e2:
+            raise QdevError(f"move {spec} failed: VM {dst_vmid}: {e}; rollback to VM {src_vmid} failed too: {e2}; "
+                            f"no VM drives {spec} now (VM {src_vmid}'s saved kms= is unchanged)")
+        raise QdevError(f"move {spec} refused by VM {dst_vmid}: {e}; rolled back, VM {src_vmid}: {back}")
+    out.append(f"VM {dst_vmid}: {r}")
+    if persist:
+        _persist_kms(conf_a, dev_a, None, False)
+        conf_b = load_conf(dst_vmid) if dst_vmid == src_vmid else conf_b
+        dev_b = find_device(conf_b, dev_b["id"])
+        _persist_kms(conf_b, dev_b, spec, copy_a)
+        out.append(f"saved: VM {src_vmid} {dev_a['id']} kms cleared, VM {dst_vmid} {dev_b['id']} kms={spec}")
+    return out
+
 def gpu_socket(vmid: int, dev_id: str) -> Path:
     return unit_run_dir(vmid, dev_id) / "gpu.sock"
 
@@ -604,7 +738,7 @@ def build_args(vmid: int, dev: dict) -> list[str]:
     if dev.get("display", True):
         args += ["--display-p2p", str(device_display(vmid, dev["id"]))]
     if dev.get("kms"):
-        args += ["--kms", dev["kms"]]
+        args += ["--kms", dev["kms"]] + (["--kms-copy"] if dev.get("kms_copy") else [])
     qsm = Path(QSM_BUS.format(vmid=vmid))
     if dev.get("display", True) and qsm.exists():
         args += ["--qemu-display", f"unix:path={qsm}", "--qemu-display-dest", "org.qemu", "--qemu-console", "0"]

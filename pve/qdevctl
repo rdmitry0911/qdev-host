@@ -15,6 +15,14 @@
                                cold: an in-guest reboot (or QMP system_reset) becomes a VM-level cold restart
                                (new QEMU, new device processes); reset (default): QEMU's in-process reset.
                                Without a policy: show the configured and the running one.
+  qdevctl display-attach VMID [--id ID] /dev/dri/cardN:CONNECTOR [--copy] [--follow] [--take-console] [--no-persist]
+                               bind a monitor to the running device (guest untouched; --follow: the guest takes the
+                               monitor's preferred size and keeps it while bound); saved as the device's kms=
+  qdevctl display-detach VMID [--id ID] [--no-persist]
+                               unbind it: the console comes back, DRM master is dropped; the guest keeps its size
+  qdevctl display-move SRC_VMID DST_VMID [--src-id ID] [--dst-id ID] [--follow|--no-follow] [--take-console]
+                               detach on SRC, then attach on DST; if DST refuses, SRC gets the monitor back
+  qdevctl display-status VMID [--id ID]
 
 TB bus devices are QEMU's own: --plugin tb-pci (--args 'host=0000:06:00.0', PVE's hostpciN
 syntax), tb-net (--args 'virtio,bridge=vmbr0[,tag=N]', PVE's netN syntax), tb-xhci (a USB
@@ -189,6 +197,25 @@ def cmd_device_reload(a):
                              allow_unflushed=a.allow_unflushed):
         print(m)
 
+def cmd_display_attach(a):
+    for m in Q.display_attach_vm(a.vmid, a.id, a.spec, copy=a.copy, follow=a.follow, take_console=a.take_console,
+                                 persist=not a.no_persist):
+        print(m)
+
+def cmd_display_detach(a):
+    for m in Q.display_detach_vm(a.vmid, a.id, persist=not a.no_persist):
+        print(m)
+
+def cmd_display_move(a):
+    for m in Q.display_move(a.src_vmid, a.dst_vmid, a.src_id, a.dst_id, follow=a.follow, take_console=a.take_console,
+                            persist=not a.no_persist):
+        print(m)
+
+def cmd_display_status(a):
+    _, dev = Q.display_device(a.vmid, a.id)
+    st = Q.display_status(Q.device_control(a.vmid, dev["id"]))
+    print(json.dumps(st, indent=1, sort_keys=True))
+
 def cmd_migrate_args(a):
     for line in Q.migrate_memory_args():
         print(line)
@@ -352,6 +379,29 @@ def main():
                    help="with a backend state hand-over that does not flush GPU-written resources yet: "
                         "accept that GPU-private contents written since the guest's last synchronize may be lost")
     s.set_defaults(fn=cmd_device_reload)
+    # monitor binding (UD-2 D1): a KMS output bound to / unbound from a running device, moved between VMs
+    s = sub.add_parser("display-attach", help="bind a monitor (/dev/dri/cardN:CONNECTOR) to a running device")
+    s.add_argument("vmid", type=int); s.add_argument("spec"); s.add_argument("--id")
+    s.add_argument("--copy", action="store_true", help="the copy path only (no udmabuf zero-copy)")
+    s.add_argument("--follow", action="store_true", help="the guest takes the monitor's preferred size and keeps it")
+    s.add_argument("--take-console", action="store_true",
+                   help="allow a card that carries the host console (DRM master stops the console on that card)")
+    s.add_argument("--no-persist", action="store_true", help="do not save kms= in the VM's device config")
+    s.set_defaults(fn=cmd_display_attach)
+    s = sub.add_parser("display-detach", help="unbind the device's monitor (console back, DRM master dropped)")
+    s.add_argument("vmid", type=int); s.add_argument("--id"); s.add_argument("--no-persist", action="store_true")
+    s.set_defaults(fn=cmd_display_detach)
+    s = sub.add_parser("display-move", help="move the monitor from one VM's device to another's (rollback on refusal)")
+    s.add_argument("src_vmid", type=int); s.add_argument("dst_vmid", type=int)
+    s.add_argument("--src-id"); s.add_argument("--dst-id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--follow", dest="follow", action="store_true", default=None)
+    g.add_argument("--no-follow", dest="follow", action="store_false")
+    s.add_argument("--take-console", action="store_true"); s.add_argument("--no-persist", action="store_true")
+    s.set_defaults(fn=cmd_display_move)
+    s = sub.add_parser("display-status", help="the device's monitor binding")
+    s.add_argument("vmid", type=int); s.add_argument("--id")
+    s.set_defaults(fn=cmd_display_status)
     a = p.parse_args()
     try:
         rc = a.fn(a)
