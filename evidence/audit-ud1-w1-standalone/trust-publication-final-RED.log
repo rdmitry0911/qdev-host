@@ -1,0 +1,28 @@
+test_directory_fsync_failure_reports_visible_uncertain_update (__main__.PublicationTest.test_directory_fsync_failure_reports_visible_uncertain_update) ... FAIL
+test_existing_temporary_name_is_never_removed_or_written (__main__.PublicationTest.test_existing_temporary_name_is_never_removed_or_written) ... ok
+test_file_fsync_failure_keeps_predecessor_and_cleans_owned_temp (__main__.PublicationTest.test_file_fsync_failure_keeps_predecessor_and_cleans_owned_temp) ... ok
+test_parent_symlink_dotdot_aliases_share_the_lock (__main__.PublicationTest.test_parent_symlink_dotdot_aliases_share_the_lock) ... FAIL
+
+======================================================================
+FAIL: test_directory_fsync_failure_reports_visible_uncertain_update (__main__.PublicationTest.test_directory_fsync_failure_reports_visible_uncertain_update)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_trust_publication.py", line 107, in test_directory_fsync_failure_reports_visible_uncertain_update
+    self.assertEqual(rc, 2, error.getvalue())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 2 : uniq-vgpu-gl-trust: publishing /tmp/tmpnan_a7d7/trust.txt: [Errno 5] test directory fsync
+
+
+======================================================================
+FAIL: test_parent_symlink_dotdot_aliases_share_the_lock (__main__.PublicationTest.test_parent_symlink_dotdot_aliases_share_the_lock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/tests/uniq-vgpu/test_gl_trust_publication.py", line 146, in test_parent_symlink_dotdot_aliases_share_the_lock
+    self.assertFalse(entered_while_first_held, "both spellings entered the read/merge section together")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false : both spellings entered the read/merge section together
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.017s
+
+FAILED (failures=2)

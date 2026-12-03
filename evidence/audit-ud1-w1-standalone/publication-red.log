@@ -1,0 +1,11 @@
+FAIL directory sync uncertainty reports published successor rc=1
+uniq-vgpu-gl-trust: publishing /tmp/gl-trust-publication-QpMnYM/dirsync.txt: [Errno 5] Input/output error
+
+PASS file sync refusal retains predecessor rc=1
+FAIL aliased writers serialize and preserve both rows rc=0
+uniq-vgpu-gl-trust: wrote /tmp/gl-trust-publication-QpMnYM/alias/../trust.txt: 2 row(s)
+
+SECOND:
+uniq-vgpu-gl-trust: wrote /tmp/gl-trust-publication-QpMnYM/real/trust.txt: 2 row(s)
+
+RESULT 1 passed, 2 failed
