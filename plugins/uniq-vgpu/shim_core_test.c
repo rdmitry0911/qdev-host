@@ -2816,6 +2816,49 @@ static void test_exhaustion_after_handover(void)
     }
 }
 
+/* A QMetal log format allocation failure is counted without losing its severity. */
+static void test_log_allocations(void)
+{
+    static const char *points[] = { "qmu_log_body_alloc", "qmu_log_full_alloc" };
+    Host h = { 0 };
+    char args[1200], faults[160], lib[600];
+
+    printf("== S6h QMetal log allocation outcomes\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core_extra);
+    snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+    host_env[0] = faults;
+    host_start(&h, "logalloc", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6h.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+        uint64_t before = kv_u64(ctl(&h, "backend"), "qmu_errors");
+        bool reloaded, consumed;
+        int drops;
+
+        arm_fault("emit_qmu_error");
+        arm_fault(points[i]);
+        reloaded = starts(ctl(&h, "reload %s --vm-paused", lib), "ok reloaded");
+        consumed = fault_consumed("emit_qmu_error") && fault_consumed(points[i]);
+        ctl(&h, "backend");
+        check(reloaded && consumed && kv_u64(reply, "qmu_errors") == before + 1,
+              "S6h.%zu %s keeps the known QMU error count", i * 2 + 1, points[i]);
+        for (int j = 0; j < 40 && log_count(&h, "[logger] dropped 1 log lines") < (int)i + 1; j++) {
+            usleep(50 * 1000);
+        }
+        drops = log_count(&h, "[logger] dropped 1 log lines");
+        check(drops >= (int)i + 1, "S6h.%zu %s reports its dropped log line (reports %d)",
+              i * 2 + 2, points[i], drops);
+    }
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128];
@@ -2858,6 +2901,11 @@ int main(int argc, char **argv)
         else check(false, "path-admission gate requires a production core");
         goto report;
     }
+    if (getenv("UVG_SHIM_TEST_LOGS_ONLY")) {
+        if (real_core) test_log_allocations();
+        else check(false, "log-allocation gate requires a production core");
+        goto report;
+    }
     test_codec();
     test_boot_route_dma_quiesce();
     test_abi_refusals();
@@ -2879,6 +2927,7 @@ int main(int argc, char **argv)
         test_display_list_continuation();
         test_admitted_paths();
         test_exhaustion_after_handover();
+        test_log_allocations();
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }

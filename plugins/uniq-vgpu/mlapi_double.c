@@ -256,6 +256,7 @@ EXPORT const struct qmu_private_ordinary_physical_capture_v2 *qmu_get_private_or
 /* PGDevice suspend/resume (shape of QMetal's qmu_suspend API) */
 EXPORT qmu_status qmu_session_will_suspend(qmu_session *s)
 {
+    if (fault("emit_qmu_error")) dlog(QMU_LOG_ERROR, "double: test error");
     dlog(QMU_LOG_INFO, "double: willSuspend");
     return QMU_OK;
 }
