@@ -621,7 +621,7 @@ _KMS_FOLLOW = (r" follow (?:unsupported \(the device has no ui_info\)|"
                r"[0-9]+x[0-9]+@[0-9]+\.[0-9]{3} (?:queued|unchanged|"
                r"refused: [^\r\n]+ \(the guest size stays free\)))")
 _KMS_ID = r"[^:\s]+:[^:\s]+"
-_KMS_ERR = r"(?:0|[A-Z][A-Z0-9_]*)"
+_KMS_ERR = r"(?:0|[1-9][0-9]{0,9}|[A-Z][A-Z0-9_]*)"
 _KMS_FLIPS = r"(?: \([0-9]+ flips? in flight abandoned\))?"
 
 def kms_prefix(control_path) -> str:
@@ -712,7 +712,11 @@ def display_detach(control_path, timeout: float = 15.0, prefix: str | None = Non
                        rf"cursor={_KMS_ERR} crtc={_KMS_ERR} dpms={_KMS_ERR} "
                        rf"\(master dropped, the card is free\)){_KMS_FLIPS}")
     try:
-        return _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout)
+        reply = _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout)
+        # The producer's error fields are nonnegative C int values on the supported Linux hosts.
+        if any(int(v) > 0x7fffffff for v in re.findall(r"(?:cursor|crtc|dpms)=([0-9]+)", reply)):
+            raise KmsUnknown(f"{p} detach: error number out of range in reply {reply!r}")
+        return reply
     except KmsUnknown:
         raise
     except QdevError as e:

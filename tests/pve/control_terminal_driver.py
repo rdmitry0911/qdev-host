@@ -24,6 +24,10 @@ cases = {
     "detach_flip": ("detach", False, "ok detached card7:DP-1 (1 flip in flight abandoned)"),
     "detach_degraded": ("detach", False, degraded),
     "detach_degraded_flips": ("detach", False, degraded + " (2 flips in flight abandoned)"),
+    "detach_degraded_numeric": ("detach", False, degraded.replace(
+        "cursor=0 crtc=EACCES dpms=0", "cursor=512 crtc=513 dpms=514")),
+    "detach_degraded_mixed": ("detach", False, degraded.replace("cursor=0", "cursor=512")),
+    "detach_degraded_int_max": ("detach", False, degraded.replace("cursor=0", "cursor=2147483647")),
     "refusal": ("attach", False, "err device busy"),
     "attach_prefix": ("attach", False, "ok attached card7:DP-1"),
     "attach_partial_mode": ("attach", False, "ok attached card7:DP-1 64x48@60 exact"),
@@ -39,6 +43,10 @@ cases = {
     "detach_junk": ("detach", False, "ok detached card7:DP-1 arbitrary"),
     "detach_degraded_missing": ("detach", False, "ok detached-degraded card7:DP-1"),
     "detach_degraded_partial": ("detach", False, degraded.split(" (master")[0]),
+    "detach_degraded_negative": ("detach", False, degraded.replace("cursor=0", "cursor=-1")),
+    "detach_degraded_leading_zero": ("detach", False, degraded.replace("cursor=0", "cursor=0512")),
+    "detach_degraded_overflow": ("detach", False, degraded.replace("cursor=0", "cursor=2147483648")),
+    "detach_degraded_long": ("detach", False, degraded.replace("cursor=0", "cursor=99999999999")),
 }
 verb, follow, reply = cases[sys.argv[1]]
 q.control_cmd = lambda *a, **kw: reply

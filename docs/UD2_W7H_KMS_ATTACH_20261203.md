@@ -272,6 +272,15 @@ display suite passed 22/22. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/
 contain inputs and bounded logs. A primary-node alias can still differ from the requested spelling, and a valid-looking
 reply does not identify a process instance; these remain open. No DRM or guest was exercised.
 
+The degraded-detach grammar also accepts canonical positive decimal errno values, as emitted when the binding has no
+symbolic name for a nonzero error. Numeric values are bounded to the producer's nonnegative 32-bit C `int` range;
+negative, leading-zero and out-of-range forms remain unknown outcomes. A compiled native test of the production PVE
+client returned 32 pass / 3 fail on `fc10ff1`, then 35/35 with the repair; the existing display suite passed 22/22.
+Test and driver SHA-256 values were `28297dfedee2a2d7872df503b4f97a3e222b40b65c8417288c13eb6ae833574e` and
+`3fb6041c1a0f018832d9a062b8ba9236557dc777e652241bbd83d1f55f3dfb8a`. Bounded source and run receipts are in
+AppleVirgl `evidence/runs/audit-w7h-review-holds-20261203T225232Z/numeric-red2/` and `numeric-green/`. These are
+control-client double results, not real DRM, guest or E2E evidence.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`

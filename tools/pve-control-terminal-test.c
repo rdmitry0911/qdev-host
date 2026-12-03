@@ -44,10 +44,12 @@ int main(void)
 {
     const char *good[] = {"attach_copy", "attach_zero_copy", "attach_blank", "follow_queued", "follow_unchanged",
         "follow_unsupported", "follow_no_mode", "follow_range", "follow_refused", "detach", "detach_flip",
-        "detach_degraded", "detach_degraded_flips"};
+        "detach_degraded", "detach_degraded_flips", "detach_degraded_numeric", "detach_degraded_mixed",
+        "detach_degraded_int_max"};
     const char *bad[] = {"attach_prefix", "attach_partial_mode", "attach_invalid_path", "attach_partial_blank",
         "attach_wrong_connector", "attach_unexpected_suffix", "follow_missing", "follow_partial", "follow_unrequested",
-        "detach_token", "detach_partial_identity", "detach_junk", "detach_degraded_missing", "detach_degraded_partial"};
+        "detach_token", "detach_partial_identity", "detach_junk", "detach_degraded_missing", "detach_degraded_partial",
+        "detach_degraded_negative", "detach_degraded_leading_zero", "detach_degraded_overflow", "detach_degraded_long"};
     for (size_t i = 0; i < sizeof(good) / sizeof(*good); i++) test(good[i], "OK ");
     test("refusal", "ERROR ");
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) test(bad[i], "UNKNOWN ");
