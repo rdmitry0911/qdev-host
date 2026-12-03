@@ -10,7 +10,8 @@ compares against the running resident.
   uniq-vgpu-mkbundle OUTDIR --name NAME --version VER --envelope ENV \
       [--kind host-backend] [--backing PATH.so]
       [--kext KEXT [--kext-manifest OLD.json] ...]
-      [--gl-bundle UniqVGPUGL.bundle --gl-sha SHA --gl-installer install-gpu-bundle.sh]
+      [--gl-bundle UniqVGPUGL.bundle --gl-sha SHA --gl-installer install-gpu-bundle.sh
+       [--gl-cdhash HEX40] [--gl-trust TRUSTFILE]]
       [--wallpaper-tool DIR [--wallpaper-picture PATH]]
 
 A GUEST-ONLY bundle (no --envelope, no --backing: a kext and/or the GL bundle)
@@ -19,7 +20,19 @@ carries no envelope/kind; only `uniq-vgpu-guest-install` consumes it.
 The optional guest GL bundle (UniqVGPUGL.bundle, H-SANDBOX-GPUBUNDLES option A)
 is shipped as gl/UniqVGPUGL.bundle.tar + gl/install-gpu-bundle.sh (the apple-virgl
 tools/guest/install-gpu-bundle.sh, verbatim); the guest installer runs it after
-the kext/AuxKC steps.
+the kext/AuxKC steps, or alone and live with `uniq-vgpu-guest-install --gl-only`.
+
+The gl block carries the build's identity for the versioned GL layout (UD1-GLL,
+apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-GL-LAYOUT.md §4.3): gl.cdhash = the
+kernel csb_cdhash = the first 40 hex of the executable's CodeDirectory SHA-256, read
+exactly like apple-virgl guest-plugins/PVGPluginFix/gpugate/gen-allow.sh
+(`ipsw macho info --sig <exe>`, CDHash truncated to 40 hex; ipsw = $IPSW, else on
+PATH), and gl.id = its first 16 hex (the guest version directory
+UniqVGPUGL-<id>.bundle). --gl-cdhash gives it explicitly and is cross-checked
+whenever ipsw is available; without ipsw and without --gl-cdhash no gl block is
+written. --gl-trust adds gl.trusted_cdhashes from the package trust file (UD1 CH-1:
+lines of 40-hex cdhash; blank and '#' lines skipped); it must list the shipped
+build's own cdhash. The guest's --gl-only refuses a build whose CDHash is not in it.
 
 The optional static desktop picture step (--wallpaper-tool: the apple-virgl tools/guest
 directory with uniqvgpu-wallpaper.sh + uniqvgpu-wallpaper-set.js, copied verbatim to
@@ -31,7 +44,7 @@ Example (VT host-backend warm bundle from increment 1's backing):
   uniq-vgpu-mkbundle /tmp/vt-hevc --name vt-hevc --version 0.3-warmswapB \
       --envelope vtpv-envelope-1 --backing .../build/backing_B.so
 """
-import argparse, hashlib, json, os, shutil, sys, tarfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile
 
 MANIFEST = "uniq-vgpu-bundle.json"
 SCHEMA = "uniq-vgpu-bundle/1"
@@ -44,6 +57,10 @@ WP_SETTER_NAME = "uniqvgpu-wallpaper-set.js"
 WP_TOOL = f"wallpaper/{WP_TOOL_NAME}"
 WP_SETTER = f"wallpaper/{WP_SETTER_NAME}"
 WP_PICTURE_DEFAULT = "/System/Library/Desktop Pictures/iMac Blue.heic"   # stock, static (no dynamic metadata)
+GL_CDHASH_HEX = 40                          # kernel csb_cdhash: the first 20 bytes of the CodeDirectory hash
+GL_ID_HEX = 16                              # guest version dir UniqVGPUGL-<id>.bundle (UD1-GLL §4.2)
+CDHASH_RE = re.compile(r"[0-9a-fA-F]{%d}" % GL_CDHASH_HEX)
+IPSW_CDHASH_RE = re.compile(r"CDHash:\s*([0-9a-f]{%d,})" % GL_CDHASH_HEX)   # gen-allow.sh's sed pattern
 
 
 def sha256_file(path):
@@ -98,6 +115,53 @@ def add_gl(out, src, want_sha):
     return got
 
 
+def ipsw_tool():
+    """$IPSW (must be executable when set), else `ipsw` on PATH, else None (not available)."""
+    p = os.environ.get("IPSW")
+    if p:
+        if not (os.path.isfile(p) and os.access(p, os.X_OK)):
+            sys.exit(f"IPSW={p} is not an executable file")
+        return p
+    return shutil.which("ipsw")
+
+
+def gl_cdhash_ipsw(ipsw, tar_path):
+    """gen-allow.sh method on the shipped tar's Contents/MacOS/UniqVGPUGL: `ipsw macho info --sig EXE`, the first
+    'CDHash: <hex>' (the full SHA-256 CodeDirectory hash), first 40 hex = the kernel csb_cdhash -> (cdhash, None),
+    or (None, reason) when ipsw prints no CDHash."""
+    with tempfile.TemporaryDirectory(prefix="uniq-vgpu-mkbundle-") as td, tarfile.open(tar_path) as t:
+        mem = next((x for x in t.getmembers() if x.name in (GL_EXE, "./" + GL_EXE)), None)   # add_gl checked it exists
+        exe = os.path.join(td, GL_NAME)
+        with open(exe, "wb") as f:
+            f.write(t.extractfile(mem).read())
+        try:
+            p = subprocess.run([ipsw, "macho", "info", "--sig", exe], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            sys.exit(f"ipsw macho info --sig failed for {GL_EXE}: {e}")
+    for line in p.stdout.splitlines():
+        m = IPSW_CDHASH_RE.search(line)
+        if m:
+            return m.group(1)[:GL_CDHASH_HEX], None
+    return None, f"rc {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}"
+
+
+def read_trust(path):
+    """the package trust file (UD1 CH-1: lines of 40-hex cdhash): lower-case, file order, each once; blank/'#' skipped"""
+    out = []
+    with open(path) as f:
+        for n, raw in enumerate(f, 1):
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            if not CDHASH_RE.fullmatch(s):
+                sys.exit(f"--gl-trust {path}:{n}: not a {GL_CDHASH_HEX}-hex cdhash: {s!r}")
+            if s.lower() not in out:
+                out.append(s.lower())
+    if not out:
+        sys.exit(f"--gl-trust {path}: no cdhash")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(prog="uniq-vgpu-mkbundle", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -132,6 +196,11 @@ def main():
     ap.add_argument("--gl-installer", help="install-gpu-bundle.sh (apple-virgl tools/guest; "
                                            "required with --gl-bundle)")
     ap.add_argument("--gl-origin", help="free-text provenance of the GL bundle (recorded in the manifest)")
+    ap.add_argument("--gl-cdhash", help="the GL executable's csb_cdhash (40 hex); cross-checked against "
+                                        "`ipsw macho info --sig` whenever ipsw is available ($IPSW or PATH), "
+                                        "required without it")
+    ap.add_argument("--gl-trust", help="the package trust file (lines of 40-hex cdhash; UD1 CH-1) -> "
+                                       "gl.trusted_cdhashes; must list the shipped build's own cdhash")
     ap.add_argument("--wallpaper-tool", help="directory with uniqvgpu-wallpaper.sh + uniqvgpu-wallpaper-set.js "
                                              "(apple-virgl tools/guest): the guest installer sets a static desktop "
                                              "picture by default")
@@ -146,8 +215,12 @@ def main():
             ap.error("--gl-bundle requires --gl-sha and --gl-installer")
         if not os.path.isfile(a.gl_installer):
             ap.error(f"--gl-installer not a file: {a.gl_installer}")
-    elif a.gl_sha or a.gl_installer or a.gl_origin:
-        ap.error("--gl-sha/--gl-installer/--gl-origin need --gl-bundle")
+        if a.gl_cdhash and not CDHASH_RE.fullmatch(a.gl_cdhash):
+            ap.error(f"--gl-cdhash must be {GL_CDHASH_HEX} hex (the kernel csb_cdhash): {a.gl_cdhash!r}")
+        if a.gl_trust and not os.path.isfile(a.gl_trust):
+            ap.error(f"--gl-trust not a file: {a.gl_trust}")
+    elif a.gl_sha or a.gl_installer or a.gl_origin or a.gl_cdhash or a.gl_trust:
+        ap.error("--gl-sha/--gl-installer/--gl-origin/--gl-cdhash/--gl-trust need --gl-bundle")
     if a.wallpaper_tool:
         for fn in (WP_TOOL_NAME, WP_SETTER_NAME):
             if not os.path.isfile(os.path.join(a.wallpaper_tool, fn)):
@@ -159,6 +232,12 @@ def main():
     if not a.envelope and (a.backing or not (a.kext or a.gl_bundle or a.wallpaper_tool)):
         ap.error("--envelope is required (only a guest-only bundle: --kext/--gl-bundle/--wallpaper-tool "
                  "without --backing, may omit it)")
+
+    gl_trusted = read_trust(a.gl_trust) if a.gl_bundle and a.gl_trust else None
+    gl_ipsw = ipsw_tool() if a.gl_bundle else None
+    if a.gl_bundle and not gl_ipsw and not a.gl_cdhash:
+        sys.exit("no gl.cdhash: ipsw not found ($IPSW or PATH) and no --gl-cdhash; a gl block is never written "
+                 "without the build's CDHash")
 
     out = os.path.abspath(a.outdir)
     os.makedirs(out, exist_ok=True)
@@ -210,10 +289,24 @@ def main():
     if a.gl_bundle:
         want = a.gl_sha.lower()
         add_gl(out, a.gl_bundle, want)
+        given = a.gl_cdhash.lower() if a.gl_cdhash else None
+        if gl_ipsw:
+            cdhash, why = gl_cdhash_ipsw(gl_ipsw, os.path.join(out, GL_TAR))
+            if not cdhash:
+                sys.exit(f"no CDHash from ipsw for {GL_EXE} ({why}); an unsigned GL build cannot be installed")
+            if given and given != cdhash:
+                sys.exit(f"--gl-cdhash {given} != ipsw CDHash {cdhash} of {GL_EXE}")
+            gl_cd_how = "ipsw" + (" = --gl-cdhash" if given else "")
+        else:
+            cdhash, gl_cd_how = given, "--gl-cdhash, not cross-checked: no ipsw"
+        if gl_trusted is not None and cdhash not in gl_trusted:
+            sys.exit(f"--gl-trust {a.gl_trust} does not list the shipped build's cdhash {cdhash}")
         shutil.copyfile(a.gl_installer, os.path.join(out, GL_INSTALLER))
         os.chmod(os.path.join(out, GL_INSTALLER), 0o755)
         gmeta = {"name": GL_NAME, "bundle": GL_TAR, "installer": GL_INSTALLER,
-                 "binary_sha256": want}
+                 "binary_sha256": want, "cdhash": cdhash, "id": cdhash[:GL_ID_HEX]}
+        if gl_trusted is not None:
+            gmeta["trusted_cdhashes"] = gl_trusted
         if a.gl_origin:
             gmeta["origin"] = a.gl_origin
         manifest["gl"] = gmeta
@@ -265,6 +358,8 @@ def main():
     if a.gl_bundle:
         print(f"  gl={manifest['gl']['bundle']} installer={manifest['gl']['installer']} "
               f"sha={manifest['gl']['binary_sha256']}")
+        print(f"  gl cdhash={manifest['gl']['cdhash']} id={manifest['gl']['id']} ({gl_cd_how})"
+              + (f" trusted={len(manifest['gl']['trusted_cdhashes'])}" if "trusted_cdhashes" in manifest["gl"] else ""))
     if a.wallpaper_tool:
         print(f"  wallpaper={manifest['wallpaper']['tool']} picture={manifest['wallpaper']['picture']!r}")
     print(f"  {len(lines)} file(s) in SHA256SUMS")
