@@ -83,7 +83,8 @@ static void shim_vlog(int level, const char *fmt, va_list ap)
     char buf[1536];
 
     vsnprintf(buf, sizeof(buf), fmt, ap);
-    if (sh.host_ops && sh.host_ops->log) {
+    /* qdp: host services only between setup() returning and teardown() */
+    if (sh.set_up && sh.host_ops && sh.host_ops->log) {
         sh.host_ops->log(sh.host_ops->host, level, "[shim] %s", buf);
     } else {
         fprintf(stderr, "[uniq-vgpu][shim] %s\n", buf);
@@ -591,7 +592,7 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     void *cpriv = NULL;
     int r;
 
-    if (sh.set_up) {
+    if (sh.set_up || sh.active) {
         fprintf(stderr, "[uniq-vgpu][shim] [ERROR] one device per process\n");
         return -EBUSY;
     }
@@ -630,21 +631,33 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     if (r) {
         shim_log(0, "[ERROR] cannot load the core: %s", why);
         free(core);
+        free(sh.args);
+        free(sh.edid);
+        sh.args = NULL;
+        sh.edid = NULL;
+        sh.edid_len = 0;
         return r;
     }
     free(core);
     snprintf(sh.envelope, sizeof(sh.envelope), "%s", m->ops->envelope);
     r = m->ops->create(&m->svc, NULL, &cpriv, why, sizeof(why));
     if (r) {
-        /* the host exits: a failed setup is not recoverable */
+        /* qdev-host exits on a failed setup.  The core stays mapped (a failed creation may leave threads, as the
+         * former plugin did); the shim forgets its state, so a host may call setup() again. */
         shim_log(0, "[ERROR] core %s: device creation failed: %s", m->path, why[0] ? why : strerror(-r));
+        free(sh.args);
+        free(sh.edid);
+        sh.args = NULL;
+        sh.edid = NULL;
+        sh.edid_len = 0;
+        sh.envelope[0] = '\0';
         return r;
     }
     sh.active = m;
     sh.priv = cpriv;
-    sh.set_up = true;
     shim_log(2, "core %s loaded (%s, core ABI %u.%u, envelope %s)", m->path, m->ops->build_id ? m->ops->build_id : "?",
              m->ops->abi_major, m->ops->abi_minor, sh.envelope);
+    sh.set_up = true;
     *priv = &sh;
     return 0;
 }
