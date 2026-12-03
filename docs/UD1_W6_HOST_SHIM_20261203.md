@@ -1,6 +1,6 @@
 # UD1-W6: uniq-vgpu as a frozen shim plus a reloadable core; qdp v5 control passthrough (L9c)
 
-Status: source-complete with tier-1 native evidence. Tier 2 (real libmlapi on a GPU) and every runtime gate are open.
+Status: r2 (rework of audit ruling 20261203T104337Z, section 6), source-complete with tier-1 native evidence. Tier 2 (real libmlapi on a GPU) and every runtime gate are open.
 Design: apple-virgl `analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md` (H-A); plan `analysis/20261203-UD1-PLAN-LOCKED.md`
 sections 2-7.1. Lane receipt: apple-virgl `evidence/runs/ud1-w6-host-shim-20261203/RECEIPT.md`. QMAC gate receipts:
 apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w6/`.
@@ -75,3 +75,37 @@ whose path or SONAME is already loaded (`RTLD_NOLOAD`) is now skipped.
   Coordinator default D-VT-SESSIONS: a video core reload is deferred while decode sessions are live, with a timeout and
   an explicit refusal reply; live sessions are never dropped.
 - Every core must answer or cancel pending asynchronous control replies before `export_state` returns.
+
+## 6. r2: the four audit blockers (ruling 20261203T104337Z)
+
+1. **One admission on both reload routes.** `core --quiesced [--vm-paused|--vm-stopped] reload core:X --reset` under
+   an attached guest needs `--allow-guest-gpu-loss`, as qdev-host's `reload` verb does; the check comes before anything
+   is loaded. qdev-host refuses every bracketed `core` line (`--quiesced`, `--vm-stopped`, `--vm-paused`) while a reload
+   or a `--vm-stopped` job holds the guest's QMP stop; a plain line passes.
+2. **Export terminal outcomes** (`uvg-core.h` `export_state`):
+
+   | outcome | when | core afterwards | record | shim |
+   |---|---|---|---|---|
+   | REFUSED (< 0) | before willSuspend accepted (willSuspend refused, preconditions, a libmlapi without suspend and no `--reset`) | keeps serving, unchanged | none | successor retired; error |
+   | EXPORTED (0) | state handed over, or `--reset` | only `retire()`; workers joined, producers ceased, Session destroyed | complete | successor created; `ok` (or rollback from the same record: "ROLLBACK OK" only when that restored the state) |
+   | LOST (`UVG_EXPORT_LOST`) | past willSuspend: finishSuspend failed, a callback producer did not quiesce, the record writer failed | only `retire()`; own workers joined on every path; producers not quiescing = the core and its state stay mapped (`retire` > 0) | no Session state, IDENT flag LOST (a minimal record is retried), or none | never active, never `ok`: successor starts the guest protocol fresh (identity re-armed, handshake +1) and the reply is an error; a refusing successor rolls back to the exporter from the LOST record, also an error; no record = the device is down, resources freed once |
+
+   Every control request a core accepted is answered before `export_state` returns.
+3. **Record qualification.** The core refuses a repeated tag id, checks the record against the frozen v1 schema
+   (`pvg_record_schema`) before it creates anything, and reads required fields with `uvg_f_req_*`; only fields a later
+   version appends get versioned defaults. Required tags: IDENT (`ssu`), CONFIG (11 u), QMU_INSTANCE (`s`), SCANOUT
+   (9 u), IRQ (11 u), PCI_ID (`u`), CURSOR (8 u, image bytes = width x height x 4 or empty, 2 u), DISPLAY (14 u),
+   COUNTERS (16 u: reload count, handshake generation, cursor serial, scanout sequence, core generation, ...), VRAM
+   (2 u). Optional: QMU_STATE (present exactly when IDENT's flags declare neither reset nor lost), STRINGS (4 s,
+   default ""). Ownership: the record's fds (scanout memfd, DISP-D1 udmabuf) and maps (VRAM) become a creator's only on
+   success; a refused creation leaves them to the record, and the rollback re-creates the exporter on the same ones.
+   The core generation grows by one per reload.
+4. **Private loader files.** `uvg-elf.c` (shim and core) checks the whole object before writing or loading anything
+   (ELF64, host byte order and machine, ET_DYN, `e_phentsize == sizeof(Elf64_Phdr)`, program headers inside the file,
+   one PT_DYNAMIC terminated by DT_NULL, DT_STRTAB/DT_STRSZ inside one PT_LOAD, DT_SONAME a string inside DT_STRSZ)
+   and writes the copy to a private file created with `O_EXCL` beside the source (`<src>.uvgc-XXXXXX`,
+   `<src>.pvgns-XXXXXX`): `$ORIGIN` still resolves, the per-process SONAME rule stays, and no other process's or earlier
+   load's file is truncated, overwritten or unlinked.
+
+r2 identities: RED 9fed2da (186 checks, 45 failures on the r1 implementation), test adjustments 9cb2fc6, GREEN 198b95e
+(tier 1 187/0). New seams (test builds and the libmlapi double only): one-shot faults under `UVG_TEST_FAULT_DIR`.
