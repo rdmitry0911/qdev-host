@@ -226,7 +226,8 @@ static bool read_open_dpms(kms_t *k, drmModeConnector *c, int *dpms_error)
         }
         if (!strcmp(p->name, "DPMS")) {
             k->dpms_prop = p->prop_id; k->dpms_orig = props->prop_values[i];
-            if (k->dpms_orig != DRM_MODE_DPMS_ON) {
+            /* A strict attach with a prior metadata error is already refused; do not change DPMS afterward. */
+            if (k->dpms_orig != DRM_MODE_DPMS_ON && (!dpms_error || !*dpms_error)) {
                 errno = 0;
                 int r = drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
                 if (r == 0) k->dpms_set = true;

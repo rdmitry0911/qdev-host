@@ -182,6 +182,15 @@ cursor suite passed 98/0 on the same production sources before the final test-on
 commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/dpms-red2/`, `dpms-green/` and
 `dpms-green2/`. This is component-double evidence, not a real DRM or E2E run.
 
+When a strict property-read error is already known, a later DPMS entry is no longer switched on. QH-KMS-16i places
+an unreadable descriptor before the DPMS property and configures a refused restore: on `200c30b` the unnecessary
+DPMS-on left the connector on after restore failed; the repair refuses without changing DPMS or publishing a sink.
+The identical native test was 168/169 before and 169/169 after, and the qdev-host build passed. Its test source
+SHA-256 is `281eebfc316b826540a5e4291ea33bf8ee10583ce67be79eee832dd35339938e`; source identities and bounded
+receipts are in AppleVirgl `evidence/runs/audit-w7h-review-holds-20261203T225232Z/dpms-red/` and `dpms-green/`.
+The existing DPMS-first restore and restore-refusal cases remain passing. This is a DRM-boundary double, not a
+real connector or E2E measurement.
+
 ### Auditor follow-up: one connection status per provider generation
 
 The sysfs poll remains a change trigger. A refresh is committed only when its DRM connector connection agrees with
