@@ -329,27 +329,73 @@ static void put_stamped_cmd(uint8_t *at, uint32_t stamp)
     memcpy(at, cmd, sizeof(cmd));
 }
 
-/* FNV-1a over the scanout image the host would read (the resource's bytes, not its fd number) */
-static uint64_t scanout_digest(const qdp_scanout *so)
+/* FNV-1a over the scanout image the host would read (the resource's bytes, not its fd number).  The content predicate
+ * (UD1-W6 r4, ruling 20261203T131554Z item 9): false when there is no readable image -- no fd, an empty geometry, a
+ * span past the file's size or a failed mapping -- so two unreadable images never compare equal as "the same contents". */
+static bool scanout_digest(const qdp_scanout *so, uint64_t *out)
 {
     uint64_t h = 1469598103934665603ull;
     size_t len, base;
+    struct stat st;
     uint8_t *m;
 
-    if (!so || so->fd < 0 || !so->stride || !so->height) {
-        return 0;
+    *out = 0;
+    if (!so || so->fd < 0 || !so->stride || !so->height || !so->width || fstat(so->fd, &st) != 0) {
+        return false;
     }
     len = (size_t)so->stride * so->height;
     base = so->offset & ~(size_t)4095;
+    if (st.st_size < 0 || (uint64_t)so->offset + len > (uint64_t)st.st_size) {
+        return false;
+    }
     m = mmap(NULL, so->offset - base + len, PROT_READ, MAP_SHARED, so->fd, (off_t)base);
     if (m == MAP_FAILED) {
-        return 0;
+        return false;
     }
     for (size_t i = 0; i < len; i++) {
         h = (h ^ m[so->offset - base + i]) * 1099511628211ull;
     }
     munmap(m, so->offset - base + len);
-    return h;
+    *out = h;
+    return true;
+}
+
+/* The guest-visible display mode list (EFI mode registers: IOSFC_CMD i selects mode i, IOSFC_DATA = height << 16 |
+ * width, 0 past the list), its first two words. */
+static void read_mode_list(uint32_t *m0, uint32_t *m1)
+{
+    wr(PVG_REG_IOSFC_CMD, 0);
+    *m0 = rd(PVG_REG_IOSFC_DATA);
+    wr(PVG_REG_IOSFC_CMD, 1);
+    *m1 = rd(PVG_REG_IOSFC_DATA);
+}
+
+/* The core's accepted ui_info state from its qdp v5 control verb "info" (" ui=WxH ui_mm=WxH ui_accepted=N"). */
+static char core_info_text[2048];
+static int core_info_status = -1;
+static void core_info_reply(void *host, int status, const char *text)
+{
+    (void)host;
+    core_info_status = status;
+    snprintf(core_info_text, sizeof(core_info_text), "%s", text ? text : "");
+}
+static bool core_ui_state(const qdp_device_ops *ops, void *priv, char *out, size_t len)
+{
+    const qdp_control_reply reply = { .size = sizeof(reply), .host = NULL, .fn = core_info_reply };
+    const char *a, *e;
+
+    out[0] = '\0';
+    if (ops->abi_version < 5 || !ops->control) {
+        return false;
+    }
+    core_info_status = -1;
+    core_info_text[0] = '\0';
+    if (ops->control(priv, "info", 0, &reply) != 0 || core_info_status != 0 ||
+        !(a = strstr(core_info_text, " ui=")) || !(e = strstr(a, " cursor_serial="))) {
+        return false;
+    }
+    snprintf(out, len, "%.*s", (int)(e - a - 1), a + 1);
+    return true;
 }
 
 struct residue {
@@ -2272,8 +2318,36 @@ int main(int argc, char **argv)
         struct residue c0, cwarm = { 0 }, clast = { 0 };
         uint32_t wrp = 0, stamp_next = 0x70000, stamp = 0;
         int ok = 0, nested = 0, errs0 = get_int(&qmetal_errors), perr0 = get_int(&plugin_errors), core_base = 0;
+        /* T-HA-LIVE per core handover (UD1-W6 r4, ruling 20261203T131554Z item 9): the client's accepted UI list, the
+         * guest-visible mode list and the PCI/firmware identity are carried unchanged by every core reload */
+        const uint32_t ui_w = 1680, ui_h = 1050;   /* neither the configured 1920x1080 nor an earlier step's mode */
+        uint32_t ml0 = 0, ml1 = 0, ids_live = 0, ids_want;
+        char ui_state0[256] = "";
+        int uir0, rearm0, ui_ok = 0, fw_ok = 0, px_ok = 0;
+        bool ui_ready;
 
         snprintf(spec, sizeof(spec), "core:%s", core_reload_path);
+        {
+            qdp_ui_info ui = { .size = sizeof(ui), .width = ui_w, .height = ui_h, .refresh_mhz = 60000 };
+            int pe_ui = get_int(&plugin_errors), ru;
+
+            uir0 = get_int(&ui_info_refusals);
+            ru = ops->ui_info(priv, &ui);
+            usleep(50 * 1000);                    /* its log lines (a refusal, an [ERROR]) arrive asynchronously */
+            read_mode_list(&ml0, &ml1);
+            ui_ready = core_ui_state(ops, priv, ui_state0, sizeof(ui_state0));
+            CHECK((ru == 0 || ru == QDP_UI_INFO_UNCHANGED) && ml0 == ((ui_h << 16) | ui_w) && ml1 == 0 && ui_ready &&
+                  strstr(ui_state0, "ui=1680x1050 ") && strstr(ui_state0, " ui_accepted=1") &&
+                  get_int(&ui_info_refusals) == uir0 && get_int(&plugin_errors) == pe_ui,
+                  "core reload: the client's ui_info %ux%u @ 60 Hz is accepted before the cycles: %d; mode list "
+                  "(IOSFC_DATA 0x%08x, then 0x%08x); core '%s'", ui_w, ui_h, ru, ml0, ml1, ui_state0);
+        }
+        /* the identity the guest sees now (the firmware identity switched by the earlier BAR0 accesses) */
+        ids_want = fw_identity ? 0x1b36eee1u : (0x106b0000u | (personality ? personality : 0xeeeeu));
+        ids_live = IDS();
+        rearm0 = get_int(&ord_rearm);
+        CHECK(ids_live == ids_want, "core reload: the guest-visible PCI identity before the cycles %08x (want %08x%s)",
+              ids_live, ids_want, fw_identity ? ", the switched firmware identity" : "");
         msi_enabled = 1;
         r = ops->quiesce(priv); ops->dma_register(priv, &b); ops->resume(priv);
         wr(PVG_REG_FIFO_ENABLE, 0);
@@ -2294,9 +2368,11 @@ int main(int argc, char **argv)
             qdp_cursor cu0, cu1;
             struct stat st0, st1;
             uint64_t px0, px1;
+            bool pv0, pv1;
             double t0r;
-            int rr, delivered0, inq0;
-            char want[64];
+            int rr, delivered0, inq0, pe_cyc = get_int(&plugin_errors);
+            uint32_t ids0, ids1, cm0 = 0, cm1 = 0;
+            char want[64], ui_state1[256] = "";
 
             /* the serving core completes a chunk: the TARGET stamp of its last command lands in guest memory */
             for (uint32_t i = 0; i < per; i++) {
@@ -2311,8 +2387,9 @@ int main(int argc, char **argv)
                   stamp_next, stamp);
             ops->get_scanout(priv, &so0);
             ops->get_cursor(priv, &cu0);
-            px0 = scanout_digest(&so0);
+            pv0 = scanout_digest(&so0, &px0);
             if (fstat(so0.fd, &st0) != 0) memset(&st0, 0, sizeof(st0));
+            ids0 = IDS();
             ops->backend_report(priv, crep, sizeof(crep));
             { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hs0); }
             /* a doorbell accepted under the host's quiesce: its stamp and its IRQ come after the reload, once */
@@ -2331,6 +2408,7 @@ int main(int argc, char **argv)
             in_quiesce = 0;
             pthread_mutex_unlock(&host_lock);
             ops->resume(priv);
+            ids1 = IDS();      /* before any BAR0 access: a re-armed identity would be switched back by the first one */
             ops->backend_report(priv, crep, sizeof(crep));
             CHECK(r == 0 && rr == 0, "core reload %d: quiesce + reload %s + resume rc=%d/%d in %.0f ms%s%s", cyc, spec,
                   r, rr, (now_s() - t0r) * 1000.0, rr ? ": " : "", rr ? crep : "");
@@ -2348,14 +2426,31 @@ int main(int argc, char **argv)
             CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6, "core reload %d: no re-handshake (PROTOCOL_VERSION %u)", cyc,
                   rd(PVG_REG_PROTOCOL_VERSION));
             ops->get_scanout(priv, &so1);
-            px1 = scanout_digest(&so1);
+            pv1 = scanout_digest(&so1, &px1);
             if (fstat(so1.fd, &st1) != 0) memset(&st1, 0, sizeof(st1));
             CHECK(st1.st_ino && st1.st_ino == st0.st_ino && st1.st_dev == st0.st_dev && so1.offset == so0.offset &&
                   so1.width == so0.width && so1.height == so0.height && so1.stride == so0.stride &&
-                  so1.pixman_format == so0.pixman_format && so1.enabled == so0.enabled && px1 == px0,
+                  so1.pixman_format == so0.pixman_format && so1.enabled == so0.enabled && pv0 && pv1 && px1 == px0,
                   "core reload %d: the same scanout resource (inode %lu), slot offset %u, mode %ux%u stride %u format "
-                  "0x%08x and contents (digest %016llx)", cyc, (unsigned long)st1.st_ino, so1.offset, so1.width,
-                  so1.height, so1.stride, so1.pixman_format, (unsigned long long)px1);
+                  "0x%08x and contents (digest %016llx, valid %d/%d)", cyc, (unsigned long)st1.st_ino, so1.offset,
+                  so1.width, so1.height, so1.stride, so1.pixman_format, (unsigned long long)px1, pv0, pv1);
+            px_ok += pv0 && pv1 && px1 == px0;
+            /* T-HA-LIVE: the PCI/firmware identity the guest sees is not re-armed or changed by the hand-over */
+            CHECK(ids0 == ids_want && ids1 == ids0 && get_int(&ord_rearm) == rearm0,
+                  "core reload %d: the guest-visible PCI/firmware identity %08x -> %08x (want %08x), no re-arm", cyc,
+                  ids0, ids1, ids_want);
+            fw_ok += ids0 == ids_want && ids1 == ids0 && get_int(&ord_rearm) == rearm0;
+            /* T-HA-LIVE: the client's accepted UI list survives the hand-over: the guest-visible mode list, the core's
+             * accepted ui_info, no ui_info refusal and no plugin [ERROR] line in this cycle */
+            read_mode_list(&cm0, &cm1);
+            ui_ready = core_ui_state(ops, priv, ui_state1, sizeof(ui_state1));
+            CHECK(cm0 == ml0 && cm1 == ml1 && ui_ready && !strcmp(ui_state1, ui_state0) &&
+                  get_int(&ui_info_refusals) == uir0 && get_int(&plugin_errors) == pe_cyc,
+                  "core reload %d: the UI list continues: mode list (IOSFC_DATA 0x%08x, then 0x%08x; before 0x%08x, "
+                  "0x%08x), core '%s' (before '%s'), %d ui_info refusals, %d plugin [ERROR] lines", cyc, cm0, cm1, ml0,
+                  ml1, ui_state1, ui_state0, get_int(&ui_info_refusals) - uir0, get_int(&plugin_errors) - pe_cyc);
+            ui_ok += cm0 == ml0 && cm1 == ml1 && ui_ready && !strcmp(ui_state1, ui_state0) &&
+                     get_int(&ui_info_refusals) == uir0 && get_int(&plugin_errors) == pe_cyc;
             ops->get_cursor(priv, &cu1);
             CHECK(cu1.serial >= cu0.serial, "core reload %d: cursor serial %llu -> %llu (monotonic)", cyc,
                   (unsigned long long)cu0.serial, (unsigned long long)cu1.serial);
@@ -2396,7 +2491,14 @@ int main(int argc, char **argv)
             /* T-HA-RB-GPU: the successor refuses the state at create; the serving core is re-created from the same
              * record and resumes it on the real GPU: no re-handshake, the next target stamp lands, no handshake bump */
             char fdir[] = "/tmp/uvg-selftest-faults-XXXXXX", fpath[128], spec_rb[1200], hsa[64] = "", hsb[64] = "";
+            char ui_rb[256] = "";
             int rr, fd;
+            qdp_scanout sa, sb;
+            struct stat sta, stb;
+            uint64_t pxa = 0, pxb = 0;
+            bool pva, pvb, uirb;
+            uint32_t idsa, idsb, rm0 = 0, rm1 = 0;
+            int rearm_rb;
             int qe_rb = get_int(&qmetal_errors), pe_rb = get_int(&plugin_errors);
 
             if (mkdtemp(fdir)) {
@@ -2409,9 +2511,15 @@ int main(int argc, char **argv)
                 snprintf(spec_rb, sizeof(spec_rb), "core:%s", core_rb);
                 ops->backend_report(priv, crep, sizeof(crep));
                 { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hsa); }
+                ops->get_scanout(priv, &sa);
+                pva = scanout_digest(&sa, &pxa);
+                if (fstat(sa.fd, &sta) != 0) memset(&sta, 0, sizeof(sta));
+                idsa = IDS();
+                rearm_rb = get_int(&ord_rearm);
                 r = ops->quiesce(priv);
                 rr = ops->reload(priv, spec_rb, 0);
                 ops->resume(priv);
+                idsb = IDS();   /* before any BAR0 access */
                 ops->backend_report(priv, crep, sizeof(crep));
                 { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hsb); }
                 CHECK(access(fpath, F_OK) != 0 && rr != 0 && strstr(crep, "ROLLBACK OK"),
@@ -2421,6 +2529,25 @@ int main(int argc, char **argv)
                 CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == wrp && !strcmp(hsa, hsb),
                       "core rollback: no re-handshake (PROTOCOL_VERSION %u), FIFO_READ %u continues, %s -> %s",
                       rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), hsa, hsb);
+                /* T-HA-LIVE across the rollback hand-over too (item 9): resource, valid equal contents, identity, UI list */
+                usleep(50 * 1000);
+                ops->get_scanout(priv, &sb);
+                pvb = scanout_digest(&sb, &pxb);
+                if (fstat(sb.fd, &stb) != 0) memset(&stb, 0, sizeof(stb));
+                CHECK(stb.st_ino && stb.st_ino == sta.st_ino && stb.st_dev == sta.st_dev && sb.offset == sa.offset &&
+                      sb.width == sa.width && sb.height == sa.height && sb.stride == sa.stride && pva && pvb &&
+                      pxb == pxa, "core rollback: the same scanout resource (inode %lu), offset %u, mode %ux%u and "
+                      "contents (digest %016llx, valid %d/%d)", (unsigned long)stb.st_ino, sb.offset, sb.width,
+                      sb.height, (unsigned long long)pxb, pva, pvb);
+                CHECK(idsa == ids_want && idsb == idsa && get_int(&ord_rearm) == rearm_rb,
+                      "core rollback: the guest-visible PCI/firmware identity %08x -> %08x (want %08x), no re-arm",
+                      idsa, idsb, ids_want);
+                read_mode_list(&rm0, &rm1);
+                uirb = core_ui_state(ops, priv, ui_rb, sizeof(ui_rb));
+                CHECK(rm0 == ml0 && rm1 == ml1 && uirb && !strcmp(ui_rb, ui_state0) &&
+                      get_int(&ui_info_refusals) == uir0,
+                      "core rollback: the UI list continues: mode list (IOSFC_DATA 0x%08x, then 0x%08x), core '%s' "
+                      "(before '%s')", rm0, rm1, ui_rb, ui_state0);
                 put_stamped_cmd(fifo + 0x1000 + wrp, ++stamp_next);
                 wrp += STAMPED_CMD_BYTES;
                 wr(PVG_REG_FIFO_WRITE, wrp);
@@ -2439,7 +2566,11 @@ int main(int argc, char **argv)
                 CHECK(false, "core rollback: fault dir");
             }
         }
-        printf("INFO core reload: %d/%d cycles OK, %d nested libmlapi reloads\n", ok, core_reload_n, nested);
+        printf("INFO core reload: %d/%d cycles OK, %d nested libmlapi reloads; per handover: %d valid equal digests, "
+               "%d UI-list continuities, %d firmware identities\n", ok, core_reload_n, nested, px_ok, ui_ok, fw_ok);
+        CHECK(ok == core_reload_n && px_ok == ok && ui_ok == ok && fw_ok == ok,
+              "core reload: every handover kept valid equal contents (%d), the UI list (%d) and the firmware identity "
+              "(%d) of %d cycles", px_ok, ui_ok, fw_ok, core_reload_n);
         CHECK(get_int(&qmetal_errors) == errs0 && get_int(&plugin_errors) == perr0,
               "core reload: 0 new QMU and plugin [ERROR] lines (%d, %d)", get_int(&qmetal_errors) - errs0,
               get_int(&plugin_errors) - perr0);
