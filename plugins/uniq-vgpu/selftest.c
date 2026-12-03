@@ -316,10 +316,45 @@ static int wait_refusals(int want)
  * VkInstance/VkDevice holds (RADV: /dev/dri/renderD*, NVIDIA: /dev/nvidia*). */
 #define RESIDUE_WARM_CYCLES 3
 #define RESIDUE_MIN_CYCLES 13
+#define CORE_RESIDUE_MIN_CYCLES 30   /* UD1-W6 T-HA-RESIDUE-GPU: past NVIDIA's cycle 26 */
 #define RESIDUE_RSS_KB_PER_CYCLE 1024
+/* A root FIFO command whose stamp QMetal signals (ec9e59932): CmdMapMemory2 0x39, notify-only (MAPMEM-1), 32 bytes
+ * = the 12-byte header {opcode | flags, size, stamp} + PVGRootCmdMapMemory {task, gpu_va, length}.  The former NOP
+ * 0x03 is the reference CmdDeprecated selector: QMetal faults its stamp. */
+#define STAMPED_CMD_BYTES 32u
+static void put_stamped_cmd(uint8_t *at, uint32_t stamp)
+{
+    const uint32_t cmd[8] = { 0x39, STAMPED_CMD_BYTES, stamp, 0, 0, 0, 0x1000, 0 };
+
+    memcpy(at, cmd, sizeof(cmd));
+}
+
+/* FNV-1a over the scanout image the host would read (the resource's bytes, not its fd number) */
+static uint64_t scanout_digest(const qdp_scanout *so)
+{
+    uint64_t h = 1469598103934665603ull;
+    size_t len, base;
+    uint8_t *m;
+
+    if (!so || so->fd < 0 || !so->stride || !so->height) {
+        return 0;
+    }
+    len = (size_t)so->stride * so->height;
+    base = so->offset & ~(size_t)4095;
+    m = mmap(NULL, so->offset - base + len, PROT_READ, MAP_SHARED, so->fd, (off_t)base);
+    if (m == MAP_FAILED) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ m[so->offset - base + i]) * 1099511628211ull;
+    }
+    munmap(m, so->offset - base + len);
+    return h;
+}
+
 struct residue {
     long threads, rss_kb, anon_kb, file_kb;
-    int copy_maps, gpu_fds;
+    int copy_maps, core_maps, gpu_fds;
 };
 
 static long status_kb(const char *text, const char *key)
@@ -346,6 +381,7 @@ static void sample_residue(struct residue *o)
     f = fopen("/proc/self/maps", "r");
     while (f && fgets(line, sizeof(line), f)) {
         if (strstr(line, ".pvgns")) o->copy_maps++;
+        if (strstr(line, ".uvgc")) o->core_maps++;     /* the shim's private core images */
     }
     if (f) fclose(f);
     for (int fd = 0; fd < 4096; fd++) {
@@ -669,7 +705,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--core-shapes")) core_shapes = argv[i + 1];
         if (!strcmp(argv[i], "--core-reload-rb")) core_rb = argv[i + 1];
     }
-    if (core_reload_n > 199) core_reload_n = 199;   /* the 10h ring holds 200 chunks (one for the rollback) */
+    if (core_reload_n > 100) core_reload_n = 100;   /* the 10h ring (60 KiB) holds 100 cycles of 17 stamped commands */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     /* 1. plugin ABI */
@@ -970,7 +1006,7 @@ int main(int argc, char **argv)
     {
         const uint64_t fifo_gpa = B_IOVA + 0x100000, shared_gpa = A_IOVA + 0x100000;
         uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
-        uint32_t nop[3] = { 0x03 /* NOP, no barriers */, 12, 0x1234 };
+        uint32_t nop[8];
         int before = get_int(&refusals), irq0 = get_int(&irq_calls);
         uint32_t stamp, ev;
 
@@ -985,10 +1021,11 @@ int main(int argc, char **argv)
               rd(PVG_REG_SHARED_STATE_PFN) == (uint32_t)(shared_gpa >> 12),
               "FIFO setup registers read back (PFN 0x%x in region B, enabled)",
               rd(PVG_REG_FIFO_PFN));
-        memcpy(fifo + 0x1000, nop, sizeof(nop));
+        (void)nop;
+        put_stamped_cmd(fifo + 0x1000, 0x1234);
         memset(fifo, 0, 4);
-        wr(PVG_REG_FIFO_WRITE, 12);
-        CHECK(wait_reg(PVG_REG_FIFO_READ, 12, 5.0), "root FIFO NOP consumed: FIFO_READ %u",
+        wr(PVG_REG_FIFO_WRITE, STAMPED_CMD_BYTES);
+        CHECK(wait_reg(PVG_REG_FIFO_READ, STAMPED_CMD_BYTES, 5.0), "root FIFO stamped command consumed: FIFO_READ %u",
               rd(PVG_REG_FIFO_READ));
         for (int i = 0; i < 5000 && get_int(&irq_calls) == irq0; i++) {
             usleep(1000);
@@ -1007,10 +1044,9 @@ int main(int argc, char **argv)
         /* second NOP with MSI enabled by the "guest" */
         msi_enabled = 1;
         irq0 = get_int(&irq_calls);
-        nop[2] = 0x1235;
-        memcpy(fifo + 0x1000 + 12, nop, sizeof(nop));
-        wr(PVG_REG_FIFO_WRITE, 24);
-        CHECK(wait_reg(PVG_REG_FIFO_READ, 24, 5.0), "second NOP consumed: FIFO_READ %u",
+        put_stamped_cmd(fifo + 0x1000 + STAMPED_CMD_BYTES, 0x1235);
+        wr(PVG_REG_FIFO_WRITE, 2 * STAMPED_CMD_BYTES);
+        CHECK(wait_reg(PVG_REG_FIFO_READ, 2 * STAMPED_CMD_BYTES, 5.0), "second stamped command consumed: FIFO_READ %u",
               rd(PVG_REG_FIFO_READ));
         for (int i = 0; i < 5000 && get_int(&irq_delivered) == 0; i++) {
             usleep(1000);
@@ -1045,18 +1081,18 @@ int main(int argc, char **argv)
      * command completes, with its stamp and MSI, after resume */
     {
         uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
-        uint32_t nop[3] = { 0x03, 12, 0x1236 }, stamp = 0;
+        uint32_t stamp = 0;
         int delivered0;
 
         wr(PVG_REG_SHARED_STATE_PFN, 0x100);
-        memcpy(fifo + 0x1000, nop, sizeof(nop));
+        put_stamped_cmd(fifo + 0x1000, 0x1236);
         /* FIFO_ENABLE 1->0 retired the tuple: program it again, as a guest does */
         wr(PVG_REG_FIFO_PFN, (uint32_t)((B_IOVA + 0x100000) >> 12));
         wr(PVG_REG_FIFO_OFFSET, 0x1000);
         wr(PVG_REG_FIFO_SIZE, 0x10000);
         wr(PVG_REG_FIFO_ENABLE, 1);                      /* new epoch: read = write = 0 */
         delivered0 = get_int(&irq_delivered);
-        wr(PVG_REG_FIFO_WRITE, 12);                      /* posted inside QMetal */
+        wr(PVG_REG_FIFO_WRITE, STAMPED_CMD_BYTES);       /* posted inside QMetal */
         r = ops->quiesce(priv);
         pthread_mutex_lock(&host_lock);
         in_quiesce = 1;
@@ -1071,7 +1107,7 @@ int main(int argc, char **argv)
         }
         memcpy(&stamp, fifo, 4);
         CHECK(r == 0 && get_int(&irq_in_quiesce) == 0 && stamp == 0x1236 &&
-              get_int(&irq_delivered) == delivered0 + 1 && rd(PVG_REG_FIFO_READ) == 12,
+              get_int(&irq_delivered) == delivered0 + 1 && rd(PVG_REG_FIFO_READ) == STAMPED_CMD_BYTES,
               "doorbell over quiesce: %d irq_trigger while quiesced, after resume stamp 0x%x "
               "and %d MSI", get_int(&irq_in_quiesce), stamp,
               get_int(&irq_delivered) - delivered0);
@@ -2230,51 +2266,70 @@ int main(int argc, char **argv)
     if (core_reload_n > 0 && core_reload_path) {
         const uint64_t root_gpa = B_IOVA + 0x1f0000, fifo_gpa = B_IOVA + 0x200000;
         uint8_t *fifo = guest + B_FILE_OFF + 0x200000;
-        const uint32_t per = 20;
+        const uint32_t per = 16;                       /* stamped commands per chunk */
         qdp_dma_region b = { B_IOVA, B_LEN, guest + B_FILE_OFF, memfd, B_FILE_OFF, PROT_READ | PROT_WRITE };
         char spec[1200], crep[4096], hs0[64] = "", hs1[64] = "", lib[1024] = "";
         struct residue c0, cwarm = { 0 }, clast = { 0 };
-        uint32_t wrp = 0;
-        int ok = 0, nested = 0, errs0 = get_int(&qmetal_errors), perr0 = get_int(&plugin_errors);
+        uint32_t wrp = 0, stamp_next = 0x70000, stamp = 0;
+        int ok = 0, nested = 0, errs0 = get_int(&qmetal_errors), perr0 = get_int(&plugin_errors), core_base = 0;
 
         snprintf(spec, sizeof(spec), "core:%s", core_reload_path);
+        msi_enabled = 1;
         r = ops->quiesce(priv); ops->dma_register(priv, &b); ops->resume(priv);
         wr(PVG_REG_FIFO_ENABLE, 0);
         memset(guest + B_FILE_OFF + 0x1f0000, 0, 0x1000);
+        memset(fifo, 0, 0x11000);
         wr(PVG_REG_PROTOCOL_VERSION, 6);
         wr(PVG_REG_SHARED_STATE_PFN, (uint32_t)(root_gpa >> 12));
         wr(PVG_REG_FIFO_PFN, (uint32_t)(fifo_gpa >> 12));
         wr(PVG_REG_FIFO_OFFSET, 0x1000);
         wr(PVG_REG_FIFO_SIZE, 0x10000);
         wr(PVG_REG_FIFO_ENABLE, 1);
-        for (uint32_t i = 0; i < (uint32_t)(core_reload_n + 2) * per; i++) {
-            uint32_t nop[3] = { 0x03, 12, 0x7000 + i };
-            memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
-        }
         sample_residue(&c0);
         print_residue("core-before", 0, &c0);
-        /* core reloads done before 10h (--core-shapes in 10d / 10e-m) */
-        int core_base = 0;
         ops->backend_report(priv, crep, sizeof(crep));
         { char *p = strstr(crep, " core_reloads="); if (p) core_base = atoi(p + 14); }
         for (int cyc = 1; cyc <= core_reload_n; cyc++) {
             qdp_scanout so0, so1;
             qdp_cursor cu0, cu1;
+            struct stat st0, st1;
+            uint64_t px0, px1;
             double t0r;
-            int rr;
+            int rr, delivered0, inq0;
             char want[64];
 
-            wrp += per * 12;
+            /* the serving core completes a chunk: the TARGET stamp of its last command lands in guest memory */
+            for (uint32_t i = 0; i < per; i++) {
+                put_stamped_cmd(fifo + 0x1000 + wrp + i * STAMPED_CMD_BYTES, ++stamp_next);
+            }
+            wrp += per * STAMPED_CMD_BYTES;
             wr(PVG_REG_FIFO_WRITE, wrp);
             CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core reload %d: the serving core consumed its chunk "
                   "(FIFO_READ %u)", cyc, rd(PVG_REG_FIFO_READ));
+            for (int i = 0; i < 2000 && (memcpy(&stamp, fifo, 4), stamp != stamp_next); i++) usleep(1000);
+            CHECK(stamp == stamp_next, "core reload %d: the chunk's target stamp 0x%x is in guest memory (0x%x)", cyc,
+                  stamp_next, stamp);
             ops->get_scanout(priv, &so0);
             ops->get_cursor(priv, &cu0);
+            px0 = scanout_digest(&so0);
+            if (fstat(so0.fd, &st0) != 0) memset(&st0, 0, sizeof(st0));
             ops->backend_report(priv, crep, sizeof(crep));
             { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hs0); }
+            /* a doorbell accepted under the host's quiesce: its stamp and its IRQ come after the reload, once */
             t0r = now_s();
             r = ops->quiesce(priv);
+            pthread_mutex_lock(&host_lock);
+            in_quiesce = 1;
+            pthread_mutex_unlock(&host_lock);
+            inq0 = get_int(&irq_in_quiesce);
+            delivered0 = get_int(&irq_delivered);
+            put_stamped_cmd(fifo + 0x1000 + wrp, ++stamp_next);
+            wrp += STAMPED_CMD_BYTES;
+            wr(PVG_REG_FIFO_WRITE, wrp);
             rr = ops->reload(priv, spec, 0);         /* transparent: the Session state hand-over */
+            pthread_mutex_lock(&host_lock);
+            in_quiesce = 0;
+            pthread_mutex_unlock(&host_lock);
             ops->resume(priv);
             ops->backend_report(priv, crep, sizeof(crep));
             CHECK(r == 0 && rr == 0, "core reload %d: quiesce + reload %s + resume rc=%d/%d in %.0f ms%s%s", cyc, spec,
@@ -2282,14 +2337,25 @@ int main(int argc, char **argv)
             if (r || rr) {
                 break;
             }
-            CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == wrp,
-                  "core reload %d: no re-handshake (PROTOCOL_VERSION %u), the new core continues FIFO_READ %u",
-                  cyc, rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
+            for (int i = 0; i < 3000 && (memcpy(&stamp, fifo, 4), stamp != stamp_next ||
+                                         get_int(&irq_delivered) == delivered0); i++) usleep(1000);
+            usleep(50 * 1000);
+            CHECK(stamp == stamp_next && rd(PVG_REG_FIFO_READ) == wrp && get_int(&irq_delivered) == delivered0 + 1 &&
+                  get_int(&irq_in_quiesce) == inq0,
+                  "core reload %d: the doorbell accepted under the quiesce completed after it: stamp 0x%x (0x%x), "
+                  "FIFO_READ %u, %d MSI after resume, %d while quiesced", cyc, stamp, stamp_next,
+                  rd(PVG_REG_FIFO_READ), get_int(&irq_delivered) - delivered0, get_int(&irq_in_quiesce) - inq0);
+            CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6, "core reload %d: no re-handshake (PROTOCOL_VERSION %u)", cyc,
+                  rd(PVG_REG_PROTOCOL_VERSION));
             ops->get_scanout(priv, &so1);
-            CHECK(so1.fd == so0.fd && so1.offset == so0.offset && so1.width == so0.width &&
-                  so1.height == so0.height && so1.enabled == so0.enabled,
-                  "core reload %d: scanout memfd %d, offset %u, %ux%u kept (no remap, no black frame)", cyc, so1.fd,
-                  so1.offset, so1.width, so1.height);
+            px1 = scanout_digest(&so1);
+            if (fstat(so1.fd, &st1) != 0) memset(&st1, 0, sizeof(st1));
+            CHECK(st1.st_ino && st1.st_ino == st0.st_ino && st1.st_dev == st0.st_dev && so1.offset == so0.offset &&
+                  so1.width == so0.width && so1.height == so0.height && so1.stride == so0.stride &&
+                  so1.pixman_format == so0.pixman_format && so1.enabled == so0.enabled && px1 == px0,
+                  "core reload %d: the same scanout resource (inode %lu), slot offset %u, mode %ux%u stride %u format "
+                  "0x%08x and contents (digest %016llx)", cyc, (unsigned long)st1.st_ino, so1.offset, so1.width,
+                  so1.height, so1.stride, so1.pixman_format, (unsigned long long)px1);
             ops->get_cursor(priv, &cu1);
             CHECK(cu1.serial >= cu0.serial, "core reload %d: cursor serial %llu -> %llu (monotonic)", cyc,
                   (unsigned long long)cu0.serial, (unsigned long long)cu1.serial);
@@ -2299,8 +2365,10 @@ int main(int argc, char **argv)
                   "core reload %d: backend reports%s, no handshake bump (%s -> %s)", cyc, want, hs0, hs1);
             if (core_reload_nest && cyc % 2 == 0) {
                 char *p = strstr(crep, " path=");
+                bool got = p && sscanf(p + 6, "%1023s", lib) == 1;
 
-                if (p && sscanf(p + 6, "%1023s", lib) == 1) {
+                CHECK(got, "core reload %d: the nested libmlapi reload has a library path in the report", cyc);
+                if (got) {
                     r = ops->quiesce(priv);
                     rr = ops->reload(priv, lib, 0);
                     ops->resume(priv);
@@ -2315,17 +2383,20 @@ int main(int argc, char **argv)
                 print_residue("core-warm", cyc, &cwarm);
             }
         }
-        wrp += per * 12;
+        for (uint32_t i = 0; i < per; i++) {
+            put_stamped_cmd(fifo + 0x1000 + wrp + i * STAMPED_CMD_BYTES, ++stamp_next);
+        }
+        wrp += per * STAMPED_CMD_BYTES;
         wr(PVG_REG_FIFO_WRITE, wrp);
         CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core reload: the last core consumes the last chunk (FIFO_READ %u)",
               rd(PVG_REG_FIFO_READ));
         sample_residue(&clast);
+        print_residue("core-after", core_reload_n, &clast);
         if (core_rb) {
             /* T-HA-RB-GPU: the successor refuses the state at create; the serving core is re-created from the same
-             * record and resumes it on the real GPU: no re-handshake, FIFO_READ continues, no handshake bump */
+             * record and resumes it on the real GPU: no re-handshake, the next target stamp lands, no handshake bump */
             char fdir[] = "/tmp/uvg-selftest-faults-XXXXXX", fpath[128], spec_rb[1200], hsa[64] = "", hsb[64] = "";
             int rr, fd;
-
             int qe_rb = get_int(&qmetal_errors), pe_rb = get_int(&plugin_errors);
 
             if (mkdtemp(fdir)) {
@@ -2350,10 +2421,12 @@ int main(int argc, char **argv)
                 CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == wrp && !strcmp(hsa, hsb),
                       "core rollback: no re-handshake (PROTOCOL_VERSION %u), FIFO_READ %u continues, %s -> %s",
                       rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), hsa, hsb);
-                wrp += per * 12;
+                put_stamped_cmd(fifo + 0x1000 + wrp, ++stamp_next);
+                wrp += STAMPED_CMD_BYTES;
                 wr(PVG_REG_FIFO_WRITE, wrp);
-                CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core rollback: the re-created core consumes the next "
-                      "chunk (FIFO_READ %u)", rd(PVG_REG_FIFO_READ));
+                for (int i = 0; i < 3000 && (memcpy(&stamp, fifo, 4), stamp != stamp_next); i++) usleep(1000);
+                CHECK(rd(PVG_REG_FIFO_READ) == wrp && stamp == stamp_next, "core rollback: the re-created core "
+                      "completes the next command (stamp 0x%x, FIFO_READ %u)", stamp, rd(PVG_REG_FIFO_READ));
                 unlink(fpath);
                 rmdir(fdir);
                 unsetenv("UVG_TEST_FAULT_DIR");
@@ -2366,12 +2439,19 @@ int main(int argc, char **argv)
                 CHECK(false, "core rollback: fault dir");
             }
         }
-        print_residue("core-after", core_reload_n, &clast);
         printf("INFO core reload: %d/%d cycles OK, %d nested libmlapi reloads\n", ok, core_reload_n, nested);
         CHECK(get_int(&qmetal_errors) == errs0 && get_int(&plugin_errors) == perr0,
               "core reload: 0 new QMU and plugin [ERROR] lines (%d, %d)", get_int(&qmetal_errors) - errs0,
               get_int(&plugin_errors) - perr0);
-        if (ok == core_reload_n && core_reload_n >= RESIDUE_MIN_CYCLES) {
+        CHECK(core_reload_n >= CORE_RESIDUE_MIN_CYCLES && ok == core_reload_n,
+              "core reload residue: %d of %d cycles completed (the gate needs >= %d)", ok, core_reload_n,
+              CORE_RESIDUE_MIN_CYCLES);
+        if (!core_reload_nest || nested == core_reload_n / 2) {
+            CHECK(true, "core reload: %d nested libmlapi reloads", nested);
+        } else {
+            CHECK(false, "core reload: %d nested libmlapi reloads, %d expected", nested, core_reload_n / 2);
+        }
+        if (ok == core_reload_n && core_reload_n >= CORE_RESIDUE_MIN_CYCLES) {
             const int span = core_reload_n - RESIDUE_WARM_CYCLES;
             const long rss_per = (clast.rss_kb - cwarm.rss_kb) / span;
 
@@ -2381,6 +2461,8 @@ int main(int argc, char **argv)
                   clast.gpu_fds);
             CHECK(clast.copy_maps <= cwarm.copy_maps, "core reload residue: libmlapi copy mappings %d -> %d",
                   cwarm.copy_maps, clast.copy_maps);
+            CHECK(clast.core_maps <= cwarm.core_maps, "core reload residue: core image mappings %d -> %d",
+                  cwarm.core_maps, clast.core_maps);
             CHECK(rss_per <= RESIDUE_RSS_KB_PER_CYCLE, "core reload residue: RSS %ld -> %ld kB = %ld kB/cycle (bound %d)",
                   cwarm.rss_kb, clast.rss_kb, rss_per, RESIDUE_RSS_KB_PER_CYCLE);
         }
