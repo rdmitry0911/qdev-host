@@ -1,46 +1,95 @@
 # UD2-W7H: bind, unbind and move a monitor on a running device (UD-2 D1, host side)
 
-Status: source-complete with native tests against a DRM card double. No runtime gate has run.
+Status: r3, source-complete with native tests against a DRM card double. No runtime gate has run.
 Design: apple-virgl `analysis/20261203-FIX-CANDIDATE-UD2-DISPLAY-ATTACH.md` sections 3-4 and
-`analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md` sections 2.6-2.7. Lane receipt: apple-virgl
-`evidence/runs/ud2-w7h-kms-attach-20261203/RECEIPT.md`; hardware inventory `evidence/runs/ud2-hw-inventory-20261203/`.
-QMAC gate receipts: apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w7h/`.
+`analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md` sections 2.6-2.7. Hardware inventory: apple-virgl
+`evidence/runs/ud2-hw-inventory-20261203/`.
+QMAC gate receipts of this revision: apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w7h-r3/` (`gk-receipts.tsv`,
+`green/`, `red/`, `PATCH-IDENTITY.txt`); the r3 request names the AppleVirgl commit and the SHA-256 of each. The
+`w7h/` (r1) and `w7h-r2/` directories hold the superseded revisions' receipts.
 
-This range sits on UD1-W6 r2 (`docs/UD1_W6_HOST_SHIM_20261203.md`). The only textual overlap was the control-socket usage
-line in `qdev-host.c`, which now lists both the `kms` and the `core` verbs.
+This range sits on UD1-W6 r3 (`docs/UD1_W6_HOST_SHIM_20261203.md`, head 49f3c68 on qdev-host main 41f53da). The only
+textual overlap with W6 is the control-socket usage line in `qdev-host.c`, which lists both the `kms` and the `core`
+verbs.
 
 ## 1. Contract
 
 - **`kms-bind.c` / `kms-bind.h`:** the binding controller, main-loop only, with no qdev-host dependency (it compiles
   into a reloadable core unchanged).
-- **`kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console]`:**
-  1. sysfs probe before any open (the first opener of a primary node becomes master): the connector exists and is
-     connected, and no fbcon console is on the card (card fbdev, a bound frame-buffer vtconsole, `FBIOGET_CON2FBMAP` for
-     consoles 1..63; an unreadable map counts as a console). `take-console` overrides.
-  2. `kms_open_ex`: open, `drmSetMaster` (EBUSY = another master: refused), connector connected, a CRTC that lights no
-     other connector; any failure drops master and closes.
-  3. The sink joins the feed; the current scanout and cursor are replayed once; a 1 s connector poll starts; the
-     provider event fires; with `follow`, one `ui_info` with the preferred mode and physical size.
-- **`kms detach`:** poll stopped, sink leaves the feed first, then `kms_close` (cursor plane cleared, CRTC restored,
-  buffers released, DropMaster, close), provider event. The guest is untouched and keeps its size.
-- **`kms status` / `kms monitor`:** state, mode, path (`copy|zero-copy|none`), the zero-copy refusal step and errno
-  (`zc=addfb2:EINVAL`), flips, generation; connector modes, mm, serial, name, EDID length.
-- **S3, size authority (coordinator default: an attached monitor's mode wins over console resize requests):** while a
-  monitor bound with `follow` is attached, Display1 SetUIInfo and control `uiinfo` resizes are refused with -EBUSY;
-  the control reply names the reason.
-- **Core-reload record:** `kmsb_export` records `{spec, opts}` and detaches; `kmsb_import` re-attaches.
-- **`--kms`** at start stays a legacy start-time attach with its old behaviour (QH-KMS-13).
-- **pve/qdevctl:** `display-attach`, `display-detach`, `display-move` (A detached and confirmed, then B attached with
-  A's options; B refusing re-attaches A), `display-status`; `kms=`/`kms_copy` persisted. The verb is `core kms` when the
-  device's core answers it, else `kms`; the W6 production core answers `core kms status` with an error, so `kms` is used.
+- **`kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N]`:**
+  1. The card probe: the path is a DRM character device (major 226); its card name is the sysfs name of that device
+     number (`/sys/dev/char/226:M`), which must be a primary `cardN` node. Every later check uses that name.
+  2. The connector exists and is connected.
+  3. The console probe, before any open (the first opener of a primary node becomes master): the card's fbdev
+     nodes (`device/graphics/fbN`; no graphics directory under a readable device directory means no fbdev), a bound
+     frame-buffer vtconsole, and `FBIOGET_CON2FBMAP` for consoles 1..63. A console on the card refuses. So does a
+     state that cannot be read: no device directory, no vtconsole list, an unreadable vtconsole entry, an unreadable
+     map, or more than 8 fbdev nodes. `take-console` overrides both.
+  4. `kms_open_ex`: open. The opened file must be the probed device (`fstat` rdev), else it is closed before
+     `drmSetMaster`. Then `drmSetMaster` (EBUSY = another master: refused) and the connector connected.
+  5. The CRTC comes from a qualified inventory: every other connector and its encoder are read; one that cannot be
+     read refuses (`-EIO`). Occupancy is kept per CRTC index, with no cap on connectors or clones. The pick is the
+     connector's own CRTC when no other connector shares it, else the first CRTC one of its encoders can drive
+     (`possible_crtcs` bit i < 32) that lights no connector (`-EBUSY` when none). The route before any change is
+     kept: the connector's CRTC, that CRTC's mode, fb and position, every connector it lights, and DPMS. Any failure
+     restores DPMS, drops master and closes.
+  6. The sink joins the feed and the device's current scanout is replayed. When the device has a picture and the
+     mode cannot be set (dumb buffers, SetCrtc), the attach is undone (sink removed, `kms_close_ex`) and refused with
+     the step and errno; nothing is bound and no event fires. When the device has no picture yet, the reply is
+     `ok attached ... no-scanout` and the mode is set with the first frame.
+  7. Cursor replay, the 1 s connector poll, the provider event.
+  8. With `follow`: one `ui_info` of the preferred progressive mode (`kmsb_guest_modes` first: never an interlaced or
+     doublescan mode), with its physical size and its refresh in mHz. The monitor owns the guest size only when the
+     device answers queued or unchanged. A refusal (no ui_info, `display-modes=fixed`, a refused mode such as non-60
+     Hz on uniq-vgpu) leaves the size free and the reply says `refused: ...`. `status` reports `follow=` (requested)
+     and `size_owner=` (accepted).
+  9. The status reports the canonical spec `PATH:CONNECTOR`, also for a card-only start-time `--kms`.
+- **`kms detach [gen=N]`:** poll stopped, then the sink leaves the feed first, then `kms_close_ex`:
+  1. The cursor plane is cleared.
+  2. The route comes back. When we used another CRTC than the connector's own, ours is switched off and the
+     original CRTC gets its mode, fb and all its connectors again (a clone included). When we used the connector's
+     own CRTC, that CRTC gets its saved state.
+  3. DPMS is restored, the buffers are released, then DropMaster and close.
+  4. The provider event fires. A step the kernel refuses makes the reply `ok detached-degraded CARD:CONN restore
+     refused: cursor=E crtc=E dpms=E` (return `KMSB_DETACH_DEGRADED`). The binding is still released (master
+     dropped, fd closed).
+- **`gen=N`:** a mutation is refused (`err stale`) unless the binding is at generation N (the status's `gen=`).
+- **Grammar bounds:** at most 8 words (`err too many arguments`). A repeated or conflicting option is refused.
+  Replies are appended within the caller's buffer.
+- **Connector poll:** a sysfs status change is published only with one coherent connector read: connection, modes,
+  size and EDID from the same `GetConnector` and property read. A read that fails publishes nothing, keeps the old
+  status and is retried on the next poll.
+- **S3, size authority (user decision: an attached monitor's mode wins over console resize requests):** while the
+  monitor owns the size, Display1 SetUIInfo and control `uiinfo` are refused with host code
+  `UI_INFO_MONITOR_OWNED` (`ui-info-reply.h`), which lies outside the errno range. A plugin's own `-EBUSY` stays a
+  plugin refusal in both replies.
+- **Core-reload record:** `kmsb_export` records `{size, spec, opts}` and detaches. `kmsb_import` re-attaches from a
+  record of exactly that size with a terminated, non-empty spec. A detached record must name no output. Anything
+  else is `-EINVAL`, with nothing touched.
+- **`--kms` at start:**
+  - Without `--kms-policy`: the legacy start-time attach with its old behaviour (QH-KMS-13; configs saved before r3).
+  - With `--kms-policy strict[,follow|,no-follow][,take-console]` (written by qdevctl): the same probe and refusals
+    as `kms attach`. A refusal leaves the device running without a monitor. `follow` is asked again after the
+    plugin's setup (`kmsb_follow_retry`).
+- **pve/qdevctl:** `display-attach`, `display-detach`, `display-move`, `display-status`.
+  - An explicit `--id` must be a device that takes a monitor.
+  - `kms=`, `kms_copy` and `kms_policy` are persisted. `build_args` passes `--kms-policy` only when it is saved.
+  - Move qualifies both ends before any change: both take a monitor, A drives a canonical `/dev/dri/cardN:CONNECTOR`
+    (a card-only legacy spec is refused untouched), B drives none, and both generations are read. Then it detaches
+    A and attaches B, each pinned to its generation. Replies are typed: a delivered `err` is a refusal; a lost or
+    malformed reply (a bare `ok` included) is reconciled from the device's status. A refusal by B attaches A again.
+  - Move saves B's config before clearing A's, so every partial failure leaves at least one saved owner and the
+    error names the next step. `save_conf` writes through a private temporary file in the config directory.
+  - The verb is `core kms` when the device's core answers it, else `kms`. The W6 production core answers
+    `core kms status` with an error, so `kms` is used.
 
 ## 2. Provider API for UD2-W7K (D2)
 
-`kmsb_monitor()` snapshot and `feed.monitor_changed` event: generation, attached, connected, card, connector, mm,
-EDID serial and 0xFC name, up to 128 modes (refresh from clock/htotal/vtotal, preferred flag), raw EDID.
-`kmsb_guest_modes()` gives the guest list (preferred first, progressive only, duplicates removed at the page's
-precision). Coordinator default for EDID: only the stock protocol fields (modes, name, serial, physical size) reach the
-guest; the guest builds its own EDID.
+`kmsb_monitor()` snapshot and `feed.monitor_changed` event: generation, attached, connected (from the same DRM read as
+the modes), card, connector, mm, EDID serial and 0xFC name, up to 128 modes (refresh from clock/htotal/vtotal,
+preferred flag), raw EDID. `kmsb_guest_modes()` gives the guest list (preferred first, progressive only, duplicates
+removed at the page's precision). Coordinator default for EDID: only the stock protocol fields (modes, name, serial,
+physical size) reach the guest; the guest builds its own EDID.
 
 ## 3. Scan-out oracle (amdgpu, Linux v7.0 source)
 
@@ -48,22 +97,36 @@ A foreign (udmabuf) import gets no GTT domain, so `drmModeAddFB2` returns EINVAL
 same holds on the APU. Observed on VM103: `zero-copy: drmModeAddFB2 3840x2160 pitch 15360 offset 0: Invalid argument`,
 then the copy path. A linear scan-out pitch must be a multiple of 256 bytes.
 
-## 4. Evidence identities
+## 4. r3: the complete defect list of ruling 20261203T115254Z
 
-| Item | Value |
-|---|---|
-| base | UD1-W6 r2 head 32c730e (on qdev-host main 41f53da) |
-| RED | tests + `kms-bind.h` contract (lane 5f43dc1, rebased) |
-| GREEN | lane 5819035, rebased; QH-KMS-01..13 71/0; kms-cursor 98/98; E-01 0 failed; display1-uiinfo 7/7; scanout-flip PASS; python display_move 8/8, reboot_policy 9/9, reboot_relay 11/11 |
-| doubles | DRM card double, sysfs fixture tree, CON2FBMAP double, control client: the DRM uAPI and kernel rules only, not GPU, monitor or E2E evidence |
+| item | change | native / python cases |
+|---|---|---|
+| 1 console and card identity, persisted policy | device-number card probe, opened-file rdev check, tri-state console probe, `--kms-policy`, `kms_policy` saved | QH-KMS-08h-k, 14a-f; python strict policy saved/replayed, older config legacy |
+| 2 CRTC inventory and route | qualified inventory, per-index occupancy, route + DPMS kept and restored | QH-KMS-15a-f |
+| 3 failed display operations | replay must set up or the attach is undone; `detached-degraded` | QH-KMS-01b-d, 03b-c |
+| 4 follow owner | preferred progressive mode with refresh; owner only after acceptance; `UI_INFO_MONITOR_OWNED` | QH-KMS-06e-j; display1-uiinfo 15/0 |
+| 5 move | qualified ends, canonical spec, gen pins, typed replies with reconciliation, B-first config, private temporary file, `--id` qualified | python DisplayMoveR3 (13 cases) |
+| 6 connector refresh | one coherent read or nothing published, retried | QH-KMS-10b |
+| 7 bounds | bounded append, 8-word limit, conflicting options, exact KMSB record checks | QH-KMS-11b-f, 12b-d |
+| 8 evidence identity | this section and the header name `w7h-r3/`; the request names the committed files | - |
 
 ## 5. Holds and debts
 
-- K-core feed adapter (the binding inside the reloadable core behind `core kms`, UVGH tag `KMSB`, core-side display feed,
-  S3 inside the core): not written here; debt. Until then the binding lives in qdev-host.
-- Runtime gates (not run): R0 eeee control on a free RX 6600 connector, R1 VM145 same-GPU with a move, R1x cross-GPU on
-  the Raphael iGPU, K-core 4K DP-2 E2E. For R1x the user decided (D-HW-IGPU, «Консоль на serial») that pve-asrock's
-  host console leaves the iGPU (fbcon unbind, `console=ttyS0`), so attach on the iGPU needs no `take-console`.
-- Known limits: a different monitor plugged into a bound connector keeps the old centering fallback mode until
-  re-attach; attach runs the modeset and one full copy synchronously on the main loop (unmeasured); non-fbcon consoles
-  are covered only by the kernel's EBUSY on master.
+- K-core feed adapter: the binding inside the reloadable core behind `core kms` (UVGH tag `KMSB`, core-side display
+  feed, S3 inside the core) is not written here; it is a debt. Until then the binding lives in qdev-host. Its
+  production handover must qualify the provider's event count/rate bounds and callback reentrancy (the feed callbacks
+  run on the main loop and must not re-enter `kmsb_*`).
+- Runtime gates, not run: R0 eeee control on a free RX 6600 connector; R1 VM145 same-GPU with a move; R1x
+  cross-GPU on the Raphael iGPU; K-core 4K DP-2 E2E. For R1x the user decided (D-HW-IGPU, «Консоль на serial») that
+  pve-asrock's host console leaves the iGPU (fbcon unbind, `console=ttyS0`), so attach on the iGPU needs no
+  `take-console`.
+- Kept as holds:
+  - real DRM, first-frame and K-core W7K interop;
+  - EDID changes while the sampled status does not change;
+  - follow on hotplug;
+  - a different monitor plugged into a bound connector keeps the old centering fallback mode until re-attach.
+- Known limits:
+  - attach runs the modeset and one full copy synchronously on the main loop (unmeasured);
+  - non-fbcon consoles are covered only by the kernel's EBUSY on master;
+  - uniq-vgpu offers only 60 Hz, so follow on a monitor whose preferred mode is not 60 Hz is refused and the size
+    stays free (eee1 VBL port E1).
