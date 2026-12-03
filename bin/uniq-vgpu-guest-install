@@ -144,9 +144,13 @@ gl_kv() { sed -n "s/^$2=\"\\([^\"]*\\)\"\$/\\1/p" "$1" 2>/dev/null | tail -1; }
 gl_live_get() { gl_kv "$GL_LIVE_STATE" "$1"; }
 # stdin -> FILE through a uniquely named file in FILE's directory, renamed over FILE (never a fixed ".new" name)
 gl_kv_publish() {
+  # In particular, mv FILE DIR succeeds by placing FILE *inside* DIR, which
+  # does not publish the record at the requested path. Do not follow links.
+  { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; } || return 1
   _t="$("$ROOT"/usr/bin/mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX" 2>/dev/null)" || return 1
-  [ -n "$_t" ] && [ -f "$_t" ] || return 1
-  if cat > "$_t" && "$ROOT"/bin/mv -f "$_t" "$1"; then return 0; fi
+  [ -n "$_t" ] && [ -f "$_t" ] && [ ! -L "$_t" ] || return 1
+  if cat > "$_t" && "$ROOT"/bin/mv -f "$_t" "$1" && [ -f "$1" ] && [ ! -L "$1" ] \
+      && [ ! -e "$_t" ] && [ ! -L "$_t" ]; then return 0; fi
   rm -f "$_t"; return 1
 }
 # DIR -> the sha256 of its regular Contents/MacOS/UniqVGPUGL (DIR itself a real directory); empty when there is none
@@ -256,8 +260,22 @@ gl_state_write() { # ACTIVE ACTIVE_SHA PREVIOUS PREVIOUS_SHA INSTALLER INSTALLER
     echo "GL_LIVE_INSTALLER=\"$5\""; echo "GL_LIVE_INSTALLER_SHA=\"$6\""; echo "GL_LIVE_TS=\"$TS\""; } \
     | gl_kv_publish "$GL_LIVE_STATE"
 }
-# -> 0 committed, 1 nothing flipped (record discarded), 2 unresolved (record kept); GL_TERM says which
+# Successful removal requires both rm's success and the record's absence.
+# If rm reports failure after removing it, report the observed absence honestly.
+gl_pending_remove() {
+  rm -f "$GL_LIVE_PENDING"; _grc=$?
+  if [ -e "$GL_LIVE_PENDING" ] || [ -L "$GL_LIVE_PENDING" ]; then
+    GL_REMOVE="pending record $GL_LIVE_PENDING is kept (remove returned $_grc)"; return 1
+  fi
+  if [ "$_grc" -ne 0 ]; then
+    GL_REMOVE="pending record $GL_LIVE_PENDING is absent, but remove returned $_grc"; return 1
+  fi
+  return 0
+}
+# -> 0 committed, 1 nothing flipped (record discarded), 2 unresolved; GL_TERM describes the observed record
 gl_terminal() {
+  { [ -f "$GL_LIVE_PENDING" ] && [ ! -L "$GL_LIVE_PENDING" ]; } \
+    || { GL_TERM="pending record $GL_LIVE_PENDING is not a regular file"; return 2; }
   _po="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_OP)"
   _pf="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_FROM)"; _pfs="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_FROM_SHA)"
   _pt="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_TO)";   _pts="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_TO_SHA)"
@@ -268,23 +286,25 @@ gl_terminal() {
   if [ "$1" = "$_pt" ] && [ "$2" = "$_pts" ]; then
     gl_state_write "$_pt" "$_pts" "$_pf" "$_pfs" "$_pi" "$_pis" "$_po" \
       || { GL_TERM="$GL_LINK holds $_pt, but $GL_LIVE_STATE could not be written"; return 2; }
-    rm -f "$GL_LIVE_PENDING"
+    gl_pending_remove || { GL_TERM="$GL_LINK holds $_pt and $GL_LIVE_STATE was written, but $GL_REMOVE"; return 2; }
     GL_TERM="committed: active $_pt, previous $_pf"; return 0
   fi
   if [ "$1" = "$_pf" ] && [ "$2" = "$_pfs" ]; then
-    rm -f "$GL_LIVE_PENDING"
+    gl_pending_remove || { GL_TERM="$GL_LINK still holds $_pf, but $GL_REMOVE"; return 2; }
     GL_TERM="the link still holds $_pf: nothing flipped"; return 1
   fi
   GL_TERM="$GL_LINK holds '$1' (sha $2), neither the transition's source $_pf nor its target $_pt"; return 2
 }
 gl_live_recover() {
-  [ -f "$GL_LIVE_PENDING" ] || return 0
+  { [ -e "$GL_LIVE_PENDING" ] || [ -L "$GL_LIVE_PENDING" ]; } || return 0
+  { [ -f "$GL_LIVE_PENDING" ] && [ ! -L "$GL_LIVE_PENDING" ]; } \
+    || stop "GL-live pending record $GL_LIVE_PENDING is not a regular file; inspect it before another live operation; $GL_HINT"
   say "GL-live: an earlier live run left a pending transition ($GL_LIVE_PENDING): resolving it from the link"
   gl_terminal
   case $? in
     0) ok "GL-live pending transition $GL_TERM" ;;
     1) ok "GL-live pending transition discarded: $GL_TERM" ;;
-    *) stop "GL-live pending transition unresolved: $GL_TERM; the link, $GL_LIVE_STATE and $GL_LIVE_PENDING are left as they are (inspect with: sudo bash <installer> verify $GL_NAME); $GL_HINT" ;;
+    *) stop "GL-live pending transition unresolved: $GL_TERM; inspect the link, $GL_LIVE_STATE and $GL_LIVE_PENDING (sudo bash <installer> verify $GL_NAME); $GL_HINT" ;;
   esac
 }
 # the qualified installer bytes, saved content-addressed in GL_LIVE_DIR (same-directory unique file + rename); its sha
@@ -551,7 +571,7 @@ if [ "$GL_ROLLBACK" = "1" ]; then
     0) ok "GL-live state $GL_TERM"
        [ "$_rep_ok" = 1 ] || stop "$GL_LINK holds $_prev and the GL-live state records it, but the installer reported rc=$GRC, ACTIVE '$(gl_out_field ACTIVE)', PREVIOUS '$(gl_out_field PREVIOUS)' (expected GPU_BUNDLE_OK $GL_NAME $_psha, $_prev, $_act): check: sudo bash $GL_LIVE_DIR/$_inst verify $GL_NAME" ;;
     1) stop "GL activate did not report 'GPU_BUNDLE_OK $GL_NAME $_psha' (rc=$GRC) and $GL_TERM; GL-live state unchanged; check: sudo bash $GL_LIVE_DIR/$_inst verify $GL_NAME" ;;
-    *) stop "GL activate rc=$GRC: $GL_TERM; the pending record $GL_LIVE_PENDING is kept for the next live run" ;;
+    *) stop "GL activate rc=$GRC: $GL_TERM; inspect the link, state and pending record $GL_LIVE_PENDING before another live run" ;;
   esac
   say "GL ROLLED BACK: $GL_NAME $_prev is active now ($GL_LINK -> $(readlink "$GL_LINK" 2>/dev/null || echo '?')); new GL processes load it, running GL processes keep the image they already mapped. No reboot needed."
   say "undo (live): sudo uniq-vgpu-guest-install --gl-rollback (activates $_act)"
@@ -726,7 +746,7 @@ if [ "$GL_ONLY" = "1" ]; then
     0) ok "GL-live state $GL_TERM (installer saved as $GL_LIVE_DIR/$GL_SAVED_NAME)"
        [ "$_rep_ok" = 1 ] || stop "$GL_LINK holds $GL_ID and the GL-live state records it (--gl-rollback activates $_from), but the installer reported rc=$GRC, ACTIVE '$(gl_out_field ACTIVE)', PREVIOUS '$(gl_out_field PREVIOUS)' (expected GPU_BUNDLE_OK $GL_NAME $GL_SHA, $GL_ID, $_from): check: sudo bash $GL_LIVE_DIR/$GL_SAVED_NAME verify $GL_NAME" ;;
     1) stop "GL install did not report 'GPU_BUNDLE_OK $GL_NAME $GL_SHA' (rc=$GRC) and $GL_TERM; no GL-live state recorded; check: sudo bash $GL_LIVE_DIR/$GL_SAVED_NAME verify $GL_NAME" ;;
-    *) stop "GL install rc=$GRC: $GL_TERM; the pending record $GL_LIVE_PENDING is kept for the next live run" ;;
+    *) stop "GL install rc=$GRC: $GL_TERM; inspect the link, state and pending record $GL_LIVE_PENDING before another live run" ;;
   esac
   say "GL LIVE: $GL_NAME $GL_ID is active now ($GL_LINK -> $(readlink "$GL_LINK" 2>/dev/null || echo '?')); new GL processes load it, running GL processes keep the image they already mapped. No reboot needed."
   if [ "$_from" = "none" ]; then say "no previous GL version: --gl-rollback has nothing to activate"
