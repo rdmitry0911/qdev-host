@@ -48,7 +48,7 @@ cases = {
     "detach_degraded_overflow": ("detach", False, degraded.replace("cursor=0", "cursor=2147483648")),
     "detach_degraded_long": ("detach", False, degraded.replace("cursor=0", "cursor=99999999999")),
 }
-verb, follow, reply = cases[sys.argv[1]]
+verb, follow, reply = ("detach", False, sys.argv[2]) if sys.argv[1] == "actual_detach" else cases[sys.argv[1]]
 q.control_cmd = lambda *a, **kw: reply
 try:
     if verb == "attach":

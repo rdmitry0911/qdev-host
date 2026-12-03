@@ -137,7 +137,7 @@ kms-cursor-e01: tools/kms-cursor-test
 
 # Native cases of binding a monitor to a running device and unbinding it (UD-2 D1, QH-KMS-01..13): the production
 # kms-sink.c and kms-bind.c with a DRM card double and a fixture sysfs tree (no DRM device, GPU or VM): "make kms-attach-test".
-tools/kms-attach-test: tools/kms-attach-test.c kms-bind.c kms-bind.h kms-sink.c kms-sink.h tests/pve/alias_reply_driver.py pve/qdev_pve.py
+tools/kms-attach-test: tools/kms-attach-test.c kms-bind.c kms-bind.h kms-sink.c kms-sink.h tests/pve/alias_reply_driver.py tests/pve/control_terminal_driver.py pve/qdev_pve.py
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -lm
 
 .PHONY: kms-attach-test

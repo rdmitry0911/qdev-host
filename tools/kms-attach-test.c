@@ -658,8 +658,8 @@ static int attach(kmsb_t *b, const char *extra, char *msg, size_t n)
     snprintf(msg, n, "%s", reply);
     return strncmp(reply, "ok", 2) ? -1 : 0;
 }
-/* Pass the actual binding reply into PVE's real attach/persistence path; only its device/config boundaries are doubles. */
-static bool pve_accepts_and_saves(const char *reply)
+/* Pass an actual binding reply into a real PVE client path with scoped socket/config doubles. */
+static bool pve_client_accepts(const char *driver, const char *scenario, const char *reply, const char *expected)
 {
     int p[2];
     if (pipe(p)) return false;
@@ -671,7 +671,8 @@ static bool pve_accepts_and_saves(const char *reply)
         if (dup2(p[1], STDOUT_FILENO) < 0) _exit(80);
         close(p[1]);
         setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
-        execlp("python3", "python3", "tests/pve/alias_reply_driver.py", reply, (char *)NULL);
+        if (scenario) execlp("python3", "python3", driver, scenario, reply, (char *)NULL);
+        else execlp("python3", "python3", driver, reply, (char *)NULL);
         _exit(81);
     }
     close(p[1]);
@@ -684,7 +685,7 @@ static bool pve_accepts_and_saves(const char *reply)
     close(p[0]);
     int st;
     return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
-           !strcmp(out, "SAVED /dev/dri/card7:DP-1\n");
+           !strncmp(out, expected, strlen(expected));
 }
 /* what CRTC c shows, read from the device memory of its dumb buffer (copy path) */
 static int frame_diff_on(uint32_t crtc, int ox, int oy)
@@ -1180,6 +1181,20 @@ static void qh03_degraded(void)
     CHECK(rc == KMSB_DETACH_DEGRADED && strstr(m, "cursor=512") && strstr(m, "crtc=513") &&
           strstr(m, "dpms=514") && !kmsb_kms(b) && nothing_held(),
           "QH-KMS-03f distinct unnamed errors remain distinct and nonzero: %s", m);
+    kmsb_free(b);
+
+    /* Feed an actual numeric kmsb_control terminal into the production PVE detach client. */
+    reset(&P_AMDGPU_DGPU);
+    for (int i = 0; i < 64; i++) F.glyph[i] = 0xff00ff00u;
+    F.cur = (kmsb_cursor){ .have = true, .visible = true, .argb = F.glyph, .w = 8, .h = 8, .x = 3, .y = 4 };
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    D.fail_cursor_clear = 3; D.fail_setcrtc_off = 3; D.fail_dpms_set = 2;
+    kmsb_control(b, "detach", r, sizeof(r));
+    CHECK(rc == 0 && strstr(r, "cursor=512") && strstr(r, "crtc=513") && strstr(r, "dpms=514") &&
+          !kmsb_kms(b) && nothing_held(), "QH-KMS-03g binding emits its actual numeric terminal and releases: %s", r);
+    CHECK(pve_client_accepts("tests/pve/control_terminal_driver.py", "actual_detach", r, "OK ok detached-degraded "),
+          "QH-KMS-03g PVE accepts the actual numeric degraded terminal");
     kmsb_free(b);
 }
 
@@ -1684,7 +1699,8 @@ static void qh14_alias_reply(void)
           "QH-KMS-14k alias binds the probed actual card1 and stores the admitted card7 path (%s)", r);
     CHECK(!strncmp(r, "ok attached card7:DP-1 ", strlen("ok attached card7:DP-1 ")),
           "QH-KMS-14k attach reply names the admitted path (%s)", r);
-    CHECK(pve_accepts_and_saves(r), "QH-KMS-14k PVE accepts the actual reply and calls persistence");
+    CHECK(pve_client_accepts("tests/pve/alias_reply_driver.py", NULL, r, "SAVED /dev/dri/card7:DP-1\n"),
+          "QH-KMS-14k PVE accepts the actual reply and calls persistence");
     kmsb_control(b, "detach", r, sizeof(r));
     CHECK(!strncmp(r, "ok detached card7:DP-1", strlen("ok detached card7:DP-1")) && nothing_held(),
           "QH-KMS-14k detach names the admitted path and releases the actual device (%s)", r);

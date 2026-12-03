@@ -349,6 +349,14 @@ Test and driver SHA-256 values were `28297dfedee2a2d7872df503b4f97a3e222b40b65c8
 AppleVirgl `evidence/runs/audit-w7h-review-holds-20261203T225232Z/numeric-red2/` and `numeric-green/`. These are
 control-client double results, not real DRM, guest or E2E evidence.
 
+After reconciling the two producers and the client, QH-KMS-03g passes the actual production binding's numeric
+degraded-detach control reply to the production PVE client. With the same binding and tests, the pre-numeric client
+returned 178 pass / 1 fail; the reconciled client returned 179/179. The binding test and control driver SHA-256 values
+were `32afd06bc3caba530fa0b83f6aa59cee3073e2e3792a8e2c53a897d0b3548e18` and
+`f2725ca4141d8b17b2d0acde09556c87a582e6a97fb94d1a041dca156c637740`. The standalone terminal test passed 35/35,
+the display suite 23/23, and qdev-host compiled. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/combined-red/`
+and `combined-green/` contain inputs and bounded logs. These are still component-double results.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
