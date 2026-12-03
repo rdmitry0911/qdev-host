@@ -207,12 +207,9 @@ static void dumb_destroy(kms_t *k, dumb_t *b)
     memset(b, 0, sizeof(*b));
 }
 
-/* The connector's EDID blob (out, len; NULL/0: the connector has none) and its DPMS property.  False when a property
- * or the blob cannot be read (out then holds what could be read: open keeps it, a refresh discards it).  dpms_on (open): DPMS on, the previous value kept for
- * kms_close. */
-static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out, uint32_t *len, int *dpms_error)
+/* Open-time DPMS metadata and transition. A missing property descriptor could itself have been the DPMS property. */
+static bool read_open_dpms(kms_t *k, drmModeConnector *c, int *dpms_error)
 {
-    *out = NULL; *len = 0;
     if (dpms_error) *dpms_error = 0;
     errno = 0;
     drmModeObjectProperties *props = drmModeObjectGetProperties(k->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR);
@@ -220,21 +217,14 @@ static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out
         if (dpms_error) *dpms_error = errno ? errno : EIO;
         return false;
     }
-    bool ok = true;
     for (uint32_t i = 0; i < props->count_props; i++) {
         errno = 0;
         drmModePropertyRes *p = drmModeGetProperty(k->fd, props->props[i]);
         if (!p) {
             if (dpms_error && !*dpms_error) *dpms_error = errno ? errno : EIO;
-            ok = false; continue;
+            continue;
         }
-        if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB) && props->prop_values[i]) {
-            drmModePropertyBlobRes *b = drmModeGetPropertyBlob(k->fd, props->prop_values[i]);
-            if (!b) ok = false;
-            else if (b->length >= 128) { g_free(*out); *out = g_memdup2(b->data, b->length); *len = b->length; }
-            if (b) drmModeFreePropertyBlob(b);
-        }
-        if (dpms_on && !strcmp(p->name, "DPMS")) {
+        if (!strcmp(p->name, "DPMS")) {
             k->dpms_prop = p->prop_id; k->dpms_orig = props->prop_values[i];
             if (k->dpms_orig != DRM_MODE_DPMS_ON) {
                 errno = 0;
@@ -249,14 +239,36 @@ static bool read_edid(kms_t *k, drmModeConnector *c, bool dpms_on, uint8_t **out
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
+    return true;
+}
+
+/* The EDID ID comes from the same GetConnector result as the connection and modes. The blob may disappear before it
+ * is fetched; refresh then retains the prior snapshot, while open keeps any partial EDID as before. */
+static bool read_connector_edid(kms_t *k, drmModeConnector *c, uint8_t **out, uint32_t *len)
+{
+    *out = NULL; *len = 0;
+    if (c->count_props < 0 || (c->count_props && (!c->props || !c->prop_values))) return false;
+    bool ok = true;
+    for (int i = 0; i < c->count_props; i++) {
+        drmModePropertyRes *p = drmModeGetProperty(k->fd, c->props[i]);
+        if (!p) { ok = false; continue; }
+        if (!strcmp(p->name, "EDID") && (p->flags & DRM_MODE_PROP_BLOB) && c->prop_values[i]) {
+            drmModePropertyBlobRes *b = drmModeGetPropertyBlob(k->fd, c->prop_values[i]);
+            if (!b) ok = false;
+            else if (b->length >= 128) { g_free(*out); *out = g_memdup2(b->data, b->length); *len = b->length; }
+            if (b) drmModeFreePropertyBlob(b);
+        }
+        drmModeFreeProperty(p);
+    }
     return ok;
 }
 /* open: the EDID as far as it can be read (the start-time --kms behaviour), DPMS on */
 static int find_edid(kms_t *k, drmModeConnector *c, bool strict_dpms)
 {
-    uint8_t *e; uint32_t n;
+    uint8_t *e = NULL; uint32_t n = 0;
     int dpms_error = 0;
-    read_edid(k, c, true, &e, &n, strict_dpms ? &dpms_error : NULL);
+    if (read_open_dpms(k, c, strict_dpms ? &dpms_error : NULL))
+        (void)read_connector_edid(k, c, &e, &n);
     g_free(k->edid); k->edid = e; k->edid_len = n;
     return dpms_error;
 }
@@ -500,7 +512,7 @@ bool kms_refresh_connector_if_status(kms_t *k, const char *expected)
     if (!c) return false;
     if (expected && strcmp(connection_name(c->connection), expected)) { drmModeFreeConnector(c); return false; }
     uint8_t *e; uint32_t n;
-    if (!read_edid(k, c, false, &e, &n, NULL)) { g_free(e); drmModeFreeConnector(c); return false; }
+    if (!read_connector_edid(k, c, &e, &n)) { g_free(e); drmModeFreeConnector(c); return false; }
     g_free(k->edid); k->edid = e; k->edid_len = n;   /* one probe: connection, modes, size and EDID together */
     keep_connector(k, c);
     drmModeFreeConnector(c);

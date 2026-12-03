@@ -164,7 +164,7 @@ static void tr_dump(const char *why) { printf("     trace (%s):", why); for (int
 enum { CONN_DP1 = 31, CONN_DP2 = 32, CONN_HDMI = 33 };
 enum { ENC_DP1 = 41, ENC_DP2 = 42, ENC_HDMI = 43 };
 enum { CRTC0 = 51, CRTC1 = 52 };
-enum { PROP_EDID = 61, PROP_DPMS = 62, BLOB_EDID = 71 };
+enum { PROP_EDID = 61, PROP_DPMS = 62, BLOB_EDID = 71, BLOB_EDID_ALT = 72 };
 typedef struct { const char *name; int import_scanout; uint32_t pitch_align; } profile_t;
 static const profile_t P_AMDGPU_DGPU = { "amdgpu dGPU (RX 6600, card1)", 0, 256 };
 static const profile_t P_AMDGPU_APU = { "amdgpu APU (Raphael iGPU 11:00.0)", 0, 256 };
@@ -193,7 +193,9 @@ static struct {
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
     int fail_dpms_on, fail_prop_id, fail_blob, dpms_first;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
-    uint8_t edid[256]; uint32_t edid_len;
+    uint8_t edid[256], edid_alt[256]; uint32_t edid_len, current_edid_blob;
+    bool swap_edid_after_connector, expire_old_edid;
+    int invalid_connector_props; /* 1: missing arrays, 2: invalid negative count */
     profile_t prof;
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int zc_live; uint8_t zc_handle[NSLOT]; int udmabuf_src;   /* the memfd the last udmabuf was made of */
@@ -355,7 +357,18 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
         c->count_modes = t->connected ? t->nmodes : 0;
         c->modes = calloc(8, sizeof(drmModeModeInfo));
         memcpy(c->modes, t->modes, sizeof(drmModeModeInfo) * (size_t)c->count_modes);
+        c->count_props = D.invalid_connector_props == 2 ? -1 : 2;
+        if (!D.invalid_connector_props) {
+            c->props = calloc(2, sizeof(uint32_t)); c->prop_values = calloc(2, sizeof(uint64_t));
+            const int d = D.dpms_first ? 0 : 1, e = 1 - d;
+            c->props[e] = PROP_EDID; c->prop_values[e] = D.edid_len ? D.current_edid_blob : 0;
+            c->props[d] = PROP_DPMS; c->prop_values[d] = D.dpms;
+        }
         c->count_encoders = 1; c->encoders = calloc(1, sizeof(uint32_t)); c->encoders[0] = t->possible_enc;
+        if (id == CONN_DP1 && D.swap_edid_after_connector) {
+            D.swap_edid_after_connector = false;
+            D.current_edid_blob = BLOB_EDID_ALT;
+        }
         return c;
     }
     return NULL;
@@ -382,7 +395,7 @@ drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uin
     drmModeObjectPropertiesPtr p = calloc(1, sizeof(*p));
     p->count_props = 2; p->props = calloc(2, sizeof(uint32_t)); p->prop_values = calloc(2, sizeof(uint64_t));
     const int d = D.dpms_first ? 0 : 1, e = 1 - d;
-    p->props[e] = PROP_EDID; p->prop_values[e] = D.edid_len ? BLOB_EDID : 0;
+    p->props[e] = PROP_EDID; p->prop_values[e] = D.edid_len ? D.current_edid_blob : 0;
     p->props[d] = PROP_DPMS; p->prop_values[d] = D.dpms;
     return p;
 }
@@ -398,9 +411,11 @@ drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
 drmModePropertyBlobPtr t_drmModeGetPropertyBlob(int fd, uint32_t id)
 {
     if (D.fail_blob) { errno = EIO; return NULL; }
-    if (id != BLOB_EDID || !D.edid_len) return NULL;
+    if (id == BLOB_EDID && D.expire_old_edid && D.current_edid_blob == BLOB_EDID_ALT) { errno = ENOENT; return NULL; }
+    if ((id != BLOB_EDID && id != BLOB_EDID_ALT) || !D.edid_len) return NULL;
     drmModePropertyBlobPtr b = calloc(1, sizeof(*b));
-    b->id = id; b->length = D.edid_len; b->data = malloc(D.edid_len); memcpy(b->data, D.edid, D.edid_len);
+    b->id = id; b->length = D.edid_len; b->data = malloc(D.edid_len);
+    memcpy(b->data, id == BLOB_EDID ? D.edid : D.edid_alt, D.edid_len);
     return b;
 }
 int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t v)
@@ -575,6 +590,12 @@ static void edid_make(void)
     uint8_t *d = D.edid + 54 + 18;                                                /* descriptor 2: product name */
     d[3] = 0xFC; memcpy(d + 5, "TESTMON\n     ", 13);
     D.edid_len = 128;
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; i++) sum = (uint8_t)(sum + D.edid[i]);
+    D.edid[127] = (uint8_t)(0 - sum);
+    memcpy(D.edid_alt, D.edid, D.edid_len);
+    D.edid_alt[12]++; D.edid_alt[127]--; /* distinct, checksum-correct serial */
+    D.current_edid_blob = BLOB_EDID;
 }
 
 /* a fresh card7: DP-1 connected (preferred 96x64@60, 64x48@60 exact, 64x48@50, 64x48@60 dup, 1920x1080i), DP-2
@@ -1274,8 +1295,9 @@ static void qh10_refresh_failure(void)
     CHECK(F.mon_events == ev && F.status_events == 0 && m.generation == g && m.connected && m.nmodes == 5 &&
           strstr(st_line(b), "status=connected"), "QH-KMS-10b the re-read fails: nothing published (events %d, generation "
           "%llu, status kept)", F.mon_events - ev, (unsigned long long)m.generation);
-    D.fail_props = 1;                                       /* the EDID read fails once */
+    D.fail_blob = 1;                                        /* the EDID read fails once */
     kmsb_poll(b);
+    D.fail_blob = 0;
     kmsb_monitor(b, &m);
     CHECK(F.mon_events == ev && m.generation == g, "QH-KMS-10b the EDID read fails: nothing published");
     kmsb_poll(b);
@@ -1321,6 +1343,63 @@ static void qh10_refresh_failure(void)
     CHECK(rc == 0 && m.connected && strstr(st_line(b), "status=connected"),
           "QH-KMS-10e legacy initial status uses the admitted DRM connector: rc %d, %s", rc, st_line(b));
     kmsb_free(b);
+}
+
+/* A connector snapshot's mode list and EDID blob ID must not be mixed with a later property observation. */
+static void qh10_edid_identity(void)
+{
+    char r[512]; kmsb_monitor_info m;
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false; D.swap_edid_after_connector = true;
+    kmsb_t *b = mkb();
+    int rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && D.current_edid_blob == BLOB_EDID_ALT && F.last.connected && F.last.nmodes == 5 &&
+          F.last.edid_serial == 0x12345678u,
+          "QH-KMS-10f initial connector modes use the captured EDID ID, not the later one: rc %d, serial %08x", rc,
+          F.last.edid_serial);
+    kmsb_free(b);
+
+    for (int expire = 0; expire < 2; expire++) {
+        reset(&P_AMDGPU_DGPU);
+        F.have_scan = false;
+        b = mkb(); attach(b, "", r, sizeof(r));
+        put("sys/class/drm/card7-DP-1/status", "disconnected\n"); D.conn[0].connected = false;
+        kmsb_poll(b);
+        uint64_t g = F.last.generation; int ev = F.mon_events;
+        put("sys/class/drm/card7-DP-1/status", "connected\n"); D.conn[0].connected = true;
+        D.swap_edid_after_connector = true; D.expire_old_edid = expire;
+        kmsb_poll(b); kmsb_monitor(b, &m);
+        if (!expire) {
+            CHECK(D.current_edid_blob == BLOB_EDID_ALT && F.mon_events == ev + 1 && m.generation == g + 1 &&
+                  m.connected && m.nmodes == 5 && m.edid_serial == 0x12345678u,
+                  "QH-KMS-10g reconnect publishes the captured blob with its modes: serial %08x", m.edid_serial);
+        } else {
+            CHECK(D.current_edid_blob == BLOB_EDID_ALT && F.mon_events == ev && m.generation == g && !m.connected,
+                  "QH-KMS-10h expired captured blob leaves the prior generation intact");
+            kmsb_poll(b); kmsb_monitor(b, &m);
+            CHECK(F.mon_events == ev + 1 && m.generation == g + 1 && m.connected &&
+                  m.edid_serial == 0x12345679u,
+                  "QH-KMS-10h next refresh publishes the new blob and its connector snapshot");
+        }
+        kmsb_free(b);
+    }
+
+    for (int invalid = 1; invalid <= 2; invalid++) {
+        reset(&P_AMDGPU_DGPU);
+        F.have_scan = false;
+        b = mkb(); attach(b, "", r, sizeof(r));
+        uint64_t g = F.last.generation; int ev = F.mon_events;
+        put("sys/class/drm/card7-DP-1/status", "disconnected\n"); D.conn[0].connected = false;
+        D.invalid_connector_props = invalid;
+        kmsb_poll(b); kmsb_monitor(b, &m);
+        CHECK(F.mon_events == ev && m.generation == g && m.connected,
+              "QH-KMS-10i invalid connector property arrays/count %d retain the previous snapshot", invalid);
+        D.invalid_connector_props = 0;
+        kmsb_poll(b); kmsb_monitor(b, &m);
+        CHECK(F.mon_events == ev + 1 && m.generation == g + 1 && !m.connected,
+              "QH-KMS-10i valid retry after invalid property arrays/count %d publishes once", invalid);
+        kmsb_free(b);
+    }
 }
 
 /* item 7 and the canonical spec of item 5 */
@@ -1623,7 +1702,7 @@ int main(int argc, char **argv)
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
-    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure();
+    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);

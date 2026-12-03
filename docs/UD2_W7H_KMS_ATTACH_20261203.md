@@ -192,8 +192,24 @@ disagreeing pair of reads, its matching retry, an unknown DRM connection and an 
 unchanged test on `f7184c5` returned 157 pass / 3 fail; after the repair it returned 160/0 and qdev-host compiled.
 Test source SHA-256 `0f6776968c2bb942547916df15b4553da26e33fcebb14d94031ee7059235b4a1`; exact source identities,
 bounded commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/status-red/` and `status-green/`.
-The independently queried EDID blob can still race the connector snapshot and remains open; this test is not real
-hotplug, GPU or E2E evidence.
+The EDID identity follow-up is below; this test is not real hotplug, GPU or E2E evidence.
+
+### Auditor follow-up: EDID ID from the connector snapshot
+
+Initial admission and refresh now fetch the EDID blob using the property ID/value returned with the same DRM connector
+observation as its connection and modes. The separate open-time property query remains responsible for DPMS admission;
+its later EDID value is no longer combined with the earlier mode list. If the captured blob disappears before a
+refresh can read it, no new snapshot or generation is published and the next poll can retry. Open retains its prior
+partial-EDID behavior.
+
+QH-KMS-10f–i exercise the production binding and sink with a DRM/sysfs double: a blob change after GetConnector at open
+and at reconnect, disappearance of the captured blob and a subsequent retry, and invalid property-array/count results.
+The unchanged test on `9827aea` returned 163 pass / 5 fail; after the repair it returned 168/0. Test SHA-256
+`23349658fab714ed4931e00507f4ac7b657d1ddeefcd4e8f5085d3d27fb19e1e`; qdev-host compiled on the same production sources
+before the final test-only expansion. Linux `drm_mode_get_connector` in the installed `/usr/include/libdrm/drm_mode.h`
+is the UAPI basis for the returned mode/property arrays. Source identities, bounded commands and logs are in AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/edid-red2/`, `edid-green/` and `edid-green2/`. This double does not prove a
+real hotplug or E2E result.
 
 ## 5. Holds and debts
 
@@ -208,8 +224,9 @@ hotplug, GPU or E2E evidence.
   source and test inputs.
 - A connector with no readable DPMS property, and legacy restoration when a later modeset can change DPMS after a
   refused explicit DPMS-on, remain unqualified. The strict cases above do not establish those outcomes.
-- The EDID property value is still fetched separately from the modes and connection, so a hotplug between those reads
-  can associate an old mode list with a new blob. Matching connection values alone do not close this identity hold.
+- The libdrm GETCONNECTOR retry implementation and possible reuse of a numeric blob ID after the captured blob's
+  lifetime ends remain qualification holds. The scoped double covers an old blob that remains available or disappears,
+  not ID reuse or real kernel hotplug.
 - K-core feed adapter: the binding inside the reloadable core behind `core kms` (UVGH tag `KMSB`, core-side display
   feed, S3 inside the core) is not written here; it is a debt. Until then the binding lives in qdev-host. Its
   production handover must qualify the provider's event count/rate bounds and callback reentrancy (the feed callbacks
