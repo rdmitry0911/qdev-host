@@ -659,7 +659,17 @@ int main(int argc, char **argv)
         }
         if (!strcmp(argv[i], "--core-reload-nest")) core_reload_nest = true;
     }
-    if (core_reload_n > 200) core_reload_n = 200;   /* the 10h ring holds 200 chunks */
+    /* --core-shapes CORE : steps 10d (T-HA-INFLIGHT) and 10e-m (T-HA-MAPPER) reload the CORE (a fresh copy of CORE
+     * whose Session runs on the minted libmlapi instance: "core:CORE,qmu=INSTANCE") instead of the libmlapi alone.
+     * --core-reload-rb EXTRA : after the 10h cycles, T-HA-RB-GPU: the -extra test core refuses the Session state at
+     * create (one-shot fault resume_refuse under UVG_TEST_FAULT_DIR, set here): the shim rolls back to the serving core
+     * from the same record, which resumes the state on the real GPU. */
+    const char *core_shapes = NULL, *core_rb = NULL;
+    for (int i = 2; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--core-shapes")) core_shapes = argv[i + 1];
+        if (!strcmp(argv[i], "--core-reload-rb")) core_rb = argv[i + 1];
+    }
+    if (core_reload_n > 199) core_reload_n = 199;   /* the 10h ring holds 200 chunks (one for the rollback) */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     /* 1. plugin ABI */
@@ -1640,7 +1650,14 @@ int main(int argc, char **argv)
 
                     inflight_phase = "reload under the quiesce with accepted FIFO work in flight";
                     alarm(30);
-                    int rr = ops->reload(priv, inst, QDP_RELOAD_RESET);
+                    char tgt10d[2400];
+
+                    if (core_shapes) {
+                        snprintf(tgt10d, sizeof(tgt10d), "core:%s,qmu=%s", core_shapes, inst);
+                    } else {
+                        snprintf(tgt10d, sizeof(tgt10d), "%s", inst);
+                    }
+                    int rr = ops->reload(priv, tgt10d, QDP_RELOAD_RESET);
                     alarm(0);
                     ops->resume(priv);
                     CHECK(rr == 0, "in-flight reload: quiesce+reload+resume with accepted FIFO work "
@@ -2008,7 +2025,14 @@ int main(int argc, char **argv)
                     { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
                     int errs_before = get_int(&qmetal_errors);
                     r = ops->quiesce(priv);
-                    int rr = ops->reload(priv, inst, 0);
+                    char tgt10em[2400];
+
+                    if (core_shapes) {
+                        snprintf(tgt10em, sizeof(tgt10em), "core:%s,qmu=%s", core_shapes, inst);
+                    } else {
+                        snprintf(tgt10em, sizeof(tgt10em), "%s", inst);
+                    }
+                    int rr = ops->reload(priv, tgt10em, 0);
                     ops->resume(priv);
                     usleep(50 * 1000);
                     char after_path[512] = "";
@@ -2223,7 +2247,7 @@ int main(int argc, char **argv)
         wr(PVG_REG_FIFO_OFFSET, 0x1000);
         wr(PVG_REG_FIFO_SIZE, 0x10000);
         wr(PVG_REG_FIFO_ENABLE, 1);
-        for (uint32_t i = 0; i < (uint32_t)(core_reload_n + 1) * per; i++) {
+        for (uint32_t i = 0; i < (uint32_t)(core_reload_n + 2) * per; i++) {
             uint32_t nop[3] = { 0x03, 12, 0x7000 + i };
             memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
         }
@@ -2292,6 +2316,52 @@ int main(int argc, char **argv)
         CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core reload: the last core consumes the last chunk (FIFO_READ %u)",
               rd(PVG_REG_FIFO_READ));
         sample_residue(&clast);
+        if (core_rb) {
+            /* T-HA-RB-GPU: the successor refuses the state at create; the serving core is re-created from the same
+             * record and resumes it on the real GPU: no re-handshake, FIFO_READ continues, no handshake bump */
+            char fdir[] = "/tmp/uvg-selftest-faults-XXXXXX", fpath[128], spec_rb[1200], hsa[64] = "", hsb[64] = "";
+            int rr, fd;
+
+            int qe_rb = get_int(&qmetal_errors), pe_rb = get_int(&plugin_errors);
+
+            if (mkdtemp(fdir)) {
+                setenv("UVG_TEST_FAULT_DIR", fdir, 1);
+                snprintf(fpath, sizeof(fpath), "%s/resume_refuse", fdir);
+                fd = open(fpath, O_WRONLY | O_CREAT, 0600);
+                if (fd >= 0) {
+                    close(fd);
+                }
+                snprintf(spec_rb, sizeof(spec_rb), "core:%s", core_rb);
+                ops->backend_report(priv, crep, sizeof(crep));
+                { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hsa); }
+                r = ops->quiesce(priv);
+                rr = ops->reload(priv, spec_rb, 0);
+                ops->resume(priv);
+                ops->backend_report(priv, crep, sizeof(crep));
+                { char *p = strstr(crep, "handshake_gen="); if (p) sscanf(p, "%63s", hsb); }
+                CHECK(access(fpath, F_OK) != 0 && rr != 0 && strstr(crep, "ROLLBACK OK"),
+                      "core rollback (T-HA-RB-GPU): the successor refused the state, the serving core was re-created "
+                      "from the same record (rc=%d): %.300s", rr, strstr(crep, "last_reload_error") ?
+                      strstr(crep, "last_reload_error") : crep);
+                CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == wrp && !strcmp(hsa, hsb),
+                      "core rollback: no re-handshake (PROTOCOL_VERSION %u), FIFO_READ %u continues, %s -> %s",
+                      rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), hsa, hsb);
+                wrp += per * 12;
+                wr(PVG_REG_FIFO_WRITE, wrp);
+                CHECK(wait_reg(PVG_REG_FIFO_READ, wrp, 5.0), "core rollback: the re-created core consumes the next "
+                      "chunk (FIFO_READ %u)", rd(PVG_REG_FIFO_READ));
+                unlink(fpath);
+                rmdir(fdir);
+                unsetenv("UVG_TEST_FAULT_DIR");
+                /* the refused creation's own [ERROR] lines are this case's expected output, not a cycle's regression */
+                printf("INFO core rollback: %d QMU and %d plugin [ERROR] lines from the refused creation\n",
+                       get_int(&qmetal_errors) - qe_rb, get_int(&plugin_errors) - pe_rb);
+                errs0 += get_int(&qmetal_errors) - qe_rb;
+                perr0 += get_int(&plugin_errors) - pe_rb;
+            } else {
+                CHECK(false, "core rollback: fault dir");
+            }
+        }
         print_residue("core-after", core_reload_n, &clast);
         printf("INFO core reload: %d/%d cycles OK, %d nested libmlapi reloads\n", ok, core_reload_n, nested);
         CHECK(get_int(&qmetal_errors) == errs0 && get_int(&plugin_errors) == perr0,
