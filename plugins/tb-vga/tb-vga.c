@@ -224,7 +224,7 @@ static bool tbvga_get_scanout(void *priv, qdp_scanout *out)
 }
 
 static const qdp_device_ops ops = {
-    .abi_version = QDP_ABI_VERSION,
+    .abi_version = 4,        /* the ABI it implements (no v5 control): a qdev-host of ABI 4 or later loads it */
     .name = "tb-vga",
     .version = "0.2",
     .setup = tbvga_setup,
