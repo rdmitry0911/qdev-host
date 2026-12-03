@@ -92,8 +92,9 @@ typedef struct uvg_shim_services {
     /* true between the host's quiesce() and resume(): a core created now must come up quiesced (guest-memory
      * lookups blocked, IRQs held): the host's resume() follows the reload. */
     bool (*quiesced)(void);
-    /* every guest RAM region the host has registered and not unregistered, in registration order; the qdp_dma_region
-     * stays the host's (valid until its dma_unregister).  A core created from a record replays them through it. */
+    /* every guest RAM region the host has registered and not unregistered, in registration order: the shim's copy of
+     * each qdp_dma_region (valid during the call; its fd and vaddr are the host's, valid until that region's
+     * dma_unregister, qdp.h v2).  A core created from a record replays them through it. */
     void (*region_foreach)(void (*fn)(void *opaque, const qdp_dma_region *region), void *opaque);
     /* the shim's log line (qdev-host log, "uniq-vgpu: [shim] ..."); level as qdp_host_ops.log */
     void (*log)(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
