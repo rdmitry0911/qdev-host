@@ -1,0 +1,9 @@
+test_directory_fsync_failure_reports_visible_uncertain_update (__main__.PublicationTest.test_directory_fsync_failure_reports_visible_uncertain_update) ... ok
+test_existing_temporary_name_is_never_removed_or_written (__main__.PublicationTest.test_existing_temporary_name_is_never_removed_or_written) ... ok
+test_file_fsync_failure_keeps_predecessor_and_cleans_owned_temp (__main__.PublicationTest.test_file_fsync_failure_keeps_predecessor_and_cleans_owned_temp) ... ok
+test_parent_symlink_dotdot_aliases_share_the_lock (__main__.PublicationTest.test_parent_symlink_dotdot_aliases_share_the_lock) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.549s
+
+OK
