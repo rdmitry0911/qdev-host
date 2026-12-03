@@ -2284,6 +2284,57 @@ static void test_producer_ownership(void)
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
+
+    /* Nested libmlapi reload: a non-OK producer barrier retains the Session,
+     * its backing and its callback executors; the device must stop dispatch. */
+    {
+        char lib[600];
+
+        snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+        host_env[0] = faults;
+        host_start(&h, "nestedstuck", args, mlapi_dir);
+        host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S6d.14 qdev-host up");
+            return;
+        }
+        client_connect(&h);
+        arm_fault("quiesce_producers_loop");
+        ctl(&h, "reload %s --vm-paused", lib);
+        check(fault_consumed("quiesce_producers_loop") && starts(reply, "err reload") && host_alive(&h) &&
+              bar0(0) == 0xffffffffu,
+              "S6d.14 nested predecessor barrier failure gives an error and a down device: %.200s", reply);
+        check(log_wait(&h, "double: retained producer submitted cursor_show display 7", 3000) &&
+              log_has(&h, "double: retained producer read_vram rc=0") &&
+              log_wait(&h, "cursor_show: display=7 visible=1", 2000) &&
+              !log_after(&h, "FAULT quiesce_producers_loop", "session destroyed"),
+              "S6d.15 nested predecessor retains its VRAM view and callback executor");
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+
+        host_env[0] = faults;
+        host_start(&h, "nestednewstuck", args, mlapi_dir);
+        host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S6d.16 qdev-host up");
+            return;
+        }
+        client_connect(&h);
+        arm_fault("will_resume_stuck_loop");
+        ctl(&h, "reload %s --vm-paused", lib);
+        check(fault_consumed("will_resume_stuck_loop") && starts(reply, "err reload") && host_alive(&h) &&
+              bar0(0) == 0xffffffffu && !strstr(reply, "ROLLBACK OK"),
+              "S6d.16 nested successor barrier failure gives an error and a down device: %.200s", reply);
+        check(log_wait(&h, "double: retained producer submitted cursor_show display 7", 3000) &&
+              log_has(&h, "double: retained producer read_vram rc=0") &&
+              log_wait(&h, "cursor_show: display=7 visible=1", 2000) &&
+              !log_after(&h, "FAULT will_resume_stuck_loop", "session destroyed"),
+              "S6d.17 nested successor retains its VRAM view and callback executor without rollback");
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+    }
 }
 
 /* W7K cross-component (QMetal UD2-W7K r3): with a libmlapi whose resume restores the client's display list, a
