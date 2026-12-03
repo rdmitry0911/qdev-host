@@ -4739,7 +4739,8 @@ static bool pvg_core_knows(uint32_t tag)
  * fails once), record_write_all (every record write of that export fails), short_config (CONFIG lacks its last v1 field),
  * dup_tag (CURSOR is written twice), no_counters (COUNTERS is not written), bad_front (SCANOUT names front slot ==
  * nslots), bad_irq_index (IRQ names trigger index 99), bad_ui (DISPLAY: an accepted ui_info of 0x0), rel_lib
- * (QMU_INSTANCE names a relative library path). */
+ * (QMU_INSTANCE names a relative library path), resume_refuse (the creator refuses the Session state before resuming
+ * it: tier-2 T-HA-RB-GPU on a real libmlapi). */
 static bool pvg_test_fault(const char *point)
 {
     const char *dir = getenv("UVG_TEST_FAULT_DIR");
@@ -5720,6 +5721,9 @@ static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *
                    s->ui_info_last.height, s->qmu_path, strerror(-r));
     }
     if (qs.payload) {
+        if (PVG_TEST_FAULT("resume_refuse")) {
+            PVG_REFUSE(-EPROTO, "TEST fault resume_refuse: this core refuses the Session state");
+        }
         r = pvg_resume_from_blob(s, qs.payload, qs.len, s->qmu_path);   /* starts the workers itself */
         if (r) {
             PVG_REFUSE(r, "the Session on %s refused the suspend state (%s)", s->qmu_path, strerror(-r));
