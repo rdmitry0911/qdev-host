@@ -2604,6 +2604,58 @@ static void test_admitted_paths(void)
             host_stop(&h);
         }
     }
+
+    /* A long explicit qmu path must never be replaced by an existing prefix. */
+    {
+        char absdir[4096], target[4096], prefix[256], full[280], lib[1400];
+        const char *name = "prefix-library.so";
+        size_t used;
+
+        snprintf(prefix, sizeof(prefix), "%s/%s", rundir, name);
+        unlink(prefix);
+        if (!realpath(mlapi_dir, absdir) ||
+            snprintf(target, sizeof(target), "%s/libmlapi.so", absdir) >= (int)sizeof(target) ||
+            symlink(target, prefix) != 0) {
+            check(false, "S6f.8 long qmu prefix fixture");
+        } else {
+            used = (size_t)snprintf(lib, sizeof(lib), "%s/", rundir);
+            while (used + strlen(name) < 1019) lib[used++] = '/';
+            memcpy(lib + used, name, strlen(name));
+            used += strlen(name);
+            memcpy(lib + used, ".not-present", sizeof(".not-present"));
+            snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+            host_env[0] = faults;
+            host_start(&h, "longqmu", args, mlapi_dir);
+            host_env[0] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S6f.8 qdev-host up");
+            } else {
+                client_connect(&h);
+                ctl(&h, "reload core:%s,qmu=%s --vm-paused", real_core, lib);
+                check(starts(reply, "err reload") && log_count(&h, "double: willSuspend") == 0 &&
+                      bar0(0) == 0xD0B1E000u && host_alive(&h),
+                      "S6f.8 nonexistent long qmu path is refused before handover, not replaced by its existing prefix: "
+                      "%.240s", reply);
+                snprintf(full, sizeof(full), "%s.not-present", prefix);
+                unlink(full);
+                if (symlink(target, full) != 0) {
+                    check(false, "S6f.9 long qmu full-path fixture");
+                } else {
+                    bool loaded = starts(ctl(&h, "reload core:%s,qmu=%s --vm-paused", real_core, lib),
+                                         "ok reloaded core:");
+
+                    ctl(&h, "backend");
+                    check(loaded && strstr(reply, lib) && bar0(0) == 0xD0B1E000u,
+                          "S6f.9 existing long qmu path is the loaded image, including its suffix");
+                    unlink(full);
+                }
+                client_close();
+                usleep(200 * 1000);
+                host_stop(&h);
+            }
+            unlink(prefix);
+        }
+    }
 }
 
 /* r4 item 7: one explicit core path through snapshot and load; no fallback to another basename; a boot creation that
@@ -2790,6 +2842,12 @@ int main(int argc, char **argv)
     shm = mmap(NULL, sizeof(stub_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
 
+    /* A focused native gate for the production path-admission fixtures. */
+    if (getenv("UVG_SHIM_TEST_PATHS_ONLY")) {
+        if (real_core) test_admitted_paths();
+        else check(false, "path-admission gate requires a production core");
+        goto report;
+    }
     test_codec();
     test_boot_route_dma_quiesce();
     test_abi_refusals();
@@ -2814,6 +2872,7 @@ int main(int argc, char **argv)
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }
+report:
     printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
     if (!failures && !getenv("UVG_TEST_KEEP")) {
         char cmd[160];
