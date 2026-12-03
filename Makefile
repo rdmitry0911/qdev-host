@@ -43,8 +43,15 @@ UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plug
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
 GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
+# UD-1 H-A: uniq-vgpu.so is the frozen SHIM qdev-host loads (uvg-shim.c: no QMetal, no libmlapi); the device is the
+# reloadable CORE uniq-vgpu-core.so (the former plugin sources + uvg-record.c), loaded by the shim from core=PATH or
+# from next to it.  Both are built when QMETAL_INCLUDE is given.
+UVG_SHIM_SRC := plugins/uniq-vgpu/uvg-shim.c plugins/uniq-vgpu/uvg-record.c
+UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h qdp.h
+UVG_CORE_SRC := $(UNIQ_VGPU_SRC) plugins/uniq-vgpu/uvg-record.c
+UVG_CORE_HDR := $(UNIQ_VGPU_HDR) plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h
 ifneq ($(QMETAL_INCLUDE),)
-PLUGINS += plugins/uniq-vgpu/uniq-vgpu.so
+PLUGINS += plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so
 endif
 
 # apple-videotoolbox (paravirt VideoToolbox codec device, PCI 1b36:eee2; Apple's is 106b:1a03)
@@ -144,14 +151,28 @@ plugins/%.so: plugins/%.c qdp.h $(VFU_DEP)
 plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V2_RELOAD -o $@ $< $(VFU_LIBS) -lpthread
 
-plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
+# the shim: frozen after VM103's last-reboot package; libvfio-user only for its types (it calls none)
+plugins/uniq-vgpu/uniq-vgpu.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
+	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
+	    -o $@ $(UVG_SHIM_SRC) -ldl
+
+# the core: a SONAME (the shim stamps a unique one into each co-resident copy), no static TLS, no NODELETE
+plugins/uniq-vgpu/uniq-vgpu-core.so: $(UVG_CORE_SRC) $(UVG_CORE_HDR) qdp.h $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" -a -n "$(QMETAL_LIBDIR)" || \
-	    { echo "uniq-vgpu needs QMETAL_INCLUDE and QMETAL_LIBDIR" >&2; exit 1; }
-	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
-	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -o $@ $(UNIQ_VGPU_SRC) \
+	    { echo "uniq-vgpu-core needs QMETAL_INCLUDE and QMETAL_LIBDIR" >&2; exit 1; }
+	$(CC) $(CFLAGS) $(UVG_CORE_CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
+	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -Wl,-soname,uniq-vgpu-core.so -o $@ $(UVG_CORE_SRC) \
 	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
 	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) \
 	    $(GLIB_ONLY_LIBS) -ldl
+
+# TEST ONLY (T-HA-OUT): the same core writing one more, optional, record tag (0x7e)
+plugins/uniq-vgpu/test-stubs/uniq-vgpu-core-extra.so: $(UVG_CORE_SRC) $(UVG_CORE_HDR) qdp.h $(VFU_DEP)
+	@mkdir -p plugins/uniq-vgpu/test-stubs
+	$(CC) $(CFLAGS) -DUVG_CORE_TEST_EXTRA_TAG -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
+	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -Wl,-soname,uniq-vgpu-core.so -o $@ $(UVG_CORE_SRC) \
+	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
+	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) $(GLIB_ONLY_LIBS) -ldl
 
 # Warm-swap VARIABLE backings (increment 2): tiny backend-identity .so's the
 # plugin dlopen-swaps under a live guest (quiesce -> swap -> resume). The frozen
@@ -175,7 +196,7 @@ plugins/uniq-vgpu/selftest: plugins/uniq-vgpu/selftest.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -pthread -rdynamic -I. -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) -o $@ $< \
 	    $(VFU_LIBS) -ldl
 
-uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
+uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so plugins/uniq-vgpu/selftest
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	UVG_DISP_D1_DEST=1 plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --personality 0xeee1

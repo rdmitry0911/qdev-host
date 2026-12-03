@@ -1,0 +1,948 @@
+/*
+ * uvg-shim.c - uniq-vgpu.so, the FROZEN shim of the uniq-vgpu plugin (UD-1 H-A, W6a; apple-virgl
+ * analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md section 2).
+ *
+ * qdev-host copies a plugin's qdp ops once, loads it RTLD_NODELETE and never unloads it, and libvfio-user keeps the
+ * BAR0 and INTx callbacks the device registered for the life of the context.  So this file holds only what those
+ * pointers reach: the qdp ops table (every op a forwarder), the two libvfio-user trampolines, the guest RAM region
+ * registry, the core loader, the core-reload orchestrator with its rollback and the control dispatch.  All device
+ * logic is in a CORE (uniq-vgpu-core.so, uvg-core.h) that a reload replaces under a live guest.
+ *
+ * Plugin args: core=PATH names the core to load at setup (default: uniq-vgpu-core.so next to this file); every other
+ * arg goes to the core unchanged.
+ *
+ * Reload: "reload core:PATH[,OPTS] [--reset]" on the qdev-host control socket (qdp v4 reload; the host's attached-guest
+ * guard, vCPU stop and quiesce bracket apply as for a libmlapi reload), or "core --quiesced --vm-stopped reload
+ * core:PATH" (qdp v5 control).  A reload PATH without "core:" is the active core's libmlapi reload, unchanged.
+ *
+ * Threads: qdev-host calls every op and libvfio-user every trampoline on its one main loop, so the active core can be
+ * switched between two of those calls with plain stores.  Core and QMetal threads never call the shim.
+ *
+ * Frozen: a later core gets no new shim service without a cold restart (uvg-core.h).  The loader refuses a core it
+ * could never unload (DF_STATIC_TLS, DF_1_NODELETE: D-RELOAD-VKCTX) before it is mapped.  Cores are loaded RTLD_LOCAL
+ * without RTLD_DEEPBIND: their internal symbols are hidden (bound at link time, so co-resident copies cannot cross-
+ * bind), and DEEPBIND would bind a core's malloc/free and libvfio-user calls into its own dependency scope ahead of
+ * the process's (the DEEPBIND allocator lesson, uniq-vgpu.c pvg_vt_can_suspend).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#define _GNU_SOURCE
+#include "uvg-core.h"
+#include "uvg-record.h"
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SHIM_NAME        "uniq-vgpu"
+#define SHIM_VERSION     "0.4-shim"
+#define SHIM_CORE_FILE   "uniq-vgpu-core.so"
+#define SHIM_MAX_TAGS    64
+
+typedef struct ShimCore {
+    void               *handle;
+    const uvg_core_ops *ops;
+    char               *path;          /* as given */
+    uint64_t            serial;        /* load order (1 = the boot core) */
+    uvg_shim_services   svc;
+} ShimCore;
+
+static struct {
+    bool                set_up;
+    vfu_ctx_t          *vfu;
+    const qdp_host_ops *host_ops;
+    uint8_t            *edid;
+    uint32_t            edid_len;
+    char               *args;            /* the plugin args without core= */
+    ShimCore           *active;          /* NULL: the device is down (a core reload and its rollback both failed) */
+    void               *priv;            /* the active core's device */
+    char                envelope[64];    /* frozen at setup */
+    bool                quiesced;        /* between the host's quiesce() and resume() */
+    const qdp_dma_region **regions;      /* the host's registered regions, in order (host-owned) */
+    size_t              nregions, cap;
+    uint64_t            loads, reloads, resident;
+    char                last_core_error[768];
+    bool                core_error_pending; /* the last reload op was a failed core reload */
+    size_t              rec_len;
+    uint32_t            rec_crc;
+    char                rec_tags[1024];
+} sh;
+
+/* ------------------------------------------------------------------------------------------------ log */
+static void shim_vlog(int level, const char *fmt, va_list ap)
+{
+    char buf[1536];
+
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    if (sh.host_ops && sh.host_ops->log) {
+        sh.host_ops->log(sh.host_ops->host, level, "[shim] %s", buf);
+    } else {
+        fprintf(stderr, "[uniq-vgpu][shim] %s\n", buf);
+    }
+}
+
+static void shim_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void shim_log(int level, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    shim_vlog(level, fmt, ap);
+    va_end(ap);
+}
+
+/* ------------------------------------------------------------------------------------------------ services */
+static bool svc_quiesced(void)
+{
+    return sh.quiesced;
+}
+
+static void svc_region_foreach(void (*fn)(void *opaque, const qdp_dma_region *region), void *opaque)
+{
+    for (size_t i = 0; i < sh.nregions; i++) {
+        fn(opaque, sh.regions[i]);
+    }
+}
+
+static void svc_log(int level, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    shim_vlog(level, fmt, ap);
+    va_end(ap);
+}
+
+/* libvfio-user callbacks: registered once by the boot core, they reach whichever core is active */
+static ssize_t tramp_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, bool is_write)
+{
+    static bool reported;
+
+    (void)ctx;
+    if (!sh.active) {
+        if (!is_write) {
+            memset(buf, 0xff, count);    /* no device behind the BAR: all-ones, as a master abort */
+        }
+        if (!reported) {
+            reported = true;
+            shim_log(0, "[ERROR] BAR0 access with the device down (core reload and rollback failed): reads all-ones");
+        }
+        return (ssize_t)count;
+    }
+    return sh.active->ops->bar0_access(sh.priv, buf, count, off, is_write);
+}
+
+static void tramp_intx(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
+{
+    (void)ctx;
+    if (sh.active) {
+        sh.active->ops->intx_state(sh.priv, start, count, mask);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ loader */
+/* Read an ELF64 shared object, refuse what could never be unloaded (DF_STATIC_TLS, DF_1_NODELETE) and, with `copy`,
+ * write a private copy beside it whose DT_SONAME is unique (glibc aliases objects by SONAME, so a copy of a loaded
+ * core would otherwise return the loaded one), the same edit uniq-vgpu.c pvg_stamp_unique_soname_copy makes for
+ * libmlapi.  Returns 0 (and the copy's path in out), or -errno with the reason in why. */
+static int shim_elf_prepare(const char *src, bool copy, char *out, size_t outsz, char *why, size_t whylen)
+{
+    static uint64_t ctr;
+    unsigned char *buf = NULL;
+    int fd = -1, ofd = -1, rc;
+    struct stat st;
+    Elf64_Ehdr *eh;
+    Elf64_Phdr *ph;
+    Elf64_Dyn *dyn = NULL;
+    size_t dync = 0;
+    Elf64_Addr strtab_va = 0;
+    Elf64_Xword soname_off = 0, flags = 0, flags1 = 0;
+    bool has_soname = false;
+
+    fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        rc = -errno;
+        snprintf(why, whylen, "cannot open core %s: %s", src, strerror(-rc));
+        goto out;
+    }
+    if (st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s is not an ELF64 shared object", src);
+        goto out;
+    }
+    buf = malloc((size_t)st.st_size);
+    if (!buf) {
+        rc = -ENOMEM;
+        snprintf(why, whylen, "no memory for %s", src);
+        goto out;
+    }
+    for (size_t got = 0; got < (size_t)st.st_size;) {
+        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            rc = n < 0 ? -errno : -EIO;
+            snprintf(why, whylen, "cannot read core %s: %s", src, strerror(-rc));
+            goto out;
+        }
+        got += (size_t)n;
+    }
+    eh = (Elf64_Ehdr *)buf;
+    if (memcmp(buf, ELFMAG, SELFMAG) || buf[EI_CLASS] != ELFCLASS64 || !eh->e_phoff ||
+        eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > (uint64_t)st.st_size) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s is not an ELF64 shared object", src);
+        goto out;
+    }
+    ph = (Elf64_Phdr *)(buf + eh->e_phoff);
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_DYNAMIC && ph[i].p_offset + ph[i].p_filesz <= (uint64_t)st.st_size) {
+            dyn = (Elf64_Dyn *)(buf + ph[i].p_offset);
+            dync = ph[i].p_filesz / sizeof(Elf64_Dyn);
+        }
+    }
+    for (size_t i = 0; dyn && i < dync && dyn[i].d_tag != DT_NULL; i++) {
+        if (dyn[i].d_tag == DT_STRTAB) {
+            strtab_va = dyn[i].d_un.d_ptr;
+        } else if (dyn[i].d_tag == DT_SONAME) {
+            soname_off = dyn[i].d_un.d_val;
+            has_soname = true;
+        } else if (dyn[i].d_tag == DT_FLAGS) {
+            flags = dyn[i].d_un.d_val;
+        } else if (dyn[i].d_tag == DT_FLAGS_1) {
+            flags1 = dyn[i].d_un.d_val;
+        }
+    }
+    if (!dyn) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s has no dynamic section", src);
+        goto out;
+    }
+    if (flags & DF_STATIC_TLS) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s uses the static TLS model (DF_STATIC_TLS): it could never be unloaded "
+                 "(D-RELOAD-VKCTX)", src);
+        goto out;
+    }
+    if (flags1 & DF_1_NODELETE) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s is linked NODELETE: it could never be unloaded", src);
+        goto out;
+    }
+    if (!copy) {
+        rc = 0;
+        goto out;
+    }
+    if (!has_soname || !strtab_va) {
+        rc = -ENOEXEC;
+        snprintf(why, whylen, "core %s has no DT_SONAME (a unique co-resident copy needs one)", src);
+        goto out;
+    }
+    {
+        uint64_t strtab_fo = 0, id = __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED) & 0xffffff;
+        bool found = false;
+        char *oldname, newname[32];
+        size_t maxlen, oldlen;
+        int nl;
+
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (ph[i].p_type == PT_LOAD && strtab_va >= ph[i].p_vaddr && strtab_va < ph[i].p_vaddr + ph[i].p_filesz) {
+                strtab_fo = ph[i].p_offset + (strtab_va - ph[i].p_vaddr);
+                found = true;
+                break;
+            }
+        }
+        if (!found || strtab_fo + soname_off >= (uint64_t)st.st_size) {
+            rc = -ENOEXEC;
+            snprintf(why, whylen, "core %s: DT_SONAME outside the file", src);
+            goto out;
+        }
+        oldname = (char *)(buf + strtab_fo + soname_off);
+        maxlen = (size_t)st.st_size - (strtab_fo + soname_off);
+        oldlen = strnlen(oldname, maxlen);
+        nl = snprintf(newname, sizeof(newname), "uvgc%06" PRIx64 ".so", id);
+        if (oldlen == maxlen || nl < 0 || (size_t)nl > oldlen) {
+            rc = -ENOEXEC;
+            snprintf(why, whylen, "core %s: DT_SONAME too short for a unique copy name", src);
+            goto out;
+        }
+        memset(oldname, 0, oldlen + 1);
+        memcpy(oldname, newname, (size_t)nl);
+        if ((size_t)snprintf(out, outsz, "%s.uvgc%06" PRIx64, src, id) >= outsz) {
+            rc = -ENAMETOOLONG;
+            snprintf(why, whylen, "core path %s too long", src);
+            goto out;
+        }
+        ofd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
+        if (ofd < 0) {
+            rc = -errno;
+            snprintf(why, whylen, "cannot write the unique copy %.200s: %s", out, strerror(-rc));
+            goto out;
+        }
+        for (size_t put = 0; put < (size_t)st.st_size;) {
+            ssize_t n = write(ofd, buf + put, (size_t)st.st_size - put);
+
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0) {
+                rc = -errno;
+                snprintf(why, whylen, "cannot write the unique copy %.200s: %s", out, strerror(-rc));
+                unlink(out);
+                goto out;
+            }
+            put += (size_t)n;
+        }
+        rc = 0;
+    }
+out:
+    free(buf);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (ofd >= 0) {
+        close(ofd);
+    }
+    return rc;
+}
+
+/* Load a core and check its ops; nothing of the running core is touched.  copy: a unique co-resident copy (every
+ * reload); the boot core is loaded from its own file. */
+static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why, size_t whylen)
+{
+    char uniq[PATH_MAX];
+    uvg_core_v1_fn fn;
+    const uvg_core_ops *ops;
+    ShimCore *m;
+    void *h;
+    int r;
+    struct { const char *name; const void *fn; } need[16];
+    size_t nneed = 0;
+
+    r = shim_elf_prepare(path, copy, uniq, sizeof(uniq), why, whylen);
+    if (r) {
+        return r;
+    }
+    h = dlopen(copy ? uniq : path, RTLD_NOW | RTLD_LOCAL);
+    if (copy) {
+        unlink(uniq);             /* the mapping survives; reloads do not accumulate files */
+    }
+    if (!h) {
+        const char *e = dlerror();
+
+        snprintf(why, whylen, "dlopen core %s: %s", path, e ? e : "(no dlerror)");
+        return -ELIBACC;
+    }
+    fn = (uvg_core_v1_fn)dlsym(h, UVG_CORE_SYMBOL);
+    ops = fn ? fn() : NULL;
+    if (!ops) {
+        snprintf(why, whylen, "%s exports no %s (not a uniq-vgpu core)", path, UVG_CORE_SYMBOL);
+        r = -ENOEXEC;
+        goto refuse;
+    }
+    if (ops->abi_major != UVG_CORE_ABI_MAJOR) {
+        snprintf(why, whylen, "core %s speaks core ABI major %u, this shim major %u", path, ops->abi_major,
+                 UVG_CORE_ABI_MAJOR);
+        r = -EPROTO;
+        goto refuse;
+    }
+    if (ops->size < sizeof(uvg_core_ops)) {
+        snprintf(why, whylen, "core %s ops size %u below the v1 size %zu", path, ops->size, sizeof(uvg_core_ops));
+        r = -EPROTO;
+        goto refuse;
+    }
+#define NEED(f) do { need[nneed].name = #f; need[nneed].fn = (const void *)ops->f; nneed++; } while (0)
+    NEED(describe); NEED(probe); NEED(create); NEED(export_state); NEED(free_record); NEED(retire);
+    NEED(teardown); NEED(bar0_access); NEED(intx_state); NEED(reset); NEED(quiesce); NEED(resume);
+    NEED(dma_register); NEED(dma_unregister); NEED(get_scanout); NEED(get_cursor);
+#undef NEED
+    for (size_t i = 0; i < nneed; i++) {
+        if (!need[i].fn) {
+            snprintf(why, whylen, "core %s lacks the mandatory op %s", path, need[i].name);
+            r = -EPROTO;
+            goto refuse;
+        }
+    }
+    if (!ops->envelope || (sh.envelope[0] && strcmp(ops->envelope, sh.envelope))) {
+        snprintf(why, whylen, "core %s serves envelope %s, the device has %s (a guest-visible change: cold restart)",
+                 path, ops->envelope ? ops->envelope : "(none)", sh.envelope);
+        r = -EPROTO;
+        goto refuse;
+    }
+    m = calloc(1, sizeof(*m));
+    m->handle = h;
+    m->ops = ops;
+    m->path = strdup(path);
+    m->serial = ++sh.loads;
+    m->svc = (uvg_shim_services){
+        .size = sizeof(uvg_shim_services), .abi_major = UVG_SHIM_ABI_MAJOR, .abi_minor = UVG_SHIM_ABI_MINOR,
+        .vfu = sh.vfu, .host_ops = sh.host_ops, .edid = sh.edid, .edid_len = sh.edid_len, .args = sh.args,
+        .core_path = m->path, .bar0_access = tramp_bar0, .intx_state = tramp_intx, .quiesced = svc_quiesced,
+        .region_foreach = svc_region_foreach, .log = svc_log,
+    };
+    *out = m;
+    return 0;
+refuse:
+    dlclose(h);
+    return r;
+}
+
+static void shim_unload(ShimCore *m)
+{
+    if (m->handle && dlclose(m->handle) != 0) {
+        const char *e = dlerror();
+
+        shim_log(0, "[ERROR] dlclose of core %s: %s", m->path, e ? e : "?");
+    }
+    free(m->path);
+    free(m);
+}
+
+/* a core that is not active any more: unloaded when its retire says nothing references its code */
+static void shim_release(ShimCore *m, void *priv, const char *what)
+{
+    int rr = m->ops->retire(priv);
+
+    if (rr == 0) {
+        shim_log(2, "core %s (#%" PRIu64 ", %s) retired and unloaded", m->path, m->serial, what);
+        shim_unload(m);
+    } else {
+        sh.resident++;
+        shim_log(1, "core %s (#%" PRIu64 ", %s) retired with residue (%d): it stays mapped (%" PRIu64 " resident)",
+                 m->path, m->serial, what, rr, sh.resident);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ core reload */
+static void shim_core_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void shim_core_fail(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(sh.last_core_error, sizeof(sh.last_core_error), fmt, ap);
+    va_end(ap);
+    sh.core_error_pending = true;
+    shim_log(1, "core reload refused: %s", sh.last_core_error);
+}
+
+static void shim_note_record(const uvg_record *rec)
+{
+    size_t body;
+    char why[256];
+
+    sh.rec_len = rec->len;
+    sh.rec_crc = rec->bytes ? uvg_crc32(rec->bytes, rec->len) : 0;
+    sh.rec_tags[0] = '\0';
+    if (rec->bytes && uvg_r_check(rec->bytes, rec->len, &body, why, sizeof(why)) == 0) {
+        uvg_r_digest(rec->bytes, body, sh.rec_tags, sizeof(sh.rec_tags));
+    } else {
+        snprintf(sh.rec_tags, sizeof(sh.rec_tags), "(bad:%s)", why);
+    }
+}
+
+/* The orchestrator (FIX_CANDIDATE 2.5).  Runs inside the host's quiesce, with the guest's vCPUs stopped. */
+static int shim_core_reload(const char *spec, uint32_t flags)
+{
+    char path[PATH_MAX], opts[1024] = "", why[768] = "", why2[768] = "", hint[1024] = "";
+    const char *comma = strchr(spec, ',');
+    ShimCore *old = sh.active, *nw = NULL;
+    void *old_priv = sh.priv, *np = NULL;
+    uint32_t tags[SHIM_MAX_TAGS];
+    uvg_record rec;
+    size_t ntags;
+    double t0;
+    int r;
+
+    snprintf(path, sizeof(path), "%.*s", comma ? (int)(comma - spec) : (int)strlen(spec), spec);
+    if (comma) {
+        snprintf(opts, sizeof(opts), "%s", comma + 1);
+    }
+    sh.last_core_error[0] = '\0';
+    if (!path[0]) {
+        shim_core_fail("reload core: names no core file");
+        return -EINVAL;
+    }
+    if (!sh.quiesced) {
+        shim_core_fail("a core reload runs inside the host's quiesce bracket");
+        return -EBUSY;
+    }
+    if (!old) {
+        shim_core_fail("the device is down (an earlier core reload and its rollback failed): cold restart");
+        return -ENODEV;
+    }
+    {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t0 = ts.tv_sec + ts.tv_nsec / 1e9;
+    }
+    /* 1. load and check the successor: refused here, nothing of the running core changed */
+    r = shim_load_core(path, true, &nw, why, sizeof(why));
+    if (r) {
+        shim_core_fail("%s", why);
+        return r;
+    }
+    /* 2. schema: can it adopt what the running core will export?  It preloads its libmlapi here */
+    ntags = old->ops->describe(old_priv, tags, SHIM_MAX_TAGS, hint, sizeof(hint));
+    if (ntags > SHIM_MAX_TAGS) {
+        snprintf(why, sizeof(why), "the running core describes %zu record tags, the shim takes %d", ntags,
+                 SHIM_MAX_TAGS);
+        r = -EPROTO;
+    } else {
+        r = nw->ops->probe(&nw->svc, opts, hint, tags, ntags, why, sizeof(why));
+    }
+    if (r) {
+        shim_core_fail("core %s refused the running core's record (probe): %s", path, why);
+        shim_release(nw, NULL, "probe refused");
+        return r;
+    }
+    /* 3. the running core suspends and serializes; a refusal changes nothing */
+    memset(&rec, 0, sizeof(rec));
+    rec.size = sizeof(rec);
+    r = old->ops->export_state(old_priv, (flags & QDP_RELOAD_RESET) ? UVG_EXPORT_RESET : 0, &rec, why, sizeof(why));
+    if (r) {
+        shim_core_fail("the running core %s refused to export its state: %s", old->path, why[0] ? why : strerror(-r));
+        shim_release(nw, NULL, "export refused");
+        return r;
+    }
+    shim_note_record(&rec);
+    shim_log(2, "core %s exported a %zu-byte record (crc %08x, tags %s, %u fds, %u maps)", old->path, rec.len,
+             sh.rec_crc, sh.rec_tags, rec.nfds, rec.nmaps);
+    /* 4. the successor builds the device from it, quiesced */
+    r = nw->ops->create(&nw->svc, &rec, &np, why, sizeof(why));
+    if (r == 0) {
+        struct timespec ts;
+
+        /* 5. switch, then the old core frees its record and retires */
+        rec.adopted = true;
+        sh.active = nw;
+        sh.priv = np;
+        old->ops->free_record(&rec);
+        sh.reloads++;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        shim_log(2, "CORE RELOAD #%" PRIu64 " OK: %s (#%" PRIu64 ", %s) -> %s (#%" PRIu64 ", %s) in %.0f ms",
+                 sh.reloads, old->path, old->serial, old->ops->build_id ? old->ops->build_id : "?", nw->path,
+                 nw->serial, nw->ops->build_id ? nw->ops->build_id : "?", (ts.tv_sec + ts.tv_nsec / 1e9 - t0) * 1e3);
+        shim_release(old, old_priv, "replaced");
+        return 0;
+    }
+    /* 6. rollback: the successor retires, the old core is re-created from the same record */
+    shim_log(0, "[ERROR] core %s refused the record at create: %s; rolling back to %s", path, why, old->path);
+    shim_release(nw, NULL, "create refused");
+    {
+        void *again = NULL;
+        int r2 = old->ops->create(&old->svc, &rec, &again, why2, sizeof(why2));
+
+        if (r2 == 0) {
+            rec.adopted = true;
+            sh.priv = again;
+            old->ops->free_record(&rec);
+            (void)old->ops->retire(old_priv);     /* frees the exported device; the module serves on */
+            shim_core_fail("core %s refused the record at create (%s); ROLLBACK OK: %s re-created from its own record",
+                           path, why, old->path);
+            shim_log(2, "ROLLBACK OK: core %s re-created from its own record, reload of %s refused", old->path, path);
+            return r;
+        }
+        old->ops->free_record(&rec);
+        sh.active = NULL;
+        sh.priv = NULL;
+        shim_core_fail("core %s refused the record at create (%s) and the rollback to %s failed (%s): guest GPU state "
+                       "lost, the device is down", path, why, old->path, why2);
+        shim_log(0, "[ERROR] core reload: rollback to %s failed (%s): guest GPU state lost, the device is down",
+                 old->path, why2);
+        shim_release(old, old_priv, "rollback failed");
+        return r2 < 0 ? r2 : -EIO;
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ qdp ops */
+static char *shim_default_core(void)
+{
+    Dl_info di;
+    char *path = NULL;
+
+    if (dladdr((const void *)shim_default_core, &di) && di.dli_fname) {
+        const char *slash = strrchr(di.dli_fname, '/');
+
+        if (slash && asprintf(&path, "%.*s/%s", (int)(slash - di.dli_fname), di.dli_fname, SHIM_CORE_FILE) < 0) {
+            path = NULL;
+        }
+    }
+    return path ? path : strdup(SHIM_CORE_FILE);
+}
+
+static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, void **priv)
+{
+    char why[768] = "", *core = NULL;
+    size_t alen = args ? strlen(args) : 0;
+    ShimCore *m;
+    void *cpriv = NULL;
+    int r;
+
+    if (sh.set_up) {
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] one device per process\n");
+        return -EBUSY;
+    }
+    if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) || !env->host_ops ||
+        env->host_ops->size < sizeof(qdp_host_ops) || !env->host_ops->log) {
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] the host provides no qdp v2 host services\n");
+        return -ENOTSUP;
+    }
+    sh.vfu = ctx;
+    sh.host_ops = env->host_ops;
+    if (env->edid && env->edid_len) {
+        sh.edid = malloc(env->edid_len);
+        memcpy(sh.edid, env->edid, env->edid_len);
+        sh.edid_len = env->edid_len;
+    }
+    /* core=PATH is the shim's; the rest goes to the core as it is */
+    sh.args = calloc(1, alen + 1);
+    for (const char *p = args; p && *p;) {
+        const char *e = strchr(p, ',');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+
+        if (n > 5 && !strncmp(p, "core=", 5)) {
+            free(core);
+            core = strndup(p + 5, n - 5);
+        } else if (n) {
+            size_t l = strlen(sh.args);
+
+            snprintf(sh.args + l, alen + 1 - l, "%s%.*s", l ? "," : "", (int)n, p);
+        }
+        p = e ? e + 1 : p + n;
+    }
+    if (!core) {
+        core = shim_default_core();
+    }
+    r = shim_load_core(core, false, &m, why, sizeof(why));
+    if (r) {
+        shim_log(0, "[ERROR] cannot load the core: %s", why);
+        free(core);
+        return r;
+    }
+    free(core);
+    snprintf(sh.envelope, sizeof(sh.envelope), "%s", m->ops->envelope);
+    r = m->ops->create(&m->svc, NULL, &cpriv, why, sizeof(why));
+    if (r) {
+        /* the host exits: a failed setup is not recoverable */
+        shim_log(0, "[ERROR] core %s: device creation failed: %s", m->path, why[0] ? why : strerror(-r));
+        return r;
+    }
+    sh.active = m;
+    sh.priv = cpriv;
+    sh.set_up = true;
+    shim_log(2, "core %s loaded (%s, core ABI %u.%u, envelope %s)", m->path, m->ops->build_id ? m->ops->build_id : "?",
+             m->ops->abi_major, m->ops->abi_minor, sh.envelope);
+    *priv = &sh;
+    return 0;
+}
+
+static void shim_teardown(void *priv)
+{
+    if (sh.active) {
+        sh.active->ops->teardown(sh.priv);
+    }
+}
+
+static int shim_reset(void *priv, vfu_reset_type_t type)
+{
+    if (!sh.active) {
+        return type == VFU_RESET_LOST_CONN ? QDP_RESET_EXIT : 0;
+    }
+    return sh.active->ops->reset(sh.priv, type);
+}
+
+static bool shim_get_scanout(void *priv, qdp_scanout *out)
+{
+    if (!sh.active) {
+        memset(out, 0, sizeof(*out));
+        out->fd = -1;
+        return false;
+    }
+    return sh.active->ops->get_scanout(sh.priv, out);
+}
+
+static int shim_quiesce(void *priv)
+{
+    int r = sh.active ? sh.active->ops->quiesce(sh.priv) : 0;
+
+    if (r == 0) {
+        sh.quiesced = true;
+    }
+    return r;
+}
+
+static void shim_resume(void *priv)
+{
+    sh.quiesced = false;
+    if (sh.active) {
+        sh.active->ops->resume(sh.priv);
+    }
+}
+
+static void shim_dma_register(void *priv, const qdp_dma_region *region)
+{
+    if (sh.nregions == sh.cap) {
+        size_t cap = sh.cap ? sh.cap * 2 : 16;
+        const qdp_dma_region **n = realloc(sh.regions, cap * sizeof(*n));
+
+        if (!n) {
+            shim_log(0, "[ERROR] region registry: no memory; a later core would not see iova 0x%" PRIx64,
+                     region->iova);
+        } else {
+            sh.regions = n;
+            sh.cap = cap;
+        }
+    }
+    if (sh.nregions < sh.cap) {
+        sh.regions[sh.nregions++] = region;
+    }
+    if (sh.active) {
+        sh.active->ops->dma_register(sh.priv, region);
+    }
+}
+
+static void shim_dma_unregister(void *priv, const qdp_dma_region *region)
+{
+    if (sh.active) {
+        sh.active->ops->dma_unregister(sh.priv, region);
+    }
+    for (size_t i = 0; i < sh.nregions; i++) {
+        if (sh.regions[i] == region) {
+            memmove(&sh.regions[i], &sh.regions[i + 1], (sh.nregions - i - 1) * sizeof(sh.regions[0]));
+            sh.nregions--;
+            break;
+        }
+    }
+}
+
+static bool shim_get_cursor(void *priv, qdp_cursor *out)
+{
+    if (!sh.active) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return sh.active->ops->get_cursor(sh.priv, out);
+}
+
+static int shim_ui_info(void *priv, const qdp_ui_info *info)
+{
+    if (!sh.active) {
+        return -ENODEV;
+    }
+    return sh.active->ops->ui_info ? sh.active->ops->ui_info(sh.priv, info) : -ENOTSUP;
+}
+
+static const char *shim_abi_tag(void *priv)
+{
+    return sh.envelope;
+}
+
+static int shim_swap(void *priv, const char *arg)
+{
+    if (!sh.active) {
+        return -ENODEV;
+    }
+    return sh.active->ops->swap ? sh.active->ops->swap(sh.priv, arg) : -ENOTSUP;
+}
+
+static int shim_reload(void *priv, const char *path, uint32_t flags)
+{
+    sh.core_error_pending = false;
+    if (path && !strncmp(path, "core:", 5)) {
+        return shim_core_reload(path + 5, flags);
+    }
+    if (!sh.active) {
+        return -ENODEV;
+    }
+    return sh.active->ops->reload_backend ? sh.active->ops->reload_backend(sh.priv, path, flags) : -ENOTSUP;
+}
+
+/* The core's report, then the shim's fields.  qdev-host reads the reason of a refused reload from the report's
+ * trailing last_reload_error='...' (it takes everything up to the LAST quote), so after a failed core reload that
+ * field carries the shim's reason, and the shim's own fields carry no quote. */
+static const char *shim_backend_report(void *priv, char *buf, size_t len)
+{
+    char core[4096] = "";
+    const char *cr = NULL;
+
+    if (!buf || !len) {
+        return NULL;
+    }
+    if (sh.active && sh.active->ops->backend_report) {
+        cr = sh.active->ops->backend_report(sh.priv, core, sizeof(core));
+    }
+    if (!cr) {
+        snprintf(core, sizeof(core), "envelope=%s state_handover=0 device=%s last_reload_error=''", sh.envelope,
+                 sh.active ? "up" : "down");
+    }
+    if (sh.core_error_pending) {
+        char *e = strstr(core, "last_reload_error='");
+        size_t l;
+
+        if (e) {
+            *e = '\0';
+        }
+        l = strlen(core);
+        snprintf(core + l, sizeof(core) - l, "%slast_reload_error='", (l && core[l - 1] != ' ') ? " " : "");
+        l = strlen(core);
+        for (const char *p = sh.last_core_error; *p && l + 2 < sizeof(core); p++) {
+            core[l++] = *p == '\'' ? '"' : *p;
+        }
+        core[l] = '\0';
+        snprintf(core + l, sizeof(core) - l, "'");
+    }
+    snprintf(buf, len, "%s core=%s core_build=%s core_abi=%u.%u core_reloads=%" PRIu64 " core_resident=%" PRIu64, core,
+             sh.active ? sh.active->path : "(down)",
+             sh.active && sh.active->ops->build_id ? sh.active->ops->build_id : "?",
+             sh.active ? sh.active->ops->abi_major : 0, sh.active ? sh.active->ops->abi_minor : 0, sh.reloads,
+             sh.resident);
+    return buf;
+}
+
+/* "reload SPEC [--reset] [--allow-unflushed] [--allow-guest-gpu-loss]" through the control passthrough: the same
+ * gates qdev-host's reload verb applies, from the bracket the host reports in flags. */
+static void shim_control_reload(char *args, uint32_t flags, const qdp_control_reply *reply)
+{
+    bool reset = false, allow_unflushed = false, allow_loss = false, bad = false;
+    char *spec = NULL, *save = NULL, text[1024];
+    int r;
+
+    for (char *t = strtok_r(args, " \t", &save); t; t = strtok_r(NULL, " \t", &save)) {
+        if (!strcmp(t, "--reset")) {
+            reset = true;
+        } else if (!strcmp(t, "--allow-unflushed")) {
+            allow_unflushed = true;
+        } else if (!strcmp(t, "--allow-guest-gpu-loss")) {
+            allow_loss = true;
+        } else if (t[0] == '-' || spec) {
+            bad = true;
+        } else {
+            spec = t;
+        }
+    }
+    if (bad || !spec) {
+        reply->fn(reply->host, -EINVAL, "usage: reload core:PATH[,OPTS]|LIBMLAPI [--reset] [--allow-unflushed] "
+                  "[--allow-guest-gpu-loss]");
+        return;
+    }
+    if (!(flags & QDP_CONTROL_QUIESCED)) {
+        reply->fn(reply->host, -EBUSY, "reload needs the host's quiesce bracket: core --quiesced --vm-stopped reload ...");
+        return;
+    }
+    if ((flags & QDP_CONTROL_ATTACHED) && !(flags & QDP_CONTROL_VM_STOPPED)) {
+        reply->fn(reply->host, -EBUSY, "reload under an attached guest needs its vCPUs stopped: core --vm-stopped "
+                  "(or --vm-paused) --quiesced reload ...");
+        return;
+    }
+    if ((flags & QDP_CONTROL_ATTACHED) && !reset) {
+        char rep[4096];
+        bool handover, flush;
+
+        shim_backend_report(NULL, rep, sizeof(rep));
+        handover = strstr(rep, " state_handover=1 ") != NULL;
+        flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
+        if (!handover && !allow_loss) {
+            reply->fn(reply->host, -EPERM, "reload refused: the guest is attached and the backend cannot hand its state "
+                      "over (RELOAD-LIVE-REINIT); add --allow-guest-gpu-loss to override");
+            return;
+        }
+        if (handover && !flush && !allow_unflushed && !allow_loss) {
+            reply->fn(reply->host, -EPERM, "reload refused: the backend hand-over does not flush GPU-written resources; "
+                      "add --allow-unflushed to accept that");
+            return;
+        }
+    }
+    r = shim_reload(NULL, spec, reset ? QDP_RELOAD_RESET : 0);
+    if (r == 0) {
+        snprintf(text, sizeof(text), "reloaded %s%s", spec, reset ? " (reset)" : "");
+        reply->fn(reply->host, 0, text);
+    } else {
+        snprintf(text, sizeof(text), "reload: %s (%s)", strerror(-r),
+                 sh.core_error_pending ? sh.last_core_error : "see the backend report");
+        reply->fn(reply->host, r, text);
+    }
+}
+
+static int shim_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
+{
+    char text[3072];
+
+    if (!line || !reply || !reply->fn) {
+        return -EINVAL;
+    }
+    if (!strcmp(line, "status")) {
+        snprintf(text, sizeof(text),
+                 "core=%s core_build=%s core_abi=%u.%u core_reloads=%" PRIu64 " core_loads=%" PRIu64
+                 " core_resident=%" PRIu64 " envelope=%s regions=%zu quiesced=%d record_len=%zu record_crc=%08x"
+                 " record_tags=%s last_core_error='%s'",
+                 sh.active ? sh.active->path : "(down)",
+                 sh.active && sh.active->ops->build_id ? sh.active->ops->build_id : "?",
+                 sh.active ? sh.active->ops->abi_major : 0, sh.active ? sh.active->ops->abi_minor : 0, sh.reloads,
+                 sh.loads, sh.resident, sh.envelope, sh.nregions, sh.quiesced, sh.rec_len, sh.rec_crc,
+                 sh.rec_tags[0] ? sh.rec_tags : "-", sh.last_core_error);
+        reply->fn(reply->host, 0, text);
+        return 0;
+    }
+    if (!strcmp(line, "abi")) {
+        snprintf(text, sizeof(text), "shim_abi=%u.%u shim=%s core_abi=%u.%u envelope=%s qdp_abi=%u", UVG_SHIM_ABI_MAJOR,
+                 UVG_SHIM_ABI_MINOR, SHIM_VERSION, sh.active ? sh.active->ops->abi_major : 0,
+                 sh.active ? sh.active->ops->abi_minor : 0, sh.envelope, QDP_ABI_VERSION);
+        reply->fn(reply->host, 0, text);
+        return 0;
+    }
+    if (!strncmp(line, "reload", 6) && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+        char *args = strdup(line + 6);
+
+        shim_control_reload(args, flags, reply);
+        free(args);
+        return 0;
+    }
+    if (sh.active && sh.active->ops->control) {
+        return sh.active->ops->control(sh.priv, line, flags, reply);
+    }
+    snprintf(text, sizeof(text), "no core command '%.200s' (%s)", line, sh.active ? "the core has no control" :
+             "the device is down");
+    reply->fn(reply->host, -ENOTSUP, text);
+    return 0;
+}
+
+static const qdp_device_ops shim_ops = {
+    .abi_version = QDP_ABI_VERSION,
+    .name = SHIM_NAME,
+    .version = SHIM_VERSION,
+    .setup = shim_setup,
+    .teardown = shim_teardown,
+    .reset = shim_reset,
+    .get_scanout = shim_get_scanout,
+    .flags = QDP_F_PLUGIN_DAMAGE,
+    .quiesce = shim_quiesce,
+    .resume = shim_resume,
+    .dma_register = shim_dma_register,
+    .dma_unregister = shim_dma_unregister,
+    .get_cursor = shim_get_cursor,
+    .ui_info = shim_ui_info,
+    .abi_tag = shim_abi_tag,
+    .swap = shim_swap,
+    .reload = shim_reload,
+    .backend_report = shim_backend_report,
+    .control = shim_control,
+};
+
+__attribute__((visibility("default")))
+const qdp_device_ops *qdp_plugin_v1(void)
+{
+    return &shim_ops;
+}
