@@ -1074,15 +1074,23 @@ static void test_real_core_outgoing(void)
         check(starts(ctl(&h, "reload %s --vm-paused", lib), "ok reloaded ") && log_has(&h, "RELOAD #2 OK") &&
               bar0(0) == 0xD0B1E000u, "S6.16e and a libmlapi reload in that core: %s", reply);
     }
-    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "core_reloads=5") && strstr(reply, " state_handover=1 "),
+    /* --reset: no hand-over; the successor starts the guest protocol fresh (handshake bump) */
+    check(starts(ctl(&h, "reload core:%s --reset --vm-paused", real_core), "err reload refused"),
+          "S6.16f a --reset core reload under an attached guest needs --allow-guest-gpu-loss: %.120s", reply);
+    check(starts(ctl(&h, "reload core:%s --reset --allow-guest-gpu-loss --vm-paused", real_core),
+                 "ok reloaded core:") && strstr(reply, "(reset)"), "S6.16g core reload --reset: %s", reply);
+    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, " handshake_gen=1 ") && bar0(0) == 0xD0B1E000u &&
+          log_has(&h, "export flags") == false && log_has(&h, "device exported: ") && log_has(&h, "not suspended (--reset)"),
+          "S6.16h the reset successor re-created the Session (handshake_gen=1) and serves: %.160s", reply);
+    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "core_reloads=6") && strstr(reply, " state_handover=1 "),
           "S6.17 backend report: %.300s", reply);
-    check(log_count(&h, "double: libmlapi built DOUBLE marker=mlapi-double session=1") == 7 && !log_has(&h, "marker=mlapi-double session=2"),
-          "S6.17b every core and libmlapi reload ran its Session on a fresh libmlapi copy (7 copies, 1 Session each)");
-    check(log_count(&h, "retired and unloaded") == 4 && log_count(&h, "retired with residue") == 1,
-          "S6.17c the boot core (Session on the pinned boot libmlapi) stays mapped; the 4 reloaded cores were unloaded");
+    check(log_count(&h, "double: libmlapi built DOUBLE marker=mlapi-double session=1") == 8 && !log_has(&h, "marker=mlapi-double session=2"),
+          "S6.17b every core and libmlapi reload ran its Session on a fresh libmlapi copy (8 copies, 1 Session each)");
+    check(log_count(&h, "retired and unloaded") == 5 && log_count(&h, "retired with residue") == 1,
+          "S6.17c the boot core (Session on the pinned boot libmlapi) stays mapped; the 5 reloaded cores were unloaded");
     check(threads_named(h.pid, "agfx-main") == 1 && threads_named(h.pid, "agfx-render") == 2 &&
           threads_named(h.pid, "agfx-present") == 1 && threads_named(h.pid, "agfx-log") == 1,
-          "S6.18 one set of device threads after 5 core and 2 libmlapi reloads (old cores' threads joined)");
+          "S6.18 one set of device threads after 6 core and 2 libmlapi reloads (old cores' threads joined)");
     check(log_count(&h, "[ERROR]") == 0, "S6.19 0 [ERROR] lines in the host log (%d)", log_count(&h, "[ERROR]"));
     client_close();
     usleep(300 * 1000);
