@@ -1,0 +1,12 @@
+PASS pinned UQTL oracle accepts zero-family row rc=1
+PASS pinned UQTL oracle refuses reserved flag rc=-1
+PASS zero-row rc=0
+PASS zero-only rc=2
+PASS gen-max rc=0
+PASS gen-over rc=2
+PASS gen-zero rc=2
+PASS gen-invalid rc=2
+PASS gen-duplicate-bad rc=2
+PASS gen-duplicate-valid rc=2
+PASS reserved-flag rc=2
+RESULT 11 passed, 0 failed
