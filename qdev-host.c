@@ -730,9 +730,13 @@ typedef struct {
     uint32_t flags;
     int fd;
     bool was_running, stopped, cont_ok;
+    bool stop_lost;                  /* stop sent, its reply lost, the guest then found paused on the same monitor */
+    bool stop_unknown, cont_unknown; /* sent, reply lost, and the guest's state could not be established */
+    pid_t mon_pid;                   /* the monitor's identity at the first connect (SO_PEERCRED), 0: unknown */
     int r;
     char err[256];
     double t0, t_stopped, t_reloaded;
+    char *refusal;                   /* a reload refused after a stop that was applied: answered after the cont */
     core_req_t *core;                /* a "core --vm-stopped" request instead of a reload (qdp v5 control) */
 } reload_job_t;
 static reload_job_t *reload_job;
@@ -750,56 +754,197 @@ struct core_req {
 
 static void reload_job_forget_ctl(ctl_t *c) { if (reload_job && reload_job->c == c) reload_job->c = NULL; }
 
+/* The outcome of one QMP command (UD1-W6 r4, ruling 20261203T131554Z item 2): only a reply or a send that put nothing
+ * on the wire is definite; a command that was sent and whose reply never came may have taken effect. */
+enum vmqmp_rc {
+    VMQMP_OK,          /* "return" */
+    VMQMP_REFUSED,     /* "error": the monitor did not apply it */
+    VMQMP_NOT_SENT,    /* nothing of it reached the monitor */
+    VMQMP_LOST,        /* sent (or partly sent), no reply: applied or not, unknown */
+};
+
 /* one QMP command: send, then read lines until its "return" or "error" (greeting/events skipped) */
-static bool vmqmp_cmd(reload_job_t *j, const char *cmd, char *reply, size_t max)
+static enum vmqmp_rc vmqmp_cmd(reload_job_t *j, const char *cmd, char *reply, size_t max)
 {
-    if (cmd && send(j->fd, cmd, strlen(cmd), MSG_NOSIGNAL) != (ssize_t)strlen(cmd)) {
-        snprintf(j->err, sizeof(j->err), "QMP send: %s", strerror(errno));
-        return false;
+    if (cmd) {
+        ssize_t w = send(j->fd, cmd, strlen(cmd), MSG_NOSIGNAL);
+        if (w != (ssize_t)strlen(cmd)) {
+            snprintf(j->err, sizeof(j->err), "QMP send %.*s: %s", (int)MIN(strcspn(cmd, "\n"), 40), cmd,
+                     w < 0 ? strerror(errno) : "short write");
+            return w <= 0 ? VMQMP_NOT_SENT : VMQMP_LOST;
+        }
     }
     size_t n = 0;
     for (;;) {
         char ch;
         ssize_t r = read(j->fd, &ch, 1);
         if (r <= 0) {
-            snprintf(j->err, sizeof(j->err), "QMP %s: %s", cmd ? cmd : "greeting",
+            const char *what = cmd ? cmd : "greeting";
+            snprintf(j->err, sizeof(j->err), "QMP %.*s: %s", (int)MIN(strcspn(what, "\n"), 40), what,
                      r < 0 ? strerror(errno) : "monitor closed the connection");
-            return false;
+            return cmd ? VMQMP_LOST : VMQMP_NOT_SENT;
         }
         if (ch != '\n') { if (n + 1 < max) reply[n++] = ch; continue; }
         reply[n] = 0; n = 0;
-        if (!cmd) { if (strstr(reply, "\"QMP\"")) return true; continue; }
+        if (!cmd) { if (strstr(reply, "\"QMP\"")) return VMQMP_OK; continue; }
         if (strstr(reply, "\"event\"")) continue;
-        if (strstr(reply, "\"error\"")) { snprintf(j->err, sizeof(j->err), "QMP %.40s: %.180s", cmd, reply); return false; }
-        if (strstr(reply, "\"return\"")) return true;
+        if (strstr(reply, "\"error\"")) {
+            snprintf(j->err, sizeof(j->err), "QMP %.*s: %.180s", (int)MIN(strcspn(cmd, "\n"), 40), cmd, reply);
+            return VMQMP_REFUSED;
+        }
+        if (strstr(reply, "\"return\"")) return VMQMP_OK;
     }
+}
+
+/* The monitor's socket path, whole: a path sun_path cannot hold is refused, never truncated (a truncated path names
+ * another endpoint).  NULL with the reason in j->err. */
+static const char *vmqmp_path(reload_job_t *j, struct sockaddr_un *a)
+{
+    const char *path = g_str_has_prefix(opt.vm_qmp, "unix:") ? opt.vm_qmp + 5 : opt.vm_qmp;
+    size_t len = strlen(path);
+
+    if (!len || len >= sizeof(a->sun_path)) {
+        snprintf(j->err, sizeof(j->err), "QMP monitor path '%.120s%s' is %s (a unix socket path holds at most %zu "
+                 "bytes): not connected, nothing stopped", path, len > 120 ? "..." : "", len ? "too long" : "empty",
+                 sizeof(a->sun_path) - 1);
+        return NULL;
+    }
+    memset(a, 0, sizeof(*a));
+    a->sun_family = AF_UNIX;
+    memcpy(a->sun_path, path, len + 1);
+    return path;
+}
+
+/* connect (30 s timeouts), greeting, qmp_capabilities; the monitor's peer pid in *pid (0 when unknown).  fd or -1. */
+static int vmqmp_open(reload_job_t *j, pid_t *pid)
+{
+    struct sockaddr_un a;
+    struct timeval tv = { .tv_sec = 30 };          /* vCPUs leave KVM_RUN within ms; a stuck monitor fails the reload */
+    struct ucred cr;
+    socklen_t crl = sizeof(cr);
+    char line[4096];
+    const char *path = vmqmp_path(j, &a);
+    int fd;
+
+    *pid = 0;
+    if (!path) return -1;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        snprintf(j->err, sizeof(j->err), "QMP %s: %s", path, strerror(errno));
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &crl) == 0 && crl == sizeof(cr)) *pid = cr.pid;
+    int old = j->fd;
+    j->fd = fd;
+    if (vmqmp_cmd(j, NULL, line, sizeof(line)) != VMQMP_OK ||
+        vmqmp_cmd(j, "{\"execute\":\"qmp_capabilities\"}\n", line, sizeof(line)) != VMQMP_OK) {
+        j->fd = old;
+        close(fd);
+        return -1;
+    }
+    j->fd = old;
+    return fd;
+}
+
+/* query-status on j->fd: 1 running, 0 not running, -1 no answer */
+static int vmqmp_running(reload_job_t *j)
+{
+    char line[4096];
+    if (vmqmp_cmd(j, "{\"execute\":\"query-status\"}\n", line, sizeof(line)) != VMQMP_OK) return -1;
+    return (strstr(line, "\"running\": true") || strstr(line, "\"running\":true")) ? 1 : 0;
+}
+
+/* A command sent without a reply: reconcile on the ORIGINAL monitor (same path, same peer pid as the first connect):
+ * 1 the guest runs, 0 it does not, -1 unknown (j->err says why).  On 0/1 j->fd is the new connection. */
+static int vmqmp_reconcile(reload_job_t *j, const char *what)
+{
+    char lost[256];
+    pid_t pid;
+    int fd, st;
+
+    snprintf(lost, sizeof(lost), "%s", j->err);
+    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
+    if (!j->mon_pid) {
+        snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.120s); the monitor's identity was not known at connect: "
+                 "the guest's state cannot be reconciled", what, lost);
+        return -1;
+    }
+    fd = vmqmp_open(j, &pid);
+    if (fd < 0) {
+        char e[256];
+        snprintf(e, sizeof(e), "%s", j->err);
+        snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.60s); reconnect to the monitor failed (%.100s)", what,
+                 lost, e);
+        return -1;
+    }
+    if (pid != j->mon_pid) {
+        close(fd);
+        snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.120s); the monitor now answering is another process (pid %d, "
+                 "was %d)", what, lost, (int)pid, (int)j->mon_pid);
+        return -1;
+    }
+    j->fd = fd;
+    st = vmqmp_running(j);
+    if (st < 0) {
+        char e[256];
+        snprintf(e, sizeof(e), "%s", j->err);
+        snprintf(j->err, sizeof(j->err), "%.24s reply lost (%.60s); query-status on the same monitor failed (%.100s)",
+                 what, lost, e);
+        close(j->fd);
+        j->fd = -1;
+        return -1;
+    }
+    snprintf(j->err, sizeof(j->err), "%.200s", lost);
+    return st;
 }
 
 static gboolean reload_job_done(gpointer data);
 static gboolean reload_job_stopped(gpointer data);
 
+/* Stop outcomes (item 2): not connected / no status / stop refused or not sent = a definite refusal, the guest runs;
+ * stop answered = stopped; stop sent without a reply = reconciled on the same monitor: paused -> stopped (stop_lost:
+ * the command is still refused, the continuation runs cont), running -> a definite refusal, unknown -> stop_unknown. */
 static void *reload_job_stop_thread(void *data)
 {
     reload_job_t *j = data;
     char line[4096];
-    const char *path = g_str_has_prefix(opt.vm_qmp, "unix:") ? opt.vm_qmp + 5 : opt.vm_qmp;
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    struct timeval tv = { .tv_sec = 30 };          /* vCPUs leave KVM_RUN within ms; a stuck monitor fails the reload */
+    int st;
 
-    g_strlcpy(a.sun_path, path, sizeof(a.sun_path));
-    j->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (j->fd < 0 || connect(j->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        snprintf(j->err, sizeof(j->err), "QMP %s: %s", path, strerror(errno));
-    } else {
-        setsockopt(j->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (vmqmp_cmd(j, NULL, line, sizeof(line)) &&
-            vmqmp_cmd(j, "{\"execute\":\"qmp_capabilities\"}\n", line, sizeof(line)) &&
-            vmqmp_cmd(j, "{\"execute\":\"query-status\"}\n", line, sizeof(line))) {
-            j->was_running = strstr(line, "\"running\": true") || strstr(line, "\"running\":true");
-            if (!j->was_running || vmqmp_cmd(j, "{\"execute\":\"stop\"}\n", line, sizeof(line))) {
-                j->stopped = j->was_running;
+    j->fd = vmqmp_open(j, &j->mon_pid);
+    if (j->fd >= 0 && (st = vmqmp_running(j)) >= 0) {
+        j->was_running = st == 1;
+        if (!j->was_running) {
+            j->err[0] = 0;
+        } else {
+            switch (vmqmp_cmd(j, "{\"execute\":\"stop\"}\n", line, sizeof(line))) {
+            case VMQMP_OK:
+                j->stopped = true;
                 j->err[0] = 0;
+                break;
+            case VMQMP_REFUSED:
+            case VMQMP_NOT_SENT:
+                break;                   /* definite: the guest was not stopped */
+            case VMQMP_LOST:
+                st = vmqmp_reconcile(j, "QMP stop");
+                if (st == 0) {
+                    j->stopped = true;   /* our stop was applied: the continuation must continue the guest */
+                    j->stop_lost = true;
+                    char e[256];
+                    snprintf(e, sizeof(e), "%s", j->err);
+                    snprintf(j->err, sizeof(j->err), "the QMP stop reply was lost (%.100s) and the guest was then found "
+                             "stopped on the same monitor (pid %d)", e, (int)j->mon_pid);
+                } else if (st == 1) {
+                    char e[256];
+                    snprintf(e, sizeof(e), "%s", j->err);
+                    snprintf(j->err, sizeof(j->err), "the QMP stop reply was lost (%.100s) and the guest still runs on "
+                             "the same monitor (pid %d): not stopped", e, (int)j->mon_pid);
+                } else {
+                    j->stop_unknown = true;
+                }
+                break;
             }
         }
     }
@@ -807,11 +952,38 @@ static void *reload_job_stop_thread(void *data)
     return NULL;
 }
 
+/* Cont outcomes: answered = continued; refused = definite failure (paused); not sent = reconciled and, when the guest
+ * is still paused, sent once more on the reconciled connection; sent without a reply = reconciled: running ->
+ * continued, paused -> a definite failure, unknown -> cont_unknown. */
 static void *reload_job_cont_thread(void *data)
 {
     reload_job_t *j = data;
     char line[4096];
-    j->cont_ok = vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", line, sizeof(line));
+    enum vmqmp_rc rc = j->fd >= 0 ? vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", line, sizeof(line)) : VMQMP_NOT_SENT;
+    int st;
+
+    if (rc == VMQMP_NOT_SENT) {
+        if (j->fd < 0) snprintf(j->err, sizeof(j->err), "no monitor connection for cont");
+        st = vmqmp_reconcile(j, "QMP cont (not sent)");
+        if (st == 0) rc = vmqmp_cmd(j, "{\"execute\":\"cont\"}\n", line, sizeof(line));
+        else if (st == 1) rc = VMQMP_OK;
+    }
+    if (rc == VMQMP_LOST) {
+        st = vmqmp_reconcile(j, "QMP cont");
+        if (st == 1) {
+            LOG("%s %s: the QMP cont reply was lost (%s); the guest runs on the same monitor (pid %d)",
+                j->core ? "core" : "reload", j->path, j->err, (int)j->mon_pid);
+            rc = VMQMP_OK;
+        } else if (st == 0) {
+            char e[256];
+            snprintf(e, sizeof(e), "%s", j->err);
+            snprintf(j->err, sizeof(j->err), "the QMP cont reply was lost (%.100s) and the guest is still paused on the "
+                     "same monitor", e);
+        } else {
+            j->cont_unknown = true;
+        }
+    }
+    j->cont_ok = rc == VMQMP_OK;
     g_idle_add(reload_job_done, j);
     return NULL;
 }
@@ -868,13 +1040,18 @@ static gboolean reload_job_stopped(gpointer data)
     reload_job_t *j = data;
     j->t_stopped = now_s();
     if (j->err[0]) {
-        if (j->core) {
-            LOG("core %s refused: the guest's vCPUs could not be stopped (%s); nothing sent to the plugin", j->path, j->err);
-            core_req_set(j->core, -EBUSY, "core refused: the guest's vCPUs could not be stopped over QMP: %s", j->err);
-        } else {
-            LOG("reload %s refused: the guest's vCPUs could not be stopped (%s); nothing reloaded", j->path, j->err);
-            if (j->c) ctl_reply(j->c, "err reload refused: the guest's vCPUs could not be stopped over QMP: %s", j->err);
-        }
+        const char *what = j->core ? "core" : "reload";
+        const char *nothing = j->core ? "nothing sent to the plugin" : "nothing reloaded";
+        /* the refusal text; a stop that was applied is answered once the continuation has run (reload_job_done) */
+        g_autofree char *text = j->stop_lost ?
+            g_strdup_printf("%s refused: %s; %s", what, j->err, nothing) :
+            j->stop_unknown ?
+            g_strdup_printf("%s refused: QMP stop outcome unknown, the guest may be paused: %s; %s", what, j->err, nothing) :
+            g_strdup_printf("%s refused: the guest's vCPUs could not be stopped over QMP: %s", what, j->err);
+        LOG("%s %s refused before the plugin: %s", what, j->path, text);
+        if (j->core) core_req_set(j->core, j->stop_unknown ? -EIO : -EBUSY, "%s", text);
+        else if (j->c && !j->stopped) ctl_reply(j->c, "err %s", text);
+        else if (j->c) { g_free(j->refusal); j->refusal = g_steal_pointer(&text); }
         j->r = 2;
         return reload_job_continue(j);
     }
@@ -894,37 +1071,49 @@ static void core_req_answer(core_req_t *q);
 static gboolean reload_job_done(gpointer data)
 {
     reload_job_t *j = data;
+    /* the continuation's outcome, for a guest this job stopped */
+    g_autofree char *cont = NULL;
+    if (j->stopped && !j->cont_ok)
+        cont = j->cont_unknown ?
+            g_strdup_printf("QMP cont outcome unknown, the guest may still be paused (%s)", j->err) :
+            g_strdup_printf("the guest's vCPUs could not be continued over QMP (%s): VM left paused", j->err);
+    if (j->stopped) {
+        if (cont) LOG("%s %s: QMP cont FAILED: %s", j->core ? "core" : "reload", j->path, cont);
+        else LOG("%s %s: guest vCPUs continued after %.0f ms stopped", j->core ? "core" : "reload", j->path,
+                 (now_s() - j->t_stopped) * 1e3);
+    }
+    /* the job's ownership of the guest's QMP stop ends here, BEFORE the client's queued lines run (ctl_resume /
+     * core_req_answer): a bracketed line behind a completed job must not see it as busy */
+    if (reload_job == j) reload_job = NULL;
+    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
     if (j->core) {
         core_req_t *q = j->core;
-        if (j->stopped && !j->cont_ok) {
-            LOG("core %s: QMP cont FAILED (%s): the guest stays paused", j->path, j->err[0] ? j->err : "?");
-            if (j->r != 2)
-                core_req_set(q, -EIO, "core: %s, but the guest's vCPUs could not be continued over QMP (%s): VM left paused",
-                             q->status == 0 ? "command done" : "command failed", j->err);
-        } else if (j->stopped) {
-            LOG("core %s: guest vCPUs continued after %.0f ms stopped", j->path, (now_s() - j->t_stopped) * 1e3);
+        if (j->r == 2 && j->stopped) {
+            /* refused after a stop that was applied (its reply lost): the refusal names the continuation */
+            g_autofree char *t = g_strdup_printf("%s; %s", q->text ? q->text : "core refused",
+                                                 cont ? cont : "the guest's vCPUs were continued");
+            core_req_set(q, cont ? -EIO : q->status, "%s", t);
+        } else if (cont && j->r != 2) {
+            core_req_set(q, -EIO, "core: %s, but %s", q->status == 0 ? "command done" : "command failed", cont);
         }
         q->job = NULL;
-        if (j->fd >= 0) close(j->fd);
-        reload_job = NULL;
-        g_free(j->path); g_free(j);
+        g_free(j->refusal); g_free(j->path); g_free(j);
         core_req_answer(q);
         return G_SOURCE_REMOVE;
     }
-    if (j->stopped && !j->cont_ok) {
-        LOG("reload %s: QMP cont FAILED (%s): the guest stays paused", j->path, j->err[0] ? j->err : "?");
-        if (j->c && j->r != 2) ctl_reply(j->c, "err reload: %s, but the guest's vCPUs could not be continued over QMP (%s): VM left paused",
-                                         j->r == 0 ? "backend reloaded" : "backend reload failed", j->err);
-    } else if (j->r != 2) {
+    if (j->r == 2) {
+        if (j->c && j->refusal)
+            ctl_reply(j->c, "err %s; %s", j->refusal, cont ? cont : "the guest's vCPUs were continued");
+    } else if (cont) {
+        if (j->c) ctl_reply(j->c, "err reload: %s, but %s", j->r == 0 ? "backend reloaded" : "backend reload failed", cont);
+    } else {
         g_autofree char *note = g_strdup_printf(" (vCPUs %s %.0f ms)", j->was_running ? "stopped" : "already stopped",
                                                 (now_s() - j->t_stopped) * 1e3);
-        if (j->stopped) LOG("reload %s: guest vCPUs continued after %.0f ms stopped", j->path, (now_s() - j->t_stopped) * 1e3);
         reload_reply(j->c, j->r, j->path, j->flags, note);
     }
-    if (j->fd >= 0) close(j->fd);
-    if (j->c) { j->c->busy = false; ctl_resume(j->c); }
-    reload_job = NULL;
-    g_free(j->path); g_free(j);
+    ctl_t *c = j->c;
+    g_free(j->refusal); g_free(j->path); g_free(j);
+    if (c) { c->busy = false; ctl_resume(c); }
     return G_SOURCE_REMOVE;
 }
 
