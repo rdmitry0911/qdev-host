@@ -22,12 +22,20 @@ live `--gl-only` mode and `--gl-rollback`; the install-gpu-bundle.sh double mode
 fixed versioned-layout interface (install/activate/prune/verify, UNIQVGPU_GL_TRUST,
 GPU_BUNDLE_OK/ACTIVE/PREVIOUS lines, rollback retired).
 
+UD1-GLL r2 (QMAC ruling 20261203T114909Z items 1-6): the packager reads the host trust file
+with the companion writer's grammar (bin/uniq-vgpu-gl-trust, run here for real with the ipsw
+double) and qualifies the shipped identity from the final tar; --gl-only stages the package
+and reads the guest's LIVE trust (ioreg double: UniqVGPUTrustedGLBundles rows) at the
+activation boundary; one locked, journaled transition with a link-observing terminal is shared
+by --gl-only and --gl-rollback; --gl-rollback --dry-run changes nothing. The control for the
+qualified identity is the reviewed thin GL tar with the REAL ipsw (UNIQVGPU_GL_TAR, IPSW).
+
 Overrides (fail-before runs): UNIQVGPU_BIN_DIR = the bin/ under test;
 UNIQVGPU_FIXTURE_MKBUNDLE = the mkbundle that builds the guest-install fixtures
 (default: the one under test). UNIQVGPU_REF_BIN_DIR = an older bin/ whose mkbundle
 output for a no-gl bundle must be byte-identical (no-gl path unchanged).
 """
-import hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile, textwrap
+import hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile, textwrap, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.environ.get("UNIQVGPU_BIN_DIR") or os.path.abspath(os.path.join(HERE, "..", "..", "bin"))
@@ -35,6 +43,11 @@ MKBUNDLE = os.path.join(BIN_DIR, "uniq-vgpu-mkbundle")
 INSTALL = os.path.join(BIN_DIR, "uniq-vgpu-guest-install")
 FIX_MKBUNDLE = os.environ.get("UNIQVGPU_FIXTURE_MKBUNDLE") or MKBUNDLE
 REF_BIN = os.environ.get("UNIQVGPU_REF_BIN_DIR")
+WRITER = os.path.join(BIN_DIR, "uniq-vgpu-gl-trust")
+REAL_GL_TAR = os.environ.get("UNIQVGPU_GL_TAR") or \
+    "/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/hzbp-fwdcap-20261127/bundle/UniqVGPUGL.bundle.tar"
+REAL_IPSW = os.environ.get("UNIQVGPU_REAL_IPSW") or shutil.which("ipsw") or "/home/dima/bin/ipsw"
+PIN = "8f1864f5bba88c957318c72577d36013c8aadfb2"   # apple-virgl gpugate_allow.h floor pin of the reviewed tar
 
 PASS = FAIL = 0
 KUUID = "429FA8C4-7FDA-3357-9681-A276EFA2B2C6"
@@ -105,7 +118,12 @@ def make_kext(d, binary=None):
     return k, tarp, sha_file(os.path.join(k, "Contents", "MacOS", "UniqVGPU"))
 
 
-GL_PAYLOAD = b"\xcf\xfa\xed\xfe fake UniqVGPUGL proxy"
+def macho_gl(text):
+    """a thin x86_64 MH_BUNDLE header (the supported GL executable form) + text: the packager's Mach-O check passes"""
+    return struct.pack("<IIIIIIII", 0xfeedfacf, CPU_X86_64, 3, 8, 0, 0, 0, 0) + text
+
+
+GL_PAYLOAD = macho_gl(b" fake UniqVGPUGL proxy")
 
 
 def make_gl(d, payload=GL_PAYLOAD):
@@ -130,6 +148,9 @@ FAKE_IPSW = r"""#!/bin/sh
 [ "${FAKE_IPSW_UNSIGNED:-0}" = 1 ] && { echo "Code Signature: none"; exit 0; }
 h=$( { printf 'fake-codedirectory:'; cat "$4"; } | sha256sum | cut -d' ' -f1)
 printf 'Code Directory (%s bytes)\n\tVersion:     20400\n\tCodeLimit:   0x3e7b0\n\tCDHash:      %s (computed)\n' 1234 "$h"
+# FAKE_IPSW_TWO: a second code directory with another hash; FAKE_IPSW_RC: the digest printed, then a failing exit
+[ "${FAKE_IPSW_TWO:-0}" = 1 ] && printf 'Code Directory (99 bytes)\n\tCDHash:      %s (computed)\n' "$(printf %s "$h" | rev)"
+exit "${FAKE_IPSW_RC:-0}"
 """
 
 # DOUBLE of apple-virgl tools/guest/install-gpu-bundle.sh, UD1-GLL interface (fixed 2026-12-03):
@@ -166,9 +187,25 @@ flip() { local cur; cur=$(active)
              mkdir -p "$(dirname "$LINK")" "$(dirname "$STATE")"
              ln -s "$(vdir "$1")" "$LINK.new.$$"; mv -T "$LINK.new.$$" "$LINK"; echo "PREVIOUS=$cur" > "$STATE"
          fi
-         report "$1"; echo "GPU_BUNDLE_PREVIOUS $NAME $(previous)"; }
+         # FAKE_GL_DIE_AFTER_FLIP: the wrapper dies hard right after the flip (power loss / kill -9 model)
+         if [ "${FAKE_GL_DIE_AFTER_FLIP:-0}" = 1 ]; then
+             # the wrapper and its command-substitution subshell: the ancestors whose script argument is the wrapper
+             p=$PPID; victims=""
+             while [ "${p:-1}" -gt 1 ]; do
+                 a1=$(tr '\0' '\n' < /proc/$p/cmdline 2>/dev/null | sed -n 2p)
+                 case "$a1" in */bin/uniq-vgpu-guest-install) victims="$victims $p" ;; *) [ -n "$victims" ] && break ;; esac
+                 p=$(awk '{print $4}' /proc/$p/stat 2>/dev/null)
+             done
+             [ -n "$victims" ] && kill -9 $victims
+         fi
+         [ "${FAKE_GL_FAIL_AFTER_FLIP:-0}" = 1 ] && { echo "GPU_BUNDLE_FAIL $NAME: verify failed (double)" >&2; exit 1; }
+         report "$1"; echo "GPU_BUNDLE_PREVIOUS $NAME ${FAKE_GL_REPORT_PREVIOUS:-$(previous)}"; }
 case $MODE in
 install)
+    if [ -n "${FAKE_GL_HOLD:-}" ]; then   # overlap test: hold here (before any change) until released, at most 20 s
+        : > "$FAKE_GL_HOLD.entered"; n=0
+        while [ ! -e "$FAKE_GL_HOLD.release" ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+    fi
     [ "${FAKE_GL_FAIL:-0}" = 1 ] && { echo "sha256 mismatch (double)" >&2; exit 1; }
     cd=$(cdhash "$3"); [ -n "$cd" ] || { echo "no CDHash (double)" >&2; exit 1; }
     [ -z "${5:-}" ] || [ "$cd" = "$5" ] || { echo "CDHash $cd != $5 (double)" >&2; exit 1; }
@@ -275,11 +312,24 @@ h=$( { printf 'fake-codedirectory:'; cat "$exe"; } | sha256sum | cut -d' ' -f1);
   echo "CodeDirectory v=20400 size=1234 flags=0x2(adhoc) hashes=30+3 location=embedded"; echo "Hash type=sha256 size=32"
   echo "CandidateCDHash sha256=$c"; echo "CandidateCDHashFull sha256=$h"; echo "Hash choices=sha256"; echo "CDHash=$c"
   echo "Signature=adhoc"; echo "TeamIdentifier=not set"; } >&2
+exit "${FAKE_CODESIGN_RC:-0}"
 """,
     # ioreg -l -w0: the UniqVGPUAccelerator entry; IOGLBundleName = $FAKE_IOREG_GL (default UniqVGPUGL; empty = not
     # published this boot, as AppleVirgl.cpp:13120-13136 leaves it when the bundle dir was absent at accelerator start)
+    # UD1 CH-1 live trust on the UniqVGPU service: "UniqVGPUTrustedGLBundles" = <$FAKE_IOREG_TRUST> (24-byte rows:
+    # cdhash[20] + flags LE u32, as ioreg prints OSData) and "UniqVGPUTrustGeneration" = $FAKE_IOREG_TRUSTGEN; unset =
+    # not published (a kext without the host channel). FAKE_IOREG_HOOK runs a command (a change of the source after
+    # qualification: ioreg runs after the staging).
     "usr/sbin/ioreg": r"""#!/bin/sh
 echo "ioreg $*" >> "$FAKE_CALLS"
+[ -n "${FAKE_IOREG_HOOK:-}" ] && sh -c "$FAKE_IOREG_HOOK"
+if [ -n "${FAKE_IOREG_TRUST+x}" ]; then
+  echo '  | +-o UniqVGPU  <class UniqVGPU, id 0x100000aaa, registered, matched, active, busy 0 (0 ms), retain 20>'
+  echo '  |   {'
+  echo "  |     \"UniqVGPUTrustedGLBundles\" = <$FAKE_IOREG_TRUST>"
+  [ -n "${FAKE_IOREG_TRUSTGEN-1}" ] && echo "  |     \"UniqVGPUTrustGeneration\" = ${FAKE_IOREG_TRUSTGEN-1}"
+  echo '  |   }'
+fi
 n=${FAKE_IOREG_GL-UniqVGPUGL}
 echo '+-o Root  <class IORegistryEntry, id 0x100000100, retain 9>'
 echo '  | +-o UniqVGPUAccelerator  <class UniqVGPUAccelerator, id 0x100000abc, registered, matched, active, busy 0 (0 ms), retain 12>'
@@ -370,6 +420,8 @@ def run_install(root, args, no_python=False, extra_env=None, stub_python=False):
         path = os.path.join(root, "stubpy") + os.pathsep + path
     env.update({"UNIQVGPU_GUEST_TEST_ROOT": root, "FAKE_CALLS": calls, "PATH": path})
     env.update(extra_env or {})
+    for k in [k for k, v in env.items() if v is None]:
+        del env[k]
     p = subprocess.run(["/bin/bash", INSTALL] + args, capture_output=True, text=True, env=env)
     log = open(calls).read() if os.path.exists(calls) else ""
     return p.returncode, p.stdout + p.stderr, log
@@ -392,8 +444,9 @@ def manifest(d):
     return json.load(open(p)) if os.path.exists(p) else {}
 
 
-def edit_gl(d, **kv):
-    """set (or, with None, delete) manifest gl.<key> values; SHA256SUMS is left as built (the installer sums gl/ files only)"""
+def edit_gl(d, resum=True, **kv):
+    """set (or, with None, delete) manifest gl.<key> values; with resum the manifest's SHA256SUMS line is updated (a
+    malformed manifest that is nevertheless summed: --gl-only qualifies the manifest against SHA256SUMS, r2)"""
     mp = os.path.join(d, "uniq-vgpu-bundle.json")
     m = json.load(open(mp))
     for k, v in kv.items():
@@ -402,6 +455,11 @@ def edit_gl(d, **kv):
         else:
             m["gl"][k] = v
     json.dump(m, open(mp, "w"), indent=2)
+    sp = os.path.join(d, "SHA256SUMS")
+    if resum and os.path.exists(sp):
+        lines = open(sp).read().splitlines()
+        write(sp, "".join((sha_file(mp) + "  ./uniq-vgpu-bundle.json\n") if l.endswith("  ./uniq-vgpu-bundle.json")
+                          else l + "\n" for l in lines))
 
 
 def read_state(p):
@@ -448,8 +506,19 @@ def main():
     _, glcd = fake_cdhash(GL_PAYLOAD)                    # the shipped build N+1
     OLD_PAYLOAD = b"\xcf\xfa\xed\xfe OLD UniqVGPUGL build N"
     _, oldcd = fake_cdhash(OLD_PAYLOAD)                  # the installed build N
-    trustf = os.path.join(src, "gl-trust.txt")           # the package trust file (CH-1: lines of 40-hex cdhash) = {N, N+1}
-    write(trustf, f"# package trust file\n{oldcd.upper()}\n\n{glcd}\n{oldcd}\n")
+    # the host trust file = the companion writer's real output (bin/uniq-vgpu-gl-trust with the ipsw double): N+1 from
+    # the GL bundle, kept rows N (gl), an AVD build (avd) and a mixed row (gl,avd) -> canonical mixed-family rows
+    avdcd, mixcd = "a1" * 20, "b2" * 20
+    keepf = os.path.join(src, "trust-keep.txt")
+    write(keepf, f"{oldcd} gl\n{avdcd} avd\n{mixcd} gl,avd\n")
+    trustf = os.path.join(src, "gl-trust.txt")
+    pw = subprocess.run([sys.executable, WRITER, trustf, "--gl", gl, "--keep", keepf], capture_output=True, text=True,
+                        env=dict(os.environ, IPSW=ipsw))
+    check("companion writer bin/uniq-vgpu-gl-trust wrote the host trust file (mixed families)",
+          pw.returncode == 0 and os.path.isfile(trustf), pw.stdout + pw.stderr)
+    trust_gl_rows = sorted([oldcd, mixcd, glcd])         # its gl-family rows, in the written (sorted) row order
+    trust_bare = os.path.join(src, "gl-trust-bare.txt")  # the approved bare-GL form (r1): bare = gl, either case
+    write(trust_bare, f"# package trust file\n{oldcd.upper()}\n\n{glcd}\n{oldcd}\n")
     base = ["--name", "t", "--version", "1", "--envelope", "pvg-envelope-1"]
     GLARGS = ["--gl-bundle", gl, "--gl-sha", glsha, "--gl-installer", inst]
 
@@ -529,10 +598,15 @@ def main():
     NO_IPSW = {"IPSW": None, "PATH": os.path.join(src, "empty-path")}
     os.makedirs(NO_IPSW["PATH"])
     bt = os.path.join(tmp, "b-trust")
-    rc, out = mkb(MKBUNDLE, bt, *base, *GLARGS, "--gl-trust", trustf)
-    check("--gl-trust: trusted_cdhashes = the file's cdhashes (lower-case, file order, duplicates once; '#'/blank skipped)",
-          rc == 0 and manifest(bt).get("gl", {}).get("trusted_cdhashes") == [oldcd, glcd]
+    rc, out = mkb(MKBUNDLE, bt, *base, *GLARGS, "--gl-trust", trust_bare)
+    check("--gl-trust bare-GL form: trusted_cdhashes = the file's cdhashes (lower-case, file order, duplicates once; "
+          "'#'/blank skipped)", rc == 0 and manifest(bt).get("gl", {}).get("trusted_cdhashes") == [oldcd, glcd]
           and manifest(bt)["gl"].get("cdhash") == glcd and manifest(bt)["gl"].get("id") == glcd[:16], out)
+    rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-trust-writer"), *base, *GLARGS, "--gl-trust", trustf)
+    check("--gl-trust with the companion writer's canonical mixed-family file: trusted_cdhashes = its gl-family rows "
+          "(row order; the avd-only row left out)",
+          rc == 0 and manifest(os.path.join(tmp, "b-trust-writer")).get("gl", {}).get("trusted_cdhashes") == trust_gl_rows,
+          out)
     tr_self = os.path.join(src, "trust-without-self.txt")
     write(tr_self, oldcd + "\n")
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-trust-noself"), *base, *GLARGS, "--gl-trust", tr_self)
@@ -541,8 +615,18 @@ def main():
     tr_bad = os.path.join(src, "trust-bad.txt")
     write(tr_bad, glcd + "\n" + glcd[:39] + "\n")
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-trust-bad"), *base, *GLARGS, "--gl-trust", tr_bad)
-    check("--gl-trust line that is not 40 hex refused (file:line named), no manifest",
-          rc != 0 and "trust-bad.txt:2" in out and not manifest(os.path.join(tmp, "b-trust-bad")), out)
+    check("--gl-trust line that is not 40 hex refused (file and line named), no manifest",
+          rc != 0 and "trust-bad.txt" in out and "line 2" in out and not manifest(os.path.join(tmp, "b-trust-bad")), out)
+    tr_avd = os.path.join(src, "trust-avd-only.txt")
+    write(tr_avd, f"{glcd} avd\n{oldcd}\n")
+    rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-trust-avd"), *base, *GLARGS, "--gl-trust", tr_avd)
+    check("--gl-trust listing the shipped build only with the avd family: refused (no gl-family row), no manifest",
+          rc != 0 and glcd in out and not manifest(os.path.join(tmp, "b-trust-avd")), out)
+    tr_vt = os.path.join(src, "trust-vt.txt")
+    write(tr_vt, f"{glcd}\x0bgl\n")
+    rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-trust-vt"), *base, *GLARGS, "--gl-trust", tr_vt)
+    check("--gl-trust the Session refuses (VT is no separator): refused like the Session, no manifest",
+          rc != 0 and not manifest(os.path.join(tmp, "b-trust-vt")), out)
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-cd-same"), *base, *GLARGS, "--gl-cdhash", glcd.upper())
     check("--gl-cdhash equal to the ipsw CDHash accepted (case-insensitive), recorded lower-case",
           rc == 0 and manifest(os.path.join(tmp, "b-cd-same"))["gl"].get("cdhash") == glcd, out)
@@ -559,6 +643,7 @@ def main():
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-unsigned"), *base, *GLARGS, env=dict(MKB_ENV, FAKE_IPSW_UNSIGNED="1"))
     check("ipsw prints no CDHash (unsigned executable): refused, no manifest",
           rc != 0 and "CDHash" in out and not manifest(os.path.join(tmp, "b-unsigned")), out)
+    mkbundle_identity_r2(tmp, src, base, GLARGS, gl, glsha, glcd, inst)
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-cd-short"), *base, *GLARGS, "--gl-cdhash", glcd[:16])
     check("--gl-cdhash that is not 40 hex refused", rc != 0 and not manifest(os.path.join(tmp, "b-cd-short")), out)
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-cd-nogl"), *base, "--gl-cdhash", glcd)
@@ -907,7 +992,7 @@ def main():
     check("no perl, a dwarfdump that runs: reader dwarfdump (x86_64 line), dwarfdump only after its --version run",
           rc == 0 and "Mach-O UUID reader: dwarfdump" in out and "OK  binary uuid " + KUUID in out, out)
 
-    live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, OLD_PAYLOAD, trustf, GLARGS, fx_nogl, swap_tar)
+    live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, OLD_PAYLOAD, trustf, GLARGS, fx_nogl, swap_tar, avdcd)
 
     shutil.rmtree(tmp, ignore_errors=True)
     print()
@@ -915,7 +1000,8 @@ def main():
     return 1 if FAIL else 0
 
 
-def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payload, trustf, GLARGS, fx_nogl, swap_tar):
+def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payload, trustf, GLARGS, fx_nogl, swap_tar,
+                  avdcd):
     """UD1-GLL QI-GL-01..03 (FIX_CANDIDATE UD1-GL-LAYOUT §4.3, §5): `--gl-only` changes only the GL bundle, live, through
     the bundle's install-gpu-bundle.sh (double: the fixed versioned interface); `--gl-rollback` activates the recorded
     previous. Oracle: §4.3/§4.4 + the fixed guest-script interface; the doubles are boundary doubles, not guest evidence."""
@@ -925,6 +1011,15 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     LIVE = "var/db/uniqvgpu-kext-backups/gl-live"
     SENTINEL = "# kext rollback state written by an earlier kext install (SENTINEL)\nINSTALLED_DEST=\"/x\"\n"
     newid, oldid = glcd[:16], oldcd[:16]
+    LOCK = "var/db/uniqvgpu-kext-backups/gl-live.lock"
+    old_sha = sha(old_payload)
+
+    def blob(rows):   # UniqVGPUTrustedGLBundles OSData as ioreg prints it: cdhash[20] + flags LE u32 per row
+        return "".join(cd + struct.pack("<I", fl).hex() for cd, fl in rows)
+    # the guest's LIVE trust (the kext's host-channel rows): N+1 and N with the gl family, an AVD-only row; it differs
+    # from the manifest's package declaration on purpose (the installer must hand the live GL rows to install-gpu-bundle)
+    live_rows = [(glcd, 1), (oldcd, 3), (avdcd, 2)]
+    LIVE_ENV = {"FAKE_IOREG_TRUST": blob(live_rows), "FAKE_IOREG_TRUSTGEN": "2"}
 
     def vdir(root, vid):
         return os.path.join(root, PFW, "UniqVGPUGL.bundle" if vid == "legacy" else f"UniqVGPUGL-{vid}.bundle")
@@ -944,10 +1039,10 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
                   and os.readlink(os.path.join(root, LINK)) == vdir(root, oldid), p.stdout + p.stderr)
         write(os.path.join(root, KSTATE), SENTINEL)
 
-    def run1(root, args, **kw):   # this run's calls only
+    def run1(root, args, extra_env=None, **kw):   # this run's calls only; the live trust unless overridden
         if os.path.exists(os.path.join(root, "calls.log")):
             os.remove(os.path.join(root, "calls.log"))
-        return run_install(root, args, **kw)
+        return run_install(root, args, extra_env=dict(LIVE_ENV, **(extra_env or {})), **kw)
 
     def link_of(root):
         p = os.path.join(root, LINK)
@@ -961,7 +1056,14 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
 
     def unchanged(root, calls, before):
         return ("glinst" not in calls and link_of(root) == before and not os.path.exists(os.path.join(root, LIVE))
-                and no_kext_steps(root, calls))
+                and not os.path.lexists(os.path.join(root, LOCK)) and no_kext_steps(root, calls))
+
+    def live_files(root):   # the GL-live state + pending record + lock, byte for byte (None when absent)
+        out = {}
+        for rel in (LIVE + "/state.sh", LIVE + "/pending.sh", LOCK):
+            pth = os.path.join(root, rel)
+            out[rel] = open(pth, "rb").read() if os.path.isfile(pth) else (os.path.lexists(pth) or None)
+        return out
 
     print("[guest-install --gl-only fixtures (UD1-GLL; built with the fixture mkbundle)]")
     fx_live = os.path.join(tmp, "fx-live")
@@ -973,10 +1075,10 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     if not (r1 == 0 and r2 == 0):
         return
 
-    def lv(tag, **kv):
+    def lv(tag, resum=True, **kv):
         d = os.path.join(tmp, "fx-" + tag)
         shutil.copytree(fx_live, d, symlinks=True)
-        edit_gl(d, **kv)
+        edit_gl(d, resum=resum, **kv)
         return d
     other = "ab" * 20
     fx_nocd = lv("l-nocd", cdhash=None)
@@ -986,6 +1088,16 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     fx_badid = lv("l-badid", id=oldid)
     fx_badtar = lv("l-badtar")
     swap_tar(fx_badtar)
+    fx_mfedit = lv("l-mfedit", resum=False, trusted_cdhashes=[oldcd, glcd, "ab" * 20])   # manifest changed, sums not
+    fx_nosums = lv("l-nosums")
+    os.remove(os.path.join(fx_nosums, "SHA256SUMS"))
+    fx_corrupt = lv("l-corrupt")   # not a tar, but its SHA256SUMS entry is updated: only extraction can refuse it
+    ctar = os.path.join(fx_corrupt, "gl", "UniqVGPUGL.bundle.tar")
+    bad = b"not a tar archive " * 64
+    write(ctar, bad)
+    sp = os.path.join(fx_corrupt, "SHA256SUMS")
+    write(sp, "".join((sha(bad) + "  ./gl/UniqVGPUGL.bundle.tar\n") if l.endswith("  ./gl/UniqVGPUGL.bundle.tar\n")
+                      else l for l in open(sp)))
 
     # ------------------------------------------------------------ QI-GL-01
     print("[QI-GL-01 guest-install --gl-only: live GL update, no kext/AuxKC/reboot step, previous id recorded]")
@@ -1003,8 +1115,8 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     check("GL installer called once: install UniqVGPUGL <extracted bundle> <gl.binary_sha256> <gl.cdhash>",
           len(glc) == 1 and glc[0][1:3] == ["install", "UniqVGPUGL"] and glc[0][3].endswith("/gl/UniqVGPUGL.bundle")
           and glc[0][4:] == [glsha, glcd], glc)
-    check("UNIQVGPU_GL_TRUST = a file of the manifest gl.trusted_cdhashes",
-          [l.split()[1:] for l in lines if l.startswith("glinst-trust")] == [[oldcd, glcd]], calls)
+    check("UNIQVGPU_GL_TRUST = the guest's LIVE GL-family rows (UniqVGPUTrustedGLBundles), not the manifest declaration",
+          [l.split()[1:] for l in lines if l.startswith("glinst-trust")] == [[glcd, oldcd]], calls)
     check("IOGLBundleName read with ioreg -l -w0, CDHash with codesign -dvvv of the extracted bundle, before the install",
           "ioreg -l -w0" in lines and any(l.startswith("codesign -dvvv ") and l.endswith("/gl/UniqVGPUGL.bundle") for l in lines)
           and lines.index("ioreg -l -w0") < min([i for i, l in enumerate(lines) if l.startswith("glinst ")] or [-1]), calls)
@@ -1012,12 +1124,17 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
           link_of(root) == vdir(root, newid) and sha_file(os.path.join(vdir(root, newid), "Contents/MacOS/UniqVGPUGL")) == glsha
           and open(os.path.join(vdir(root, oldid), "Contents/MacOS/UniqVGPUGL"), "rb").read() == old_payload, out)
     st = read_state(os.path.join(root, LIVE, "state.sh"))
-    check("GL-live state: GL_LIVE_ACTIVE = gl.id, GL_LIVE_PREVIOUS = N's id (GPU_BUNDLE_PREVIOUS), UTC timestamp",
+    check("GL-live state: active = gl.id + its sha, previous = N's id + N's sha (observed before the flip), UTC timestamp",
           st.get("GL_LIVE_ACTIVE") == newid and st.get("GL_LIVE_PREVIOUS") == oldid
+          and st.get("GL_LIVE_ACTIVE_SHA") == glsha and st.get("GL_LIVE_PREVIOUS_SHA") == old_sha
           and re.fullmatch(r"\d{8}T\d{6}Z", st.get("GL_LIVE_TS", "")) is not None, st)
-    saved = os.path.join(root, LIVE, "install-gpu-bundle.sh")
-    check("the bundle's installer saved to gl-live/install-gpu-bundle.sh",
-          os.path.exists(saved) and open(saved).read() == FAKE_GL_INSTALLER)
+    saved = os.path.join(root, LIVE, st.get("GL_LIVE_INSTALLER", "-"))
+    check("the qualified installer saved content-addressed (install-gpu-bundle.<sha>.sh = its bytes), recorded in the state",
+          st.get("GL_LIVE_INSTALLER") == f"install-gpu-bundle.{sha(FAKE_GL_INSTALLER.encode())}.sh"
+          and st.get("GL_LIVE_INSTALLER_SHA") == sha(FAKE_GL_INSTALLER.encode())
+          and os.path.isfile(saved) and open(saved).read() == FAKE_GL_INSTALLER, st)
+    check("no pending record and no lock left after a completed --gl-only",
+          not os.path.exists(os.path.join(root, LIVE, "pending.sh")) and not os.path.lexists(os.path.join(root, LOCK)))
     check("output: GPU_BUNDLE_OK/ACTIVE/PREVIOUS shown; live now, new GL processes load it, running ones keep their "
           "image, no reboot",
           f"GPU_BUNDLE_OK UniqVGPUGL {glsha}" in out and f"GPU_BUNDLE_PREVIOUS UniqVGPUGL {oldid}" in out
@@ -1034,15 +1151,21 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     root = make_root(tmp, "live-post")
     seed(root)
     rc, out, calls = run1(root, [fx_live, "--gl-only"], extra_env={"FAKE_GL_ACTIVE_ID": "0123456789abcdef"})
-    check("installer reports an ACTIVE id other than gl.id -> STOP-IF rc 2, no GL-live state recorded",
-          rc == 2 and "STOP-IF:" in out and "GPU_BUNDLE_ACTIVE" in out
-          and not os.path.exists(os.path.join(root, LIVE, "state.sh")), out)
+    st = read_state(os.path.join(root, LIVE, "state.sh"))
+    check("installer reports an ACTIVE id other than gl.id while the link flipped: STOP-IF rc 2 naming the report; "
+          "the state records the link's truth (active N+1, previous N), no pending record",
+          rc == 2 and "STOP-IF:" in out and "ACTIVE '0123456789abcdef'" in out and link_of(root) == vdir(root, newid)
+          and st.get("GL_LIVE_ACTIVE") == newid and st.get("GL_LIVE_PREVIOUS") == oldid
+          and not os.path.exists(os.path.join(root, LIVE, "pending.sh")), out)
     root = make_root(tmp, "live-fail")
     seed(root)
     rc, out, calls = run1(root, [fx_live, "--gl-only"], extra_env={"FAKE_GL_FAIL": "1"})
-    check("installer fails -> STOP-IF rc 2 naming GPU_BUNDLE_OK, no GL-live state, no kext step",
+    check("installer fails before the flip -> STOP-IF rc 2 naming GPU_BUNDLE_OK, link on N, no GL-live state or "
+          "pending record, lock released, no kext step",
           rc == 2 and f"GPU_BUNDLE_OK UniqVGPUGL {glsha}" in out and no_kext_steps(root, calls)
-          and not os.path.exists(os.path.join(root, LIVE)), out)
+          and link_of(root) == vdir(root, oldid) and not os.path.exists(os.path.join(root, LIVE, "state.sh"))
+          and not os.path.exists(os.path.join(root, LIVE, "pending.sh")) and not os.path.lexists(os.path.join(root, LOCK)),
+          out)
 
     # ------------------------------------------------------------ QI-GL-02
     print("[QI-GL-02 guest-install --gl-only: STOP-IF before any change]")
@@ -1060,9 +1183,27 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
             ("manifest without gl.trusted_cdhashes", fx_notrust, {}, f"{glcd} is not in the manifest gl.trusted_cdhashes"),
             ("manifest without gl.cdhash", fx_nocd, {}, "lacks gl.cdhash"),
             ("gl.id != the first 16 hex of gl.cdhash", fx_badid, {}, "gl.id"),
-            ("codesign reads no CDHash (unsigned build)", fx_live, {"FAKE_CODESIGN_UNSIGNED": "1"}, "printed no CDHash"),
+            ("codesign reads no CDHash (unsigned build)", fx_live, {"FAKE_CODESIGN_UNSIGNED": "1"}, "codesign -dvvv"),
             ("gl tar not matching SHA256SUMS", fx_badtar, {}, "gl/UniqVGPUGL.bundle.tar sha256"),
-            ("bundle without a gl block", fx_nogl, {}, "no gl block")):
+            ("bundle without a gl block", fx_nogl, {}, "no gl block"),
+            # r2 item 2: the live trust at the activation boundary, never the manifest declaration
+            ("live trust lacks the build (host has not served N+1)", fx_live,
+             {"FAKE_IOREG_TRUST": blob([(oldcd, 1)])}, f"{glcd} is not in the guest's live GL trust"),
+            ("live row for the build carries only the AVD family", fx_live,
+             {"FAKE_IOREG_TRUST": blob([(glcd, 2), (oldcd, 1)])}, f"{glcd} is not in the guest's live GL trust"),
+            ("the kext publishes no UniqVGPUTrustedGLBundles", fx_live, {"FAKE_IOREG_TRUST": None},
+             "shows 0 UniqVGPUTrustedGLBundles"),
+            ("UniqVGPUTrustGeneration missing", fx_live, {"FAKE_IOREG_TRUSTGEN": ""}, "UniqVGPUTrustGeneration"),
+            ("UniqVGPUTrustGeneration 0", fx_live, {"FAKE_IOREG_TRUSTGEN": "0"}, "UniqVGPUTrustGeneration"),
+            ("trust rows not a multiple of 24 bytes", fx_live, {"FAKE_IOREG_TRUST": blob(live_rows)[:-2]},
+             "rows of 24 bytes"),
+            ("trust row with a reserved flag bit", fx_live, {"FAKE_IOREG_TRUST": blob([(glcd, 5)])}, "flags 05000000"),
+            # r2 item 4: a qualified codesign inspection
+            ("codesign exits 1 after printing a CDHash", fx_live, {"FAKE_CODESIGN_RC": "1"}, "codesign -dvvv exited 1"),
+            # r2 item 3: live integrity can neither be skipped nor detached
+            ("bundle without SHA256SUMS", fx_nosums, {}, "requires the bundle's SHA256SUMS"),
+            ("manifest changed after packaging (not in SHA256SUMS)", fx_mfedit, {}, "uniq-vgpu-bundle.json sha256"),
+            ("GL tar that matches SHA256SUMS but cannot be extracted", fx_corrupt, {}, "GL tar extract failed")):
         rc, out, calls = run1(root, [fx, "--gl-only"], extra_env=env)
         check(f"{name}: STOP-IF rc 2, nothing changed", rc == 2 and "STOP-IF:" in out and needle in out
               and unchanged(root, calls, before), out + calls)
@@ -1090,6 +1231,8 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     check("--gl-rollback rc 0; the saved installer runs exactly `activate UniqVGPUGL <previous id>`",
           rc == 0 and [l for l in calls.splitlines() if l.startswith("glinst ")] == [f"glinst activate UniqVGPUGL {oldid}"],
           out + calls)
+    check("activate runs with UNIQVGPU_GL_TRUST = the live GL rows (r2 item 2)",
+          [l.split()[1:] for l in calls.splitlines() if l.startswith("glinst-trust")] == [[glcd, oldcd]], calls)
     check("link back on N, N+1 kept; no kext/AuxKC/reboot step", link_of(root) == vdir(root, oldid)
           and os.path.isdir(vdir(root, newid)) and no_kext_steps(root, calls), out + calls)
     st = read_state(os.path.join(root, LIVE, "state.sh"))
@@ -1131,6 +1274,223 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
         rc, out, calls = run1(root, args)
         check(f"{name}: STOP-IF rc 2, nothing changed (kext state too)", rc == 2 and "STOP-IF:" in out and needle in out
               and "glinst" not in calls and link_of(root) == vdir(root, oldid) and no_kext_steps(root, calls), out + calls)
+
+    live_r2_tests(tmp, fx_live, glsha, glcd, oldcd, oldid, newid, old_sha, avdcd, seed, run1, link_of, vdir, unchanged,
+                  no_kext_steps, live_files, blob, LIVE_ENV, LIVE, LOCK, KSTATE, SENTINEL)
+
+
+def mkbundle_identity_r2(tmp, src, base, GLARGS, gl, glsha, glcd, inst):
+    """r2 item 4 (+ the item-1 grammar is above): the shipped identity is chosen from the final, unambiguous bytes; a
+    failed or ambiguous inspection publishes nothing. Control: the reviewed thin GL tar with the real ipsw."""
+    print("[mkbundle r2: qualified identity of the final shipped bytes (item 4)]")
+    exe = "UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL"
+    junk = os.path.join(src, "junk-exe")
+    write(junk, macho_gl(b" other bytes an extractor would stage"), 0o755)
+
+    def dup_tar(tag, name):
+        p = os.path.join(src, f"dup-{tag}.tar")
+        with tarfile.open(p, "w") as t:
+            t.add(gl, arcname="UniqVGPUGL.bundle")
+            ti = t.gettarinfo(junk, arcname=name)
+            with open(junk, "rb") as f:
+                t.addfile(ti, f)
+        return p
+    for tag, name in (("dotslash", "./" + exe), ("slashes", exe.replace("/MacOS/", "//MacOS/"))):
+        d = os.path.join(tmp, "b-dup-" + tag)
+        rc, out = mkb(MKBUNDLE, d, *base, "--gl-bundle", dup_tar(tag, name), "--gl-sha", glsha, "--gl-installer", inst)
+        check(f"GL tar with a second executable member ({name!r}): refused as ambiguous, no manifest",
+              rc != 0 and not manifest(d), out)
+    for tag, rel in (("tar", "gl/UniqVGPUGL.bundle.tar"), ("manifest", "uniq-vgpu-bundle.json"), ("sums", "SHA256SUMS"),
+                     ("escape", "../outside"), ("dotdir", "./gl/../gl/x")):
+        d = os.path.join(tmp, "b-extra-" + tag)
+        rc, out = mkb(MKBUNDLE, d, *base, *GLARGS, "--extra", f"{rel}={junk}")
+        check(f"--extra {rel}: refused (an owned package path or outside OUTDIR), nothing written",
+              rc != 0 and not manifest(d) and not os.path.exists(os.path.join(d, "gl")), out)
+    for tag, env, what in (("rc1", {"FAKE_IPSW_RC": "1"}, "ipsw exits 1 after printing a CDHash"),
+                           ("two", {"FAKE_IPSW_TWO": "1"}, "ipsw prints two CDHash lines")):
+        d = os.path.join(tmp, "b-ipsw-" + tag)
+        rc, out = mkb(MKBUNDLE, d, *base, *GLARGS, env=dict(MKB_ENV, **env))
+        check(f"{what}: refused, no manifest", rc != 0 and not manifest(d), out)
+    g2, s2 = make_gl(os.path.join(src, "notmacho"), b"not a Mach-O executable")
+    for tag, extra, env in (("ipsw", [], None), ("given", ["--gl-cdhash", glcd], {"IPSW": None, "PATH": os.path.join(src, "empty-path")})):
+        d = os.path.join(tmp, "b-notmacho-" + tag)
+        rc, out = mkb(MKBUNDLE, d, *base, "--gl-bundle", g2, "--gl-sha", s2, "--gl-installer", inst, *extra, env=env)
+        check(f"a GL executable that is not a thin supported Mach-O ({tag}): refused, no manifest",
+              rc != 0 and not manifest(d), out)
+    # control: the reviewed thin executable, real ipsw
+    ok_ctl = os.path.isfile(REAL_GL_TAR) and os.path.isfile(REAL_IPSW)
+    check("control inputs present (reviewed GL tar, real ipsw)", ok_ctl, (REAL_GL_TAR, REAL_IPSW))
+    if ok_ctl:
+        with tarfile.open(REAL_GL_TAR) as t:
+            rsha = sha(t.extractfile(exe).read())
+        d = os.path.join(tmp, "b-real")
+        rc, out = mkb(MKBUNDLE, d, *base, "--gl-bundle", REAL_GL_TAR, "--gl-sha", rsha, "--gl-installer", inst,
+                      env=dict(MKB_ENV, IPSW=REAL_IPSW))
+        g = manifest(d).get("gl", {})
+        check("control: the reviewed thin GL tar with the real ipsw -> gl.cdhash = the gpugate floor pin, gl.id = its "
+              "first 16", rc == 0 and g.get("cdhash") == PIN and g.get("id") == PIN[:16] and g.get("binary_sha256") == rsha,
+              out)
+
+
+def start_install(root, args, extra_env):
+    env = dict(os.environ)
+    env.update({"UNIQVGPU_GUEST_TEST_ROOT": root, "FAKE_CALLS": os.path.join(root, "calls.log"),
+                "PATH": os.path.join(root, "pathbin") + os.pathsep + os.environ["PATH"]})
+    env.update(extra_env)
+    return subprocess.Popen(["/bin/bash", INSTALL] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            env=env)
+
+
+def live_r2_tests(tmp, fx_live, glsha, glcd, oldcd, oldid, newid, old_sha, avdcd, seed, run1, link_of, vdir, unchanged,
+                  no_kext_steps, live_files, blob, LIVE_ENV, LIVE, LOCK, KSTATE, SENTINEL):
+    """r2 items 2, 3, 5, 6 on the live paths (boundary doubles; not guest evidence)."""
+    def glinst(calls):
+        return [l for l in calls.splitlines() if l.startswith("glinst ")]
+
+    def fresh(tag):
+        r = make_root(tmp, tag)
+        seed(r)
+        return r
+
+    def to_new(root, tag):
+        fx = os.path.join(tmp, "fx-" + tag)
+        shutil.copytree(fx_live, fx, symlinks=True)
+        rc, out, _ = run1(root, [fx, "--gl-only"])
+        check(f"setup {tag}: --gl-only installed N+1", rc == 0 and link_of(root) == vdir(root, newid), out)
+        return fx
+
+    st_path = lambda root: os.path.join(root, LIVE, "state.sh")
+
+    print("[r2 item 3: the live install runs and saves only the qualified (staged) bytes]")
+    root = fresh("r2-tamper")
+    fx = os.path.join(tmp, "fx-r2-tamper")
+    shutil.copytree(fx_live, fx, symlinks=True)
+    tampered = os.path.join(tmp, "tampered-installer.sh")
+    write(tampered, '#!/bin/bash\necho "glinst TAMPERED $*" >> "$FAKE_CALLS"\nexit 0\n', 0o755)
+    other = os.path.join(tmp, "tampered-gl")
+    g2, _ = make_gl(other, macho_gl(b" TAMPERED build"))
+    hook = (f"cp {tampered} {fx}/gl/install-gpu-bundle.sh; "
+            f"tar cf {fx}/gl/UniqVGPUGL.bundle.tar -C {other} UniqVGPUGL.bundle")
+    rc, out, calls = run1(root, [fx, "--gl-only"], extra_env={"FAKE_IOREG_HOOK": hook})
+    st = read_state(st_path(root))
+    saved = os.path.join(root, LIVE, st.get("GL_LIVE_INSTALLER", "-"))
+    check("source installer + tar replaced after qualification: the staged installer runs (no TAMPERED call), the "
+          "staged build is installed, the saved installer is the qualified bytes",
+          rc == 0 and "TAMPERED" not in calls and open(fx + "/gl/install-gpu-bundle.sh").read().count("TAMPERED") == 1
+          and link_of(root) == vdir(root, newid)
+          and sha_file(os.path.join(vdir(root, newid), "Contents/MacOS/UniqVGPUGL")) == glsha
+          and os.path.isfile(saved) and open(saved).read() == FAKE_GL_INSTALLER, out + calls)
+    root = fresh("r2-mktemp")
+    os.remove(os.path.join(root, "usr/bin/mktemp"))
+    write(os.path.join(root, "usr/bin/mktemp"), "#!/bin/sh\necho 'mktemp: No space left on device' >&2\nexit 1\n", 0o755)
+    rc, out, calls = run1(root, [fx_live, "--gl-only"])
+    check("the private work directory cannot be created: STOP-IF rc 2 before any use of WORK, nothing changed",
+          rc == 2 and "could not create a private work directory" in out and unchanged(root, calls, vdir(root, oldid)),
+          out + calls)
+
+    print("[r2 item 5: one qualified transition - same id, post-flip error, interrupted save, overlap]")
+    root = fresh("r2-same")
+    to_new(root, "r2-same")
+    before = live_files(root)
+    rc, out, calls = run1(root, [fx_live, "--gl-only"])
+    check("--gl-only of the active build: rc 0 'already active', no installer call, link + state + lock unchanged",
+          rc == 0 and "already active" in out and not glinst(calls) and link_of(root) == vdir(root, newid)
+          and live_files(root) == before, out + calls)
+
+    root = fresh("r2-postflip")
+    rc, out, calls = run1(root, [fx_live, "--gl-only"], extra_env={"FAKE_GL_FAIL_AFTER_FLIP": "1"})
+    st = read_state(st_path(root))
+    check("installer fails AFTER the flip: STOP-IF rc 2; the state records the link's truth (active N+1 + sha, previous "
+          "N + sha), no pending record, lock released",
+          rc == 2 and "STOP-IF:" in out and link_of(root) == vdir(root, newid) and st.get("GL_LIVE_ACTIVE") == newid
+          and st.get("GL_LIVE_ACTIVE_SHA") == glsha and st.get("GL_LIVE_PREVIOUS") == oldid
+          and st.get("GL_LIVE_PREVIOUS_SHA") == old_sha and not os.path.exists(os.path.join(root, LIVE, "pending.sh"))
+          and not os.path.lexists(os.path.join(root, LOCK)), out)
+    rc, out, calls = run1(root, ["--gl-rollback"])
+    check("... and --gl-rollback from that state returns to N", rc == 0 and link_of(root) == vdir(root, oldid), out)
+
+    root = fresh("r2-kill")
+    rc, out, calls = run1(root, [fx_live, "--gl-only"], extra_env={"FAKE_GL_DIE_AFTER_FLIP": "1"})
+    pend = read_state(os.path.join(root, LIVE, "pending.sh"))
+    check("the wrapper killed right after the flip: link on N+1, the pending record names N -> N+1 with both shas",
+          rc != 0 and link_of(root) == vdir(root, newid) and pend.get("GL_PEND_FROM") == oldid
+          and pend.get("GL_PEND_TO") == newid and pend.get("GL_PEND_FROM_SHA") == old_sha
+          and pend.get("GL_PEND_TO_SHA") == glsha, f"rc={rc} pend={pend} {out}")
+    rc, out, calls = run1(root, ["--gl-rollback"])
+    st = read_state(st_path(root))
+    check("the next live run takes over the stale lock, commits the pending transition from the link, then rolls back "
+          "to N: link on N, state active N / previous N+1, no pending record",
+          rc == 0 and "stale" in out and "pending transition committed" in out and link_of(root) == vdir(root, oldid)
+          and st.get("GL_LIVE_ACTIVE") == oldid and st.get("GL_LIVE_PREVIOUS") == newid
+          and not os.path.exists(os.path.join(root, LIVE, "pending.sh")), out + calls)
+
+    root = fresh("r2-overlap")
+    hold = os.path.join(tmp, "r2-hold")
+    env1 = dict(LIVE_ENV, FAKE_GL_HOLD=hold)
+    p1 = start_install(root, [fx_live, "--gl-only"], env1)
+    t0 = time.time()
+    while not os.path.exists(hold + ".entered") and time.time() - t0 < 20 and p1.poll() is None:
+        time.sleep(0.05)
+    entered = os.path.exists(hold + ".entered")
+    rc2, out2, _ = run_install(root, [fx_live, "--gl-only"], extra_env=LIVE_ENV)
+    rc3, out3, _ = run_install(root, ["--gl-rollback"], extra_env=LIVE_ENV)
+    link_mid = link_of(root)
+    write(hold + ".release", "")
+    out1, _ = p1.communicate(timeout=60)
+    st = read_state(st_path(root))
+    check("overlapping live operations: while the first holds the GL-live lock in its installer, a second --gl-only and "
+          "a --gl-rollback stop (rc 2, nothing changed); the first completes and its state matches the link",
+          entered and rc2 == 2 and "another GL live operation holds" in out2 and rc3 == 2
+          and "another GL live operation holds" in out3 and link_mid == vdir(root, oldid) and p1.returncode == 0
+          and link_of(root) == vdir(root, newid) and st.get("GL_LIVE_ACTIVE") == newid and st.get("GL_LIVE_PREVIOUS") == oldid,
+          f"entered={entered} rc2={rc2} rc3={rc3} p1={p1.returncode}\n{out2}\n{out3}\n{out1}")
+
+    print("[r2 items 2, 5, 6: --gl-rollback checks the exact previous target and live trust before any change]")
+    root = fresh("r2-rb")
+    to_new(root, "r2-rb")
+    base_files = live_files(root)
+
+    def rb_refused(name, args, env, needle, prep=None, undo=None):
+        if prep:
+            prep()
+        rc, out, calls = run1(root, args, extra_env=env)
+        if undo:
+            undo()
+        check(f"{name}: STOP-IF rc 2, link + GL-live state + lock unchanged, no installer call, kext state intact",
+              rc == 2 and "STOP-IF:" in out and needle in out and not glinst(calls) and link_of(root) == vdir(root, newid)
+              and live_files(root) == base_files and no_kext_steps(root, calls), out + calls)
+    rb_refused("previous build's row removed from the live trust", ["--gl-rollback"],
+               {"FAKE_IOREG_TRUST": blob([(glcd, 1), (oldcd, 2)])}, f"{oldcd} is not in the guest's live GL trust")
+    rb_refused("IOGLBundleName not published this boot", ["--gl-rollback"], {"FAKE_IOREG_GL": ""},
+               'IOGLBundleName = "UniqVGPUGL" is not published this boot')
+    pexe = os.path.join(vdir(root, oldid), "Contents/MacOS/UniqVGPUGL")
+    keep = open(pexe, "rb").read()
+    rb_refused("previous version directory holds other bytes than recorded", ["--gl-rollback"], {},
+               "not the recorded", prep=lambda: write(pexe, keep + b"x"), undo=lambda: write(pexe, keep))
+    lk = os.path.join(root, "Library/GPUBundles/UniqVGPUGL.bundle")
+
+    def repoint(t):
+        os.remove(lk)
+        os.symlink(t, lk)
+    rb_refused("link changed outside --gl-only/--gl-rollback (state records another active)", ["--gl-rollback"], {},
+               "changed outside", prep=lambda: repoint(vdir(root, oldid)), undo=lambda: repoint(vdir(root, newid)))
+    sv = os.path.join(root, LIVE, read_state(st_path(root)).get("GL_LIVE_INSTALLER", "-"))
+    sv_keep = open(sv).read() if os.path.isfile(sv) else ""
+    rb_refused("saved installer bytes changed", ["--gl-rollback"], {}, "does not have the recorded sha",
+               prep=lambda: write(sv, sv_keep + "# changed\n"), undo=lambda: write(sv, sv_keep))
+    rb_refused("--rollback (kext) with --dry-run", ["--rollback", "--dry-run"], {}, "no dry-run")
+    for flag in ("--dry-run", "--check"):
+        rc, out, calls = run1(root, ["--gl-rollback", flag])
+        check(f"--gl-rollback {flag}: rc 0, every check reported, no installer call, link + state + lock unchanged",
+              rc == 0 and "DRY-RUN (--gl-rollback)" in out and not glinst(calls) and link_of(root) == vdir(root, newid)
+              and live_files(root) == base_files and no_kext_steps(root, calls), out + calls)
+    rc, out, calls = run1(root, ["--gl-rollback"], extra_env={"FAKE_GL_REPORT_PREVIOUS": "deadbeefdeadbeef"})
+    st = read_state(st_path(root))
+    check("activate reports a predecessor other than the recorded active: STOP-IF rc 2 naming it; the state records the "
+          "observed transition (active N, previous N+1), never the reported id",
+          rc == 2 and "PREVIOUS 'deadbeefdeadbeef'" in out and link_of(root) == vdir(root, oldid)
+          and st.get("GL_LIVE_ACTIVE") == oldid and st.get("GL_LIVE_PREVIOUS") == newid, out)
+
 
 
 if __name__ == "__main__":
