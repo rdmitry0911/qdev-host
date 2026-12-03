@@ -1,0 +1,6 @@
+PASS writer directory rc=0
+PASS packager directory rc=0
+PASS writer archive rc=0
+PASS packager archive rc=0
+PASS packager output directory rc=0
+RESULT 5 passed, 0 failed
