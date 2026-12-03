@@ -380,7 +380,7 @@ static int threads_named(pid_t pid, const char *name)
         if (e->d_name[0] == '.') {
             continue;
         }
-        snprintf(p, sizeof(p), "/proc/%d/task/%s/comm", (int)pid, e->d_name);
+        snprintf(p, sizeof(p), "/proc/%d/task/%.32s/comm", (int)pid, e->d_name);
         f = fopen(p, "r");
         if (f && fgets(comm, sizeof(comm), f) && !strncmp(comm, name, strlen(name))) {
             n++;
@@ -743,6 +743,7 @@ static void test_residue(void)
     Host h = { 0 };
     char args[600];
     int t5 = 0, f5 = 0, m5 = 0, ok = 0;
+    uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
 
     printf("== S4 T-HA-RESIDUE: 50 stub-core reloads\n");
     snprintf(args, sizeof(args), "core=%s", stub("A"));
@@ -769,10 +770,11 @@ static void test_residue(void)
     {
         uint32_t n = shm->next, live = 0;
 
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = first; i < n; i++) {
             live += shm->slot[i].loaded && !shm->slot[i].unloaded;
         }
-        check(live == 1, "S4.5 every retired copy was dlclosed (%u of %u copies still loaded)", live, n);
+        check(live == 1 && n - first == 51, "S4.5 every retired copy was dlclosed (%u of %u copies of this host still "
+              "loaded)", live, n - first);
     }
     check(slot_of(bar0(0)) == last_slot(), "S4.6 the last loaded copy serves BAR0");
     client_close();
@@ -843,7 +845,10 @@ static void test_control(void)
 }
 
 /* ================================================================================================ T-HA-OUT */
-static void tags_without_counters(const char *status, char *out, size_t max)
+/* The record's tags from "core status", without the optional COUNTERS tag (10: monotonic counters) and, with
+ * no_strings, without the optional STRINGS tag (11: per-instance identity: the banner its libmlapi copy printed, the
+ * last reload error; a boot core never captures a banner, pvg_create_session sets the log callback after create). */
+static void tags_except(const char *status, bool no_strings, char *out, size_t max)
 {
     const char *p = strstr(status, "record_tags=");
     size_t n = 0;
@@ -858,8 +863,7 @@ static void tags_without_counters(const char *status, char *out, size_t max)
         size_t l = strcspn(p, ", ");
 
         snprintf(tag, sizeof(tag), "%.*s", (int)l, p);
-        /* COUNTERS is tag 10 (optional): monotonic counters excepted */
-        if (strncmp(tag, "a:", 2)) {
+        if (strncmp(tag, "a:", 2) && (!no_strings || strncmp(tag, "b:", 2))) {
             n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "," : "", tag);
         }
         p += l;
@@ -872,7 +876,7 @@ static void tags_without_counters(const char *status, char *out, size_t max)
 static void test_real_core_outgoing(void)
 {
     Host h = { 0 };
-    char args[1200], d1[2048], d2[2048], d3[2048];
+    char args[1200], d1[2048], d2[2048], d3[2048], d1s[2048], d2s[2048], d3s[2048];
     uint8_t cfg[256];
     int agfx0;
 
@@ -902,29 +906,58 @@ static void test_real_core_outgoing(void)
           "S6.6 N -> N (a unique copy of the same core): %s", reply);
     check(log_has(&h, "double: willResume adopted") && log_has(&h, "double: didResume"),
           "S6.7 the Session state crossed: the successor's libmlapi adopted the suspend state");
+    /* the boot Session's banner is not in the log (the boot path sets the log callback after create) */
+    check(log_count(&h, "double: libmlapi built DOUBLE marker=mlapi-double session=1") == 1 && !log_has(&h, "marker=mlapi-double session=2"),
+          "S6.7b the successor's Session runs on a fresh libmlapi copy (that copy's first Session), not the "
+          "predecessor's instance");
     check(bar0(0) == 0xD0B1E000u, "S6.8 BAR0 served after the reload: 0x%08x", bar0(0));
-    tags_without_counters(ctl(&h, "core status"), d1, sizeof(d1));
-    check(d1[0] != '\0', "S6.9 first export (N): tags %s", d1);
+    ctl(&h, "core status");
+    tags_except(reply, false, d1, sizeof(d1));
+    tags_except(reply, true, d1s, sizeof(d1s));
+    check(d1[0] != '\0', "S6.9 first export (the boot N): tags %s", d1);
 
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"), "S6.10 N -> N again: %s",
           reply);
-    tags_without_counters(ctl(&h, "core status"), d2, sizeof(d2));
-    check(!strcmp(d1, d2), "S6.11 T-HA-OUT: export N -> create N -> re-export gives equal bytes (counters excepted): %s",
-          d2);
+    ctl(&h, "core status");
+    tags_except(reply, false, d2, sizeof(d2));
+    tags_except(reply, true, d2s, sizeof(d2s));
+    check(!strcmp(d1s, d2s), "S6.11 T-HA-OUT: export N -> create N -> re-export gives equal bytes (counters and the "
+          "per-instance strings excepted): %s", d2s);
 
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"),
           "S6.12 N -> N' (a successor that writes one more optional tag): %s", reply);
-    tags_without_counters(ctl(&h, "core status"), d3, sizeof(d3));
-    check(!strcmp(d1, d3), "S6.13 N's export to N' equals its export to N (counters excepted)");
+    ctl(&h, "core status");
+    tags_except(reply, false, d3, sizeof(d3));
+    tags_except(reply, true, d3s, sizeof(d3s));
+    check(!strcmp(d2, d3) && !strcmp(d1s, d3s), "S6.13 a reloaded N re-exports equal bytes (counters excepted), and "
+          "its export to N' equals the one to N: %s", d3);
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"),
           "S6.14 N' -> N: the outgoing N' writes the extra optional tag, N adopts the rest: %s", reply);
     check(log_has(&h, "optional record tag 0x7e") , "S6.15 N logged the unknown optional tag it skipped");
     check(bar0(0) == 0xD0B1E000u, "S6.16 BAR0 served after N' -> N");
-    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "core_reloads=4") && strstr(reply, " state_handover=1 "),
+    /* the libmlapi reload, nested in the core, keeps working: libmlapi, then core, then libmlapi again */
+    {
+        char lib[600];
+
+        snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+        check(starts(ctl(&h, "reload %s --vm-paused", lib), "ok reloaded ") && log_has(&h, "RELOAD #1 OK"),
+              "S6.16b a plain libmlapi reload inside the reloaded core (hand-over): %s", reply);
+        check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:") && bar0(0) == 0xD0B1E000u,
+              "S6.16c a core reload after it: %s", reply);
+        check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, " reloads=1 "),
+              "S6.16d the libmlapi reload count crossed the core reload (reloads=1): %.200s", reply);
+        check(starts(ctl(&h, "reload %s --vm-paused", lib), "ok reloaded ") && log_has(&h, "RELOAD #2 OK") &&
+              bar0(0) == 0xD0B1E000u, "S6.16e and a libmlapi reload in that core: %s", reply);
+    }
+    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "core_reloads=5") && strstr(reply, " state_handover=1 "),
           "S6.17 backend report: %.300s", reply);
+    check(log_count(&h, "double: libmlapi built DOUBLE marker=mlapi-double session=1") == 7 && !log_has(&h, "marker=mlapi-double session=2"),
+          "S6.17b every core and libmlapi reload ran its Session on a fresh libmlapi copy (7 copies, 1 Session each)");
+    check(log_count(&h, "retired and unloaded") == 4 && log_count(&h, "retired with residue") == 1,
+          "S6.17c the boot core (Session on the pinned boot libmlapi) stays mapped; the 4 reloaded cores were unloaded");
     check(threads_named(h.pid, "agfx-main") == 1 && threads_named(h.pid, "agfx-render") == 2 &&
           threads_named(h.pid, "agfx-present") == 1 && threads_named(h.pid, "agfx-log") == 1,
-          "S6.18 one set of device threads after 4 core reloads (old cores' threads joined)");
+          "S6.18 one set of device threads after 5 core and 2 libmlapi reloads (old cores' threads joined)");
     check(log_count(&h, "[ERROR]") == 0, "S6.19 0 [ERROR] lines in the host log (%d)", log_count(&h, "[ERROR]"));
     client_close();
     usleep(300 * 1000);
@@ -948,7 +981,7 @@ int main(int argc, char **argv)
     if (argc >= 7) {
         real_core = argv[4];
         real_core_extra = argv[5];
-        mlapi_dir = argv[6];
+        mlapi_dir = realpath(argv[6], NULL);   /* the core records the absolute file its libmlapi came from */
     }
     snprintf(rundir, sizeof(rundir), "/tmp/uvgst-%d", (int)getpid());
     mkdir(rundir, 0700);

@@ -234,7 +234,7 @@ static int stub_create(const uvg_shim_services *svc, const uvg_record *rec, void
     s->scan_fd = -1;
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
-    pvg_irq_line_init(&s->line, PVG_IRQ_MODE_MSI, svc->vfu, svc->host_ops->irq_trigger, svc->host_ops->host);
+    pvg_irq_line_init(&s->line, PVG_IRQ_MODE_AUTO, svc->vfu, svc->host_ops->irq_trigger, svc->host_ops->host);
     if (!rec) {
         /* the guest PCI shape of the real core (uniq-vgpu.c pvg_pci_setup) */
         if (vfu_pci_init(svc->vfu, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
