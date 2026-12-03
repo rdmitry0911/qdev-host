@@ -107,6 +107,8 @@ typedef struct Stub {
     bool worker_stop;
     pthread_cond_t cond;
     bool pend_irq_at_export;
+    pthread_t async_thread;      /* an accepted asynchronous control request, answered before export */
+    bool async_live;
 } Stub;
 
 static void *stub_worker(void *arg)
@@ -376,6 +378,10 @@ static int stub_export(void *priv, uint32_t flags, uvg_record *out, char *why, s
     int r;
 
     CNT(export_calls);
+    if (s->async_live) {                 /* uvg-core.h: every accepted request is answered before export returns */
+        pthread_join(s->async_thread, NULL);
+        s->async_live = false;
+    }
 #ifdef STUB_EXPORT_BUSY
     snprintf(why, whylen, "stub %s refuses to suspend (STUB_EXPORT_BUSY)", STUB_ID);
     return -EBUSY;
@@ -664,8 +670,12 @@ static int stub_control(void *priv, const char *line, uint32_t flags, const qdp_
         a->reply = *reply;
         a->ms = (unsigned)atoi(line + 6);
         snprintf(a->text, sizeof(a->text), "async after %u ms", a->ms);
+        if (s->async_live) {
+            pthread_join(s->async_thread, NULL);
+        }
         pthread_create(&t, NULL, async_reply, a);
-        pthread_detach(t);
+        s->async_thread = t;
+        s->async_live = true;
         return 0;
     }
     if (!strncmp(line, "big ", 4)) {

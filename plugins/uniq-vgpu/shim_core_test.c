@@ -1047,8 +1047,9 @@ static void test_schema_and_rollback(void)
     check(bar0(0) == 0xffffffffu, "S3.23 BAR0 reads all-ones with the device down");
     check(old && old->records_freed == 1 && old->foreign_free == 0 && old->retire_calls == 1 && nw && nw->create == 0 &&
           nw->retire_calls == 1, "S3.24 the exporter's resources freed once by itself; the successor never created");
-    check(starts(ctl(&h, "reload core:%s --vm-paused", stub("A")), "err reload") && strstr(reply, "device is down"),
-          "S3.25 a later reload is refused: cold restart: %.200s", reply);
+    /* the host's guard answers first (no hand-over is reported with the device down); past it the shim refuses */
+    check(starts(ctl(&h, "reload core:%s --vm-paused --allow-guest-gpu-loss", stub("A")), "err reload") &&
+          strstr(reply, "device is down"), "S3.25 a later reload is refused: cold restart: %.200s", reply);
     check(host_alive(&h), "S3.26 qdev-host alive");
     client_close();
     usleep(200 * 1000);
@@ -1170,6 +1171,17 @@ static void test_control(void)
                      "ok reloaded core:") && strstr(reply, "(reset)"),
               "S5.20 with --allow-guest-gpu-loss the attached reset proceeds: %s", reply);
         check(starts(ctl(&h, "core ident"), "ok id=A"), "S5.21 A serves after the consented reset: %s", reply);
+    }
+    {
+        /* an accepted asynchronous request is answered by the outgoing core before its export returns */
+        int ca = ctl_open(&h);
+
+        ctl_send(ca, "core async 600\n");
+        usleep(100 * 1000);
+        check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s", stub("B")), "ok reloaded core:") &&
+              ctl_read_line(ca, line, sizeof(line), 5000) && !strcmp(line, "ok async after 600 ms") && host_alive(&h),
+              "S5.22 a reload while an async reply is pending: the outgoing core answers it first (%s)", line);
+        close(ca);
     }
     client_close();
     usleep(200 * 1000);
