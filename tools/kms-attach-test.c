@@ -180,6 +180,7 @@ static struct {
      * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
+    int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
     uint8_t edid[256]; uint32_t edid_len;
     profile_t prof;
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
@@ -400,6 +401,7 @@ int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
     TR("setcursor %u", bo);
+    if (!bo && D.fail_cursor_clear == 2) { errno = EPERM; return -1; }
     if (!bo && D.fail_cursor_clear) { errno = ENOMEM; return -ENOMEM; }
     if (!bo) D.bound = 0;
     return 0;
@@ -445,7 +447,9 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     uint32_t i = crtc_index(crtc);
     if (i > 1) { errno = EINVAL; return -EINVAL; }
     if (fb && D.fail_setcrtc_on) { errno = EINVAL; return -EINVAL; }
+    if (!fb && D.fail_setcrtc_off == 2) { errno = EACCES; return -1; }
     if (!fb && D.fail_setcrtc_off) { errno = EACCES; return -EACCES; }
+    if (fb == CONSOLE_FB && D.fail_restore_console_errno) { errno = D.fail_restore_console_errno; return -1; }
     if (fb && D.fail_setcrtc_off && fb == CONSOLE_FB) { errno = EACCES; return -EACCES; }   /* restores refused too */
     for (int k = 0; k < D.nq; k++) D.q[k].stale = true;
     D.crtc_fb[i] = fb; D.crtc_valid[i] = fb && m; if (m) D.crtc_mode[i] = *m;
@@ -1027,6 +1031,35 @@ static void qh03_degraded(void)
           strstr(r, "crtc=0") && nothing_held(), "QH-KMS-03c a refused cursor clear and DPMS restore: %s", r);
     kmsb_control(b, "status", r, sizeof(r));
     CHECK(!strncmp(r, "ok detached", 11), "QH-KMS-03c the binding is released: %s", r);
+    kmsb_free(b);
+
+    /* A -1/errno result must be captured at each call, before later DRM calls change errno. */
+    reset(&P_AMDGPU_DGPU);
+    for (int i = 0; i < 64; i++) F.glyph[i] = 0xff00ff00u;
+    F.cur = (kmsb_cursor){ .have = true, .visible = true, .argb = F.glyph, .w = 8, .h = 8, .x = 3, .y = 4 };
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && D.bound && kmsb_kms(b), "QH-KMS-03d precondition: an attached visible hardware cursor (%s)", r);
+    D.fail_cursor_clear = 2; D.fail_setcrtc_off = 2; D.fail_dpms_set = 1;
+    rc = kmsb_detach(b, m, sizeof(m));
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(m, "cursor=EPERM") && strstr(m, "crtc=EACCES") &&
+          strstr(m, "dpms=EIO") && !kmsb_kms(b) && nothing_held(),
+          "QH-KMS-03d distinct cursor, CRTC and DPMS failures retain their own errno; released: %s", m);
+    kmsb_free(b);
+
+    /* In a clone route the first CRTC-off failure survives a different failure restoring the original CRTC. */
+    reset(&P_AMDGPU_DGPU);
+    D.enc_crtc[0] = CRTC0; D.crtc_conns[0][D.crtc_nconns[0]++] = CONN_DP1;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && crtc_has(1, CONN_DP1), "QH-KMS-03e precondition: the clone uses CRTC1 (%s)", r);
+    int mark = ntrace;
+    D.fail_setcrtc_off = 2; D.fail_restore_console_errno = EIO;
+    rc = kmsb_detach(b, m, sizeof(m));
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(m, "cursor=0") && strstr(m, "crtc=EACCES") &&
+          strstr(m, "dpms=0") && tr_first("setcrtc 52 fb 0", mark) >= 0 &&
+          tr_first("setcrtc 51 fb 777", mark) >= 0 && !kmsb_kms(b) && nothing_held(),
+          "QH-KMS-03e both route calls run, first failure EACCES retained; released: %s", m);
     kmsb_free(b);
 }
 

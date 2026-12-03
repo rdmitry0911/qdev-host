@@ -113,10 +113,26 @@ then the copy path. A linear scan-out pitch must be a multiple of 256 bytes.
 | 7 bounds | bounded append, 8-word limit, conflicting options, exact KMSB record checks | QH-KMS-11b-f, 12b-d |
 | 8 evidence identity | this section and the header name `w7h-r3/`; the request names the committed files | - |
 
+### Auditor follow-up: degraded-detach operation errors
+
+Each refused cursor, CRTC or DPMS restoration now retains the errno at that operation's return. The route still
+attempts both CRTC operations for a moved clone and reports the first CRTC failure. Previously a `-1` return could be
+interpreted after a later call had replaced `errno`, causing the detached-degraded reply and cursor log to name the
+wrong failure. Cleanup, master release and the degraded terminal are unchanged.
+
+The production sink and binding were exercised with the native DRM/sysfs double: QH-KMS-03d sets a cursor failure
+to `EPERM`, a CRTC failure to `EACCES` and a DPMS failure to `EIO`; QH-KMS-03e gives the two clone-route operations
+different `-1`/errno failures. On the prior source `078871d` the unchanged test had 146 checks and two failures,
+reporting the later `EIO` for both earlier cases. After the repair it passed 146/146, preserving `EPERM`, `EACCES`
+and `EIO` independently and retaining the first CRTC error. Test source SHA-256 for both runs:
+`d86936d0cef78afff2139c1e4ee6fdb1f8067768ac4636dad6c22145d4ed9617`. Exact source, commands and logs are in
+AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/errno-red/` and `errno-green/`. These are component-double
+observations, not real DRM, monitor, guest or E2E evidence.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
-  lists the remaining DPMS/startup restoration, map and errno terminals, hotplug snapshot, control framing,
+  lists the remaining DPMS/startup restoration, scanout-map terminal, hotplug snapshot, control framing,
   move reconciliation/legacy rollback/persistence, cursor visibility and KMSB export defects. The r4 restack
   alone did not repair them. See the ruling for the exact preconditions and source locations.
 - The pathname pin is checked in native QH-KMS-14a/c/g/i/j with a DRM boundary double, including refusal and handle

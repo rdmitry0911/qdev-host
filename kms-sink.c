@@ -953,31 +953,44 @@ bool kms_dump_front(kms_t *k, const char *path)
  * then DPMS as it was, the buffers, DropMaster, close.  Every refused step is reported (rep), none stops the rest. */
 static int restore_route(kms_t *k)
 {
-    int rr = 0;
+    int error = 0;
     if (k->route_kept) {
         if (!k->crtc_touched) return 0;                       /* nothing of ours reached a CRTC */
         if (k->orig_crtc != k->crtc_id) {
-            rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-            if (rr < 0) LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(drm_err(rr)));
+            int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            if (r < 0) {
+                error = drm_err(r);
+                LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(error));
+            }
         }
         if (k->orig_crtc && k->orig_saved && k->orig_saved->mode_valid) {
-            int r2 = drmModeSetCrtc(k->fd, k->orig_crtc, k->orig_saved->buffer_id, k->orig_saved->x, k->orig_saved->y,
-                                    k->orig_conns, k->norig_conns, &k->orig_saved->mode);
-            if (r2 < 0) LOG("close: restoring CRTC %u with %d connector%s: %s", k->orig_crtc, k->norig_conns,
-                            k->norig_conns == 1 ? "" : "s", strerror(drm_err(r2)));
-            if (r2 < 0 && rr >= 0) rr = r2;
+            int r = drmModeSetCrtc(k->fd, k->orig_crtc, k->orig_saved->buffer_id, k->orig_saved->x, k->orig_saved->y,
+                                   k->orig_conns, k->norig_conns, &k->orig_saved->mode);
+            if (r < 0) {
+                int e = drm_err(r);
+                LOG("close: restoring CRTC %u with %d connector%s: %s", k->orig_crtc, k->norig_conns,
+                    k->norig_conns == 1 ? "" : "s", strerror(e));
+                if (!error) error = e;                          /* report the first refused route operation */
+            }
         } else if (k->orig_crtc == k->crtc_id) {              /* our own CRTC was dark: dark again */
-            rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-            if (rr < 0) LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(drm_err(rr)));
+            int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            if (r < 0) {
+                error = drm_err(r);
+                LOG("close: switching CRTC %u off: %s", k->crtc_id, strerror(error));
+            }
         }
-        return rr;
+        return error;
     }
+    int r = 0;
     if (k->saved && k->saved->mode_valid)
-        rr = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
+        r = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
     else if (k->mode_set)
-        rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-    if (rr < 0) LOG("close: restoring the CRTC: %s", strerror(drm_err(rr)));
-    return rr;
+        r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (r < 0) {
+        error = drm_err(r);
+        LOG("close: restoring the CRTC: %s", strerror(error));
+    }
+    return error;
 }
 
 void kms_close(kms_t *k) { kms_close_ex(k, NULL); }
@@ -989,23 +1002,27 @@ void kms_close_ex(kms_t *k, kms_close_report *rep)
     if (k->ev_watch) g_source_remove(k->ev_watch);
     /* the plane first, so the restored console never shows the guest's glyph */
     int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
-    int rr = restore_route(k);
-    int dr = 0;
+    int cursor_err = cr < 0 ? drm_err(cr) : 0;
+    int crtc_err = restore_route(k);
+    int dpms_err = 0;
     if (k->dpms_set) {
-        dr = drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
-        if (dr < 0) LOG("close: restoring DPMS %llu: %s", (unsigned long long)k->dpms_orig, strerror(drm_err(dr)));
+        int dr = drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
+        if (dr < 0) {
+            dpms_err = drm_err(dr);
+            LOG("close: restoring DPMS %llu: %s", (unsigned long long)k->dpms_orig, strerror(dpms_err));
+        }
     }
     if (rep) {
-        rep->cursor_err = cr < 0 ? drm_err(cr) : 0;
-        rep->crtc_err = rr < 0 ? drm_err(rr) : 0;
-        rep->dpms_err = dr < 0 ? drm_err(dr) : 0;
+        rep->cursor_err = cursor_err;
+        rep->crtc_err = crtc_err;
+        rep->dpms_err = dpms_err;
     }
     if (k->saved) drmModeFreeCrtc(k->saved);
     if (k->orig_saved) drmModeFreeCrtc(k->orig_saved);
     g_free(k->orig_conns);
     if (cr < 0)   /* terminal: the handle of the still-bound buffer is left to the kernel, released with the fd */
         LOG("cursor: close: clearing the plane: %s: cursor buffer %d stays bound; its handle is released with the device",
-            strerror(drm_err(cr)), k->cursor.bound);
+            strerror(cursor_err), k->cursor.bound);
     for (int i = 0; i < 2; i++) {
         dumb_t *b = &k->cursor.bo[i];
         if (cr < 0 && i == k->cursor.bound) {   /* our mapping goes regardless; the GEM handle stays */
