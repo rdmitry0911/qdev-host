@@ -1160,6 +1160,16 @@ static void qh_strict_dpms_admission(void)
           "QH-KMS-16d reports both metadata and restore errors while releasing ownership: rc %d, %s", rc, msg);
     kmsb_free(b);
 
+    /* A descriptor error already disqualifies strict admission; a later DPMS entry must not be changed. */
+    reset(&P_AMDGPU_DGPU);
+    D.fail_prop_id = PROP_EDID; D.fail_dpms_set = 1; /* descriptor first, with restore refusal if attempted */
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == -EACCES && !kmsb_kms(b) && F.sink_adds == 0 && F.mon_events == 0 &&
+          D.dpms == DRM_MODE_DPMS_OFF && tr_count("dpms ") == 0 && nothing_held() && D.opens == D.closes,
+          "QH-KMS-16i an earlier metadata failure leaves DPMS unchanged and releases ownership: rc %d, %s", rc, msg);
+    kmsb_free(b);
+
     reset(&P_AMDGPU_DGPU);
     F.have_scan = false; D.fail_props = 1;
     b = mkb();
