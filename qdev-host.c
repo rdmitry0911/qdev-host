@@ -1014,7 +1014,13 @@ static void core_dispatch(core_req_t *q)
     uint32_t flags = q->flags | (attached ? QDP_CONTROL_ATTACHED : QDP_CONTROL_VM_STOPPED);
     int r;
     if (q->quiesce) {
-        if (v2.quiesce && quiesce_cb(vfu) != 0) {
+        /* QUIESCED states a quiesce that happened: a plugin without the (optional) quiesce op cannot be bracketed */
+        if (!v2.quiesce) {
+            core_req_set(q, -ENOTSUP, "--quiesced refused: the plugin has no quiesce operation");
+            g_idle_add(core_reply_main, q);
+            return;
+        }
+        if (quiesce_cb(vfu) != 0) {
             core_req_set(q, -EBUSY, "quiesce refused");
             g_idle_add(core_reply_main, q);
             return;

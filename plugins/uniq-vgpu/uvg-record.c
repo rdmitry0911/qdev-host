@@ -215,20 +215,23 @@ int uvg_r_check(const uint8_t *p, size_t len, size_t *body_len, char *why, size_
         snprintf(why, whylen, "record CRC mismatch (0x%08x, footer 0x%08x)", uvg_crc32(p, body), get_le32(f + 12));
         return -EPROTO;
     }
-    for (off = 0; off < body;) {
-        uint32_t l;
+    for (uint64_t o64 = 0; o64 < body; off = (uint32_t)o64) {
+        uint64_t l;
 
-        if (body - off < 8) {
+        off = (uint32_t)o64;
+        if ((uint64_t)body - o64 < 8) {
             snprintf(why, whylen, "record entry header at %u runs past the body", off);
             return -EPROTO;
         }
         l = get_le32(p + off + 4);
-        if ((uint64_t)l > (uint64_t)body - off - 8) {
-            snprintf(why, whylen, "record tag 0x%08x at %u: length %u runs past the body", get_le32(p + off), off, l);
+        /* the padded length, in 64 bits: never wraps */
+        if (l + 8 + ((8 - (l & 7)) & 7) > (uint64_t)body - o64) {
+            snprintf(why, whylen, "record tag 0x%08x at %u: length %u (padded) runs past the body", get_le32(p + off),
+                     off, (uint32_t)l);
             return -EPROTO;
         }
-        off += 8 + ((l + 7u) & ~7u);
-        if (off > body) {
+        o64 += 8 + ((l + 7) & ~(uint64_t)7);
+        if (o64 > body) {
             snprintf(why, whylen, "record padding runs past the body");
             return -EPROTO;
         }

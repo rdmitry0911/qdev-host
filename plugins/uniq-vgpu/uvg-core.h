@@ -154,7 +154,10 @@ typedef struct uvg_core_ops {
     /* priv: an exported priv (freed here), or NULL (a core that was only probed, or whose create failed).  Returns 0
      * when nothing references the core's code any more (the shim may dlclose it), > 0 when it must stay mapped. */
     int    (*retire)(void *priv);
-    /* qdp teardown (process exit): the quit stop phase */
+    /* qdp teardown (process exit): the quit stop phase.  teardown(NULL): called at process exit on every retired core
+     * whose retire() returned > 0 (kept mapped): it delivers what it still owns at exit (a Session kept because its
+     * callback producers never reached their barrier rethrows the producer's stored exception here, on the main
+     * thread before the PCI parent goes, QMetal ec9e59932 qmetal_unified.h) */
     void   (*teardown)(void *priv);
 
     /* -------------------------------------------------------------- device (qdp semantics; host main loop) */
