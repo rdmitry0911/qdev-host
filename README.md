@@ -168,7 +168,8 @@ qdev-host --plugin plugins/tb-vga/tb-vga.so --socket /run/qdev/tbvga0.sock \
 | `--dump-dir DIR` | `SIGUSR1` writes `qdev-fb-N.ppm` there |
 | `--fps N` | how often the framebuffer is compared with its shadow to find damage (default 30) |
 | `--idle-fps N`, `--idle-after S` | drop to N Hz after S seconds without changes (default 10 Hz after 2 s; 0 = off) |
-| `--kms /dev/dri/cardN[:CONNECTOR]` | scan the device out on a real monitor (see below) |
+| `--kms /dev/dri/cardN[:CONNECTOR]` | scan the device out on a real monitor (see below); a card alone takes its first connected connector, which `kms status` reports as `/dev/dri/cardN:CONNECTOR` |
+| `--kms-policy strict[,follow\|,no-follow][,take-console]` | `--kms` is a saved runtime attach (qdevctl `display-attach`/`display-move` write it): the probe and refusals of `kms attach`; a refusal leaves the device running without a monitor |
 | `--on-connect CMD`, `--on-disconnect CMD` | run when that connector's status changes (e.g. `tbctl.py … plug/unplug`) |
 | `--qemu-display ADDR`, `--qemu-display-dest NAME`, `--qemu-console N` | forward keyboard/mouse to the VM's own Display1 console (see below) |
 | `--qemu-qmp PATH` | forward keyboard/mouse with QMP `input-send-event`, for VMs without a graphic console (see below) |
@@ -296,6 +297,18 @@ drives the connector directly (`kms-sink.c`):
 
 Requirements: no other DRM master on the card (stop the display manager, or use
 a card without a desktop on it); `/dev/dri/cardN` writable (group `video`).
+
+### Binding a monitor at runtime (`kms-bind.c`, UD-2 D1)
+
+`kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N]`, `kms detach [gen=N]`,
+`kms status` and `kms monitor` on the control socket bind and unbind a monitor without touching the guest
+(contract: `docs/UD2_W7H_KMS_ATTACH_20261203.md`). The card is identified by the device number behind the path;
+a host console on it, or a console state that cannot be read, refuses before the card is opened unless
+`take-console`; the CRTC comes from a fully read inventory and the connector's original route and DPMS come back on
+detach. An attach whose picture cannot be set up is undone; a restore step the kernel refuses makes the detach
+`detached-degraded`. `gen=N` refuses a change when the binding is no longer at the generation the caller read.
+qdevctl `display-attach|detach|move|status` drive it per VM and save the output with `--kms-policy`; configs saved
+before carry no policy and keep the start-time `--kms` behaviour.
 udmabuf limits one buffer to `size_limit_mb` (64 MB by default), so only the
 scanout region is wrapped, not the whole VRAM.
 
@@ -728,6 +741,7 @@ dbus/              org.qemu.Display1 interface XML (from QEMU, Linux variant); G
 plugins/tb-vga/    the display plugin + sample EDID
 plugins/test-v2/   ABI v2 test device (DMA regions, IRQ thread, frames, cursor, quiesce checks)
 kms-sink.c/.h      DRM/KMS sink (real monitor), EDID export, page flips, hot-plug hooks
+kms-bind.c/.h      a monitor bound to / unbound from a running device (kms attach|detach|status|monitor)
 tools/             tbctl.py (QMP plug/unplug/connect), run-guest.sh, prep-guest.sh, test-flow.sh,
                    remote-kms-test.sh / remote-features-test.sh (live-display tests on a GPU host),
                    guest_cmd.py (serial console driver), guest-draw.py, guest-animate.py (fps load, raw BAR

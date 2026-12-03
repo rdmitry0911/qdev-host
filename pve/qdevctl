@@ -17,11 +17,14 @@
                                Without a policy: show the configured and the running one.
   qdevctl display-attach VMID [--id ID] /dev/dri/cardN:CONNECTOR [--copy] [--follow] [--take-console] [--no-persist]
                                bind a monitor to the running device (guest untouched; --follow: the guest takes the
-                               monitor's preferred size and keeps it while bound); saved as the device's kms=
+                               monitor's preferred progressive mode and keeps it while bound, once the device accepts
+                               it); saved as the device's kms= with a strict --kms-policy for a cold start
   qdevctl display-detach VMID [--id ID] [--no-persist]
                                unbind it: the console comes back, DRM master is dropped; the guest keeps its size
   qdevctl display-move SRC_VMID DST_VMID [--src-id ID] [--dst-id ID] [--follow|--no-follow] [--take-console]
-                               detach on SRC, then attach on DST; if DST refuses, SRC gets the monitor back
+                               detach on SRC, then attach on DST (both pinned to the generation read before); if DST
+                               refuses, SRC gets the monitor back; a lost reply is reconciled from the status; DST's
+                               config is saved before SRC's is cleared
   qdevctl display-status VMID [--id ID]
 
 TB bus devices are QEMU's own: --plugin tb-pci (--args 'host=0000:06:00.0', PVE's hostpciN
