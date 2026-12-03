@@ -121,7 +121,11 @@ typedef struct uvg_core_ops {
     /* rec == NULL: the device's first creation (qdev-host setup(): PCI config space, regions, IRQs on svc->vfu, before
      * vfu_realize_ctx).  rec != NULL: from a predecessor's record (the context is realized and serving; config space
      * is untouched), quiesced when svc->quiesced().  The record's fds and maps become the core's only on success
-     * (the shim then marks it adopted).  0 and *priv, or -errno with the reason in why. */
+     * (the shim then marks it adopted).  0 and a non-NULL *priv, or -errno with the reason in why: the record's fds
+     * and maps were not kept (a rollback may create from it again).  -ENOTRECOVERABLE only: the failed creation's own
+     * Session could not prove its callback producers ceased, so it was not destroyed and the record's backing stays
+     * reachable by it: the shim never rolls back onto that backing and never releases it (it marks the record adopted);
+     * the device goes down. */
     int    (*create)(const uvg_shim_services *svc, const uvg_record *rec, void **priv, char *why, size_t whylen);
     /* Suspend and serialize (quiesced, vCPUs stopped).  Exactly one of three terminal outcomes:
      *   < 0 (-errno)       REFUSED: only before the point of no return (the Session's willSuspend refused, a
@@ -134,10 +138,13 @@ typedef struct uvg_core_ops {
      *   UVG_EXPORT_LOST    LOST: past the point of no return the guest GPU state could not be handed over (finishSuspend
      *                      failed, the record writer failed, a callback producer did not quiesce).  Threads and
      *                      producers are handled as for EXPORTED (a core that cannot prove they ceased makes retire()
-     *                      return > 0); priv takes only retire().  *out owns every device resource (fds, maps; owner
-     *                      set, free_record releases them); out->bytes is a complete record whose IDENT flags carry
-     *                      UVG_EXPORT_LOST (a successor starts the guest protocol fresh, as for --reset), or NULL when
-     *                      not even that could be written (no core can be created from it: the device goes down).
+     *                      return > 0); priv takes only retire().  *out owns every device resource it carries (fds,
+     *                      maps; owner set, free_record releases them); out->bytes is a complete record whose IDENT flags
+     *                      carry UVG_EXPORT_LOST (a successor starts the guest protocol fresh, as for --reset), or NULL
+     *                      when not even that could be written (no core can be created from it: the device goes down).
+     *                      A Session whose callback producers did not reach their terminal barrier is never destroyed
+     *                      and its backing never moves: *out is then empty (no bytes, fds or maps), the core keeps them
+     *                      and stays mapped (retire > 0); a stored producer exception propagates unchanged instead.
      *                      The shim never keeps a LOST core active and never reports the reload as ok.
      * Every control request the core accepted (control() returned 0) is answered (reply->fn exactly once) before
      * export_state returns, whatever the outcome. */

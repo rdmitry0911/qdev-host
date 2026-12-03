@@ -71,6 +71,7 @@ static struct {
     const qdp_dma_region **regions;      /* the host's registered regions, in order (host-owned) */
     size_t              nregions, cap;
     uint64_t            loads, reloads, resident;
+    bool                registry_lost;   /* a region could not be recorded: no later core would see it */
     char                last_core_error[768];
     bool                core_error_pending; /* the last reload op was a failed core reload */
     size_t              rec_len;
@@ -152,39 +153,22 @@ static void tramp_intx(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask
 }
 
 /* ------------------------------------------------------------------------------------------------ loader */
-/* Check a core file (uvg-elf.c: headers, tables and strings inside the file), refuse what could never be unloaded
- * (DF_STATIC_TLS, DF_1_NODELETE) and, with `copy`, write a PRIVATE copy beside it (O_EXCL, "<src>.uvgc-XXXXXX": no other
- * qdev-host process's or earlier load's file is ever touched; $ORIGIN still resolves) whose DT_SONAME is unique in this
- * process (glibc aliases objects by SONAME, so a copy of a loaded core would otherwise return the loaded one).  Returns
- * 0 (and the copy's path in out), or -errno with the reason in why; the caller unlinks the copy after dlopen. */
-static int shim_elf_prepare(const char *src, bool copy, char *out, size_t outsz, char *why, size_t whylen)
+/* One read of a core file (uvg-elf.c): its headers, tables and strings checked inside the file, DF_STATIC_TLS and
+ * DF_1_NODELETE refused (a core that could never be unloaded), and exactly those bytes written to a PRIVATE image
+ * beside it (O_EXCL, "<src>.uvgc-XXXXXX": no other qdev-host process's or earlier load's file is ever touched; $ORIGIN
+ * still resolves).  The boot core keeps its DT_SONAME; a reload's copy gets one unique in this process (glibc aliases
+ * objects by SONAME, so a copy of a loaded core would otherwise return the loaded one).  0 with the image's path in out
+ * and its descriptor in *fd, or -errno with the reason in why. */
+static int shim_elf_prepare(const char *src, bool unique, char *out, size_t outsz, int *fd, char *why, size_t whylen)
 {
     static uint64_t ctr;   /* the shim is never reloaded: unique for the life of the process */
     char soname[32];
     uvg_elf_info info;
-    int rc;
 
-    if (copy) {
+    if (unique) {
         snprintf(soname, sizeof(soname), "uvgc%06" PRIx64 ".so", __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED) & 0xffffff);
     }
-    /* checked first, written only after the flags passed */
-    rc = uvg_elf_private_copy(src, "uvgc", NULL, NULL, 0, &info, why, whylen);
-    if (rc) {
-        return rc;
-    }
-    if (info.dt_flags & DF_STATIC_TLS) {
-        snprintf(why, whylen, "core %s uses the static TLS model (DF_STATIC_TLS): it could never be unloaded "
-                 "(D-RELOAD-VKCTX)", src);
-        return -ENOEXEC;
-    }
-    if (info.dt_flags_1 & DF_1_NODELETE) {
-        snprintf(why, whylen, "core %s is linked NODELETE: it could never be unloaded", src);
-        return -ENOEXEC;
-    }
-    if (!copy) {
-        return 0;
-    }
-    return uvg_elf_private_copy(src, "uvgc", soname, out, outsz, &info, why, whylen);
+    return uvg_elf_private_copy(src, "uvgc", unique ? soname : NULL, true, out, outsz, fd, &info, why, whylen);
 }
 
 /* Load a core and check its ops; nothing of the running core is touched.  copy: a unique co-resident copy (every
@@ -192,6 +176,8 @@ static int shim_elf_prepare(const char *src, bool copy, char *out, size_t outsz,
 static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why, size_t whylen)
 {
     char uniq[PATH_MAX];
+    int ifd = -1;
+    bool same;
     uvg_core_v1_fn fn;
     const uvg_core_ops *ops;
     ShimCore *m;
@@ -200,19 +186,25 @@ static int shim_load_core(const char *path, bool copy, ShimCore **out, char *why
     struct { const char *name; const void *fn; } need[16];
     size_t nneed = 0;
 
-    r = shim_elf_prepare(path, copy, uniq, sizeof(uniq), why, whylen);
+    r = shim_elf_prepare(path, copy, uniq, sizeof(uniq), &ifd, why, whylen);
     if (r) {
         return r;
     }
-    h = dlopen(copy ? uniq : path, RTLD_NOW | RTLD_LOCAL);
-    if (copy) {
-        unlink(uniq);             /* the mapping survives; reloads do not accumulate files */
-    }
+    /* the checked image, never the donor path (boot included): a donor replaced meanwhile changes nothing */
+    h = dlopen(uniq, RTLD_NOW | RTLD_LOCAL);
+    same = uvg_elf_same_file(uniq, ifd);
+    unlink(uniq);                 /* the mapping survives; loads do not accumulate files */
+    close(ifd);
     if (!h) {
         const char *e = dlerror();
 
         snprintf(why, whylen, "dlopen core %s: %s", path, e ? e : "(no dlerror)");
         return -ELIBACC;
+    }
+    if (!same) {
+        snprintf(why, whylen, "core %.300s: the private image %.300s was replaced before it was loaded", path, uniq);
+        r = -EIO;
+        goto refuse;
     }
     fn = (uvg_core_v1_fn)dlsym(h, UVG_CORE_SYMBOL);
     ops = fn ? fn() : NULL;
@@ -367,6 +359,11 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         shim_core_fail("the device is down (an earlier core reload and its rollback failed): cold restart");
         return -ENODEV;
     }
+    if (sh.registry_lost) {
+        shim_core_fail("the guest RAM region registry is incomplete (an earlier allocation failed): a successor would "
+                       "miss a region: cold restart");
+        return -ENOMEM;
+    }
     {
         struct timespec ts;
 
@@ -423,6 +420,24 @@ static int shim_core_reload(const char *spec, uint32_t flags)
              sh.rec_crc, sh.rec_tags, rec.nfds, rec.nmaps);
     /* 4. the successor builds the device from it, quiesced */
     r = nw->ops->create(&nw->svc, &rec, &np, why, sizeof(why));
+    if (r == 0 && !np) {
+        /* a core that claims success without a device: not trusted (uvg-core.h: 0 and a non-NULL *priv) */
+        snprintf(why, sizeof(why), "core %.600s returned success from create without a device", path);
+        r = -EPROTO;
+    }
+    if (r == -ENOTRECOVERABLE) {
+        /* the failed creation pinned the record's backing (its Session's producers did not cease): never roll back onto
+         * it, never release it; the device goes down */
+        rec.adopted = true;
+        old->ops->free_record(&rec);
+        sh.active = NULL;
+        sh.priv = NULL;
+        shim_core_error("core %s refused the record at create and pinned its backing (%s): no rollback, guest GPU state "
+                        "lost, the device is down: cold restart", path, why);
+        shim_release(nw, NULL, "create failed, backing pinned");
+        shim_release(old, old_priv, "exported, successor pinned its backing");
+        return -ENOTRECOVERABLE;
+    }
     if (r == 0) {
         struct timespec ts;
 
@@ -453,6 +468,14 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         void *again = NULL;
         int r2 = old->ops->create(&old->svc, &rec, &again, why2, sizeof(why2));
 
+        if (r2 == 0 && !again) {
+            snprintf(why2, sizeof(why2), "core %s returned success from create without a device", old->path);
+            r2 = -EPROTO;
+        }
+        if (r2 == -ENOTRECOVERABLE) {
+            rec.adopted = true;       /* pinned by the failed rollback's Session: never released */
+        }
+
         if (r2 == 0) {
             rec.adopted = true;
             sh.priv = again;
@@ -464,6 +487,13 @@ static int shim_core_reload(const char *spec, uint32_t flags)
                                 "record with a fresh Session (export: %s): guest GPU state lost", path, why, old->path,
                                 lost_why);
                 return -ENOTRECOVERABLE;
+            }
+            if (flags & QDP_RELOAD_RESET) {
+                /* a reset record holds no state either: the exporter started fresh, as the operator consented */
+                shim_core_fail("core %s refused the record at create (%s); the rollback re-created %s from its reset "
+                               "record with a fresh Session (the guest GPU protocol restarts, as --reset consented): "
+                               "nothing was restored", path, why, old->path);
+                return r;
             }
             shim_core_fail("core %s refused the record at create (%s); ROLLBACK OK: %s re-created from its own record",
                            path, why, old->path);
@@ -624,8 +654,9 @@ static void shim_dma_register(void *priv, const qdp_dma_region *region)
         const qdp_dma_region **n = realloc(sh.regions, cap * sizeof(*n));
 
         if (!n) {
-            shim_log(0, "[ERROR] region registry: no memory; a later core would not see iova 0x%" PRIx64,
-                     region->iova);
+            sh.registry_lost = true;     /* core reloads are refused from now on: a successor would miss it */
+            shim_log(0, "[ERROR] region registry: no memory; a later core would not see iova 0x%" PRIx64
+                     ": core reloads refused (cold restart)", region->iova);
         } else {
             sh.regions = n;
             sh.cap = cap;
