@@ -151,6 +151,16 @@ plugins/%.so: plugins/%.c qdp.h $(VFU_DEP)
 plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V2_RELOAD -o $@ $< $(VFU_LIBS) -lpthread
 
+# ABI 5 variant without quiesce/resume (shim_core_test S5c: --quiesced is refused, never reported as done)
+plugins/test-v2/test-v5-noquiesce.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V5_NOQUIESCE -o $@ $< $(VFU_LIBS) -lpthread
+
+# the shim's test build (one-shot allocation faults under UVG_TEST_FAULT_DIR; never shipped)
+plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
+	@mkdir -p plugins/uniq-vgpu/test-stubs
+	$(CC) $(CFLAGS) -DUVG_SHIM_TEST_FAULTS -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
+	    -o $@ $(UVG_SHIM_SRC) -ldl
+
 # the shim: frozen after VM103's last-reboot package; libvfio-user only for its types (it calls none)
 plugins/uniq-vgpu/uniq-vgpu.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
@@ -249,7 +259,9 @@ plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uni
 	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
 	    plugins/uniq-vgpu/uvg-record.c
 
-UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test
+UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test \
+                      plugins/test-v2/test-v5-noquiesce.so plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so \
+                      plugins/uniq-vgpu/backing_A.so
 UVG_SHIM_TEST_REAL := $(wildcard plugins/uniq-vgpu/uvg-shim.c)
 ifneq ($(UVG_SHIM_TEST_REAL),)
 UVG_SHIM_TEST_DEPS += plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so \

@@ -1308,6 +1308,68 @@ static void test_control(void)
     host_stop(&h);
 }
 
+/* item 8: --quiesced is refused for a v5 plugin without a quiesce op, never reported as done; item 9: the shim's
+ * allocation failures are refusals with the running core serving; item 3: a lost region-registry entry refuses reloads */
+static void test_control_noquiesce_and_alloc(void)
+{
+    Host h = { 0 };
+    char args[600], faults[160], nq[600];
+    const char *saved_shim = shim;
+    int mem;
+
+    printf("== S5c T-HA-CTL: no fake quiesce; shim allocation and registry refusals\n");
+    snprintf(nq, sizeof(nq), "%s/../../test-v2/test-v5-noquiesce.so", stubdir);
+    shim = nq;
+    host_start(&h, "noq", "", NULL);
+    shim = saved_shim;
+    if (!host_alive(&h)) {
+        check(false, "S5c.0 qdev-host up with test-v5-noquiesce");
+    } else {
+        check(starts(ctl(&h, "core --quiesced flags"), "err") && strstr(reply, "no quiesce"),
+              "S5c.1 --quiesced with a plugin without quiesce is refused: %s", reply);
+        check(!strcmp(ctl(&h, "core flags"), "ok flags=2"), "S5c.2 a plain line passes (flags 2): %s", reply);
+        host_stop(&h);
+    }
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(nq, sizeof(nq), "%s/uniq-vgpu-shim-faults.so", stubdir);
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    shim = nq;
+    host_env[0] = faults;
+    host_start(&h, "shimfault", args, NULL);
+    host_env[0] = NULL;
+    shim = saved_shim;
+    if (!host_alive(&h)) {
+        check(false, "S5c.3 qdev-host up with the shim's test build");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("shim_core_alloc");
+    check(starts(ctl(&h, "reload core:%s --vm-paused", stub("B")), "err reload") && strstr(reply, "no memory") &&
+          fault_consumed("shim_core_alloc") && starts(ctl(&h, "core ident"), "ok id=A"),
+          "S5c.3 no memory for the successor's descriptor: refused before any hand-over, A serves: %.200s", reply);
+    arm_fault("shim_control_args");
+    check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s", stub("B")), "err") && strstr(reply, "no memory") &&
+          fault_consumed("shim_control_args") && starts(ctl(&h, "core ident"), "ok id=A"),
+          "S5c.4 no memory for the control reload's arguments: refused, A serves: %.200s", reply);
+    arm_fault("shim_registry_grow");
+    mem = memfd_create("s5c-ram", MFD_CLOEXEC);
+    if (mem >= 0 && ftruncate(mem, 1 << 20) == 0 && dma_map_fd(0x40000000, 1 << 20, mem, 0) == 0) {
+        check(fault_consumed("shim_registry_grow") &&
+              starts(ctl(&h, "reload core:%s --vm-paused", stub("B")), "err reload") && strstr(reply, "registry") &&
+              starts(ctl(&h, "core ident"), "ok id=A"),
+              "S5c.5 a region the registry could not record: every core reload is refused (a successor would miss "
+              "it): %.200s", reply);
+    } else {
+        check(false, "S5c.5 map a region");
+    }
+    if (mem >= 0) {
+        close(mem);
+    }
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
 /* ------------------------------------------------------------------------------------------------ QMP double
  * A VM monitor double for qdev-host's --vm-qmp: greeting, qmp_capabilities, query-status (running), stop, cont. */
 static struct {
@@ -1690,6 +1752,80 @@ static void test_real_core_faults(void)
     ctl(&h, "core info");
     check(kv_u64(reply, "handshake_gen") == hs0 + 1 && kv_u64(reply, "scan_ino") == kv_u64(info0, "scan_ino") &&
           bar0(0) == 0xD0B1E000u, "S6b.11 the successor serves a fresh Session on the same scanout: %.200s", reply);
+    /* (e) item 9: the copy of the Session state cannot be allocated (the -extra core exporting): LOST, never fatal */
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"), "S6b.13 N -> N': %s",
+          reply);
+    hs0 = kv_u64(ctl(&h, "core info"), "handshake_gen");
+    arm_fault("blob_alloc");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("blob_alloc") && starts(reply, "err reload") && strstr(reply, "could not be copied"),
+          "S6b.14 the Session state copy failed: a qualified LOST, not an allocator abort: %.240s", reply);
+    check(kv_u64(ctl(&h, "core info"), "handshake_gen") == hs0 + 1 && bar0(0) == 0xD0B1E000u && host_alive(&h),
+          "S6b.15 the successor serves a fresh Session");
+    /* (f) item 2: the successor's second render thread does not start (stateful and reset creation): the started one
+     * is joined before the failed core goes; the rollback serves with one set of threads */
+    arm_fault("render_start2");
+    ctl(&h, "reload core:%s --vm-paused", real_core_extra);
+    check(fault_consumed("render_start2") && starts(reply, "err reload") && strstr(reply, "ROLLBACK OK") &&
+          host_alive(&h) && threads_named(h.pid, "agfx-render") == 2,
+          "S6b.16 a partial worker start in a stateful creation: joined, rollback, 2 render threads: %.200s", reply);
+    arm_fault("render_start2");
+    ctl(&h, "reload core:%s --reset --allow-guest-gpu-loss --vm-paused", real_core_extra);
+    check(fault_consumed("render_start2") && starts(reply, "err reload") && strstr(reply, "fresh Session") &&
+          host_alive(&h) && threads_named(h.pid, "agfx-render") == 2,
+          "S6b.17 ... and in a reset creation: %.200s", reply);
+    /* (g) item 3: a guest RAM region of the replay cannot be mapped by the successor: refused, rollback */
+    {
+        int mem = memfd_create("s6b-ram", MFD_CLOEXEC);
+
+        if (mem >= 0 && ftruncate(mem, 1 << 20) == 0 && dma_map_fd(0x40000000, 1 << 20, mem, 0) == 0) {
+            arm_fault("replay_region");
+            ctl(&h, "reload core:%s --vm-paused", real_core_extra);
+            check(fault_consumed("replay_region") && starts(reply, "err reload") && strstr(reply, "replay") &&
+                  strstr(reply, "ROLLBACK OK") && bar0(0) == 0xD0B1E000u,
+                  "S6b.18 an incomplete region replay is a refusal (no unmapped tuple published): %.240s", reply);
+        } else {
+            check(false, "S6b.18 a guest RAM region for the replay case");
+        }
+        if (mem >= 0) {
+            close(mem);
+        }
+    }
+    /* (h) item 6: the predecessor's libmlapi file is replaced before the rollback: the rollback loads the image the
+     * predecessor ran on (kept), not the new file */
+    {
+        char ml2dir[160], ml2[200], donor[600], saved[620], cmd[1600];
+
+        snprintf(ml2dir, sizeof(ml2dir), "%s/ml2", rundir);
+        mkdir(ml2dir, 0700);
+        snprintf(ml2, sizeof(ml2), "%s/libmlapi.so", ml2dir);
+        snprintf(donor, sizeof(donor), "%s/libmlapi.so", mlapi_dir);
+        snprintf(saved, sizeof(saved), "%s/libmlapi.so.s6b-saved", mlapi_dir);
+        snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", donor, ml2);
+        if (system(cmd) == 0 && rename(donor, saved) == 0) {
+            file_put(donor, "not a library: published over the predecessor's file");
+            arm_fault("will_resume");
+            ctl(&h, "reload core:%s,qmu=%s --vm-paused", real_core, ml2);
+            check(fault_consumed("will_resume") && starts(reply, "err reload") && strstr(reply, "ROLLBACK OK") &&
+                  bar0(0) == 0xD0B1E000u,
+                  "S6b.19 rollback after the predecessor's libmlapi path was replaced: the kept image is loaded: %.240s",
+                  reply);
+            rename(saved, donor);
+        } else {
+            check(false, "S6b.19 set up the replaced predecessor library");
+        }
+    }
+    /* (i) item 10: a retired core releases the descriptor a swap installed */
+    if (access("plugins/uniq-vgpu/backing_A.so", R_OK) == 0) {
+        ctl(&h, "reload core:%s --vm-paused", real_core);
+        check(starts(ctl(&h, "swap plugins/uniq-vgpu/backing_A.so"), "ok") && maps_with(h.pid, "backing_A") >= 1,
+              "S6b.20 a backing swap installed backing_A (%d mappings): %.120s", maps_with(h.pid, "backing_A"), reply);
+        check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:") &&
+              maps_with(h.pid, "backing_A") == 0, "S6b.21 the retired core released it (%d mappings left)",
+              maps_with(h.pid, "backing_A"));
+    } else {
+        check(false, "S6b.20 backing_A.so fixture");
+    }
     check(host_alive(&h), "S6b.12 qdev-host alive");
     client_close();
     usleep(300 * 1000);
@@ -1704,7 +1840,7 @@ static void test_record_qualification(void)
     const char *cases[][2] = {
         { "short_config", "CONFIG" }, { "dup_tag", "more than once" }, { "no_counters", "COUNTERS" },
         { "record_write_all", "device is down" }, { "bad_front", "scanout" }, { "bad_irq_index", "IRQ" },
-        { "bad_ui", "ui_info" }, { "rel_lib", "QMU_INSTANCE" },
+        { "bad_ui", "ui_info" }, { "rel_lib", "QMU_INSTANCE" }, { "bad_held", "scanout" }, { "bad_map_len", "VRAM" },
     };
 
     printf("== S6c T-HA-SCHEMA: required tags and fields of the production record\n");
@@ -1784,14 +1920,19 @@ static void test_producer_ownership(void)
     client_connect(&h);
     arm_fault("quiesce_throw");
     ctl(&h, "reload core:%s --vm-paused", real_core);
-    st = host_wait_exit(&h, 5000);
-    check(fault_consumed("quiesce_throw") && st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT &&
-          log_has(&h, "instance of 'OriginalEscape'"),
-          "S6d.4 the stored exception propagated unchanged (terminate: OriginalEscape; status 0x%x)", st);
+    check(fault_consumed("quiesce_throw") && starts(reply, "err reload") && strstr(reply, "device is down") &&
+          host_alive(&h), "S6d.4 a stored producer exception: a controlled terminal (the Session kept, the device down, "
+          "the reply sent): %.200s", reply);
     check(!log_after(&h, "FAULT quiesce_throw", "session destroyed") &&
           !log_after(&h, "FAULT quiesce_throw", "device exported"),
           "S6d.5 no teardown or export after the escaping quiesce");
     client_close();
+    usleep(200 * 1000);
+    kill(h.pid, SIGTERM);
+    st = host_wait_exit(&h, 10000);
+    check(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && log_has(&h, "instance of 'OriginalEscape'"),
+          "S6d.5b at exit the exact stored exception is rethrown before the PCI parent goes (OriginalEscape; status "
+          "0x%x)", st);
     host_stop(&h);
 
     /* (c) failed create: the successor's own producers do not quiesce after its resume was refused: no teardown, no
@@ -1812,6 +1953,28 @@ static void test_producer_ownership(void)
           "S6d.7 the failed creation's Session was not destroyed; BAR0 all-ones; qdev-host alive");
     client_close();
     usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (d) failed create with a stored exception in the new Session's producers: kept, down, rethrown at exit */
+    host_env[0] = faults;
+    host_start(&h, "stuck4", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.8 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("will_resume_throw");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume_throw") && starts(reply, "err reload") && strstr(reply, "device is down") &&
+          host_alive(&h) && !log_after(&h, "FAULT will_resume_throw", "session destroyed"),
+          "S6d.8 failed create, stored exception: the new Session kept, no rollback, down: %.200s", reply);
+    client_close();
+    usleep(200 * 1000);
+    kill(h.pid, SIGTERM);
+    st = host_wait_exit(&h, 10000);
+    check(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && log_has(&h, "instance of 'OriginalEscape'"),
+          "S6d.9 ... and its exception rethrown at exit (status 0x%x)", st);
     host_stop(&h);
 }
 
@@ -1860,6 +2023,7 @@ int main(int argc, char **argv)
     test_residue();
     test_control();
     test_control_vm_stopped();
+    test_control_noquiesce_and_alloc();
     if (real_core) {
         test_real_core_outgoing();
         test_real_core_faults();
