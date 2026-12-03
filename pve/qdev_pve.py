@@ -787,7 +787,8 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
     output, B drives none, their generations read), then A detached (pinned, its master dropped), then B attached
     with A's options (pinned); if B refuses, A is attached again (rollback).  A lost or malformed reply is reconciled
     from the device's status.  Neither guest is touched.  The saved kms= follows only a completed move: B's config
-    is written before A's is cleared, so at every point at least one config names the output."""
+    is written before A's is cleared.  An unsaved source or a concurrent config writer can leave saved ownership
+    unconfirmed if persistence fails."""
     conf_a, dev_a = display_device(src_vmid, src_id)
     conf_b, dev_b = display_device(dst_vmid, dst_id)
     if src_vmid == dst_vmid and dev_a["id"] == dev_b["id"]:
@@ -857,31 +858,32 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
             rollback(f"attach reply lost ({e}) and not attached")
     except QdevError as e:
         rollback(str(e))
-    # 3. the saved owner: B first, then A (a failure leaves at least one config naming the output)
+    # 3. The saved owner: B first, then A. An unsaved source and concurrent writers need separate qualification.
     if persist:
+        caution = "saved ownership is unconfirmed; inspect both device configurations before a cold restart"
         if src_vmid == dst_vmid:
-            conf = load_conf(src_vmid)
-            da, db = find_device(conf, dev_a["id"]), find_device(conf, dev_b["id"])
-            _set_kms(db, spec, copy=copy_a, follow=follow_b, take_console=take_b)
-            _set_kms(da, None)
             try:
+                conf = load_conf(src_vmid)
+                da, db = find_device(conf, dev_a["id"]), find_device(conf, dev_b["id"])
+                if not da:
+                    raise QdevError(f"VM {src_vmid} has no device {dev_a['id']} any more")
+                if not db:
+                    raise QdevError(f"VM {dst_vmid} has no device {dev_b['id']} any more")
+                _set_kms(db, spec, copy=copy_a, follow=follow_b, take_console=take_b)
+                _set_kms(da, None)
                 save_conf(conf)
-            except OSError as e:
-                raise QdevError(f"move {spec} done live; VM {src_vmid}'s config could not be saved ({e}): it still names "
-                                f"{dev_a['id']} (a cold start gives the output back to it)")
+            except (OSError, QdevError) as e:
+                raise QdevError(f"move {spec} done live; VM {src_vmid}'s config could not be updated ({e}); {caution}")
         else:
             try:
                 _persist_kms(dst_vmid, dev_b["id"], spec, copy=copy_a, follow=follow_b, take_console=take_b)
-            except OSError as e:
-                raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config could not be saved ({e}); VM "
-                                f"{src_vmid}'s saved kms= still names {spec} (a cold start gives it back to VM "
-                                f"{src_vmid}); run display-attach on VM {dst_vmid} again to save it")
+            except (OSError, QdevError) as e:
+                raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config could not be saved ({e}); {caution}")
             try:
                 _persist_kms(src_vmid, dev_a["id"], None)
-            except OSError as e:
-                raise QdevError(f"move {spec} done live, VM {dst_vmid} saved; VM {src_vmid}'s kms= could not be cleared "
-                                f"({e}): both configs name {spec} (the second to start is refused the card): run "
-                                f"qdevctl display-detach {src_vmid} --id {dev_a['id']} once it runs, or edit the device")
+            except (OSError, QdevError) as e:
+                raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config save returned success, but VM "
+                                f"{src_vmid}'s kms= could not be cleared ({e}); {caution}")
         out.append(f"saved: VM {dst_vmid} {dev_b['id']} kms={spec} {kms_policy(follow_b, take_b)}, VM {src_vmid} "
                    f"{dev_a['id']} kms cleared")
     return out

@@ -419,10 +419,26 @@ class DisplayMoveR3(unittest.TestCase):
             real(conf)
         n.Q.save_conf = refuse_103
         rc, _, err = n.cli_err("display-move", 145, 103)
-        self.assertEqual(rc, 1); self.assertIn("done live", err); self.assertIn("still names", err)
+        self.assertEqual(rc, 1); self.assertIn("done live", err); self.assertIn("saved ownership is unconfirmed", err)
+        self.assertNotIn("run display-attach", err)
         self.assertEqual(n.dev[103].attached, SPEC)      # the live move stands
         self.assertEqual(n.conf_kms(145)[0], SPEC)       # the saved owner is still A, never nobody
         self.assertEqual(n.conf_policy(145), "strict,follow")
+
+    def test_config_save_refused_after_unsaved_source(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC, "--no-persist")
+        real = n.Q.save_conf
+        def refuse_103(conf):
+            if conf["vmid"] == 103:
+                raise OSError("destination write refused")
+            return real(conf)
+        n.Q.save_conf = refuse_103
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("done live", err); self.assertIn("saved ownership is unconfirmed", err)
+        self.assertNotIn("still names", err); self.assertNotIn("run display-attach", err)
+        self.assertIsNone(n.conf_kms(145)[0]); self.assertIsNone(n.conf_kms(103)[0])
+        self.assertIsNone(n.dev[145].attached); self.assertEqual(n.dev[103].attached, SPEC)
 
     def test_save_conf_private_temporary(self):
         n = Node(self)

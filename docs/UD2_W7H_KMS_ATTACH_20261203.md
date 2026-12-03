@@ -82,8 +82,9 @@ the same stable patch ID. The final stack and its evidence must be checked again
     (a card-only legacy spec is refused untouched), B drives none, and both generations are read. Then it detaches
     A and attaches B, each pinned to its generation. Replies are typed: a delivered `err` is a refusal; a lost or
     malformed reply (a bare `ok` included) is reconciled from the device's status. A refusal by B attaches A again.
-  - Move saves B's config before clearing A's, so every partial failure leaves at least one saved owner and the
-    error names the next step. `save_conf` writes through a private temporary file in the config directory.
+  - Move attempts to save B's config before clearing A's. An unsaved source or concurrent config writer can leave
+    saved ownership unconfirmed after a failure. `save_conf` writes through a private temporary file in the config
+    directory; serialization and a safe persistence retry remain open.
   - The verb is `core kms` when the device's core answers it, else `kms`. The W6 production core answers
     `core kms status` with an error, so `kms` is used.
 
@@ -305,6 +306,22 @@ values were `7e2fec3cdad2bbff9ad864dfd9d293589194f22f41fa2ff1fd85d71c47a6ea77` a
 ownership assertion was corrected: it returned 21/22 before and 22/22 after. AppleVirgl
 `evidence/runs/audit-ud2-w7h-r4-20261203/rollback-red/` and `rollback-green/` contain inputs and bounded logs. No
 real monitor or guest was exercised.
+
+### Auditor follow-up: persistence failure context
+
+After a live move, a failed destination save or source clear now reports the failed operation and unconfirmed saved
+ownership, and asks for both configurations to be inspected before a cold restart. It no longer asserts an owner or
+recommends live attach/detach retries that the current binding would refuse. If either device disappears from the
+configuration, both cross-VM and same-VM paths report a contextual failure rather than losing the live-move context
+or dereferencing a missing device. Save ordering is unchanged; safe persistence retries and concurrent config updates
+remain open.
+
+A compiled native test drives the production move through scoped device/config doubles for an initially unsaved
+source, a failed source clear, a removed destination and same-VM removal. Identical tests returned 0/4 on `241cf89`
+and 4/4 after repair. Test and driver SHA-256 values were `26f2829ebfcd487f6ef58d21ec14e5673068f74e966672060f7546aeae50ae29`
+and `e3b8120bdf890ae52bd2fb802c3ad98364fe11bfcc9cca4e9a1834ab6e4d814c`. The PVE socket-double suite went from 21/23
+to 23/23, including the unsaved-source case. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/persist-red/` and
+`persist-green/` contain inputs and bounded logs. No real PVE, DRM or guest was exercised.
 
 ## 5. Holds and debts
 

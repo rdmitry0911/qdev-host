@@ -193,6 +193,13 @@ tools/pve-rollback-outcome-test: tools/pve-rollback-outcome-test.c tests/pve/rol
 pve-rollback-outcome-test: tools/pve-rollback-outcome-test
 	tools/pve-rollback-outcome-test
 
+# Native assertions for contextual move-persistence failure reporting.
+tools/pve-persist-outcome-test: tools/pve-persist-outcome-test.c tests/pve/persist_outcome_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-persist-outcome-test
+pve-persist-outcome-test: tools/pve-persist-outcome-test
+	tools/pve-persist-outcome-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so
