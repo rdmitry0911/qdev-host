@@ -117,7 +117,18 @@ int t_fstat(int fd, struct stat *st);
 #define drmPrimeFDToHandle t_drmPrimeFDToHandle
 #define drmIoctl t_drmIoctl
 #include "kms-sink.c"
+/* A failed enabled mapping has no pixels. Suppress that invalid call only in the RED fixture so the binding's
+ * response and cleanup can be observed without dereferencing NULL. All qualified scanouts reach the real sink. */
+static int null_scanout_calls;
+static void t_binding_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                              int fd, uint32_t offset)
+{
+    if (enabled && !pix) { null_scanout_calls++; return; }
+    kms_scanout(k, pix, w, h, stride, enabled, fd, offset);
+}
+#define kms_scanout t_binding_scanout
 #include "kms-bind.c"
+#undef kms_scanout
 #undef mmap
 #undef open
 #undef close
@@ -514,7 +525,7 @@ static void rm_rf(const char *p) { g_autofree char *cmd = g_strdup_printf("rm -r
 #define FW 64
 #define FH 48
 static struct { int fd; uint8_t *pix; uint32_t w, h, stride; bool have_scan; kmsb_cursor cur; uint32_t glyph[8 * 8];
-                int sink_adds, sink_removes; kms_t *sink; int ui_calls; uint32_t ui_w, ui_h; uint16_t ui_wmm, ui_hmm;
+                int sink_adds, sink_removes, map_errno; kms_t *sink; int ui_calls; uint32_t ui_w, ui_h; uint16_t ui_wmm, ui_hmm;
                 int mon_events; kmsb_monitor_info last; int status_events; char last_status[32]; bool no_ui;
                 int ui_ret; uint32_t ui_mhz; } F;
 static uint32_t frame_px(int x, int y) { return (uint32_t)((x * 7 + y * 13) & 0xff) | ((uint32_t)(x * 29 & 0xff) << 8) | ((uint32_t)((y * 37 + 5) & 0xff) << 16); }
@@ -533,7 +544,8 @@ static void make_frame(uint32_t w, uint32_t h)
 static bool f_get_scanout(void *ctx, kmsb_scanout *o)
 {
     if (!F.have_scan) return false;
-    *o = (kmsb_scanout){ .enabled = true, .pix = F.pix, .width = F.w, .height = F.h, .stride = F.stride, .fd = F.fd, .offset = 0 };
+    *o = (kmsb_scanout){ .enabled = true, .pix = F.map_errno ? NULL : F.pix, .width = F.w, .height = F.h,
+                         .stride = F.stride, .fd = F.fd, .offset = 0, .map_errno = F.map_errno };
     return true;
 }
 static bool f_get_cursor(void *ctx, kmsb_cursor *o) { if (!F.cur.have) return false; *o = F.cur; return true; }
@@ -1003,6 +1015,21 @@ static void qh01_setup_failures(void)
     int rc = attach(b, "", r, sizeof(r));
     CHECK(rc == 0 && strstr(r, "no-scanout") && kmsb_kms(b) && tr_count("setcrtc") == 0,
           "QH-KMS-01d no picture yet: attached, \"no-scanout\" (the mode is set with the first frame): %s", r);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    F.map_errno = ENOMEM;
+    null_scanout_calls = 0;
+    b = mkb();
+    kmsb_attach_opts opts = {0};
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &opts, r, sizeof(r));
+    kmsb_status st; kmsb_get_status(b, &st);
+    CHECK(rc == -ENOMEM && strstr(r, "scanout map") && !kmsb_kms(b) && !st.attached &&
+          st.attaches == 0 && st.generation == 0 && null_scanout_calls == 0,
+          "QH-KMS-01e failed enabled scanout mapping refuses with ENOMEM before the sink: rc %d, null calls %d, %s",
+          rc, null_scanout_calls, r);
+    CHECK(F.sink_adds == 1 && F.sink_removes == 1 && F.mon_events == 0 && nothing_held() && D.opens == D.closes,
+          "QH-KMS-01e failed mapping removes the sink and releases ownership without an event");
     kmsb_free(b);
 }
 

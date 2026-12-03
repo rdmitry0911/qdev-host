@@ -413,19 +413,20 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     kms_set_allow_zero_copy(k, !o->copy);
     /* the sink joins the feed, then the device's current picture is replayed into it: it must reach the CRTC */
     if (b->feed.sink_add) b->feed.sink_add(b->feed.ctx, k);
-    kmsb_scanout s;
+    kmsb_scanout s = {0};
     bool have_scan = b->feed.get_scanout && b->feed.get_scanout(b->feed.ctx, &s);
-    if (have_scan) kms_scanout(k, s.pix, s.width, s.height, s.stride, s.enabled, s.fd, s.offset);
+    int map_error = have_scan && s.enabled && s.map_errno > 0 ? s.map_errno : 0;
+    if (have_scan && !map_error) kms_scanout(k, s.pix, s.width, s.height, s.stride, s.enabled, s.fd, s.offset);
     kms_state ks; kms_get_state(k, &ks);
-    if (have_scan && s.enabled && !ks.mode_set) {
-        int e = ks.setup_errno ? ks.setup_errno : EIO;
+    if (have_scan && s.enabled && (map_error || !ks.mode_set)) {
+        int e = map_error ? map_error : (ks.setup_errno ? ks.setup_errno : EIO);
         char kc[32], kn[32];
         snprintf(kc, sizeof(kc), "%s", kms_card_name(k)); snprintf(kn, sizeof(kn), "%s", kms_connector_name(k));
         if (b->feed.sink_remove) b->feed.sink_remove(b->feed.ctx, k);
         kms_close_report rep;
         kms_close_ex(k, &rep);                                     /* the route back, DropMaster, close */
         app(msg, n, &w, "%s:%s: the scan-out could not be set up (%s: %s); nothing is bound", kc, kn,
-            ks.setup_step[0] ? ks.setup_step : "setup", strerror(e));
+            map_error ? "scanout map" : (ks.setup_step[0] ? ks.setup_step : "setup"), strerror(e));
         if (rep.cursor_err || rep.crtc_err || rep.dpms_err)
             app(msg, n, &w, " (restore degraded: cursor=%s crtc=%s dpms=%s)", errname(rep.cursor_err),
                 errname(rep.crtc_err), errname(rep.dpms_err));

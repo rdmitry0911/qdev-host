@@ -70,6 +70,7 @@ typedef struct {
     uint32_t width, height, stride;
     int fd;                         /* the pixels as a file for zero-copy (memfd), -1: none */
     uint32_t offset;
+    int map_errno;                  /* positive errno when an enabled picture could not be mapped, else 0 */
 } kmsb_scanout;
 
 typedef struct {

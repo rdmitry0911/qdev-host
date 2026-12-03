@@ -144,6 +144,13 @@ tools/kms-attach-test: tools/kms-attach-test.c kms-bind.c kms-bind.h kms-sink.c 
 kms-attach-test: tools/kms-attach-test
 	tools/kms-attach-test
 
+# The real qdev-host scanout state and KMS feed, with only the mapping boundary doubled.
+tools/kms-feed-test: tools/kms-feed-test.c qdev-host.c kms-bind.h scanout-flip.h qdp.h dbus/dbus-display1.h
+	$(CC) $(CFLAGS) -Wno-unused-function -ffunction-sections -fdata-sections -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -Wl,--gc-sections -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread -lm
+.PHONY: kms-feed-test
+kms-feed-test: tools/kms-feed-test
+	tools/kms-feed-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

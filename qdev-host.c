@@ -336,6 +336,7 @@ static struct {
     qdp_scanout cur;        /* current scanout (enabled == false: blank) */
     qdp_scanout_maps maps;  /* IDLE-PATH-1a: the mapped slots of the current mode (scanout-flip.h), one map per slot */
     uint8_t *pix;           /* first pixel of the current slot */
+    int map_errno;          /* enabled scanout exists, but its latest host map failed */
     uint64_t flips;         /* slot flips taken without a mode change */
     uint8_t *shadow;        /* last pixels sent (width*4*height, packed); none with plugin damage */
     bool shadow_stale;
@@ -349,7 +350,7 @@ static void *disp_mmap(void *ud, int fd, size_t aligned, size_t len)
 {
     (void)ud;
     uint8_t *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, aligned);
-    if (m == MAP_FAILED) { LOG("mmap scanout: %s", strerror(errno)); return NULL; }
+    if (m == MAP_FAILED) { int e = errno; LOG("mmap scanout: %s", strerror(e)); errno = e; return NULL; }
     return m;
 }
 static void disp_munmap(void *ud, void *base, size_t len) { (void)ud; munmap(base, len); }
@@ -414,9 +415,13 @@ static void disp_notify_scanout(void)
 static bool disp_set_mode(const qdp_scanout *now)
 {
     const enum qdp_scanout_change ch = qdp_scanout_classify(&disp.cur, now);
-    if (ch == QDP_SC_SAME) return false;
+    if (ch == QDP_SC_SAME) {
+        if (!now->enabled) disp.map_errno = 0; /* an explicit blank supersedes an earlier failed map */
+        return false;
+    }
     if (ch == QDP_SC_FLIP && disp_map(now)) {
         disp.cur = *now;
+        disp.map_errno = 0;
         disp.flips++;
         for (guint i = 0; i < disp.sinks->len; i++) {
             sink_t *s = g_ptr_array_index(disp.sinks, i);
@@ -426,7 +431,14 @@ static bool disp_set_mode(const qdp_scanout *now)
     }
     disp_unmap();
     disp.cur = *now;
-    if (now->enabled && !disp_map(now)) disp.cur.enabled = false;
+    disp.map_errno = 0;
+    if (now->enabled) {
+        errno = 0;
+        if (!disp_map(now)) {
+            disp.map_errno = errno ? errno : EIO;
+            disp.cur.enabled = false;
+        }
+    }
     LOG("scanout %s %ux%u stride %u fmt 0x%x", disp.cur.enabled ? "on" : "off",
         now->width, now->height, now->stride, now->pixman_format);
     disp_notify_scanout();
@@ -2561,6 +2573,12 @@ static void ensure_reload_safe_allocator_env(char **argv)
 /* ------------------------------------------------- the monitor binding's view of this device (kms-bind feed) */
 static bool kms_feed_scanout(void *ctx, kmsb_scanout *o)
 {
+    if (disp.map_errno) {
+        *o = (kmsb_scanout){ .enabled = true, .width = disp.cur.width, .height = disp.cur.height,
+                             .stride = disp.cur.stride, .fd = disp.cur.fd, .offset = disp.cur.offset,
+                             .map_errno = disp.map_errno };
+        return true;
+    }
     if (!disp.cur.enabled || !disp.pix) return false;
     *o = (kmsb_scanout){ .enabled = true, .pix = disp.pix, .width = disp.cur.width, .height = disp.cur.height,
                          .stride = disp.cur.stride, .fd = disp.cur.fd, .offset = disp.cur.offset };

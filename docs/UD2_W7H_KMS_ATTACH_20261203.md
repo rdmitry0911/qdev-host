@@ -129,10 +129,28 @@ and `EIO` independently and retaining the first CRTC error. Test source SHA-256 
 AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/errno-red/` and `errno-green/`. These are component-double
 observations, not real DRM, monitor, guest or E2E evidence.
 
+### Auditor follow-up: a failed scanout map is not an absent picture
+
+qdev-host now retains the errno when an enabled plugin scanout cannot be mapped. Its internal KMS feed carries that
+failure as a positive `map_errno`; the binding refuses the attach, removes the sink and releases ownership before an
+unavailable pixel pointer reaches the sink. An actually absent or disabled picture still permits `no-scanout`. A
+successful retry or an explicit disable clears the error, including after a failed slot flip. This changes the internal
+`kmsb_scanout` callback record; the future K-core adapter and any binary/version-skew handling remain separate gates.
+
+The production `disp_set_mode` and `kms_feed_scanout` run in a native test with a scoped map double, including normal,
+failed and recovered maps, a failed slot flip and explicit disable. A real `mmap` failure checks the errno around
+logging. The binding's QH-KMS-01e uses a DRM/sysfs double and suppresses only the invalid null-pixel sink call on RED;
+GREEN must refuse before that call and release the card. With an added declaration for the test record and otherwise
+unmodified production at `bed8397`, the feed test was 6 pass / 2 fail and the binding test 147 pass / 1 fail. The
+same tests passed 8/0 and 148/0 after the repair; qdev-host compiled and the existing scanout-flip suite passed 22/0.
+Exact test and source hashes, scaffold, commands and logs are in AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/scanout-red2/` and `scanout-green2/`. This is CPU component evidence, not
+real DRM, GPU, monitor or E2E evidence.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
-  lists the remaining DPMS/startup restoration, scanout-map terminal, hotplug snapshot, control framing,
+  lists the remaining DPMS/startup restoration, hotplug snapshot, control framing,
   move reconciliation/legacy rollback/persistence, cursor visibility and KMSB export defects. The r4 restack
   alone did not repair them. See the ruling for the exact preconditions and source locations.
 - The pathname pin is checked in native QH-KMS-14a/c/g/i/j with a DRM boundary double, including refusal and handle
