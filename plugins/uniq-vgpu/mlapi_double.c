@@ -9,8 +9,10 @@
  *
  * One-shot faults (W6 rework, T-HA-RB / T-HA-OUT): with UVG_TEST_FAULT_DIR set, a file named after a fault point in
  * that directory makes the next call at that point fail, and is removed: finish_suspend (finishSuspend fails after
- * willSuspend accepted), quiesce_producers (the host-callback producers do not quiesce), will_resume (willResume
- * refuses the state).
+ * willSuspend accepted), quiesce_producers (the host-callback producers do not quiesce: QMU_ERROR, no exception),
+ * quiesce_throw (QMU_ERROR and the stored exception: qmu_session_rethrow_quiesce, mlapi_double_throw.cpp, throws it),
+ * will_resume (willResume refuses the state), will_resume_stuck (willResume refuses and this instance's next producer
+ * quiesce fails), create_session (qmu_create_extended returns NULL), mode_list (qmu_display_set_mode_list fails).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -29,6 +31,8 @@
 #define EXPORT __attribute__((visibility("default")))
 #define DOUBLE_BLOB "DSGP-DOUBLE-v1:root=0x1000:fifo=0x2000:protocol=6"
 
+void qmu_double_arm_escape(void);   /* mlapi_double_throw.cpp */
+static bool stuck_quiesce;           /* this instance: the next producer quiesce fails (will_resume_stuck) */
 static qmu_log_callback_fn log_cb;
 static void *log_ctx;
 static int sessions_live;
@@ -63,6 +67,10 @@ static void dlog(qmu_log_level level, const char *fmt, ...)
 
 EXPORT qmu_session *qmu_create_extended(const qmu_extended_config *cfg, const qmu_extended_callbacks *cb)
 {
+    if (fault("create_session")) {
+        dlog(QMU_LOG_INFO, "double: FAULT create_session");
+        return NULL;
+    }
     sessions_live++;
     sessions_made++;
     dlog(QMU_LOG_INFO, "libmlapi built DOUBLE marker=mlapi-double session=%u", sessions_made);
@@ -81,13 +89,18 @@ EXPORT uint64_t qmu_mmio_read(qmu_session *s, uint32_t offset, unsigned size) { 
 EXPORT void qmu_mmio_write(qmu_session *s, uint32_t offset, uint64_t value, unsigned size) {}
 EXPORT qmu_status qmu_session_quiesce_host_callback_producers_deferred(qmu_session *s)
 {
-    if (fault("quiesce_producers")) {
+    if (stuck_quiesce || fault("quiesce_producers")) {
+        stuck_quiesce = false;
         dlog(QMU_LOG_INFO, "double: FAULT quiesce_producers");
+        return QMU_ERROR;
+    }
+    if (fault("quiesce_throw")) {
+        dlog(QMU_LOG_INFO, "double: FAULT quiesce_throw (exception stored)");
+        qmu_double_arm_escape();
         return QMU_ERROR;
     }
     return QMU_OK;
 }
-EXPORT void qmu_session_rethrow_quiesce(qmu_session *s) {}
 EXPORT qmu_status qmu_session_finish_retirement_for_exit(qmu_session *s) { return QMU_OK; }
 EXPORT struct qmu_vulkan_ctx *qmu_session_get_vulkan(qmu_session *s) { return (struct qmu_vulkan_ctx *)&vk_obj; }
 EXPORT qmu_session_work *qmu_session_acquire_host_work(qmu_session *s)
@@ -131,6 +144,10 @@ EXPORT qmu_status qmu_session_reset_for_device_reset(qmu_session *s) { return QM
 EXPORT qmu_status qmu_display_set_mode_list(qmu_session *s, uint32_t port, const qmu_display_mode *modes, uint32_t count,
                                             const qmu_display_settings *settings)
 {
+    if (fault("mode_list")) {
+        dlog(QMU_LOG_INFO, "double: FAULT mode_list");
+        return QMU_ERROR;
+    }
     dlog(QMU_LOG_INFO, "double: mode list %u entr%s, first %ux%u", count, count == 1 ? "y" : "ies",
          count ? modes[0].width : 0, count ? modes[0].height : 0);
     return QMU_OK;
@@ -176,6 +193,12 @@ EXPORT qmu_status qmu_session_finish_suspend(qmu_session *s, void **blob, size_t
 }
 EXPORT qmu_status qmu_session_will_resume(qmu_session *s, const void *blob, size_t len, uint32_t *code)
 {
+    if (fault("will_resume_stuck")) {
+        *code = 9;
+        stuck_quiesce = true;
+        dlog(QMU_LOG_INFO, "double: FAULT will_resume_stuck");
+        return QMU_INVALID_ARGUMENT;
+    }
     if (fault("will_resume")) {
         *code = 9;
         dlog(QMU_LOG_INFO, "double: FAULT will_resume");

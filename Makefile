@@ -235,11 +235,13 @@ $(UVG_TDIR)/stub_%.so: $(UVG_STUB_SRC) $(UVG_STUB_HDR) $(VFU_DEP)
 	    -Wl,-soname,uniq-vgpu-stub-core.so -o $@ $(UVG_STUB_SRC) $(VFU_LIBS)
 
 # the libmlapi double (SONAME libmlapi.so, found through LD_LIBRARY_PATH by the production core under test)
-plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c
+plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
 	@test -n "$(QMETAL_INCLUDE)" || { echo "the libmlapi double needs QMETAL_INCLUDE" >&2; exit 1; }
 	@mkdir -p plugins/uniq-vgpu/test-mlapi
-	$(CC) $(CFLAGS) -fPIC -shared -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) \
-	    -Wl,-soname,libmlapi.so -o $@ $<
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) -c -o $@.c.o $<
+	$(CXX) $(CFLAGS) -fPIC -fvisibility=hidden -c -o $@.cpp.o plugins/uniq-vgpu/mlapi_double_throw.cpp
+	$(CXX) -shared -Wl,-soname,libmlapi.so -o $@ $@.c.o $@.cpp.o
+	rm -f $@.c.o $@.cpp.o
 
 plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uniq-vgpu/uvg-record.c \
                                   plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
