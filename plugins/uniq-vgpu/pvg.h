@@ -307,6 +307,7 @@ typedef struct PvgState {
     /* last accepted UI size request (host main loop only) */
     bool ui_info_accepted;
     qdp_ui_info ui_info_last;
+    bool producers_stuck;          /* UD1-W6: an export whose Session callback producers did not quiesce */
 
     vfu_ctx_t *vfu;
     const qdp_host_ops *host_ops;

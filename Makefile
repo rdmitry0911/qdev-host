@@ -46,10 +46,10 @@ GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
 # UD-1 H-A: uniq-vgpu.so is the frozen SHIM qdev-host loads (uvg-shim.c: no QMetal, no libmlapi); the device is the
 # reloadable CORE uniq-vgpu-core.so (the former plugin sources + uvg-record.c), loaded by the shim from core=PATH or
 # from next to it.  Both are built when QMETAL_INCLUDE is given.
-UVG_SHIM_SRC := plugins/uniq-vgpu/uvg-shim.c plugins/uniq-vgpu/uvg-record.c
-UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h qdp.h
-UVG_CORE_SRC := $(UNIQ_VGPU_SRC) plugins/uniq-vgpu/uvg-record.c
-UVG_CORE_HDR := $(UNIQ_VGPU_HDR) plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h
+UVG_SHIM_SRC := plugins/uniq-vgpu/uvg-shim.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
+UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h qdp.h
+UVG_CORE_SRC := $(UNIQ_VGPU_SRC) plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
+UVG_CORE_HDR := $(UNIQ_VGPU_HDR) plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h
 ifneq ($(QMETAL_INCLUDE),)
 PLUGINS += plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so
 endif
