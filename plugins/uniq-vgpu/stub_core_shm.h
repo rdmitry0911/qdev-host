@@ -8,7 +8,7 @@
 #define STUB_CORE_SHM_H
 #include <stdint.h>
 
-#define STUB_MAX_SLOTS 160
+#define STUB_MAX_SLOTS 256
 
 typedef struct stub_slot {
     char     id[16];

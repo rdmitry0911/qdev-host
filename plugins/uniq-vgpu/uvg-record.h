@@ -10,8 +10,9 @@
  * silent.  The QMetal Session blob (DSGP v2 + QMXT) travels as one opaque tag.
  *
  * Payloads are field lists: each field a u64 (uvg_p_u64) or a length-prefixed byte string (uvg_p_bytes), in an order
- * fixed per tag; a later writer appends fields, a reader takes the fields it knows and ignores the rest, and a missing
- * trailing field reads as absent.  Plain C, no allocator but the caller's malloc/free (each core frees what it made).
+ * fixed per tag; a later writer appends fields, a reader takes the fields it knows and ignores the rest.  A field the
+ * tag's v1 schema requires is read with uvg_f_req_* (absent = the record is refused); only a field a later version
+ * appended is read with a versioned default (uvg_f_u64 def).  A tag id appears at most once (uvg_r_unique).  Plain C, no allocator but the caller's malloc/free (each core frees what it made).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -65,11 +66,16 @@ int  uvg_r_next(const uint8_t *body, size_t body_len, size_t *off, uvg_tag_view 
 /* The first entry with this tag id (either must-understand state), or false. */
 bool uvg_r_find(const uint8_t *body, size_t body_len, uint32_t tag_id, uvg_tag_view *t);
 
+/* Every tag id at most once: 0, or -EPROTO naming the first repeated id (a record with two entries of one tag is
+ * ambiguous and never adopted). */
+int  uvg_r_unique(const uint8_t *body, size_t body_len, char *why, size_t whylen);
+
 /* field reader over one payload */
 typedef struct uvg_fields {
     const uint8_t *p;
     size_t         len, off;
     bool           bad;     /* a field ran past the payload */
+    bool           missing; /* a required field (uvg_f_req_*) was absent */
 } uvg_fields;
 
 void uvg_f_init(uvg_fields *f, const uvg_tag_view *t);
@@ -79,6 +85,12 @@ uint64_t uvg_f_u64(uvg_fields *f, uint64_t def);
 const uint8_t *uvg_f_bytes(uvg_fields *f, uint32_t *len);
 /* the next string copied into buf (NUL-terminated, truncated to bufsz - 1); false when absent */
 bool uvg_f_str(uvg_fields *f, char *buf, size_t bufsz);
+/* Required fields (a v1 field every v1 writer writes): absent sets f->missing (value 0 / NULL / ""). */
+uint64_t       uvg_f_req_u64(uvg_fields *f);
+const uint8_t *uvg_f_req_bytes(uvg_fields *f, uint32_t *len);
+bool           uvg_f_req_str(uvg_fields *f, char *buf, size_t bufsz);
+/* every field read so far was present and well framed */
+bool           uvg_f_ok(const uvg_fields *f);
 
 /* "tag:crc32,..." of every entry (tag in hex with the MU bit, crc of its payload) into buf, for status/evidence. */
 void uvg_r_digest(const uint8_t *body, size_t body_len, char *buf, size_t bufsz);

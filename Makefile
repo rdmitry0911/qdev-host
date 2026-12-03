@@ -207,7 +207,8 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-c
 # vfio-user client, with stub cores (stub_core.c variants) and, for T-HA-OUT, the production core over a libmlapi
 # double (mlapi_double.c).  "make uniq-vgpu-shim-test QMETAL_INCLUDE=... QMETAL_LIBDIR=...".
 UVG_TDIR := plugins/uniq-vgpu/test-stubs
-UVG_STUB_VARIANTS := A B badmajor small nosym env statictls failcreate busy extraopt extramu resident
+UVG_STUB_VARIANTS := A B badmajor small nosym env statictls failcreate busy extraopt extramu resident nodelete noop \
+                     exportlost exportdown
 UVG_STUBS := $(foreach v,$(UVG_STUB_VARIANTS),$(UVG_TDIR)/stub_$(v).so)
 STUB_FLAGS_A          := -DSTUB_ID='"A"'
 STUB_FLAGS_B          := -DSTUB_ID='"B"'
@@ -221,6 +222,10 @@ STUB_FLAGS_busy       := -DSTUB_ID='"busy"' -DSTUB_EXPORT_BUSY
 STUB_FLAGS_extraopt   := -DSTUB_ID='"extraopt"' -DSTUB_EXTRA_OPT
 STUB_FLAGS_extramu    := -DSTUB_ID='"extramu"' -DSTUB_EXTRA_MU
 STUB_FLAGS_resident   := -DSTUB_ID='"resident"' -DSTUB_RESIDENT
+STUB_FLAGS_nodelete   := -DSTUB_ID='"nodelete"' -Wl,-z,nodelete
+STUB_FLAGS_noop       := -DSTUB_ID='"noop"' -DSTUB_NO_OP
+STUB_FLAGS_exportlost := -DSTUB_ID='"exportlost"' -DSTUB_EXPORT_LOST
+STUB_FLAGS_exportdown := -DSTUB_ID='"exportdown"' -DSTUB_EXPORT_DOWN
 UVG_STUB_SRC := plugins/uniq-vgpu/stub_core.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/pvg-intx.c
 UVG_STUB_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
                 plugins/uniq-vgpu/pvg-intx.h qdp.h

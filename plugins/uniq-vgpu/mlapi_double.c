@@ -7,6 +7,11 @@
  * logs through the registered log callback, so its lines reach the core's banner tap and the host log.  A boundary
  * double: never evidence of QMetal behaviour.
  *
+ * One-shot faults (W6 rework, T-HA-RB / T-HA-OUT): with UVG_TEST_FAULT_DIR set, a file named after a fault point in
+ * that directory makes the next call at that point fail, and is removed: finish_suspend (finishSuspend fails after
+ * willSuspend accepted), quiesce_producers (the host-callback producers do not quiesce), will_resume (willResume
+ * refuses the state).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #define _GNU_SOURCE
@@ -16,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "qmu/qmetal_unified.h"
 #include "qmu/qmu_owned_display_frame.h"
 #include "qmu-private/qmu_ordinary_physical_capture_v2.h"
@@ -29,6 +35,18 @@ static int sessions_live;
 static unsigned sessions_made;
 static struct { int dummy; } session_obj, work_obj, vk_obj, target_obj;
 static int receipt_obj;
+
+static bool fault(const char *point)
+{
+    const char *dir = getenv("UVG_TEST_FAULT_DIR");
+    char path[512];
+
+    if (!dir) {
+        return false;
+    }
+    snprintf(path, sizeof(path), "%s/%s", dir, point);
+    return unlink(path) == 0;
+}
 
 static void dlog(qmu_log_level level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void dlog(qmu_log_level level, const char *fmt, ...)
@@ -61,7 +79,14 @@ EXPORT const char *qmu_log_category_name(qmu_log_category c) { return "GENERAL";
 EXPORT const char *qmu_log_level_name(qmu_log_level l) { return l == QMU_LOG_ERROR ? "ERROR" : "INFO"; }
 EXPORT uint64_t qmu_mmio_read(qmu_session *s, uint32_t offset, unsigned size) { return 0xD0B1E000u | offset; }
 EXPORT void qmu_mmio_write(qmu_session *s, uint32_t offset, uint64_t value, unsigned size) {}
-EXPORT qmu_status qmu_session_quiesce_host_callback_producers_deferred(qmu_session *s) { return QMU_OK; }
+EXPORT qmu_status qmu_session_quiesce_host_callback_producers_deferred(qmu_session *s)
+{
+    if (fault("quiesce_producers")) {
+        dlog(QMU_LOG_INFO, "double: FAULT quiesce_producers");
+        return QMU_ERROR;
+    }
+    return QMU_OK;
+}
 EXPORT void qmu_session_rethrow_quiesce(qmu_session *s) {}
 EXPORT qmu_status qmu_session_finish_retirement_for_exit(qmu_session *s) { return QMU_OK; }
 EXPORT struct qmu_vulkan_ctx *qmu_session_get_vulkan(qmu_session *s) { return (struct qmu_vulkan_ctx *)&vk_obj; }
@@ -102,6 +127,14 @@ EXPORT int qmu_vk_prepare_owned_display_frame(struct qmu_vulkan_ctx *vk, qmu_dis
     return -1;
 }
 EXPORT qmu_status qmu_session_reset_for_device_reset(qmu_session *s) { return QMU_OK; }
+/* the display mode list a ui_info installs (accepted, logged: display state for the T-HA-OUT round trip) */
+EXPORT qmu_status qmu_display_set_mode_list(qmu_session *s, uint32_t port, const qmu_display_mode *modes, uint32_t count,
+                                            const qmu_display_settings *settings)
+{
+    dlog(QMU_LOG_INFO, "double: mode list %u entr%s, first %ux%u", count, count == 1 ? "y" : "ies",
+         count ? modes[0].width : 0, count ? modes[0].height : 0);
+    return QMU_OK;
+}
 
 /* the ordinary-physical capture peer the core negotiates before it creates a Session */
 static void *peer_prepare(qmu_session *s, const struct qmu_ordinary_physical_handoff_v2 *h) { return &receipt_obj; }
@@ -129,6 +162,12 @@ EXPORT qmu_status qmu_session_will_suspend(qmu_session *s)
 }
 EXPORT qmu_status qmu_session_finish_suspend(qmu_session *s, void **blob, size_t *len)
 {
+    if (fault("finish_suspend")) {
+        *blob = NULL;
+        *len = 0;
+        dlog(QMU_LOG_INFO, "double: FAULT finish_suspend");
+        return QMU_ERROR;
+    }
     *len = sizeof(DOUBLE_BLOB);
     *blob = malloc(*len);
     memcpy(*blob, DOUBLE_BLOB, *len);
@@ -137,6 +176,11 @@ EXPORT qmu_status qmu_session_finish_suspend(qmu_session *s, void **blob, size_t
 }
 EXPORT qmu_status qmu_session_will_resume(qmu_session *s, const void *blob, size_t len, uint32_t *code)
 {
+    if (fault("will_resume")) {
+        *code = 9;
+        dlog(QMU_LOG_INFO, "double: FAULT will_resume");
+        return QMU_INVALID_ARGUMENT;
+    }
     if (len != sizeof(DOUBLE_BLOB) || memcmp(blob, DOUBLE_BLOB, len)) {
         *code = 7;
         dlog(QMU_LOG_ERROR, "double: willResume refused a %zu-byte state", len);

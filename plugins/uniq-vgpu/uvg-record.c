@@ -267,12 +267,68 @@ bool uvg_r_find(const uint8_t *body, size_t body_len, uint32_t tag_id, uvg_tag_v
     return false;
 }
 
+int uvg_r_unique(const uint8_t *body, size_t body_len, char *why, size_t whylen)
+{
+    size_t off = 0;
+    uvg_tag_view t;
+
+    while (uvg_r_next(body, body_len, &off, &t)) {
+        size_t off2 = off;
+        uvg_tag_view u;
+
+        while (uvg_r_next(body, body_len, &off2, &u)) {
+            if (UVG_TAG_ID(u.tag) == UVG_TAG_ID(t.tag)) {
+                snprintf(why, whylen, "record tag id 0x%x appears more than once", UVG_TAG_ID(t.tag));
+                return -EPROTO;
+            }
+        }
+    }
+    return 0;
+}
+
 void uvg_f_init(uvg_fields *f, const uvg_tag_view *t)
 {
     f->p = t ? t->payload : NULL;
     f->len = t ? t->len : 0;
     f->off = 0;
     f->bad = false;
+    f->missing = false;
+}
+
+uint64_t uvg_f_req_u64(uvg_fields *f)
+{
+    if (f->off == f->len) {
+        f->missing = true;
+        return 0;
+    }
+    return uvg_f_u64(f, 0);
+}
+
+const uint8_t *uvg_f_req_bytes(uvg_fields *f, uint32_t *len)
+{
+    if (f->off == f->len) {
+        f->missing = true;
+        *len = 0;
+        return NULL;
+    }
+    return uvg_f_bytes(f, len);
+}
+
+bool uvg_f_req_str(uvg_fields *f, char *buf, size_t bufsz)
+{
+    if (f->off == f->len) {
+        f->missing = true;
+        if (bufsz) {
+            buf[0] = '\0';
+        }
+        return false;
+    }
+    return uvg_f_str(f, buf, bufsz);
+}
+
+bool uvg_f_ok(const uvg_fields *f)
+{
+    return !f->bad && !f->missing;
 }
 
 uint64_t uvg_f_u64(uvg_fields *f, uint64_t def)
