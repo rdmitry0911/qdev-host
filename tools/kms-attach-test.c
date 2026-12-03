@@ -189,7 +189,7 @@ static struct {
     int path_fd, path_opens, path_closes, wrong_master_opens, fail_proc_open, fail_path_open, fail_path_fstat;
     /* faults: GetConnector/GetEncoder NULL for an id (count: how many times, -1 always); the Nth dumb create; SetCrtc
      * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
-    uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id;
+    uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id, unknown_conn_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
     int fail_dpms_on, fail_prop_id, fail_blob, dpms_first;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
@@ -349,7 +349,8 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
         if (t->id != id) continue;
         drmModeConnectorPtr c = calloc(1, sizeof(*c));
         c->connector_id = id; c->connector_type = t->type; c->connector_type_id = t->type_id;
-        c->connection = t->connected ? DRM_MODE_CONNECTED : DRM_MODE_DISCONNECTED;
+        c->connection = id == D.unknown_conn_id ? DRM_MODE_UNKNOWNCONNECTION :
+                        (t->connected ? DRM_MODE_CONNECTED : DRM_MODE_DISCONNECTED);
         c->mmWidth = t->mmw; c->mmHeight = t->mmh; c->encoder_id = D.enc_crtc[i] ? enc_of(i) : t->enc;
         c->count_modes = t->connected ? t->nmodes : 0;
         c->modes = calloc(8, sizeof(drmModeModeInfo));
@@ -1282,6 +1283,43 @@ static void qh10_refresh_failure(void)
     CHECK(F.mon_events == ev + 1 && F.status_events == 1 && m.generation == g + 1 && !m.connected && m.nmodes == 0 &&
           strstr(st_line(b), "status=disconnected"), "QH-KMS-10b retried: one coherent snapshot (connected 0, modes %u, "
           "generation %llu)", m.nmodes, (unsigned long long)m.generation);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb(); attach(b, "", r, sizeof(r));
+    g = F.last.generation; ev = F.mon_events;
+    put("sys/class/drm/card7-DP-1/status", "disconnected\n"); /* later DRM read still says connected */
+    kmsb_poll(b); kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev && F.status_events == 0 && m.generation == g && m.connected &&
+          strstr(st_line(b), "status=connected"),
+          "QH-KMS-10c disagreeing successful sysfs/DRM reads publish nothing and keep the prior generation");
+    D.conn[0].connected = false;
+    kmsb_poll(b); kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev + 1 && F.status_events == 1 && !strcmp(F.last_status, "disconnected") &&
+          m.generation == g + 1 && !m.connected && strstr(st_line(b), "status=disconnected"),
+          "QH-KMS-10c matching retry publishes one consistent disconnect");
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb(); attach(b, "", r, sizeof(r));
+    g = F.last.generation; ev = F.mon_events;
+    put("sys/class/drm/card7-DP-1/status", "unknown\n");
+    D.unknown_conn_id = CONN_DP1;
+    kmsb_poll(b); kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev + 1 && F.status_events == 1 && !strcmp(F.last_status, "unknown") &&
+          m.generation == g + 1 && !m.connected && strstr(st_line(b), "status=unknown"),
+          "QH-KMS-10d a matching DRM unknown remains an unknown status");
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    put("sys/class/drm/card7-DP-1/status", "disconnected\n");
+    F.have_scan = false;
+    kmsb_attach_opts legacy = { .legacy = true };
+    b = mkb();
+    int rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &legacy, r, sizeof(r));
+    kmsb_monitor(b, &m);
+    CHECK(rc == 0 && m.connected && strstr(st_line(b), "status=connected"),
+          "QH-KMS-10e legacy initial status uses the admitted DRM connector: rc %d, %s", rc, st_line(b));
     kmsb_free(b);
 }
 

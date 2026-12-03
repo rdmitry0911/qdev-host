@@ -315,9 +315,9 @@ void kmsb_poll(kmsb_t *b)
     char st[32];
     if (!connector_status(b, b->card, b->conn, st, sizeof(st))) snprintf(st, sizeof(st), "unknown");
     if (!strcmp(st, b->status)) return;
-    if (!kms_refresh_connector(b->k)) {
+    if (!kms_refresh_connector_if_status(b->k, st)) {
         if (!b->refresh_failed)
-            BLOG("%s:%s: %s -> %s, but the connector cannot be re-read: nothing published, retried in 1 s", b->card, b->conn,
+            BLOG("%s:%s: %s -> %s, but the connector cannot be matched and re-read: nothing published, retried in 1 s", b->card, b->conn,
                  b->status[0] ? b->status : "?", st);
         b->refresh_failed = true;
         return;
@@ -443,8 +443,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     snprintf(b->card, sizeof(b->card), "%s", kms_card_name(k));
     snprintf(b->conn, sizeof(b->conn), "%s", kms_connector_name(k));
     snprintf(b->spec, sizeof(b->spec), "%s:%s", path, b->conn);
-    if (!st[0] && !connector_status(b, b->card, b->conn, st, sizeof(st))) snprintf(st, sizeof(st), "unknown");
-    snprintf(b->status, sizeof(b->status), "%s", st);
+    snprintf(b->status, sizeof(b->status), "%s", kms_observed_status(k));
     b->refresh_failed = false;
     b->attaches++;
     b->generation++;

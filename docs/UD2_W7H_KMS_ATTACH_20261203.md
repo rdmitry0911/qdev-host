@@ -180,6 +180,21 @@ cursor suite passed 98/0 on the same production sources before the final test-on
 commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/dpms-red2/`, `dpms-green/` and
 `dpms-green2/`. This is component-double evidence, not a real DRM or E2E run.
 
+### Auditor follow-up: one connection status per provider generation
+
+The sysfs poll remains a change trigger. A refresh is committed only when its DRM connector connection agrees with
+that trigger; otherwise the prior status, provider snapshot and generation remain intact for retry. The hook and status
+are then published with that accepted connection. Initial legacy attach likewise reports the connection of the DRM
+connector actually admitted. Connected, disconnected and unknown remain distinct status values.
+
+The production binding and sink were exercised with a DRM/sysfs double. QH-KMS-10c–e cover a successful but
+disagreeing pair of reads, its matching retry, an unknown DRM connection and an initial legacy disagreement. The
+unchanged test on `f7184c5` returned 157 pass / 3 fail; after the repair it returned 160/0 and qdev-host compiled.
+Test source SHA-256 `0f6776968c2bb942547916df15b4553da26e33fcebb14d94031ee7059235b4a1`; exact source identities,
+bounded commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/status-red/` and `status-green/`.
+The independently queried EDID blob can still race the connector snapshot and remains open; this test is not real
+hotplug, GPU or E2E evidence.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
@@ -193,6 +208,8 @@ commands and logs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/dpm
   source and test inputs.
 - A connector with no readable DPMS property, and legacy restoration when a later modeset can change DPMS after a
   refused explicit DPMS-on, remain unqualified. The strict cases above do not establish those outcomes.
+- The EDID property value is still fetched separately from the modes and connection, so a hotplug between those reads
+  can associate an old mode list with a new blob. Matching connection values alone do not close this identity hold.
 - K-core feed adapter: the binding inside the reloadable core behind `core kms` (UVGH tag `KMSB`, core-side display
   feed, S3 inside the core) is not written here; it is a debt. Until then the binding lives in qdev-host. Its
   production handover must qualify the provider's event count/rate bounds and callback reentrancy (the feed callbacks

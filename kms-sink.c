@@ -53,7 +53,7 @@ struct kms {
     const uint8_t *spix;
     guint ev_watch;
     /* the connector as last read (kms_open_ex / kms_refresh_connector): its modes and physical size (the provider) */
-    drmModeModeInfo *modes; int nmodes; uint16_t mm_w, mm_h; bool connected;
+    drmModeModeInfo *modes; int nmodes; uint16_t mm_w, mm_h; bool connected; drmModeConnection connection;
     /* the last zero-copy refusal: the step that refused and its errno (kms_get_state; the cross-GPU comparison) */
     int zc_errno; char zc_step[24];
     /* the last scan-out setup the kernel refused (kms_get_state; a runtime attach refuses on it), 0: none */
@@ -268,7 +268,15 @@ static void keep_connector(kms_t *k, drmModeConnector *c)
     k->modes = c->count_modes > 0 ? g_memdup2(c->modes, sizeof(drmModeModeInfo) * (size_t)c->count_modes) : NULL;
     k->nmodes = c->count_modes > 0 ? c->count_modes : 0;
     k->mm_w = (uint16_t)MIN(c->mmWidth, 0xffffu); k->mm_h = (uint16_t)MIN(c->mmHeight, 0xffffu);
+    k->connection = c->connection;
     k->connected = c->connection == DRM_MODE_CONNECTED;
+}
+
+static const char *connection_name(drmModeConnection c)
+{
+    if (c == DRM_MODE_CONNECTED) return "connected";
+    if (c == DRM_MODE_DISCONNECTED) return "disconnected";
+    return "unknown";
 }
 
 /* A CRTC this connector may take, from a qualified inventory: every other connector and every encoder that lights
@@ -486,10 +494,11 @@ fail:
 #undef OPEN_FAIL
 }
 
-bool kms_refresh_connector(kms_t *k)
+bool kms_refresh_connector_if_status(kms_t *k, const char *expected)
 {
     drmModeConnector *c = drmModeGetConnector(k->fd, k->conn_id);
     if (!c) return false;
+    if (expected && strcmp(connection_name(c->connection), expected)) { drmModeFreeConnector(c); return false; }
     uint8_t *e; uint32_t n;
     if (!read_edid(k, c, false, &e, &n, NULL)) { g_free(e); drmModeFreeConnector(c); return false; }
     g_free(k->edid); k->edid = e; k->edid_len = n;   /* one probe: connection, modes, size and EDID together */
@@ -497,10 +506,12 @@ bool kms_refresh_connector(kms_t *k)
     drmModeFreeConnector(c);
     return true;
 }
+bool kms_refresh_connector(kms_t *k) { return kms_refresh_connector_if_status(k, NULL); }
 int kms_modes(kms_t *k, const struct _drmModeModeInfo **modes) { *modes = k->modes; return k->nmodes; }
 void kms_mm(kms_t *k, uint16_t *w, uint16_t *h) { *w = k->mm_w; *h = k->mm_h; }
 const char *kms_card_name(kms_t *k) { return k->card; }
 bool kms_connected(kms_t *k) { return k->connected; }
+const char *kms_observed_status(kms_t *k) { return connection_name(k->connection); }
 void kms_get_state(kms_t *k, kms_state *st)
 {
     memset(st, 0, sizeof(*st));

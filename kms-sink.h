@@ -65,10 +65,13 @@ int  kms_modes(kms_t *k, const struct _drmModeModeInfo **modes);
 void kms_mm(kms_t *k, uint16_t *w, uint16_t *h);
 /* all or nothing: one GetConnector and one EDID read; false (nothing changed) when either cannot be read */
 bool kms_refresh_connector(kms_t *k);
+/* Commit the refresh only if its DRM connection agrees with expected; NULL accepts any connection. */
+bool kms_refresh_connector_if_status(kms_t *k, const char *expected);
 /* kms_close with its restoration outcome: 0 or the errno of the step that the kernel refused.  The fd is closed and
  * master dropped in every case; a nonzero field is a degraded restoration (the monitor may not show what it showed). */
 typedef struct { int cursor_err, crtc_err, dpms_err; } kms_close_report;
 void kms_close_ex(kms_t *k, kms_close_report *rep);
 const char *kms_card_name(kms_t *k);
 bool kms_connected(kms_t *k);          /* the connection of the last read (open or kms_refresh_connector) */
+const char *kms_observed_status(kms_t *k); /* last accepted DRM connection: connected, disconnected or unknown */
 #endif
