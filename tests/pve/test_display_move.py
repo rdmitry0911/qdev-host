@@ -38,6 +38,7 @@ class FakeDevice:
         self.refuse_attach = None            # an "err ..." reply for every attach
         self.lose = {}                       # verb -> "done" (act, then close without a reply) | "notdone" | "bare-ok"
         self.degraded = False                # detach answers "ok detached-degraded ..."
+        self.legacy = False                  # the live binding's admission policy
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.path); self.srv.listen(8); self.srv.settimeout(0.2)
@@ -82,7 +83,7 @@ class FakeDevice:
                 o = self.opts.split()
                 return (f"ok attached {self.attached} status=connected mode=64x48@60 exact=1 path=copy zc=addfb2:EINVAL "
                         f"setup=none follow={int('follow' in o)} size_owner={int('follow' in o)} copy={int('copy' in o)} "
-                        f"take_console={int('take-console' in o)} legacy=0 flips=0 gen={self.gen} attaches=1 detaches=0")
+                        f"take_console={int('take-console' in o)} legacy={int(self.legacy)} flips=0 gen={self.gen} attaches=1 detaches=0")
             verb = w[0] if w else ""
             pins = [x for x in w[1:] if x.startswith("gen=")]
             if pins and int(pins[0][4:]) != self.gen:
@@ -317,6 +318,17 @@ class DisplayMoveR3(unittest.TestCase):
         rc, _, err = n.cli_err("display-move", 145, 103)
         self.assertEqual(rc, 1); self.assertIn("not a /dev/dri/cardN:CONNECTOR", err)
         self.assertEqual(kms_calls(), []); self.assertEqual(n.dev[145].attached, "/dev/dri/card7")
+
+    def test_legacy_canonical_source_refused_before_mutation(self):
+        n = Node(self)
+        n.cli("display-attach", 145, SPEC)
+        n.dev[145].legacy = True
+        n.dev[103].refuse_attach = "err destination refused"
+        CALLS.clear()
+        rc, _, err = n.cli_err("display-move", 145, 103)
+        self.assertEqual(rc, 1); self.assertIn("legacy", err)
+        self.assertEqual(kms_calls(), []); self.assertEqual(n.dev[145].attached, SPEC)
+        self.assertIsNone(n.dev[103].attached)
 
     def test_source_detach_reply_lost_after_detaching(self):
         n = Node(self)

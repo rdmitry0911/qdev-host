@@ -158,6 +158,13 @@ tools/kms-startup-test: tools/kms-startup-test.c qdev-host.c kms-sink.c kms-bind
 kms-startup-test: tools/kms-startup-test
 	tools/kms-startup-test
 
+# Native assertions around the real PVE move routine and scoped device-control doubles.
+tools/pve-legacy-move-test: tools/pve-legacy-move-test.c tests/pve/legacy_move_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-legacy-move-test
+pve-legacy-move-test: tools/pve-legacy-move-test
+	tools/pve-legacy-move-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

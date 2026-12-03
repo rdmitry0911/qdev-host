@@ -785,6 +785,9 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
         raise QdevError(f"VM {src_vmid} {dev_a['id']} drives {spec}, which is not a /dev/dri/cardN:CONNECTOR output "
                         f"(a start-time --kms of an older device process): nothing was changed; detach it and attach "
                         f"the output by its connector")
+    if st_a.get("legacy") != "0":
+        raise QdevError(f"VM {src_vmid} {dev_a['id']} has legacy or unqualified monitor admission; its strict rollback "
+                        f"cannot be guaranteed, so nothing was changed")
     copy_a, follow_a = st_a.get("copy") == "1", st_a.get("follow") == "1"
     take_a = st_a.get("take_console") == "1"
     follow_b = follow_a if follow is None else follow

@@ -211,12 +211,30 @@ is the UAPI basis for the returned mode/property arrays. Source identities, boun
 `evidence/runs/audit-ud2-w7h-r4-20261203/edid-red2/`, `edid-green/` and `edid-green2/`. This double does not prove a
 real hotplug or E2E result.
 
+### Auditor follow-up: qualify the source before a monitor move
+
+Moving a monitor uses a strict attach to restore the source if the destination refuses. A canonical connector whose
+source reports `legacy=1` may have been admitted only under the legacy policy, so that strict rollback is not
+guaranteed. The move now requires the source to report `legacy=0` before either device is changed; a legacy, missing
+or invalid policy is refused. Strict sources retain the existing move and rollback sequence.
+
+A compiled native test drives the production PVE move routine through scoped device-control doubles. With identical
+test and driver sources on `200c30b`, its legacy, missing-policy and invalid-policy cases failed while the strict
+rollback control passed; after the repair all four passed. The test and driver SHA-256 values were
+`c930a08e409413431a03343f638fc1071385efe248ff643b04ef65b2f1211916` and
+`26c32fed3376164e294c5bc046f947c2f02238bb4ceaad4a203857e07d03f974`. The existing PVE suite, expanded with the
+legacy case, went from 21 pass / 1 fail to 22/0 using the same test source. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/legacy-red2/`, `legacy-green2/`, `legacy-red/` and `legacy-green/` contain
+the source identities, bounded commands and logs. These doubles do not establish monitor or guest behavior.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
   lists the remaining DPMS admission/restoration qualification, hotplug snapshot, control framing,
-  move reconciliation/legacy rollback/persistence, cursor visibility and KMSB export defects. The r4 restack
+  move reconciliation/persistence, cursor visibility and KMSB export defects. The r4 restack
   alone did not repair them. See the ruling for the exact preconditions and source locations.
+- Legacy monitor moves remain unavailable until their rollback policy is qualified; this branch refuses them before
+  mutating either device instead of claiming a legacy rollback implementation.
 - The pathname pin is checked in native QH-KMS-14a/c/g/i/j with a DRM boundary double, including refusal and handle
   cleanup. QH-KMS-14h separately verifies procfd inode identity on the real local filesystem after the old name is
   replaced and the pinned name unlinked. It does not exercise a DRM device or prove hotplug-generation identity.
