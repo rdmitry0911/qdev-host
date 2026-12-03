@@ -64,6 +64,14 @@ static void app(char *buf, size_t n, size_t *w, const char *fmt, ...)
     if (r > 0) *w = MIN(*w + (size_t)r, n - 1);
 }
 
+/* Replies use the admitted path spelling, as status and the requesting client do.  b->card still names the actual
+ * sysfs card behind the pinned device and is used for policy and provider information. */
+static const char *reply_spec(const kmsb_t *b)
+{
+    const char *slash = strrchr(b->spec, '/');
+    return slash ? slash + 1 : b->spec;
+}
+
 /* ---------------------------------------------------------------- sysfs */
 static bool read_line(const kmsb_t *b, const char *rel, char *buf, size_t n)
 {
@@ -437,7 +445,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     kmsb_cursor c;
     if (b->feed.get_cursor && b->feed.get_cursor(b->feed.ctx, &c) && c.have)
         kms_cursor(k, c.argb, c.w, c.h, c.hot_x, c.hot_y, true, c.visible, c.x, c.y);
-    /* bound: the canonical spec names the connector the sink drives (a card-only start-time spec included) */
+    /* Bound: retain the admitted path and selected connector (also for a card-only start-time spec). */
     b->k = k;
     b->opts = *o;
     snprintf(b->card, sizeof(b->card), "%s", kms_card_name(k));
@@ -450,7 +458,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     b->poll_id = g_timeout_add(1000, poll_cb, b);
     announce(b);
     /* the reply: the mode and path the CRTC acknowledged, or no-scanout (the mode is set with the first frame) */
-    app(msg, n, &w, "attached %s:%s", b->card, b->conn);
+    app(msg, n, &w, "attached %s", reply_spec(b));
     if (ks.mode_set) app(msg, n, &w, " %ux%u@%u %s %s", ks.mode_w, ks.mode_h, ks.mode_hz, ks.exact ? "exact" : "centered",
                          ks.zero_copy ? "zero-copy" : "copy");
     else app(msg, n, &w, " no-scanout (mode set with the first frame)");
@@ -490,7 +498,7 @@ int kmsb_detach(kmsb_t *b, char *msg, size_t n)
     b->generation++;
     b->status[0] = 0;
     bool degraded = rep.cursor_err || rep.crtc_err || rep.dpms_err;
-    app(msg, n, &w, "%s %s:%s", degraded ? "detached-degraded" : "detached", b->card, b->conn);
+    app(msg, n, &w, "%s %s", degraded ? "detached-degraded" : "detached", reply_spec(b));
     if (degraded)
         app(msg, n, &w, " restore refused: cursor=%s crtc=%s dpms=%s (master dropped, the card is free)",
             errname(rep.cursor_err), errname(rep.crtc_err), errname(rep.dpms_err));

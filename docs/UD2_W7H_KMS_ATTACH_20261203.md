@@ -46,7 +46,8 @@ the same stable patch ID. The final stack and its evidence must be checked again
      device answers queued or unchanged. A refusal (no ui_info, `display-modes=fixed`, a refused mode such as non-60
      Hz on uniq-vgpu) leaves the size free and the reply says `refused: ...`. `status` reports `follow=` (requested)
      and `size_owner=` (accepted).
-  9. The status reports the canonical spec `PATH:CONNECTOR`, also for a card-only start-time `--kms`.
+  9. The status reports the admitted `PATH:CONNECTOR`, also for a card-only start-time `--kms`. Its path can be an
+     alias; the provider reports the actual sysfs card behind the pinned device.
 - **`kms detach [gen=N]`:** poll stopped, then the sink leaves the feed first, then `kms_close_ex`:
   1. The cursor plane is cleared.
   2. The route comes back. When we used another CRTC than the connector's own, ours is switched off and the
@@ -269,8 +270,25 @@ for partial, wrong-connector and malformed terminals. The identical test returne
 28/0 after the repair. Test and driver SHA-256 values were `948a0edac6e38c32dbd4e24e18fb0dbed83860b28fde494f764a7ebb58c20578`
 and `e2b91870077ac974012719f6863819f8fba7e147dc439cdfc9d5a9e34f3330fe`. The framing test passed 7/7 and the PVE
 display suite passed 22/22. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/terminal-red/` and `terminal-green/`
-contain inputs and bounded logs. A primary-node alias can still differ from the requested spelling, and a valid-looking
-reply does not identify a process instance; these remain open. No DRM or guest was exercised.
+contain inputs and bounded logs. A valid-looking reply does not identify a process instance; that remains open. No DRM
+or guest was exercised.
+
+### Auditor follow-up: reply identity for a primary-node alias
+
+The binding's attach and detach replies now name the admitted pathname and connector, matching status and the client
+request. Its console probe, pinned DRM device and monitor provider still use the actual card resolved from the device
+number. This lets PVE recognize and persist a successful attach when, for example, `/dev/dri/card7` is an alias for
+the card whose sysfs name is `card1`. The recorded path still requires the separate pathname/device-generation
+qualification for later reuse.
+
+QH-KMS-14k uses the production binding and a DRM/sysfs double with that rdev mapping, then supplies its actual attach
+reply to the production PVE attach/persist path with scoped device and configuration doubles. On `fc10ff1`, the
+binding used the correct actual card but three reply, client and detach checks failed; after the repair the expanded
+native fixture passed 172/0 and qdev-host compiled. Test and PVE driver SHA-256 values were
+`a8a7823e25001612a58eb82222aea0b82d1a0f00024f264c90df6af631a9ceed` and
+`c65871024a09e4bcc86b0f55adb9cd00d7e5390e35f390bc14a4e499da2692d1`. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/alias-red/` and `alias-green/` contain inputs and bounded logs. The
+unchanged PVE framing/terminal/display receipts retain their original identities. No real DRM or guest was exercised.
 
 ## 5. Holds and debts
 

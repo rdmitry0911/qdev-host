@@ -72,6 +72,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <linux/fb.h>
@@ -652,6 +653,34 @@ static int attach(kmsb_t *b, const char *extra, char *msg, size_t n)
     char reply[512]; kmsb_control(b, line, reply, sizeof(reply));
     snprintf(msg, n, "%s", reply);
     return strncmp(reply, "ok", 2) ? -1 : 0;
+}
+/* Pass the actual binding reply into PVE's real attach/persistence path; only its device/config boundaries are doubles. */
+static bool pve_accepts_and_saves(const char *reply)
+{
+    int p[2];
+    if (pipe(p)) return false;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return false; }
+    if (!pid) {
+        close(p[0]);
+        if (dup2(p[1], STDOUT_FILENO) < 0) _exit(80);
+        close(p[1]);
+        setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
+        execlp("python3", "python3", "tests/pve/alias_reply_driver.py", reply, (char *)NULL);
+        _exit(81);
+    }
+    close(p[1]);
+    char out[1024] = {0}; size_t used = 0;
+    while (used < sizeof(out) - 1) {
+        ssize_t n = read(p[0], out + used, sizeof(out) - used - 1);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(p[0]);
+    int st;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+           !strcmp(out, "SAVED /dev/dri/card7:DP-1\n");
 }
 /* what CRTC c shows, read from the device memory of its dumb buffer (copy path) */
 static int frame_diff_on(uint32_t crtc, int ox, int oy)
@@ -1594,6 +1623,28 @@ static void qh14_card_identity(void)
 }
 
 /* Linux O_PATH + procfd identity is exercised on the real filesystem, without opening a DRM device. */
+static void qh14_alias_reply(void)
+{
+    reset(&P_AMDGPU_DGPU);
+    D.rdev_path = makedev(226, 1); /* /dev/dri/card7 is a second name for the real card1 device */
+    put("sys/class/drm/card1-DP-1/status", "connected\n");
+    put("sys/class/drm/card1/device/graphics/fb2", NULL);
+    kmsb_t *b = mkb();
+    char r[640];
+    int rc = attach(b, "", r, sizeof(r));
+    kmsb_status st; kmsb_get_status(b, &st);
+    CHECK(rc == 0 && D.active_rdev == makedev(226, 1) && !strcmp(F.last.card, "card1") &&
+          !strcmp(F.last.connector, "DP-1") && !strcmp(st.spec, "/dev/dri/card7:DP-1"),
+          "QH-KMS-14k alias binds the probed actual card1 and stores the admitted card7 path (%s)", r);
+    CHECK(!strncmp(r, "ok attached card7:DP-1 ", strlen("ok attached card7:DP-1 ")),
+          "QH-KMS-14k attach reply names the admitted path (%s)", r);
+    CHECK(pve_accepts_and_saves(r), "QH-KMS-14k PVE accepts the actual reply and calls persistence");
+    kmsb_control(b, "detach", r, sizeof(r));
+    CHECK(!strncmp(r, "ok detached card7:DP-1", strlen("ok detached card7:DP-1")) && nothing_held(),
+          "QH-KMS-14k detach names the admitted path and releases the actual device (%s)", r);
+    kmsb_free(b);
+}
+
 static void qh14_procfd_identity(void)
 {
     char name[384], old[400] = "", proc[64], byte = 0;
@@ -1703,7 +1754,7 @@ int main(int argc, char **argv)
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
-    qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_procfd_identity(); qh15_crtc_route();
+    qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

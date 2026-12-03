@@ -110,7 +110,7 @@ typedef struct {
 
 typedef struct {
     bool attached;
-    char spec[KMSB_SPEC_MAX];       /* canonical "/dev/dri/card1:DP-2" (the connector the sink drives) */
+    char spec[KMSB_SPEC_MAX];       /* admitted path and connector; path can alias the provider's actual card */
     kmsb_attach_opts opts;          /* as requested (opts.follow: follow requested) */
     bool size_owner;                /* follow accepted by the device: the monitor owns the guest size (S3) */
     int  setup_errno;               /* the last scan-out setup the kernel refused (0: none) and its step */
