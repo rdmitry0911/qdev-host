@@ -641,10 +641,16 @@ def parse_kms_status(reply: str) -> dict:
         if not _KV_RE.match(w):
             raise QdevError(f"kms status: malformed word {w!r}: {reply}")
         k, v = w.split("=", 1)
+        if k in st:
+            raise QdevError(f"kms status: repeated or reserved field {k!r}: {reply}")
         st[k] = v
-    need = ("gen", "follow", "copy", "take_console") if attached else ("gen",)
-    if any(k not in st for k in need) or not st["gen"].isdigit():
+    need = ("gen", "follow", "copy", "take_console", "legacy") if attached else ("gen",)
+    if any(k not in st for k in need):
         raise QdevError(f"kms status: malformed (needs {', '.join(need)}): {reply}")
+    if not re.fullmatch(r"[0-9]{1,20}", st["gen"]) or int(st["gen"]) > (1 << 64) - 1:
+        raise QdevError(f"kms status: invalid generation: {reply}")
+    if attached and any(st[k] not in ("0", "1") for k in ("follow", "copy", "take_console", "legacy")):
+        raise QdevError(f"kms status: invalid admission or move option: {reply}")
     st["gen"] = int(st["gen"])
     return st
 

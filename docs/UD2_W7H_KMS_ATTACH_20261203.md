@@ -241,6 +241,21 @@ The test and driver SHA-256 values were `b386e9d49175ea989b256ab09f88e9ed3171acd
 complete-terminal grammar, typed status, identity and reconciliation findings remain open; this local socket test
 does not establish DRM or guest behavior.
 
+### Auditor follow-up: qualify status fields used by a move
+
+The PVE status parser now refuses repeated fields and attempts to overwrite its reserved attached/spec state. A
+generation must be an ASCII decimal value representable as the binding's `uint64_t`. Attached status must also name
+the follow, copy, take-console and legacy options as `0` or `1`. This prevents a malformed status from supplying a
+generation or policy for a move. Other fields, terminal identity and process correlation require separate review.
+
+A compiled native test drives the production status parser with valid states, both ends of the generation range,
+duplicate and reserved fields, invalid and missing options, and invalid generations. Identical tests returned
+5 pass / 13 fail on `f9d4f49` and 18/0 after the repair. Test and driver SHA-256 values were
+`4f54f10ce376a2069e2b152f56e0e2192f54fdf63f06102e61898b12717494f0` and
+`f1c8196a25fa5b60c919be5186f6ee228d68f89f2bc1d3b1d2419a460334d044`. The control-framing test passed 7/7 and the
+PVE display suite passed 22/22. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/schema-red/` and
+`schema-green/` contain inputs and bounded logs. No DRM or guest was exercised.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
