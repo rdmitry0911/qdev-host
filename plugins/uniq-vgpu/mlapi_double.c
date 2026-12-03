@@ -145,6 +145,17 @@ EXPORT int qmu_vk_prepare_owned_display_frame(struct qmu_vulkan_ctx *vk, qmu_dis
     return -1;
 }
 EXPORT qmu_status qmu_session_reset_for_device_reset(qmu_session *s) { return QMU_OK; }
+#ifdef DOUBLE_W7K
+/* -DDOUBLE_W7K (test-mlapi-w7k/): a libmlapi whose suspend state carries the client's display list (QMetal UD2-W7K
+ * kExtDisplayAttach): the export the core looks for */
+EXPORT qmu_status qmu_display_attach(qmu_session *s, uint32_t port, const qmu_display_mode *modes, uint32_t count,
+                                     const void *desc)
+{
+    dlog(QMU_LOG_INFO, "double: display attach port %u, %u modes", port, count);
+    return QMU_OK;
+}
+#endif
+
 /* the display mode list a ui_info installs (accepted, logged: display state for the T-HA-OUT round trip) */
 EXPORT qmu_status qmu_display_set_mode_list(qmu_session *s, uint32_t port, const qmu_display_mode *modes, uint32_t count,
                                             const qmu_display_settings *settings)

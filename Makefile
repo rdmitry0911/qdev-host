@@ -155,6 +155,14 @@ plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 plugins/test-v2/test-v5-noquiesce.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V5_NOQUIESCE -o $@ $< $(VFU_LIBS) -lpthread
 
+# the libmlapi double whose suspend state carries the display list (exports qmu_display_attach; shim_core_test S6e)
+plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
+	@mkdir -p plugins/uniq-vgpu/test-mlapi-w7k
+	$(CC) $(CFLAGS) -DDOUBLE_W7K -fPIC -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) -c -o $@.c.o $<
+	$(CXX) $(CFLAGS) -fPIC -fvisibility=hidden -c -o $@.cpp.o plugins/uniq-vgpu/mlapi_double_throw.cpp
+	$(CXX) -shared -Wl,-soname,libmlapi.so -o $@ $@.c.o $@.cpp.o
+	rm -f $@.c.o $@.cpp.o
+
 # the shim's test build (one-shot allocation faults under UVG_TEST_FAULT_DIR; never shipped)
 plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
 	@mkdir -p plugins/uniq-vgpu/test-stubs
@@ -265,7 +273,7 @@ UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plug
 UVG_SHIM_TEST_REAL := $(wildcard plugins/uniq-vgpu/uvg-shim.c)
 ifneq ($(UVG_SHIM_TEST_REAL),)
 UVG_SHIM_TEST_DEPS += plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so \
-                      plugins/uniq-vgpu/test-mlapi/libmlapi.so
+                      plugins/uniq-vgpu/test-mlapi/libmlapi.so plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so
 UVG_SHIM_TEST_ARGS = plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so plugins/uniq-vgpu/test-mlapi
 endif
 .PHONY: uniq-vgpu-shim-test uvg-stubs
@@ -328,7 +336,7 @@ install: all
 
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
-	rm -rf $(VT_DIR)/build plugins/uniq-vgpu/test-stubs plugins/uniq-vgpu/test-mlapi
+	rm -rf $(VT_DIR)/build plugins/uniq-vgpu/test-stubs plugins/uniq-vgpu/test-mlapi plugins/uniq-vgpu/test-mlapi-w7k
 	rm -f plugins/uniq-vgpu/shim_core_test
 
 distclean: clean

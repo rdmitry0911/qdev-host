@@ -1978,6 +1978,37 @@ static void test_producer_ownership(void)
     host_stop(&h);
 }
 
+/* W7K cross-component (QMetal UD2-W7K r3): with a libmlapi whose resume restores the client's display list, a
+ * stateful core reload does not re-install the single accepted ui_info mode over it; a fresh Session still does. */
+static void test_display_list_restore(void)
+{
+    Host h = { 0 };
+    char args[1200], faults[160], w7k[600];
+
+    printf("== S6e T-HA-OUT: the resumed display list is not overridden by the single ui_info mode\n");
+    snprintf(w7k, sizeof(w7k), "%s/../test-mlapi-w7k", mlapi_dir);
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    host_env[0] = faults;
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_start(&h, "w7k", args, w7k);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6e.0 qdev-host up on the W7K-shaped libmlapi double");
+        return;
+    }
+    client_connect(&h);
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok "), "S6e.1 ui_info accepted: %s", reply);
+    arm_fault("mode_list");
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:") && !fault_consumed("mode_list"),
+          "S6e.2 a stateful reload on it re-installs no single mode (the resume restores the list): %.160s", reply);
+    ctl(&h, "reload core:%s --reset --allow-guest-gpu-loss --vm-paused", real_core);
+    check(fault_consumed("mode_list") && starts(reply, "err reload"),
+          "S6e.3 a fresh Session (reset) still re-installs the accepted mode (its refusal shows it ran): %.200s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128];
@@ -2029,6 +2060,7 @@ int main(int argc, char **argv)
         test_real_core_faults();
         test_record_qualification();
         test_producer_ownership();
+        test_display_list_restore();
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }
