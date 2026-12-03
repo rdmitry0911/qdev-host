@@ -173,15 +173,32 @@ def ipsw_path():
 
 
 def cdhash_of_exe(exe, ipsw=None):
-    """the qualified csb_cdhash of a thin Mach-O executable file: the Mach-O check, then ipsw `macho info --sig` must
+    """the qualified csb_cdhash of one owned executable snapshot: the Mach-O check, then ipsw `macho info --sig` must
     exit 0 and print exactly one CDHash of >= 40 hex (gen-allow.sh's method under its pipefail); first 40 hex"""
-    with open(exe, "rb") as f:
-        check_macho(f.read(64), exe)
     tool = ipsw or ipsw_path()
     try:
-        p = subprocess.run([tool, "macho", "info", "--sig", exe], capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise TrustError(f"ipsw macho info --sig {exe}: {e}")
+        fd = os.open(exe, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise TrustError(f"{exe}: executable is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as source, tempfile.TemporaryFile() as snapshot:
+                shutil.copyfileobj(source, snapshot)
+                snapshot.flush()
+                snapshot.seek(0)
+                check_macho(snapshot.read(64), exe)
+                snapshot.seek(0)
+                # The inherited descriptor names the exact private bytes just
+                # checked, even if the original pathname is replaced meanwhile.
+                selected = f"/proc/self/fd/{snapshot.fileno()}"
+                try:
+                    p = subprocess.run([tool, "macho", "info", "--sig", selected], capture_output=True, text=True,
+                                       timeout=120, pass_fds=(snapshot.fileno(),))
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    raise TrustError(f"ipsw macho info --sig {exe}: {e}") from e
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise TrustError(f"cannot snapshot {exe}: {e.strerror}") from e
     if p.returncode != 0:
         raise TrustError(f"ipsw macho info --sig {exe} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
     fields = [m.group(1) for line in p.stdout.splitlines() if (m := IPSW_CDHASH_FIELD.fullmatch(line))]
