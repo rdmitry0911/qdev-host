@@ -179,6 +179,13 @@ tools/pve-status-schema-test: tools/pve-status-schema-test.c tests/pve/status_sc
 pve-status-schema-test: tools/pve-status-schema-test
 	tools/pve-status-schema-test
 
+# Native assertions for complete PVE KMS mutation terminals.
+tools/pve-control-terminal-test: tools/pve-control-terminal-test.c tests/pve/control_terminal_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-control-terminal-test
+pve-control-terminal-test: tools/pve-control-terminal-test
+	tools/pve-control-terminal-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

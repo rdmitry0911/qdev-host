@@ -256,6 +256,22 @@ duplicate and reserved fields, invalid and missing options, and invalid generati
 PVE display suite passed 22/22. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/schema-red/` and
 `schema-green/` contain inputs and bounded logs. No DRM or guest was exercised.
 
+### Auditor follow-up: complete mutation terminals
+
+The PVE client now checks a complete attach terminal: the requested connector and the reported mode/path or full
+no-scanout outcome, plus a follow outcome when requested. A detach terminal must name a card and connector; a degraded
+detach must include all three restoration outcomes and the master-release note. The optional in-flight note remains
+accepted. Partial or inconsistent lines are unknown outcomes, not successful mutations. The control test double now
+uses the follow and degraded reply forms emitted by the binding.
+
+A compiled native test drives the production client through reply doubles for the emitted success alternatives and
+for partial, wrong-connector and malformed terminals. The identical test returned 15 pass / 13 fail on `bd8f251` and
+28/0 after the repair. Test and driver SHA-256 values were `948a0edac6e38c32dbd4e24e18fb0dbed83860b28fde494f764a7ebb58c20578`
+and `e2b91870077ac974012719f6863819f8fba7e147dc439cdfc9d5a9e34f3330fe`. The framing test passed 7/7 and the PVE
+display suite passed 22/22. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/terminal-red/` and `terminal-green/`
+contain inputs and bounded logs. A primary-node alias can still differ from the requested spelling, and a valid-looking
+reply does not identify a process instance; these remain open. No DRM or guest was exercised.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`

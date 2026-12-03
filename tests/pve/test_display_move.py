@@ -105,13 +105,16 @@ class FakeDevice:
                 self.attached, self.opts = args[1], " ".join(args[2:])
                 self.gen += 1
                 r = f"ok attached {args[1].split('/')[-1]} 64x48@60 exact copy"
+                if "follow" in args[2:]:
+                    r += " follow 64x48@60.000 queued"
             elif args == ["detach"]:
                 if not self.attached:
                     return "err not attached"
                 MASTERS.pop(self.attached.split(":")[0], None)
                 spec, self.attached, self.opts = self.attached, None, ""
                 self.gen += 1
-                r = (f"ok detached-degraded {spec.split('/')[-1]} restore refused: cursor=0 crtc=EACCES dpms=0"
+                r = (f"ok detached-degraded {spec.split('/')[-1]} restore refused: cursor=0 crtc=EACCES dpms=0 "
+                     "(master dropped, the card is free)"
                      if self.degraded else f"ok detached {spec.split('/')[-1]}")
             else:
                 return "err usage"

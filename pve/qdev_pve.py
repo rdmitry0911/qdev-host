@@ -613,6 +613,16 @@ class KmsUnknown(QdevError):
     """The reply to a mutation was lost or malformed: the device may or may not have changed."""
 
 _KV_RE = re.compile(r"^[a-z_]+=\S+$")
+_KMS_PICTURE = (r"(?:[0-9]+x[0-9]+@[0-9]+ (?:exact|centered) (?:zero-copy|copy)|"
+                r"no-scanout \(mode set with the first frame\))")
+_KMS_FOLLOW = (r" follow (?:unsupported \(the device has no ui_info\)|"
+               r"refused: the monitor lists no progressive mode|"
+               r"[0-9]+x[0-9]+ refused: refresh [+-]?(?:[0-9]+(?:\.[0-9]+)?|inf|nan) Hz out of range|"
+               r"[0-9]+x[0-9]+@[0-9]+\.[0-9]{3} (?:queued|unchanged|"
+               r"refused: [^\r\n]+ \(the guest size stays free\)))")
+_KMS_ID = r"[^:\s]+:[^:\s]+"
+_KMS_ERR = r"(?:0|[A-Z][A-Z0-9_]*)"
+_KMS_FLIPS = r"(?: \([0-9]+ flips? in flight abandoned\))?"
 
 def kms_prefix(control_path) -> str:
     """The verb that reaches the device's monitor binding: "core kms" (K-core) if it answers, else "kms"."""
@@ -675,7 +685,7 @@ def _mutate(control_path, line: str, ok_re, timeout: float) -> str:
         raise KmsUnknown(f"{line}: no reply ({e})")
     if r.startswith("err "):
         raise QdevError(r[4:])
-    if not ok_re.match(r):
+    if not ok_re.fullmatch(r):
         raise KmsUnknown(f"{line}: unexpected reply {r!r}")
     return r
 
@@ -685,7 +695,8 @@ def display_attach(control_path, spec: str, copy: bool = False, follow: bool = F
     if not KMS_RE.match(spec or ""):
         raise QdevError("KMS output must look like /dev/dri/cardN:CONNECTOR")
     p = prefix or kms_prefix(control_path)
-    ok_re = re.compile(rf"^ok attached {re.escape(_short(spec))}( |$)")
+    follow_terminal = _KMS_FOLLOW if follow else ""
+    ok_re = re.compile(rf"ok attached {re.escape(_short(spec))} {_KMS_PICTURE}{follow_terminal}")
     try:
         return _mutate(control_path, _attach_line(p, spec, copy, follow, take_console, gen), ok_re, timeout)
     except KmsUnknown:
@@ -697,7 +708,9 @@ def display_detach(control_path, timeout: float = 15.0, prefix: str | None = Non
     """Unbind the device's monitor (master dropped); 'ok detached ...' or 'ok detached-degraded ...' (released, a
     restore step refused: the reply names it)."""
     p = prefix or kms_prefix(control_path)
-    ok_re = re.compile(r"^ok detached(-degraded)? \S")
+    ok_re = re.compile(rf"ok (?:detached {_KMS_ID}|detached-degraded {_KMS_ID} restore refused: "
+                       rf"cursor={_KMS_ERR} crtc={_KMS_ERR} dpms={_KMS_ERR} "
+                       rf"\(master dropped, the card is free\)){_KMS_FLIPS}")
     try:
         return _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout)
     except KmsUnknown:
