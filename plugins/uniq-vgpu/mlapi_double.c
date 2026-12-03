@@ -12,7 +12,7 @@
  * willSuspend accepted), quiesce_producers (the host-callback producers do not quiesce: QMU_ERROR, no exception),
  * quiesce_throw (QMU_ERROR and the stored exception: qmu_session_rethrow_quiesce, mlapi_double_throw.cpp, throws it),
  * will_resume (willResume refuses the state), will_resume_stuck (willResume refuses and this instance's next producer
- * quiesce fails), create_session (qmu_create_extended returns NULL), mode_list (qmu_display_set_mode_list fails).
+ * quiesce fails), will_resume_throw (the same with the producer's exception stored), create_session (qmu_create_extended returns NULL), mode_list (qmu_display_set_mode_list fails).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -33,6 +33,7 @@
 
 void qmu_double_arm_escape(void);   /* mlapi_double_throw.cpp */
 static bool stuck_quiesce;           /* this instance: the next producer quiesce fails (will_resume_stuck) */
+static bool throw_on_stuck;          /* ... with the producer's exception stored (will_resume_throw) */
 static qmu_log_callback_fn log_cb;
 static void *log_ctx;
 static int sessions_live;
@@ -91,6 +92,10 @@ EXPORT qmu_status qmu_session_quiesce_host_callback_producers_deferred(qmu_sessi
 {
     if (stuck_quiesce || fault("quiesce_producers")) {
         stuck_quiesce = false;
+        if (throw_on_stuck) {
+            throw_on_stuck = false;
+            qmu_double_arm_escape();
+        }
         dlog(QMU_LOG_INFO, "double: FAULT quiesce_producers");
         return QMU_ERROR;
     }
@@ -193,6 +198,13 @@ EXPORT qmu_status qmu_session_finish_suspend(qmu_session *s, void **blob, size_t
 }
 EXPORT qmu_status qmu_session_will_resume(qmu_session *s, const void *blob, size_t len, uint32_t *code)
 {
+    if (fault("will_resume_throw")) {
+        *code = 9;
+        stuck_quiesce = true;
+        throw_on_stuck = true;
+        dlog(QMU_LOG_INFO, "double: FAULT will_resume_throw");
+        return QMU_INVALID_ARGUMENT;
+    }
     if (fault("will_resume_stuck")) {
         *code = 9;
         stuck_quiesce = true;

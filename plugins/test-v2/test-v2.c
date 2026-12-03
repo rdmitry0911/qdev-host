@@ -235,7 +235,7 @@ static void t2_dma_unregister(void *priv, const qdp_dma_region *reg)
     TLOG(2, "dma_unregister iova 0x%llx len 0x%llx fd %d", (unsigned long long)reg->iova, (unsigned long long)reg->len, reg->fd);
 }
 
-static int t2_quiesce(void *priv)
+__attribute__((unused)) static int t2_quiesce(void *priv)
 {
     t2 *d = priv;
     check_main_thread("quiesce off the main loop");
@@ -250,7 +250,7 @@ static int t2_quiesce(void *priv)
     return 0;
 }
 
-static void t2_resume(void *priv)
+__attribute__((unused)) static void t2_resume(void *priv)
 {
     t2 *d = priv;
     check_main_thread("resume off the main loop");
@@ -554,8 +554,25 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
 }
 #endif
 
+#ifdef TEST_V5_NOQUIESCE
+/* test-v5-noquiesce.so (-DTEST_V5_NOQUIESCE): an ABI 5 plugin with control() and no quiesce/resume: the host must not
+ * report QDP_CONTROL_QUIESCED for a quiesce it could not perform (UD1-W6 r3, shim_core_test S5c). */
+static int t5_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
+{
+    char text[64];
+
+    snprintf(text, sizeof(text), "flags=%u", flags);
+    reply->fn(reply->host, 0, text);
+    return 0;
+}
+#endif
+
 static const qdp_device_ops ops = {
-#ifdef TEST_V2_RELOAD
+#ifdef TEST_V5_NOQUIESCE
+    .abi_version = 5,
+    .name = "test-v5-noquiesce",
+    .control = t5_control,
+#elif defined(TEST_V2_RELOAD)
     .abi_version = 4,
     .name = "test-v2-reload",
     .reload = t2_reload,
@@ -572,8 +589,10 @@ static const qdp_device_ops ops = {
     .reset = t2_reset,
     .get_scanout = t2_get_scanout,
     .flags = QDP_F_PLUGIN_DAMAGE,
+#ifndef TEST_V5_NOQUIESCE
     .quiesce = t2_quiesce,
     .resume = t2_resume,
+#endif
     .dma_register = t2_dma_register,
     .dma_unregister = t2_dma_unregister,
     .get_cursor = t2_get_cursor,
