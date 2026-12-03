@@ -1,0 +1,10 @@
+PASS unused backing matches main package rc=0
+PASS unused kext matches main package rc=0
+PASS unused wallpaper matches main package rc=0
+PASS unused gl matches main package rc=0
+PASS unused metadata matches main package rc=0
+PASS unsafe ../outside refuses before output rc=1
+PASS unsafe uniq-vgpu-bundle.json/child refuses before output rc=1
+PASS unsafe SHA256SUMS/child refuses before output rc=1
+PASS selected backing collision refuses before output rc=1
+RESULT 9 passed, 0 failed

@@ -1,0 +1,18 @@
+FAIL unused backing matches main package rc=1
+--extra 'backing/notes.txt' collides with a path the packager owns (uniq-vgpu-bundle.json, SHA256SUMS, gl/, kext/, backing/, wallpaper/)
+
+FAIL unused kext matches main package rc=1
+--extra 'kext/notes.txt' collides with a path the packager owns (uniq-vgpu-bundle.json, SHA256SUMS, gl/, kext/, backing/, wallpaper/)
+
+FAIL unused wallpaper matches main package rc=1
+--extra 'wallpaper/notes.txt' collides with a path the packager owns (uniq-vgpu-bundle.json, SHA256SUMS, gl/, kext/, backing/, wallpaper/)
+
+FAIL unused gl matches main package rc=1
+--extra 'gl/notes.txt' collides with a path the packager owns (uniq-vgpu-bundle.json, SHA256SUMS, gl/, kext/, backing/, wallpaper/)
+
+PASS unused metadata matches main package rc=0
+PASS unsafe ../outside refuses before output rc=1
+PASS unsafe uniq-vgpu-bundle.json/child refuses before output rc=1
+PASS unsafe SHA256SUMS/child refuses before output rc=1
+PASS selected backing collision refuses before output rc=1
+RESULT 5 passed, 4 failed

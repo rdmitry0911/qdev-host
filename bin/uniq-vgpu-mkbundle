@@ -69,7 +69,7 @@ WP_PICTURE_DEFAULT = "/System/Library/Desktop Pictures/iMac Blue.heic"   # stock
 GL_CDHASH_HEX = 40                          # kernel csb_cdhash: the first 20 bytes of the CodeDirectory hash
 GL_ID_HEX = 16                              # guest version dir UniqVGPUGL-<id>.bundle (UD1-GLL §4.2)
 CDHASH_RE = re.compile(r"[0-9a-fA-F]{%d}" % GL_CDHASH_HEX)
-OWNED_TOP = ("gl", "kext", "backing", "wallpaper")   # directories the blocks write; --extra stays out of them
+OWNED_TOP = ("gl", "kext", "backing", "wallpaper")   # directories the blocks can write
 
 
 def sha256_file(path):
@@ -181,14 +181,14 @@ def read_trust(T, path):
     return out
 
 
-def extra_rel(rel):
+def extra_rel(rel, owned_top):
     """an --extra RELPATH, normalized; refused when absolute, escaping or inside an owned package path"""
     n = posixpath.normpath(rel) if rel else ""
     if not n or n.startswith("/") or n == "." or n == ".." or n.startswith("../"):
         sys.exit(f"--extra RELPATH must stay inside OUTDIR: {rel!r}")
-    if n.split("/", 1)[0] in (MANIFEST, "SHA256SUMS") + OWNED_TOP:
-        sys.exit(f"--extra {rel!r} collides with a path the packager owns ({MANIFEST}, SHA256SUMS, "
-                 f"{'/, '.join(OWNED_TOP)}/)")
+    if n.split("/", 1)[0] in (MANIFEST, "SHA256SUMS") + owned_top:
+        owned = ", ".join([MANIFEST, "SHA256SUMS"] + [name + "/" for name in owned_top])
+        sys.exit(f"--extra {rel!r} collides with a path the packager owns ({owned})")
     return n
 
 
@@ -307,12 +307,16 @@ def main():
         ap.error("--envelope is required (only a guest-only bundle: --kext/--gl-bundle/--wallpaper-tool "
                  "without --backing, may omit it)")
 
+    # Keep the GL namespace's conservative admission rules. For a no-GL
+    # package, unused block directories were valid extra destinations on main.
+    owned_top = OWNED_TOP if a.gl_bundle else tuple(name for name, selected in (
+        ("kext", a.kext), ("backing", a.backing), ("wallpaper", a.wallpaper_tool)) if selected)
     extras = []
     for spec in a.extra:
         rel, _, src = spec.partition("=")
         if not src:
             sys.exit(f"--extra must be RELPATH=SRCPATH: {spec}")
-        extras.append((extra_rel(rel), src))
+        extras.append((extra_rel(rel, owned_top), src))
     T = trust_module() if a.gl_bundle else None
     gl_trusted = read_trust(T, a.gl_trust) if a.gl_bundle and a.gl_trust else None
     gl_ipsw = ipsw_tool() if a.gl_bundle else None
