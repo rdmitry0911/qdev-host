@@ -53,6 +53,7 @@ static struct {
                *qemu_display, *qemu_display_dest, *head_origin, *desktop, *control, *qemu_qmp, *vm_qmp;
     int fps, idle_fps, idle_after, qemu_console, stats_interval;
     bool verbose, kms_copy;
+    const char *kms_policy;   /* --kms-policy strict[,follow][,take-console]: --kms is a strict attach (UD-2 D1) */
 } opt = { .display_name = "org.qemu", .vm_name = "qdev-host", .dump_dir = ".", .fps = 30,
           .idle_fps = 10, .idle_after = 2, .qemu_display_dest = "org.qemu" };
 static bool poll_idle; static double last_damage_t;
@@ -621,20 +622,21 @@ static gboolean on_sigusr1(gpointer data)
  * A UI asks for a display size (Display1 SetUIInfo, control "uiinfo"): handed
  * to a v3 plugin's ui_info(). Returns its result, or -ENOTSUP when the plugin
  * has none. The scanout follows only when the guest presents at a new size. */
-static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, const char *from)
+static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, uint32_t refresh_mhz, const char *from)
 {
     char why[256];
     if (kmsb && !kmsb_ui_info_allowed(kmsb, from, why, sizeof(why))) {   /* S3: a following monitor owns the size */
         LOG("ui_info %ux%u from %s refused: %s", w, h, from, why);
-        return -EBUSY;
+        return UI_INFO_MONITOR_OWNED;
     }
     if (!v3.ui_info) {
         DBG("ui_info %ux%u from %s ignored: plugin ABI %u has no ui_info", w, h, from, abi);
         return -ENOTSUP;
     }
-    qdp_ui_info info = { .size = sizeof(info), .width = w, .height = h, .width_mm = wmm, .height_mm = hmm };
+    qdp_ui_info info = { .size = sizeof(info), .width = w, .height = h, .width_mm = wmm, .height_mm = hmm,
+                         .refresh_mhz = refresh_mhz };
     int r = v3.ui_info(priv, &info);
-    LOG("ui_info %ux%u %ux%umm from %s: %s", w, h, wmm, hmm, from,
+    LOG("ui_info %ux%u %ux%umm %u mHz from %s: %s", w, h, wmm, hmm, refresh_mhz, from,
         r == 0 ? "queued" : r == QDP_UI_INFO_UNCHANGED ? "unchanged" : strerror(r < 0 ? -r : EINVAL));
     return r;
 }
@@ -1130,13 +1132,10 @@ static void ctl_command(ctl_t *c, char *line)
             v[n++] = (uint32_t)x;
         }
         if (!ok || (n != 2 && n != 4)) { ctl_reply(c, "err usage: uiinfo W H [WMM HMM]"); return; }
-        int r = host_ui_info(v[0], v[1], (uint16_t)v[2], (uint16_t)v[3], "control");
-        if (r == 0) ctl_reply(c, "ok queued %ux%u", v[0], v[1]);
-        else if (r == QDP_UI_INFO_UNCHANGED) ctl_reply(c, "ok unchanged %ux%u", v[0], v[1]);
-        else if (r == -ENOTSUP && !v3.ui_info) ctl_reply(c, "err plugin has no ui_info (ABI %u)", abi);
-        else if (r == -EBUSY) ctl_reply(c, "err %ux%u refused: the guest size follows the bound monitor (kms detach, or "
-                                        "kms attach ... no-follow)", v[0], v[1]);
-        else ctl_reply(c, "err %ux%u refused: %s", v[0], v[1], strerror(r < 0 ? -r : EINVAL));
+        int r = host_ui_info(v[0], v[1], (uint16_t)v[2], (uint16_t)v[3], 0, "control");
+        char rbuf[256];
+        ui_info_ctl_reply(r, v[0], v[1], v3.ui_info != NULL, abi, rbuf, sizeof(rbuf));
+        ctl_reply(c, "%s", rbuf);
     } else if (!strcmp(line, "abi")) {
         /* Report the FROZEN envelope/transport version (qdp.h v3 abi_tag), NOT
          * the feature command set. An updater compares this across a bundle
@@ -1263,8 +1262,8 @@ static void ctl_command(ctl_t *c, char *line)
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
                   "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
-                  "kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] | kms detach | kms status | "
-                  "kms monitor | core [--vm-stopped|--vm-paused] [--quiesced] LINE)");
+                  "kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N] | kms detach [gen=N] | "
+                  "kms status | kms monitor | core [--vm-stopped|--vm-paused] [--quiesced] LINE)");
     }
 }
 static void ctl_process(ctl_t *c)
@@ -1560,7 +1559,7 @@ static gboolean handle_set_uiinfo(QemuDBusDisplay1Console *o, GDBusMethodInvocat
         return TRUE;
     }
     char msg[160];
-    const char *err = ui_info_dbus_error(host_ui_info(w, h, wmm, hmm, "Display1"), w, h, msg, sizeof(msg));
+    const char *err = ui_info_dbus_error(host_ui_info(w, h, wmm, hmm, 0, "Display1"), w, h, msg, sizeof(msg));
     if (err) g_dbus_method_invocation_return_dbus_error(inv, err, msg);
     else qemu_dbus_display1_console_complete_set_uiinfo(o, inv);
     return TRUE;
@@ -2197,6 +2196,8 @@ static void usage(void)
         "  --idle-fps N             poll rate after --idle-after seconds without changes (default 10; 0 = off)\n"
         "  --idle-after S           seconds without changes before dropping to --idle-fps (default 2)\n"
         "  --kms /dev/dri/cardN[:CONNECTOR]  scan the device out on a real monitor (DRM master needed)\n"
+        "  --kms-policy strict[,follow|,no-follow][,take-console]  --kms is a saved runtime attach: kms attach's\n"
+        "                           probe and refusals (a refusal leaves the device without a monitor)\n"
         "  --on-connect CMD / --on-disconnect CMD  run when the KMS connector's status changes\n"
         "  --qemu-display ADDR      the VM's own Display1 (unix:path=...) to forward keyboard/mouse to\n"
         "  --qemu-display-dest NAME bus name there (default org.qemu; empty for p2p)\n"
@@ -2387,7 +2388,7 @@ static void kms_feed_sink_add(void *ctx, kms_t *k) { g_ptr_array_add(disp.sinks,
 static void kms_feed_sink_remove(void *ctx, kms_t *k) { g_ptr_array_remove(disp.sinks, &kms_sink); }
 static int kms_feed_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, uint32_t refresh_mhz)
 {
-    return host_ui_info(w, h, wmm, hmm, "kms");
+    return host_ui_info(w, h, wmm, hmm, refresh_mhz, "kms");
 }
 
 int main(int argc, char **argv)
@@ -2401,7 +2402,7 @@ int main(int argc, char **argv)
         { "qemu-display", 1, 0, 'Q' }, { "qemu-display-dest", 1, 0, 3 }, { "qemu-console", 1, 0, 4 },
         { "stats-interval", 1, 0, 'S' }, { "idle-fps", 1, 0, 5 }, { "idle-after", 1, 0, 6 },
         { "head-origin", 1, 0, 7 }, { "desktop", 1, 0, 8 }, { "kms-copy", 0, 0, 9 }, { "control", 1, 0, 10 },
-        { "qemu-qmp", 1, 0, 11 }, { "vm-qmp", 1, 0, 12 }, { "help", 0, 0, 'h' }, { 0 }
+        { "qemu-qmp", 1, 0, 11 }, { "vm-qmp", 1, 0, 12 }, { "kms-policy", 1, 0, 13 }, { "help", 0, 0, 'h' }, { 0 }
     };
     setup_limits();
     setup_cpu_affinity();
@@ -2422,6 +2423,7 @@ int main(int argc, char **argv)
         case 9: opt.kms_copy = true; break;
         case 10: opt.control = optarg; break;      case 11: opt.qemu_qmp = optarg; break;
         case 12: opt.vm_qmp = optarg; break;
+        case 13: opt.kms_policy = optarg; break;
         default: usage();
         }
     }
@@ -2438,10 +2440,21 @@ int main(int argc, char **argv)
     static const kmsb_feed kms_feed = { NULL, kms_feed_scanout, kms_feed_cursor, kms_feed_sink_add, kms_feed_sink_remove,
                                         kms_feed_ui_info, NULL, kms_connector_hook };
     kmsb = kmsb_new(&kms_feed);
-    if (opt.kms) {   /* start-time --kms: kms_open's behaviour (legacy), exit on failure as before */
-        kmsb_attach_opts ko = { .legacy = true, .copy = opt.kms_copy, .verbose = opt.verbose };
-        char msg[512];
-        if (kmsb_attach(kmsb, opt.kms, &ko, msg, sizeof(msg)) < 0) { LOG("--kms %s: %s", opt.kms, msg); exit(1); }
+    kmsb_attach_opts kms_cold = { .legacy = true, .copy = opt.kms_copy, .verbose = opt.verbose };
+    if (opt.kms_policy && (!opt.kms || kmsb_policy_parse(opt.kms_policy, &kms_cold) < 0)) {
+        LOG("--kms-policy %s: give --kms /dev/dri/cardN:CONNECTOR and strict[,follow|,no-follow][,take-console]",
+            opt.kms_policy);
+        exit(1);
+    }
+    if (opt.kms) {
+        /* start-time --kms: before the plugin's setup, whose environment carries the monitor's EDID.  Without
+         * --kms-policy kms_open's behaviour (legacy), exit on failure as before.  With it (a saved runtime attach) the
+         * same probe and refusals as "kms attach": a refusal leaves the device running without a monitor. */
+        char msg[640];
+        int r = kmsb_attach(kmsb, opt.kms, &kms_cold, msg, sizeof(msg));
+        if (r < 0 && kms_cold.legacy) { LOG("--kms %s: %s", opt.kms, msg); exit(1); }
+        if (r < 0) LOG("--kms %s --kms-policy %s: not attached: %s (the device runs without a monitor)", opt.kms,
+                       opt.kms_policy, msg);
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -2454,6 +2467,10 @@ int main(int argc, char **argv)
     setup_qmp();
     setup_display1();
     setup_control();
+    if (kmsb_kms(kmsb) && kms_cold.follow) {   /* the plugin can take ui_info now: the saved follow request again */
+        char msg[640];
+        kmsb_follow_retry(kmsb, msg, sizeof(msg));
+    }
     if (!PLUGIN_DAMAGE) g_timeout_add(1000 / opt.fps, disp_tick, NULL);   /* else frame_ready() drives the sinks */
     if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
     g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);
