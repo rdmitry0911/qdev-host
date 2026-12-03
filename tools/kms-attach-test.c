@@ -1112,6 +1112,47 @@ static void qh12(void)
     CHECK(kmsb_import(b2, &none, r, sizeof(r)) == 0 && !kmsb_kms(b2), "QH-KMS-12 an empty record imports as detached");
     kmsb_free(b2);
 }
+
+/* Adapt the old void and new status-returning exports without invoking either through the wrong function type. */
+static int export_void(void (*fn)(kmsb_t *, kmsb_record *), kmsb_t *b, kmsb_record *r)
+{
+    fn(b, r); return 0; /* the old API cannot report a degraded detach */
+}
+static int export_int(int (*fn)(kmsb_t *, kmsb_record *), kmsb_t *b, kmsb_record *r)
+{
+    return fn(b, r);
+}
+#define export_outcome(b, r) _Generic(&kmsb_export, \
+    void (*)(kmsb_t *, kmsb_record *): export_void, int (*)(kmsb_t *, kmsb_record *): export_int)(&kmsb_export, (b), (r))
+
+static void qh12_export_outcomes(void)
+{
+    char msg[512]; kmsb_record rec; int rc;
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    attach(b, "copy", msg, sizeof(msg));
+    rc = export_outcome(b, &rec);
+    CHECK(rc == 0 && rec.attached && rec.opts.copy && !strcmp(rec.spec, "/dev/dri/card7:DP-1") &&
+          !kmsb_kms(b) && nothing_held(), "QH-KMS-12e normal export returns 0, keeps the record and releases: %d", rc);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb(); attach(b, "copy", msg, sizeof(msg));
+    D.fail_setcrtc_off = 1; D.fail_dpms_set = 1;
+    rc = export_outcome(b, &rec);
+    CHECK(rc == KMSB_DETACH_DEGRADED, "QH-KMS-12f degraded restoration is an explicit export terminal: %d", rc);
+    CHECK(rec.attached && rec.opts.copy && !strcmp(rec.spec, "/dev/dri/card7:DP-1") && !kmsb_kms(b) &&
+          F.sink_removes == 1 && F.mon_events == 2 && nothing_held(),
+          "QH-KMS-12f degraded export keeps the record, emits detach and releases the device");
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb(); memset(&rec, 0xa5, sizeof(rec));
+    rc = export_outcome(b, &rec);
+    CHECK(rc == 0 && rec.size == sizeof(rec) && !rec.attached && !rec.spec[0] && F.mon_events == 0 && nothing_held(),
+          "QH-KMS-12g already-detached export returns 0 with an empty record: %d", rc);
+    kmsb_free(b);
+}
 static void qh13(void)
 {
     reset(&P_AMDGPU_DGPU);
@@ -1886,7 +1927,7 @@ int main(int argc, char **argv)
     snprintf(sysroot, sizeof(sysroot), "/tmp/kms-attach-test-%d", getpid());
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
-    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
+    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);

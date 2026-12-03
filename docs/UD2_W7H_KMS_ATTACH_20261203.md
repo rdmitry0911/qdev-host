@@ -67,9 +67,10 @@ the same stable patch ID. The final stack and its evidence must be checked again
   monitor owns the size, Display1 SetUIInfo and control `uiinfo` are refused with host code
   `UI_INFO_MONITOR_OWNED` (`ui-info-reply.h`), which lies outside the errno range. A plugin's own `-EBUSY` stays a
   plugin refusal in both replies.
-- **Core-reload record:** `kmsb_export` records `{size, spec, opts}` and detaches. `kmsb_import` re-attaches from a
-  record of exactly that size with a terminated, non-empty spec. A detached record must name no output. Anything
-  else is `-EINVAL`, with nothing touched.
+- **Core-reload record:** `kmsb_export` records `{size, spec, opts}` and detaches, returning
+  `KMSB_DETACH_DEGRADED` when restoration was refused after release. `kmsb_import` re-attaches from a record of
+  exactly that size with a terminated, non-empty spec. A detached record must name no output. Anything else is
+  `-EINVAL`, with nothing touched. The future adapter must carry the export result and qualify its wire encoding.
 - **`--kms` at start:**
   - Without `--kms-policy`: the legacy start-time attach with its old behaviour (QH-KMS-13; configs saved before r3).
   - With `--kms-policy strict[,follow|,no-follow][,take-console]` (written by qdevctl): the same probe and refusals
@@ -370,6 +371,21 @@ cursor state-machine gate passed 171,366/0 in 74.4 seconds. AppleVirgl
 inputs and bounded logs. A queued flip is not evidence that a physical screen showed it. Cursor changes after an initially
 hidden or absent image, and R0/R1 visible-presentation checks, remain open.
 
+### Auditor follow-up: KMSB export restoration outcome
+
+`kmsb_export` now returns the existing detach outcome instead of discarding it. A normal or already-detached export
+returns zero; a restore refusal returns `KMSB_DETACH_DEGRADED` after release. In either case the export record is
+preserved. The record layout did not change; the future K-core adapter must carry the return value and separately
+qualify the wire and version-skew contracts.
+
+QH-KMS-12e–g use the production binding and a DRM double for normal, degraded and already-detached exports, checking
+the record, provider event and released master. A typed native test adapter calls the old void export or new
+status-returning export without a mismatched function call. Identical tests on `cb3bc17` returned 191 pass / 1 fail;
+after repair they returned 192/0, and qdev-host compiled. Test SHA-256
+`e6f06ce07d3ad351c9f49c4837d3c8d7cbde23130b752a2b11e222584af3c6c7`; AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/export-red/` and `export-green/` contain inputs and bounded logs. This is
+component-double evidence, not a K-core, real DRM or E2E run.
+
 ### Auditor follow-up: persistence failure context
 
 After a live move, a failed destination save or source clear now reports the failed operation and unconfirmed saved
@@ -407,7 +423,7 @@ and `combined-green/` contain inputs and bounded logs. These are still component
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
   lists the remaining DPMS admission/restoration qualification, hotplug snapshot, control framing,
-  move reconciliation/persistence, cursor visibility and KMSB export defects. The r4 restack
+  move reconciliation/persistence, cursor visibility and KMSB handover defects. The r4 restack
   alone did not repair them. See the ruling for the exact preconditions and source locations.
 - Legacy monitor moves remain unavailable until their rollback policy is qualified; this branch refuses them before
   mutating either device instead of claiming a legacy rollback implementation.

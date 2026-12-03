@@ -155,9 +155,11 @@ void    kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n);
 void    kmsb_poll(kmsb_t *b);
 
 /* A core reload (K-core): the outgoing core records the binding and detaches (console restored, master dropped);
- * the incoming core re-attaches from the record.  The monitor shows the restored console/black for the reload. */
+ * the incoming core re-attaches from the record.  The monitor shows the restored console/black for the reload.
+ * Export returns 0 for normal or already-detached, KMSB_DETACH_DEGRADED if restoration was refused after release.
+ * The adapter must carry that result; the record remains available for reconciliation in either case. */
 typedef struct { uint32_t size; bool attached; char spec[KMSB_SPEC_MAX]; kmsb_attach_opts opts; } kmsb_record;
-void    kmsb_export(kmsb_t *b, kmsb_record *rec);
+int     kmsb_export(kmsb_t *b, kmsb_record *rec);
 /* 0 attached or an exact detached record; -EINVAL for a record of another size, a detached record naming an output
  * or an unterminated/empty spec (nothing is touched); else kmsb_attach's result */
 int     kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n);

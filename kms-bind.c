@@ -575,16 +575,16 @@ bool kmsb_ui_info_allowed(kmsb_t *b, const char *from, char *why, size_t n)
     return false;
 }
 
-void kmsb_export(kmsb_t *b, kmsb_record *rec)
+int kmsb_export(kmsb_t *b, kmsb_record *rec)
 {
     memset(rec, 0, sizeof(*rec));
     rec->size = sizeof(*rec);
-    if (!b->k) return;
+    if (!b->k) return 0;
     rec->attached = true;
     snprintf(rec->spec, sizeof(rec->spec), "%s", b->spec);
     rec->opts = b->opts;
     char m[256];
-    kmsb_detach(b, m, sizeof(m));
+    return kmsb_detach(b, m, sizeof(m));
 }
 
 int kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n)
