@@ -15,7 +15,7 @@ fx = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fx)
 
 
-def main(base):
+def main(base, tags):
     src = os.path.join(base, "src")
     os.makedirs(src)
     gl, glsha = fx.make_gl(src)
@@ -34,9 +34,7 @@ def main(base):
                         env=dict(os.environ, IPSW=ipsw, PYTHONDONTWRITEBYTECODE="1"))
     if rc:
         raise RuntimeError(f"fixture mkbundle rc {rc}: {output}")
-    for tag in ("pending-dir", "pending-symlink", "state-dir", "state-symlink",
-                "remove-fail-from", "remove-fail-to", "remove-noop-from", "remove-noop-to",
-                "remove-gone-from", "remove-gone-to"):
+    for tag in tags:
         root = fx.make_root(base, tag)
         oldgl, oldsha = fx.make_gl(os.path.join(root, "seed-src"), old_payload)
         env = dict(os.environ, UNIQVGPU_GUEST_TEST_ROOT=root, FAKE_CALLS=os.path.join(root, "seed.log"))
@@ -50,6 +48,9 @@ def main(base):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: create_gl_journal_fixture.py DIRECTORY")
-    main(sys.argv[1])
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: create_gl_journal_fixture.py DIRECTORY [TAG...]")
+    default_tags = ("pending-dir", "pending-symlink", "state-dir", "state-symlink",
+                    "remove-fail-from", "remove-fail-to", "remove-noop-from", "remove-noop-to",
+                    "remove-gone-from", "remove-gone-to")
+    main(sys.argv[1], sys.argv[2:] or default_tags)

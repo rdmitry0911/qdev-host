@@ -1,0 +1,7 @@
+PASS old refuses before old installer rc=2
+PASS old-dry refuses before old installer rc=2
+PASS paired B2 installs through wrapper rc=0
+PASS paired B2 rollback through wrapper rc=0
+PASS rollback refuses old saved installer rc=2
+PASS rollback-dry refuses old saved installer rc=2
+RESULT 6 passed, 0 failed
