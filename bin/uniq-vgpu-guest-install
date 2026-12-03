@@ -101,6 +101,9 @@ GL_LIVE_DIR="$BACKUP_DIR/gl-live"
 GL_LIVE_STATE="$GL_LIVE_DIR/state.sh"
 GL_LIVE_PENDING="$GL_LIVE_DIR/pending.sh"   # a transition recorded before the installer runs (gl_terminal)
 GL_LIVE_LOCK="$BACKUP_DIR/gl-live.lock"     # one live GL operation at a time (gl_lock)
+# The versioned B2 interface identified by the W2 audit. A new installer must
+# be reviewed before its bytes can be admitted to the live transition.
+GL_LIVE_B2_SHA256=90b8164f08c371d046c035c17d60a99e97038c33413086bd8d4e4215b51c81fb
 # static desktop picture tool, installed copy (apple-virgl tools/guest/uniqvgpu-wallpaper.sh apply copies itself here)
 WP_SUPPORT="$ROOT/Library/Application Support/UniqVGPU/wallpaper/uniqvgpu-wallpaper.sh"
 
@@ -317,6 +320,10 @@ gl_save_installer() { # SRC SHA
   [ "$(gl_file_sha "$_dst")" = "$2" ]
 }
 gl_file_sha() { [ -f "$1" ] && [ ! -L "$1" ] && "$ROOT"/usr/bin/shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+gl_live_installer_check() {
+  [ "$1" = "$GL_LIVE_B2_SHA256" ] \
+    || stop "the staged live GL installer has SHA-256 '${1:-<unreadable>}', not the reviewed B2 interface artifact; no live activation was attempted; $GL_HINT"
+}
 # --gl-only staging (ruling 20261203T114909Z item 3): SHA256SUMS is required; the manifest, SHA256SUMS, the GL tar and
 # the installer are COPIED into the private WORK directory and only those copies are checked, read, extracted, run and
 # saved, so a later change of the source directory cannot reach the live install.
@@ -548,6 +555,7 @@ if [ "$GL_ROLLBACK" = "1" ]; then
     || stop "saved GL installer $GL_LIVE_DIR/$_inst missing or unreadable; nothing changed"
   [ "$(gl_file_sha "$WORK/install-gpu-bundle.sh")" = "$_isha" ] \
     || stop "saved GL installer $GL_LIVE_DIR/$_inst does not have the recorded sha $_isha; nothing changed"
+  gl_live_installer_check "$_isha"
   gl_live_trust
   gl_live_trusts "$GL_CD" \
     || stop "the previous build's CDHash $GL_CD is not in the guest's live GL trust (UniqVGPUTrustedGLBundles generation $GL_LIVE_GEN): activating it would drop GL in library-validating clients. The host re-adds it first (uniq-vgpu-gl-trust --keep, reload + doorbell; design 4.4 step 6); nothing changed"
@@ -724,6 +732,7 @@ if [ "$GL_ONLY" = "1" ]; then
     || stop "GL CDHash $GL_CDHASH is not in the guest's live GL trust (UniqVGPUTrustedGLBundles generation $GL_LIVE_GEN): the GL gate would refuse it in library-validating clients. The host serves it first (uniq-vgpu-gl-trust --keep, reload + doorbell; design 4.4 steps 1-2); $GL_HINT"
   ok "trust precondition: CDHash $GL_CDHASH is in the live GL trust (generation $GL_LIVE_GEN)"
   _isha="$(gl_file_sha "$GL_INST")"
+  gl_live_installer_check "$_isha"
   if [ "$DRY_RUN" = "1" ]; then
     say "DRY-RUN (--gl-only): GL STOP-IF checks passed (SHA256SUMS of the staged copies, sha256, CDHash, package declaration, IOGLBundleName, live trust); no changes made."
     say "  would run: UNIQVGPU_GL_TRUST=<live GL rows> bash $GL_INST_REL install $GL_NAME <extracted bundle> $GL_SHA $GL_CDHASH"

@@ -13,7 +13,10 @@ dwarfdump, sw_vers, csrutil, chown, reboot, `id`, codesign, ioreg, ipsw,
 install-gpu-bundle.sh and the wallpaper tool uniqvgpu-wallpaper.sh) are
 scoped to this file: they model only the call/output contract the installer relies
 on and are NOT evidence for the real macOS tools, the AuxKC, or the real GL bundle
-layout; the live guest install is the gate for those. The codesign and ipsw doubles
+layout; the live guest install is the gate for those. The packaged installer has the
+exact pinned B2 bytes, but the test-root bash dispatches those bytes to the existing
+installer double. The separate native interface test executes the actual B2 script.
+The codesign and ipsw doubles
 share one FAKE CodeDirectory hash (sha256 of "fake-codedirectory:" + the executable),
 which is not a real CDHash.
 
@@ -51,6 +54,11 @@ PIN = "8f1864f5bba88c957318c72577d36013c8aadfb2"   # apple-virgl gpugate_allow.h
 
 PASS = FAIL = 0
 KUUID = "429FA8C4-7FDA-3357-9681-A276EFA2B2C6"
+B2_SHA256 = "90b8164f08c371d046c035c17d60a99e97038c33413086bd8d4e4215b51c81fb"
+with open(os.path.join(HERE, "fixtures", "install-gpu-bundle-b2-a13f4ab42.sh")) as _f:
+    REVIEWED_B2 = _f.read()
+if hashlib.sha256(REVIEWED_B2.encode()).hexdigest() != B2_SHA256:
+    raise RuntimeError("B2 installer fixture is not the pinned AppleVirgl a13f4ab42 artifact")
 
 
 def check(name, cond, detail=""):
@@ -359,6 +367,16 @@ def make_root(tmp, tag):
     for rel, tool in REAL_LINKS.items():
         os.makedirs(os.path.dirname(os.path.join(r, rel)), exist_ok=True)
         os.symlink(shutil.which(tool), os.path.join(r, rel))
+    # The wrapper verifies real B2 bytes. Only this rooted bash boundary swaps
+    # execution for the scoped double used by these behavioral fixtures.
+    write(os.path.join(r, "pathbin", "gl-installer-double"), FAKE_GL_INSTALLER, 0o755)
+    os.unlink(os.path.join(r, "bin", "bash"))
+    write(os.path.join(r, "bin", "bash"), f'''#!/bin/sh
+if [ "$#" -gt 0 ] && [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "{B2_SHA256}" ]; then
+  shift; exec /bin/bash "$UNIQVGPU_GUEST_TEST_ROOT/pathbin/gl-installer-double" "$@"
+fi
+exec /bin/bash "$@"
+''', 0o755)
     for d in ("Library/Extensions", "Library/KernelCollections", "tmp", "var/db"):
         os.makedirs(os.path.join(r, d), exist_ok=True)
     for kc in ("BootKernelExtensions.kc", "SystemKernelExtensions.kc"):
@@ -497,7 +515,7 @@ def main():
     kext, ktar, ksha = make_kext(src)
     gl, glsha = make_gl(src)
     inst = os.path.join(src, "install-gpu-bundle.sh")
-    write(inst, FAKE_GL_INSTALLER, 0o755)
+    write(inst, REVIEWED_B2, 0o755)
     backing = os.path.join(src, "backing_B.so")
     write(backing, b"\x7fELF fake backing")
     ipsw = os.path.join(src, "ipsw-double", "ipsw")
@@ -566,7 +584,7 @@ def main():
                       and all(m.uid == 0 and m.gid == 0 for m in t.getmembers()))
     check("gl tar holds UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL (sha, exec, root:wheel)", ok_tar)
     check("gl installer copied verbatim + executable",
-          rc == 0 and open(os.path.join(b1, "gl", "install-gpu-bundle.sh")).read() == FAKE_GL_INSTALLER
+          rc == 0 and open(os.path.join(b1, "gl", "install-gpu-bundle.sh")).read() == REVIEWED_B2
           and os.stat(os.path.join(b1, "gl", "install-gpu-bundle.sh")).st_mode & 0o111)
     b1b = os.path.join(tmp, "b-gl-again")
     mkb(MKBUNDLE, b1b, *base, "--kext", ktar, *GLARGS)
@@ -1034,7 +1052,8 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
         else:
             g, s = make_gl(os.path.join(root, "seed-src"), old_payload)
             env = dict(os.environ, UNIQVGPU_GUEST_TEST_ROOT=root, FAKE_CALLS=os.path.join(root, "seed-calls.log"))
-            p = subprocess.run(["/bin/bash", inst, "install", "UniqVGPUGL", g, s], capture_output=True, text=True, env=env)
+            p = subprocess.run(["/bin/bash", os.path.join(root, "pathbin/gl-installer-double"), "install", "UniqVGPUGL", g, s],
+                               capture_output=True, text=True, env=env)
             check("seed: build N installed by the install-gpu-bundle.sh double", p.returncode == 0
                   and os.readlink(os.path.join(root, LINK)) == vdir(root, oldid), p.stdout + p.stderr)
         write(os.path.join(root, KSTATE), SENTINEL)
@@ -1130,9 +1149,9 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
           and re.fullmatch(r"\d{8}T\d{6}Z", st.get("GL_LIVE_TS", "")) is not None, st)
     saved = os.path.join(root, LIVE, st.get("GL_LIVE_INSTALLER", "-"))
     check("the qualified installer saved content-addressed (install-gpu-bundle.<sha>.sh = its bytes), recorded in the state",
-          st.get("GL_LIVE_INSTALLER") == f"install-gpu-bundle.{sha(FAKE_GL_INSTALLER.encode())}.sh"
-          and st.get("GL_LIVE_INSTALLER_SHA") == sha(FAKE_GL_INSTALLER.encode())
-          and os.path.isfile(saved) and open(saved).read() == FAKE_GL_INSTALLER, st)
+          st.get("GL_LIVE_INSTALLER") == f"install-gpu-bundle.{B2_SHA256}.sh"
+          and st.get("GL_LIVE_INSTALLER_SHA") == B2_SHA256
+          and os.path.isfile(saved) and open(saved).read() == REVIEWED_B2, st)
     check("no pending record and no lock left after a completed --gl-only",
           not os.path.exists(os.path.join(root, LIVE, "pending.sh")) and not os.path.lexists(os.path.join(root, LOCK)))
     check("output: GPU_BUNDLE_OK/ACTIVE/PREVIOUS shown; live now, new GL processes load it, running ones keep their "
@@ -1379,7 +1398,7 @@ def live_r2_tests(tmp, fx_live, glsha, glcd, oldcd, oldid, newid, old_sha, avdcd
           rc == 0 and "TAMPERED" not in calls and open(fx + "/gl/install-gpu-bundle.sh").read().count("TAMPERED") == 1
           and link_of(root) == vdir(root, newid)
           and sha_file(os.path.join(vdir(root, newid), "Contents/MacOS/UniqVGPUGL")) == glsha
-          and os.path.isfile(saved) and open(saved).read() == FAKE_GL_INSTALLER, out + calls)
+          and os.path.isfile(saved) and open(saved).read() == REVIEWED_B2, out + calls)
     root = fresh("r2-mktemp")
     os.remove(os.path.join(root, "usr/bin/mktemp"))
     write(os.path.join(root, "usr/bin/mktemp"), "#!/bin/sh\necho 'mktemp: No space left on device' >&2\nexit 1\n", 0o755)

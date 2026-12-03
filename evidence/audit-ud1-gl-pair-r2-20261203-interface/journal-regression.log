@@ -1,0 +1,15 @@
+PASS pending-dir refuses before installer rc=2
+PASS pending-symlink refuses before installer rc=2
+PASS state-dir retains pending after flip rc=2
+PASS state-symlink retains pending after flip rc=2
+PASS remove-fail-from remains unresolved rc=2
+PASS remove-fail-from later recovery rc=0
+PASS remove-fail-to remains unresolved rc=2
+PASS remove-fail-to later recovery rc=0
+PASS remove-noop-from remains unresolved rc=2
+PASS remove-noop-from later recovery rc=0
+PASS remove-noop-to remains unresolved rc=2
+PASS remove-noop-to later recovery rc=0
+PASS remove-gone-from remains unresolved rc=2
+PASS remove-gone-to remains unresolved rc=2
+RESULT 14 passed, 0 failed
