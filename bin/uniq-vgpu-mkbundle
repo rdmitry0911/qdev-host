@@ -138,7 +138,9 @@ def ipsw_tool():
     if p:
         if not (os.path.isfile(p) and os.access(p, os.X_OK)):
             sys.exit(f"IPSW={p} is not an executable file")
-        return p
+        # A checked bare filename names the working-directory file; passing it
+        # unchanged to subprocess would instead search PATH for another tool.
+        return os.path.join(".", p) if not os.path.dirname(p) else p
     return shutil.which("ipsw")
 
 
