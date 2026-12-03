@@ -1,0 +1,3 @@
+PASS normal rc=0 observed=qualified
+PASS swap rc=0 observed=qualified
+PASS bad_header rc=1 observed=PASS read rc=1 observed=PASS fstat rc=1 observed=RESULT 5 passed, 0 failed
