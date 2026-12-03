@@ -21,7 +21,7 @@ def main(base):
     gl, glsha = fx.make_gl(src)
     inst = os.path.join(src, "installer.sh")
     ipsw = os.path.join(src, "ipsw")
-    fx.write(inst, fx.FAKE_GL_INSTALLER, 0o755)
+    fx.write(inst, fx.REVIEWED_B2, 0o755)
     fx.write(ipsw, fx.FAKE_IPSW, 0o755)
     old_payload = b"\xcf\xfa\xed\xfe OLD UniqVGPUGL build N"
     _, oldcd = fx.fake_cdhash(old_payload)
@@ -41,7 +41,8 @@ def main(base):
         oldgl, oldsha = fx.make_gl(os.path.join(root, "seed-src"), old_payload)
         env = dict(os.environ, UNIQVGPU_GUEST_TEST_ROOT=root, FAKE_CALLS=os.path.join(root, "seed.log"))
         env.pop("UNIQVGPU_GL_TRUST", None)
-        seed = subprocess.run(["/bin/bash", inst, "install", "UniqVGPUGL", oldgl, oldsha],
+        seed = subprocess.run(["/bin/bash", os.path.join(root, "pathbin/gl-installer-double"),
+                               "install", "UniqVGPUGL", oldgl, oldsha],
                               capture_output=True, text=True, env=env)
         if seed.returncode:
             raise RuntimeError(f"fixture seed {tag} rc {seed.returncode}: {seed.stdout} {seed.stderr}")
