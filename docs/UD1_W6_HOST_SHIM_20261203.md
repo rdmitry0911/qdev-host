@@ -252,6 +252,7 @@ allocation faults `probe_state_alloc`, `state_alloc`, `path_alloc`, `cursor_allo
 | `pvg_reinstall_ui_info_mode_list` | 0 / -errno | continue / creation refused (core and nested routes) |
 | nested rollback barrier | OK / non-OK | teardown + load the predecessor / the refused Session kept, device down, error |
 | `retire` | 0 / > 0 | dlclose / kept resident, `teardown(NULL)` at exit |
+| host quiesce refusal | connected client / lost request stream | fail the request and keep serving / run plugin teardown and exit instead of retrying a lost connection (S5d.1–3, native socket/stub fixture) |
 | QMP connect | path empty or too long / connect, greeting, caps or status fails | definite refusal, nothing stopped |
 | QMP stop | OK / REFUSED or NOT_SENT / LOST: found paused / found running / unknown | proceed / definite refusal / refused, cont runs / definite refusal / -EIO "stop outcome unknown, the guest may be paused" |
 | QMP cont | OK and status running / OK but non-running / REFUSED / LOST: found running / found paused / unknown | the command's result / -EIO with the reported state / -EIO / the command's result / -EIO VM left paused / -EIO "cont outcome unknown". An unavailable post-cont status is reconciled on the same monitor. |
