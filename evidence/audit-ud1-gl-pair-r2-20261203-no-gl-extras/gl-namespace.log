@@ -1,0 +1,14 @@
+PASS ordinary extra rc=0 timeout=0
+PASS existing empty directory rc=0 timeout=0
+PASS reserved descendant uniq-vgpu-bundle.json rc=1 timeout=0
+PASS reserved directory uniq-vgpu-bundle.json rc=1 timeout=0
+PASS reserved descendant SHA256SUMS rc=1 timeout=0
+PASS reserved directory SHA256SUMS rc=1 timeout=0
+PASS output root symlink rc=1 timeout=0
+PASS GL directory symlink rc=1 timeout=0
+PASS GL directory occupied by file rc=1 timeout=0
+PASS GL tar leaf occupied by directory rc=1 timeout=0
+PASS extra parent occupied by file rc=1 timeout=0
+PASS nested directory symlink rc=1 timeout=0
+PASS existing FIFO rc=1 timeout=0
+RESULT 13 passed, 0 failed
