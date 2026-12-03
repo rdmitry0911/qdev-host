@@ -40,6 +40,7 @@
 #include "scanout-flip.h" /* IDLE-PATH-1a */
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
+#include "kms-bind.h"
 #include "ui-info-reply.h"
 
 #define DISPLAY1_ROOT "/org/qemu/Display1"
@@ -56,7 +57,10 @@ static struct {
           .idle_fps = 10, .idle_after = 2, .qemu_display_dest = "org.qemu" };
 static bool poll_idle; static double last_damage_t;
 
-static kms_t *kms;
+/* UD-2 D1: the monitor binding ("kms attach|detach|status|monitor" on the control socket; --kms = a start-time attach).
+ * kms_now() is the bound sink, NULL while no monitor is bound: every user below tolerates both. */
+static kmsb_t *kmsb;
+static kms_t *kms_now(void) { return kmsb ? kmsb_kms(kmsb) : NULL; }
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
@@ -294,7 +298,7 @@ static void setup_vfu(void)
     vfu = vfu_create_ctx(VFU_TRANS_SOCK, opt.socket, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); exit(1); }
     qdp_host_env env = { .size = sizeof(env) };
-    if (kms) env.edid = kms_edid(kms, &env.edid_len);
+    if (kms_now()) env.edid = kms_edid(kms_now(), &env.edid_len);
     if (abi >= 2) env.host_ops = &host_ops;
     int r = ops->setup(vfu, opt.plugin_args, &env, &priv);
     if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); exit(1); }
@@ -446,7 +450,7 @@ static gboolean disp_tick(gpointer data)
     if (!disp.cur.enabled) return G_SOURCE_CONTINUE;
     /* nobody needs damage rectangles: zero-copy KMS reads the memfd itself, no Display1 listener
      * is attached and no screendump waits for a frame */
-    if (listeners->len == 0 && !ctl_shots_pending() && (!kms || kms_zero_copy(kms))) { disp.shadow_stale = true; return G_SOURCE_CONTINUE; }
+    if (listeners->len == 0 && !ctl_shots_pending() && (!kms_now() || kms_zero_copy(kms_now()))) { disp.shadow_stale = true; return G_SOURCE_CONTINUE; }
     bool baseline = disp.shadow_stale;   /* the shadow is old: this compare only refreshes it, it is no new frame */
     if (disp.shadow_stale) { memset(disp.shadow, 0xff, (size_t)disp.cur.width * 4 * disp.cur.height); disp.shadow_stale = false; }
     int x, y, w, h;
@@ -513,7 +517,7 @@ static void print_stats(bool reset)
             hstat.frames, __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), disp.seq,
             __atomic_load_n(&hstat.irq_ok, __ATOMIC_RELAXED), __atomic_load_n(&hstat.irq_drop, __ATOMIC_RELAXED),
             g_hash_table_size(dma_map), dma_bytes >> 20, hstat.quiesce, hstat.cursor_sent, __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), disp.flips);
-    if (kms) kms_stats(kms, stderr, reset);
+    if (kms_now()) kms_stats(kms_now(), stderr, reset);
     if (reset) memset(&tstat, 0, sizeof(tstat));
 }
 static gboolean on_sigusr2(gpointer data) { print_stats(true); return G_SOURCE_CONTINUE; }
@@ -522,38 +526,33 @@ static gboolean on_stats_timer(gpointer data) { print_stats(true); return G_SOUR
 /* ---------------------------------------------------------------- KMS sink */
 static void kms_sink_scanout(sink_t *s)
 {
-    kms_scanout(kms, disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
+    kms_scanout(kms_now(), disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
                 disp.cur.fd, disp.cur.offset);
 }
 static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
-    kms_update(kms, disp.pix, disp.cur.stride, x, y, w, h);
+    kms_update(kms_now(), disp.pix, disp.cur.stride, x, y, w, h);
 }
 /* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset) -> re-import as on a mode change; copy mode reads disp.pix */
 static void kms_sink_flip(sink_t *s)
 {
-    if (kms_zero_copy(kms)) kms_sink_scanout(s);
+    if (kms_zero_copy(kms_now())) kms_sink_scanout(s);
 }
-/* physical connector hot-plug -> run the hooks (e.g. tbctl.py plug/unplug) */
-static gboolean kms_hotplug_poll(gpointer data)
+/* the sink is in disp.sinks exactly while a monitor is bound (kms-bind feed sink_add / sink_remove) */
+static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
+/* physical connector hot-plug (the binding's 1 s poll) -> run the hooks (e.g. tbctl.py plug/unplug) */
+static void kms_connector_hook(void *ctx, const char *st)
 {
-    static char last[32];
-    const char *st = kms_connector_status(kms);
-    if (last[0] && strcmp(last, st) != 0) {
-        LOG("%s: %s -> %s", kms_connector_name(kms), last, st);
-        const char *cmd = !strcmp(st, "connected") ? opt.on_connect : (!strcmp(st, "disconnected") ? opt.on_disconnect : NULL);
-        if (cmd) { g_autoptr(GError) err = NULL; if (!g_spawn_command_line_async(cmd, &err)) LOG("hook: %s", err->message); }
-    }
-    g_strlcpy(last, st, sizeof(last));
-    return G_SOURCE_CONTINUE;
+    const char *cmd = !strcmp(st, "connected") ? opt.on_connect : (!strcmp(st, "disconnected") ? opt.on_disconnect : NULL);
+    if (cmd) { g_autoptr(GError) err = NULL; if (!g_spawn_command_line_async(cmd, &err)) LOG("hook: %s", err->message); }
 }
 /* Teardown is the last call into the plugin; the plugin is never dlclose()d.
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
 static void host_exit(int status)
 {
-    if (kms) kms_close(kms);
-    kms = NULL;
+    if (kmsb) kmsb_free(kmsb);   /* detaches: sink removed, cursor plane, CRTC restored, DropMaster */
+    kmsb = NULL;
     if (ops && ops->teardown) ops->teardown(priv);
     if (abi >= 2) { fflush(NULL); _exit(status); }
     exit(status);
@@ -606,9 +605,9 @@ static void dump_ppm(void)
 static gboolean on_sigusr1(gpointer data)
 {
     dump_ppm();
-    if (kms) {
+    if (kms_now()) {
         g_autofree char *name = g_strdup_printf("%s/qdev-kms-%u.ppm", opt.dump_dir, dump_count);
-        if (kms_dump_front(kms, name)) LOG("dump: %s (scanned-out buffer)", name);
+        if (kms_dump_front(kms_now(), name)) LOG("dump: %s (scanned-out buffer)", name);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -619,6 +618,11 @@ static gboolean on_sigusr1(gpointer data)
  * has none. The scanout follows only when the guest presents at a new size. */
 static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, const char *from)
 {
+    char why[256];
+    if (kmsb && !kmsb_ui_info_allowed(kmsb, from, why, sizeof(why))) {   /* S3: a following monitor owns the size */
+        LOG("ui_info %ux%u from %s refused: %s", w, h, from, why);
+        return -EBUSY;
+    }
     if (!v3.ui_info) {
         DBG("ui_info %ux%u from %s ignored: plugin ABI %u has no ui_info", w, h, from, abi);
         return -ENOTSUP;
@@ -929,6 +933,8 @@ static void ctl_command(ctl_t *c, char *line)
         if (r == 0) ctl_reply(c, "ok queued %ux%u", v[0], v[1]);
         else if (r == QDP_UI_INFO_UNCHANGED) ctl_reply(c, "ok unchanged %ux%u", v[0], v[1]);
         else if (r == -ENOTSUP && !v3.ui_info) ctl_reply(c, "err plugin has no ui_info (ABI %u)", abi);
+        else if (r == -EBUSY) ctl_reply(c, "err %ux%u refused: the guest size follows the bound monitor (kms detach, or "
+                                        "kms attach ... no-follow)", v[0], v[1]);
         else ctl_reply(c, "err %ux%u refused: %s", v[0], v[1], strerror(r < 0 ? -r : EINVAL));
     } else if (!strcmp(line, "abi")) {
         /* Report the FROZEN envelope/transport version (qdp.h v3 abi_tag), NOT
@@ -1039,6 +1045,11 @@ static void ctl_command(ctl_t *c, char *line)
         }
         int r = reload_run(arg, flags);
         reload_reply(c, r, arg, flags, NULL);
+    } else if (!strncmp(line, "kms", 3) && (line[3] == ' ' || line[3] == 0)) {
+        /* UD-2 D1: bind / unbind a monitor at runtime (kms-bind.c); the guest is untouched */
+        char reply[1024];
+        kmsb_control(kmsb, line + 3, reply, sizeof(reply));
+        ctl_reply(c, "%s", reply);
     } else if (!strcmp(line, "backend")) {
         /* Backend health/identity report for the reload health-gate (v4). */
         char buf[512];
@@ -1048,7 +1059,9 @@ static void ctl_command(ctl_t *c, char *line)
             ctl_reply(c, "err backend report unsupported by plugin");
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
-                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend)");
+                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
+                  "kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] | kms detach | kms status | "
+                  "kms monitor)");
     }
 }
 static void ctl_process(ctl_t *c)
@@ -1231,9 +1244,9 @@ static void cursor_update(void)
     bool changed = define || c.visible != cur.visible || c.x != cur.x || c.y != cur.y;
     cur.visible = c.visible; cur.x = c.x; cur.y = c.y; cur.have = true;
     if (!changed) return;
-    /* the monitor (--kms): the CRTC's hardware cursor plane */
-    if (kms)
-        kms_cursor(kms, define && cur.img ? g_bytes_get_data(cur.img, NULL) : NULL, cur.w, cur.h, cur.hot_x, cur.hot_y,
+    /* the bound monitor: the CRTC's hardware cursor plane */
+    if (kms_now())
+        kms_cursor(kms_now(), define && cur.img ? g_bytes_get_data(cur.img, NULL) : NULL, cur.w, cur.h, cur.hot_x, cur.hot_y,
                    define, cur.visible, cur.x, cur.y);
     for (guint i = 0; i < listeners->len; i++) listener_send_cursor(g_ptr_array_index(listeners, i), define);
     hstat.cursor_sent++;
@@ -2151,6 +2164,28 @@ static void ensure_reload_safe_allocator_env(char **argv)
             KEY, strerror(errno));
 }
 
+/* ------------------------------------------------- the monitor binding's view of this device (kms-bind feed) */
+static bool kms_feed_scanout(void *ctx, kmsb_scanout *o)
+{
+    if (!disp.cur.enabled || !disp.pix) return false;
+    *o = (kmsb_scanout){ .enabled = true, .pix = disp.pix, .width = disp.cur.width, .height = disp.cur.height,
+                         .stride = disp.cur.stride, .fd = disp.cur.fd, .offset = disp.cur.offset };
+    return true;
+}
+static bool kms_feed_cursor(void *ctx, kmsb_cursor *o)
+{
+    if (!cur.have) return false;
+    *o = (kmsb_cursor){ .have = true, .visible = cur.visible, .argb = cur.img ? g_bytes_get_data(cur.img, NULL) : NULL,
+                        .w = cur.w, .h = cur.h, .hot_x = cur.hot_x, .hot_y = cur.hot_y, .x = cur.x, .y = cur.y };
+    return true;
+}
+static void kms_feed_sink_add(void *ctx, kms_t *k) { g_ptr_array_add(disp.sinks, &kms_sink); }
+static void kms_feed_sink_remove(void *ctx, kms_t *k) { g_ptr_array_remove(disp.sinks, &kms_sink); }
+static int kms_feed_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm)
+{
+    return host_ui_info(w, h, wmm, hmm, "kms");
+}
+
 int main(int argc, char **argv)
 {
     ensure_reload_safe_allocator_env(argv);
@@ -2196,13 +2231,13 @@ int main(int argc, char **argv)
     g_ptr_array_add(disp.sinks, &console_props_sink);
     g_ptr_array_add(disp.sinks, &display1_sink);
 
-    static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
-    if (opt.kms) {
-        kms = kms_open(opt.kms, opt.verbose);
-        if (!kms) exit(1);
-        kms_set_allow_zero_copy(kms, !opt.kms_copy);
-        g_ptr_array_add(disp.sinks, &kms_sink);
-        g_timeout_add(1000, kms_hotplug_poll, NULL);
+    static const kmsb_feed kms_feed = { NULL, kms_feed_scanout, kms_feed_cursor, kms_feed_sink_add, kms_feed_sink_remove,
+                                        kms_feed_ui_info, NULL, kms_connector_hook };
+    kmsb = kmsb_new(&kms_feed);
+    if (opt.kms) {   /* start-time --kms: kms_open's behaviour (legacy), exit on failure as before */
+        kmsb_attach_opts ko = { .legacy = true, .copy = opt.kms_copy, .verbose = opt.verbose };
+        char msg[512];
+        if (kmsb_attach(kmsb, opt.kms, &ko, msg, sizeof(msg)) < 0) { LOG("--kms %s: %s", opt.kms, msg); exit(1); }
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
