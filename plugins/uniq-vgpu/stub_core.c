@@ -546,6 +546,7 @@ static int stub_quiesce(void *priv)
     Stub *s = priv;
 
     CNT(quiesce);
+    if (me && __atomic_load_n(&me->refuse_quiesce, __ATOMIC_SEQ_CST)) return -EBUSY;
     pthread_mutex_lock(&s->lock);
     s->quiesced = true;
     pthread_mutex_unlock(&s->lock);

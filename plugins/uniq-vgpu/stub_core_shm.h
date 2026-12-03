@@ -18,7 +18,7 @@ typedef struct stub_slot {
     uint64_t bar0, intx, reset, quiesce, resume, dma_reg, dma_unreg, scanout, cursor, ui_info, swap, reload_backend,
              report, control, irq_delivered;
     uint64_t scan_ino;
-    uint32_t created_quiesced, replayed;
+    uint32_t created_quiesced, replayed, refuse_quiesce;
     char     from[16];          /* STUB_ID of the record this copy was created from */
     char     skipped[32];       /* the last optional tag it skipped */
     char     probe_hint[256];   /* "opts|hint" its probe got */

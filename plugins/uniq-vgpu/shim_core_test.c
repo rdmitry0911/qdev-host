@@ -414,6 +414,22 @@ static int host_wait_exit(Host *h, int ms)
     return -1;
 }
 
+/* Stop waiting as soon as a lost-client retry loop is evident. */
+static int host_wait_exit_or_quiesce_loop(Host *h)
+{
+    int status;
+
+    for (int i = 0; i < 100; i++) {
+        if (waitpid(h->pid, &status, WNOHANG) == h->pid) {
+            h->pid = 0;
+            return status;
+        }
+        if (log_count(h, "plugin refused to quiesce:") > 20) return -1;
+        usleep(10 * 1000);
+    }
+    return -1;
+}
+
 /* a one-shot fault for the next pass through POINT (UVG_TEST_FAULT_DIR = rundir/faults) */
 static void arm_fault(const char *point)
 {
@@ -1429,6 +1445,70 @@ static void test_control_noquiesce_and_alloc(void)
     }
     client_close();
     usleep(200 * 1000);
+    host_stop(&h);
+}
+
+/* A synchronous qdp refusal fails the connected client's request. If that
+ * client then disconnects while reset quiescence is still refused, teardown
+ * must run once instead of repeatedly polling the lost connection. */
+static void test_quiesce_refused_on_disconnect(void)
+{
+    char args[600];
+    Host h = { 0 };
+    stub_slot *s;
+    int mem, st;
+
+    printf("== S5d qdp quiesce refusal and lost connection\n");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "quiesce-disconnect", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S5d.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    s = slot_of(bar0(0));
+    if (!s) {
+        check(false, "S5d.0 stub available");
+        client_close();
+        host_stop(&h);
+        return;
+    }
+    __atomic_store_n(&s->refuse_quiesce, 1, __ATOMIC_SEQ_CST);
+    mem = memfd_create("s5d-ram", MFD_CLOEXEC);
+    check(mem >= 0 && ftruncate(mem, 1 << 20) == 0 && dma_map_fd(0x40000000, 1 << 20, mem, 0) < 0 &&
+          host_alive(&h) && s->dma_reg == 0,
+          "S5d.1 a connected client's DMA map is refused and the host remains up");
+    if (mem >= 0) close(mem);
+    client_close();
+    st = host_wait_exit_or_quiesce_loop(&h);
+    check(st != -1 && WIFEXITED(st) && s->teardown == 1 && log_count(&h, "plugin refused to quiesce:") <= 2,
+          "S5d.2 client loss runs plugin teardown once without a quiesce retry loop");
+    host_stop(&h);
+
+    /* A peer can also close its write half while leaving the read half open.
+     * The request stream is still at EOF, and must not be polled forever. */
+    host_start(&h, "quiesce-half-close", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S5d.3 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    s = slot_of(bar0(0));
+    if (!s) {
+        check(false, "S5d.3 stub available");
+        client_close();
+        host_stop(&h);
+        return;
+    }
+    __atomic_store_n(&s->refuse_quiesce, 1, __ATOMIC_SEQ_CST);
+    if (shutdown(sock, SHUT_WR) != 0) {
+        check(false, "S5d.3 shut down the client's write half");
+    } else {
+        st = host_wait_exit_or_quiesce_loop(&h);
+        check(st != -1 && WIFEXITED(st) && s->teardown == 1 && log_count(&h, "plugin refused to quiesce:") <= 2,
+              "S5d.3 a half-closed client also exits without a quiesce retry loop");
+    }
+    client_close();
     host_stop(&h);
 }
 
@@ -2895,6 +2975,10 @@ int main(int argc, char **argv)
     shm = mmap(NULL, sizeof(stub_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
 
+    if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {
+        test_quiesce_refused_on_disconnect();
+        goto report;
+    }
     /* A focused native gate for the production path-admission fixtures. */
     if (getenv("UVG_SHIM_TEST_PATHS_ONLY")) {
         if (real_core) test_admitted_paths();
@@ -2918,6 +3002,7 @@ int main(int argc, char **argv)
     test_control_vm_stopped();
     test_control_qmp_outcomes();
     test_control_noquiesce_and_alloc();
+    test_quiesce_refused_on_disconnect();
     if (real_core) {
         test_real_core_outgoing();
         test_real_core_faults();

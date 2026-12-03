@@ -159,11 +159,17 @@ static void dma_unregister(vfu_ctx_t *c, vfu_dma_info_t *i)
  * vfu_run_ctx() has handled the request. A refusal fails the client request
  * (it must not be EBUSY, which would mean "asynchronous" to libvfio-user). */
 static bool plugin_quiesced;
+static bool plugin_quiesce_refused;
 static int quiesce_cb(vfu_ctx_t *c)
 {
     if (plugin_quiesced) return 0;           /* a reset after a failed reply, same request */
     int r = v2.quiesce(priv);
-    if (r < 0) { LOG("plugin refused to quiesce: %s", strerror(-r)); errno = r == -EBUSY ? EAGAIN : -r; return -1; }
+    if (r < 0) {
+        plugin_quiesce_refused = true;
+        LOG("plugin refused to quiesce: %s", strerror(-r));
+        errno = r == -EBUSY ? EAGAIN : -r;
+        return -1;
+    }
     plugin_quiesced = true; hstat.quiesce++;
     return 0;
 }
@@ -248,12 +254,27 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
         attached = true;
         LOG("client attached");
     } else {
+        plugin_quiesce_refused = false;
         int r = vfu_run_ctx(vfu), e = errno;
         if (plugin_exit) {                /* lost client, and the plugin cannot serve another one */
             LOG("client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting");
             host_exit(0);
         }
         plugin_resume();                  /* the map change (or reset) of this request is done */
+        if (plugin_quiesce_refused) {
+            char byte;
+            ssize_t n;
+
+            /* A peer may close only its write half: EOF then has no G_IO_HUP.
+             * Peek without consuming a live client's next vfio-user request. */
+            do {
+                n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+            } while (n < 0 && errno == EINTR);
+            if ((cond & G_IO_HUP) || n == 0) {
+                LOG("client disconnected and the plugin cannot quiesce: exiting");
+                host_exit(1);
+            }
+        }
         errno = e;
         if (r < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return G_SOURCE_CONTINUE;
