@@ -1,0 +1,20 @@
+FAIL writer directory rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-path-native-ld2lbw/trust-directory: 1 row(s)
+
+FAIL packager directory rc=1
+  --gl-sha mismatch: /tmp/gl-path-native-ld2lbw/UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL sha256 6e3ce61c8d50282cea02453f1e823fbdfe321be150385d36546d01375fda49d3 != 7d597a2c7837dc8560fb598797500c4ba9da7b66f21cf939aea59cdac8777f64
+
+FAIL writer archive rc=0
+  uniq-vgpu-gl-trust: wrote /tmp/gl-path-native-ld2lbw/trust-archive: 1 row(s)
+
+FAIL packager archive rc=1
+  --gl-sha mismatch: /tmp/gl-path-native-ld2lbw/gl.tar:UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL sha256 6e3ce61c8d50282cea02453f1e823fbdfe321be150385d36546d01375fda49d3 != 7d597a2c7837dc8560fb598797500c4ba9da7b66f21cf939aea59cdac8777f64
+
+FAIL packager output directory rc=0
+  bundle written: /tmp/gl-path-native-ld2lbw/package-output
+  name=test version=1 guest-only (no envelope)
+  gl=gl/UniqVGPUGL.bundle.tar installer=gl/install-gpu-bundle.sh sha=7d597a2c7837dc8560fb598797500c4ba9da7b66f21cf939aea59cdac8777f64
+  gl cdhash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa id=aaaaaaaaaaaaaaaa (ipsw)
+  3 file(s) in SHA256SUMS
+
+RESULT 0 passed, 5 failed
