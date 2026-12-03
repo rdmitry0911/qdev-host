@@ -81,6 +81,7 @@ typedef struct Host {
 
 static const char *host_extra[4];   /* extra qdev-host args of the next host_start (NULL-terminated) */
 static const char *host_env[4];     /* extra "K=V" environment of the next host_start (NULL-terminated) */
+static const char *host_cwd;        /* the working directory of the next host_start (NULL: the test's) */
 
 static void host_start(Host *h, const char *name, const char *plugin_args, const char *ld_path)
 {
@@ -103,6 +104,9 @@ static void host_start(Host *h, const char *name, const char *plugin_args, const
         }
         for (int i = 0; i < 4 && host_env[i]; i++) {
             putenv((char *)host_env[i]);
+        }
+        if (host_cwd && chdir(host_cwd) != 0) {
+            _exit(126);
         }
         {
             const char *argv[16] = { qdev_host, "--plugin", shim, "--plugin-args", plugin_args, "--socket", h->sock,
@@ -308,6 +312,62 @@ static bool log_after(Host *h, const char *marker, const char *needle)
     }
     fclose(f);
     return found;
+}
+
+/* After the LAST line containing `marker`: `first` appears (and then `then`, when given, on a later line), and `absent`
+ * (when given) appears on no line between the marker and `first`. */
+static bool log_seq(Host *h, const char *marker, const char *absent, const char *first, const char *then)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[4096];
+    long last = -1, n = 0;
+    int state = 0;
+
+    if (!f) {
+        return false;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, marker)) {
+            last = n;
+        }
+        n++;
+    }
+    if (last < 0) {
+        fclose(f);
+        return false;
+    }
+    rewind(f);
+    for (n = 0; fgets(line, sizeof(line), f); n++) {
+        if (n <= last) {
+            continue;
+        }
+        if (state == 0) {
+            if (strstr(line, first)) {
+                state = then ? 1 : 2;
+            } else if (absent && strstr(line, absent)) {
+                break;
+            }
+        } else if (state == 1 && strstr(line, then)) {
+            state = 2;
+        }
+        if (state == 2) {
+            break;
+        }
+    }
+    fclose(f);
+    return state == 2;
+}
+
+/* wait up to ms for a log line */
+static bool log_wait(Host *h, const char *needle, int ms)
+{
+    for (int i = 0; i < ms / 50; i++) {
+        if (log_has(h, needle)) {
+            return true;
+        }
+        usleep(50 * 1000);
+    }
+    return log_has(h, needle);
 }
 
 /* a mapping of the process whose path is exactly `path` (no suffix) */
@@ -1195,12 +1255,14 @@ static void test_residue(void)
         ctl(&h, "reload core:%s --vm-paused", stub(i & 1 ? "B" : "A"));
         ok += starts(reply, "ok reloaded");
         if (i == 5) {
+            usleep(200 * 1000);          /* r4 harness: a thread exiting with the retired copy is not residue */
             t5 = threads_of(h.pid);
             f5 = fds_of(h.pid);
             m5 = maps_with(h.pid, "stub_");
         }
     }
     check(ok == 50, "S4.1 50/50 core reloads ok");
+    usleep(200 * 1000);
     check(threads_of(h.pid) == t5, "S4.2 threads flat: %d after reload 5, %d after 50", t5, threads_of(h.pid));
     check(fds_of(h.pid) == f5, "S4.3 fds flat: %d after reload 5, %d after 50", f5, fds_of(h.pid));
     check(maps_with(h.pid, "stub_") == m5 && m5 == 1, "S4.4 mapped core copies flat: %d after 5, %d after 50 (only the "
@@ -1730,7 +1792,7 @@ static void test_real_core_outgoing(void)
           "its export to N' equals the one to N: %s", d3);
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"),
           "S6.14 N' -> N: the outgoing N' writes the extra optional tag, N adopts the rest: %s", reply);
-    check(log_has(&h, "optional record tag 0x7e") , "S6.15 N logged the unknown optional tag it skipped");
+    check(log_wait(&h, "optional record tag 0x7e", 2000), "S6.15 N logged the unknown optional tag it skipped");
     check(bar0(0) == 0xD0B1E000u, "S6.16 BAR0 served after N' -> N");
     /* the libmlapi reload, nested in the core, keeps working: libmlapi, then core, then libmlapi again */
     {
@@ -1954,6 +2016,9 @@ static void test_record_qualification(void)
         { "short_config", "CONFIG" }, { "dup_tag", "more than once" }, { "no_counters", "COUNTERS" },
         { "record_write_all", "device is down" }, { "bad_front", "scanout" }, { "bad_irq_index", "IRQ" },
         { "bad_ui", "ui_info" }, { "rel_lib", "QMU_INSTANCE" }, { "bad_held", "scanout" }, { "bad_map_len", "VRAM" },
+        /* r4 item 5: framing and geometry outside the v1 domain, qualified in the wire domain before adoption */
+        { "wide_stride", "stride" }, { "wide_offset", "offset" }, { "wide_ui", "ui_info" }, { "wide_fb", "display" },
+        { "bad_bool", "IRQ" }, { "wide_cursor", "cursor" }, { "footer_flags", "flags" }, { "entry_pad", "padding" },
     };
 
     printf("== S6c T-HA-SCHEMA: required tags and fields of the production record\n");
@@ -2089,6 +2154,68 @@ static void test_producer_ownership(void)
     check(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && log_has(&h, "instance of 'OriginalEscape'"),
           "S6d.9 ... and its exception rethrown at exit (status 0x%x)", st);
     host_stop(&h);
+
+    /* r4 item 1 (e): a refused creation's Session keeps reading VRAM until its barrier returns: an admitted producer
+     * reads it at the barrier (the record's map is still the creator's view); the barrier is OK: rollback */
+    host_env[0] = faults;
+    host_start(&h, "vread", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.10 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("will_resume_vread");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume_vread") && starts(reply, "err reload") && strstr(reply, "ROLLBACK OK") &&
+          log_wait(&h, "producer read_vram at the barrier rc=0", 2000) && bar0(0) == 0xD0B1E000u,
+          "S6d.10 an admitted producer reads VRAM during the refused creation's barrier (rc 0), then the rollback: "
+          "%.200s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (f) a refused creation whose producers do not reach the barrier: the retained Session keeps its VRAM view and
+     * its device loop; a retained producer reads VRAM and submits a device-loop job (cursor_show) that runs */
+    host_env[0] = faults;
+    host_start(&h, "stuckloop", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.11 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("will_resume_stuck_loop");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume_stuck_loop") && starts(reply, "err reload") && strstr(reply, "device is down") &&
+          !strstr(reply, "ROLLBACK"), "S6d.11 failed create, producers retained: down, no rollback: %.200s", reply);
+    check(log_wait(&h, "double: retained producer submitted cursor_show display 7", 3000) &&
+          log_has(&h, "double: retained producer read_vram rc=0") &&
+          log_wait(&h, "cursor_show: display=7 visible=1", 2000) && host_alive(&h),
+          "S6d.12 the retained producer reads VRAM (rc 0) and its device-loop job runs (cursor_show display 7)");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (g) the same at export: the exporter's retained Session keeps its device loop */
+    host_env[0] = faults;
+    host_start(&h, "stuckloop2", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.13 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("quiesce_producers_loop");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("quiesce_producers_loop") && starts(reply, "err reload") && strstr(reply, "device is down") &&
+          log_wait(&h, "double: retained producer submitted cursor_show display 7", 3000) &&
+          log_has(&h, "double: retained producer read_vram rc=0") &&
+          log_wait(&h, "cursor_show: display=7 visible=1", 2000) && host_alive(&h),
+          "S6d.13 export with producers retained: their VRAM view and device-loop job are served: %.160s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
 }
 
 /* W7K cross-component (QMetal UD2-W7K r3): with a libmlapi whose resume restores the client's display list, a
@@ -2122,6 +2249,339 @@ static void test_display_list_restore(void)
     host_stop(&h);
 }
 
+/* r4 item 6: the display-list decision follows the record's actual continuation (a QMXT tag 7 in the Session state)
+ * and the successor instance, never the successor's symbol alone; construction defaults are not client input. */
+static void test_display_list_continuation(void)
+{
+    Host h = { 0 };
+    char args[1200], faults[160], w7k[600], w7klib[700], mllib[700];
+
+    printf("== S6e2 T-HA-OUT: the display-list continuation is qualified on the state and the instance\n");
+    snprintf(w7k, sizeof(w7k), "%s/../test-mlapi-w7k", mlapi_dir);
+    snprintf(w7klib, sizeof(w7klib), "%s/libmlapi.so", w7k);
+    snprintf(mllib, sizeof(mllib), "%s/libmlapi.so", mlapi_dir);
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+
+    /* (a) legacy -> W7K: the legacy state carries no tag 7, so the accepted mode is replayed before the resume */
+    host_env[0] = faults;
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_start(&h, "leg2w7k", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6e.4 qdev-host up on the legacy libmlapi double");
+        return;
+    }
+    client_connect(&h);
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok "), "S6e.4a ui_info accepted: %s", reply);
+    check(starts(ctl(&h, "reload core:%s,qmu=%s --vm-paused", real_core, w7klib), "ok reloaded core:") &&
+          log_seq(&h, "creating the device from a", NULL, "double: mode list 1 entry, first 1280x800",
+                  "double: willResume: no saved display list"),
+          "S6e.4 legacy -> W7K: the single accepted mode is replayed before a resume without tag 7: %.160s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (b) W7K -> W7K with display-ppi and a client list that differs from the configured one: the creator installs
+     * neither the configured list nor the single mode before the resume, which restores the saved list */
+    host_env[0] = faults;
+    snprintf(args, sizeof(args), "core=%s,log=host,display-ppi=110", real_core);
+    host_start(&h, "w7kppi", args, w7k);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6e.5 qdev-host up on the W7K double with display-ppi");
+        return;
+    }
+    client_connect(&h);
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok "), "S6e.5a ui_info accepted: %s", reply);
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:") &&
+          log_seq(&h, "creating the device from a", "double: mode list", "double: willResume restores the saved display list",
+                  NULL),
+          "S6e.5 W7K -> W7K (display-ppi): no list installed before the resume, the saved list restored: %.160s", reply);
+    check(starts(ctl(&h, "reload %s --vm-paused", w7klib), "ok reloaded") &&
+          log_seq(&h, "double: finishSuspend", "double: mode list", "double: willResume restores the saved display list",
+                  NULL),
+          "S6e.6 ... and on the nested libmlapi route: %.160s", reply);
+    /* (c) rollback: the W7K successor refuses the state; the exporter re-created from the same record restores it */
+    arm_fault("will_resume");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume") && strstr(reply, "ROLLBACK OK") &&
+          log_seq(&h, "creating the device from a", "double: mode list", "double: willResume restores the saved display list",
+                  NULL) && bar0(0) == 0xD0B1E000u,
+          "S6e.7 the rollback creator also restores the saved list, nothing installed first: %.200s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (d) the nested libmlapi route on an older library: a failed replay of the accepted mode refuses the reload and
+     * rolls back to the predecessor with the same state (never proceeds with the resume) */
+    host_env[0] = faults;
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_start(&h, "nestreplay", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6e.8 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    {
+        uint64_t hs;
+
+        check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok "), "S6e.8a ui_info accepted: %s", reply);
+        hs = kv_u64(ctl(&h, "core info"), "handshake_gen");
+        arm_fault("mode_list");
+        ctl(&h, "reload %s --vm-paused", mllib);
+        check(fault_consumed("mode_list") && starts(reply, "err reload") && log_has(&h, "ROLLBACK OK"),
+              "S6e.8 nested reload: the failed mode replay refuses it, rollback with the same state: %.200s", reply);
+        ctl(&h, "core info");
+        check(kv_u64(reply, "handshake_gen") == hs && strstr(reply, " ui=1280x800 ") && strstr(reply, " ui_accepted=1") &&
+              bar0(0) == 0xD0B1E000u, "S6e.9 the predecessor serves its state and display (ui_accepted=1): %.200s",
+              strstr(reply, " ui=") ? strstr(reply, " ui=") : reply);
+    }
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
+/* r4 items 3 and 4: a relative library path is admitted as the absolute path its image was read from; the rollback
+ * image is identified by the mapping (device and inode), never by a pathname spelling, and reserved before the cut */
+static void test_admitted_paths(void)
+{
+    Host h = { 0 };
+    char args[1200], faults[160], link[160], info[2048];
+    const char *rel = "plugins/uniq-vgpu/test-mlapi/libmlapi.so";
+
+    printf("== S6f T-HA-RB: admitted library paths and the rollback image\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_env[0] = faults;
+    host_start(&h, "relpath", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6f.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    check(starts(ctl(&h, "reload %s --vm-paused", rel), "ok reloaded"), "S6f.1 nested reload of the relative %s: %s",
+          rel, reply);
+    snprintf(info, sizeof(info), "%s", ctl(&h, "core info"));
+    check(strstr(info, " qmu=/") && strstr(info, rel), "S6f.1b the admitted path is absolute: %.240s", info);
+    arm_fault("will_resume");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume") && strstr(reply, "ROLLBACK OK") && bar0(0) == 0xD0B1E000u,
+          "S6f.2 after it a stateful core reload with a refused successor rolls back: %.240s", reply);
+    check(starts(ctl(&h, "reload core:%s,qmu=%s --vm-paused", real_core, rel), "ok reloaded core:"),
+          "S6f.3 core reload with a relative qmu=: %.200s", reply);
+    arm_fault("will_resume");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume") && strstr(reply, "ROLLBACK OK") && bar0(0) == 0xD0B1E000u,
+          "S6f.4 ... and the next refused successor rolls back too: %.240s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* the base libmlapi loaded through a symlinked directory: the mapped image is found by its identity */
+    snprintf(link, sizeof(link), "%s/mlsym", rundir);
+    unlink(link);
+    if (symlink(mlapi_dir, link) != 0) {
+        check(false, "S6f.5 symlink fixture");
+    } else {
+        host_env[0] = faults;
+        host_start(&h, "symlink", args, link);
+        host_env[0] = NULL;
+        if (host_alive(&h)) {
+            client_connect(&h);
+            arm_fault("will_resume");
+            ctl(&h, "reload core:%s --vm-paused", real_core);
+            check(fault_consumed("will_resume") && strstr(reply, "ROLLBACK OK") && bar0(0) == 0xD0B1E000u,
+                  "S6f.5 base libmlapi through a symlinked directory: the rollback loads its image: %.240s", reply);
+            client_close();
+            usleep(200 * 1000);
+            host_stop(&h);
+        } else {
+            check(false, "S6f.5 qdev-host up on the symlinked libmlapi");
+        }
+    }
+
+    /* no rollback image (none pinned at boot / its descriptor cannot be reserved): refused before the cut */
+    {
+        const char *pts[2] = { "image_pin", "image_dup" };
+
+        for (int i = 0; i < 2; i++) {
+            snprintf(args, sizeof(args), "core=%s,log=host", real_core_extra);
+            if (i == 0) {
+                arm_fault(pts[i]);
+            }
+            host_env[0] = faults;
+            host_start(&h, i ? "imgdup" : "imgpin", args, mlapi_dir);
+            host_env[0] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S6f.%d qdev-host up", 6 + i);
+                continue;
+            }
+            client_connect(&h);
+            if (i == 1) {
+                arm_fault(pts[i]);
+            }
+            ctl(&h, "reload core:%s --vm-paused", real_core);
+            check(fault_consumed(pts[i]) && starts(reply, "err reload") && strstr(reply, "rollback image") &&
+                  log_count(&h, "double: willSuspend") == 0 && bar0(0) == 0xD0B1E000u &&
+                  starts(ctl(&h, "core info"), "ok build="),
+                  "S6f.%d %s: refused before willSuspend, the core serves unchanged: %.240s", 6 + i, pts[i], reply);
+            client_close();
+            usleep(200 * 1000);
+            host_stop(&h);
+        }
+    }
+}
+
+/* r4 item 7: one explicit core path through snapshot and load; no fallback to another basename; a boot creation that
+ * reports success without a device is refused */
+static void test_boot_admission(void)
+{
+    Host h = { 0 };
+    char args[600], bare[200], cmd[700], nq[600], faults[160];
+    const char *saved_shim = shim;
+    int st;
+
+    printf("== S2e T-HA-ABI: boot admission of the core\n");
+    snprintf(bare, sizeof(bare), "%s/stubbare.so", rundir);
+    snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", stub("A"), bare);
+    if (system(cmd) != 0) {
+        check(false, "S2e.1 bare-name fixture");
+    } else {
+        host_cwd = rundir;
+        host_start(&h, "bare", "core=stubbare.so", NULL);
+        host_cwd = NULL;
+        check(host_alive(&h), "S2e.1 core=stubbare.so (a bare name in the working directory) loads");
+        if (host_alive(&h)) {
+            ctl(&h, "core status");
+            check(starts(reply, "ok core=/") && strstr(reply, "/stubbare.so "),
+                  "S2e.2 the admitted core path is the absolute file: %.200s", reply);
+            host_stop(&h);
+        }
+    }
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(nq, sizeof(nq), "%s/uniq-vgpu-shim-faults.so", stubdir);
+    arm_fault("shim_default_alloc");
+    shim = nq;
+    host_env[0] = faults;
+    host_start(&h, "defalloc", "log=host", NULL);
+    host_env[0] = NULL;
+    shim = saved_shim;
+    st = h.pid > 0 ? host_wait_exit(&h, 5000) : 0;
+    check(fault_consumed("shim_default_alloc") && !host_alive(&h) && log_has(&h, "no memory for the core path") &&
+          !log_has(&h, "cannot open uniq-vgpu-core.so"),
+          "S2e.3 no memory for the default core's path: setup refused, no other basename tried (status 0x%x)", st);
+    host_stop(&h);
+    snprintf(args, sizeof(args), "core=%s", stub("nullpriv"));
+    host_start(&h, "nullpriv", args, NULL);
+    st = h.pid > 0 ? host_wait_exit(&h, 5000) : 0;
+    check(!host_alive(&h) && log_has(&h, "without a device"),
+          "S2e.4 a boot creation that returns success without a device is refused (status 0x%x)", st);
+    host_stop(&h);
+}
+
+/* r4 item 8: resource exhaustion at the acquisitions past the hand-over is one qualified outcome (a refused creation
+ * and the rollback onto the intact record, or LOST on the nested route), never a fatal allocator */
+static void test_exhaustion_after_handover(void)
+{
+    struct { const char *point, *boot, *succ; bool region, cursor; } cs[] = {
+        { "state_alloc", "R", "X", false, false },  { "path_alloc", "R", "X", false, false },
+        { "cursor_alloc", "X", "X", false, true },  { "region_alloc", "R", "X", true, false },
+        { "live_alloc", "R", "X", true, false },    { "table_alloc", "R", "X", true, false },
+    };
+    char faults[160], args[1200], info0[2048], name[32];
+
+    printf("== S6g T-HA-RB: exhaustion past the hand-over\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        Host h = { 0 };
+        int mem = -1;
+
+        snprintf(args, sizeof(args), "core=%s,log=host", cs[i].boot[0] == 'X' ? real_core_extra : real_core);
+        snprintf(name, sizeof(name), "oom%zu", i);
+        host_env[0] = faults;
+        host_start(&h, name, args, mlapi_dir);
+        host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S6g.%zu qdev-host up", i + 1);
+            continue;
+        }
+        client_connect(&h);
+        if (cs[i].region) {
+            mem = memfd_create("s6g-ram", MFD_CLOEXEC);
+            if (mem < 0 || ftruncate(mem, 1 << 20) != 0 || dma_map_fd(0x40000000, 1 << 20, mem, 0) != 0) {
+                check(false, "S6g.%zu a guest RAM region for the replay", i + 1);
+            }
+        }
+        snprintf(info0, sizeof(info0), "%s", ctl(&h, "core info"));
+        if (cs[i].cursor) {
+            arm_fault("with_cursor");
+        }
+        arm_fault(cs[i].point);
+        ctl(&h, "reload core:%s --vm-paused", real_core_extra);
+        check(fault_consumed(cs[i].point) && host_alive(&h) && starts(reply, "err reload") &&
+              strstr(reply, "ROLLBACK OK") && bar0(0) == 0xD0B1E000u,
+              "S6g.%zu %s: the creation is refused, rollback onto the intact record: %.220s", i + 1, cs[i].point, reply);
+        if (host_alive(&h)) {
+            ctl(&h, "core info");
+            check(kv_u64(reply, "scan_ino") == kv_u64(info0, "scan_ino") &&
+                  kv_u64(reply, "vram") == kv_u64(info0, "vram") &&
+                  kv_u64(reply, "handshake_gen") == kv_u64(info0, "handshake_gen"),
+                  "S6g.%zub the record's scanout memfd and VRAM stayed the exporter's, its state restored: %.200s", i + 1,
+                  reply);
+        }
+        if (mem >= 0) {
+            close(mem);
+        }
+        client_close();
+        usleep(200 * 1000);
+        host_stop(&h);
+    }
+    {
+        Host h = { 0 };
+        char ml[700];
+
+        /* the probe's own state: refused before anything of the running core changed */
+        snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+        host_env[0] = faults;
+        host_start(&h, "oomprobe", args, mlapi_dir);
+        host_env[0] = NULL;
+        if (host_alive(&h)) {
+            client_connect(&h);
+            arm_fault("probe_state_alloc");
+            ctl(&h, "reload core:%s --vm-paused", real_core_extra);
+            check(fault_consumed("probe_state_alloc") && host_alive(&h) && starts(reply, "err reload") &&
+                  log_count(&h, "double: willSuspend") == 0 && bar0(0) == 0xD0B1E000u,
+                  "S6g.7 probe_state_alloc: refused before any hand-over, the core serves: %.200s", reply);
+            client_close();
+            usleep(200 * 1000);
+            host_stop(&h);
+        } else {
+            check(false, "S6g.7 qdev-host up");
+        }
+        /* the nested route's copy of the Session state after willSuspend: LOST (a fresh Session), never an abort */
+        snprintf(args, sizeof(args), "core=%s,log=host", real_core_extra);
+        snprintf(ml, sizeof(ml), "%s/libmlapi.so", mlapi_dir);
+        host_env[0] = faults;
+        host_start(&h, "oomnest", args, mlapi_dir);
+        host_env[0] = NULL;
+        if (host_alive(&h)) {
+            client_connect(&h);
+            arm_fault("nested_blob_alloc");
+            ctl(&h, "reload %s --vm-paused", ml);
+            check(fault_consumed("nested_blob_alloc") && host_alive(&h) && log_has(&h, "guest GPU state lost") &&
+                  bar0(0) == 0xD0B1E000u,
+                  "S6g.8 nested_blob_alloc: a qualified loss (fresh Session), qdev-host alive: %.200s", reply);
+            client_close();
+            usleep(200 * 1000);
+            host_stop(&h);
+        } else {
+            check(false, "S6g.8 qdev-host up");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128];
@@ -2133,8 +2593,8 @@ int main(int argc, char **argv)
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
-    qdev_host = argv[1];
-    shim = argv[2];
+    qdev_host = realpath(argv[1], NULL);   /* absolute: a host may start in another working directory */
+    shim = realpath(argv[2], NULL);
     stubdir = argv[3];
     if (argc >= 7) {
         real_core = argv[4];
@@ -2163,6 +2623,7 @@ int main(int argc, char **argv)
     test_abi_refusals();
     test_loader_isolation();
     test_loader_snapshot();
+    test_boot_admission();
     test_schema_and_rollback();
     test_residue();
     test_control();
@@ -2175,6 +2636,9 @@ int main(int argc, char **argv)
         test_record_qualification();
         test_producer_ownership();
         test_display_list_restore();
+        test_display_list_continuation();
+        test_admitted_paths();
+        test_exhaustion_after_handover();
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }

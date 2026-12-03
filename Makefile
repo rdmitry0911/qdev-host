@@ -226,7 +226,7 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-c
 # double (mlapi_double.c).  "make uniq-vgpu-shim-test QMETAL_INCLUDE=... QMETAL_LIBDIR=...".
 UVG_TDIR := plugins/uniq-vgpu/test-stubs
 UVG_STUB_VARIANTS := A B badmajor small nosym env statictls failcreate busy extraopt extramu resident nodelete noop \
-                     exportlost exportdown
+                     exportlost exportdown nullpriv
 UVG_STUBS := $(foreach v,$(UVG_STUB_VARIANTS),$(UVG_TDIR)/stub_$(v).so)
 STUB_FLAGS_A          := -DSTUB_ID='"A"'
 STUB_FLAGS_B          := -DSTUB_ID='"B"'
@@ -244,6 +244,7 @@ STUB_FLAGS_nodelete   := -DSTUB_ID='"nodelete"' -Wl,-z,nodelete
 STUB_FLAGS_noop       := -DSTUB_ID='"noop"' -DSTUB_NO_OP
 STUB_FLAGS_exportlost := -DSTUB_ID='"exportlost"' -DSTUB_EXPORT_LOST
 STUB_FLAGS_exportdown := -DSTUB_ID='"exportdown"' -DSTUB_EXPORT_DOWN
+STUB_FLAGS_nullpriv   := -DSTUB_ID='"nullpriv"' -DSTUB_NULL_PRIV
 UVG_STUB_SRC := plugins/uniq-vgpu/stub_core.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/pvg-intx.c
 UVG_STUB_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
                 plugins/uniq-vgpu/pvg-intx.h qdp.h
