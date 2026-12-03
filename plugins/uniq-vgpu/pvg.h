@@ -218,9 +218,10 @@ typedef struct PvgRegion {
 typedef struct PvgMemory {
     pthread_rwlock_t tab_lock;   /* lookup table; writers: host thread only */
     PvgRegion **tab;             /* sorted by iova */
-    unsigned ntab;
+    unsigned ntab, tab_cap;      /* entries, allocated entries */
     pthread_mutex_t live_lock;   /* refcounts and the live list */
-    GPtrArray *live;             /* every region with refs > 0 */
+    PvgRegion **live;            /* every region with refs > 0 (unordered; checked growth, r4 item 8) */
+    unsigned nlive, live_cap;
     uint64_t next_serial;
     /* Topology publication seqlock (fork: AgfxTopologySeq): odd while the
      * host is changing the map (quiesce .. resume, or one register). */
@@ -318,6 +319,7 @@ typedef struct PvgState {
     const uvg_shim_services *svc;
     bool exported;                /* export_state() handed the device to a successor: only retire() follows */
     uint64_t core_generation;     /* core reloads this device has been through */
+    bool create_restores_list;    /* the Session being created resumes a state with the client's list (item 6) */
     /* qdp v2: host services only between setup() returning and teardown() */
     int host_open;                /* atomic */
 

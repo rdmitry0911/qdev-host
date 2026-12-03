@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <inttypes.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -35,11 +39,34 @@ static bool in_file(uint64_t off, uint64_t len, uint64_t size)
 
 #define BAD(...) do { snprintf(detail, sizeof(detail), __VA_ARGS__); rc = -ENOEXEC; goto malformed; } while (0)
 
-bool uvg_elf_same_file(const char *path, int fd)
+bool uvg_elf_handle_is_file(void *handle, int fd)
 {
-    struct stat a, b;
+    struct link_map *lm = NULL;
+    struct stat st;
+    uintptr_t at;
+    FILE *f;
+    char line[4352];
+    bool hit = false;
 
-    return fd >= 0 && stat(path, &a) == 0 && fstat(fd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if (!handle || fd < 0 || fstat(fd, &st) != 0 || dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || !lm || !lm->l_ld) {
+        return false;
+    }
+    at = (uintptr_t)lm->l_ld;           /* the object's dynamic section: inside one of its own file mappings */
+    f = fopen("/proc/self/maps", "re");
+    if (!f) {
+        return false;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo, hi, ino;
+        unsigned maj, mnr;
+
+        if (sscanf(line, "%llx-%llx %*s %*s %x:%x %llu", &lo, &hi, &maj, &mnr, &ino) == 5 && at >= lo && at < hi) {
+            hit = maj == major(st.st_dev) && mnr == minor(st.st_dev) && ino == (unsigned long long)st.st_ino;
+            break;
+        }
+    }
+    fclose(f);
+    return hit;
 }
 
 int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, bool refuse_unloadable, char *out,
@@ -271,7 +298,7 @@ int uvg_elf_private_copy_fd(int src_fd, const char *src, const char *tag, const 
         out[0] = '\0';
         goto out;
     }
-    *fd_out = ofd;            /* the image's identity for uvg_elf_same_file after the load */
+    *fd_out = ofd;            /* the image's identity for uvg_elf_handle_is_file after the load */
     ofd = -1;
     rc = 0;
     goto out;

@@ -38,7 +38,7 @@ void pvg_memory_init(PvgMemory *m)
     pthread_rwlock_init(&m->tab_lock, &attr);
     pthread_rwlockattr_destroy(&attr);
     pthread_mutex_init(&m->live_lock, NULL);
-    m->live = g_ptr_array_new();
+    m->live = NULL;                  /* grown on the first register (no allocation here: create from a record) */
     m->next_serial = 1;
 }
 
@@ -93,7 +93,12 @@ void pvg_region_unref(PvgState *s, PvgRegion *r)
     g_assert(r->refs > 0);
     last = --r->refs == 0;
     if (last) {
-        g_ptr_array_remove_fast(s->mem.live, r);
+        for (unsigned i = 0; i < s->mem.nlive; i++) {
+            if (s->mem.live[i] == r) {
+                s->mem.live[i] = s->mem.live[--s->mem.nlive];
+                break;
+            }
+        }
     }
     pthread_mutex_unlock(&s->mem.live_lock);
     if (!last) {
@@ -116,8 +121,8 @@ PvgRegion *pvg_memory_region_from_host(PvgState *s, const void *hva,
     PvgRegion *found = NULL;
 
     pthread_mutex_lock(&s->mem.live_lock);
-    for (guint i = 0; i < s->mem.live->len; i++) {
-        PvgRegion *r = g_ptr_array_index(s->mem.live, i);
+    for (unsigned i = 0; i < s->mem.nlive; i++) {
+        PvgRegion *r = s->mem.live[i];
 
         if (r->map && p >= r->map && (uint64_t)(p - r->map) < r->len) {
             found = r;
@@ -434,6 +439,40 @@ int pvg_memory_dma_register_checked(PvgState *s, const qdp_dma_region *in)
     return pvg_memory_dma_register_ex(s, in, true);
 }
 
+/* One more table entry and one more live-registry entry, allocated (topology write side held).  strict: checked
+ * allocations, -ENOMEM with nothing changed; otherwise the aborting allocator (the host's own registration). */
+static int pvg_memory_reserve(PvgState *s, bool strict)
+{
+    PvgMemory *m = &s->mem;
+
+    if (m->ntab + 1 > m->tab_cap) {
+        unsigned cap = m->tab_cap ? m->tab_cap * 2 : 16;
+        size_t bytes = strict && pvg_test_fault_point("table_alloc") ? SIZE_MAX >> 1 : (size_t)cap * sizeof(*m->tab);
+        PvgRegion **t = strict ? realloc(m->tab, bytes) : g_realloc(m->tab, bytes);
+
+        if (!t) {
+            return -ENOMEM;
+        }
+        m->tab = t;
+        m->tab_cap = cap;
+    }
+    pthread_mutex_lock(&m->live_lock);
+    if (m->nlive + 1 > m->live_cap) {
+        unsigned cap = m->live_cap ? m->live_cap * 2 : 16;
+        size_t bytes = strict && pvg_test_fault_point("live_alloc") ? SIZE_MAX >> 1 : (size_t)cap * sizeof(*m->live);
+        PvgRegion **l = strict ? realloc(m->live, bytes) : g_realloc(m->live, bytes);
+
+        if (!l) {
+            pthread_mutex_unlock(&m->live_lock);
+            return -ENOMEM;
+        }
+        m->live = l;
+        m->live_cap = cap;
+    }
+    pthread_mutex_unlock(&m->live_lock);
+    return 0;
+}
+
 static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, bool strict)
 {
     PvgMemory *m = &s->mem;
@@ -444,7 +483,17 @@ static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, boo
         pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] dma_register: invalid region\n");
         return -EINVAL;
     }
-    r = g_malloc0(strict && pvg_test_fault_point("region_alloc") ? SIZE_MAX >> 1 : sizeof(PvgRegion));
+    /* item 8: the strict replay (a core created from a record, past the hand-over) acquires with checked allocations
+     * and refuses on exhaustion with nothing inserted; the host's own dma_register keeps the aborting allocator */
+    if (strict) {
+        r = calloc(1, pvg_test_fault_point("region_alloc") ? SIZE_MAX >> 1 : sizeof(PvgRegion));
+        if (!r) {
+            pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] dma_register (replay): no memory for the region\n");
+            return -ENOMEM;
+        }
+    } else {
+        r = g_new0(PvgRegion, 1);
+    }
     r->refs = 1;                    /* the table */
     r->iova = in->iova;
     r->len = in->len;
@@ -482,6 +531,22 @@ static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, boo
     }
 
     pvg_topology_write_begin(s);
+    /* the table and live-registry slots this region needs, reserved before anything changes */
+    if (pvg_memory_reserve(s, strict) != 0) {
+        pvg_topology_write_end(s);
+        pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] dma_register (replay) iova=0x%" PRIx64 ": no memory for the region "
+                "table: refused, nothing inserted\n", in->iova);
+        if (r->map) {
+            uint64_t delta = r->fd_offset % pvg_page_size();
+
+            munmap(r->map - delta, r->len + delta);
+        }
+        if (r->fd >= 0) {
+            close(r->fd);
+        }
+        free(r);
+        return -ENOMEM;
+    }
     /* A replacing register should be preceded by its unregister; drop any
      * overlapped entry so the table never holds two owners of one GPA. */
     for (i = 0; i < m->ntab;) {
@@ -498,13 +563,8 @@ static int pvg_memory_dma_register_ex(PvgState *s, const qdp_dma_region *in, boo
     }
     pthread_mutex_lock(&m->live_lock);
     r->serial = m->next_serial++;
-    if (strict && pvg_test_fault_point("live_alloc")) {
-        (void)g_malloc(SIZE_MAX >> 1);     /* the registry's growth, exhausted */
-    }
-    g_ptr_array_add(m->live, r);
+    m->live[m->nlive++] = r;           /* reserved by pvg_memory_reserve */
     pthread_mutex_unlock(&m->live_lock);
-    m->tab = g_realloc(m->tab, strict && pvg_test_fault_point("table_alloc") ? SIZE_MAX >> 1 :
-                       (m->ntab + 1) * sizeof(*m->tab));
     for (i = m->ntab; i > 0 && m->tab[i - 1]->iova > r->iova; i--) {
         m->tab[i] = m->tab[i - 1];
     }
@@ -589,8 +649,9 @@ unsigned pvg_memory_release_all(PvgState *s)
     pthread_rwlock_unlock(&m->tab_lock);
     g_free(m->tab);
     m->tab = NULL;
+    m->tab_cap = 0;
     pthread_mutex_lock(&m->live_lock);
-    pinned = m->live ? m->live->len : 0;
+    pinned = m->nlive;
     pthread_mutex_unlock(&m->live_lock);
     return pinned;
 }
@@ -601,8 +662,9 @@ void pvg_memory_free_live(PvgState *s)
 {
     PvgMemory *m = &s->mem;
 
-    if (m->live && m->live->len == 0) {
-        g_ptr_array_free(m->live, TRUE);
+    if (m->nlive == 0) {
+        free(m->live);
         m->live = NULL;
+        m->live_cap = 0;
     }
 }

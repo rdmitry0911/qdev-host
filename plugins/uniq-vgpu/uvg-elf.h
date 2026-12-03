@@ -29,7 +29,7 @@ typedef struct uvg_elf_info {
  * write exactly those bytes -- DT_SONAME replaced by new_soname (no longer than the original) or kept when NULL -- to a
  * private file "<src>.<tag>-XXXXXX" created with O_EXCL beside src.  The admission is bound to the image: the caller
  * loads the private file, never src.  0 with the path in out and an open read-only descriptor of the image in *fd_out
- * (for uvg_elf_same_file after dlopen; the caller closes it and unlinks the path), or -errno with the reason in why
+ * (for uvg_elf_handle_is_file after dlopen; the caller closes it and unlinks the path), or -errno with the reason in why
  * ("<src>: malformed ELF: ..." for a header the checks refuse); nothing is left on disk on failure. */
 int uvg_elf_private_copy(const char *src, const char *tag, const char *new_soname, bool refuse_unloadable, char *out,
                          size_t outsz, int *fd_out, uvg_elf_info *info, char *why, size_t whylen);
@@ -39,8 +39,10 @@ int uvg_elf_private_copy_fd(int src_fd, const char *src, const char *tag, const 
                             bool refuse_unloadable, char *out, size_t outsz, int *fd_out, uvg_elf_info *info,
                             char *why, size_t whylen);
 
-/* path still names the file fd refers to (same device and inode): the object dlopen() mapped from the path is the
- * private image that was written and checked. */
-bool uvg_elf_same_file(const char *path, int fd);
+/* The object dlopen() returned as `handle` is mapped from the file `fd` refers to: the mapping of this process that
+ * holds the object's own dynamic section (its link map's l_ld) has fd's device and inode (/proc/self/maps).  The
+ * handle-to-image identity (ruling 20261203T131554Z item 4): no pathname spelling (a symlink, a later rename or a
+ * replacement of the path) takes part. */
+bool uvg_elf_handle_is_file(void *handle, int fd);
 
 #endif /* UVG_ELF_H */

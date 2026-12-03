@@ -84,7 +84,8 @@ typedef struct uvg_shim_services {
     const uint8_t           *edid;          /* the KMS sink's EDID at setup (shim-owned copy), NULL without one */
     uint32_t                 edid_len;
     const char              *args;          /* plugin args without the shim's own core= option */
-    const char              *core_path;     /* the file this core was loaded from, as given */
+    const char              *core_path;     /* the file this core was loaded from: the absolute path the shim
+                                              * admitted (a relative spelling resolved once, r4 item 7) */
     /* The callbacks a core registers with libvfio-user (vfu_setup_region BAR0, the INTx IRQ-state callback):
      * never its own functions, which go away with it.  They reach the active core's bar0_access/intx_state. */
     vfu_region_access_cb_t  *bar0_access;
@@ -122,30 +123,38 @@ typedef struct uvg_core_ops {
     /* rec == NULL: the device's first creation (qdev-host setup(): PCI config space, regions, IRQs on svc->vfu, before
      * vfu_realize_ctx).  rec != NULL: from a predecessor's record (the context is realized and serving; config space
      * is untouched), quiesced when svc->quiesced().  The record's fds and maps become the core's only on success
-     * (the shim then marks it adopted).  0 and a non-NULL *priv, or -errno with the reason in why: the record's fds
-     * and maps were not kept (a rollback may create from it again).  -ENOTRECOVERABLE only: the failed creation's own
-     * Session could not prove its callback producers ceased, so it was not destroyed and the record's backing stays
-     * reachable by it: the shim never rolls back onto that backing and never releases it (it marks the record adopted);
-     * the device goes down. */
+     * (the shim then marks it adopted).  0 and a non-NULL *priv (0 with a NULL *priv is refused as a failure, at boot
+     * as at a reload), or -errno with the reason in why: the record's fds and maps were not kept (a rollback may create
+     * from it again).  Until a failed creation's Session passes an OK producer barrier its callbacks keep the record's
+     * backing in view (read_vram, the scanout) and its device loop; only then does the creator forget them.
+     * -ENOTRECOVERABLE only: the failed creation's own Session could not prove its callback producers ceased, so it was
+     * not destroyed and the record's backing stays reachable by it, with its device loop and workers serving them until
+     * process exit: the shim never rolls back onto that backing and never releases it (it marks the record adopted);
+     * the device goes down.  A stored producer exception of that Session is delivered by teardown(NULL) at exit. */
     int    (*create)(const uvg_shim_services *svc, const uvg_record *rec, void **priv, char *why, size_t whylen);
     /* Suspend and serialize (quiesced, vCPUs stopped).  Exactly one of three terminal outcomes:
      *   < 0 (-errno)       REFUSED: only before the point of no return (the Session's willSuspend refused, a
-     *                      precondition failed).  Nothing changed, *out holds nothing (no bytes, fds, maps or owner)
-     *                      and the core keeps serving.
+     *                      precondition failed, the rollback image of the running libmlapi could not be reserved).
+     *                      Nothing changed, *out holds nothing (no bytes, fds, maps or owner) and the core keeps
+     *                      serving.
      *   0                  EXPORTED: every thread of the core is joined, every callback producer of its Session has
      *                      ceased and the Session is destroyed; *out is the complete record (with the Session state,
-     *                      or with UVG_EXPORT_RESET written as asked).  priv takes no device op any more (only
-     *                      retire()).
+     *                      or with UVG_EXPORT_RESET written as asked) and always carries the exact image of the
+     *                      running libmlapi (QMU_INSTANCE: absolute path + fd index), reserved before willSuspend, from
+     *                      which a creator rolls back.  priv takes no device op any more (only retire()).
      *   UVG_EXPORT_LOST    LOST: past the point of no return the guest GPU state could not be handed over (finishSuspend
-     *                      failed, the record writer failed, a callback producer did not quiesce).  Threads and
-     *                      producers are handled as for EXPORTED (a core that cannot prove they ceased makes retire()
-     *                      return > 0); priv takes only retire().  *out owns every device resource it carries (fds,
+     *                      failed, the record writer failed, a callback producer did not quiesce).  With an OK producer
+     *                      barrier threads and producers are handled as for EXPORTED; priv takes only retire().  *out owns every device resource it carries (fds,
      *                      maps; owner set, free_record releases them); out->bytes is a complete record whose IDENT flags
      *                      carry UVG_EXPORT_LOST (a successor starts the guest protocol fresh, as for --reset), or NULL
      *                      when not even that could be written (no core can be created from it: the device goes down).
      *                      A Session whose callback producers did not reach their terminal barrier is never destroyed
      *                      and its backing never moves: *out is then empty (no bytes, fds or maps), the core keeps them
-     *                      and stays mapped (retire > 0); a stored producer exception propagates unchanged instead.
+     *                      and stays mapped (retire > 0), and everything those producers can still reach keeps serving
+     *                      them until process exit: the backing (VRAM, scanout memfd and udmabuf), the device loop that
+     *                      runs the jobs they submit and the workers those jobs feed (none is stopped or joined).  A
+     *                      producer exception QMetal stored is NOT propagated from export_state: it is delivered at
+     *                      process exit by teardown(NULL), unchanged, on the main thread before the PCI parent goes.
      *                      The shim never keeps a LOST core active and never reports the reload as ok.
      * Every control request the core accepted (control() returned 0) is answered (reply->fn exactly once) before
      * export_state returns, whatever the outcome. */

@@ -206,6 +206,11 @@ int uvg_r_check(const uint8_t *p, size_t len, size_t *body_len, char *why, size_
         snprintf(why, whylen, "record version %u, this reader knows %u", get_le16(f + 4), UVGH_VERSION);
         return -EPROTO;
     }
+    if (get_le16(f + 6) != 0) {
+        /* v1 declares the footer flags 0: a set flag is outside the v1 framing, never ignored */
+        snprintf(why, whylen, "record footer flags 0x%x (v1 has none)", get_le16(f + 6));
+        return -EPROTO;
+    }
     body = get_le32(f + 8);
     if ((size_t)body != len - UVGH_FOOTER_LEN) {
         snprintf(why, whylen, "record body length %u, container holds %zu", body, len - UVGH_FOOTER_LEN);
@@ -229,6 +234,14 @@ int uvg_r_check(const uint8_t *p, size_t len, size_t *body_len, char *why, size_
             snprintf(why, whylen, "record tag 0x%08x at %u: length %u (padded) runs past the body", get_le32(p + off),
                      off, (uint32_t)l);
             return -EPROTO;
+        }
+        /* v1 pads each entry with zeros: a nonzero padding byte is outside the v1 framing */
+        for (uint64_t k = l; k < ((l + 7) & ~(uint64_t)7); k++) {
+            if (p[o64 + 8 + k] != 0) {
+                snprintf(why, whylen, "record tag 0x%08x at %u: nonzero padding byte at payload offset %u",
+                         get_le32(p + off), off, (unsigned)k);
+                return -EPROTO;
+            }
         }
         o64 += 8 + ((l + 7) & ~(uint64_t)7);
         if (o64 > body) {
