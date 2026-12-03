@@ -1,32 +1,35 @@
 # UD2-W7H: bind, unbind and move a monitor on a running device (UD-2 D1, host side)
 
-Status: r3, source-complete with native tests against a DRM card double. No runtime gate has run.
+Status: r4 under audit; the r3 review identified ten outstanding source issues. The node identity repair below
+addresses only the pathname replacement part of item 1. No W7H runtime gate has run.
 Design: apple-virgl `analysis/20261203-FIX-CANDIDATE-UD2-DISPLAY-ATTACH.md` sections 3-4 and
 `analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md` sections 2.6-2.7. Hardware inventory: apple-virgl
 `evidence/runs/ud2-hw-inventory-20261203/`.
-QMAC gate receipts of this revision: apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w7h-r3/` (`gk-receipts.tsv`,
-`green/`, `red/`, `PATCH-IDENTITY.txt`); the r3 request names the AppleVirgl commit and the SHA-256 of each. The
-`w7h/` (r1) and `w7h-r2/` directories hold the superseded revisions' receipts.
+The original r3 receipts are in apple-virgl `evidence/runs/ud-qmac-qdevhost-20261203/w7h-r3/`. The filed r4 receipts
+are at AppleVirgl `e5249cc973:evidence/runs/ud-qmac-qdevhost-20261203/w7h-r4/`; they retain their original source
+and run identities. The `w7h/` (r1) and `w7h-r2/` directories hold superseded receipts.
 
-This range sits on UD1-W6 r3 (`docs/UD1_W6_HOST_SHIM_20261203.md`, head 49f3c68 on qdev-host main 41f53da). The only
-textual overlap with W6 is the control-socket usage line in `qdev-host.c`, which lists both the `kms` and the `core`
-verbs.
+The filed r4 is `fe30ab9..a9d8967` on UD1-W6 r4; that W6 candidate is also under audit. The r3 W7H range and r4 have
+the same stable patch ID. The final stack and its evidence must be checked against the accepted W6 head.
 
 ## 1. Contract
 
 - **`kms-bind.c` / `kms-bind.h`:** the binding controller, main-loop only, with no qdev-host dependency (it compiles
   into a reloadable core unchanged).
 - **`kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N]`:**
-  1. The card probe: the path is a DRM character device (major 226); its card name is the sysfs name of that device
-     number (`/sys/dev/char/226:M`), which must be a primary `cardN` node. Every later check uses that name.
+  1. The card probe obtains an `O_PATH` handle without opening the DRM device. `fstat` must show a DRM character
+     device (major 226); its card name is the sysfs name of that device number (`/sys/dev/char/226:M`), which must
+     be a primary `cardN` node. Every later check uses that name; the handle stays open through the probe.
   2. The connector exists and is connected.
-  3. The console probe, before any open (the first opener of a primary node becomes master): the card's fbdev
+  3. The console probe, before a master-capable DRM open (the first opener of a primary node becomes master): the card's fbdev
      nodes (`device/graphics/fbN`; no graphics directory under a readable device directory means no fbdev), a bound
      frame-buffer vtconsole, and `FBIOGET_CON2FBMAP` for consoles 1..63. A console on the card refuses. So does a
      state that cannot be read: no device directory, no vtconsole list, an unreadable vtconsole entry, an unreadable
      map, or more than 8 fbdev nodes. `take-console` overrides both.
-  4. `kms_open_ex`: open. The opened file must be the probed device (`fstat` rdev), else it is closed before
-     `drmSetMaster`. Then `drmSetMaster` (EBUSY = another master: refused) and the connector connected.
+  4. `kms_open_ex`: open `/proc/self/fd/N` for the pinned node; the path handle is then closed. If reopening is
+     unavailable the attach refuses. The opened file must still have the probed `fstat` rdev. Then `drmSetMaster`
+     (EBUSY = another master: refused) and the connector connected. The pin removes a pathname replacement race;
+     device re-registration and console or connector changes during the probe are separate, unqualified cases.
   5. The CRTC comes from a qualified inventory: every other connector and its encoder are read; one that cannot be
      read refuses (`-EIO`). Occupancy is kept per CRTC index, with no cap on connectors or clones. The pick is the
      connector's own CRTC when no other connector shares it, else the first CRTC one of its encoders can drive
@@ -112,6 +115,15 @@ then the copy path. A linear scan-out pitch must be a multiple of 256 bytes.
 
 ## 5. Holds and debts
 
+- The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
+  lists the remaining DPMS/startup restoration, map and errno terminals, hotplug snapshot, control framing,
+  move reconciliation/legacy rollback/persistence, cursor visibility and KMSB export defects. The r4 restack
+  alone did not repair them. See the ruling for the exact preconditions and source locations.
+- The pathname pin is checked in native QH-KMS-14a/c/g/i/j with a DRM boundary double, including refusal and handle
+  cleanup. QH-KMS-14h separately verifies procfd inode identity on the real local filesystem after the old name is
+  replaced and the pinned name unlinked. It does not exercise a DRM device or prove hotplug-generation identity.
+  RED and GREEN receipts are under apple-virgl `evidence/runs/audit-ud2-w7h-r4-20261203/` and identify their own
+  source and test inputs.
 - K-core feed adapter: the binding inside the reloadable core behind `core kms` (UVGH tag `KMSB`, core-side display
   feed, S3 inside the core) is not written here; it is a debt. Until then the binding lives in qdev-host. Its
   production handover must qualify the provider's event count/rate bounds and callback reentrancy (the feed callbacks

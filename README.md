@@ -302,8 +302,9 @@ a card without a desktop on it); `/dev/dri/cardN` writable (group `video`).
 
 `kms attach /dev/dri/cardN:CONNECTOR [copy] [follow|no-follow] [take-console] [gen=N]`, `kms detach [gen=N]`,
 `kms status` and `kms monitor` on the control socket bind and unbind a monitor without touching the guest
-(contract: `docs/UD2_W7H_KMS_ATTACH_20261203.md`). The card is identified by the device number behind the path;
-a host console on it, or a console state that cannot be read, refuses before the card is opened unless
+(contract: `docs/UD2_W7H_KMS_ATTACH_20261203.md`). This candidate remains under source review and has not passed the
+W7H runtime gates. The card is identified by the device number behind a pinned path handle;
+a host console on it, or a console state that cannot be read, refuses before a master-capable DRM open unless
 `take-console`; the CRTC comes from a fully read inventory and the connector's original route and DPMS come back on
 detach. An attach whose picture cannot be set up is undone; a restore step the kernel refuses makes the detach
 `detached-degraded`. `gen=N` refuses a change when the binding is no longer at the generation the caller read.

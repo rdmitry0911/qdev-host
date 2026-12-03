@@ -173,7 +173,9 @@ static struct {
     uint32_t crtc_fb[2]; bool crtc_valid[2]; drmModeModeInfo crtc_mode[2];
     uint32_t crtc_conns[2][MAXC]; int crtc_nconns[2];  /* the connectors each CRTC drives (kernel: set by SetCrtc) */
     uint64_t dpms;                                    /* the connector DPMS property value */
-    uint64_t rdev_path, rdev_open;                    /* stat("/dev/dri/card7") and fstat(opened card fd) */
+    uint64_t rdev_path, rdev_open;                    /* before and after the pathname changes */
+    uint64_t pinned_rdev, active_rdev, forced_open_rdev;
+    int path_fd, path_opens, path_closes, wrong_master_opens, fail_proc_open, fail_path_open, fail_path_fstat;
     /* faults: GetConnector/GetEncoder NULL for an id (count: how many times, -1 always); the Nth dumb create; SetCrtc
      * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id;
@@ -220,10 +222,28 @@ static bool card_fd(int fd) { for (int i = 0; i < D.ncard_fds; i++) if (D.card_f
 
 int t_open(const char *path, int flags, ...)
 {
-    if (!strncmp(path, "/dev/dri/card", 13)) {
+    if ((flags & O_PATH) && !strncmp(path, "/dev/dri/", 9)) {
+        uint64_t dev;
+        if (D.fail_path_open) { errno = EACCES; return -1; }
+        if (!strcmp(path, "/dev/dri/card7")) dev = D.rdev_path;
+        else if (!strcmp(path, "/dev/dri/renderD128")) dev = makedev(226, 128);
+        else { errno = ENOENT; return -1; }
+        D.path_fd = eventfd(0, EFD_CLOEXEC);
+        if (D.path_fd >= 0) { D.pinned_rdev = dev; D.path_opens++; }
+        return D.path_fd;
+    }
+    char procfd[64];
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", D.path_fd);
+    bool pinned = D.path_fd >= 0 && !strcmp(path, procfd);
+    if (pinned && D.fail_proc_open) { errno = ENOENT; return -1; }
+    if (pinned || !strncmp(path, "/dev/dri/card", 13)) {
         int fd = eventfd(0, EFD_CLOEXEC);          /* a real fd that never polls readable */
+        D.active_rdev = pinned ? (D.forced_open_rdev ? D.forced_open_rdev : D.pinned_rdev) : D.rdev_open;
         D.card_fds[D.ncard_fds++] = fd; D.opens++;
-        if (D.master_fd < 0 && !D.other_master) D.master_fd = fd;   /* the first opener becomes master */
+        if (D.master_fd < 0 && !D.other_master) {
+            D.master_fd = fd;                      /* the first opener becomes master, before fstat */
+            if (D.active_rdev != D.rdev_path) D.wrong_master_opens++;
+        }
         TR("open %s", path);
         return fd;
     }
@@ -238,6 +258,7 @@ int t_open(const char *path, int flags, ...)
 }
 int t_close(int fd)
 {
+    if (fd == D.path_fd) { D.path_fd = -1; D.path_closes++; return close(fd); }
     if (card_fd(fd)) {
         TR("close");
         D.closes++;
@@ -258,7 +279,12 @@ int t_stat(const char *path, struct stat *st)
 }
 int t_fstat(int fd, struct stat *st)
 {
-    if (card_fd(fd)) { memset(st, 0, sizeof(*st)); st->st_mode = S_IFCHR | 0660; st->st_rdev = (dev_t)D.rdev_open; return 0; }
+    if (fd == D.path_fd && D.fail_path_fstat) { errno = EIO; return -1; }
+    if (fd == D.path_fd || card_fd(fd)) {
+        memset(st, 0, sizeof(*st)); st->st_mode = S_IFCHR | 0660;
+        st->st_rdev = (dev_t)(fd == D.path_fd ? D.pinned_rdev : D.active_rdev);
+        return 0;
+    }
     return fstat(fd, st);
 }
 int t_ioctl(int fd, unsigned long req, ...)
@@ -536,7 +562,7 @@ static void reset(const profile_t *prof)
     int memfd = D.memfd; uint8_t *mem = D.mem;
     memset(&D, 0, sizeof(D));
     D.memfd = memfd; D.mem = mem;
-    D.master_fd = -1; D.prof = *prof; D.capw = D.caph = 64; D.nconn = 3;
+    D.master_fd = -1; D.path_fd = -1; D.prof = *prof; D.capw = D.caph = 64; D.nconn = 3;
     D.rdev_path = D.rdev_open = makedev(226, 7); D.dpms = DRM_MODE_DPMS_OFF;
     D.conn[0] = (tconn_t){ CONN_DP1, DRM_MODE_CONNECTOR_DisplayPort, 1, 0, ENC_DP1, true, 600, 340, 5, { { 0 } } };
     D.conn[0].modes[0] = mode(96, 64, 60, DRM_MODE_TYPE_PREFERRED, 0);
@@ -1197,8 +1223,8 @@ static void qh14_card_identity(void)
     D.rdev_path = makedev(226, 1);
     kmsb_t *b = mkb();
     int rc = attach(b, "", r, sizeof(r));
-    CHECK(rc < 0 && strstr(r, "card1-DP-1") && D.opens == 0, "QH-KMS-14a /dev/dri/card7 that is 226:1: the checks are "
-          "card1's, refused before open (%s)", r);
+    CHECK(rc < 0 && strstr(r, "card1-DP-1") && D.opens == 0 && D.path_opens == 1 && D.path_closes == 1 && D.path_fd < 0,
+          "QH-KMS-14a /dev/dri/card7 that is 226:1: card1's missing connector refuses, path handle closed (%s)", r);
     kmsb_free(b);
     /* a console on card1's fbdev while the path says card7: refused for the device's console */
     reset(&P_AMDGPU_DGPU);
@@ -1208,8 +1234,8 @@ static void qh14_card_identity(void)
     D.con2fb[1] = 2;
     b = mkb();
     rc = attach(b, "", r, sizeof(r));
-    CHECK(rc < 0 && strstr(r, "fb2 of card1") && D.opens == 0, "QH-KMS-14a the console of the device behind the path "
-          "refuses (%s)", r);
+    CHECK(rc < 0 && strstr(r, "fb2 of card1") && D.opens == 0 && D.path_opens == 1 && D.path_closes == 1 && D.path_fd < 0,
+          "QH-KMS-14a the console of the device behind the path refuses, path handle closed (%s)", r);
     kmsb_free(b);
     /* a render node */
     reset(&P_AMDGPU_DGPU);
@@ -1219,13 +1245,49 @@ static void qh14_card_identity(void)
     kmsb_control(b, "attach /dev/dri/card9:DP-1", r, sizeof(r));
     CHECK(!strncmp(r, "err", 3) && D.opens == 0, "QH-KMS-14b a path that does not exist: %s", r);
     kmsb_free(b);
-    /* the opened file is another device (the path changed between the probe and open) */
+    /* A pathname switches to another card after its policy probe.  Opening it must not even briefly make the
+     * replacement card master: fstat after open alone is too late.  The original node may safely be used. */
     reset(&P_AMDGPU_DGPU);
     D.rdev_open = makedev(226, 1);
     b = mkb();
     rc = attach(b, "", r, sizeof(r));
-    CHECK(rc < 0 && strstr(r, "not the probed device") && D.opens == 1 && nothing_held() && tr_count("setmaster") == 0 &&
-          tr_count("setcrtc") == 0, "QH-KMS-14c the opened file is not the probed card: closed before SetMaster (%s)", r);
+    CHECK(D.wrong_master_opens == 0, "QH-KMS-14c a replacement card never becomes master, even briefly (wrong=%d)",
+          D.wrong_master_opens);
+    CHECK(rc == 0 && D.active_rdev == D.rdev_path && D.opens == 1 && D.path_opens == D.path_closes,
+          "QH-KMS-14c the qualified original card attaches and its path handle is released (%s)", r);
+    kmsb_free(b);
+    CHECK(nothing_held() && D.path_fd < 0, "QH-KMS-14c detach releases master and both kinds of fd");
+    /* Preserve the pre-existing post-open fstat guard even if the opened device reports another rdev.  This double
+     * checks refusal and release; it cannot prove that a re-registered device did not briefly acquire master. */
+    reset(&P_AMDGPU_DGPU);
+    D.rdev_open = D.forced_open_rdev = makedev(226, 1);
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "not the probed device") && D.opens == 1 && nothing_held() && D.path_fd < 0 &&
+          D.path_opens == D.path_closes && tr_count("setmaster") == 0 && tr_count("setcrtc") == 0,
+          "QH-KMS-14c an opened rdev mismatch is refused and both handles are released (%s)", r);
+    kmsb_free(b);
+    /* Unavailable procfd must refuse before any master-capable open and release the path handle. */
+    reset(&P_AMDGPU_DGPU);
+    D.fail_proc_open = 1;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && D.opens == 0 && D.wrong_master_opens == 0 && D.path_opens == 1 && D.path_closes == 1 &&
+          D.path_fd < 0 && nothing_held(), "QH-KMS-14g failed procfd reopen refuses without ownership or fd leak (%s)", r);
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    D.fail_path_open = 1;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && D.opens == 0 && D.path_opens == 0 && D.path_fd < 0 && nothing_held(),
+          "QH-KMS-14i failed path handle open refuses without master (%s)", r);
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    D.fail_path_fstat = 1;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && D.opens == 0 && D.path_opens == 1 && D.path_closes == 1 && D.path_fd < 0 && nothing_held(),
+          "QH-KMS-14j failed path handle fstat refuses and closes the handle (%s)", r);
     kmsb_free(b);
     /* --kms-policy */
     kmsb_attach_opts o = { .legacy = true };
@@ -1269,6 +1331,38 @@ static void qh14_card_identity(void)
           "owns the size (%s)", m);
     CHECK(kmsb_follow_retry(b, m, sizeof(m)) == 0 && F.ui_calls == 2, "QH-KMS-14f a further retry asks nothing");
     kmsb_free(b);
+}
+
+/* Linux O_PATH + procfd identity is exercised on the real filesystem, without opening a DRM device. */
+static void qh14_procfd_identity(void)
+{
+    char name[384], old[400] = "", proc[64], byte = 0;
+    int made = -1, pin = -1, replacement = -1, reopened = -1;
+    bool ok = false;
+    snprintf(name, sizeof(name), "%s/procfd-XXXXXX", sysroot);
+    made = mkstemp(name);
+    if (made < 0 || write(made, "A", 1) != 1) goto out;
+    close(made); made = -1;
+    pin = open(name, O_PATH | O_CLOEXEC);
+    if (pin < 0) goto out;
+    snprintf(old, sizeof(old), "%s.old", name);
+    if (rename(name, old) || unlink(old)) goto out;
+    replacement = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (replacement < 0 || write(replacement, "B", 1) != 1) goto out;
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", pin);
+    reopened = open(proc, O_RDONLY | O_CLOEXEC);
+    if (reopened < 0 || read(reopened, &byte, 1) != 1) goto out;
+    struct stat pinned_st, reopened_st;
+    ok = byte == 'A' && fstat(pin, &pinned_st) == 0 && fstat(reopened, &reopened_st) == 0 &&
+         pinned_st.st_dev == reopened_st.st_dev && pinned_st.st_ino == reopened_st.st_ino;
+out:
+    if (made >= 0) close(made);
+    if (pin >= 0) close(pin);
+    if (replacement >= 0) close(replacement);
+    if (reopened >= 0) close(reopened);
+    unlink(name);
+    if (old[0]) unlink(old);
+    CHECK(ok, "QH-KMS-14h procfd reopens the unlinked pinned inode after pathname replacement");
 }
 
 /* item 2: the CRTC inventory and the exact route back */
@@ -1349,7 +1443,7 @@ int main(int argc, char **argv)
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure();
-    qh11_bounds(); qh12_records(); qh14_card_identity(); qh15_crtc_route();
+    qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

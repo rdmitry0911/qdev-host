@@ -4,8 +4,8 @@
  *
  * attach SPEC: the card probe (the path is a DRM character device; its card name comes from sysfs for that device
  *   number, not from the path) -> connector present and connected -> no fbcon console on that card, where a state
- *   that cannot be read counts as a console, unless take-console -> kms_open_ex (open, the opened file is the probed
- *   device, SetMaster - EBUSY while another master holds the card -, a CRTC from a qualified inventory that lights no
+ *   that cannot be read counts as a console, unless take-console -> kms_open_ex (open the pinned node, SetMaster -
+ *   EBUSY while another master holds the card -, a CRTC from a qualified inventory that lights no
  *   other connector, the original route kept) -> the sink joins the feed -> the current scanout is replayed and must
  *   set up, else everything is undone and the attach refused -> the cursor -> the 1 s connector poll -> the provider
  *   event -> follow (ui_info of the preferred progressive mode with its refresh; the monitor owns the guest size only
@@ -83,15 +83,20 @@ static bool connector_status(const kmsb_t *b, const char *card, const char *conn
     return read_line(b, rel, out, n);
 }
 
-/* The card behind a path: a DRM character device (major 226) whose sysfs entry /sys/dev/char/MAJ:MIN names a
- * primary node cardN.  The name comes from the device number, so a path that names another card cannot select the
- * console/connector checks of a different device; kms_open_ex then requires the opened file to be that rdev. */
-static int probe_card(const kmsb_t *b, const char *path, char *card, size_t cn, uint64_t *rdev, char *why, size_t n)
+/* Pin the node without a DRM open (and thus without acquiring master).  The sysfs policy and later master-capable
+ * open must address this same node even if the caller's pathname is changed while the policy is checked. */
+static int probe_card(const kmsb_t *b, const char *path, char *card, size_t cn, uint64_t *rdev, int *path_fd,
+                      char *why, size_t n)
 {
     struct stat st;
-    if (stat(path, &st) < 0) { int e = errno; snprintf(why, n, "%s: %s", path, strerror(e)); return -e; }
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) { int e = errno; snprintf(why, n, "%s: %s", path, strerror(e)); return -e; }
+    if (fstat(fd, &st) < 0) {
+        int e = errno; snprintf(why, n, "%s: %s", path, strerror(e)); close(fd); return -e;
+    }
     if (!S_ISCHR(st.st_mode) || major(st.st_rdev) != DRM_CHAR_MAJOR) {
         snprintf(why, n, "%s is not a DRM device", path);
+        close(fd);
         return -ENODEV;
     }
     g_autofree char *lnk = g_strdup_printf("%s/sys/dev/char/%u:%u", b->sysroot, major(st.st_rdev), minor(st.st_rdev));
@@ -101,6 +106,7 @@ static int probe_card(const kmsb_t *b, const char *path, char *card, size_t cn, 
         int e = l < 0 ? errno : EIO;
         snprintf(why, n, "%s (%u:%u): its sysfs entry cannot be read (%s): which card it is is unknown", path,
                  major(st.st_rdev), minor(st.st_rdev), strerror(e));
+        close(fd);
         return -ENODEV;
     }
     target[l] = 0;
@@ -108,10 +114,12 @@ static int probe_card(const kmsb_t *b, const char *path, char *card, size_t cn, 
     unsigned num; char tail;
     if (sscanf(base, "card%u%c", &num, &tail) != 1 || strlen(base) >= cn) {
         snprintf(why, n, "%s (%u:%u) is %.40s, not a primary card node", path, major(st.st_rdev), minor(st.st_rdev), base);
+        close(fd);
         return -ENODEV;
     }
     snprintf(card, cn, "%s", base);
     *rdev = (uint64_t)st.st_rdev;
+    *path_fd = fd;
     return 0;
 }
 
@@ -366,6 +374,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
 {
     char path[96], card[32], conn[32], st[32] = "", why[256] = "";
     uint64_t rdev = 0;
+    int path_fd = -1;
     size_t w = 0;
     if (n) msg[0] = 0;
     if (b->k) { snprintf(msg, n, "already attached to %s (detach first)", b->spec); return -EALREADY; }
@@ -375,25 +384,31 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     }
     if (!o->legacy) {
         if (!conn[0]) { snprintf(msg, n, "bad output %s: give /dev/dri/cardN:CONNECTOR", spec); return -EINVAL; }
-        int r = probe_card(b, path, card, sizeof(card), &rdev, why, sizeof(why));
+        int r = probe_card(b, path, card, sizeof(card), &rdev, &path_fd, why, sizeof(why));
         if (r < 0) { snprintf(msg, n, "%s", why); return r; }
         if (!connector_status(b, card, conn, st, sizeof(st))) {
             snprintf(msg, n, "no connector %s-%s on this host", card, conn);
+            close(path_fd);
             return -ENOENT;
         }
-        if (strcmp(st, "connected")) { snprintf(msg, n, "%s:%s is %s", card, conn, st); return -ENOTCONN; }
+        if (strcmp(st, "connected")) {
+            snprintf(msg, n, "%s:%s is %s", card, conn, st); close(path_fd); return -ENOTCONN;
+        }
         int c = console_on_card(b, card, why, sizeof(why));
         if (c && !o->take_console) {
             snprintf(msg, n, "%s%s: refused before opening %s (DRM master is per card and would stop the console); "
                      "take-console overrides", c < 0 ? "the host console's state is unknown: " : "", why, card);
+            close(path_fd);
             return -EBUSY;
         }
     }
     kms_open_opts ko = { .verbose = o->verbose, .require_connected = !o->legacy, .free_crtc = !o->legacy,
-                         .check_rdev = !o->legacy, .rdev = rdev, .card_name = o->legacy ? NULL : card };
+                         .check_rdev = !o->legacy, .rdev = rdev, .card_name = o->legacy ? NULL : card,
+                         .use_path_fd = !o->legacy, .path_fd = path_fd };
     char err[256] = "";
     int code = 0;
     kms_t *k = kms_open_ex(spec, &ko, err, sizeof(err), &code);
+    if (path_fd >= 0) close(path_fd);
     if (!k) { snprintf(msg, n, "%s", err[0] ? err : "kms open failed"); return code ? code : -EIO; }
     kms_set_allow_zero_copy(k, !o->copy);
     /* the sink joins the feed, then the device's current picture is replayed into it: it must reach the CRTC */

@@ -40,9 +40,12 @@ const char *kms_connector_status(kms_t *k);
  * kms_open(spec, verbose) is kms_open_ex with both off (the start-time --kms behaviour). */
 typedef struct {
     bool verbose, require_connected, free_crtc;
-    /* check_rdev: the opened file must be the character device rdev (the card the caller probed in sysfs; fstat after
-     * open), else it is closed again (-ENODEV); card_name: the probed card name ("card1"), NULL = the path's basename */
+    /* check_rdev: the opened file must be the character device rdev (checked after open, which alone cannot prevent
+     * automatic master acquisition).  card_name is the probed card name ("card1"), NULL = the path's basename.
+     * When use_path_fd is true, reopen the caller-owned
+     * O_PATH descriptor through procfs instead of resolving the original pathname again; the caller closes it. */
     bool check_rdev; uint64_t rdev; const char *card_name;
+    bool use_path_fd; int path_fd;
 } kms_open_opts;
 kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t errlen, int *code);
 typedef struct {

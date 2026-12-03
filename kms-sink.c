@@ -370,9 +370,15 @@ kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t e
     drmModeRes *res = NULL;
     drmModeConnector *conn = NULL;
     k->verbose = o->verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;
-    k->fd = open(path, O_RDWR | O_CLOEXEC);
+    char procfd[64];
+    const char *open_path = path;
+    if (o->use_path_fd) {
+        snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", o->path_fd);
+        open_path = procfd;
+    }
+    k->fd = open(open_path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { int e = errno; OPEN_FAIL(-e, "open %s: %s", path, strerror(e)); }
-    if (o->check_rdev) {   /* the file opened is the card the caller probed (a path changed since: closed again) */
+    if (o->check_rdev) {   /* retain the final device-number check on the opened file */
         struct stat st;
         if (fstat(k->fd, &st) < 0 || !S_ISCHR(st.st_mode) || (uint64_t)st.st_rdev != o->rdev)
             OPEN_FAIL(-ENODEV, "%s is not the probed device %s (%u:%u)", path, o->card_name ? o->card_name : "",
