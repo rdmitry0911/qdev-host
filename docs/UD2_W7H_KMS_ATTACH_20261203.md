@@ -308,6 +308,21 @@ native fixture passed 172/0 and qdev-host compiled. Test and PVE driver SHA-256 
 `evidence/runs/audit-ud2-w7h-r4-20261203/alias-red/` and `alias-green/` contain inputs and bounded logs. The
 unchanged PVE framing/terminal/display receipts retain their original identities. No real DRM or guest was exercised.
 
+### Auditor follow-up: compare a detach reply with the qualified output
+
+Move passes its qualified source spec into the detach reply check. Standalone detach now reads status, pins its
+generation and supplies that spec as well. If a complete detach reply names another output, the caller reports an
+unknown outcome and does not attach the destination or update the saved configuration. Normal and degraded replies
+for the qualified path continue. Process replacement and generic lost-reply reconciliation remain separate holds.
+
+A compiled native test drives the production move and standalone detach functions through scoped control/status
+doubles. The unchanged test on `9c6af70` returned 2 pass / 4 fail; the repair returned 6/6. Test and driver SHA-256
+values were `70491c5d904d6e13b47dfee3aacd58f14a0cebb88ae0e38ae6c79c3cc6446fc0` and
+`da0bdcda10426b036482b64121d0d28ff3862d2d39ef9e007dd4ef3ae5a88682`. The terminal test passed 35/35, the binding
+test 179/179, and the PVE display suite 23/23 before the final error-message-only adjustment; the focused test passed
+again afterward. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/detachid-red/`, `detachid-green/` and
+`detachid-green2/` contain inputs and bounded logs. No real DRM or guest was exercised.
+
 ### Auditor follow-up: rollback ownership reporting
 
 When destination attach and source rollback both fail, the client now reports the target monitor's ownership as

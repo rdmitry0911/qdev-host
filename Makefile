@@ -200,6 +200,13 @@ tools/pve-persist-outcome-test: tools/pve-persist-outcome-test.c tests/pve/persi
 pve-persist-outcome-test: tools/pve-persist-outcome-test
 	tools/pve-persist-outcome-test
 
+# Native assertions for source identity in detach consumers.
+tools/pve-detach-identity-test: tools/pve-detach-identity-test.c tests/pve/detach_identity_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-detach-identity-test
+pve-detach-identity-test: tools/pve-detach-identity-test
+	tools/pve-detach-identity-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so

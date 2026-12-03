@@ -612,6 +612,9 @@ def device_reload(control_path, path: str, reset: bool = True,
 class KmsUnknown(QdevError):
     """The reply to a mutation was lost or malformed: the device may or may not have changed."""
 
+class KmsInconsistent(KmsUnknown):
+    """A complete mutation reply names a different output than the one the caller qualified."""
+
 _KV_RE = re.compile(r"^[a-z_]+=\S+$")
 _KMS_PICTURE = (r"(?:[0-9]+x[0-9]+@[0-9]+ (?:exact|centered) (?:zero-copy|copy)|"
                 r"no-scanout \(mode set with the first frame\))")
@@ -704,7 +707,8 @@ def display_attach(control_path, spec: str, copy: bool = False, follow: bool = F
     except QdevError as e:
         raise QdevError(f"attach {spec}: {e}")
 
-def display_detach(control_path, timeout: float = 15.0, prefix: str | None = None, gen: int | None = None) -> str:
+def display_detach(control_path, timeout: float = 15.0, prefix: str | None = None, gen: int | None = None,
+                   expected_spec: str | None = None) -> str:
     """Unbind the device's monitor (master dropped); 'ok detached ...' or 'ok detached-degraded ...' (released, a
     restore step refused: the reply names it)."""
     p = prefix or kms_prefix(control_path)
@@ -716,6 +720,9 @@ def display_detach(control_path, timeout: float = 15.0, prefix: str | None = Non
         # The producer's error fields are nonnegative C int values on the supported Linux hosts.
         if any(int(v) > 0x7fffffff for v in re.findall(r"(?:cursor|crtc|dpms)=([0-9]+)", reply)):
             raise KmsUnknown(f"{p} detach: error number out of range in reply {reply!r}")
+        released = reply.split()[2]
+        if expected_spec is not None and released != _short(expected_spec):
+            raise KmsInconsistent(f"{p} detach named {released}, expected {_short(expected_spec)}; outcome is UNKNOWN")
         return reply
     except KmsUnknown:
         raise
@@ -771,7 +778,15 @@ def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = Fal
 
 def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> list[str]:
     conf, dev = display_device(vmid, dev_id)
-    r = display_detach(device_control(vmid, dev["id"]))
+    cp = device_control(vmid, dev["id"])
+    p = kms_prefix(cp)
+    st = display_status(cp, p)
+    if not st["attached"]:
+        raise QdevError(f"VM {vmid} {dev['id']}: not attached")
+    try:
+        r = display_detach(cp, prefix=p, gen=st["gen"], expected_spec=st["spec"])
+    except KmsInconsistent as e:
+        raise QdevError(f"VM {vmid}: {e}; check display-status before retrying")
     out = [f"VM {vmid} {dev['id']}: {r}"]
     if persist:
         _persist_kms(vmid, dev["id"], None)
@@ -819,7 +834,10 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
     out = [f"move {spec}: VM {src_vmid} {dev_a['id']} -> VM {dst_vmid} {dev_b['id']}"]
     # 1. A lets go of the card
     try:
-        out.append(f"VM {src_vmid}: {display_detach(cp_a, prefix=pa, gen=st_a['gen'])}")
+        out.append(f"VM {src_vmid}: {display_detach(cp_a, prefix=pa, gen=st_a['gen'], expected_spec=spec)}")
+    except KmsInconsistent as e:
+        raise QdevError(f"move {spec}: VM {src_vmid}'s detach reply is inconsistent ({e}); "
+                        f"check both device statuses before retrying")
     except KmsUnknown as e:
         now = _reconcile(cp_a, pa, f"VM {src_vmid}")
         if now["attached"]:
