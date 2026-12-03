@@ -239,7 +239,7 @@ plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c
 plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uniq-vgpu/uvg-record.c \
                                   plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
                                   plugins/uniq-vgpu/vfu_mini_client.h qdp.h $(VFU_DEP)
-	$(CC) $(CFLAGS) -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
+	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
 	    plugins/uniq-vgpu/uvg-record.c
 
 UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test

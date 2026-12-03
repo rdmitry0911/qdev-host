@@ -34,7 +34,32 @@ Plugin args (`--plugin-args`; the fork's property names are accepted):
 
 Build (QMetal headers and the libmlapi to link against):
 
-    make QMETAL_INCLUDE=<qmetal>/include QMETAL_LIBDIR=<dir of libmlapi.so> plugins/uniq-vgpu/uniq-vgpu.so
+    make QMETAL_INCLUDE=<qmetal>/include QMETAL_LIBDIR=<dir of libmlapi.so> \
+        plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so
+
+Shim and core (UD-1 H-A, 2026-12-03; apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md).
+`uniq-vgpu.so` is a frozen SHIM (`uvg-shim.c`, libc only): the qdp ops table,
+the BAR0/INTx libvfio-user trampolines, the guest RAM region registry, the core
+loader and the core-reload orchestrator.  The device is the CORE
+`uniq-vgpu-core.so` (everything else, `uvg-core.h` ABI v1), loaded from the
+shim arg `core=PATH` (default: next to the shim; every other arg goes to the
+core).  The core can be replaced under a live guest:
+
+    reload core:/opt/.../uniq-vgpu-core.so[,qmu=LIBMLAPI] [--reset]     (qdev-host control socket; the
+                                     attached-guest guard, vCPU stop and quiesce bracket of reload apply)
+    core --vm-stopped --quiesced reload core:PATH                       (the same through qdp v5 control)
+
+The old core suspends its Session and hands the device over in a UVGH record
+(`uvg-record.h`): scanout memfd (qdev-host keeps its fd), VRAM, IRQ line,
+PCI identity, cursor, display client, counters, the QMetal suspend blob; the
+new core resumes it on a fresh libmlapi copy.  A refusing successor is
+refused before anything changes; one that fails at creation rolls back to the
+old core from the same record.  `reload PATH` without `core:` stays the
+core's libmlapi reload.  `core status` / `core abi` are the shim's, other
+`core ...` lines go to the core (`core info`).  Tier-1 tests without a GPU
+(the qdev-host binary + the shim with stub cores, and the production core
+over a libmlapi double): `make QMETAL_INCLUDE=... QMETAL_LIBDIR=... uniq-vgpu-shim-test`.
+Tier 2 (real libmlapi on a GPU): `selftest SHIM --core-reload 30 CORE [--core-reload-nest]`.
 
 The plugin was called `apple-pvg` before. The one-release compatibility alias
 `apple-pvg.so` was removed on 2026-11-19 (RENAME-UNIQ-VGPU): load `uniq-vgpu.so`.

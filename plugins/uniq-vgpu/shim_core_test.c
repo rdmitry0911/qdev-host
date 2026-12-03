@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/eventfd.h>
@@ -77,6 +78,8 @@ typedef struct Host {
     char sock[96], ctl[96], log[160];
 } Host;
 
+static const char *host_extra[4];   /* extra qdev-host args of the next host_start (NULL-terminated) */
+
 static void host_start(Host *h, const char *name, const char *plugin_args, const char *ld_path)
 {
     snprintf(h->sock, sizeof(h->sock), "%s/%s.vfu", rundir, name);
@@ -96,8 +99,17 @@ static void host_start(Host *h, const char *name, const char *plugin_args, const
         if (ld_path) {
             setenv("LD_LIBRARY_PATH", ld_path, 1);
         }
-        execl(qdev_host, qdev_host, "--plugin", shim, "--plugin-args", plugin_args, "--socket", h->sock,
-              "--control", h->ctl, "-v", (char *)NULL);
+        {
+            const char *argv[16] = { qdev_host, "--plugin", shim, "--plugin-args", plugin_args, "--socket", h->sock,
+                                     "--control", h->ctl, "-v" };
+            int n = 10;
+
+            for (int i = 0; i < 4 && host_extra[i]; i++) {
+                argv[n++] = host_extra[i];
+            }
+            argv[n] = NULL;
+            execv(qdev_host, (char *const *)argv);
+        }
         _exit(127);
     }
     for (int i = 0; i < 200; i++) {
@@ -844,6 +856,119 @@ static void test_control(void)
     host_stop(&h);
 }
 
+/* ------------------------------------------------------------------------------------------------ QMP double
+ * A VM monitor double for qdev-host's --vm-qmp: greeting, qmp_capabilities, query-status (running), stop, cont. */
+static struct {
+    int lfd;
+    pthread_t thread;
+    volatile int stopped, stops, conts;
+} qmp;
+
+static void *qmp_thread(void *arg)
+{
+    for (;;) {
+        int fd = accept(qmp.lfd, NULL, NULL);
+        char line[1024];
+        size_t n = 0;
+
+        if (fd < 0) {
+            return NULL;
+        }
+        ctl_send(fd, "{\"QMP\": {\"version\": {}, \"capabilities\": []}}\n");
+        for (;;) {
+            char c;
+
+            if (read(fd, &c, 1) != 1) {
+                break;
+            }
+            if (c != '\n') {
+                if (n + 1 < sizeof(line)) {
+                    line[n++] = c;
+                }
+                continue;
+            }
+            line[n] = '\0';
+            n = 0;
+            if (strstr(line, "query-status")) {
+                ctl_send(fd, qmp.stopped ? "{\"return\": {\"running\": false, \"status\": \"paused\"}}\n"
+                                         : "{\"return\": {\"running\": true, \"status\": \"running\"}}\n");
+                continue;
+            }
+            if (strstr(line, "\"stop\"")) {
+                qmp.stopped = 1;
+                qmp.stops++;
+            } else if (strstr(line, "\"cont\"")) {
+                qmp.stopped = 0;
+                qmp.conts++;
+            }
+            ctl_send(fd, "{\"return\": {}}\n");
+        }
+        close(fd);
+    }
+}
+
+static void qmp_start(const char *path)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+
+    qmp.lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    unlink(path);
+    if (bind(qmp.lfd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(qmp.lfd, 4) < 0) {
+        perror("qmp double");
+    }
+    pthread_create(&qmp.thread, NULL, qmp_thread, NULL);
+}
+
+static void test_control_vm_stopped(void)
+{
+    Host h = { 0 };
+    char args[600], qpath[96], line[1024];
+    int c1;
+    double t0;
+    bool stopped_while_pending;
+
+    printf("== S5b T-HA-CTL: core --vm-stopped over the VM's QMP monitor (the reload job's stop/cont)\n");
+    snprintf(qpath, sizeof(qpath), "%s/qmp.sock", rundir);
+    qmp_start(qpath);
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_extra[0] = "--vm-qmp";
+    host_extra[1] = qpath;
+    host_start(&h, "ctlqmp", args, NULL);
+    host_extra[0] = host_extra[1] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S5b.0 qdev-host up with --vm-qmp");
+        return;
+    }
+    client_connect(&h);
+    ctl(&h, "core --vm-stopped flags");
+    check(!strcmp(reply, "ok flags=6") && qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+          "S5b.1 --vm-stopped under an attached guest: stop over QMP, the plugin sees ATTACHED|VM_STOPPED, "
+          "cont after the reply (%s; stops %d conts %d)", reply, qmp.stops, qmp.conts);
+    c1 = ctl_open(&h);
+    t0 = now_s();
+    ctl_send(c1, "core --vm-stopped async 800\n");
+    usleep(400 * 1000);
+    stopped_while_pending = qmp.stopped == 1;
+    check(ctl_read_line(c1, line, sizeof(line), 10000) && !strcmp(line, "ok async after 800 ms") &&
+          stopped_while_pending && qmp.conts == 2 && !qmp.stopped,
+          "S5b.2 the vCPUs stay stopped until the asynchronous reply arrived, then continue (%s, %.0f ms)", line,
+          (now_s() - t0) * 1e3);
+    close(c1);
+    check(log_has(&h, "core flags: guest vCPUs stopped over QMP") && log_has(&h, "core flags: guest vCPUs continued"),
+          "S5b.3 the host log names the stop and the cont");
+    check(starts(ctl(&h, "core --vm-stopped --quiesced reload core:%s", stub("B")), "ok reloaded core:") &&
+          qmp.conts == 3 && !qmp.stopped, "S5b.4 core --vm-stopped --quiesced reload core:B (the passthrough reload "
+          "inside the QMP stop): %s", reply);
+    check(starts(ctl(&h, "core ident"), "ok id=B"), "S5b.5 B serves: %s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+    shutdown(qmp.lfd, SHUT_RDWR);
+    close(qmp.lfd);
+    pthread_join(qmp.thread, NULL);
+}
+
 /* ================================================================================================ T-HA-OUT */
 /* The record's tags from "core status", without the optional COUNTERS tag (10: monotonic counters) and, with
  * no_strings, without the optional STRINGS tag (11: per-instance identity: the banner its libmlapi copy printed, the
@@ -1000,6 +1125,7 @@ int main(int argc, char **argv)
     test_schema_and_rollback();
     test_residue();
     test_control();
+    test_control_vm_stopped();
     if (real_core) {
         test_real_core_outgoing();
     } else {
