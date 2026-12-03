@@ -1,0 +1,4 @@
+PASS no tracked helper bytecode rc=0
+PASS clean uses source without changing cache rc=0
+PASS poisoned uses source without changing cache rc=0
+RESULT 3 passed, 0 failed
