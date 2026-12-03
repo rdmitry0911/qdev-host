@@ -20,6 +20,10 @@
 
 #define KMSB_MAX_MODES 128          /* = QMU_DISPLAY_MODE_LIST_MAX (testUpdateModeList clamps to 0x80) */
 #define KMSB_EDID_MAX  4096
+#define KMSB_SPEC_MAX  128          /* "/dev/dri/cardN:CONNECTOR": a path below 96 bytes, ':', a connector below 32 */
+#define KMSB_MAX_ARGS  8            /* the longest control line: attach SPEC copy follow take-console verbose gen=N */
+#define KMSB_DETACH_DEGRADED 1      /* kmsb_detach: released (master dropped, fd closed) but a restore step refused */
+#define KMSB_UI_UNCHANGED 1         /* feed ui_info: the request equals the last accepted one (QDP_UI_INFO_UNCHANGED) */
 
 typedef struct kmsb kmsb_t;
 
@@ -84,8 +88,9 @@ typedef struct {
      * it never calls into k again */
     void (*sink_add)(void *ctx, kms_t *k);
     void (*sink_remove)(void *ctx, kms_t *k);
-    /* follow: ask the guest for a display of w x h (qdp ui_info); NULL: the device cannot follow */
-    int  (*ui_info)(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm);
+    /* follow: ask the guest for a display of w x h at refresh_mhz (qdp ui_info); 0 queued, KMSB_UI_UNCHANGED, or
+     * -errno refused (the monitor then does not own the guest size); NULL: the device cannot follow */
+    int  (*ui_info)(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, uint32_t refresh_mhz);
     /* the provider event: attach, detach, connector status change (info valid during the call); may be NULL */
     void (*monitor_changed)(void *ctx, const kmsb_monitor_info *info);
     /* the connector's status changed ("connected", "disconnected"); may be NULL */
@@ -94,16 +99,21 @@ typedef struct {
 
 typedef struct {
     bool copy;                      /* the copy path only (no udmabuf zero-copy) */
-    bool follow;                    /* the guest takes the monitor's preferred size (ui_info) and keeps it (S3) */
+    bool follow;                    /* requested: the guest takes the monitor's preferred progressive mode (ui_info)
+                                       and keeps it (S3) once the device accepts it */
     bool take_console;              /* the operator accepts taking a card that carries the host console */
-    bool legacy;                    /* start-time --kms: kms_open as before (no sysfs/owner refusals) */
+    bool legacy;                    /* start-time --kms without --kms-policy: kms_open as before (no sysfs/owner
+                                       refusals); strict otherwise: the probed card is the opened device */
     bool verbose;
 } kmsb_attach_opts;
 
 typedef struct {
     bool attached;
-    char spec[96];                  /* "/dev/dri/card1:DP-2" */
-    kmsb_attach_opts opts;
+    char spec[KMSB_SPEC_MAX];       /* canonical "/dev/dri/card1:DP-2" (the connector the sink drives) */
+    kmsb_attach_opts opts;          /* as requested (opts.follow: follow requested) */
+    bool size_owner;                /* follow accepted by the device: the monitor owns the guest size (S3) */
+    int  setup_errno;               /* the last scan-out setup the kernel refused (0: none) and its step */
+    char setup_step[16];
     bool mode_set;                  /* a mode is on the CRTC */
     uint32_t mode_w, mode_h, mode_hz;
     bool exact;                     /* the guest size is the CRTC mode (not centered) */
@@ -119,9 +129,17 @@ void    kmsb_free(kmsb_t *b);       /* detaches first */
 /* sysfs root for the console and status probes ("" = the real one); tests point it at a fixture tree */
 void    kmsb_set_sysroot(kmsb_t *b, const char *root);
 
-/* 0, or -errno with msg the reason; msg always gets the reply text without "ok "/"err " */
+/* 0, or -errno with msg the reason; msg always gets the reply text without "ok "/"err ".  An attach whose replayed
+ * scanout cannot be set up (dumb buffers, SetCrtc) is undone and refused; "no-scanout" (the device has no picture
+ * yet, the mode is set with the first frame) is an accepted attach. */
 int     kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *msg, size_t n);
+/* 0 detached, KMSB_DETACH_DEGRADED released with a refused restore step (msg names it), -ENOENT not attached */
 int     kmsb_detach(kmsb_t *b, char *msg, size_t n);
+/* the follow request of an attached binding again (a start-time attach runs before the device can take ui_info):
+ * 0 the monitor owns the size, -errno refused or nothing to follow (msg says which) */
+int     kmsb_follow_retry(kmsb_t *b, char *msg, size_t n);
+/* --kms-policy "strict[,follow|,no-follow][,take-console]" -> o (legacy false); -EINVAL on anything else */
+int     kmsb_policy_parse(const char *csv, kmsb_attach_opts *o);
 kms_t  *kmsb_kms(kmsb_t *b);        /* NULL while detached */
 void    kmsb_get_status(kmsb_t *b, kmsb_status *st);
 /* false while detached (out->attached false, out->generation set) */
@@ -129,14 +147,17 @@ bool    kmsb_monitor(kmsb_t *b, kmsb_monitor_info *out);
 /* S3: may `from` re-size the guest?  Not while a following monitor owns the size (why says so). */
 bool    kmsb_ui_info_allowed(kmsb_t *b, const char *from, char *why, size_t n);
 /* one control line without the "kms " prefix, one reply line "ok ..." / "err ...":
- *   attach SPEC [copy] [follow|no-follow] [take-console] | detach | status | monitor */
+ *   attach SPEC [copy] [follow|no-follow] [take-console] [gen=N] | detach [gen=N] | status | monitor
+ * gen=N: refused (ESTALE) unless the binding's generation is N (a caller that read the status pins it). */
 void    kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n);
 /* the 1 s connector poll (attached only): status change -> connector_status, re-probe, monitor_changed */
 void    kmsb_poll(kmsb_t *b);
 
 /* A core reload (K-core): the outgoing core records the binding and detaches (console restored, master dropped);
  * the incoming core re-attaches from the record.  The monitor shows the restored console/black for the reload. */
-typedef struct { uint32_t size; bool attached; char spec[96]; kmsb_attach_opts opts; } kmsb_record;
+typedef struct { uint32_t size; bool attached; char spec[KMSB_SPEC_MAX]; kmsb_attach_opts opts; } kmsb_record;
 void    kmsb_export(kmsb_t *b, kmsb_record *rec);
+/* 0 attached or an exact detached record; -EINVAL for a record of another size, a detached record naming an output
+ * or an unterminated/empty spec (nothing is touched); else kmsb_attach's result */
 int     kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n);
 #endif

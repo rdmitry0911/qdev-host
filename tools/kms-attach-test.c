@@ -42,6 +42,24 @@
  *   QH-KMS-11 the control line grammar and replies
  *   QH-KMS-12 the core-reload record: export detaches (master dropped), import re-attaches with the same options
  *   QH-KMS-13 legacy (start-time --kms) keeps kms_open's behaviour: no sysfs/console refusal
+ * r3 (ruling 20261203T115254Z, the complete list):
+ *   QH-KMS-01b-d a replayed scanout that cannot be set up (dumb buffer, SetCrtc refused) undoes the attach and refuses
+ *             it (no ownership, no event, master dropped, fd closed); no picture yet stays "ok ... no-scanout"
+ *   QH-KMS-03b-c a refused CRTC restore or cursor clear makes detach "detached-degraded" (released, named, return 1)
+ *   QH-KMS-06e-h follow owns the size only after the device accepted (refused -> size free, unchanged -> owner); the
+ *             request carries the mode's refresh (a progressive non-60 Hz mode as is); an interlaced preferred mode is
+ *             never requested
+ *   QH-KMS-08h-l console state that cannot be read (no vtconsole list, an unreadable vtcon entry, no device directory)
+ *             refuses before open; no graphics directory under a readable device directory is no fbdev
+ *   QH-KMS-10b a connector re-read that fails publishes nothing (generation, status, snapshot unchanged) and is retried
+ *   QH-KMS-11b-f too many arguments, conflicting options, gen=N pins, a bounded reply, a canonical spec for a card-only
+ *             start-time attach
+ *   QH-KMS-12b-d a record of another size, an unterminated spec, a detached record naming an output: refused untouched
+ *   QH-KMS-14 the card is the device: its name from sysfs for the path's device number; a render node refused; an
+ *             opened file that is not the probed device closed again; --kms-policy grammar; a strict cold replay
+ *             refuses as a runtime attach does, take-console from the saved policy; follow retried after setup
+ *   QH-KMS-15 the CRTC inventory: an unreadable connector or encoder refuses; occupancy past 32 connectors; a clone
+ *             route restored exactly (both connectors back on their CRTC, its fb and mode); DPMS restored; own CRTC
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -66,6 +84,10 @@ void *t_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 int t_open(const char *path, int flags, ...);
 int t_close(int fd);
 int t_ioctl(int fd, unsigned long req, ...);
+int t_stat(const char *path, struct stat *st);
+int t_fstat(int fd, struct stat *st);
+#define stat(p, s) t_stat(p, s)
+#define fstat(f, s) t_fstat(f, s)
 #define mmap t_mmap
 #define open t_open
 #define close t_close
@@ -100,6 +122,9 @@ int t_ioctl(int fd, unsigned long req, ...);
 #undef open
 #undef close
 #undef ioctl
+#undef stat
+#undef fstat
+#include <sys/sysmacros.h>
 
 static int checks, failures;
 #define CHECK(c, ...) do { checks++; if (c) { printf("PASS "); } else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
@@ -136,15 +161,23 @@ static const profile_t P_IMPORT_OK = { "an importer that scans out system memory
 
 typedef struct { uint32_t id, type, type_id, enc, possible_enc; bool connected; uint16_t mmw, mmh;
                  int nmodes; drmModeModeInfo modes[8]; } tconn_t;
+#define MAXC 40                        /* connectors of the card double (3 named + extras for the inventory cases) */
 static struct {
     int memfd; uint8_t *mem;            /* dumb-buffer memory */
     int card_fds[8]; int ncard_fds;     /* open card files */
     int opens, closes, render_opens, fb_opens;
     int master_fd;                      /* the file that is master (-1 none) */
     int other_master;                   /* another process holds master */
-    tconn_t conn[3];
-    uint32_t enc_crtc[3], enc_possible[3];
+    tconn_t conn[MAXC]; int nconn;
+    uint32_t enc_crtc[MAXC], enc_possible[MAXC];      /* per connector index: its encoder's CRTC and possible mask */
     uint32_t crtc_fb[2]; bool crtc_valid[2]; drmModeModeInfo crtc_mode[2];
+    uint32_t crtc_conns[2][MAXC]; int crtc_nconns[2];  /* the connectors each CRTC drives (kernel: set by SetCrtc) */
+    uint64_t dpms;                                    /* the connector DPMS property value */
+    uint64_t rdev_path, rdev_open;                    /* stat("/dev/dri/card7") and fstat(opened card fd) */
+    /* faults: GetConnector/GetEncoder NULL for an id (count: how many times, -1 always); the Nth dumb create; SetCrtc
+     * with a frame buffer (a mode set) or without (off/restore); SetCursor(0); DPMS restore; ObjectGetProperties */
+    uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id;
+    int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
     uint8_t edid[256]; uint32_t edid_len;
     profile_t prof;
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
@@ -156,6 +189,33 @@ static struct {
 } D;
 
 static uint32_t crtc_index(uint32_t id) { return id == CRTC0 ? 0 : id == CRTC1 ? 1 : 9; }
+static uint32_t enc_of(int i) { return i == 0 ? ENC_DP1 : i == 1 ? ENC_DP2 : i == 2 ? ENC_HDMI : 100u + (uint32_t)i; }
+static int enc_index(uint32_t id)
+{
+    if (id == ENC_DP1) return 0;
+    if (id == ENC_DP2) return 1;
+    if (id == ENC_HDMI) return 2;
+    return id >= 103 && id < 100 + MAXC && (int)(id - 100) < D.nconn ? (int)(id - 100) : -1;
+}
+static int conn_index(uint32_t id) { for (int i = 0; i < D.nconn; i++) if (D.conn[i].id == id) return i; return -1; }
+static bool crtc_has(int c, uint32_t conn) { for (int i = 0; i < D.crtc_nconns[c]; i++) if (D.crtc_conns[c][i] == conn) return true; return false; }
+/* the kernel's legacy SetCrtc: connectors given to a CRTC leave the CRTC they were on; off clears the CRTC */
+static void route(uint32_t crtc, const uint32_t *conns, int n, bool on)
+{
+    int c = (int)crtc_index(crtc);
+    for (int i = 0; i < D.crtc_nconns[c]; i++) { int x = conn_index(D.crtc_conns[c][i]); if (x >= 0) D.enc_crtc[x] = 0; }
+    D.crtc_nconns[c] = 0;
+    if (!on) return;
+    for (int j = 0; j < n; j++) {
+        for (int o = 0; o < 2; o++) {
+            if (o == c) continue;
+            for (int i = 0; i < D.crtc_nconns[o]; i++)
+                if (D.crtc_conns[o][i] == conns[j]) { D.crtc_conns[o][i] = D.crtc_conns[o][--D.crtc_nconns[o]]; i--; }
+        }
+        D.crtc_conns[c][D.crtc_nconns[c]++] = conns[j];
+        int x = conn_index(conns[j]); if (x >= 0) D.enc_crtc[x] = crtc;
+    }
+}
 static bool card_fd(int fd) { for (int i = 0; i < D.ncard_fds; i++) if (D.card_fds[i] == fd) return true; return false; }
 
 int t_open(const char *path, int flags, ...)
@@ -185,6 +245,21 @@ int t_close(int fd)
         for (int i = 0; i < D.ncard_fds; i++) if (D.card_fds[i] == fd) { D.card_fds[i] = D.card_fds[--D.ncard_fds]; break; }
     }
     return close(fd);
+}
+int t_stat(const char *path, struct stat *st)
+{
+    if (!strncmp(path, "/dev/dri/", 9)) {
+        memset(st, 0, sizeof(*st));
+        if (!strcmp(path, "/dev/dri/card7")) { st->st_mode = S_IFCHR | 0660; st->st_rdev = (dev_t)D.rdev_path; return 0; }
+        if (!strcmp(path, "/dev/dri/renderD128")) { st->st_mode = S_IFCHR | 0666; st->st_rdev = makedev(226, 128); return 0; }
+        errno = ENOENT; return -1;
+    }
+    return stat(path, st);
+}
+int t_fstat(int fd, struct stat *st)
+{
+    if (card_fd(fd)) { memset(st, 0, sizeof(*st)); st->st_mode = S_IFCHR | 0660; st->st_rdev = (dev_t)D.rdev_open; return 0; }
+    return fstat(fd, st);
 }
 int t_ioctl(int fd, unsigned long req, ...)
 {
@@ -220,22 +295,23 @@ drmModeResPtr t_drmModeGetResources(int fd)
 {
     TR("getres");
     drmModeResPtr r = calloc(1, sizeof(*r));
-    r->count_connectors = 3; r->connectors = calloc(3, sizeof(uint32_t));
-    for (int i = 0; i < 3; i++) r->connectors[i] = D.conn[i].id;
-    r->count_encoders = 3; r->encoders = calloc(3, sizeof(uint32_t));
-    r->encoders[0] = ENC_DP1; r->encoders[1] = ENC_DP2; r->encoders[2] = ENC_HDMI;
+    r->count_connectors = D.nconn; r->connectors = calloc((size_t)D.nconn, sizeof(uint32_t));
+    for (int i = 0; i < D.nconn; i++) r->connectors[i] = D.conn[i].id;
+    r->count_encoders = D.nconn; r->encoders = calloc((size_t)D.nconn, sizeof(uint32_t));
+    for (int i = 0; i < D.nconn; i++) r->encoders[i] = enc_of(i);
     r->count_crtcs = 2; r->crtcs = calloc(2, sizeof(uint32_t)); r->crtcs[0] = CRTC0; r->crtcs[1] = CRTC1;
     return r;
 }
 drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 {
-    for (int i = 0; i < 3; i++) {
+    if (D.fail_conn_id == id && D.fail_conn_n) { if (D.fail_conn_n > 0) D.fail_conn_n--; TR("getconn %u NULL", id); return NULL; }
+    for (int i = 0; i < D.nconn; i++) {
         tconn_t *t = &D.conn[i];
         if (t->id != id) continue;
         drmModeConnectorPtr c = calloc(1, sizeof(*c));
         c->connector_id = id; c->connector_type = t->type; c->connector_type_id = t->type_id;
         c->connection = t->connected ? DRM_MODE_CONNECTED : DRM_MODE_DISCONNECTED;
-        c->mmWidth = t->mmw; c->mmHeight = t->mmh; c->encoder_id = t->enc;
+        c->mmWidth = t->mmw; c->mmHeight = t->mmh; c->encoder_id = D.enc_crtc[i] ? enc_of(i) : t->enc;
         c->count_modes = t->connected ? t->nmodes : 0;
         c->modes = calloc(8, sizeof(drmModeModeInfo));
         memcpy(c->modes, t->modes, sizeof(drmModeModeInfo) * (size_t)c->count_modes);
@@ -246,8 +322,8 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 }
 drmModeEncoderPtr t_drmModeGetEncoder(int fd, uint32_t id)
 {
-    int i = id == ENC_DP1 ? 0 : id == ENC_DP2 ? 1 : id == ENC_HDMI ? 2 : -1;
-    if (i < 0) return NULL;
+    int i = enc_index(id);
+    if (i < 0 || id == D.fail_enc_id) return NULL;
     drmModeEncoderPtr e = calloc(1, sizeof(*e));
     e->encoder_id = id; e->crtc_id = D.enc_crtc[i]; e->possible_crtcs = D.enc_possible[i];
     return e;
@@ -262,10 +338,11 @@ drmModeCrtcPtr t_drmModeGetCrtc(int fd, uint32_t id)
 }
 drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uint32_t type)
 {
+    if (D.fail_props) { D.fail_props--; return NULL; }
     drmModeObjectPropertiesPtr p = calloc(1, sizeof(*p));
     p->count_props = 2; p->props = calloc(2, sizeof(uint32_t)); p->prop_values = calloc(2, sizeof(uint64_t));
     p->props[0] = PROP_EDID; p->prop_values[0] = D.edid_len ? BLOB_EDID : 0;
-    p->props[1] = PROP_DPMS; p->prop_values[1] = DRM_MODE_DPMS_OFF;
+    p->props[1] = PROP_DPMS; p->prop_values[1] = D.dpms;
     return p;
 }
 drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
@@ -283,19 +360,29 @@ drmModePropertyBlobPtr t_drmModeGetPropertyBlob(int fd, uint32_t id)
     b->id = id; b->length = D.edid_len; b->data = malloc(D.edid_len); memcpy(b->data, D.edid, D.edid_len);
     return b;
 }
-int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t v) { TR("dpms"); return 0; }
+int t_drmModeConnectorSetProperty(int fd, uint32_t conn, uint32_t prop, uint64_t v)
+{
+    TR("dpms %llu", (unsigned long long)v);
+    if (prop == PROP_DPMS && v != DRM_MODE_DPMS_ON && D.fail_dpms_set) { errno = EIO; return -EIO; }
+    if (prop == PROP_DPMS) D.dpms = v;
+    return 0;
+}
 int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h, int32_t hx, int32_t hy)
 {
     TR("setcursor2"); D.s2++; D.bound = (int)bo; return 0;
 }
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
-    TR("setcursor %u", bo); if (!bo) D.bound = 0; return 0;
+    TR("setcursor %u", bo);
+    if (!bo && D.fail_cursor_clear) { errno = ENOMEM; return -ENOMEM; }
+    if (!bo) D.bound = 0;
+    return 0;
 }
 int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) { TR("movecursor"); D.moves++; D.mx = x; D.my = y; return 0; }
 int t_drmModeCreateDumbBuffer(int fd, uint32_t w, uint32_t h, uint32_t bpp, uint32_t fl, uint32_t *hd, uint32_t *pitch, uint64_t *size)
 {
     uint32_t n = ++D.next_handle, p = w * (bpp / 8) + 64;
+    if (D.fail_dumb_at && ++D.dumbs == D.fail_dumb_at) { TR("createdumb ENOMEM"); errno = ENOMEM; return -ENOMEM; }
     if (n >= NSLOT || (uint64_t)p * h > SLOT) { errno = ENOMEM; return -ENOMEM; }
     D.bw[n] = w; D.bh[n] = h; D.bpitch[n] = p; *hd = n; *pitch = p; *size = (uint64_t)p * h;
     TR("createdumb %u", n);
@@ -331,9 +418,12 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     if (!am_master(fd)) { errno = EACCES; return -EACCES; }
     uint32_t i = crtc_index(crtc);
     if (i > 1) { errno = EINVAL; return -EINVAL; }
+    if (fb && D.fail_setcrtc_on) { errno = EINVAL; return -EINVAL; }
+    if (!fb && D.fail_setcrtc_off) { errno = EACCES; return -EACCES; }
+    if (fb && D.fail_setcrtc_off && fb == CONSOLE_FB) { errno = EACCES; return -EACCES; }   /* restores refused too */
     for (int k = 0; k < D.nq; k++) D.q[k].stale = true;
     D.crtc_fb[i] = fb; D.crtc_valid[i] = fb && m; if (m) D.crtc_mode[i] = *m;
-    for (int k = 0; k < 3; k++) if (conn && n && D.conn[k].id == conn[0]) D.enc_crtc[k] = fb ? crtc : D.enc_crtc[k];
+    route(crtc, conn, n, fb != 0);
     return 0;
 }
 int t_drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *ud)
@@ -372,7 +462,9 @@ int t_drmIoctl(int fd, unsigned long req, void *arg)
 static drmModeModeInfo mode(uint16_t w, uint16_t h, uint32_t hz, uint32_t type, uint32_t flags)
 {
     drmModeModeInfo m = { 0 };
-    m.hdisplay = w; m.vdisplay = h; m.htotal = w + 16; m.vtotal = h + 8; m.vrefresh = hz;
+    /* totals rounded so that htotal * vtotal is a multiple of 1000: the clock (kHz) gives exactly hz */
+    m.hdisplay = w; m.vdisplay = h; m.htotal = (uint16_t)((w + 16 + 49) / 50 * 50); m.vtotal = (uint16_t)((h + 8 + 19) / 20 * 20);
+    m.vrefresh = hz;
     m.clock = (uint32_t)((uint64_t)m.htotal * m.vtotal * hz / 1000);
     m.type = type | DRM_MODE_TYPE_DRIVER; m.flags = flags;
     snprintf(m.name, sizeof(m.name), "%ux%u", w, h);
@@ -393,7 +485,8 @@ static void rm_rf(const char *p) { g_autofree char *cmd = g_strdup_printf("rm -r
 #define FH 48
 static struct { int fd; uint8_t *pix; uint32_t w, h, stride; bool have_scan; kmsb_cursor cur; uint32_t glyph[8 * 8];
                 int sink_adds, sink_removes; kms_t *sink; int ui_calls; uint32_t ui_w, ui_h; uint16_t ui_wmm, ui_hmm;
-                int mon_events; kmsb_monitor_info last; int status_events; char last_status[32]; bool no_ui; } F;
+                int mon_events; kmsb_monitor_info last; int status_events; char last_status[32]; bool no_ui;
+                int ui_ret; uint32_t ui_mhz; } F;
 static uint32_t frame_px(int x, int y) { return (uint32_t)((x * 7 + y * 13) & 0xff) | ((uint32_t)(x * 29 & 0xff) << 8) | ((uint32_t)((y * 37 + 5) & 0xff) << 16); }
 static void make_frame(uint32_t w, uint32_t h)
 {
@@ -416,9 +509,9 @@ static bool f_get_scanout(void *ctx, kmsb_scanout *o)
 static bool f_get_cursor(void *ctx, kmsb_cursor *o) { if (!F.cur.have) return false; *o = F.cur; return true; }
 static void f_sink_add(void *ctx, kms_t *k) { TR("sink_add"); F.sink_adds++; F.sink = k; }
 static void f_sink_remove(void *ctx, kms_t *k) { TR("sink_remove"); F.sink_removes++; F.sink = NULL; }
-static int f_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm)
+static int f_ui_info(void *ctx, uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, uint32_t mhz)
 {
-    TR("ui_info"); F.ui_calls++; F.ui_w = w; F.ui_h = h; F.ui_wmm = wmm; F.ui_hmm = hmm; return 0;
+    TR("ui_info"); F.ui_calls++; F.ui_w = w; F.ui_h = h; F.ui_wmm = wmm; F.ui_hmm = hmm; F.ui_mhz = mhz; return F.ui_ret;
 }
 static void f_monitor(void *ctx, const kmsb_monitor_info *m) { F.mon_events++; F.last = *m; }
 static void f_status(void *ctx, const char *s) { F.status_events++; snprintf(F.last_status, sizeof(F.last_status), "%s", s); }
@@ -443,7 +536,8 @@ static void reset(const profile_t *prof)
     int memfd = D.memfd; uint8_t *mem = D.mem;
     memset(&D, 0, sizeof(D));
     D.memfd = memfd; D.mem = mem;
-    D.master_fd = -1; D.prof = *prof; D.capw = D.caph = 64;
+    D.master_fd = -1; D.prof = *prof; D.capw = D.caph = 64; D.nconn = 3;
+    D.rdev_path = D.rdev_open = makedev(226, 7); D.dpms = DRM_MODE_DPMS_OFF;
     D.conn[0] = (tconn_t){ CONN_DP1, DRM_MODE_CONNECTOR_DisplayPort, 1, 0, ENC_DP1, true, 600, 340, 5, { { 0 } } };
     D.conn[0].modes[0] = mode(96, 64, 60, DRM_MODE_TYPE_PREFERRED, 0);
     D.conn[0].modes[1] = mode(64, 48, 60, 0, 0);
@@ -455,10 +549,12 @@ static void reset(const profile_t *prof)
     D.conn[2] = (tconn_t){ CONN_HDMI, DRM_MODE_CONNECTOR_HDMIA, 1, 0, ENC_HDMI, false, 0, 0, 0, { { 0 } } };
     D.enc_possible[0] = 0x3; D.enc_possible[1] = 0x3; D.enc_possible[2] = 0x3;
     D.enc_crtc[1] = CRTC0;                                  /* DP-2 is lit on CRTC0 */
+    D.crtc_conns[0][0] = CONN_DP2; D.crtc_nconns[0] = 1;
     D.crtc_fb[0] = CONSOLE_FB; D.crtc_valid[0] = true; D.crtc_mode[0] = D.conn[1].modes[0];
     edid_make();
     ntrace = 0;
     memset(&F.sink_adds, 0, sizeof(F) - offsetof(typeof(F), sink_adds));
+    feed.ui_info = f_ui_info;
     F.have_scan = true; F.cur = (kmsb_cursor){ 0 };
     if (!F.pix || F.w != FW || F.h != FH) make_frame(FW, FH);
     rm_rf(sysroot); g_mkdir_with_parents(sysroot, 0755);
@@ -471,6 +567,12 @@ static void reset(const profile_t *prof)
     put("sys/class/vtconsole/vtcon1/bind", "1\n");
     put("sys/class/vtconsole/vtcon0/name", "(S) dummy device\n");
     put("sys/class/vtconsole/vtcon0/bind", "0\n");
+    /* the device numbers: 226:7 is card7, 226:1 card1, 226:128 renderD128 (/sys/dev/char links) */
+    put("sys/dev/char", NULL);
+    char l[512];
+    snprintf(l, sizeof(l), "%s/sys/dev/char/226:7", sysroot); if (symlink("../../devices/pci0000:00/0000:00:02.0/drm/card7", l)) {}
+    snprintf(l, sizeof(l), "%s/sys/dev/char/226:1", sysroot); if (symlink("../../devices/pci0000:00/0000:00:03.0/drm/card1", l)) {}
+    snprintf(l, sizeof(l), "%s/sys/dev/char/226:128", sysroot); if (symlink("../../devices/pci0000:00/0000:00:02.0/drm/renderD128", l)) {}
     /* fbcon=map:0 - every console on fb0 (not card7) */
 }
 static kmsb_t *mkb(void) { kmsb_t *b = kmsb_new(&feed); kmsb_set_sysroot(b, sysroot); return b; }
@@ -760,6 +862,7 @@ static void qh10(void)
     CHECK(kmsb_monitor(b, &m) && m.generation == F.last.generation && m.nmodes == 5, "QH-KMS-10 kmsb_monitor = the event's snapshot");
     /* connector status change */
     put("sys/class/drm/card7-DP-1/status", "disconnected\n");
+    D.conn[0].connected = false;                            /* sysfs and the DRM connector say the same */
     kmsb_poll(b);
     CHECK(F.status_events == 1 && !strcmp(F.last_status, "disconnected") && F.mon_events == 2 && F.last.attached &&
           !F.last.connected && F.last.generation == g0 + 2, "QH-KMS-10 disconnected: one status event, one provider event "
@@ -767,6 +870,7 @@ static void qh10(void)
     kmsb_poll(b);
     CHECK(F.status_events == 1 && F.mon_events == 2, "QH-KMS-10 an unchanged status raises nothing");
     put("sys/class/drm/card7-DP-1/status", "connected\n");
+    D.conn[0].connected = true;
     kmsb_poll(b);
     CHECK(F.status_events == 2 && F.last.connected && F.mon_events == 3, "QH-KMS-10 connected again: events");
     char d[256]; kmsb_detach(b, d, sizeof(d));
@@ -837,6 +941,404 @@ static void qh13(void)
     kmsb_free(b);
 }
 
+/* ------------------------------------------------------------------ r3 cases (ruling 20261203T115254Z) */
+static const char *st_line(kmsb_t *b) { static char r[640]; kmsb_control(b, "status", r, sizeof(r)); return r; }
+static bool nothing_held(void) { return D.ncard_fds == 0 && D.master_fd < 0 && D.zc_live == 0; }
+
+/* item 3: the replayed scanout must reach the CRTC; no picture yet is its own accepted terminal */
+static void qh01_setup_failures(void)
+{
+    char r[512];
+    for (int which = 0; which < 2; which++) {
+        reset(&P_AMDGPU_DGPU);
+        if (which == 0) D.fail_dumb_at = 2; else D.fail_setcrtc_on = 1;
+        kmsb_t *b = mkb();
+        int rc = attach(b, "", r, sizeof(r));
+        kmsb_status st; kmsb_get_status(b, &st);
+        CHECK(rc < 0 && strstr(r, "could not be set up") && strstr(r, which ? "setcrtc" : "create dumb") &&
+              !kmsb_kms(b) && !st.attached && st.attaches == 0 && st.generation == 0,
+              "QH-KMS-01%c %s refused during the replay: the attach is refused, nothing is bound (%s)", which ? 'c' : 'b',
+              which ? "SetCrtc" : "a dumb buffer", r);
+        CHECK(F.sink_adds == 1 && F.sink_removes == 1 && F.mon_events == 0 && F.ui_calls == 0 && nothing_held() &&
+              D.opens == D.closes && tr_first("dropmaster", 0) >= 0,
+              "QH-KMS-01%c the sink left the feed again, no provider event, master dropped, fd closed (adds %d removes %d "
+              "events %d fds %d)", which ? 'c' : 'b', F.sink_adds, F.sink_removes, F.mon_events, D.ncard_fds);
+        CHECK(D.crtc_fb[0] == CONSOLE_FB && crtc_has(0, CONN_DP2) && !D.crtc_valid[1] && D.dpms == DRM_MODE_DPMS_OFF,
+              "QH-KMS-01%c the card is as before (DP-2 on CRTC0, CRTC1 off, DP-1 DPMS off)", which ? 'c' : 'b');
+        kmsb_free(b);
+    }
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false;                                    /* the device has no picture yet */
+    kmsb_t *b = mkb();
+    int rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && strstr(r, "no-scanout") && kmsb_kms(b) && tr_count("setcrtc") == 0,
+          "QH-KMS-01d no picture yet: attached, \"no-scanout\" (the mode is set with the first frame): %s", r);
+    kmsb_free(b);
+}
+
+/* item 3: a refused restore step is a degraded detach, released and named */
+static void qh03_degraded(void)
+{
+    char r[512];
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    attach(b, "", r, sizeof(r));
+    D.fail_setcrtc_off = 1;
+    char m[512];
+    int rc = kmsb_detach(b, m, sizeof(m));
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(m, "detached-degraded card7:DP-1") && strstr(m, "crtc=EACCES") &&
+          !kmsb_kms(b) && nothing_held(), "QH-KMS-03b a refused CRTC restore: detached-degraded, crtc=EACCES, released "
+          "(rc %d): %s", rc, m);
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    for (int i = 0; i < 64; i++) F.glyph[i] = 0xff00ff00u;
+    F.cur = (kmsb_cursor){ .have = true, .visible = true, .argb = F.glyph, .w = 8, .h = 8, .x = 3, .y = 4 };
+    b = mkb();
+    attach(b, "", r, sizeof(r));
+    D.fail_cursor_clear = 1; D.fail_dpms_set = 1;
+    kmsb_control(b, "detach", r, sizeof(r));
+    CHECK(!strncmp(r, "ok detached-degraded card7:DP-1", 31) && strstr(r, "cursor=ENOMEM") && strstr(r, "dpms=EIO") &&
+          strstr(r, "crtc=0") && nothing_held(), "QH-KMS-03c a refused cursor clear and DPMS restore: %s", r);
+    kmsb_control(b, "status", r, sizeof(r));
+    CHECK(!strncmp(r, "ok detached", 11), "QH-KMS-03c the binding is released: %s", r);
+    kmsb_free(b);
+}
+
+/* item 4: the follow owner only after acceptance; the request is the preferred progressive mode with its refresh */
+static void qh06_follow_outcomes(void)
+{
+    char r[512], why[256];
+    const int rets[3] = { -ENOTSUP, -EINVAL, KMSB_UI_UNCHANGED };
+    for (int i = 0; i < 3; i++) {
+        reset(&P_AMDGPU_DGPU);
+        F.ui_ret = rets[i];
+        kmsb_t *b = mkb();
+        int rc = attach(b, "follow", r, sizeof(r));
+        bool owner = rets[i] == KMSB_UI_UNCHANGED;
+        bool free_ = kmsb_ui_info_allowed(b, "Display1", why, sizeof(why));
+        kmsb_status st; kmsb_get_status(b, &st);
+        CHECK(rc == 0 && F.ui_calls == 1 && st.opts.follow && st.size_owner == owner && free_ == !owner &&
+              strstr(r, owner ? "unchanged" : "refused") && strstr(st_line(b), owner ? "size_owner=1" : "size_owner=0"),
+              "QH-KMS-06%c ui_info %d: attached, the monitor %s the guest size (%s)", "efg"[i], rets[i],
+              owner ? "owns" : "does not own", r);
+        kmsb_free(b);
+    }
+    /* a progressive non-60 Hz preferred mode: requested with its own refresh */
+    reset(&P_AMDGPU_DGPU);
+    D.conn[0].modes[0].clock = 864;                         /* 150 x 80 totals: 864 kHz = 72.000 Hz */
+    kmsb_t *b = mkb();
+    attach(b, "follow", r, sizeof(r));
+    CHECK(F.ui_calls == 1 && F.ui_w == 96 && F.ui_h == 64 && F.ui_mhz == 72000 && strstr(r, "96x64@72.000 queued"),
+          "QH-KMS-06h a 72 Hz preferred mode: ui_info(96x64, %u mHz) (%s)", F.ui_mhz, r);
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    attach(b, "follow", r, sizeof(r));
+    CHECK(F.ui_mhz == 60000, "QH-KMS-06h the 60 Hz preferred mode: %u mHz", F.ui_mhz);
+    kmsb_free(b);
+    /* an interlaced preferred mode is never requested: the first progressive mode is */
+    reset(&P_AMDGPU_DGPU);
+    D.conn[0].modes[0] = mode(1920, 1080, 60, DRM_MODE_TYPE_PREFERRED, DRM_MODE_FLAG_INTERLACE);
+    D.conn[0].modes[4] = mode(96, 64, 60, 0, 0);
+    b = mkb();
+    attach(b, "follow", r, sizeof(r));
+    CHECK(F.ui_calls == 1 && F.ui_w == 64 && F.ui_h == 48 && F.ui_mhz == 60000,
+          "QH-KMS-06i interlaced preferred 1920x1080i: the request is the first progressive mode %ux%u", F.ui_w, F.ui_h);
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    D.conn[0].nmodes = 1;
+    D.conn[0].modes[0] = mode(1920, 1080, 60, DRM_MODE_TYPE_PREFERRED, DRM_MODE_FLAG_INTERLACE);
+    F.have_scan = false;
+    b = mkb();
+    int rc = attach(b, "follow", r, sizeof(r));
+    CHECK(rc == 0 && F.ui_calls == 0 && strstr(r, "no progressive mode") && kmsb_ui_info_allowed(b, "control", why, sizeof(why)),
+          "QH-KMS-06j only an interlaced mode: no ui_info, the size stays free (%s)", r);
+    kmsb_free(b);
+}
+
+/* item 1: console state that cannot be read refuses before open */
+static void qh08_unknown_console(void)
+{
+    char r[512];
+    struct { const char *what, *rm; bool refuse; } cases[] = {
+        { "no vtconsole list", "sys/class/vtconsole", true },
+        { "an unreadable vtcon1/bind", "sys/class/vtconsole/vtcon1/bind", true },
+        { "no device directory for card7", "sys/class/drm/card7/device", true },
+        { "no graphics directory under a readable device directory (no fbdev)", "sys/class/drm/card7/device/graphics", false },
+    };
+    for (int i = 0; i < 4; i++) {
+        reset(&P_AMDGPU_APU);
+        char p[512]; snprintf(p, sizeof(p), "%s/%s", sysroot, cases[i].rm); rm_rf(p);
+        if (i == 3) put("sys/class/drm/card7/device", NULL);
+        kmsb_t *b = mkb();
+        int rc = attach(b, "", r, sizeof(r));
+        if (cases[i].refuse)
+            CHECK(rc < 0 && strstr(r, "unknown") && strstr(r, "take-console") && D.opens == 0,
+                  "QH-KMS-08%c %s: refused before open (%s)", "hijk"[i], cases[i].what, r);
+        else
+            CHECK(rc == 0, "QH-KMS-08%c %s: attached (%s)", "hijk"[i], cases[i].what, r);
+        kmsb_free(b);
+        if (cases[i].refuse) {
+            reset(&P_AMDGPU_APU);
+            rm_rf(p);
+            b = mkb();
+            CHECK(attach(b, "take-console", r, sizeof(r)) == 0, "QH-KMS-08%c take-console overrides (%s)", "hijk"[i], r);
+            kmsb_free(b);
+        }
+    }
+}
+
+/* item 6: a status change is published only with a coherent connector read */
+static void qh10_refresh_failure(void)
+{
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    char r[512];
+    attach(b, "", r, sizeof(r));
+    uint64_t g = F.last.generation; int ev = F.mon_events;
+    put("sys/class/drm/card7-DP-1/status", "disconnected\n");
+    D.conn[0].connected = false;
+    D.fail_conn_id = CONN_DP1; D.fail_conn_n = 1;           /* the re-read fails once */
+    kmsb_poll(b);
+    kmsb_monitor_info m; kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev && F.status_events == 0 && m.generation == g && m.connected && m.nmodes == 5 &&
+          strstr(st_line(b), "status=connected"), "QH-KMS-10b the re-read fails: nothing published (events %d, generation "
+          "%llu, status kept)", F.mon_events - ev, (unsigned long long)m.generation);
+    D.fail_props = 1;                                       /* the EDID read fails once */
+    kmsb_poll(b);
+    kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev && m.generation == g, "QH-KMS-10b the EDID read fails: nothing published");
+    kmsb_poll(b);
+    kmsb_monitor(b, &m);
+    CHECK(F.mon_events == ev + 1 && F.status_events == 1 && m.generation == g + 1 && !m.connected && m.nmodes == 0 &&
+          strstr(st_line(b), "status=disconnected"), "QH-KMS-10b retried: one coherent snapshot (connected 0, modes %u, "
+          "generation %llu)", m.nmodes, (unsigned long long)m.generation);
+    kmsb_free(b);
+}
+
+/* item 7 and the canonical spec of item 5 */
+static void qh11_bounds(void)
+{
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    char r[640];
+    char line[512] = "attach /dev/dri/card7:DP-1";
+    for (int i = 0; i < 15; i++) strcat(line, " copy");
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strncmp(r, "err too many arguments", 22) && D.opens == 0, "QH-KMS-11b 17 words: refused, no open (%.40s)", r);
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 a b c d e f g", r, sizeof(r));
+    CHECK(!strncmp(r, "err too many arguments", 22) && D.opens == 0, "QH-KMS-11b 9 words: refused (%.40s)", r);
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 follow no-follow", r, sizeof(r));
+    CHECK(!strncmp(r, "err usage", 9) && D.opens == 0, "QH-KMS-11c follow and no-follow together: refused");
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 copy copy", r, sizeof(r));
+    CHECK(!strncmp(r, "err usage", 9) && D.opens == 0, "QH-KMS-11c a repeated option: refused");
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 gen=5", r, sizeof(r));
+    CHECK(!strncmp(r, "err stale", 9) && D.opens == 0, "QH-KMS-11d attach gen=5 while at gen=0: %s", r);
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 gen=0", r, sizeof(r));
+    CHECK(!strncmp(r, "ok attached", 11), "QH-KMS-11d attach gen=0: %s", r);
+    kmsb_control(b, "detach gen=0", r, sizeof(r));
+    CHECK(!strncmp(r, "err stale", 9) && kmsb_kms(b), "QH-KMS-11d detach gen=0 while at gen=1: refused, still attached");
+    kmsb_control(b, "detach gen=x", r, sizeof(r));
+    CHECK(!strncmp(r, "err usage", 9) && kmsb_kms(b), "QH-KMS-11d detach gen=x: usage");
+    kmsb_control(b, "detach gen=1", r, sizeof(r));
+    CHECK(!strncmp(r, "ok detached", 11) && !kmsb_kms(b), "QH-KMS-11d detach gen=1: %s", r);
+    /* bounded replies: a reply buffer shorter than the text */
+    char small[32 + 16];
+    memset(small, 'Z', sizeof(small));
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 follow", small, 32);
+    bool intact = true;
+    for (int i = 32; i < (int)sizeof(small); i++) intact &= small[i] == 'Z';
+    CHECK(intact && strlen(small) == 31 && !strncmp(small, "ok attached card7:DP-1", 22), "QH-KMS-11e a 32-byte reply: "
+          "truncated in place (%zu bytes), nothing written past it", strlen(small));
+    char tiny[24 + 8]; memset(tiny, 'Z', sizeof(tiny));
+    int rc = kmsb_detach(b, tiny, 24);
+    intact = true;
+    for (int i = 24; i < (int)sizeof(tiny); i++) intact &= tiny[i] == 'Z';
+    CHECK(rc >= 0 && intact && strlen(tiny) == 23, "QH-KMS-11e detach into 24 bytes: bounded");
+    kmsb_free(b);
+    /* a card-only start-time spec reports the connector it drives */
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    kmsb_attach_opts o = { .legacy = true };
+    char m[256];
+    kmsb_attach(b, "/dev/dri/card7", &o, m, sizeof(m));
+    kmsb_status st; kmsb_get_status(b, &st);
+    CHECK(!strcmp(st.spec, "/dev/dri/card7:DP-1") && strstr(st_line(b), "ok attached /dev/dri/card7:DP-1 "),
+          "QH-KMS-11f a card-only --kms reports the canonical spec %s", st.spec);
+    kmsb_free(b);
+}
+
+static void qh12_records(void)
+{
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    char r[512];
+    kmsb_record rec = { .size = sizeof(rec) - 1 };
+    int rc = kmsb_import(b, &rec, r, sizeof(r));
+    CHECK(rc == -EINVAL && strstr(r, "refused") && !kmsb_kms(b), "QH-KMS-12b a record of another size: refused (%s)", r);
+    rec = (kmsb_record){ .size = sizeof(rec), .attached = true };
+    memset(rec.spec, 'A', sizeof(rec.spec));
+    rc = kmsb_import(b, &rec, r, sizeof(r));
+    CHECK(rc == -EINVAL && D.opens == 0 && ntrace == 0, "QH-KMS-12c an unterminated spec: refused untouched (%s)", r);
+    rec = (kmsb_record){ .size = sizeof(rec), .attached = false };
+    snprintf(rec.spec, sizeof(rec.spec), "/dev/dri/card7:DP-1");
+    rc = kmsb_import(b, &rec, r, sizeof(r));
+    CHECK(rc == -EINVAL && D.opens == 0, "QH-KMS-12d a detached record naming an output: refused (%s)", r);
+    CHECK(kmsb_import(b, NULL, r, sizeof(r)) == -EINVAL, "QH-KMS-12d no record: refused");
+    kmsb_free(b);
+}
+
+/* item 1: the card is the device; the saved policy replays strictly */
+static void qh14_card_identity(void)
+{
+    char r[512], m[512];
+    /* the path's device number is 226:1: its sysfs name is card1, which has no DP-1 */
+    reset(&P_AMDGPU_DGPU);
+    D.rdev_path = makedev(226, 1);
+    kmsb_t *b = mkb();
+    int rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "card1-DP-1") && D.opens == 0, "QH-KMS-14a /dev/dri/card7 that is 226:1: the checks are "
+          "card1's, refused before open (%s)", r);
+    kmsb_free(b);
+    /* a console on card1's fbdev while the path says card7: refused for the device's console */
+    reset(&P_AMDGPU_DGPU);
+    D.rdev_path = makedev(226, 1);
+    put("sys/class/drm/card1-DP-1/status", "connected\n");
+    put("sys/class/drm/card1/device/graphics/fb2", NULL);
+    D.con2fb[1] = 2;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "fb2 of card1") && D.opens == 0, "QH-KMS-14a the console of the device behind the path "
+          "refuses (%s)", r);
+    kmsb_free(b);
+    /* a render node */
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    kmsb_control(b, "attach /dev/dri/renderD128:DP-1", r, sizeof(r));
+    CHECK(!strncmp(r, "err", 3) && strstr(r, "not a primary card node") && D.opens == 0, "QH-KMS-14b a render node: %s", r);
+    kmsb_control(b, "attach /dev/dri/card9:DP-1", r, sizeof(r));
+    CHECK(!strncmp(r, "err", 3) && D.opens == 0, "QH-KMS-14b a path that does not exist: %s", r);
+    kmsb_free(b);
+    /* the opened file is another device (the path changed between the probe and open) */
+    reset(&P_AMDGPU_DGPU);
+    D.rdev_open = makedev(226, 1);
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "not the probed device") && D.opens == 1 && nothing_held() && tr_count("setmaster") == 0 &&
+          tr_count("setcrtc") == 0, "QH-KMS-14c the opened file is not the probed card: closed before SetMaster (%s)", r);
+    kmsb_free(b);
+    /* --kms-policy */
+    kmsb_attach_opts o = { .legacy = true };
+    CHECK(kmsb_policy_parse("strict,follow,take-console", &o) == 0 && !o.legacy && o.follow && o.take_console,
+          "QH-KMS-14d policy strict,follow,take-console");
+    const char *bad[] = { "follow", "strict,bogus", "strict,follow,no-follow", "strict,copy", "", "strict,,follow",
+                          "strict,strict" };
+    int nbad = 0;
+    for (int i = 0; i < 7; i++) { kmsb_attach_opts t = { .legacy = true }; nbad += kmsb_policy_parse(bad[i], &t) == -EINVAL && t.legacy; }
+    CHECK(nbad == 7, "QH-KMS-14d 7 bad policies refused, the options untouched (%d)", nbad);
+    /* a cold replay of a strict saved attachment: the runtime refusals hold; take-console comes from the saved policy */
+    reset(&P_AMDGPU_APU);
+    D.con2fb[1] = 1;                                        /* the console is on card7 */
+    b = mkb();
+    o = (kmsb_attach_opts){ .legacy = true };
+    kmsb_policy_parse("strict,no-follow", &o);
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &o, m, sizeof(m));
+    CHECK(rc == -EBUSY && strstr(m, "console") && D.opens == 0, "QH-KMS-14e strict cold replay on a console card: refused "
+          "before open (%s)", m);
+    o = (kmsb_attach_opts){ .legacy = true };
+    kmsb_policy_parse("strict,take-console", &o);
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &o, m, sizeof(m));
+    CHECK(rc == 0 && strstr(st_line(b), "take_console=1") && strstr(st_line(b), "legacy=0"),
+          "QH-KMS-14e strict,take-console replays: %s", m);
+    kmsb_free(b);
+    /* follow saved: refused before the plugin can take ui_info, retried after its setup */
+    reset(&P_AMDGPU_DGPU);
+    F.ui_ret = -ENOTSUP;
+    F.have_scan = false;
+    b = mkb();
+    o = (kmsb_attach_opts){ .legacy = true };
+    kmsb_policy_parse("strict,follow", &o);
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &o, m, sizeof(m));
+    kmsb_status st; kmsb_get_status(b, &st);
+    CHECK(rc == 0 && st.opts.follow && !st.size_owner, "QH-KMS-14f cold strict follow before the plugin: attached, size "
+          "free (%s)", m);
+    F.ui_ret = 0;
+    rc = kmsb_follow_retry(b, m, sizeof(m));
+    kmsb_get_status(b, &st);
+    CHECK(rc == 0 && st.size_owner && F.ui_calls == 2 && F.ui_mhz == 60000, "QH-KMS-14f retried after setup: the monitor "
+          "owns the size (%s)", m);
+    CHECK(kmsb_follow_retry(b, m, sizeof(m)) == 0 && F.ui_calls == 2, "QH-KMS-14f a further retry asks nothing");
+    kmsb_free(b);
+}
+
+/* item 2: the CRTC inventory and the exact route back */
+static void qh15_crtc_route(void)
+{
+    char r[512];
+    /* (a) another connector or its encoder cannot be read */
+    for (int i = 0; i < 2; i++) {
+        reset(&P_AMDGPU_DGPU);
+        if (i == 0) { D.fail_conn_id = CONN_DP2; D.fail_conn_n = -1; } else D.fail_enc_id = ENC_DP2;
+        kmsb_t *b = mkb();
+        int rc = attach(b, "", r, sizeof(r));
+        CHECK(rc < 0 && strstr(r, "cannot be read") && tr_count("setcrtc") == 0 && nothing_held() &&
+              D.dpms == DRM_MODE_DPMS_OFF, "QH-KMS-15a the %s of DP-2 cannot be read: refused, nothing changed (%s)",
+              i ? "encoder" : "connector", r);
+        kmsb_free(b);
+    }
+    /* (b) 33 more connectors: 32 clones of DP-2 on CRTC0, the 33rd lit on CRTC1 */
+    reset(&P_AMDGPU_DGPU);
+    for (int i = 3; i < 3 + 33; i++) {
+        D.conn[i] = (tconn_t){ 200u + (uint32_t)i, DRM_MODE_CONNECTOR_VIRTUAL, (uint32_t)i, 0, enc_of(i), true, 0, 0, 1, { { 0 } } };
+        D.conn[i].modes[0] = mode(128, 96, 60, DRM_MODE_TYPE_PREFERRED, 0);
+        D.enc_possible[i] = 0x3;
+        uint32_t c = i < 3 + 32 ? CRTC0 : CRTC1;
+        D.enc_crtc[i] = c;
+        D.crtc_conns[crtc_index(c)][D.crtc_nconns[crtc_index(c)]++] = D.conn[i].id;
+    }
+    D.nconn = 36;
+    D.crtc_fb[1] = CONSOLE_FB; D.crtc_valid[1] = true; D.crtc_mode[1] = D.conn[35].modes[0];
+    kmsb_t *b = mkb();
+    int rc = attach(b, "", r, sizeof(r));
+    CHECK(rc < 0 && strstr(r, "no free CRTC") && tr_count("setcrtc") == 0 && D.crtc_fb[1] == CONSOLE_FB,
+          "QH-KMS-15b 33 clones on CRTC0 and one connector on CRTC1: both occupied, refused (%.120s)", r);
+    kmsb_free(b);
+    /* (c) DP-1 is a clone of DP-2 on CRTC0: the free CRTC1 is used; detach puts both back on CRTC0 */
+    reset(&P_AMDGPU_DGPU);
+    D.enc_crtc[0] = CRTC0; D.crtc_conns[0][D.crtc_nconns[0]++] = CONN_DP1;
+    D.dpms = DRM_MODE_DPMS_STANDBY;
+    b = mkb();
+    rc = attach(b, "", r, sizeof(r));
+    CHECK(rc == 0 && crtc_has(1, CONN_DP1) && !crtc_has(0, CONN_DP1) && crtc_has(0, CONN_DP2) && D.dpms == DRM_MODE_DPMS_ON,
+          "QH-KMS-15c clone DP-1 of DP-2 on CRTC0: attached on CRTC1, DP-2 stays on CRTC0, DPMS on (%s)", r);
+    char m[512]; int mark = ntrace;
+    rc = kmsb_detach(b, m, sizeof(m));
+    int ioff = tr_first("setcrtc 52 fb 0", mark), ion = tr_first("setcrtc 51 fb 777", mark);
+    CHECK(rc == 0 && ioff >= 0 && ion > ioff && crtc_has(0, CONN_DP1) && crtc_has(0, CONN_DP2) && D.crtc_nconns[0] == 2 &&
+          D.crtc_fb[0] == CONSOLE_FB && D.crtc_mode[0].hdisplay == 128 && !D.crtc_valid[1] && D.crtc_nconns[1] == 0,
+          "QH-KMS-15c detach: CRTC1 off, then CRTC0 = console fb, 128x96, {DP-1, DP-2} again (%s)", m);
+    CHECK(D.dpms == DRM_MODE_DPMS_STANDBY && tr_first("dpms 1", mark) > ion, "QH-KMS-15d DPMS back to standby after the "
+          "route (%llu)", (unsigned long long)D.dpms);
+    kmsb_free(b);
+    /* (e) DP-1 alone on its own CRTC1 (lit by the console): taken and given back */
+    reset(&P_AMDGPU_DGPU);
+    D.enc_crtc[0] = CRTC1; D.crtc_conns[1][0] = CONN_DP1; D.crtc_nconns[1] = 1;
+    D.crtc_fb[1] = CONSOLE_FB; D.crtc_valid[1] = true; D.crtc_mode[1] = D.conn[0].modes[0];
+    b = mkb();
+    attach(b, "", r, sizeof(r));
+    CHECK(crtc_has(1, CONN_DP1) && D.crtc_fb[1] != CONSOLE_FB, "QH-KMS-15e DP-1 on its own CRTC1: taken (%s)", r);
+    kmsb_detach(b, m, sizeof(m));
+    CHECK(crtc_has(1, CONN_DP1) && D.crtc_fb[1] == CONSOLE_FB && D.crtc_mode[1].hdisplay == 96 && crtc_has(0, CONN_DP2),
+          "QH-KMS-15e detach: CRTC1 = console fb with DP-1 again");
+    kmsb_free(b);
+    /* (f) an encoder mask bit past the CRTC count is not an index */
+    reset(&P_AMDGPU_DGPU);
+    D.enc_possible[0] = 0x80000002u;
+    b = mkb();
+    CHECK(attach(b, "", r, sizeof(r)) == 0 && crtc_has(1, CONN_DP1), "QH-KMS-15f possible_crtcs 0x80000002: CRTC1 (%s)", r);
+    kmsb_free(b);
+}
+
 int main(int argc, char **argv)
 {
     D.memfd = memfd_create("kms-attach-test", MFD_CLOEXEC);
@@ -846,6 +1348,8 @@ int main(int argc, char **argv)
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh08(); qh09(); qh10(); qh11(); qh12(); qh13();
+    qh01_setup_failures(); qh03_degraded(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure();
+    qh11_bounds(); qh12_records(); qh14_card_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

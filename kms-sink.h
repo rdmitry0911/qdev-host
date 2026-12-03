@@ -38,7 +38,12 @@ const char *kms_connector_status(kms_t *k);
  * free_crtc never takes a CRTC that lights another connector (its current CRTC if free, else the first free possible
  * one).  On failure NULL, err the reason, *code -errno; master acquired here is dropped and the fd closed.
  * kms_open(spec, verbose) is kms_open_ex with both off (the start-time --kms behaviour). */
-typedef struct { bool verbose, require_connected, free_crtc; } kms_open_opts;
+typedef struct {
+    bool verbose, require_connected, free_crtc;
+    /* check_rdev: the opened file must be the character device rdev (the card the caller probed in sysfs; fstat after
+     * open), else it is closed again (-ENODEV); card_name: the probed card name ("card1"), NULL = the path's basename */
+    bool check_rdev; uint64_t rdev; const char *card_name;
+} kms_open_opts;
 kms_t *kms_open_ex(const char *spec, const kms_open_opts *o, char *err, size_t errlen, int *code);
 typedef struct {
     bool mode_set, enabled, zero_copy, exact;
@@ -47,12 +52,19 @@ typedef struct {
     int zc_errno; char zc_step[24];   /* the last zero-copy refusal: step ("addfb2", "prime-import", ...) and errno */
     uint32_t flips_in_flight;         /* a flip pending plus completions still owed for abandoned ones */
     uint32_t crtc_id;
+    int setup_errno; char setup_step[16];   /* the last scan-out setup that failed ("create dumb", "setcrtc", ...), 0: none */
 } kms_state;
 void kms_get_state(kms_t *k, kms_state *st);
 /* the connector as last read: modes (DRM order), physical size; kms_refresh_connector re-reads them and the EDID */
 struct _drmModeModeInfo;
 int  kms_modes(kms_t *k, const struct _drmModeModeInfo **modes);
 void kms_mm(kms_t *k, uint16_t *w, uint16_t *h);
+/* all or nothing: one GetConnector and one EDID read; false (nothing changed) when either cannot be read */
 bool kms_refresh_connector(kms_t *k);
+/* kms_close with its restoration outcome: 0 or the errno of the step that the kernel refused.  The fd is closed and
+ * master dropped in every case; a nonzero field is a degraded restoration (the monitor may not show what it showed). */
+typedef struct { int cursor_err, crtc_err, dpms_err; } kms_close_report;
+void kms_close_ex(kms_t *k, kms_close_report *rep);
 const char *kms_card_name(kms_t *k);
+bool kms_connected(kms_t *k);          /* the connection of the last read (open or kms_refresh_connector) */
 #endif

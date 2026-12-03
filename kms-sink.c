@@ -375,6 +375,9 @@ bool kms_refresh_connector(kms_t *k)
 int kms_modes(kms_t *k, const struct _drmModeModeInfo **modes) { *modes = k->modes; return k->nmodes; }
 void kms_mm(kms_t *k, uint16_t *w, uint16_t *h) { *w = k->mm_w; *h = k->mm_h; }
 const char *kms_card_name(kms_t *k) { return k->card; }
+/* RED r3: the interface only (the behaviour is in the GREEN commit) */
+bool kms_connected(kms_t *k) { return k->connected; }
+void kms_close_ex(kms_t *k, kms_close_report *rep) { if (rep) memset(rep, 0, sizeof(*rep)); kms_close(k); }
 void kms_get_state(kms_t *k, kms_state *st)
 {
     memset(st, 0, sizeof(*st));
