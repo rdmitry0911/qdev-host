@@ -68,7 +68,9 @@ static struct {
     void               *priv;            /* the active core's device */
     char                envelope[64];    /* frozen at setup */
     bool                quiesced;        /* between the host's quiesce() and resume() */
-    const qdp_dma_region **regions;      /* the host's registered regions, in order (host-owned) */
+    qdp_dma_region     *regions;         /* COPIES of the host's registered regions, in order: qdp.h promises the fd
+                                          * and vaddr until the region's dma_unregister, not the struct the host
+                                          * passed (a host may pass a temporary) */
     size_t              nregions, cap;
     uint64_t            loads, reloads, resident;
     bool                registry_lost;   /* a region could not be recorded: no later core would see it */
@@ -112,7 +114,7 @@ static bool svc_quiesced(void)
 static void svc_region_foreach(void (*fn)(void *opaque, const qdp_dma_region *region), void *opaque)
 {
     for (size_t i = 0; i < sh.nregions; i++) {
-        fn(opaque, sh.regions[i]);
+        fn(opaque, &sh.regions[i]);
     }
 }
 
@@ -651,7 +653,7 @@ static void shim_dma_register(void *priv, const qdp_dma_region *region)
 {
     if (sh.nregions == sh.cap) {
         size_t cap = sh.cap ? sh.cap * 2 : 16;
-        const qdp_dma_region **n = realloc(sh.regions, cap * sizeof(*n));
+        qdp_dma_region *n = realloc(sh.regions, cap * sizeof(*n));
 
         if (!n) {
             sh.registry_lost = true;     /* core reloads are refused from now on: a successor would miss it */
@@ -663,11 +665,18 @@ static void shim_dma_register(void *priv, const qdp_dma_region *region)
         }
     }
     if (sh.nregions < sh.cap) {
-        sh.regions[sh.nregions++] = region;
+        sh.regions[sh.nregions++] = *region;
     }
     if (sh.active) {
         sh.active->ops->dma_register(sh.priv, region);
     }
+}
+
+/* the registry entry of this region: the same guest range and backing (a host may pass another struct) */
+static bool shim_region_same(const qdp_dma_region *a, const qdp_dma_region *b)
+{
+    return a->iova == b->iova && a->len == b->len && a->fd == b->fd && a->fd_offset == b->fd_offset &&
+           a->vaddr == b->vaddr;
 }
 
 static void shim_dma_unregister(void *priv, const qdp_dma_region *region)
@@ -676,7 +685,7 @@ static void shim_dma_unregister(void *priv, const qdp_dma_region *region)
         sh.active->ops->dma_unregister(sh.priv, region);
     }
     for (size_t i = 0; i < sh.nregions; i++) {
-        if (sh.regions[i] == region) {
+        if (shim_region_same(&sh.regions[i], region)) {
             memmove(&sh.regions[i], &sh.regions[i + 1], (sh.nregions - i - 1) * sizeof(sh.regions[0]));
             sh.nregions--;
             break;
