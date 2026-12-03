@@ -1438,10 +1438,13 @@ static void test_control_noquiesce_and_alloc(void)
  * its reply (the reply is lost; the command took effect), once each. */
 #define QMP_DROP_STOP 1
 #define QMP_DROP_CONT 2
+#define QMP_STOP_IO_ERROR 4
+#define QMP_STOP_IO_ERROR_REPLY 8
 static struct {
     int lfd;
     pthread_t thread;
-    volatile int stopped, stops, conts, drop, accepts;
+    _Atomic int stopped, stops, conts, drop, accepts;
+    _Atomic bool pretty, io_error, invalid_status;
 } qmp;
 
 static void *qmp_thread(void *arg)
@@ -1471,19 +1474,35 @@ static void *qmp_thread(void *arg)
             line[n] = '\0';
             n = 0;
             if (strstr(line, "query-status")) {
-                ctl_send(fd, qmp.stopped ? "{\"return\": {\"running\": false, \"status\": \"paused\"}}\n"
-                                         : "{\"return\": {\"running\": true, \"status\": \"running\"}}\n");
+                const char *running = qmp.invalid_status ? "\"true\"" : qmp.stopped ? "false" : "true";
+                const char *status = qmp.io_error ? "io-error" : qmp.stopped ? "paused" : "running";
+                char reply[160];
+
+                snprintf(reply, sizeof(reply), qmp.pretty ?
+                         "{\n    \"return\": {\n        \"running\": %s,\n        \"status\": \"%s\"\n    }\n}\n" :
+                         "{\"return\": {\"running\": %s, \"status\": \"%s\"}}\n", running, status);
+                ctl_send(fd, reply);
                 continue;
             }
             if (strstr(line, "\"stop\"")) {
                 qmp.stopped = 1;
                 qmp.stops++;
+                if (qmp.drop & QMP_STOP_IO_ERROR) {
+                    qmp.drop &= ~QMP_STOP_IO_ERROR;
+                    qmp.io_error = true;
+                    break;
+                }
+                if (qmp.drop & QMP_STOP_IO_ERROR_REPLY) {
+                    qmp.drop &= ~QMP_STOP_IO_ERROR_REPLY;
+                    qmp.io_error = true;
+                }
                 if (qmp.drop & QMP_DROP_STOP) {
                     qmp.drop &= ~QMP_DROP_STOP;
                     break;                     /* applied, reply lost */
                 }
             } else if (strstr(line, "\"cont\"")) {
                 qmp.stopped = 0;
+                qmp.io_error = false;
                 qmp.conts++;
                 if (qmp.drop & QMP_DROP_CONT) {
                     qmp.drop &= ~QMP_DROP_CONT;
@@ -1669,6 +1688,54 @@ static void test_control_qmp_outcomes(void)
                   "(%s | %s)", l1, line);
         }
         close(c1);
+
+        /* QEMU supports pretty JSON on its regular Unix QMP endpoint. */
+        qmp.stops = qmp.conts = 0;
+        qmp.pretty = true;
+        ctl(&h, "core --vm-stopped flags");
+        check(!strcmp(reply, "ok flags=6") && qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+              "S5b.10 multiline query-status still brackets the attached command (stops %d conts %d): %s",
+              qmp.stops, qmp.conts, reply);
+        qmp.pretty = false;
+
+        /* A separate QEMU stop reason can take effect while the monitor connection is being lost. */
+        sl = slot_of(bar0(0));
+        ctl0 = sl ? sl->control : 0;
+        qmp.stops = qmp.conts = 0;
+        qmp.drop = QMP_STOP_IO_ERROR;
+        ctl(&h, "core --vm-stopped flags");
+        check(sl && starts(reply, "err ") && strstr(reply, "io-error") && qmp.stops == 1 &&
+              qmp.conts == 0 && qmp.stopped && qmp.io_error && sl->control == ctl0,
+              "S5b.11 a different stop reason survives a lost stop reply (stops %d conts %d): %s",
+              qmp.stops, qmp.conts, reply);
+
+        /* Drive the initial and acknowledged cases independently of the lost-reply result. */
+        qmp.stopped = qmp.io_error = true;
+        qmp.stops = qmp.conts = 0;
+        ctl0 = sl ? sl->control : 0;
+        ctl(&h, "core --vm-stopped flags");
+        check(sl && starts(reply, "err ") && strstr(reply, "io-error") && qmp.stops == 0 &&
+              qmp.conts == 0 && qmp.io_error && sl->control == ctl0,
+              "S5b.12 an existing external stop refuses without dispatch: %s", reply);
+
+        qmp.stopped = qmp.io_error = false;
+        qmp.stops = qmp.conts = 0;
+        qmp.drop = QMP_STOP_IO_ERROR_REPLY;
+        ctl0 = sl ? sl->control : 0;
+        ctl(&h, "core --vm-stopped flags");
+        check(sl && starts(reply, "err ") && strstr(reply, "io-error") && qmp.stops == 1 &&
+              qmp.conts == 0 && qmp.io_error && sl->control == ctl0,
+              "S5b.13 a stop reply alone does not establish pause ownership: %s", reply);
+
+        qmp.stopped = qmp.io_error = false;
+        qmp.stops = qmp.conts = 0;
+        qmp.invalid_status = true;
+        ctl0 = sl ? sl->control : 0;
+        ctl(&h, "core --vm-stopped flags");
+        check(sl && starts(reply, "err ") && strstr(reply, "StatusInfo") && qmp.stops == 0 &&
+              qmp.conts == 0 && sl->control == ctl0,
+              "S5b.14 invalid typed query-status refuses without dispatch: %s", reply);
+        qmp.invalid_status = false;
         client_close();
         usleep(200 * 1000);
         host_stop(&h);

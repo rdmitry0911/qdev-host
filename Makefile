@@ -23,6 +23,8 @@ GLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags gio-unix-2.0 glib-2.0)
 GLIB_LIBS   := $(shell $(PKG_CONFIG) --libs gio-unix-2.0 glib-2.0)
 DRM_CFLAGS  := $(shell $(PKG_CONFIG) --cflags libdrm)
 DRM_LIBS    := $(shell $(PKG_CONFIG) --libs libdrm)
+JSON_CFLAGS := $(shell $(PKG_CONFIG) --cflags json-c)
+JSON_LIBS   := $(shell $(PKG_CONFIG) --libs json-c)
 CFLAGS ?= -O2 -g -Wall -Wno-unused-parameter
 PLUGINS := plugins/tb-vga/tb-vga.so plugins/test-v2/test-v2.so plugins/test-v2/test-v2-reload.so
 
@@ -101,7 +103,7 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
 qdev-host: qdev-host.c kms-sink.c kms-sink.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
-	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c kms-sink.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
+	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) $(JSON_CFLAGS) -o $@ qdev-host.c kms-sink.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) $(JSON_LIBS) -ldl -lpthread
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
