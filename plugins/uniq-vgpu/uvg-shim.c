@@ -404,7 +404,8 @@ static void shim_note_record(const uvg_record *rec)
 /* The orchestrator (FIX_CANDIDATE 2.5).  Runs inside the host's quiesce, with the guest's vCPUs stopped. */
 static int shim_core_reload(const char *spec, uint32_t flags)
 {
-    char path[PATH_MAX], why[768] = "", why2[768] = "", hint[1024] = "";
+    /* A qmu= hint holds the full admitted PATH_MAX path and its prefix. */
+    char path[PATH_MAX], why[768] = "", why2[768] = "", hint[PATH_MAX + sizeof("qmu=")] = "";
     const char *comma = strchr(spec, ',');
     /* probe() is synchronous: the caller's spec remains live throughout it. */
     const char *opts = comma ? comma + 1 : "";
