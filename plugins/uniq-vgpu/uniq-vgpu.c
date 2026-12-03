@@ -4721,7 +4721,9 @@ static bool pvg_core_knows(uint32_t tag)
 /* TEST ONLY (the -extra test build): one-shot fault points of the outgoing half (W6 rework).  With UVG_TEST_FAULT_DIR
  * set, a file named after the point makes the next pass through it fail, and is removed: record_write (the record writer
  * fails once), record_write_all (every record write of that export fails), short_config (CONFIG lacks its last v1 field),
- * dup_tag (CURSOR is written twice), no_counters (COUNTERS is not written). */
+ * dup_tag (CURSOR is written twice), no_counters (COUNTERS is not written), bad_front (SCANOUT names front slot ==
+ * nslots), bad_irq_index (IRQ names trigger index 99), bad_ui (DISPLAY: an accepted ui_info of 0x0), rel_lib
+ * (QMU_INSTANCE names a relative library path). */
 static bool pvg_test_fault(const char *point)
 {
     const char *dir = getenv("UVG_TEST_FAULT_DIR");
@@ -4892,7 +4894,7 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
         uvg_w_tag(w, UVGT_QMU_STATE | UVG_MU, blob, (uint32_t)blob_len);
     }
     uvg_w_begin(w, UVGT_QMU_INSTANCE | UVG_MU);
-    uvg_p_str(w, s->qmu_path);
+    uvg_p_str(w, PVG_TEST_FAULT("rel_lib") ? "libmlapi.so" : s->qmu_path);
     uvg_w_end(w);
     uvg_w_begin(w, UVGT_SCANOUT | UVG_MU);
     uvg_p_u64(w, 0);                                         /* fds[0]: the memfd */
@@ -4902,13 +4904,13 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_p_u64(w, s->scan.width);
     uvg_p_u64(w, s->scan.height);
     uvg_p_u64(w, s->scan.stride);
-    uvg_p_u64(w, (uint64_t)(int64_t)s->scan.front);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_front") ? (uint64_t)s->scan.nslots : (uint64_t)(int64_t)s->scan.front);
     uvg_p_u64(w, (uint64_t)(int64_t)s->scan.held);
     uvg_w_end(w);
     uvg_w_begin(w, UVGT_IRQ | UVG_MU);
     uvg_p_u64(w, (uint64_t)gate);
     uvg_p_u64(w, pending);
-    uvg_p_u64(w, (uint64_t)(int64_t)line.index);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_irq_index") ? 99u : (uint64_t)(int64_t)line.index);
     uvg_p_u64(w, line.intx.masked);
     uvg_p_u64(w, line.intx.asserted);
     uvg_p_u64(w, line.intx.raise_seq);
@@ -4949,8 +4951,10 @@ static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void 
     uvg_p_u64(w, s->rendering_frame_height);
     uvg_p_u64(w, s->fb_iosurface_pixel_format);
     uvg_p_u64(w, s->fb_protection_requirements);
-    uvg_p_u64(w, s->ui_info_accepted);
-    uvg_p_u64(w, s->ui_info_last.width);
+    bool bad_ui = PVG_TEST_FAULT("bad_ui");
+
+    uvg_p_u64(w, bad_ui ? 1 : s->ui_info_accepted);
+    uvg_p_u64(w, bad_ui ? 0 : s->ui_info_last.width);
     uvg_p_u64(w, s->ui_info_last.height);
     uvg_p_u64(w, s->ui_info_last.width_mm);
     uvg_p_u64(w, s->ui_info_last.height_mm);

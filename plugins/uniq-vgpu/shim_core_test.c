@@ -288,6 +288,72 @@ static uint64_t kv_u64(const char *line, const char *key)
     return UINT64_MAX;
 }
 
+/* needle appears in the host log after the first line containing marker */
+static bool log_after(Host *h, const char *marker, const char *needle)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[4096];
+    bool seen = false, found = false;
+
+    if (!f) {
+        return false;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        if (!seen) {
+            seen = strstr(line, marker) != NULL;
+        } else if (strstr(line, needle)) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* a mapping of the process whose path is exactly `path` (no suffix) */
+static bool maps_path_exact(pid_t pid, const char *path)
+{
+    char mp[64], line[4096];
+    FILE *f;
+    bool hit = false;
+    size_t pl = strlen(path);
+
+    snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)pid);
+    f = fopen(mp, "r");
+    if (!f) {
+        return false;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strchr(line, '/');
+        size_t l;
+
+        if (!p) {
+            continue;
+        }
+        l = strcspn(p, "\n");
+        if (l == pl && !strncmp(p, path, pl)) {
+            hit = true;
+        }
+    }
+    fclose(f);
+    return hit;
+}
+
+/* wait up to ms for the host process to end; its wait status, or -1 if it is still running */
+static int host_wait_exit(Host *h, int ms)
+{
+    int status;
+
+    for (int i = 0; i < ms / 50; i++) {
+        if (waitpid(h->pid, &status, WNOHANG) == h->pid) {
+            h->pid = 0;
+            return status;
+        }
+        usleep(50 * 1000);
+    }
+    return -1;
+}
+
 /* a one-shot fault for the next pass through POINT (UVG_TEST_FAULT_DIR = rundir/faults) */
 static void arm_fault(const char *point)
 {
@@ -905,6 +971,41 @@ static void test_loader_isolation(void)
     host_stop(&y);
 }
 
+/* T-HA-ABI: the admission is bound to the bytes loaded.  The boot core too is loaded from a private image of one read
+ * of the donor (never from the donor path); a donor replaced between loads is judged on the bytes then read. */
+static void test_loader_snapshot(void)
+{
+    Host h = { 0 };
+    char args[600], dir[160], donor[256], tmp[300];
+
+    printf("== S2c T-HA-ABI: admission bound to the loaded bytes; the boot core from a private image\n");
+    snprintf(dir, sizeof(dir), "%s/snap", rundir);
+    mkdir(dir, 0700);
+    snprintf(donor, sizeof(donor), "%s/core.so", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.next.so", dir);
+    copy_file(stub("B"), donor);
+    snprintf(args, sizeof(args), "core=%s", donor);
+    host_start(&h, "snap", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S2c.0 qdev-host up");
+        return;
+    }
+    check(!maps_path_exact(h.pid, donor) && maps_with(h.pid, "core.so.uvgc") >= 1,
+          "S2c.1 the boot core is mapped from a private image of the donor, never from the donor path");
+    check(count_dir(dir) == 1, "S2c.2 no image left beside the donor after boot (%d entries)", count_dir(dir));
+    copy_file(stub("nodelete"), tmp);
+    rename(tmp, donor);                         /* the donor replaced as a package publication would */
+    ctl(&h, "reload core:%s", donor);
+    check(starts(reply, "err reload") && strstr(reply, "NODELETE") && starts(ctl(&h, "core ident"), "ok id=B"),
+          "S2c.3 a donor replaced by a NODELETE build is refused on the bytes read; B serves: %.160s", reply);
+    copy_file(stub("A"), tmp);
+    rename(tmp, donor);
+    check(starts(ctl(&h, "reload core:%s", donor), "ok reloaded") && starts(ctl(&h, "core ident"), "ok id=A"),
+          "S2c.4 the donor replaced by A: the loaded core is A: %.120s", reply);
+    check(count_dir(dir) == 1 && host_alive(&h), "S2c.5 no image left, qdev-host alive");
+    host_stop(&h);
+}
+
 static void test_schema_and_rollback(void)
 {
     Host h = { 0 };
@@ -1027,6 +1128,25 @@ static void test_schema_and_rollback(void)
           "S3.20 LOST + a refusing successor: an error naming the loss: %.240s", reply);
     check(old && slot_of(bar0(0)) == old && old->create == 2 && !log_has(&h, "ROLLBACK OK"),
           "S3.21 the exporter was re-created from its LOST record and serves; the log never says ROLLBACK OK");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (h) a consented --reset whose successor refuses: the rollback re-creates the exporter from its reset record,
+     * which carries no state: a fresh start, never 'ROLLBACK OK' */
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "resetrb", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.27 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --reset --allow-guest-gpu-loss --vm-paused", stub("failcreate"));
+    check(starts(reply, "err reload") && !strstr(reply, "ROLLBACK OK") && strstr(reply, "fresh Session"),
+          "S3.27 reset + a refusing successor: an error naming the fresh start, never ROLLBACK OK: %.260s", reply);
+    check(old && slot_of(bar0(0)) == old && old->create == 2 && !log_has(&h, "ROLLBACK OK"),
+          "S3.28 A was re-created from its reset record and serves; the log never says ROLLBACK OK");
     client_close();
     usleep(200 * 1000);
     host_stop(&h);
@@ -1497,7 +1617,7 @@ static void test_real_core_faults(void)
 {
     Host h = { 0 };
     char args[1200], faults[160], info0[2048];
-    uint64_t hs0, res0;
+    uint64_t hs0;
 
     printf("== S6b T-HA-RB / T-HA-OUT: terminal outcomes of the production core's export\n");
     snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
@@ -1537,17 +1657,27 @@ static void test_real_core_faults(void)
           bar0(0) == 0xD0B1E000u, "S6b.5 the successor serves a fresh Session (handshake +1) on the same scanout: %.200s",
           reply);
 
-    /* (c) the callback producers do not quiesce: LOST; the core's own workers joined; the exporter stays mapped */
-    res0 = (uint64_t)log_count(&h, "retired with residue");
-    arm_fault("quiesce_producers");
+    /* (c) a consented --reset whose successor cannot open its Session: the rollback starts the exporter fresh from
+     * its reset record (handshake +1): reported as a fresh start, never ROLLBACK OK */
+    hs0 = kv_u64(ctl(&h, "core info"), "handshake_gen");
+    arm_fault("create_session");
+    ctl(&h, "reload core:%s --reset --allow-guest-gpu-loss --vm-paused", real_core);
+    check(fault_consumed("create_session") && starts(reply, "err reload") && !strstr(reply, "ROLLBACK OK") &&
+          strstr(reply, "fresh Session"), "S6b.6 reset + successor Session refused: a fresh start, not restored: %.260s",
+          reply);
+    check(kv_u64(ctl(&h, "core info"), "handshake_gen") == hs0 + 1 && bar0(0) == 0xD0B1E000u,
+          "S6b.7 the exporter serves again with a fresh Session (handshake +1): %.160s", reply);
+    /* (c2) the successor cannot re-install the accepted ui_info mode list: a refusal, not a silent success; the
+     * rollback resumes the saved state and re-installs it */
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok "), "S6b.8 ui_info accepted: %s", reply);
+    hs0 = kv_u64(ctl(&h, "core info"), "handshake_gen");
+    arm_fault("mode_list");
     ctl(&h, "reload core:%s --vm-paused", real_core);
-    check(fault_consumed("quiesce_producers") && starts(reply, "err reload") && strstr(reply, "guest GPU state lost"),
-          "S6b.6 the producers did not quiesce: an error naming the loss: %.240s", reply);
-    check(threads_named(h.pid, "agfx-render") == 2 && threads_named(h.pid, "agfx-present") == 1 &&
-          threads_named(h.pid, "agfx-main") == 1, "S6b.7 one set of device threads: the exporter's workers were joined");
-    check((uint64_t)log_count(&h, "retired with residue") == res0 + 1 && bar0(0) == 0xD0B1E000u,
-          "S6b.8 the exporter whose producers did not quiesce was retired with residue (stays mapped); the successor "
-          "serves");
+    check(fault_consumed("mode_list") && starts(reply, "err reload") && strstr(reply, "mode list") &&
+          strstr(reply, "ROLLBACK OK"), "S6b.8b the successor's mode-list re-install failed: refused, rollback restored "
+          "the state: %.260s", reply);
+    check(kv_u64(ctl(&h, "core info"), "handshake_gen") == hs0 && strstr(reply, " ui=1280x800 ") && bar0(0) == 0xD0B1E000u,
+          "S6b.8c the old core serves with its state and display (no handshake bump): %.200s", reply);
 
     /* (d) the outgoing core's record writer fails once (the -extra test core): LOST with a minimal record */
     check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"), "S6b.9 N -> N': %s",
@@ -1573,7 +1703,8 @@ static void test_record_qualification(void)
 {
     const char *cases[][2] = {
         { "short_config", "CONFIG" }, { "dup_tag", "more than once" }, { "no_counters", "COUNTERS" },
-        { "record_write_all", "device is down" },
+        { "record_write_all", "device is down" }, { "bad_front", "scanout" }, { "bad_irq_index", "IRQ" },
+        { "bad_ui", "ui_info" }, { "rel_lib", "QMU_INSTANCE" },
     };
 
     printf("== S6c T-HA-SCHEMA: required tags and fields of the production record\n");
@@ -1599,10 +1730,89 @@ static void test_record_qualification(void)
               "S6c.%zua %s: refused by the successor and by the rollback, the device is down: %.300s", i + 1,
               cases[i][0], reply);
         check(bar0(0) == 0xffffffffu && host_alive(&h), "S6c.%zub BAR0 all-ones, qdev-host alive", i + 1);
+        check(!log_after(&h, "double: libmlapi built", "creating the device from a"),
+              "S6c.%zuc refused before any creation began (no device state, nothing of the record used)", i + 1);
         client_close();
         usleep(200 * 1000);
         host_stop(&h);
     }
+}
+
+/* T-HA-RB: a Session whose callback producers did not reach their terminal barrier is never destroyed and its backing
+ * never transferred (QMetal ec9e59932: a non-OK quiesce never authorizes qmu_destroy; rethrow propagates the exact
+ * stored exception). */
+static void test_producer_ownership(void)
+{
+    char faults[160], args[1200];
+    Host h = { 0 };
+    int st;
+
+    printf("== S6d T-HA-RB: producer ownership before Session teardown\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+
+    /* (a) export: QMU_ERROR without an exception */
+    host_env[0] = faults;
+    host_start(&h, "stuck1", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("quiesce_producers");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("quiesce_producers") && starts(reply, "err reload") && strstr(reply, "device is down"),
+          "S6d.1 export with producers not quiesced: the device goes down explicitly: %.260s", reply);
+    check(!log_after(&h, "FAULT quiesce_producers", "session destroyed") &&
+          !log_after(&h, "FAULT quiesce_producers", "device exported"),
+          "S6d.2 the Session was not destroyed and nothing was exported (backing kept by the producers' owner)");
+    check(log_has(&h, "retired with residue") && bar0(0) == 0xffffffffu && host_alive(&h),
+          "S6d.3 the core stays mapped with its state; BAR0 all-ones; qdev-host alive");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (b) export: QMU_ERROR with a stored exception: it propagates unchanged, nothing is torn down */
+    host_env[0] = faults;
+    host_start(&h, "stuck2", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.4 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("quiesce_throw");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    st = host_wait_exit(&h, 5000);
+    check(fault_consumed("quiesce_throw") && st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT &&
+          log_has(&h, "instance of 'OriginalEscape'"),
+          "S6d.4 the stored exception propagated unchanged (terminate: OriginalEscape; status 0x%x)", st);
+    check(!log_after(&h, "FAULT quiesce_throw", "session destroyed") &&
+          !log_after(&h, "FAULT quiesce_throw", "device exported"),
+          "S6d.5 no teardown or export after the escaping quiesce");
+    client_close();
+    host_stop(&h);
+
+    /* (c) failed create: the successor's own producers do not quiesce after its resume was refused: no teardown, no
+     * rollback onto backing those producers may still reach; the device goes down, the record's backing stays */
+    host_env[0] = faults;
+    host_start(&h, "stuck3", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "S6d.6 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    arm_fault("will_resume_stuck");
+    ctl(&h, "reload core:%s --vm-paused", real_core);
+    check(fault_consumed("will_resume_stuck") && starts(reply, "err reload") && strstr(reply, "device is down") &&
+          !strstr(reply, "ROLLBACK"), "S6d.6 failed create with stuck producers: down, no rollback: %.260s", reply);
+    check(!log_after(&h, "FAULT will_resume_stuck", "session destroyed") && bar0(0) == 0xffffffffu && host_alive(&h),
+          "S6d.7 the failed creation's Session was not destroyed; BAR0 all-ones; qdev-host alive");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
 }
 
 int main(int argc, char **argv)
@@ -1645,6 +1855,7 @@ int main(int argc, char **argv)
     test_boot_route_dma_quiesce();
     test_abi_refusals();
     test_loader_isolation();
+    test_loader_snapshot();
     test_schema_and_rollback();
     test_residue();
     test_control();
@@ -1653,6 +1864,7 @@ int main(int argc, char **argv)
         test_real_core_outgoing();
         test_real_core_faults();
         test_record_qualification();
+        test_producer_ownership();
     } else {
         printf("SKIP S6 T-HA-OUT (no production core given)\n");
     }
