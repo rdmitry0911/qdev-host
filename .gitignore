@@ -23,3 +23,6 @@ build/
 tools/vfu-test-client
 tools/display1-uiinfo-test
 tools/kms-cursor-test
+plugins/uniq-vgpu/shim_core_test
+plugins/uniq-vgpu/test-stubs/
+plugins/uniq-vgpu/test-mlapi/

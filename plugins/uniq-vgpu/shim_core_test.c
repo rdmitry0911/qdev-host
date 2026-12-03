@@ -1,0 +1,985 @@
+/*
+ * shim_core_test.c - tier-1 native tests of the uniq-vgpu shim / reloadable core split (UD-1 H-A, W6a;
+ * apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md section 4).  No GPU, no VM, no QMetal.
+ *
+ * Production code under test: the qdev-host binary (control socket, qdp v5 control + the "core" verb, reload, quiesce
+ * bracket, DMA table), the shim uniq-vgpu.so (ops table, trampolines, core loader, orchestrator with rollback, region
+ * registry, control dispatch) and, in T-HA-OUT, the production core uniq-vgpu-core.so.  Doubles (boundary, never E2E
+ * evidence): the vfio-user client (this program, vfu_mini_client.h), the stub cores (stub_core.c variants) and, for
+ * T-HA-OUT, a libmlapi double (mlapi_double.c, found first through LD_LIBRARY_PATH).
+ *
+ * Oracle: the contracts of FIX_CANDIDATE sections 2.2-2.6 and 4 (T-HA-ABI, -SCHEMA, -ROUTE, -DMA, -QUIESCE, -RB,
+ * -RESIDUE, -CTL, -OUT), qdp.h v4/v5 and the UVGH container (uvg-record.h); no expectation comes from the shim.
+ *
+ * Usage: shim_core_test QDEV_HOST SHIM.so STUBDIR [REAL_CORE.so REAL_CORE_EXTRA.so MLAPI_DOUBLE_DIR]
+ * STUBDIR holds stub_<variant>.so (see the Makefile).  Exit 0 only when every check passed.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#define _GNU_SOURCE
+#include "qdp.h"
+#include "uvg-record.h"
+#include "stub_core_shm.h"
+#include "vfu_mini_client.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+
+static int failures, checks;
+static void check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void check(bool ok, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    printf("%s ", ok ? "PASS" : "FAIL");
+    vprintf(fmt, ap);
+    putchar('\n');
+    fflush(stdout);
+    va_end(ap);
+    checks++;
+    failures += !ok;
+}
+
+static double now_s(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static const char *qdev_host, *shim, *stubdir, *real_core, *real_core_extra, *mlapi_dir;
+static char rundir[64];
+static stub_shm *shm;
+
+static char *stub(const char *variant)
+{
+    static char paths[16][512];
+    static int n;
+    char *p = paths[n++ % 16];
+
+    snprintf(p, 512, "%s/stub_%s.so", stubdir, variant);
+    return p;
+}
+
+/* ------------------------------------------------------------------------------------------------ host */
+typedef struct Host {
+    pid_t pid;
+    char sock[96], ctl[96], log[160];
+} Host;
+
+static void host_start(Host *h, const char *name, const char *plugin_args, const char *ld_path)
+{
+    snprintf(h->sock, sizeof(h->sock), "%s/%s.vfu", rundir, name);
+    snprintf(h->ctl, sizeof(h->ctl), "%s/%s.ctl", rundir, name);
+    snprintf(h->log, sizeof(h->log), "%s/%s.log", rundir, name);
+    unlink(h->sock);
+    unlink(h->ctl);
+    h->pid = fork();
+    if (h->pid == 0) {
+        int fd = open(h->log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        char shmpath[128];
+
+        dup2(fd, 1);
+        dup2(fd, 2);
+        snprintf(shmpath, sizeof(shmpath), "%s/stub.shm", rundir);
+        setenv("UVG_STUB_SHM", shmpath, 1);
+        if (ld_path) {
+            setenv("LD_LIBRARY_PATH", ld_path, 1);
+        }
+        execl(qdev_host, qdev_host, "--plugin", shim, "--plugin-args", plugin_args, "--socket", h->sock,
+              "--control", h->ctl, "-v", (char *)NULL);
+        _exit(127);
+    }
+    for (int i = 0; i < 200; i++) {
+        struct stat st;
+        int status;
+
+        if (stat(h->sock, &st) == 0 && stat(h->ctl, &st) == 0) {
+            return;
+        }
+        if (waitpid(h->pid, &status, WNOHANG) == h->pid) {
+            h->pid = 0;
+            return;
+        }
+        usleep(50 * 1000);
+    }
+}
+
+static int host_stop(Host *h)
+{
+    int status = -1;
+
+    if (h->pid <= 0) {
+        return -1;
+    }
+    kill(h->pid, SIGTERM);
+    for (int i = 0; i < 200; i++) {
+        if (waitpid(h->pid, &status, WNOHANG) == h->pid) {
+            h->pid = 0;
+            return status;
+        }
+        usleep(50 * 1000);
+    }
+    kill(h->pid, SIGKILL);
+    waitpid(h->pid, &status, 0);
+    h->pid = 0;
+    return status;
+}
+
+static bool host_alive(Host *h)
+{
+    int status;
+
+    return h->pid > 0 && waitpid(h->pid, &status, WNOHANG) == 0;
+}
+
+static bool log_has(Host *h, const char *needle)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[8192];
+    bool found = false;
+
+    if (!f) {
+        return false;
+    }
+    while (!found && fgets(line, sizeof(line), f)) {
+        found = strstr(line, needle) != NULL;
+    }
+    fclose(f);
+    return found;
+}
+
+static int log_count(Host *h, const char *needle)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[8192];
+    int n = 0;
+
+    if (!f) {
+        return 0;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        n += strstr(line, needle) != NULL;
+    }
+    fclose(f);
+    return n;
+}
+
+/* ------------------------------------------------------------------------------------------------ control socket */
+static int ctl_open(Host *h)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", h->ctl);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void ctl_send(int fd, const char *text)
+{
+    size_t n = strlen(text);
+
+    if (write(fd, text, n) != (ssize_t)n) {
+        perror("ctl write");
+    }
+}
+
+/* one reply line (without the newline) within timeout_ms; false on timeout or EOF */
+static bool ctl_read_line(int fd, char *out, size_t max, int timeout_ms)
+{
+    size_t n = 0;
+    double end = now_s() + timeout_ms / 1000.0;
+
+    out[0] = '\0';
+    for (;;) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int left = (int)((end - now_s()) * 1000);
+        char c;
+
+        if (left <= 0 || poll(&p, 1, left) <= 0) {
+            return false;
+        }
+        if (read(fd, &c, 1) != 1) {
+            return false;
+        }
+        if (c == '\n') {
+            out[n] = '\0';
+            return true;
+        }
+        if (n + 1 < max) {
+            out[n++] = c;
+        }
+    }
+}
+
+static char reply[16384];
+static const char *ctl(Host *h, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static const char *ctl(Host *h, const char *fmt, ...)
+{
+    char cmd[2048];
+    va_list ap;
+    int fd = ctl_open(h);
+
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof(cmd) - 1, fmt, ap);
+    va_end(ap);
+    strcat(cmd, "\n");
+    reply[0] = '\0';
+    if (fd < 0) {
+        snprintf(reply, sizeof(reply), "(no control socket)");
+        return reply;
+    }
+    ctl_send(fd, cmd);
+    if (!ctl_read_line(fd, reply, sizeof(reply), 30000)) {
+        snprintf(reply + strlen(reply), sizeof(reply) - strlen(reply), "(timeout)");
+    }
+    close(fd);
+    return reply;
+}
+
+static bool starts(const char *s, const char *prefix)
+{
+    return !strncmp(s, prefix, strlen(prefix));
+}
+
+/* ------------------------------------------------------------------------------------------------ vfio-user client */
+static void wr32(int region, uint64_t off, uint32_t v)
+{
+    uint8_t buf[sizeof(struct vfio_user_region_access) + 8];
+    struct vfio_user_region_access *a = (void *)buf;
+
+    a->offset = off;
+    a->region = (uint32_t)region;
+    a->count = 4;
+    memcpy(a->data, &v, 4);
+    if (xfer(VFIO_USER_REGION_WRITE, buf, sizeof(*a) + 4, NULL, 0, buf, sizeof(buf)) < 0) {
+        fprintf(stderr, "client: write: %s\n", strerror(errno));
+        exit(2);
+    }
+}
+
+static int dma_map_fd(uint64_t iova, uint64_t size, int fd, uint64_t offset)
+{
+    struct vfio_user_dma_map dm = { .argsz = sizeof(dm),
+                                    .flags = VFIO_USER_F_DMA_REGION_READ | VFIO_USER_F_DMA_REGION_WRITE,
+                                    .offset = offset, .addr = iova, .size = size };
+
+    return xfer(VFIO_USER_DMA_MAP, &dm, sizeof(dm), fd >= 0 ? &fd : NULL, fd >= 0 ? 1 : 0, NULL, 0);
+}
+
+static int dma_unmap(uint64_t iova, uint64_t size)
+{
+    struct vfio_user_dma_unmap du = { .argsz = sizeof(du), .addr = iova, .size = size };
+
+    return xfer(VFIO_USER_DMA_UNMAP, &du, sizeof(du), NULL, 0, &du, sizeof(du));
+}
+
+static void client_connect(Host *h)
+{
+    vfu_mini_connect(h->sock);
+}
+
+static void client_close(void)
+{
+    if (sock >= 0) {
+        close(sock);
+        sock = -1;
+    }
+}
+
+static uint32_t bar0(uint64_t off)
+{
+    return rd(VFU_PCI_DEV_BAR0_REGION_IDX, off, 4);
+}
+
+/* ------------------------------------------------------------------------------------------------ stub slots */
+static stub_slot *slot_of(uint32_t bar0_value)
+{
+    uint32_t n = bar0_value & 0xffff;
+
+    if ((bar0_value & 0xffff0000u) != 0xC0DE0000u || n >= STUB_MAX_SLOTS) {
+        return NULL;
+    }
+    return &shm->slot[n];
+}
+
+static stub_slot *last_slot(void)
+{
+    uint32_t n = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+
+    return n ? &shm->slot[n - 1] : NULL;
+}
+
+/* the counters a retired core must not see move */
+typedef struct Calls {
+    uint64_t bar0, intx, reset, quiesce, resume, dma_reg, dma_unreg, scanout, cursor, ui_info, swap, reload_backend,
+             report, control, export_calls, create;
+} Calls;
+
+static Calls calls_of(const stub_slot *s)
+{
+    Calls c = { s->bar0, s->intx, s->reset, s->quiesce, s->resume, s->dma_reg, s->dma_unreg, s->scanout, s->cursor,
+                s->ui_info, s->swap, s->reload_backend, s->report, s->control, s->export_calls, s->create };
+    return c;
+}
+
+/* ------------------------------------------------------------------------------------------------ /proc */
+static int count_dir(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    int n = 0;
+
+    if (!d) {
+        return -1;
+    }
+    while ((e = readdir(d))) {
+        n += e->d_name[0] != '.';
+    }
+    closedir(d);
+    return n;
+}
+
+static int threads_of(pid_t pid)
+{
+    char p[64];
+
+    snprintf(p, sizeof(p), "/proc/%d/task", (int)pid);
+    return count_dir(p);
+}
+
+static int threads_named(pid_t pid, const char *name)
+{
+    char p[96], comm[64];
+    DIR *d;
+    struct dirent *e;
+    int n = 0;
+
+    snprintf(p, sizeof(p), "/proc/%d/task", (int)pid);
+    d = opendir(p);
+    if (!d) {
+        return -1;
+    }
+    while ((e = readdir(d))) {
+        FILE *f;
+
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        snprintf(p, sizeof(p), "/proc/%d/task/%s/comm", (int)pid, e->d_name);
+        f = fopen(p, "r");
+        if (f && fgets(comm, sizeof(comm), f) && !strncmp(comm, name, strlen(name))) {
+            n++;
+        }
+        if (f) {
+            fclose(f);
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+static int fds_of(pid_t pid)
+{
+    char p[64];
+
+    snprintf(p, sizeof(p), "/proc/%d/fd", (int)pid);
+    return count_dir(p);
+}
+
+/* distinct mapped files whose name contains needle */
+static int maps_with(pid_t pid, const char *needle)
+{
+    char p[64], line[1024], seen[64][256];
+    int n = 0;
+    FILE *f;
+
+    snprintf(p, sizeof(p), "/proc/%d/maps", (int)pid);
+    f = fopen(p, "r");
+    if (!f) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char *path = strchr(line, '/');
+        bool dup = false;
+
+        if (!path || !strstr(path, needle)) {
+            continue;
+        }
+        path[strcspn(path, "\n")] = '\0';
+        for (int i = 0; i < n; i++) {
+            dup |= !strcmp(seen[i], path);
+        }
+        if (!dup && n < 64) {
+            snprintf(seen[n++], sizeof(seen[0]), "%s", path);
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+/* ================================================================================================ S0 codec */
+static void test_codec(void)
+{
+    uvg_wbuf w;
+    uint8_t *rec = NULL;
+    size_t len = 0, body = 0, off = 0;
+    char why[256];
+    uvg_tag_view t;
+    uvg_fields f;
+    char s[32];
+
+    printf("== S0 UVGH container (uvg-record.c)\n");
+    check(uvg_crc32("123456789", 9) == 0xCBF43926u, "S0.1 crc32 IEEE check value 0xCBF43926 (0x%08x)",
+          uvg_crc32("123456789", 9));
+    uvg_w_init(&w);
+    uvg_w_begin(&w, 1u | UVG_TAG_MUST_UNDERSTAND);
+    uvg_p_u64(&w, 0x1122334455667788ull);
+    uvg_p_str(&w, "hello");
+    uvg_w_end(&w);
+    uvg_w_tag(&w, 0x70, "abc", 3);
+    {
+        int fr = uvg_w_finish(&w, &rec, &len);
+
+        /* tag 1: 8 header + 17 payload -> 32; tag 0x70: 8 + 3 -> 16; footer 16 */
+        check(fr == 0 && len == 32 + 16 + UVGH_FOOTER_LEN, "S0.2 writer: two tags padded to 8, footer (%zu bytes)", len);
+    }
+    check(uvg_r_check(rec, len, &body, why, sizeof(why)) == 0 && body == len - UVGH_FOOTER_LEN,
+          "S0.3 reader accepts its own record");
+    check(uvg_r_next(rec, body, &off, &t) == 1 && t.tag == (1u | UVG_TAG_MUST_UNDERSTAND), "S0.4 first entry MU tag 1");
+    uvg_f_init(&f, &t);
+    check(uvg_f_u64(&f, 0) == 0x1122334455667788ull && uvg_f_str(&f, s, sizeof(s)) && !strcmp(s, "hello") &&
+          uvg_f_u64(&f, 77) == 77 && !f.bad, "S0.5 fields read back; a field past the end reads as absent");
+    check(uvg_r_next(rec, body, &off, &t) == 1 && t.tag == 0x70 && t.len == 3 && uvg_r_next(rec, body, &off, &t) == 0,
+          "S0.6 second entry optional tag 0x70, then the end");
+    rec[3] ^= 0x01;
+    check(uvg_r_check(rec, len, &body, why, sizeof(why)) == -EPROTO && strstr(why, "CRC"),
+          "S0.7 a flipped body bit is refused (%s)", why);
+    rec[3] ^= 0x01;
+    rec[len - UVGH_FOOTER_LEN + 4] = 2;
+    check(uvg_r_check(rec, len, &body, why, sizeof(why)) == -EPROTO && strstr(why, "version"),
+          "S0.8 another container version is refused (%s)", why);
+    rec[len - UVGH_FOOTER_LEN + 4] = 1;
+    check(uvg_r_check(rec, len - 1, &body, why, sizeof(why)) == -EPROTO, "S0.9 a truncated container is refused (%s)",
+          why);
+    free(rec);
+}
+
+/* ================================================================================================ stub scenarios */
+static void test_boot_route_dma_quiesce(void)
+{
+    Host h = { 0 };
+    char args[600];
+    int em = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int mem1 = memfd_create("guest-ram-1", MFD_CLOEXEC), mem2 = memfd_create("guest-ram-2", MFD_CLOEXEC);
+    uint8_t cfg[256];
+    stub_slot *a, *b;
+    Calls a_after;
+    uint64_t maps0, unmaps0;
+    char stats[2048];
+
+    printf("== S1 boot through the shim (stub A), T-HA-ROUTE, T-HA-DMA, T-HA-QUIESCE\n");
+    ftruncate(mem1, 8 << 20);
+    ftruncate(mem2, 1 << 20);
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "route", args, NULL);
+    check(host_alive(&h), "S1.1 qdev-host up with the shim and core=stub A");
+    if (!host_alive(&h)) {
+        return;
+    }
+    check(starts(ctl(&h, "abi"), "ok envelope=pvg-envelope-1 plugin=uniq-vgpu") && strstr(reply, "qdp_abi=5"),
+          "S1.2 abi: the shim's envelope (the core's) and qdp ABI 5: %s", reply);
+    check(starts(ctl(&h, "core ident"), "ok id=A"), "S1.3 control passthrough reaches stub A: %s", reply);
+    check(starts(ctl(&h, "core abi"), "ok shim_abi=1.0") && strstr(reply, "core_abi=1.") &&
+          strstr(reply, "envelope=pvg-envelope-1"), "S1.4 the shim answers 'abi' itself: %s", reply);
+
+    client_connect(&h);
+    rd_cfg(cfg);
+    check(cfg[0] == 0x6b && cfg[1] == 0x10 && cfg[2] == 0xee && cfg[3] == 0xee && cfg[0x0b] == 0x03 &&
+          cfg[0x0a] == 0x80 && vfu_mini_has_cap(cfg, 0x05) && cfg[0x3d] == 1,
+          "S1.5 guest PCI shape through the shim: 106b:eeee class 03.80, MSI capability, INTA#");
+    a = slot_of(bar0(0));
+    check(a && !strcmp(a->id, "A"), "S1.6 BAR0 goes through the shim trampoline to stub A (0x%08x)", bar0(0));
+    if (!a) {
+        host_stop(&h);
+        client_close();
+        return;
+    }
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0, "S1.7 client enables MSI (SET_IRQS eventfd)");
+    wr32(VFU_PCI_DEV_BAR0_REGION_IDX, 0x10, 1);
+    check(take(em) == 1, "S1.8 a device raise of stub A reaches the client as one MSI");
+    check(dma_map_fd(0x100000, 4 << 20, mem1, 0x100000) == 0 && dma_map_fd(0x40000000, 2 << 20, mem1, 0x600000) == 0 &&
+          dma_map_fd(0x80000000, 1 << 20, mem2, 0) == 0 && dma_unmap(0x40000000, 2 << 20) == 0,
+          "S1.9 client maps three guest RAM regions and unmaps the second");
+    check(a->dma_reg == 3 && a->dma_unreg == 1, "S1.10 stub A saw 3 registers and 1 unregister (%llu/%llu)",
+          (unsigned long long)a->dma_reg, (unsigned long long)a->dma_unreg);
+
+    check(starts(ctl(&h, "core pend-irq-at-export"), "ok armed"), "S1.11 stub A will hold one IRQ latched at export");
+    snprintf(stats, sizeof(stats), "%s", ctl(&h, "stats"));
+    maps0 = strstr(stats, "dma_maps=") ? strtoull(strstr(stats, "dma_maps=") + 9, NULL, 10) : 0;
+    unmaps0 = strstr(stats, "dma_unmaps=") ? strtoull(strstr(stats, "dma_unmaps=") + 11, NULL, 10) : 0;
+
+    check(starts(ctl(&h, "reload core:%s --vm-paused", stub("B")), "ok reloaded core:"),
+          "S1.12 reload core:stub B under the attached client (--vm-paused): %s", reply);
+    b = slot_of(bar0(0));
+    check(b && !strcmp(b->id, "B") && !strcmp(b->from, "A"), "S1.13 BAR0 now reaches stub B, created from A's record");
+    if (!b) {
+        host_stop(&h);
+        client_close();
+        return;
+    }
+    check(take(em) == 1, "S1.14 T-HA-QUIESCE: the IRQ latched by A is delivered exactly once, by B's resume");
+    check(take(em) == 0, "S1.15 T-HA-QUIESCE: no second delivery");
+    check(b->created_quiesced == 1, "S1.16 T-HA-QUIESCE: B was created quiesced (svc->quiesced())");
+    snprintf(stats, sizeof(stats), "%s", ctl(&h, "stats"));
+    check(strstr(stats, "dma_maps=") && strtoull(strstr(stats, "dma_maps=") + 9, NULL, 10) == maps0 &&
+          strtoull(strstr(stats, "dma_unmaps=") + 11, NULL, 10) == unmaps0,
+          "S1.17 T-HA-DMA: no client DMA_MAP/UNMAP during the reload (maps %llu unmaps %llu)",
+          (unsigned long long)maps0, (unsigned long long)unmaps0);
+    {
+        struct stat s1, s2;
+        char want[512];
+
+        fstat(mem1, &s1);
+        fstat(mem2, &s2);
+        snprintf(want, sizeof(want), "100000:400000:%llx:%llx:100000:3;80000000:100000:%llx:%llx:0:3;",
+                 (unsigned long long)s1.st_dev, (unsigned long long)s1.st_ino, (unsigned long long)s2.st_dev,
+                 (unsigned long long)s2.st_ino);
+        check(b->replayed == 2 && !strcmp(b->replay, want),
+              "S1.18 T-HA-DMA: B got the host's 2 live regions (iova, len, fd dev:ino, fd_offset, prot), not the "
+              "unregistered one: %s", b->replay);
+    }
+    check(a->export_calls == 1 && a->records_made == 1 && a->records_freed == 1 && a->foreign_free == 0 &&
+          b->foreign_free == 0, "S1.19 T-HA-RB/allocator: A exported once, its record freed by A");
+    check(a->unloaded == 1, "S1.20 the retired stub A was dlclosed (retire 0)");
+    check(b->scan_ino == a->scan_ino && bar0(4) == (uint32_t)a->scan_ino,
+          "S1.21 the scanout memfd crossed the reload (inode %llu)", (unsigned long long)a->scan_ino);
+
+    /* T-HA-ROUTE: every op now reaches only B */
+    a_after = calls_of(a);
+    {
+        Calls b0 = calls_of(b);
+        int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
+        (void)bar0(0);
+        wr32(VFU_PCI_DEV_BAR0_REGION_IDX, 0x20, 5);
+        check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, -1) == 0 && TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 &&
+              UNMASK() == 0, "S1.22 client switches to INTx and sends MASK/UNMASK");
+        check(dma_map_fd(0x40000000, 2 << 20, mem1, 0x600000) == 0 && dma_unmap(0x40000000, 2 << 20) == 0,
+              "S1.23 client maps and unmaps a region after the reload");
+        check(xfer(VFIO_USER_DEVICE_RESET, NULL, 0, NULL, 0, NULL, 0) == 0, "S1.24 client device reset");
+        check(starts(ctl(&h, "uiinfo 800 600"), "ok"), "S1.25 uiinfo: %s", reply);
+        check(starts(ctl(&h, "core frame"), "ok frame"), "S1.26 core frame (frame_ready -> get_scanout)");
+        check(starts(ctl(&h, "core cursor"), "ok cursor"), "S1.27 core cursor (cursor_changed -> get_cursor)");
+        check(starts(ctl(&h, "swap A"), "ok swapped"), "S1.28 swap: %s", reply);
+        check(starts(ctl(&h, "reload /x/libmlapi-next.so --vm-paused"), "ok reloaded /x/libmlapi-next.so"),
+              "S1.29 a plain reload PATH is still the libmlapi reload of the active core: %s", reply);
+        check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "path=stub-B") && strstr(reply, " core=") &&
+              strstr(reply, " core_reloads=1"), "S1.30 backend: the core's report + core=/core_reloads=: %s", reply);
+        usleep(200 * 1000);   /* the host fetches scanout/cursor on its main loop after the notifications */
+        Calls b1 = calls_of(b);
+        check(b1.bar0 > b0.bar0 && b1.intx >= b0.intx + 2 && b1.dma_reg == b0.dma_reg + 1 &&
+              b1.dma_unreg == b0.dma_unreg + 1 && b1.reset == b0.reset + 1 && b1.quiesce > b0.quiesce &&
+              b1.resume > b0.resume && b1.ui_info == b0.ui_info + 1 && b1.scanout > b0.scanout &&
+              b1.cursor > b0.cursor && b1.swap == b0.swap + 1 && b1.reload_backend == b0.reload_backend + 1 &&
+              b1.report > b0.report && b1.control > b0.control,
+              "S1.31 T-HA-ROUTE: BAR0, INTx MASK/UNMASK, dma_*, reset, quiesce/resume, ui_info, get_scanout, "
+              "get_cursor, swap, libmlapi reload, backend_report and control all reached B");
+        Calls a_now = calls_of(a);
+        check(!memcmp(&a_after, &a_now, sizeof(Calls)), "S1.32 T-HA-ROUTE: the retired core got 0 calls");
+        close(ei);
+    }
+    client_close();
+    usleep(300 * 1000);
+    host_stop(&h);
+    close(em);
+    close(mem1);
+    close(mem2);
+}
+
+static void test_abi_refusals(void)
+{
+    Host h = { 0 };
+    char args[600];
+    stub_slot *a;
+    const char *bad[][2] = {
+        { "badmajor", "major" }, { "small", "size" }, { "nosym", "uvg_core_v1" }, { "env", "envelope" },
+        { "statictls", "static TLS" },
+    };
+
+    printf("== S2 T-HA-ABI: refused cores never touch the running one\n");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "abi", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S2.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    a = slot_of(bar0(0));
+    check(a != NULL, "S2.1 stub A serves");
+    if (!a) {
+        host_stop(&h);
+        client_close();
+        return;
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ctl(&h, "reload core:%s --vm-paused", stub(bad[i][0]));
+        check(starts(reply, "err reload") && strstr(reply, bad[i][1]), "S2.%zu %s core refused: %s", i + 2, bad[i][0],
+              reply);
+    }
+    ctl(&h, "reload core:/nonexistent-uvg/uniq-vgpu-core.so --vm-paused");
+    check(starts(reply, "err reload") && strstr(reply, "No such file"), "S2.7 a missing core file is refused: %s", reply);
+    check(a->export_calls == 0 && a->describe == 0, "S2.8 export was never called on the running core (describe %llu)",
+          (unsigned long long)a->describe);
+    check(slot_of(bar0(0)) == a, "S2.9 stub A still serves BAR0 after the refusals");
+    check(starts(ctl(&h, "core status"), "ok core=") && strstr(reply, "last_core_error="),
+          "S2.10 status names the last refusal: %.300s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
+static void test_schema_and_rollback(void)
+{
+    Host h = { 0 };
+    char args[600];
+    stub_slot *old, *nw, *b;
+
+    printf("== S3 T-HA-SCHEMA and T-HA-RB\n");
+    /* (a) the running core exports a must-understand tag the successor does not know: refused at probe */
+    snprintf(args, sizeof(args), "core=%s", stub("extramu"));
+    host_start(&h, "schema1", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --vm-paused", stub("B"));
+    nw = last_slot();
+    check(starts(reply, "err reload") && strstr(reply, "must-understand"),
+          "S3.1 a must-understand tag the successor cannot adopt: refused: %s", reply);
+    check(old && old->export_calls == 0 && slot_of(bar0(0)) == old, "S3.2 no export; the running core still serves");
+    check(nw && !strcmp(nw->id, "B") && nw->probe == 1 && nw->create == 0 && nw->retire_calls == 1 && nw->unloaded,
+          "S3.3 the refused successor was probed, never created, retired and dlclosed");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (b) an optional tag the successor does not know: accepted and logged */
+    snprintf(args, sizeof(args), "core=%s", stub("extraopt"));
+    host_start(&h, "schema2", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.4 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    check(starts(ctl(&h, "reload core:%s,qmu=/x/opt-lib.so --vm-paused", stub("B")), "ok reloaded"),
+          "S3.4 an unknown optional tag does not block the reload: %s", reply);
+    b = slot_of(bar0(0));
+    check(b && !strcmp(b->id, "B") && !strcmp(b->skipped, "0x70") && log_has(&h, "optional, skipped"),
+          "S3.5 B skipped the optional tag 0x70 and logged it");
+    check(b && strstr(b->probe_hint, "qmu=/x/opt-lib.so|stub=extraopt") == b->probe_hint,
+          "S3.6 probe got the operator options and the old core's describe hint: %s", b ? b->probe_hint : "?");
+
+    /* (c) T-HA-RB: the successor refuses the record at create: the old core is re-created from the same record */
+    {
+        uint64_t b_create = b ? b->create : 0;
+
+        ctl(&h, "reload core:%s --vm-paused", stub("failcreate"));
+        nw = last_slot();
+        check(starts(reply, "err reload") && strstr(reply, "STUB_FAIL_CREATE"),
+              "S3.7 T-HA-RB: a failing create is reported: %s", reply);
+        check(b && slot_of(bar0(0)) == b && b->create == b_create + 1 && b->export_calls == 1,
+              "S3.8 T-HA-RB: B (the old core) was re-created from its own record and serves");
+        check(b && b->records_made == 1 && b->records_freed == 1 && b->foreign_free == 0 && nw->foreign_free == 0,
+              "S3.9 T-HA-RB: the record was freed once, by its allocator (B)");
+        check(nw && nw->create_failed == 1 && nw->retire_calls == 1 && nw->unloaded,
+              "S3.10 T-HA-RB: the failed successor retired and was dlclosed");
+        check(log_has(&h, "ROLLBACK OK"), "S3.11 T-HA-RB: the host log says ROLLBACK OK");
+        check(starts(ctl(&h, "core ident"), "ok id=B"), "S3.12 control reaches the re-created B: %s", reply);
+    }
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+
+    /* (d) the running core refuses to suspend: nothing changes */
+    snprintf(args, sizeof(args), "core=%s", stub("busy"));
+    host_start(&h, "schema3", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S3.13 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    old = slot_of(bar0(0));
+    ctl(&h, "reload core:%s --vm-paused", stub("A"));
+    nw = last_slot();
+    check(starts(reply, "err reload") && strstr(reply, "Device or resource busy"),
+          "S3.13 export refusal (willSuspend) -> EBUSY: %s", reply);
+    check(old && slot_of(bar0(0)) == old && old->export_calls == 1 && old->records_made == 0,
+          "S3.14 the refusing core keeps serving, nothing exported");
+    check(nw && nw->probe == 1 && nw->create == 0 && nw->unloaded, "S3.15 the probed successor was retired and dlclosed");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
+static void test_residue(void)
+{
+    Host h = { 0 };
+    char args[600];
+    int t5 = 0, f5 = 0, m5 = 0, ok = 0;
+
+    printf("== S4 T-HA-RESIDUE: 50 stub-core reloads\n");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "residue", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S4.0 qdev-host up");
+        return;
+    }
+    client_connect(&h);
+    for (int i = 1; i <= 50; i++) {
+        ctl(&h, "reload core:%s --vm-paused", stub(i & 1 ? "B" : "A"));
+        ok += starts(reply, "ok reloaded");
+        if (i == 5) {
+            t5 = threads_of(h.pid);
+            f5 = fds_of(h.pid);
+            m5 = maps_with(h.pid, "stub_");
+        }
+    }
+    check(ok == 50, "S4.1 50/50 core reloads ok");
+    check(threads_of(h.pid) == t5, "S4.2 threads flat: %d after reload 5, %d after 50", t5, threads_of(h.pid));
+    check(fds_of(h.pid) == f5, "S4.3 fds flat: %d after reload 5, %d after 50", f5, fds_of(h.pid));
+    check(maps_with(h.pid, "stub_") == m5 && m5 == 1, "S4.4 mapped core copies flat: %d after 5, %d after 50 (only the "
+          "active one)", m5, maps_with(h.pid, "stub_"));
+    {
+        uint32_t n = shm->next, live = 0;
+
+        for (uint32_t i = 0; i < n; i++) {
+            live += shm->slot[i].loaded && !shm->slot[i].unloaded;
+        }
+        check(live == 1, "S4.5 every retired copy was dlclosed (%u of %u copies still loaded)", live, n);
+    }
+    check(slot_of(bar0(0)) == last_slot(), "S4.6 the last loaded copy serves BAR0");
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
+static void test_control(void)
+{
+    Host h = { 0 };
+    char args[600], line[8192];
+    int c1, c2;
+    double t0;
+
+    printf("== S5 T-HA-CTL: qdp v5 control passthrough and the qdev-host core verb\n");
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_start(&h, "ctl", args, NULL);
+    if (!host_alive(&h)) {
+        check(false, "S5.0 qdev-host up");
+        return;
+    }
+    check(!strcmp(ctl(&h, "core flags"), "ok flags=2"), "S5.1 no client attached: flags VM_STOPPED (%s)", reply);
+    check(starts(ctl(&h, "core"), "err usage: core"), "S5.2 'core' without a line: usage (%s)", reply);
+    client_connect(&h);
+    check(!strcmp(ctl(&h, "core flags"), "ok flags=4"), "S5.3 client attached: flags ATTACHED (%s)", reply);
+    check(!strcmp(ctl(&h, "core --vm-paused flags"), "ok flags=6"), "S5.4 --vm-paused: ATTACHED|VM_STOPPED (%s)", reply);
+    check(!strcmp(ctl(&h, "core --quiesced --vm-paused flags"), "ok flags=7"),
+          "S5.5 --quiesced: QUIESCED|VM_STOPPED|ATTACHED (%s)", reply);
+    check(starts(ctl(&h, "core --vm-stopped flags"), "err") && strstr(reply, "--vm-qmp"),
+          "S5.6 --vm-stopped under an attached guest without --vm-qmp is refused: %s", reply);
+    check(!strcmp(ctl(&h, "core fail"), "err stub failure"), "S5.7 a failure reply: %s", reply);
+    check(starts(ctl(&h, "core refuse"), "err ") && strstr(reply, "not supported"),
+          "S5.8 a refused request (control returns -errno): %s", reply);
+    ctl(&h, "core big 10000");
+    check(strlen(reply) == 3 + QDP_CONTROL_REPLY_MAX - 1 && starts(reply, "ok xxx") && !strchr(reply, '\n'),
+          "S5.9 a 10000-byte reply is cut to %u bytes on one line (got %zu)", QDP_CONTROL_REPLY_MAX - 1,
+          strlen(reply) - 3);
+
+    /* async reply on another thread; the main loop keeps serving others meanwhile */
+    c1 = ctl_open(&h);
+    c2 = ctl_open(&h);
+    t0 = now_s();
+    ctl_send(c1, "core async 1200\ncore ident\n");
+    usleep(100 * 1000);
+    ctl_send(c2, "stats\n");
+    check(ctl_read_line(c2, line, sizeof(line), 5000) && starts(line, "ok seq=") && now_s() - t0 < 1.0,
+          "S5.10 another client is served while an async reply is pending (%.0f ms)", (now_s() - t0) * 1e3);
+    check(ctl_read_line(c1, line, sizeof(line), 10000) && !strcmp(line, "ok async after 1200 ms") &&
+          now_s() - t0 >= 1.1, "S5.11 the async reply from the core's thread arrives (%.0f ms): %s", (now_s() - t0) * 1e3,
+          line);
+    check(ctl_read_line(c1, line, sizeof(line), 5000) && starts(line, "ok id=A"),
+          "S5.12 one request in flight per client: the queued second line is answered after it: %s", line);
+    close(c1);
+    close(c2);
+
+    check(starts(ctl(&h, "core reload core:%s", stub("B")), "err") && strstr(reply, "--quiesced"),
+          "S5.13 the shim's control reload needs the quiesce bracket: %s", reply);
+    check(starts(ctl(&h, "core --quiesced reload core:%s", stub("B")), "err") && strstr(reply, "vCPU"),
+          "S5.14 ... and stopped vCPUs under an attached guest: %s", reply);
+    check(starts(ctl(&h, "core --quiesced --vm-paused reload core:%s", stub("B")), "ok reloaded core:"),
+          "S5.15 core --quiesced --vm-paused reload core:B through the passthrough: %s", reply);
+    check(starts(ctl(&h, "core ident"), "ok id=B") && strstr(reply, "from=A"), "S5.16 B serves, created from A: %s", reply);
+    check(starts(ctl(&h, "core status"), "ok core=") && strstr(reply, "core_reloads=1") && strstr(reply, "record_len="),
+          "S5.17 status: %.400s", reply);
+    client_close();
+    usleep(200 * 1000);
+    host_stop(&h);
+}
+
+/* ================================================================================================ T-HA-OUT */
+static void tags_without_counters(const char *status, char *out, size_t max)
+{
+    const char *p = strstr(status, "record_tags=");
+    size_t n = 0;
+
+    out[0] = '\0';
+    if (!p) {
+        return;
+    }
+    p += strlen("record_tags=");
+    while (*p && *p != ' ' && n + 32 < max) {
+        char tag[48];
+        size_t l = strcspn(p, ", ");
+
+        snprintf(tag, sizeof(tag), "%.*s", (int)l, p);
+        /* COUNTERS is tag 10 (optional): monotonic counters excepted */
+        if (strncmp(tag, "a:", 2)) {
+            n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "," : "", tag);
+        }
+        p += l;
+        if (*p == ',') {
+            p++;
+        }
+    }
+}
+
+static void test_real_core_outgoing(void)
+{
+    Host h = { 0 };
+    char args[1200], d1[2048], d2[2048], d3[2048];
+    uint8_t cfg[256];
+    int agfx0;
+
+    printf("== S6 T-HA-OUT: the production core's outgoing half over the libmlapi double\n");
+    snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+    host_start(&h, "out", args, mlapi_dir);
+    check(host_alive(&h), "S6.1 qdev-host up with the shim and the production core (libmlapi double)");
+    if (!host_alive(&h)) {
+        return;
+    }
+    client_connect(&h);
+    rd_cfg(cfg);
+    check(cfg[0] == 0x6b && cfg[1] == 0x10 && cfg[2] == 0xee && cfg[3] == 0xee && cfg[0x0b] == 0x03 &&
+          cfg[0x0a] == 0x80 && vfu_mini_has_cap(cfg, 0x05),
+          "S6.2 the production core's guest PCI shape through the shim: 106b:eeee class 03.80, MSI");
+    {
+        struct vfio_region_info ri = { .argsz = sizeof(ri), .index = VFU_PCI_DEV_BAR0_REGION_IDX };
+
+        check(xfer(VFIO_USER_DEVICE_GET_REGION_INFO, &ri, sizeof(ri), NULL, 0, &ri, sizeof(ri)) == 0 &&
+              ri.size == 16 * 1024, "S6.3 BAR0 is 16 KiB (%llu)", (unsigned long long)ri.size);
+    }
+    check(bar0(0) == 0xD0B1E000u, "S6.4 BAR0 reaches the core's QMetal MMIO (double): 0x%08x", bar0(0));
+    agfx0 = threads_named(h.pid, "agfx-main");
+    check(agfx0 == 1, "S6.5 one device loop thread (agfx-main) after boot (%d)", agfx0);
+
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"),
+          "S6.6 N -> N (a unique copy of the same core): %s", reply);
+    check(log_has(&h, "double: willResume adopted") && log_has(&h, "double: didResume"),
+          "S6.7 the Session state crossed: the successor's libmlapi adopted the suspend state");
+    check(bar0(0) == 0xD0B1E000u, "S6.8 BAR0 served after the reload: 0x%08x", bar0(0));
+    tags_without_counters(ctl(&h, "core status"), d1, sizeof(d1));
+    check(d1[0] != '\0', "S6.9 first export (N): tags %s", d1);
+
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"), "S6.10 N -> N again: %s",
+          reply);
+    tags_without_counters(ctl(&h, "core status"), d2, sizeof(d2));
+    check(!strcmp(d1, d2), "S6.11 T-HA-OUT: export N -> create N -> re-export gives equal bytes (counters excepted): %s",
+          d2);
+
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core_extra), "ok reloaded core:"),
+          "S6.12 N -> N' (a successor that writes one more optional tag): %s", reply);
+    tags_without_counters(ctl(&h, "core status"), d3, sizeof(d3));
+    check(!strcmp(d1, d3), "S6.13 N's export to N' equals its export to N (counters excepted)");
+    check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:"),
+          "S6.14 N' -> N: the outgoing N' writes the extra optional tag, N adopts the rest: %s", reply);
+    check(log_has(&h, "optional record tag 0x7e") , "S6.15 N logged the unknown optional tag it skipped");
+    check(bar0(0) == 0xD0B1E000u, "S6.16 BAR0 served after N' -> N");
+    check(starts(ctl(&h, "backend"), "ok ") && strstr(reply, "core_reloads=4") && strstr(reply, " state_handover=1 "),
+          "S6.17 backend report: %.300s", reply);
+    check(threads_named(h.pid, "agfx-main") == 1 && threads_named(h.pid, "agfx-render") == 2 &&
+          threads_named(h.pid, "agfx-present") == 1 && threads_named(h.pid, "agfx-log") == 1,
+          "S6.18 one set of device threads after 4 core reloads (old cores' threads joined)");
+    check(log_count(&h, "[ERROR]") == 0, "S6.19 0 [ERROR] lines in the host log (%d)", log_count(&h, "[ERROR]"));
+    client_close();
+    usleep(300 * 1000);
+    host_stop(&h);
+}
+
+int main(int argc, char **argv)
+{
+    char shmpath[128];
+    int fd;
+
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s QDEV_HOST SHIM.so STUBDIR [REAL_CORE.so REAL_CORE_EXTRA.so MLAPI_DOUBLE_DIR]\n",
+                argv[0]);
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    qdev_host = argv[1];
+    shim = argv[2];
+    stubdir = argv[3];
+    if (argc >= 7) {
+        real_core = argv[4];
+        real_core_extra = argv[5];
+        mlapi_dir = argv[6];
+    }
+    snprintf(rundir, sizeof(rundir), "/tmp/uvgst-%d", (int)getpid());
+    mkdir(rundir, 0700);
+    snprintf(shmpath, sizeof(shmpath), "%s/stub.shm", rundir);
+    fd = open(shmpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, sizeof(stub_shm)) < 0) {
+        perror("shm");
+        return 2;
+    }
+    shm = mmap(NULL, sizeof(stub_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+
+    test_codec();
+    test_boot_route_dma_quiesce();
+    test_abi_refusals();
+    test_schema_and_rollback();
+    test_residue();
+    test_control();
+    if (real_core) {
+        test_real_core_outgoing();
+    } else {
+        printf("SKIP S6 T-HA-OUT (no production core given)\n");
+    }
+    printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
+    if (!failures && !getenv("UVG_TEST_KEEP")) {
+        char cmd[160];
+
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", rundir);
+        if (system(cmd) != 0) {
+            fprintf(stderr, "cleanup of %s failed\n", rundir);
+        }
+    }
+    return failures ? 1 : 0;
+}
