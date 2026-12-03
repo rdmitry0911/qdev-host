@@ -567,10 +567,16 @@ static void kms_connector_hook(void *ctx, const char *st)
 /* Teardown is the last call into the plugin; the plugin is never dlclose()d.
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
+static void close_kms_binding(void)
+{
+    kmsb_t *owned = kmsb;
+    kmsb = NULL;
+    if (owned) kmsb_free(owned);   /* detach and restore exactly once, including ordinary startup exits */
+}
+
 static void host_exit(int status)
 {
-    if (kmsb) kmsb_free(kmsb);   /* detaches: sink removed, cursor plane, CRTC restored, DropMaster */
-    kmsb = NULL;
+    close_kms_binding();
     if (ops && ops->teardown) ops->teardown(priv);
     if (abi >= 2) { fflush(NULL); _exit(status); }
     exit(status);
@@ -2647,6 +2653,11 @@ int main(int argc, char **argv)
     static const kmsb_feed kms_feed = { NULL, kms_feed_scanout, kms_feed_cursor, kms_feed_sink_add, kms_feed_sink_remove,
                                         kms_feed_ui_info, NULL, kms_connector_hook };
     kmsb = kmsb_new(&kms_feed);
+    if (atexit(close_kms_binding) != 0) {
+        LOG("could not register monitor cleanup; refusing cold monitor admission");
+        close_kms_binding();
+        exit(1);
+    }
     kmsb_attach_opts kms_cold = { .legacy = true, .copy = opt.kms_copy, .verbose = opt.verbose };
     if (opt.kms_policy && (!opt.kms || kmsb_policy_parse(opt.kms_policy, &kms_cold) < 0)) {
         LOG("--kms-policy %s: give --kms /dev/dri/cardN:CONNECTOR and strict[,follow|,no-follow][,take-console]",

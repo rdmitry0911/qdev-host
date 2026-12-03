@@ -147,10 +147,27 @@ Exact test and source hashes, scaffold, commands and logs are in AppleVirgl
 `evidence/runs/audit-ud2-w7h-r4-20261203/scanout-red2/` and `scanout-green2/`. This is CPU component evidence, not
 real DRM, GPU, monitor or E2E evidence.
 
+### Auditor follow-up: cold-start failure cleanup
+
+qdev-host registers its existing binding detach/restore path before attempting cold monitor admission. Ordinary process
+exit on a later loader or VFU/plugin setup refusal now releases the binding; if registering cleanup itself fails, the
+unadmitted binding is freed and startup stops before taking a monitor. `host_exit` uses the same one-owner release and
+clears the pointer first, so a later normal exit callback does not free it twice; ABI-v2 `_exit` still follows the
+explicit release. Uncatchable termination is outside this mechanism.
+
+A native child-process test calls the real qdev-host startup and exit paths with binding, loader and VFU boundary
+doubles. The unchanged test on `65ad964` passed the two existing `host_exit` controls and failed four cases: loader,
+VFU creation and plugin setup refusals after cold admission did not free the binding, and a simulated cleanup-handler
+registration refusal did not stop admission. After the repair it passed 6/0, and qdev-host compiled. The test source
+SHA-256 for both runs is `c211b655c97d0f74dc75483cb8823c239c8cd40a4ec7f52b4765d549d0aa01a3`; the bounded commands,
+scoped source and outputs are in AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/startup-red2/`, `startup-green/`
+and `startup-green2/`. This test does not open a DRM device; the existing binding tests separately exercise detach and
+restore with their DRM double. Real monitor restoration and E2E behavior remain unmeasured.
+
 ## 5. Holds and debts
 
 - The independent r3 ruling `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261203T134142Z_QDEVHOST_UD2_W7H_KMS_ATTACH_R3.md`
-  lists the remaining DPMS/startup restoration, hotplug snapshot, control framing,
+  lists the remaining DPMS admission/restoration qualification, hotplug snapshot, control framing,
   move reconciliation/legacy rollback/persistence, cursor visibility and KMSB export defects. The r4 restack
   alone did not repair them. See the ruling for the exact preconditions and source locations.
 - The pathname pin is checked in native QH-KMS-14a/c/g/i/j with a DRM boundary double, including refusal and handle

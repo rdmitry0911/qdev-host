@@ -151,6 +151,13 @@ tools/kms-feed-test: tools/kms-feed-test.c qdev-host.c kms-bind.h scanout-flip.h
 kms-feed-test: tools/kms-feed-test
 	tools/kms-feed-test
 
+# Exercise actual qdev-host startup exits with scoped binding, loader and VFU doubles; no DRM device is opened.
+tools/kms-startup-test: tools/kms-startup-test.c qdev-host.c kms-sink.c kms-bind.c kms-bind.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -Wno-unused-function -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< kms-sink.c kms-bind.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread -lm
+.PHONY: kms-startup-test
+kms-startup-test: tools/kms-startup-test
+	tools/kms-startup-test
+
 # QEMU's Display1 Audio over its p2p dbus display through QMP (no guest; stock QEMU, dbus-daemon, python3-gi):
 # make qemu-audio-p2p-test QEMU=/path/qemu-system-x86_64 QEMU_L=/path/pc-bios
 qemu-audio-p2p-test: qdev-host plugins/tb-vga/tb-vga.so
