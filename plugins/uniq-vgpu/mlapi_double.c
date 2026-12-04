@@ -116,6 +116,16 @@ EXPORT void qmu_log_set_callback(qmu_log_callback_fn cb, void *ctx)
         dlog(QMU_LOG_ERROR, "%s GPU_HANG", prefix);
         dlog(QMU_LOG_INFO, "%s libmlapi built HEALTH-LONG", prefix);
     }
+    if (cb && getenv("UVG_W6_HEALTH_LIMIT")) {
+        char kept[16401], beyond[16401];
+        memset(kept, 'x', sizeof(kept) - 1);
+        memset(beyond, 'x', sizeof(beyond) - 1);
+        kept[sizeof(kept) - 1] = beyond[sizeof(beyond) - 1] = '\0';
+        memcpy(kept + 16360, "gpuRestart", 10);
+        memcpy(beyond + 16390, "GPU_HANG", 8);
+        dlog(QMU_LOG_INFO, "%s", kept);
+        dlog(QMU_LOG_ERROR, "%s", beyond);
+    }
 }
 EXPORT const char *qmu_log_category_name(qmu_log_category c) { return "GENERAL"; }
 EXPORT const char *qmu_log_level_name(qmu_log_level l) { return l == QMU_LOG_ERROR ? "ERROR" : "INFO"; }

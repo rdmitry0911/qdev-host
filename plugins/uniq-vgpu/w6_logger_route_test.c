@@ -140,6 +140,36 @@ static void check_health_long(const char *core)
     check(host_stop(&h) != -1, "health-long stops its owned host");
 }
 
+/* MAXIN limits the QMU body, not the severity or the part within the cap.
+ * log_oversize_messages is a proposed test-observable backend field; its
+ * spelling is not prescribed by the owner decision. */
+static void check_health_limit(const char *core)
+{
+    Host h = { 0 };
+    char args[1200];
+    const char *report;
+
+    snprintf(args, sizeof(args), "core=%s,log=stderr", core);
+    host_env[0] = "UVG_W6_HEALTH_LIMIT=1";
+    host_start(&h, "health-limit", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "health-limit starts the production core");
+        return;
+    }
+    check(true, "health-limit starts the production core");
+    report = ctl(&h, "backend");
+    check(kv_u64(report, "qmu_errors") == 1, "health-limit preserves error severity accounting");
+    check(kv_u64(report, "gpu_restarts") == 1,
+          "health-limit finds the kept restart marker and excludes the marker beyond the cap");
+    check(kv_u64(report, "log_oversize_messages") == 2,
+          "health-limit counts both oversize QMU bodies");
+    check(log_wait(&h, "[oversize total=16400]", 3000) &&
+          log_count(&h, "[oversize total=16400]") == 2,
+          "health-limit reports the exact supplied total for each finite fixture body");
+    check(host_stop(&h) != -1, "health-limit stops its owned host");
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128], faults[96];
@@ -175,7 +205,9 @@ int main(int argc, char **argv)
         check(log_count_source(&captured, source, message) == 0,
               "captured interleaving separately records the missing line boundary");
     }
-    if (getenv("UVG_W6_HEALTH_ONLY")) {
+    if (getenv("UVG_W6_HEALTH_LIMIT_ONLY")) {
+        check_health_limit(real_core);
+    } else if (getenv("UVG_W6_HEALTH_ONLY")) {
         check_health_long(real_core);
     } else if (getenv("UVG_W6_OLD_SHIM_ONLY")) {
         check_old_shim(real_core, "default", "", false);
@@ -189,7 +221,7 @@ int main(int argc, char **argv)
         check_route(real_core_extra, "stderr", ",log=stderr", true, false);
         check_route(real_core_extra, "host", ",log=host", true, true);
     }
-    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
+    if (!getenv("UVG_W6_HEALTH_LIMIT_ONLY") && !getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
         !getenv("UVG_W6_LOGGER_LIVE_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
         check_bad_arg_route(real_core, "default", "", false);
         check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
@@ -198,7 +230,7 @@ int main(int argc, char **argv)
     }
     /* During setup failure the shim's host service window is not yet open,
      * so even a host-selected message uses the shim's stderr consumer. */
-    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
+    if (!getenv("UVG_W6_HEALTH_LIMIT_ONLY") && !getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
         !getenv("UVG_W6_LOGGER_LIVE_ONLY")) {
         check_bad_arg_route(real_core, "host", ",log=host", false);
         check_bad_arg_route(real_core_extra, "host", ",log=host", true);
