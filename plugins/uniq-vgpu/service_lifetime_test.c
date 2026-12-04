@@ -113,6 +113,17 @@ static int count_fds(void)
     closedir(d);
     return n;
 }
+static int count_threads(void)
+{
+    DIR *d = opendir("/proc/self/task");
+    struct dirent *entry;
+    int n = 0;
+    if (!d) return -1;
+    while ((entry = readdir(d)) != NULL)
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) n++;
+    closedir(d);
+    return n;
+}
 static bool wait_count(unsigned *p, unsigned n, unsigned ms)
 {
     for (unsigned i = 0; i < ms; i++) {
@@ -270,13 +281,14 @@ int main(int argc, char **argv)
     bool logger_retire = argc == 5 && !strcmp(argv[4], "logger-retire");
     bool logger_sink_fail = argc == 5 && !strcmp(argv[4], "logger-sink-fail");
     bool logger_cut = argc == 5 && !strcmp(argv[4], "logger-admission-cut");
+    bool logger_owner_alloc = argc == 5 && !strcmp(argv[4], "logger-owner-alloc");
     bool blocked_error = argc == 5 && !strcmp(argv[4], "notify-eventfd-blocked");
     bool no_eventfd = argc == 5 && (!strcmp(argv[4], "notify-eventfd") || blocked_error);
     bool no_thread = argc == 5 && !strcmp(argv[4], "notify-thread");
     bool no_notifier = no_eventfd || no_thread;
-    int fd, r, fd_before = -1;
+    int fd, r, fd_before = -1, threads_before = -1;
 
-    if ((argc != 4 && !short_timeout && !no_cap && !refuse && !notify_drain && !notify_order && !notify_retire && !admission_race && !admission_open && !logger_burst && !logger_retire && !logger_sink_fail && !logger_cut && !no_notifier) || !mkdtemp(dir)) return 2;
+    if ((argc != 4 && !short_timeout && !no_cap && !refuse && !notify_drain && !notify_order && !notify_retire && !admission_race && !admission_open && !logger_burst && !logger_retire && !logger_sink_fail && !logger_cut && !logger_owner_alloc && !no_notifier) || !mkdtemp(dir)) return 2;
     snprintf(sock, sizeof(sock), "%s/device.sock", dir);
     snprintf(shmfile, sizeof(shmfile), "%s/stub.shm", dir);
     snprintf(logfile, sizeof(logfile), "%s/shim.log", dir);
@@ -310,6 +322,10 @@ int main(int argc, char **argv)
         if (fd < 0) return 2;
         close(fd);
     }
+    if (logger_owner_alloc) {
+        setenv("UVG_TEST_FAULT_DIR", dir, 1);
+        if (!create_marker(dir, "shim_log_owner_alloc")) return 2;
+    }
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, sock, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx) { perror("vfu_create_ctx"); return 2; }
     lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -321,7 +337,10 @@ int main(int argc, char **argv)
     if (!ops) return 2;
     snprintf(args, sizeof(args), "core=%s", argv[2]);
     __atomic_store_n(&phase, 3, __ATOMIC_SEQ_CST);
-    if (no_notifier) fd_before = count_fds();
+    if (no_notifier || logger_owner_alloc) {
+        fd_before = count_fds();
+        threads_before = count_threads();
+    }
     if (blocked_error) {
         struct SetupCall sx = { .ops = ops, .ctx = ctx, .args = args, .env = env };
         int pfds[2], saved = dup(STDERR_FILENO), flags;
@@ -354,6 +373,17 @@ int main(int argc, char **argv)
               "notifier startup failure refuses setup before loading a core");
         check(fd_before >= 0 && count_fds() == fd_before,
               "notifier startup failure leaves no descriptor behind");
+        fflush(NULL);
+        _exit(failures ? 1 : 0);
+    }
+    if (logger_owner_alloc) {
+        check(r == -ENOMEM && !priv && shm->next == 1 && shm->slot[0].loaded &&
+              shm->slot[0].unloaded && !shm->slot[0].create,
+              "log owner allocation failure refuses setup and unloads the uncreated core");
+        check(fd_before >= 0 && count_fds() == fd_before,
+              "log owner allocation failure leaves no worker descriptor behind");
+        check(threads_before >= 0 && count_threads() == threads_before,
+              "log owner allocation failure leaves no worker thread behind");
         fflush(NULL);
         _exit(failures ? 1 : 0);
     }
