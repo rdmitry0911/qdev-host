@@ -1,0 +1,66 @@
+/* D-W6-LOG-LEGACY: real core + real shim, with the established libmlapi
+ * boundary double.  This fixture checks selected-sink and core provenance;
+ * it is not GPU, guest, or end-to-end evidence. */
+#define main w6_full_shim_test_main
+#include "shim_core_test.c"
+#undef main
+
+static void check_route(const char *core, const char *label, const char *argument,
+                        bool legacy, bool host_sink)
+{
+    Host h = { 0 };
+    char args[1200], name[64];
+    const char *message = "[uniq-vgpu-ml][display] ui_info: mode list";
+    const char *source = legacy && !host_sink ? "[uniq-vgpu-ml][display]" :
+                         host_sink ? "qdev-host: uniq-vgpu: core #1 " :
+                                     "[uniq-vgpu][shim] core #1 ";
+    snprintf(name, sizeof(name), "%s-%s", legacy ? "legacy" : "new", label);
+    snprintf(args, sizeof(args), "core=%s%s", core, argument);
+    host_start(&h, name, args, mlapi_dir);
+    check(host_alive(&h), "%s starts the production core", name);
+    if (!host_alive(&h)) { host_stop(&h); return; }
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok queued"),
+          "%s accepts a live display request", name);
+    check(log_wait(&h, message, 3000), "%s emits the original core message", name);
+    check(log_count_source(&h, source, message) == 1,
+          "%s delivers that message once through the selected sink and identity", name);
+    if (legacy)
+        check(log_count(&h, "legacy-log") == 1, "%s identifies the legacy logging exception once", name);
+    else
+        check(log_count(&h, "legacy-log") == 0, "%s is not identified as a legacy logger", name);
+    check(host_stop(&h) != -1, "%s stops its owned host", name);
+}
+
+int main(int argc, char **argv)
+{
+    char shmpath[128], faults[96];
+    int fd;
+    if (argc != 7) return 2;
+    signal(SIGPIPE, SIG_IGN);
+    qdev_host = realpath(argv[1], NULL);
+    shim = realpath(argv[2], NULL);
+    stubdir = argv[3];
+    real_core = realpath(argv[4], NULL);
+    real_core_extra = realpath(argv[5], NULL); /* preserved legacy binary */
+    mlapi_dir = realpath(argv[6], NULL);
+    if (!qdev_host || !shim || !real_core || !real_core_extra || !mlapi_dir) return 2;
+    snprintf(rundir, sizeof(rundir), "/tmp/uvglogroute-%d", (int)getpid());
+    if (mkdir(rundir, 0700)) return 2;
+    snprintf(faults, sizeof(faults), "%s/faults", rundir);
+    if (mkdir(faults, 0700)) return 2;
+    snprintf(shmpath, sizeof(shmpath), "%s/stub.shm", rundir);
+    fd = open(shmpath, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || ftruncate(fd, sizeof(stub_shm))) return 2;
+    shm = mmap(NULL, sizeof(stub_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shm == MAP_FAILED) return 2;
+
+    check_route(real_core, "default", "", false, false);
+    check_route(real_core, "stderr", ",log=stderr", false, false);
+    check_route(real_core, "host", ",log=host", false, true);
+    check_route(real_core_extra, "default", "", true, false);
+    check_route(real_core_extra, "stderr", ",log=stderr", true, false);
+    check_route(real_core_extra, "host", ",log=host", true, true);
+    printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
+    return failures ? 1 : 0;
+}
