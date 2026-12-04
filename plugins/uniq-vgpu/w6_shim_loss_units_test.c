@@ -44,20 +44,24 @@ static bool wait_flag(int *p, unsigned ms)
 }
 /* Field names here are a proposed observer encoding; the owner specifies the
  * distinct counts, not these textual names. */
-static bool read_losses(const char *path, uint64_t *records, uint64_t *fragments, uint64_t *oversize)
+static bool read_losses(const char *path, uint64_t *records, uint64_t *sink_records,
+                        uint64_t *fragments, uint64_t *oversize, uint64_t *dropped)
 {
     char line[8192];
     FILE *f = fopen(path, "r");
     bool found = false;
     if (!f) return false;
     while (fgets(line, sizeof(line), f)) {
-        const char *a, *b, *c;
+        const char *a, *b, *c, *d, *e;
         if (!strstr(line, "core #7") || !strstr(line, "level=0")) continue;
         a = strstr(line, "records_lost="); b = strstr(line, "fragments_lost="); c = strstr(line, "oversize=");
-        if (a && b && c) {
+        d = strstr(line, "dropped="); e = strstr(line, "sink_records_lost=");
+        if (a && b && c && d) {
             *records = strtoull(a + 13, NULL, 10);
             *fragments = strtoull(b + 15, NULL, 10);
             *oversize = strtoull(c + 9, NULL, 10);
+            *dropped = strtoull(d + 8, NULL, 10);
+            *sink_records = e ? strtoull(e + 18, NULL, 10) : UINT64_MAX;
             found = true;
         }
     }
@@ -70,7 +74,7 @@ int main(void)
     qdp_host_ops host = { .size = sizeof(host) };
     ShimCore core = { .serial = 7, .services_open = true };
     ShimLogOwner *owner;
-    uint64_t records = 0, fragments = 0, oversize = 0;
+    uint64_t records = 0, sink_records = 0, fragments = 0, oversize = 0, dropped = 0;
     bool entered, found = false;
     int fd = mkstemp(path);
     if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) return 2;
@@ -95,12 +99,14 @@ int main(void)
     __atomic_store_n(&force_short, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&gate); release_sink = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&gate);
     for (unsigned i = 0; i < 3000; i++) {
-        if (read_losses(path, &records, &fragments, &oversize)) { found = true; break; }
+        if (read_losses(path, &records, &sink_records, &fragments, &oversize, &dropped)) { found = true; break; }
         usleep(1000);
     }
     check(found && records == 1, "summary separately counts one rejected queue record");
     check(found && oversize == 1, "summary separately counts the kept oversize record once");
     check(found && fragments >= 1, "summary separately counts failed/unwritten continuation chunks");
+    check(found && sink_records == 1 && dropped == 2,
+          "dropped records count one rejection and one failed sink record, not fragments or oversize events");
     shim_logger_flush_shutdown();
     shim_logger_abort_start();
     printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
