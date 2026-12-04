@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
+import config_lock_trace as lock_trace
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"
@@ -45,9 +46,16 @@ with tempfile.TemporaryDirectory(prefix="pve-config-move-") as temp:
     q.display_attach = attach
 
     orig_load = q.load_conf
-    ready, writer_started, writer_done = (threading.Event() for _ in range(3))
-    result = {"move": "not-run", "writer": "not-run", "writer_completed_during_read": False}
+    ready, writer_started, writer_done, progress = (threading.Event() for _ in range(4))
+    result = {"move": "not-run", "writer": "not-run", "writer_completed_during_read": False,
+              "writer_lock": "none"}
     destination_reads = 0
+
+    def report_lock(status):
+        result["writer_lock"] = status
+        progress.set()
+
+    lock_trace.trace_flock(report_lock, lambda: threading.current_thread().name == "writer")
     def observed_load(vmid):
         global destination_reads
         conf = orig_load(vmid)
@@ -57,7 +65,9 @@ with tempfile.TemporaryDirectory(prefix="pve-config-move-") as temp:
                 ready.set()
                 if not writer_started.wait(3):
                     raise RuntimeError("writer did not start")
-                result["writer_completed_during_read"] = writer_done.wait(1)
+                if not progress.wait(5):
+                    raise RuntimeError("writer neither reached the lock nor completed")
+                result["writer_completed_during_read"] = writer_done.is_set()
         return conf
     q.load_conf = observed_load
 
@@ -81,6 +91,7 @@ with tempfile.TemporaryDirectory(prefix="pve-config-move-") as temp:
             result["writer"] = type(exc).__name__ + ":" + str(exc)
         finally:
             writer_done.set()
+            progress.set()
 
     a = threading.Thread(target=move, name="move", daemon=True)
     a.start()
@@ -98,6 +109,7 @@ with tempfile.TemporaryDirectory(prefix="pve-config-move-") as temp:
     dst = q.find_device(orig_load(103), "pvg0")
     print("RESULT move=" + result["move"] + " writer=" + result["writer"])
     print("ORDER writer_completed_during_read=" + str(result["writer_completed_during_read"]))
+    print("LOCK writer=" + result["writer_lock"])
     print("OBS source=" + ("present" if src else "absent"))
     print("OBS dest_args=" + str(dst.get("args") if dst else None))
     print("OBS dest_kms=" + str(dst.get("kms") if dst else None))

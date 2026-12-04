@@ -6,6 +6,7 @@ import tempfile
 import threading
 import subprocess
 import errno
+import select
 import importlib.machinery
 import importlib.util
 from contextlib import redirect_stdout
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
+import config_lock_trace as lock_trace
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"
@@ -26,7 +28,10 @@ if scenario == "update_worker":
     q.vm_running = lambda *a: False
     q.process_active = lambda *a: False
     q.write_unit_env = lambda *a: None
+    notify_fd = int(sys.argv[3])
+    lock_trace.trace_flock(lambda status: os.write(notify_fd, b"B" if status == "blocked" else b"U"), lambda: True)
     q.update_device(145, "pvg0", args="new")
+    os.close(notify_fd)
     print("WORKER ok")
     sys.exit(0)
 with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
@@ -105,9 +110,16 @@ with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
     q.run = lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr="")
 
     orig_load = q.load_conf
-    ready, writer_started, writer_done = (threading.Event() for _ in range(3))
-    result = {"attach": "not-run", "writer": "not-run", "writer_completed_during_read": False}
+    ready, writer_started, writer_done, progress = (threading.Event() for _ in range(4))
+    result = {"attach": "not-run", "writer": "not-run", "writer_completed_during_read": False,
+              "writer_lock": "none"}
     attach_reads = 0
+
+    def report_lock(status):
+        result["writer_lock"] = status
+        progress.set()
+
+    lock_trace.trace_flock(report_lock, lambda: threading.current_thread().name == "writer")
 
     def observed_load(vmid):
         global attach_reads
@@ -118,7 +130,9 @@ with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
                 ready.set()
                 if not writer_started.wait(3):
                     raise RuntimeError("writer did not start")
-                result["writer_completed_during_read"] = writer_done.wait(1)
+                if not progress.wait(5):
+                    raise RuntimeError("writer neither reached the lock nor completed")
+                result["writer_completed_during_read"] = writer_done.is_set()
         return conf
 
     q.load_conf = observed_load
@@ -136,10 +150,28 @@ with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
             if scenario == "update":
                 q.update_device(145, "pvg0", args="new")
             elif scenario == "process":
-                child = subprocess.run([sys.executable, __file__, "update_worker", temp], capture_output=True,
-                                       text=True, timeout=5)
-                if child.returncode or "WORKER ok" not in child.stdout:
-                    raise RuntimeError("worker failed: " + child.stderr)
+                read_fd, write_fd = os.pipe()
+                child = subprocess.Popen([sys.executable, __file__, "update_worker", temp, str(write_fd)],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                         pass_fds=(write_fd,))
+                os.close(write_fd)
+                if not select.select([read_fd], [], [], 5)[0]:
+                    child.kill()
+                    child.communicate()
+                    os.close(read_fd)
+                    raise RuntimeError("child lock observation timed out")
+                signal = os.read(read_fd, 1)
+                os.close(read_fd)
+                if signal:
+                    report_lock("blocked" if signal == b"B" else "free")
+                try:
+                    stdout, stderr = child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    raise
+                if child.returncode or "WORKER ok" not in stdout:
+                    raise RuntimeError("worker failed: " + stderr)
             elif scenario == "remove":
                 q.remove_device(145, "pvg0")
             elif scenario == "add":
@@ -165,6 +197,7 @@ with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
             result["writer"] = type(exc).__name__ + ":" + str(exc)
         finally:
             writer_done.set()
+            progress.set()
 
     a = threading.Thread(target=attach, name="attach", daemon=True)
     a.start()
@@ -182,6 +215,7 @@ with tempfile.TemporaryDirectory(prefix="pve-config-writers-") as temp:
     dev = q.find_device(conf, "pvg0")
     print("RESULT attach=" + result["attach"] + " writer=" + result["writer"])
     print("ORDER writer_completed_during_read=" + str(result["writer_completed_during_read"]))
+    print("LOCK writer=" + result["writer_lock"])
     print("OBS device=" + ("present" if dev else "absent"))
     print("OBS args=" + str(dev.get("args") if dev else None))
     print("OBS kms=" + str(dev.get("kms") if dev else None))

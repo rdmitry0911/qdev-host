@@ -44,6 +44,8 @@ static void test(const char *scenario, const char *expected)
     bool ok = run_driver("tests/pve/config_lock_driver.py", scenario, out, sizeof(out)) && strstr(out, expected);
     if (strcmp(scenario, "guards")) {
         ok = ok && strstr(out, "RESULT attach=ok writer=ok\n");
+        ok = ok && strstr(out, "ORDER writer_completed_during_read=False\n") &&
+             strstr(out, "LOCK writer=blocked\n");
         if (strcmp(scenario, "remove")) ok = ok && strstr(out, "OBS kms=/dev/dri/card7:DP-1\n");
     }
     checks++;
@@ -55,6 +57,7 @@ static void test_move(const char *scenario, const char *expected)
     char out[8192] = {0};
     bool ok = run_driver("tests/pve/config_move_lock_driver.py", scenario, out, sizeof(out)) &&
               strstr(out, "RESULT move=ok writer=ok\n") && strstr(out, expected) &&
+              strstr(out, "ORDER writer_completed_during_read=False\n") && strstr(out, "LOCK writer=blocked\n") &&
               strstr(out, "OBS dest_kms=/dev/dri/card7:DP-1\n");
     checks++;
     if (!ok) failures++;
