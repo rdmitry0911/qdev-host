@@ -64,11 +64,34 @@ static int invalid_scenario(void)
     release_sink();
     return failures ? 1 : 0;
 }
+static int exact_and_complete_scenario(void)
+{
+    memset(body, 'P', sizeof(body));
+    if (!start_logger_with_limits(false, 4, 65536) || !accepted_first_record() ||
+        !wait_flag(&sink.entered, WAIT_MS)) return 1;
+    int exact = submit_v2(&core_a, 1, sizeof(body), 20000, TEST_OVERSIZE_EXACT, 0);
+    int complete = submit_v2(&core_b, 3, sizeof(body), sizeof(body), TEST_COMPLETE, 0);
+    check(exact == QDP_HOST_LOG_QUEUED && complete == QDP_HOST_LOG_QUEUED,
+          "trusted oversize and exactly capped complete records are both admitted");
+    release_sink();
+    if (exact != QDP_HOST_LOG_QUEUED || complete != QDP_HOST_LOG_QUEUED) return 1;
+    bool done = wait_terminal(&core_a, 1) && wait_terminal(&core_b, 3);
+    ssize_t n = pread(get_int(&sink.observed_fd), output, sizeof(output) - 1, 0);
+    const char *marker = "\\x5Boversize total=20000]";
+    char *first = n > 0 ? strstr(output, marker) : NULL;
+    check(done && first && !strstr(first + 1, marker) && !strstr(output, "total>=16385"),
+          "the trusted marker appears once and the complete record receives none");
+    check(get_u64(&core_a.oversize[1]) == 1 && get_u64(&core_b.oversize[3]) == 0 &&
+          get_u64(&core_a.delivered[1]) == 1 && get_u64(&core_b.delivered[3]) == 1,
+          "exact oversize and complete delivery preserve separate event counts");
+    return failures ? 1 : 0;
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!qdp_host_async_create_v1 || !qdp_host_async_submit_v1) return 1;
     bool a = run_child("unknown-total provenance and single event", oversize_scenario, SCENARIO_MS);
     bool b = run_child("inconsistent provenance is rejected", invalid_scenario, SCENARIO_MS);
-    return a && b ? 0 : 1;
+    bool c = run_child("trusted total and exact-cap complete", exact_and_complete_scenario, SCENARIO_MS);
+    return a && b && c ? 0 : 1;
 }
