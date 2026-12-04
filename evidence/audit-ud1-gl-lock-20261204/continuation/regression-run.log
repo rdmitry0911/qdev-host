@@ -1,0 +1,6 @@
+disk start minima={'/srv/project': 71494270976, '/tmp': 47382675456} required=42949672960
+journal rc=0
+dry-recovery rc=0
+installer-interface rc=0
+wrapper rc=0
+disk final minima={'/srv/project': 71468056576, '/tmp': 47379992576} required=42949672960

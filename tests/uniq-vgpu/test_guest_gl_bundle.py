@@ -1030,6 +1030,7 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     SENTINEL = "# kext rollback state written by an earlier kext install (SENTINEL)\nINSTALLED_DEST=\"/x\"\n"
     newid, oldid = glcd[:16], oldcd[:16]
     LOCK = "var/db/uniqvgpu-kext-backups/gl-live.lock"
+    GUARD = "var/db/uniqvgpu-kext-backups/gl-live.guard"
     old_sha = sha(old_payload)
 
     def blob(rows):   # UniqVGPUTrustedGLBundles OSData as ioreg prints it: cdhash[20] + flags LE u32 per row
@@ -1077,9 +1078,9 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
         return ("glinst" not in calls and link_of(root) == before and not os.path.exists(os.path.join(root, LIVE))
                 and not os.path.lexists(os.path.join(root, LOCK)) and no_kext_steps(root, calls))
 
-    def live_files(root):   # the GL-live state + pending record + lock, byte for byte (None when absent)
+    def live_files(root):   # GL-live records and lock identities, byte for byte (None when absent)
         out = {}
-        for rel in (LIVE + "/state.sh", LIVE + "/pending.sh", LOCK):
+        for rel in (LIVE + "/state.sh", LIVE + "/pending.sh", LOCK, GUARD):
             pth = os.path.join(root, rel)
             out[rel] = open(pth, "rb").read() if os.path.isfile(pth) else (os.path.lexists(pth) or None)
         return out
@@ -1124,7 +1125,8 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
     seed(root)
     rc, out, calls = run1(root, [fx_live, "--gl-only", "--dry-run"])
     check("--gl-only --dry-run: every GL STOP-IF passes, nothing changes (no installer call, link on N, no GL-live state)",
-          rc == 0 and "DRY-RUN" in out and unchanged(root, calls, vdir(root, oldid)), out + calls)
+          rc == 0 and "DRY-RUN" in out and unchanged(root, calls, vdir(root, oldid))
+          and not os.path.lexists(os.path.join(root, GUARD)), out + calls)
     rc, out, calls = run1(root, [fx_live, "--gl-only", "--yes"])
     lines = calls.splitlines()
     check("--gl-only rc 0", rc == 0, out)
@@ -1152,8 +1154,9 @@ def live_gl_tests(tmp, src, kext, ktar, ksha, inst, glsha, glcd, oldcd, old_payl
           st.get("GL_LIVE_INSTALLER") == f"install-gpu-bundle.{B2_SHA256}.sh"
           and st.get("GL_LIVE_INSTALLER_SHA") == B2_SHA256
           and os.path.isfile(saved) and open(saved).read() == REVIEWED_B2, st)
-    check("no pending record and no lock left after a completed --gl-only",
-          not os.path.exists(os.path.join(root, LIVE, "pending.sh")) and not os.path.lexists(os.path.join(root, LOCK)))
+    check("no pending record or legacy lock directory after a completed --gl-only; guard remains regular",
+          not os.path.exists(os.path.join(root, LIVE, "pending.sh")) and not os.path.lexists(os.path.join(root, LOCK))
+          and os.path.isfile(os.path.join(root, GUARD)) and not os.path.islink(os.path.join(root, GUARD)))
     check("output: GPU_BUNDLE_OK/ACTIVE/PREVIOUS shown; live now, new GL processes load it, running ones keep their "
           "image, no reboot",
           f"GPU_BUNDLE_OK UniqVGPUGL {glsha}" in out and f"GPU_BUNDLE_PREVIOUS UniqVGPUGL {oldid}" in out
@@ -1363,6 +1366,7 @@ def start_install(root, args, extra_env):
 def live_r2_tests(tmp, fx_live, glsha, glcd, oldcd, oldid, newid, old_sha, avdcd, seed, run1, link_of, vdir, unchanged,
                   no_kext_steps, live_files, blob, LIVE_ENV, LIVE, LOCK, KSTATE, SENTINEL):
     """r2 items 2, 3, 5, 6 on the live paths (boundary doubles; not guest evidence)."""
+    GUARD = os.path.join(os.path.dirname(LOCK), "gl-live.guard")
     def glinst(calls):
         return [l for l in calls.splitlines() if l.startswith("glinst ")]
 
@@ -1437,9 +1441,10 @@ def live_r2_tests(tmp, fx_live, glsha, glcd, oldcd, oldid, newid, old_sha, avdcd
           and pend.get("GL_PEND_TO_SHA") == glsha, f"rc={rc} pend={pend} {out}")
     rc, out, calls = run1(root, ["--gl-rollback"])
     st = read_state(st_path(root))
-    check("the next live run takes over the stale lock, commits the pending transition from the link, then rolls back "
+    check("the next live run acquires the guard, commits the pending transition from the link, then rolls back "
           "to N: link on N, state active N / previous N+1, no pending record",
-          rc == 0 and "stale" in out and "pending transition committed" in out and link_of(root) == vdir(root, oldid)
+          rc == 0 and os.path.isfile(os.path.join(root, GUARD)) and "pending transition committed" in out
+          and link_of(root) == vdir(root, oldid)
           and st.get("GL_LIVE_ACTIVE") == oldid and st.get("GL_LIVE_PREVIOUS") == newid
           and not os.path.exists(os.path.join(root, LIVE, "pending.sh")), out + calls)
 

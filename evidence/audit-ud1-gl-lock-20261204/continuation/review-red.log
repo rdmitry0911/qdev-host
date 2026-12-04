@@ -1,0 +1,140 @@
+disk start minima={'/srv/project': 71491518464, '/tmp': 47352233984} required=42949672960
+FAIL stale takeover retains exactly one active installer
+  reached=1 settled=1 a.remove=1 b.remove=1 a.entered=1 b.entered=1 a.rc=-1 b.rc=-1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-stale (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-stale/tmp/uniqvgpu-install.FQ20Z5/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   GL-live lock /tmp/gl-lock-lifetime-8sDqgs/root-stale/var/db/uniqvgpu-kext-backups/gl-live.lock of pid 2147483647 is stale (no such process): taken over
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-stale (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-stale/tmp/uniqvgpu-install.AMfQDG/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   GL-live lock /tmp/gl-lock-lifetime-8sDqgs/root-stale/var/db/uniqvgpu-kext-backups/gl-live.lock of pid 2147483647 is stale (no such process): taken over
+guest-install: GL-live: an earlier live run left a pending transition (/tmp/gl-lock-lifetime-8sDqgs/root-stale/var/db/uniqvgpu-kext-backups/gl-live/pending.sh): resolving it from the link
+guest-install:   OK  GL-live pending transition discarded: the link still holds 0123590f97e6af59: nothing flipped
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+FAIL interruption before PID publication does not permanently block
+  reached=1 hooked=1 a.rc=-1 b.rc=2
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-no-pid (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-no-pid/tmp/uniqvgpu-install.oB0Qry/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-no-pid (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-no-pid/tmp/uniqvgpu-install.jMNJ0p/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install: STOP-IF: another GL live operation holds /tmp/gl-lock-lifetime-8sDqgs/root-no-pid/var/db/uniqvgpu-kext-backups/gl-live.lock (pid ?); --gl-only changed nothing
+FAIL surviving installer keeps exclusion after wrapper death
+  entered=1 settled=1 installer_alive=1 installer_pid=1971052 b.rc=-1 b.entered=1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-child (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-child/tmp/uniqvgpu-install.6KQX1o/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-child (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-child/tmp/uniqvgpu-install.7kKQ0f/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   GL-live lock /tmp/gl-lock-lifetime-8sDqgs/root-child/var/db/uniqvgpu-kext-backups/gl-live.lock of pid 1970908 is stale (no such process): taken over
+guest-install: GL-live: an earlier live run left a pending transition (/tmp/gl-lock-lifetime-8sDqgs/root-child/var/db/uniqvgpu-kext-backups/gl-live/pending.sh): resolving it from the link
+guest-install:   OK  GL-live pending transition discarded: the link still holds 0123590f97e6af59: nothing flipped
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+PASS guard releases and pending transition recovers after the surviving installer exits
+FAIL symlinked lock guard is refused before mutation
+  settled=1 entered=1 rc=-1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-guard-link (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-guard-link/tmp/uniqvgpu-install.TKAQik/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+FAIL nonregular lock guard is refused before mutation
+  settled=1 entered=1 rc=-1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-guard-directory (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-guard-directory/tmp/uniqvgpu-install.UEIyiZ/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+FAIL unavailable lock tool is refused before mutation
+  settled=1 entered=1 rc=-1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-missing-perl (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-missing-perl/tmp/uniqvgpu-install.6sa6bi/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+FAIL lock-tool failure is refused before mutation
+  settled=1 entered=1 rc=-1
+guest-install: TEST ROOT /tmp/gl-lock-lifetime-8sDqgs/root-failed-perl (doubles, not a guest)
+guest-install: reading uniq-vgpu bundle manifest
+guest-install:   OK  staged the manifest and SHA256SUMS into /tmp/gl-lock-lifetime-8sDqgs/root-failed-perl/tmp/uniqvgpu-install.KGJlwC/pkg (the source directory is not read again)
+guest-install: manifest reader: python3
+guest-install:   OK  GL tar + installer staged and match SHA256SUMS
+guest-install:   OK  GL bundle UniqVGPUGL sha256 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 (installer gl/install-gpu-bundle.sh)
+guest-install:   OK  GL CDHash a6fad02b15f4be225195a46769d933ddf2c9364a = manifest gl.cdhash (version id a6fad02b15f4be22)
+guest-install:   OK  package declaration: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in gl.trusted_cdhashes
+guest-install:   OK  IOGLBundleName = "UniqVGPUGL" published this boot
+guest-install: live trust: UniqVGPUTrustedGLBundles generation 2, 2 GL-family cdhash(es)
+guest-install:   OK  trust precondition: CDHash a6fad02b15f4be225195a46769d933ddf2c9364a is in the live GL trust (generation 2)
+guest-install: installing GL bundle live: UNIQVGPU_GL_TRUST=<live GL rows> bash gl/install-gpu-bundle.sh install UniqVGPUGL <extracted bundle> 0d54f919b23f7e6fec2dd8130f6ac56a08ec781cca4b27f64bdf839a9b213d80 a6fad02b15f4be225195a46769d933ddf2c9364a
+PASS a live legacy owner remains a refusal
+PASS an unidentifiable legacy owner remains a refusal
+RESULT 3 passed, 7 failed
+disk final minima={'/srv/project': 71491387392, '/tmp': 47350808576} required=42949672960

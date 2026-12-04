@@ -1,0 +1,2 @@
+disk start minima={'/srv/project': 71469498368, '/tmp': 47352233984} required=42949672960
+disk final minima={'/srv/project': 71469498368, '/tmp': 47352004608} required=42949672960

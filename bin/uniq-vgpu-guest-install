@@ -100,7 +100,8 @@ GL_OLD_NAMES="AppleVirglGL"   # former name; retired by the installer if still p
 GL_LIVE_DIR="$BACKUP_DIR/gl-live"
 GL_LIVE_STATE="$GL_LIVE_DIR/state.sh"
 GL_LIVE_PENDING="$GL_LIVE_DIR/pending.sh"   # a transition recorded before the installer runs (gl_terminal)
-GL_LIVE_LOCK="$BACKUP_DIR/gl-live.lock"     # one live GL operation at a time (gl_lock)
+GL_LIVE_LOCK="$BACKUP_DIR/gl-live.lock"     # pre-guard candidate's legacy PID directory
+GL_LIVE_GUARD="$BACKUP_DIR/gl-live.guard"  # stable inode: never rename or unlink while in use
 # The versioned B2 interface identified by the W2 audit. A new installer must
 # be reviewed before its bytes can be admitted to the live transition.
 GL_LIVE_B2_SHA256=90b8164f08c371d046c035c17d60a99e97038c33413086bd8d4e4215b51c81fb
@@ -227,25 +228,57 @@ gl_live_trust() {
   say "live trust: UniqVGPUTrustedGLBundles generation $GL_LIVE_GEN, $(printf '%s' "$GL_LIVE_ROWS" | grep -c .) GL-family cdhash(es)"
 }
 gl_live_trusts() { printf '%s' "$GL_LIVE_ROWS" | grep -qx "$1"; }
-# The GL-live lock: one live GL operation at a time (mkdir is atomic; the holder's pid inside). A lock whose pid no
-# longer runs (an interrupted run) is taken over; any other holder stops the second operation before any change.
+# Cooperating live wrappers hold one advisory lock through the installer and
+# terminal. Descriptor 9 stays open in the wrapper and its installer children;
+# never explicitly unlock it, since a surviving child must keep exclusion.
 gl_lock() {
   mkdir -p "$BACKUP_DIR" || stop "cannot create $BACKUP_DIR; $GL_HINT"
-  if ! mkdir "$GL_LIVE_LOCK" 2>/dev/null; then
-    _h="$(cat "$GL_LIVE_LOCK/pid" 2>/dev/null)"
-    if [[ "$_h" =~ ^[0-9]+$ ]] && ! kill -0 "$_h" 2>/dev/null; then
-      say "  GL-live lock $GL_LIVE_LOCK of pid $_h is stale (no such process): taken over"
-      rm -rf "$GL_LIVE_LOCK"
-      mkdir "$GL_LIVE_LOCK" 2>/dev/null || stop "another GL live operation took $GL_LIVE_LOCK; $GL_HINT"
-    else
-      stop "another GL live operation holds $GL_LIVE_LOCK (pid ${_h:-?}); $GL_HINT"
-    fi
-  fi
-  echo "$$" > "$GL_LIVE_LOCK/pid" || { rm -rf "$GL_LIVE_LOCK"; stop "cannot write $GL_LIVE_LOCK/pid; $GL_HINT"; }
+  [ -x "$ROOT/usr/bin/perl" ] || stop "cannot use /usr/bin/perl for the GL-live lock; $GL_HINT"
+  { [ ! -L "$GL_LIVE_GUARD" ] && { [ ! -e "$GL_LIVE_GUARD" ] || [ -f "$GL_LIVE_GUARD" ]; }; } \
+    || stop "GL-live guard $GL_LIVE_GUARD is not a regular file destination; $GL_HINT"
+  _gl_umask="$(umask)"; umask 077
+  { exec 9<> "$GL_LIVE_GUARD"; } 2>/dev/null || { umask "$_gl_umask"; stop "cannot open GL-live guard $GL_LIVE_GUARD; $GL_HINT"; }
+  umask "$_gl_umask"
+  { [ ! -L "$GL_LIVE_GUARD" ] && [ -f "$GL_LIVE_GUARD" ] && [ "$GL_LIVE_GUARD" -ef /dev/fd/9 ]; } \
+    || stop "GL-live guard $GL_LIVE_GUARD changed while opening; $GL_HINT"
+  "$ROOT"/usr/bin/perl -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
+    exit 0 if flock(STDIN, LOCK_EX | LOCK_NB);
+    exit(($! == EAGAIN || $! == EWOULDBLOCK) ? 75 : 74);
+  ' <&9 2>/dev/null
+  _gl_rc=$?
+  case "$_gl_rc" in
+    0) ;;
+    75) stop "another GL live operation holds $GL_LIVE_GUARD; $GL_HINT" ;;
+    *) stop "cannot acquire GL-live guard $GL_LIVE_GUARD (lock status $_gl_rc); $GL_HINT" ;;
+  esac
   GL_LOCKED=1
+  { [ ! -L "$GL_LIVE_GUARD" ] && [ -f "$GL_LIVE_GUARD" ] && [ "$GL_LIVE_GUARD" -ef /dev/fd/9 ]; } \
+    || stop "GL-live guard $GL_LIVE_GUARD changed while locking; $GL_HINT"
+
+  # W2 was not published with the old PID protocol. Refuse a live or
+  # unidentifiable legacy owner; remove only a definitely absent PID while
+  # serialized with other guard-aware wrappers. Cross-version cutover must
+  # still be quiescent: older wrappers do not consult this guard.
+  if [ -e "$GL_LIVE_LOCK" ] || [ -L "$GL_LIVE_LOCK" ]; then
+    { [ -d "$GL_LIVE_LOCK" ] && [ ! -L "$GL_LIVE_LOCK" ]; } \
+      || stop "legacy GL-live lock $GL_LIVE_LOCK is not a directory; $GL_HINT"
+    _gl_pid="$(cat "$GL_LIVE_LOCK/pid" 2>/dev/null)"
+    "$ROOT"/usr/bin/perl -MErrno=ESRCH -e '
+      my $pid = shift;
+      exit 2 unless defined($pid) && $pid =~ /\A[1-9][0-9]{0,9}\z/ && $pid <= 2147483647;
+      exit 0 if kill 0, $pid;
+      exit($! == ESRCH ? 1 : 2);
+    ' "$_gl_pid" 2>/dev/null
+    _gl_legacy_rc=$?
+    case "$_gl_legacy_rc" in
+      1) rm -rf "$GL_LIVE_LOCK" && [ ! -e "$GL_LIVE_LOCK" ] && [ ! -L "$GL_LIVE_LOCK" ] \
+           || stop "cannot remove stale legacy GL-live lock $GL_LIVE_LOCK; $GL_HINT" ;;
+      *) stop "another GL live operation holds or may hold $GL_LIVE_LOCK (pid ${_gl_pid:-?}); $GL_HINT" ;;
+    esac
+  fi
 }
 gl_unlock() {
-  [ "${GL_LOCKED:-0}" = 1 ] && [ "$(cat "$GL_LIVE_LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$GL_LIVE_LOCK"
+  [ "${GL_LOCKED:-0}" = 1 ] && exec 9>&-
   GL_LOCKED=0
 }
 # One qualified transition, shared by --gl-only (install) and --gl-rollback (activate). Before the installer runs, a
@@ -470,7 +503,7 @@ DEST="$DEST_DIR/UniqVGPU.kext"   # refined once we know the bundle basename
 # ------------------------------------------------------------------ root
 [ "$(id -u)" = "0" ] || stop "must run under sudo (need root for /Library + kmutil)"
 
-# the work directory and the GL-live lock end with the run (a run killed hard leaves a stale lock: taken over later)
+# The work directory and this wrapper's guard reference end with the run.
 WORK=""; GL_LOCKED=0
 cleanup() { gl_unlock; [ -n "$WORK" ] && rm -rf "$WORK"; }
 trap cleanup EXIT

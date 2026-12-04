@@ -1,0 +1,10 @@
+disk start minima={'/srv/project': 71494664192, '/tmp': 47382675456} required=42949672960
+PASS stale takeover retains exactly one active installer
+PASS interruption before PID publication does not permanently block
+PASS surviving installer keeps exclusion after wrapper death
+PASS symlinked lock guard is refused before mutation
+PASS nonregular lock guard is refused before mutation
+PASS unavailable lock tool is refused before mutation
+PASS a live legacy owner remains a refusal
+RESULT 7 passed, 0 failed
+disk final minima={'/srv/project': 71494664192, '/tmp': 47381614592} required=42949672960
