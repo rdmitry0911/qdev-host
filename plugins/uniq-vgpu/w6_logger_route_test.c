@@ -85,10 +85,16 @@ int main(int argc, char **argv)
         check_route(real_core_extra, "stderr", ",log=stderr", true, false);
         check_route(real_core_extra, "host", ",log=host", true, true);
     }
-    check_bad_arg_route(real_core, "default", "", false);
-    check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
-    check_bad_arg_route(real_core_extra, "default", "", true);
-    check_bad_arg_route(real_core_extra, "stderr", ",log=stderr", true);
+    if (!getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
+        check_bad_arg_route(real_core, "default", "", false);
+        check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
+        check_bad_arg_route(real_core_extra, "default", "", true);
+        check_bad_arg_route(real_core_extra, "stderr", ",log=stderr", true);
+    }
+    /* During setup failure the shim's host service window is not yet open,
+     * so even a host-selected message uses the shim's stderr consumer. */
+    check_bad_arg_route(real_core, "host", ",log=host", false);
+    check_bad_arg_route(real_core_extra, "host", ",log=host", true);
     printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
     return failures ? 1 : 0;
 }
