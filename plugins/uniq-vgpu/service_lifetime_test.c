@@ -269,13 +269,14 @@ int main(int argc, char **argv)
     bool logger_burst = argc == 5 && !strcmp(argv[4], "logger-burst");
     bool logger_retire = argc == 5 && !strcmp(argv[4], "logger-retire");
     bool logger_sink_fail = argc == 5 && !strcmp(argv[4], "logger-sink-fail");
+    bool logger_cut = argc == 5 && !strcmp(argv[4], "logger-admission-cut");
     bool blocked_error = argc == 5 && !strcmp(argv[4], "notify-eventfd-blocked");
     bool no_eventfd = argc == 5 && (!strcmp(argv[4], "notify-eventfd") || blocked_error);
     bool no_thread = argc == 5 && !strcmp(argv[4], "notify-thread");
     bool no_notifier = no_eventfd || no_thread;
     int fd, r, fd_before = -1;
 
-    if ((argc != 4 && !short_timeout && !no_cap && !refuse && !notify_drain && !notify_order && !notify_retire && !admission_race && !admission_open && !logger_burst && !logger_retire && !logger_sink_fail && !no_notifier) || !mkdtemp(dir)) return 2;
+    if ((argc != 4 && !short_timeout && !no_cap && !refuse && !notify_drain && !notify_order && !notify_retire && !admission_race && !admission_open && !logger_burst && !logger_retire && !logger_sink_fail && !logger_cut && !no_notifier) || !mkdtemp(dir)) return 2;
     snprintf(sock, sizeof(sock), "%s/device.sock", dir);
     snprintf(shmfile, sizeof(shmfile), "%s/stub.shm", dir);
     snprintf(logfile, sizeof(logfile), "%s/shim.log", dir);
@@ -525,6 +526,43 @@ int main(int argc, char **argv)
         summary = wait_log_count(logfile, "core #1", "level=2 dropped=", 1);
         check(!r && failed_seen && shutdown_done && summary,
               "an observable shim-sink failure is counted and summarized after output resumes during shutdown");
+        printf("RESULT %d checks, %d failures\n", checks, failures);
+        fflush(NULL);
+        _exit(failures ? 1 : 0);
+    }
+    if (logger_cut) {
+        qdp_control_reply quiet_reply = { .size = sizeof(quiet_reply), .fn = reply_ignore };
+        struct Reload reload = { .ops = ops, .priv = priv };
+        pthread_t reloader;
+        char held_path[180];
+        bool held, reload_done, first_done, second_done;
+        unsigned prior, host_calls;
+        setenv("UVG_TEST_FAULT_DIR", dir, 1);
+        snprintf(held_path, sizeof(held_path), "%s/shim_log_admitted_held", dir);
+        if (!create_marker(dir, "shim_pause_log_admitted")) return 2;
+        prior = log_count(logfile, "core #1", "test nonblocking core log");
+        r = ops->control(priv, "test-core-log", 0, &quiet_reply);
+        held = !r && wait_file(held_path, 1000);
+        if (!create_marker(dir, "shim_drain_short")) return 2;
+        snprintf(reload.path, sizeof(reload.path), "core:%s", argv[3]);
+        if (pthread_create(&reloader, NULL, reload_thread, &reload)) return 2;
+        for (unsigned i = 0; i < 1500 && !__atomic_load_n(&reload.done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        reload_done = __atomic_load_n(&reload.done, __ATOMIC_SEQ_CST);
+        check(held && reload_done && reload.rc == -ETIMEDOUT && !shm->slot[0].export_calls,
+              "a pre-admitted paused log callback is drained or causes bounded refusal before export");
+        if (!create_marker(dir, "shim_release_log_admitted")) return 2;
+        pthread_join(reloader, NULL);
+        first_done = wait_log_count(logfile, "core #1", "test nonblocking core log", prior + 1);
+        host_calls = count(&host_log_entered);
+        r = ops->control(priv, "test-core-log", 0, &quiet_reply);
+        second_done = wait_log_count(logfile, "core #1", "test nonblocking core log", prior + 2);
+        check(first_done && !r && second_done && count(&host_log_entered) == host_calls,
+              "a post-close log uses the shim sink without a new host admission");
+        r = prepare ? prepare(priv) : -ENOSYS;
+        __atomic_store_n(&phase, 2, __ATOMIC_SEQ_CST);
+        if (r == 0) ops->teardown(priv);
+        check(r == 0 && count(&after[3]) == 0,
+              "a successful drain and teardown do not start a later host log callback");
         printf("RESULT %d checks, %d failures\n", checks, failures);
         fflush(NULL);
         _exit(failures ? 1 : 0);
