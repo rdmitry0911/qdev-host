@@ -96,9 +96,18 @@ check.
 
 ## backend=v4l2: a V4L2 stateful hardware decoder (arm64 iris VPU, L22 B1, 2026-12-04)
 
-`backend=v4l2[,v4l2_dev=/dev/videoN]` (default `/dev/video0`) decodes on a V4L2 stateful mem2mem decoder
-(`vtpv_v4l2.c`), e.g. the Qualcomm iris VPU of the arm64 laptop. It is H.264 only and NV12 only, and it is never a
-fallback: an unusable node leaves the device without codecs. `v4l2_dev=` is accepted with `backend=v4l2` only.
+`backend=v4l2[,v4l2_dev=/dev/videoN]` (default `/dev/video0`; an empty value is the default) decodes on a V4L2
+stateful mem2mem decoder (`vtpv_v4l2.c`), e.g. the Qualcomm iris VPU of the arm64 laptop. It is H.264 only and NV12
+only, and it is never a fallback: an unusable node leaves the device without codecs, and `force_h264=1` is ignored
+with it. A non-empty `v4l2_dev=` is accepted with `backend=v4l2` only.
+
+**Served domain and terminal outcomes (B1 r2, the QMAC ruling 20261204T144715Z).** `vtpv_v4l2.h` is the contract:
+the device's enumerated H.264 frame-size range capped at 4096 (a device without a range is refused); the CAPTURE
+compose rectangle at its origin and the plane `data_offset`, with the payload checked per picture; the old sequence
+drained to its LAST buffer on a resolution change; a picture the decoder holds is drained
+(`V4L2_DEC_CMD_STOP/START`) within the unit's bound; a fatal condition (POLLERR, a failing dequeue on either queue)
+reopens the instance, which first receives every held parameter set (avcC and later in-band, latest per id), and
+recovery waits for an IDR; carried non-picture units are bounded at 64 KiB.
 
 **Admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
@@ -110,7 +119,13 @@ the admission refuses fails its unit.
 Built wherever `<linux/videodev2.h>` exists; `VT_V4L2=0` leaves it out. Tests:
 
 - `test-v4l2-admit`: SPS admission against spec-syntax fixtures, no device.
-- `test-vt-identity`: selection and refusals.
+- `test-vt-identity`: selection and refusals; with V4L2 it installs the V4L2 boundary double into the plugin
+  (its `vtpv_v4l2_set_sys`) for the plugin-level open, the up-line and the cleanup of a refused setup.
+- `test-v4l2-engine [DEV PAYLOAD_A [PAYLOAD_B]]`: the production backend against `test_v4l2_double.c` (a
+  deterministic V4L2 stateful-decoder boundary double: geometry, domain, resolution change, fatal and OUTPUT-dequeue
+  reset, deferred pictures, carry bound, each with landed-pixel checks) and through the session engine + decode worker
+  with the device's direct landing (two interleaved sessions, terminal outcomes); with a device, the engine part runs
+  live on recorded payloads. Also built with ASan/UBSan. The double is not evidence of real decoder behaviour.
 - `test-v4l2-payload DEV DIR... DIR:refuse`, live: MD5 against the x86 software oracle per decode index, through the
   vtable and the device's direct landing; also in-band parameter sets and two interleaved sessions. Payloads come from
   `gva-payload ... h264nob|h264nobhigh`.

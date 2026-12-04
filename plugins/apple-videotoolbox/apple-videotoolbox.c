@@ -1203,10 +1203,11 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
      * hosts with no usable hardware decoder); it is only ever chosen explicitly -
      * auto never falls back from hardware to software. `threads=` (sw only): slice
      * threads. */
+    int v4l2 = 0;            /* backend=v4l2 was asked for (VT-V4L2-SELECT-01) */
     {
         char want[16] = "auto";
         const char *gpu = NULL, *q;
-        int try_nvdec, try_vaapi, legacy, sw, v4l2;
+        int try_nvdec, try_vaapi, legacy, sw;
         /* VT-SW-ARGS-01: the backend key alone selects (a whole `backend=` token; "backend=sw" inside another
          * argument's value has no authority), and a value that does not fit is refused, never truncated */
         if (vt_arg(args, "backend", want, sizeof want) < 0) {
@@ -1223,17 +1224,19 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         try_vaapi = !sw && !v4l2 && strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
         {
             /* VT-V4L2-SELECT-01 (L22 B1, apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md): backend=v4l2 is a
-             * V4L2 stateful hardware decoder (v4l2_dev=, default /dev/video0), chosen only explicitly; it never falls
-             * back to another backend or to software, and admits only non-reordering H.264 (vtpv_v4l2.h). v4l2_dev=
-             * belongs to backend=v4l2 only and is validated whole (VT-SW-ARGS-01). */
-            char vdev[96] = "/dev/video0";
+             * V4L2 stateful hardware decoder (v4l2_dev=, default /dev/video0; an empty value is the default, as the
+             * JSON field says), chosen only explicitly; it never falls back to another backend or to software (nor to
+             * the force_h264 selection stub), and admits only non-reordering H.264 (vtpv_v4l2.h). A non-empty
+             * v4l2_dev= belongs to backend=v4l2 only and is validated whole (VT-SW-ARGS-01). */
+            char vdev[96] = "";
             int vr = vt_arg(args, "v4l2_dev", vdev, sizeof vdev);
-            if (vr < 0 || (vr > 0 && (!v4l2 || strncmp(vdev, "/dev/", 5) != 0))) {
+            if (vr < 0 || (vr > 0 && vdev[0] && (!v4l2 || strncmp(vdev, "/dev/", 5) != 0))) {
                 vt_log(d, 1, "bad v4l2_dev= in the plugin args (backend=v4l2 only, a /dev/ path under 96 bytes)");
                 pthread_mutex_destroy(&d->m);
                 free(d);
                 return -EINVAL;
             }
+            if (!vdev[0]) snprintf(vdev, sizeof vdev, "/dev/video0");
             if (v4l2) {
 #ifdef VTPV_HAVE_V4L2
                 rc = vtpv_v4l2_open(vdev, &d->v4l2, err, sizeof(err));
@@ -1241,9 +1244,11 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                     vt_log(d, 1, "V4L2 decoder unavailable: %s; the device will advertise no codecs", err);
                     d->v4l2 = NULL;
                 } else {
+                    char desc[160];
+                    vtpv_v4l2_describe(d->v4l2, desc, sizeof desc);
                     d->be = vtpv_v4l2_backend();
                     vt_log(d, 2, "V4L2 stateful decoder %s (backend=v4l2): H.264 only, non-reordering streams only "
-                                 "(pic_order_cnt_type 2)", vdev);
+                                 "(pic_order_cnt_type 2); %s", vdev, desc);
                 }
 #else
                 vt_log(d, 1, "backend=v4l2 needs the V4L2 build (VT_V4L2=1): the device will advertise no codecs");
@@ -1263,6 +1268,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                 if (!sw || l < 0 || l > VT_SW_THREADS_MAX) {
                     vt_log(d, 1, "bad threads=%s in the plugin args (backend=sw only, 0..%d)", tr > 0 ? tv : "(too long)",
                            VT_SW_THREADS_MAX);
+                    VT_V4L2_CLOSE(d);   /* backend=v4l2 opened above: its owner goes with the refused device */
                     pthread_mutex_destroy(&d->m);
                     free(d);
                     return -EINVAL;
@@ -1329,7 +1335,10 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
             }
         }
     }
-    if (!d->be && args && strstr(args, "force_h264=1")) {
+    if (!d->be && v4l2 && args && strstr(args, "force_h264=1"))
+        vt_log(d, 1, "force_h264=1 ignored with backend=v4l2: the device advertises no codecs (no stub decoder for an "
+                     "explicit hardware backend)");
+    if (!d->be && !v4l2 && args && strstr(args, "force_h264=1")) {
         vt_log(d, 1, "force_h264=1: advertising a fallback H.264 decoder "
                      "(decode UNSUPPORTED; decoder-SELECTION experiment only)");
         d->be = &fake_h264_be;

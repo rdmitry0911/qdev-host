@@ -22,17 +22,51 @@
 #define NOUT   2
 #define MAXCAP 32
 #define MAXDEC 64
-#define H264_MAXDIM 4096u   /* the H.264 limit the stream core advertises (vtpv_lavc_query_caps) */
+#define NSPS   32
+#define NPPS   256
+
+/* internal outcomes of the wait (never returned to the caller) */
+#define R_FATAL  (-100)   /* VT-V4L2-FATAL-01: reset the instance */
+
+/* ---- the system-call boundary ---------------------------------------------------------------------------------- */
+
+static int sys_open(const char *p, int fl) { return open(p, fl); }
+static int sys_close(int fd) { return close(fd); }
+static int sys_ioctl(int fd, unsigned long r, void *a) { return ioctl(fd, r, a); }
+static int sys_poll1(int fd, short ev, short *rev, int ms)
+{
+    struct pollfd p = { .fd = fd, .events = ev };
+    int r = poll(&p, 1, ms);
+    *rev = r > 0 ? p.revents : 0;
+    return r;
+}
+static void *sys_mmap(size_t len, int prot, int fd, int64_t off)
+{
+    void *p = mmap(NULL, len, prot, MAP_SHARED, fd, (off_t)off);
+    return p == MAP_FAILED ? NULL : p;
+}
+static int sys_munmap(void *p, size_t len) { return munmap(p, len); }
+static const vtpv_v4l2_sys g_libc = { sys_open, sys_close, sys_ioctl, sys_poll1, sys_mmap, sys_munmap };
+static const vtpv_v4l2_sys *S = &g_libc;
+
+void vtpv_v4l2_set_sys(const vtpv_v4l2_sys *s) { S = s ? s : &g_libc; }
+
+static int g_live;
+int vtpv_v4l2_live(void) { return __atomic_load_n(&g_live, __ATOMIC_SEQ_CST); }
+
+/* ---- state ------------------------------------------------------------------------------------------------------ */
 
 struct vtpv_v4l2 {
     char      dev[128];
-    uint32_t  max_w, max_h;
-    unsigned  wait_ms;
+    uint32_t  min_w, min_h, max_w, max_h, dev_max_w, dev_max_h;
+    int       can_drain;
+    unsigned  wait_ms, drain_ms;
     uint32_t  next_id;
     vtpv_v4l2_dec *decs[MAXDEC];
 };
 
 typedef struct mbuf { uint8_t *p; size_t len; } mbuf;
+typedef struct psn  { uint8_t *p; size_t len; } psn;   /* one parameter-set NAL (header byte first) */
 
 struct vtpv_v4l2_dec {
     vtpv_v4l2 *v;
@@ -40,22 +74,25 @@ struct vtpv_v4l2_dec {
     int        fd;
     uint32_t   w, h;            /* description size                          */
     int        nls;             /* avcC NAL length size                      */
-    uint8_t   *hdr;  size_t hdr_len;    /* avcC SPS/PPS as Annex-B           */
-    uint8_t   *carry; size_t carry_len, carry_cap; /* non-VCL NALs for the next picture unit */
+    psn        sps[NSPS], pps[NPPS];               /* latest admitted per id */
+    uint8_t   *carry; size_t carry_len, carry_cap; /* non-VCL NALs for the next picture unit (Annex-B) */
     int        need_hdr, need_idr, out_on, cap_on, first;
     mbuf       ob[NOUT]; int ob_free[NOUT]; unsigned nout;
     mbuf       cb[MAXCAP]; unsigned ncap;
-    uint32_t   vis_w, vis_h, bpl, scan;
+    uint32_t   bpl, scan, need;                    /* need: bytes from data_offset that the rectangle's rows use */
+    uint32_t   vis_x, vis_y, vis_w, vis_h;
     int        held;            /* CAPTURE index of the current picture, -1  */
+    uint32_t   held_off;        /* its plane data_offset                     */
     uint64_t   seq;
-    unsigned   wait_ms;
+    unsigned   wait_ms, drain_ms;
+    int        can_drain;
     vtpv_v4l2_stats st;
 };
 
 static int xioctl(int fd, unsigned long req, void *arg)
 {
     int r;
-    do r = ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
+    do r = S->ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
     return r;
 }
 
@@ -66,9 +103,9 @@ static double now_ms(void)
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
-/* ---- H.264 SPS: V4L2-ADMIT-01 (ITU-T H.264 7.3.2.1.1) ----------------------------------------------------- */
+/* ---- H.264 bitstream: RBSP, V4L2-ADMIT-01 (ITU-T H.264 7.3.2.1.1), parameter-set ids (7.3.2.1.1, 7.3.2.2) ------- */
 
-typedef struct rbsp { uint8_t *b; size_t n, pos; int err; } rbsp;
+typedef struct rbsp { const uint8_t *b; size_t n, pos; int err; } rbsp;
 
 static uint32_t rb_u(rbsp *r, int bits)
 {
@@ -104,23 +141,31 @@ static void scaling_list(rbsp *r, int size)
     }
 }
 
+/* the RBSP of a NAL after its header byte (emulation-prevention bytes dropped), at most cap bytes */
+static size_t to_rbsp(const uint8_t *nal, size_t len, uint8_t *buf, size_t cap)
+{
+    size_t i, n = 0;
+    int z = 0;
+    for (i = 1; i < len && n < cap; i++) {
+        if (z >= 2 && nal[i] == 3) { z = 0; continue; }
+        buf[n++] = nal[i];
+        z = nal[i] ? 0 : z + 1;
+    }
+    return n;
+}
+
 int vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why)
 {
     static const char *dummy;
     uint8_t buf[512];
-    size_t i, n = 0;
-    int z = 0, chroma = 1, bd_l = 0, bd_c = 0, poc, frame_mbs_only;
+    size_t i;
+    int chroma = 1, bd_l = 0, bd_c = 0, poc, frame_mbs_only;
     rbsp r;
 
     if (!why) why = &dummy;
     *why = NULL;
     if (!sps || len < 4 || (sps[0] & 0x1f) != 7) { *why = "not an SPS"; return -1; }
-    for (i = 1; i < len && n < sizeof buf; i++) {          /* RBSP: drop emulation-prevention bytes */
-        if (z >= 2 && sps[i] == 3) { z = 0; continue; }
-        buf[n++] = sps[i];
-        z = sps[i] ? 0 : z + 1;
-    }
-    r = (rbsp){ buf, n, 0, 0 };
+    r = (rbsp){ buf, to_rbsp(sps, len, buf, sizeof buf), 0, 0 };
     uint32_t profile = rb_u(&r, 8);
     (void)rb_u(&r, 16);                                    /* constraint flags, level_idc */
     (void)rb_ue(&r);                                       /* seq_parameter_set_id */
@@ -161,58 +206,127 @@ int vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why)
     return 1;
 }
 
-/* ---- device ------------------------------------------------------------------------------------------------- */
+/* seq_parameter_set_id (type 7) / pic_parameter_set_id (type 8): 0..31 / 0..255, or -1 malformed */
+static int ps_id(const uint8_t *nal, size_t len)
+{
+    uint8_t buf[16];
+    rbsp r = { buf, to_rbsp(nal, len, buf, sizeof buf), 0, 0 };
+    uint32_t id;
+    if ((nal[0] & 0x1f) == 7) {
+        (void)rb_u(&r, 24);                                /* profile_idc, constraint flags, level_idc */
+        id = rb_ue(&r);
+        return r.err || id >= NSPS ? -1 : (int)id;
+    }
+    id = rb_ue(&r);
+    return r.err || id >= NPPS ? -1 : (int)id;
+}
 
-static int fmt_supported(int fd, uint32_t type, uint32_t fourcc, uint32_t *maxw, uint32_t *maxh)
+static int ps_store(vtpv_v4l2_dec *d, const uint8_t *nal, size_t len)
+{
+    int id = ps_id(nal, len);
+    psn *e = ((nal[0] & 0x1f) == 7 ? d->sps : d->pps) + id;
+    uint8_t *p;
+    if (id < 0) return VTPV_ERR_MALFORMED;
+    if (e->p && e->len == len && !memcmp(e->p, nal, len)) return VTPV_OK;
+    if (!(p = malloc(len))) return VTPV_ERR_BACKEND;
+    memcpy(p, nal, len);
+    free(e->p);
+    e->p = p; e->len = len;
+    return VTPV_OK;
+}
+
+static void ps_free(vtpv_v4l2_dec *d)
+{
+    for (int i = 0; i < NSPS; i++) free(d->sps[i].p);
+    for (int i = 0; i < NPPS; i++) free(d->pps[i].p);
+}
+
+/* every held parameter set as Annex-B (SPS by id, then PPS by id) into dst (NULL: size only) */
+static size_t ps_header(const vtpv_v4l2_dec *d, uint8_t *dst)
+{
+    size_t n = 0;
+    for (int k = 0; k < NSPS + NPPS; k++) {
+        const psn *e = k < NSPS ? &d->sps[k] : &d->pps[k - NSPS];
+        if (!e->p) continue;
+        if (dst) { memcpy(dst + n, "\0\0\0\1", 4); memcpy(dst + n + 4, e->p, e->len); }
+        n += 4 + e->len;
+    }
+    return n;
+}
+
+/* ---- device ----------------------------------------------------------------------------------------------------- */
+
+static int fmt_supported(int fd, uint32_t type, uint32_t fourcc)
 {
     for (uint32_t i = 0;; i++) {
         struct v4l2_fmtdesc d = { .index = i, .type = type };
         if (xioctl(fd, VIDIOC_ENUM_FMT, &d)) return 0;
-        if (d.pixelformat != fourcc) continue;
-        if (maxw) {
-            struct v4l2_frmsizeenum s = { .index = 0, .pixel_format = fourcc };
-            *maxw = *maxh = H264_MAXDIM;
-            if (xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &s) == 0) {
-                if (s.type == V4L2_FRMSIZE_TYPE_DISCRETE) { *maxw = s.discrete.width; *maxh = s.discrete.height; }
-                else { *maxw = s.stepwise.max_width; *maxh = s.stepwise.max_height; }
-            }
-        }
-        return 1;
+        if (d.pixelformat == fourcc) return 1;
     }
+}
+
+static int try_dec_cmd(int fd, uint32_t cmd)
+{
+    struct v4l2_decoder_cmd c;
+    memset(&c, 0, sizeof c);
+    c.cmd = cmd;
+    return xioctl(fd, VIDIOC_TRY_DECODER_CMD, &c) == 0;
 }
 
 int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen)
 {
     struct v4l2_capability cap;
+    struct v4l2_frmsizeenum fs;
     vtpv_v4l2 *v;
-    uint32_t mw = 0, mh = 0;
-    int fd;
+    int fd, drain;
 
     if (errbuf && errlen) errbuf[0] = 0;
     *out = NULL;
-    if (!dev || strlen(dev) >= sizeof v->dev) { snprintf(errbuf, errlen, "bad device path"); return VTPV_ERR_MALFORMED; }
-    fd = open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (!dev || !dev[0] || strlen(dev) >= sizeof v->dev) { snprintf(errbuf, errlen, "bad device path"); return VTPV_ERR_MALFORMED; }
+    fd = S->open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { snprintf(errbuf, errlen, "open %s: %s", dev, strerror(errno)); return VTPV_ERR_UNSUPPORTED; }
     memset(&cap, 0, sizeof cap);
     if (xioctl(fd, VIDIOC_QUERYCAP, &cap) ||
         !((cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities) & V4L2_CAP_VIDEO_M2M_MPLANE)) {
         snprintf(errbuf, errlen, "%s: not a multiplanar mem2mem device", dev);
-        close(fd);
+        S->close(fd);
         return VTPV_ERR_UNSUPPORTED;
     }
-    if (!fmt_supported(fd, OUTQ, V4L2_PIX_FMT_H264, &mw, &mh) || !fmt_supported(fd, CAPQ, V4L2_PIX_FMT_NV12, NULL, NULL)) {
+    if (!fmt_supported(fd, OUTQ, V4L2_PIX_FMT_H264) || !fmt_supported(fd, CAPQ, V4L2_PIX_FMT_NV12)) {
         snprintf(errbuf, errlen, "%s (%s): no H.264 -> NV12 decode", dev, (const char *)cap.card);
-        close(fd);
+        S->close(fd);
         return VTPV_ERR_UNSUPPORTED;
     }
-    close(fd);
+    /* V4L2-DOMAIN-01: a frame-size range, or refuse (never a guessed maximum, never one entry of a list) */
+    memset(&fs, 0, sizeof fs);
+    fs.index = 0; fs.pixel_format = V4L2_PIX_FMT_H264;
+    if (xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs)) {
+        snprintf(errbuf, errlen, "%s: no H.264 frame-size enumeration (the supported sizes are unknown)", dev);
+        S->close(fd);
+        return VTPV_ERR_UNSUPPORTED;
+    }
+    if (fs.type == V4L2_FRMSIZE_TYPE_DISCRETE || !fs.stepwise.min_width || !fs.stepwise.min_height ||
+        fs.stepwise.max_width < fs.stepwise.min_width || fs.stepwise.max_height < fs.stepwise.min_height ||
+        fs.stepwise.min_width > VTPV_V4L2_MAXDIM || fs.stepwise.min_height > VTPV_V4L2_MAXDIM) {
+        snprintf(errbuf, errlen, "%s: H.264 frame sizes are %s (only a range is served)", dev,
+                 fs.type == V4L2_FRMSIZE_TYPE_DISCRETE ? "a discrete list" : "not a usable range");
+        S->close(fd);
+        return VTPV_ERR_UNSUPPORTED;
+    }
+    drain = try_dec_cmd(fd, V4L2_DEC_CMD_STOP) && try_dec_cmd(fd, V4L2_DEC_CMD_START);
+    S->close(fd);
     v = calloc(1, sizeof *v);
     if (!v) return VTPV_ERR_BACKEND;
     snprintf(v->dev, sizeof v->dev, "%s", dev);
-    v->max_w = mw < H264_MAXDIM ? mw : H264_MAXDIM;
-    v->max_h = mh < H264_MAXDIM ? mh : H264_MAXDIM;
+    v->min_w = fs.stepwise.min_width; v->min_h = fs.stepwise.min_height;
+    v->dev_max_w = fs.stepwise.max_width; v->dev_max_h = fs.stepwise.max_height;
+    v->max_w = v->dev_max_w < VTPV_V4L2_MAXDIM ? v->dev_max_w : VTPV_V4L2_MAXDIM;
+    v->max_h = v->dev_max_h < VTPV_V4L2_MAXDIM ? v->dev_max_h : VTPV_V4L2_MAXDIM;
+    v->can_drain = drain;
     v->wait_ms = VTPV_V4L2_WAIT_MS;
+    v->drain_ms = VTPV_V4L2_DRAIN_MS;
     v->next_id = 1;
+    __atomic_add_fetch(&g_live, 1, __ATOMIC_SEQ_CST);
     *out = v;
     return VTPV_OK;
 }
@@ -222,10 +336,20 @@ void vtpv_v4l2_close(vtpv_v4l2 *v)
     if (!v) return;
     for (int i = 0; i < MAXDEC; i++) if (v->decs[i]) vtpv_v4l2_close_decoder(v->decs[i]);
     free(v);
+    __atomic_sub_fetch(&g_live, 1, __ATOMIC_SEQ_CST);
 }
 
 const char *vtpv_v4l2_dev(const vtpv_v4l2 *v) { return v ? v->dev : ""; }
 void vtpv_v4l2_set_wait_ms(vtpv_v4l2 *v, unsigned ms) { if (v && ms) v->wait_ms = ms; }
+void vtpv_v4l2_set_drain_ms(vtpv_v4l2 *v, unsigned ms) { if (v && ms) v->drain_ms = ms; }
+
+void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n)
+{
+    if (!buf || !n) return;
+    if (!v) { buf[0] = 0; return; }
+    snprintf(buf, n, "frame sizes %ux%u..%ux%u (device max %ux%u), drain %s", v->min_w, v->min_h, v->max_w, v->max_h,
+             v->dev_max_w, v->dev_max_h, v->can_drain ? "yes" : "no");
+}
 
 int vtpv_v4l2_query_caps(vtpv_v4l2 *v, vtpv_caps *out, size_t out_cap)
 {
@@ -258,7 +382,7 @@ static int append(uint8_t **b, size_t *len, size_t *cap, const uint8_t *src, siz
 
 static void unmap_capture(vtpv_v4l2_dec *d)
 {
-    for (unsigned i = 0; i < d->ncap; i++) if (d->cb[i].p) munmap(d->cb[i].p, d->cb[i].len);
+    for (unsigned i = 0; i < d->ncap; i++) if (d->cb[i].p) S->munmap(d->cb[i].p, d->cb[i].len);
     memset(d->cb, 0, sizeof d->cb);
     d->ncap = 0;
     d->held = -1;
@@ -270,10 +394,10 @@ static void close_fd(vtpv_v4l2_dec *d)
     int t = CAPQ; (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
     t = OUTQ;     (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
     unmap_capture(d);
-    for (unsigned i = 0; i < d->nout; i++) if (d->ob[i].p) munmap(d->ob[i].p, d->ob[i].len);
+    for (unsigned i = 0; i < d->nout; i++) if (d->ob[i].p) S->munmap(d->ob[i].p, d->ob[i].len);
     memset(d->ob, 0, sizeof d->ob);
     d->nout = 0;
-    close(d->fd);
+    S->close(d->fd);
     d->fd = -1;
     d->out_on = d->cap_on = 0;
 }
@@ -285,7 +409,7 @@ static int open_fd(vtpv_v4l2_dec *d)
     struct v4l2_requestbuffers rb;
     struct v4l2_event_subscription es;
 
-    d->fd = open(d->v->dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    d->fd = S->open(d->v->dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (d->fd < 0) return VTPV_ERR_BACKEND;
     memset(&f, 0, sizeof f);
     f.type = OUTQ;
@@ -314,8 +438,7 @@ static int open_fd(vtpv_v4l2_dec *d)
         b.index = i; b.type = OUTQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
         if (xioctl(d->fd, VIDIOC_QUERYBUF, &b)) goto fail;
         d->ob[i].len = pl[0].length;
-        d->ob[i].p = mmap(NULL, pl[0].length, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, pl[0].m.mem_offset);
-        if (d->ob[i].p == MAP_FAILED) { d->ob[i].p = NULL; goto fail; }
+        if (!(d->ob[i].p = S->mmap(pl[0].length, PROT_READ | PROT_WRITE, d->fd, pl[0].m.mem_offset))) goto fail;
         d->ob_free[i] = 1;
     }
     d->need_hdr = 1;
@@ -326,6 +449,7 @@ fail:
     return VTPV_ERR_BACKEND;
 }
 
+/* V4L2-GEOM-01: (re)allocate CAPTURE for the current format and compose rectangle */
 static int setup_capture(vtpv_v4l2_dec *d)
 {
     struct v4l2_format f;
@@ -334,7 +458,7 @@ static int setup_capture(vtpv_v4l2_dec *d)
     struct v4l2_requestbuffers rb;
     int t = CAPQ;
 
-    if (d->cap_on) {                                   /* a resolution change: drop the old capture set */
+    if (d->cap_on) {                                   /* after the old sequence's LAST buffer (VT-V4L2-SRC-01) */
         (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
         unmap_capture(d);
         memset(&rb, 0, sizeof rb);
@@ -351,12 +475,14 @@ static int setup_capture(vtpv_v4l2_dec *d)
     d->scan = f.fmt.pix_mp.height;                     /* CbCr at bpl * scanlines (B0 LAYOUT: align32(h)) */
     memset(&s, 0, sizeof s);
     s.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; s.target = V4L2_SEL_TGT_COMPOSE;
-    if (xioctl(d->fd, VIDIOC_G_SELECTION, &s) == 0 && s.r.width && s.r.height && !s.r.left && !s.r.top) {
-        d->vis_w = s.r.width; d->vis_h = s.r.height;
-    } else {
-        d->vis_w = f.fmt.pix_mp.width; d->vis_h = f.fmt.pix_mp.height;
-    }
-    if (!d->bpl || d->bpl < d->vis_w || d->scan < d->vis_h) return VTPV_ERR_BACKEND;
+    if (xioctl(d->fd, VIDIOC_G_SELECTION, &s) || s.r.left < 0 || s.r.top < 0 || !s.r.width || !s.r.height ||
+        (s.r.left & 1) || (s.r.top & 1))
+        return VTPV_ERR_BACKEND;                       /* no rectangle, or one NV12 cannot address: refused */
+    d->vis_x = (uint32_t)s.r.left; d->vis_y = (uint32_t)s.r.top; d->vis_w = s.r.width; d->vis_h = s.r.height;
+    if ((uint64_t)d->vis_x + d->vis_w > f.fmt.pix_mp.width || (uint64_t)d->vis_x + d->vis_w > d->bpl ||
+        (uint64_t)d->vis_y + d->vis_h > d->scan || (uint64_t)d->bpl * d->scan * 3 > UINT32_MAX)
+        return VTPV_ERR_BACKEND;
+    d->need = d->bpl * d->scan + d->bpl * ((d->vis_y + d->vis_h + 1) / 2);
     memset(&c, 0, sizeof c);
     c.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
     if (xioctl(d->fd, VIDIOC_G_CTRL, &c) || c.value < 1) c.value = 4;
@@ -371,10 +497,9 @@ static int setup_capture(vtpv_v4l2_dec *d)
         memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
         b.index = i; b.type = CAPQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
         if (xioctl(d->fd, VIDIOC_QUERYBUF, &b)) return VTPV_ERR_BACKEND;
-        if ((size_t)d->bpl * d->scan + (size_t)d->bpl * ((d->vis_h + 1) / 2) > pl[0].length) return VTPV_ERR_BACKEND;
+        if (d->need > pl[0].length) return VTPV_ERR_BACKEND;
         d->cb[i].len = pl[0].length;
-        d->cb[i].p = mmap(NULL, pl[0].length, PROT_READ, MAP_SHARED, d->fd, pl[0].m.mem_offset);
-        if (d->cb[i].p == MAP_FAILED) { d->cb[i].p = NULL; return VTPV_ERR_BACKEND; }
+        if (!(d->cb[i].p = S->mmap(pl[0].length, PROT_READ, d->fd, pl[0].m.mem_offset))) return VTPV_ERR_BACKEND;
         if (xioctl(d->fd, VIDIOC_QBUF, &b)) return VTPV_ERR_BACKEND;
     }
     if (xioctl(d->fd, VIDIOC_STREAMON, &t)) return VTPV_ERR_BACKEND;
@@ -391,6 +516,15 @@ static int requeue_capture(vtpv_v4l2_dec *d, unsigned i)
     return xioctl(d->fd, VIDIOC_QBUF, &b) ? VTPV_ERR_BACKEND : VTPV_OK;
 }
 
+static int dec_cmd(vtpv_v4l2_dec *d, uint32_t cmd)
+{
+    struct v4l2_decoder_cmd c;
+    memset(&c, 0, sizeof c);
+    c.cmd = cmd;
+    return xioctl(d->fd, VIDIOC_DECODER_CMD, &c) ? R_FATAL : VTPV_OK;
+}
+
+/* VT-V4L2-FATAL-01: a fresh instance; the next unit gets every held parameter set, recovery at the next IDR */
 static int fatal_reset(vtpv_v4l2_dec *d)
 {
     close_fd(d);
@@ -404,58 +538,57 @@ int vtpv_v4l2_open_decoder(vtpv_v4l2 *v, uint32_t codec, uint32_t width, uint32_
                            const uint8_t *extradata, size_t extradata_len, vtpv_v4l2_dec **out)
 {
     vtpv_v4l2_dec *d;
-    size_t q, cap = 0;
-    int slot = -1, i, n, nsps = 0;
+    size_t q;
+    int slot = -1, i, n, nsps = 0, rc = VTPV_ERR_MALFORMED;
 
     *out = NULL;
     if (!v) return VTPV_ERR_MALFORMED;
     if (codec != VTPV_CODEC_H264) return VTPV_ERR_UNSUPPORTED;
-    if (!width || !height || width > v->max_w || height > v->max_h) return VTPV_ERR_UNSUPPORTED;
+    if (width < v->min_w || height < v->min_h || width > v->max_w || height > v->max_h) return VTPV_ERR_UNSUPPORTED;
     if (!extradata || extradata_len < 7 || extradata[0] != 1) return VTPV_ERR_MALFORMED;
     for (i = 0; i < MAXDEC; i++) if (!v->decs[i]) { slot = i; break; }
     if (slot < 0) return VTPV_ERR_NO_SLOTS;
     d = calloc(1, sizeof *d);
     if (!d) return VTPV_ERR_BACKEND;
-    d->v = v; d->fd = -1; d->w = width; d->h = height; d->held = -1; d->wait_ms = v->wait_ms;
+    d->v = v; d->fd = -1; d->w = width; d->h = height; d->held = -1;
+    d->wait_ms = v->wait_ms; d->drain_ms = v->drain_ms; d->can_drain = v->can_drain;
     d->nls = (extradata[4] & 3) + 1;
-    /* avcC: every SPS and PPS to Annex-B; V4L2-ADMIT-01 on every SPS */
+    /* avcC: every SPS (V4L2-ADMIT-01) and PPS into the per-id store */
     q = 5;
     for (int pass = 0; pass < 2; pass++) {
-        if (q >= extradata_len) goto malformed;
+        if (q >= extradata_len) goto fail;
         n = pass ? extradata[q] : (extradata[q] & 0x1f);
         q++;
         for (i = 0; i < n; i++) {
             size_t l;
-            if (q + 2 > extradata_len) goto malformed;
+            if (q + 2 > extradata_len) goto fail;
             l = (size_t)extradata[q] << 8 | extradata[q + 1];
             q += 2;
-            if (!l || q + l > extradata_len) goto malformed;
+            if (!l || q + l > extradata_len || (extradata[q] & 0x1f) != (pass ? 8 : 7)) goto fail;
+            if (l > VTPV_V4L2_PS_MAX) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }
             if (!pass) {
                 const char *why = NULL;
                 int a = vtpv_v4l2_h264_admit(extradata + q, l, &why);
-                if (a < 0) goto malformed;
-                if (a == 0) { free(d->hdr); free(d); return VTPV_ERR_UNSUPPORTED; }
+                if (a < 0) goto fail;
+                if (a == 0) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }
                 nsps++;
             }
-            if (append(&d->hdr, &d->hdr_len, &cap, (const uint8_t *)"\0\0\0\1", 4) ||
-                append(&d->hdr, &d->hdr_len, &cap, extradata + q, l))
-                goto oom;
+            if ((rc = ps_store(d, extradata + q, l)) != VTPV_OK) goto fail;
+            rc = VTPV_ERR_MALFORMED;
             q += l;
         }
     }
-    if (!nsps) goto malformed;
-    if (open_fd(d) != VTPV_OK) { free(d->hdr); free(d); return VTPV_ERR_BACKEND; }
+    if (!nsps) goto fail;
+    if (open_fd(d) != VTPV_OK) { rc = VTPV_ERR_BACKEND; goto fail; }
     d->id = v->next_id++;
     if (!v->next_id) v->next_id = 1;
     v->decs[slot] = d;
     *out = d;
     return VTPV_OK;
-malformed:
-    free(d->hdr); free(d);
-    return VTPV_ERR_MALFORMED;
-oom:
-    free(d->hdr); free(d);
-    return VTPV_ERR_BACKEND;
+fail:
+    ps_free(d);
+    free(d);
+    return rc;
 }
 
 void vtpv_v4l2_close_decoder(vtpv_v4l2_dec *d)
@@ -463,7 +596,7 @@ void vtpv_v4l2_close_decoder(vtpv_v4l2_dec *d)
     if (!d) return;
     for (int i = 0; i < MAXDEC; i++) if (d->v->decs[i] == d) d->v->decs[i] = NULL;
     close_fd(d);
-    free(d->hdr);
+    ps_free(d);
     free(d->carry);
     free(d);
 }
@@ -477,66 +610,103 @@ void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out)
 
 static void fill_frame(const vtpv_v4l2_dec *d, vtpv_v4l2_frame *out)
 {
-    const uint8_t *b = d->cb[d->held].p;
+    const uint8_t *b = d->cb[d->held].p + d->held_off;
     out->width = d->vis_w; out->height = d->vis_h; out->pixfmt = VTPV_PIXFMT_NV12;
-    out->plane[0] = b;     out->stride[0] = d->bpl;
-    out->plane[1] = b + (size_t)d->bpl * d->scan; out->stride[1] = d->bpl;
+    out->plane[0] = b + (size_t)d->vis_y * d->bpl + d->vis_x;
+    out->plane[1] = b + (size_t)d->bpl * d->scan + (size_t)(d->vis_y / 2) * d->bpl + d->vis_x;
+    out->stride[0] = out->stride[1] = d->bpl;
 }
 
-/* Service events and buffers until this unit's picture (timestamp == d->seq) is dequeued, or the bound. */
-static int wait_picture(vtpv_v4l2_dec *d, double deadline)
+/* every finished OUTPUT buffer back; a failing dequeue or an errored bitstream buffer is VT-V4L2-FATAL-01 */
+static int reclaim_output(vtpv_v4l2_dec *d)
 {
     for (;;) {
-        struct pollfd p = { .fd = d->fd, .events = POLLIN | POLLOUT | POLLPRI };
-        double left = deadline - now_ms();
-        if (left <= 0) { d->st.timeouts++; return VTPV_ERR_BACKEND; }
-        if (poll(&p, 1, left > 50 ? 50 : (int)left + 1) < 0 && errno != EINTR) return VTPV_ERR_BACKEND;
-        if ((p.revents & POLLERR) && d->cap_on) return -100;           /* fatal: reset */
-        if (p.revents & POLLPRI) {
+        struct v4l2_plane pl[1];
+        struct v4l2_buffer b;
+        memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
+        b.type = OUTQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
+        if (xioctl(d->fd, VIDIOC_DQBUF, &b)) return errno == EAGAIN ? VTPV_OK : R_FATAL;
+        if (b.index >= d->nout || (b.flags & V4L2_BUF_FLAG_ERROR)) return R_FATAL;
+        d->ob_free[b.index] = 1;
+    }
+}
+
+/* Service events and buffers until this unit's picture (timestamp == d->seq) is held, within the bound, draining
+ * a deferred picture (VT-V4L2-DEFER-01) and following a resolution change (VT-V4L2-SRC-01). VTPV_OK, VTPV_ERR_BACKEND
+ * (this unit has no usable picture; the instance stays) or R_FATAL. */
+static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
+{
+    int draining = 0, src = 0, got = 0, pic_err = 0;
+    for (;;) {
+        double t = now_ms(), left = deadline - t;
+        short rev = 0;
+        if (left <= 0) { d->st.timeouts++; return R_FATAL; }
+        if (!got && !pic_err && !draining && !src && d->can_drain && d->cap_on && t - t_queue >= d->drain_ms) {
+            if (dec_cmd(d, V4L2_DEC_CMD_STOP) != VTPV_OK) return R_FATAL;
+            draining = 1;
+            d->st.drains++;
+        }
+        if (S->poll1(d->fd, POLLIN | POLLOUT | POLLPRI, &rev, left > 5 ? 5 : (int)left + 1) < 0 && errno != EINTR)
+            return R_FATAL;
+        if ((rev & POLLERR) && d->cap_on) return R_FATAL;
+        if (rev & POLLPRI) {
             struct v4l2_event e;
-            while (xioctl(d->fd, VIDIOC_DQEVENT, &e) == 0)
-                if (e.type == V4L2_EVENT_SOURCE_CHANGE && setup_capture(d) != VTPV_OK) return -100;
+            while (xioctl(d->fd, VIDIOC_DQEVENT, &e) == 0) {
+                if (e.type != V4L2_EVENT_SOURCE_CHANGE) continue;
+                if (!d->cap_on) { if (setup_capture(d) != VTPV_OK) return R_FATAL; }
+                else src = 1;                                  /* the old sequence ends at its LAST buffer */
+            }
         }
-        for (;;) {                                                     /* reclaim OUTPUT buffers */
-            struct v4l2_plane pl[1];
-            struct v4l2_buffer b;
-            memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
-            b.type = OUTQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
-            if (xioctl(d->fd, VIDIOC_DQBUF, &b)) break;
-            if (b.index < d->nout) d->ob_free[b.index] = 1;
-        }
+        if (reclaim_output(d) != VTPV_OK) return R_FATAL;
         if (!d->cap_on) continue;
         for (;;) {
             struct v4l2_plane pl[1];
             struct v4l2_buffer b;
-            uint64_t ts;
+            int last = 0;
             memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
             b.type = CAPQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
             if (xioctl(d->fd, VIDIOC_DQBUF, &b)) {
                 if (errno == EAGAIN) break;
-                return -100;
+                if (errno != EPIPE) return R_FATAL;
+                last = 2;                                      /* LAST already dequeued: no buffer */
+            } else {
+                uint64_t ts = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
+                uint32_t off = pl[0].data_offset, used = pl[0].bytesused;
+                int keep = 0;
+                if (b.index >= d->ncap || used > d->cb[b.index].len) return R_FATAL;
+                last = (b.flags & V4L2_BUF_FLAG_LAST) ? 1 : 0;
+                if (used && ts == d->seq && !src && !got) {
+                    if (b.flags & V4L2_BUF_FLAG_ERROR) pic_err = 1;
+                    else if (off >= used || (uint64_t)off + d->need > used) { d->st.bad_payload++; pic_err = 1; }
+                    else { d->held = (int)b.index; d->held_off = off; got = keep = 1; }
+                } else if (used) {
+                    d->st.foreign++;                           /* another unit's picture: not ours */
+                }
+                /* during a resolution change the old buffers are released by STREAMOFF, not requeued */
+                if (!keep && !src && requeue_capture(d, b.index) != VTPV_OK) return R_FATAL;
             }
-            if (b.index >= d->ncap) return -100;
-            ts = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
-            if (!pl[0].bytesused) { if (requeue_capture(d, b.index)) return -100; continue; }
-            if (ts != d->seq) {                                        /* another unit's picture: not ours */
-                d->st.foreign++;
-                if (requeue_capture(d, b.index)) return -100;
-                continue;
+            if (last) {
+                if (src) {
+                    if (setup_capture(d) != VTPV_OK) return R_FATAL;
+                    src = 0;
+                    d->st.src_changes++;
+                    break;
+                }
+                if (!draining) return R_FATAL;                 /* an unsolicited end of stream */
+                if (dec_cmd(d, V4L2_DEC_CMD_START) != VTPV_OK) return R_FATAL;
+                draining = 0;
+                return got ? VTPV_OK : VTPV_ERR_BACKEND;
             }
-            if (b.flags & V4L2_BUF_FLAG_ERROR) {
-                if (requeue_capture(d, b.index)) return -100;
-                return VTPV_ERR_BACKEND;
-            }
-            d->held = (int)b.index;
-            return VTPV_OK;
         }
+        if (src || draining) continue;
+        if (got) return VTPV_OK;
+        if (pic_err) return VTPV_ERR_BACKEND;
     }
 }
 
 int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len, vtpv_v4l2_frame *out)
 {
-    size_t s = 0, len = 0;
+    size_t s = 0, len = 0, add = 0, hdr = 0;
     int has_vcl = 0, idr = 0, bi = -1, rc;
     uint8_t *dst;
     unsigned i;
@@ -553,13 +723,17 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         }
     }
     if (d->fd < 0 && fatal_reset(d) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
-    /* walk the NAL units: admission of in-band SPS, VCL presence */
+    /* walk the NAL units: framing, admission of in-band SPS, parameter-set ids and sizes, VCL presence */
     while (s + (size_t)d->nls <= sample_len) {
         size_t nl = 0;
         for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
         s += (size_t)d->nls;
         if (!nl || nl > sample_len - s) { d->st.errors++; return VTPV_ERR_MALFORMED; }
         int t = sample[s] & 0x1f;
+        if (t == 7 || t == 8) {
+            if (nl > VTPV_V4L2_PS_MAX) { d->st.errors++; return VTPV_ERR_TOO_LARGE; }
+            if (ps_id(sample + s, nl) < 0) { d->st.errors++; return VTPV_ERR_MALFORMED; }
+        }
         if (t == 7) {
             const char *why = NULL;
             if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { d->st.errors++; return VTPV_ERR_UNSUPPORTED; }
@@ -570,9 +744,23 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         s += nl;
     }
     if (s != sample_len) { d->st.errors++; return VTPV_ERR_MALFORMED; }
-    if (!has_vcl) {                                        /* parameter sets / SEI: kept for the next picture unit */
-        s = 0;
-        while (s < sample_len) {
+    /* the unit is well formed and admitted: its parameter sets are now the held ones (VT-V4L2-FATAL-01) */
+    for (s = 0; s < sample_len; ) {
+        size_t nl = 0;
+        for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
+        s += (size_t)d->nls;
+        int t = sample[s] & 0x1f;
+        if ((t == 7 || t == 8) && ps_store(d, sample + s, nl) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
+        s += nl;
+    }
+    if (!has_vcl) {                                        /* parameter sets / SEI: carried to the next picture unit */
+        if (d->carry_len + len > VTPV_V4L2_CARRY_MAX) {    /* VT-V4L2-CARRY-01 */
+            d->carry_len = 0;
+            d->st.carry_overflows++;
+            d->st.errors++;
+            return VTPV_ERR_TOO_LARGE;
+        }
+        for (s = 0; s < sample_len; ) {
             size_t nl = 0;
             for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
             s += (size_t)d->nls;
@@ -585,34 +773,34 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     }
     if (d->need_idr && !idr) { d->st.errors++; return VTPV_ERR_BACKEND; } /* after a reset: wait for an IDR */
     /* a free OUTPUT buffer (one unit in flight: the previous one is back within its own wait) */
-    double deadline = now_ms() + (d->first ? 2.0 : 1.0) * d->wait_ms;
-    for (;;) {
+    double t0 = now_ms(), deadline = t0 + (d->first ? 2.0 : 1.0) * d->wait_ms;
+    for (rc = VTPV_OK;;) {
         for (i = 0; i < d->nout; i++) if (d->ob_free[i]) { bi = (int)i; break; }
         if (bi >= 0) break;
-        struct v4l2_plane pl[1];
-        struct v4l2_buffer b;
-        memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
-        b.type = OUTQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
-        if (xioctl(d->fd, VIDIOC_DQBUF, &b) == 0) { if (b.index < d->nout) d->ob_free[b.index] = 1; continue; }
-        if (now_ms() > deadline) { d->st.timeouts++; d->st.errors++; return VTPV_ERR_BACKEND; }
-        struct pollfd p = { .fd = d->fd, .events = POLLOUT };
-        (void)poll(&p, 1, 5);
+        if ((rc = reclaim_output(d)) != VTPV_OK) break;
+        for (i = 0; i < d->nout; i++) if (d->ob_free[i]) { bi = (int)i; break; }
+        if (bi >= 0) break;
+        if (now_ms() > deadline) { d->st.timeouts++; rc = R_FATAL; break; }
+        short rev = 0;
+        (void)S->poll1(d->fd, POLLOUT, &rev, 5);
     }
-    if ((d->need_hdr ? d->hdr_len : 0) + d->carry_len + len > d->ob[bi].len) { d->st.errors++; return VTPV_ERR_TOO_LARGE; }
-    dst = d->ob[bi].p;
-    len = 0;
-    if (d->need_hdr) { memcpy(dst, d->hdr, d->hdr_len); len = d->hdr_len; }
-    if (d->carry_len) { memcpy(dst + len, d->carry, d->carry_len); len += d->carry_len; }
-    for (s = 0; s < sample_len; ) {
-        size_t nl = 0;
-        for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
-        s += (size_t)d->nls;
-        memcpy(dst + len, "\0\0\0\1", 4);
-        memcpy(dst + len + 4, sample + s, nl);
-        len += 4 + nl;
-        s += nl;
-    }
-    {
+    if (rc == VTPV_OK) {
+        hdr = d->need_hdr ? ps_header(d, NULL) : 0;
+        add = hdr + d->carry_len + len;
+        if (add > d->ob[bi].len) { d->st.errors++; return VTPV_ERR_TOO_LARGE; }
+        dst = d->ob[bi].p;
+        len = 0;
+        if (hdr) len = ps_header(d, dst);
+        if (d->carry_len) { memcpy(dst + len, d->carry, d->carry_len); len += d->carry_len; }
+        for (s = 0; s < sample_len; ) {
+            size_t nl = 0;
+            for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
+            s += (size_t)d->nls;
+            memcpy(dst + len, "\0\0\0\1", 4);
+            memcpy(dst + len + 4, sample + s, nl);
+            len += 4 + nl;
+            s += nl;
+        }
         struct v4l2_plane pl[1];
         struct v4l2_buffer b;
         memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
@@ -621,13 +809,12 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         b.index = (unsigned)bi; b.type = OUTQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
         b.timestamp.tv_sec = (time_t)(d->seq / 1000000u);
         b.timestamp.tv_usec = (suseconds_t)(d->seq % 1000000u);
-        if (xioctl(d->fd, VIDIOC_QBUF, &b)) rc = -100;
+        if (xioctl(d->fd, VIDIOC_QBUF, &b)) rc = R_FATAL;
         else {
             d->ob_free[bi] = 0;
-            rc = VTPV_OK;
             if (!d->out_on) {
                 int t = OUTQ;
-                if (xioctl(d->fd, VIDIOC_STREAMON, &t)) rc = -100;
+                if (xioctl(d->fd, VIDIOC_STREAMON, &t)) rc = R_FATAL;
                 else d->out_on = 1;
             }
         }
@@ -635,10 +822,10 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     if (rc == VTPV_OK) {
         d->need_hdr = 0;
         d->carry_len = 0;
-        rc = wait_picture(d, deadline);
+        rc = wait_picture(d, now_ms(), deadline);
     }
     d->first = 0;
-    if (rc == -100) {                                       /* fatal: a fresh instance, recovery at the next IDR */
+    if (rc == R_FATAL) {                                    /* VT-V4L2-FATAL-01 */
         (void)fatal_reset(d);
         d->st.errors++;
         return VTPV_ERR_BACKEND;

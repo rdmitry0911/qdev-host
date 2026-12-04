@@ -21,6 +21,9 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#ifdef VT_IDENTITY_V4L2_DOUBLE
+#include "test_v4l2_double.h"
+#endif
 #include <stdarg.h>
 #include <sys/eventfd.h>
 
@@ -301,6 +304,69 @@ int main(int argc, char **argv)
             check(!strstr(g_log, "V4L2"), "backend=v4l2x (not v4l2): the V4L2 backend is not selected");
             end_case(&s);
         }
+        /* an empty v4l2_dev= is the default (the JSON field's promise), with any backend */
+        snprintf(args, sizeof(args), "%s,v4l2_dev=", nogpu);
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "v4l2_dev= (empty) with backend=vaapi: setup (rc %d)", s.rc);
+        else {
+            check(!strstr(g_log, "V4L2"), "v4l2_dev= (empty) with backend=vaapi: accepted as unset, V4L2 not selected");
+            end_case(&s);
+        }
+        /* force_h264=1 (the decoder-selection stub) is never advertised for an explicit backend=v4l2 */
+        snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=/dev/nonexistent-l22-video,force_h264=1", vbase);
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2,force_h264=1: setup (rc %d)", s.rc);
+        else {
+            check(strstr(g_log, "no backend)") != NULL && !strstr(g_log, "advertising a fallback H.264 decoder") &&
+                  (!v4l2 || strstr(g_log, "force_h264=1 ignored with backend=v4l2") != NULL),
+                  "backend=v4l2 with force_h264=1 and no usable node: no codecs, the selection stub not advertised");
+            end_case(&s);
+        }
+#ifdef VT_IDENTITY_V4L2_DOUBLE
+        /* The plugin's own V4L2 backend on the V4L2 boundary double (test_v4l2_double.c, installed through the
+         * plugin's vtpv_v4l2_set_sys): the plugin-level open of a usable decoder, its up-line, and the cleanup when a
+         * later argument refuses the setup. No device is touched. */
+        void (*set_sys)(const vtpv_v4l2_sys *) = (void (*)(const vtpv_v4l2_sys *))dlsym(h, "vtpv_v4l2_set_sys");
+        int (*live)(void) = (int (*)(void))dlsym(h, "vtpv_v4l2_live");
+        if (v4l2 && set_sys && live) {
+            v4d_reset(NULL);
+            set_sys(v4d_sys());
+            snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=", vbase);
+            if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2,v4l2_dev= (double): setup (rc %d)", s.rc);
+            else {
+                check(strstr(g_log, "V4L2 stateful decoder /dev/video0 (backend=v4l2)") != NULL &&
+                      strstr(g_log, "frame sizes 96x96..4096x4096 (device max 8192x8192), drain yes") != NULL &&
+                      strstr(g_log, "stream decode (V4L2 stateful hardware decoder)") != NULL && live() == 1,
+                      "backend=v4l2 with an empty v4l2_dev= (double): /dev/video0, the decoder's enumerated domain and drain in "
+                      "the up-line, one device handle");
+                end_case(&s);
+                check(live() == 0 && v4d_get_stats()->opens == v4d_get_stats()->closes,
+                      "backend=v4l2 (double): teardown closes the backend (handles %d, fds %d/%d)", live(),
+                      v4d_get_stats()->opens, v4d_get_stats()->closes);
+            }
+            snprintf(args, sizeof(args), "%s,backend=v4l2,threads=2", vbase);
+            check(run_case(ops, dir, args, cfg, &s) < 0 && live() == 0 && v4d_get_stats()->opens == v4d_get_stats()->closes,
+                  "backend=v4l2,threads=2 (double; the decoder probe succeeds first): setup refused and the backend owner "
+                  "closed (handles %d)", live());
+            set_sys(NULL);
+            /* VT_TEST_V4L2_LIVE=/dev/videoN: the same plugin-level open on a live decoder node (opened, probed, closed;
+             * no decoder session, no stream) */
+            const char *ln = getenv("VT_TEST_V4L2_LIVE");
+            if (ln && *ln) {
+                char want[200];
+                snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=%s", vbase, ln);
+                snprintf(want, sizeof want, "V4L2 stateful decoder %s (backend=v4l2)", ln);
+                if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2 live %s: setup (rc %d)", ln, s.rc);
+                else {
+                    const char *fs = strstr(g_log, "frame sizes ");
+                    check(strstr(g_log, want) != NULL && fs && live() == 1, "backend=v4l2 live %s: the plugin opens the decoder: %.*s",
+                          ln, fs ? (int)strcspn(fs, "\n") : 0, fs ? fs : "");
+                    end_case(&s);
+                    check(live() == 0, "backend=v4l2 live %s: teardown closes the backend", ln);
+                }
+            }
+        } else if (v4l2) {
+            check(false, "the plugin exports vtpv_v4l2_set_sys / vtpv_v4l2_live");
+        }
+#endif
     }
 
     /* bad args refuse setup */

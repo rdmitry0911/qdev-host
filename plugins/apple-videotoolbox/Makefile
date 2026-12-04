@@ -183,8 +183,10 @@ $(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_w
 # PCI identity + interrupt modes as a vfio-user client sees them (the real .so on a real libvfio-user context; no
 # VM, no GPU: render_node points nowhere).  Needs the top-level vendored libvfio-user (make vfu).
 VFU_LIBDIR := ../../build/vfu/lib
-$(BUILD)/test-vt-identity: test_vt_identity.c ../uniq-vgpu/vfu_mini_client.h $(BUILD)/apple-videotoolbox.so | $(BUILD)
-	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_vt_identity.c -L$(VFU_LIBDIR) -lvfio-user \
+# With V4L2 it also links the V4L2 boundary double and installs it into the plugin (dlsym vtpv_v4l2_set_sys).
+IDENTITY_V4L2 := $(if $(filter 1,$(HAVE_V4L2)),-DVT_IDENTITY_V4L2_DOUBLE test_v4l2_double.c,)
+$(BUILD)/test-vt-identity: test_vt_identity.c test_v4l2_double.c test_v4l2_double.h ../uniq-vgpu/vfu_mini_client.h $(BUILD)/apple-videotoolbox.so | $(BUILD)
+	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_vt_identity.c $(IDENTITY_V4L2) -L$(VFU_LIBDIR) -lvfio-user \
 	    -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
 
 # The supported no-libavcodec configuration (VT_LAVC=0, no VTPV_HAVE_LAVC): it must build, and the same identity test
@@ -202,8 +204,16 @@ $(BUILD)/test-v4l2-admit: vtpv_v4l2.c vtpv_v4l2.h test_v4l2_admit.c | $(BUILD)
 # backend=v4l2 on recorded payloads against a live V4L2 decoder (VT-V4L2-DECODE/ADMIT/INBAND/SESSIONS-01); no
 # libavcodec, so it runs on the target host. 77 without a decoder node.
 #   ./build/test-v4l2-payload /dev/video0 <h264nob dir> <h264nob1080 dir> <h264nobhigh dir> <h264 dir>:refuse
-$(BUILD)/test-v4l2-payload: vtpv_v4l2.c vtpv_v4l2.h vt_scatter.c vt_scatter.h vt_land.c vt_land.h test_v4l2_payload.c | $(BUILD)
+$(BUILD)/test-v4l2-payload: vtpv_v4l2.c vtpv_v4l2.h vt_scatter.c vt_scatter.h vt_land.c vt_land.h test_v4l2_payload.c test_v4l2_util.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ vtpv_v4l2.c vt_scatter.c vt_land.c test_v4l2_payload.c
+# backend=v4l2 (L22 B1 r2): the production backend against a V4L2 boundary double (geometry, domain, resolution change,
+# fatal reset, deferred pictures, carry bound) and through the session engine + decode worker with the device's direct
+# landing; with DEVICE PAYLOAD_A [PAYLOAD_B] also the engine on a live V4L2 decoder. No libavcodec.
+V4L2_ENGINE_SRC := $(AW_CORE) vt_worker.c vtpv_v4l2.c test_v4l2_double.c test_v4l2_engine.c
+$(BUILD)/test-v4l2-engine: $(V4L2_ENGINE_SRC) vtpv_v4l2.h test_v4l2_double.h test_v4l2_util.h | $(BUILD)
+	$(CC) $(CFLAGS) -pthread -o $@ $(V4L2_ENGINE_SRC)
+$(BUILD)/test-v4l2-engine-asan: $(V4L2_ENGINE_SRC) vtpv_v4l2.h test_v4l2_double.h test_v4l2_util.h | $(BUILD)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -o $@ $(V4L2_ENGINE_SRC)
 
 .PHONY: test-vt-identity-nolavc
 test-vt-identity-nolavc: $(BUILD)/test-vt-identity
@@ -230,6 +240,9 @@ test: $(BUILD)/test-proto $(BUILD)/test-virtq $(BUILD)/test-aw-wire $(BUILD)/tes
 ifeq ($(HAVE_V4L2),1)
 	@$(MAKE) --no-print-directory $(BUILD)/test-v4l2-admit
 	@echo "== backend=v4l2 admission: H.264 SPS pic_order_cnt_type 2 only (V4L2-ADMIT-01) =="; $(BUILD)/test-v4l2-admit
+	@$(MAKE) --no-print-directory $(BUILD)/test-v4l2-engine $(BUILD)/test-v4l2-engine-asan
+	@echo "== backend=v4l2 on a V4L2 boundary double + the session engine / decode worker (B1 r2) =="; $(BUILD)/test-v4l2-engine
+	@echo "== the same under ASan/UBSan =="; $(BUILD)/test-v4l2-engine-asan | tail -1
 else
 	@echo "(no <linux/videodev2.h> or VT_V4L2=0: backend=v4l2 not built)"
 endif
