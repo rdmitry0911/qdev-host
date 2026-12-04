@@ -180,6 +180,11 @@ static void check_core_long(ShimLogOwner *owner, const char *path)
     usleep(10000); /* let the logger worker reach its idle poll */
     shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, payload);
     shim_logger_flush_shutdown();
+    /* Shutdown posting is nonwaiting. This observer waits for its own
+     * snapshot before reading the capture; production callers do not. */
+    uint64_t target = __atomic_load_n(&shim_logger.flush_requested, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < 2000 &&
+         __atomic_load_n(&shim_logger.flush_completed, __ATOMIC_ACQUIRE) < target; i++) usleep(1000);
     f = fopen(path, "r");
     if (!f) { check(false, "long core output is readable"); return; }
     while ((n = getline(&line, &cap, f)) >= 0) {
