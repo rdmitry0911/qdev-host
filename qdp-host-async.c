@@ -17,6 +17,7 @@
 
 #define QDP_HOST_ASYNC_MAX_RECORDS 4096u
 #define QDP_HOST_ASYNC_MAX_BYTES (1024u * 1024u)
+#define QDP_HOST_BOOTSTRAP_RECORDS 64u
 
 typedef struct HostRecord {
     qdp_host_sink_status_v1 *status; /* caller keeps this alive to process exit */
@@ -37,6 +38,16 @@ typedef struct HostLogger {
     void *sink_cookie;
 } HostLogger;
 
+/* No allocation, fd or thread is needed before affinity setup. */
+static HostRecord bootstrap_records[QDP_HOST_BOOTSTRAP_RECORDS];
+static unsigned char bootstrap_arena[QDP_HOST_ASYNC_MAX_BYTES];
+static HostLogger bootstrap_logger = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .wake_fd = -1,
+    .max_records = QDP_HOST_BOOTSTRAP_RECORDS, .max_bytes = QDP_HOST_ASYNC_MAX_BYTES,
+    .records = bootstrap_records, .arena = bootstrap_arena,
+};
+static int bootstrap_claimed, bootstrap_activated;
+
 static bool status_valid(const qdp_host_sink_status_v1 *status)
 {
     return status && status->version == QDP_HOST_ASYNC_V1 &&
@@ -51,9 +62,11 @@ static void count_inc(uint64_t *value)
 static void wake_consumer(HostLogger *logger)
 {
     uint64_t one = 1;
+    int fd = __atomic_load_n(&logger->wake_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0) return; /* queued before the post-affinity worker exists */
     /* eventfd is nonblocking. EAGAIN means the consumer is already signaled;
      * even if interrupted, the consumer's bounded poll retries the queue. */
-    (void)write(logger->wake_fd, &one, sizeof(one));
+    (void)write(fd, &one, sizeof(one));
 }
 
 static void arena_copy_in(HostLogger *logger, const void *input, size_t length)
@@ -117,6 +130,54 @@ static void *consumer_main(void *opaque)
         }
     }
     return NULL;
+}
+
+int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *global_status, void **out)
+{
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!status_valid(global_status) || global_status->owner_id) return -EINVAL;
+    if (__atomic_exchange_n(&bootstrap_claimed, 1, __ATOMIC_ACQ_REL)) return -EALREADY;
+    *out = &bootstrap_logger;
+    return 0;
+}
+
+int qdp_host_async_activate_v1(void *opaque, int sink_fd,
+                               qdp_host_async_sink_write_v1 sink_write, void *sink_cookie)
+{
+    HostLogger *logger = opaque;
+    struct stat st;
+    pthread_t thread;
+    size_t bound = QDP_LOG_FRAME_MAX;
+    int fd, error;
+    if (logger != &bootstrap_logger || !sink_write || sink_fd < 0 ||
+        !__atomic_load_n(&bootstrap_claimed, __ATOMIC_ACQUIRE)) return -EINVAL;
+    if (fstat(sink_fd, &st) < 0) return -errno;
+    if (S_ISFIFO(st.st_mode)) {
+        long pipe_bound = fpathconf(sink_fd, _PC_PIPE_BUF);
+        if (pipe_bound < 128) return -EINVAL;
+        if ((size_t)pipe_bound < bound) bound = (size_t)pipe_bound;
+    }
+    if (__atomic_exchange_n(&bootstrap_activated, 1, __ATOMIC_ACQ_REL)) return -EALREADY;
+    fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) { error = errno; goto fail_claim; }
+    logger->sink_fd = sink_fd;
+    logger->sink_write = sink_write;
+    logger->sink_cookie = sink_cookie;
+    logger->frame_bound = bound;
+    __atomic_store_n(&logger->wake_fd, fd, __ATOMIC_RELEASE);
+    error = pthread_create(&thread, NULL, consumer_main, logger);
+    if (error) {
+        __atomic_store_n(&logger->wake_fd, -1, __ATOMIC_RELEASE);
+        close(fd);
+        goto fail_claim;
+    }
+    pthread_detach(thread);
+    wake_consumer(logger); /* initial records predate eventfd */
+    return 0;
+fail_claim:
+    __atomic_store_n(&bootstrap_activated, 0, __ATOMIC_RELEASE);
+    return -error;
 }
 
 int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)

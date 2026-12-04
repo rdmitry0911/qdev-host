@@ -93,6 +93,15 @@ typedef struct qdp_host_async_config_v1 {
 
 int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config,
                              void **logger) W6_OPTIONAL_SYMBOL;
+/* One process-global, allocation-free bootstrap ring. Call bootstrap before
+ * any logger worker exists; activate exactly once after affinity setup and
+ * before publishing the logger to other threads. The status page and sink
+ * callback/cookie remain alive until process exit. */
+int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *global_status,
+                                void **logger) W6_OPTIONAL_SYMBOL;
+int qdp_host_async_activate_v1(void *logger, int sink_fd,
+                               qdp_host_async_sink_write_v1 sink_write,
+                               void *sink_cookie) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_submit_v1(void *logger,
                              const qdp_host_async_record_v1 *record) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_logf_v1(void *logger, int level, const char *fmt, ...)
