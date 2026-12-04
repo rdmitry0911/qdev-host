@@ -28,7 +28,7 @@ static bool read_frames(int fd)
         if (sscanf(line, "[W6 core #%llu level=%d seq=%llu part=%u more=%u len=%u nl=%u]%n",
                    &owner, &level, &seq, &part, &more, &len, &nl, &header_len) != 7 ||
             !header_len || line[header_len] != ' ' || seq == 0 || more > 1 ||
-            len > QDP_LOG_INPUT_MAX || nl > QDP_LOG_INPUT_MAX ||
+            len > QDP_HOST_LOG_MAX_INPUT || nl > QDP_HOST_LOG_MAX_INPUT ||
             (size_t)n != (size_t)header_len + 1 + len + sizeof(" [W6-END]\n") - 1 ||
             memchr(line + header_len + 1, '\n', len) ||
             memcmp(line + header_len + 1 + len, " [W6-END]\n", sizeof(" [W6-END]\n") - 1)) {
