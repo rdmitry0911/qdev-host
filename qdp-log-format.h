@@ -20,12 +20,14 @@ typedef struct qdp_format_result {
     enum qdp_format_status status;
     size_t kept_len;
     uint64_t total_len;
-    size_t examined_bytes;
+    size_t examined_bytes; /* recorded source/format scan bytes, not total work */
 } qdp_format_result;
 
 /* Input must satisfy the C va_list type contract for its format. The output
- * buffer has QDP_FORMAT_INPUT_MAX+1 bytes. It may contain embedded NUL; use
- * kept_len, not strlen. On DOMAIN kept_len=0 and no health is inferred. */
+ * buffer has QDP_FORMAT_INPUT_MAX+1 bytes and must not overlap fmt or any
+ * input string (the usual printf nonoverlap precondition). It may contain
+ * embedded NUL; use kept_len, not strlen. On DOMAIN kept_len=0 and no health
+ * is inferred. examined_bytes is not a total-work measurement. */
 #if defined(QDP_FORMAT_OPTIONAL) && defined(__GNUC__)
 __attribute__((weak))
 #endif

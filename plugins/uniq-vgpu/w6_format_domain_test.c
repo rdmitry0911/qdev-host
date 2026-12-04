@@ -13,6 +13,14 @@
 
 static char output[QDP_FORMAT_INPUT_MAX + 1], expected[QDP_FORMAT_INPUT_MAX + 1];
 static char long_text[QDP_FORMAT_INPUT_MAX + 17];
+static char huge_text[1024 * 1024];
+static size_t observed_huge_limit, observed_huge_calls;
+extern size_t __real_strnlen(const char *, size_t);
+size_t __wrap_strnlen(const char *text, size_t limit)
+{
+    if (text == huge_text) { observed_huge_limit = limit; observed_huge_calls++; }
+    return __real_strnlen(text, limit);
+}
 static int checks, failures;
 static void check(bool passed, const char *what)
 {
@@ -54,6 +62,11 @@ int main(void)
     check(r.status == QDP_FORMAT_OVERSIZE_UNKNOWN && r.kept_len == QDP_FORMAT_INPUT_MAX &&
           r.total_len == QDP_FORMAT_TOTAL_UNKNOWN && output[0] == 'L' && output[QDP_FORMAT_INPUT_MAX - 1] == 'L',
           "long unbounded string preserves the exact kept prefix with unknown total");
+    memset(huge_text, 'H', sizeof(huge_text) - 1); huge_text[sizeof(huge_text) - 1] = '\0';
+    r = render("%s", huge_text);
+    check(r.status == QDP_FORMAT_OVERSIZE_UNKNOWN && r.kept_len == QDP_FORMAT_INPUT_MAX &&
+          observed_huge_calls == 1 && observed_huge_limit <= QDP_FORMAT_INPUT_MAX + 1u,
+          "a valid megabyte string is scanned only through the observable bounded strnlen boundary");
     r = render("%s%s", long_text, (const char *)NULL);
     check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0,
           "an unqualified later NULL string rejects even after an oversize prefix");
@@ -65,6 +78,14 @@ int main(void)
     check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0, "oversize dynamic width is rejected without a guessed prefix");
     r = render("%.*s", (int)QDP_FORMAT_INPUT_MAX + 1, long_text);
     check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0, "oversize dynamic precision is explicitly out of domain");
+    r = render("%*s", INT_MIN, "x");
+    check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0, "INT_MIN width is rejected without integer overflow");
+    finite = snprintf(expected, sizeof(expected), "[%.*s]", -1, "abc");
+    r = render("[%.*s]", -1, "abc");
+    check(r.status == QDP_FORMAT_COMPLETE && r.kept_len == (size_t)finite && !memcmp(output, expected, (size_t)finite),
+          "negative dynamic string precision is omitted as in libc");
+    r = render("%.*f", 7, 1.0);
+    check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0, "unqualified floating precision is explicitly rejected");
     r = render("prefix%n", &n);
     check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0 && n == 123, "percent-n is rejected without modifying its pointer");
     r = render("%1$d", 7);
