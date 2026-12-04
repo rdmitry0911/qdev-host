@@ -1,14 +1,25 @@
 /* Native actual-pipe overlap of the WIP byte host service and shim consumer.
  * This does not claim that qdev-host LOG has been wired to the service. */
 #define main w6_frame_contract_fixture_main
+#define __wrap_write inherited_audited_write
 #include "w6_frame_contract_test.c"
+#undef __wrap_write
 #undef main
 #include "w6_host_async_test_api.h"
 
 static Reconstruction actual_host = { .valid = true }, actual_core = { .valid = true };
-static unsigned bad_lines, observed_lines, largest_line;
-static int pipe_read, reader_ready;
+static unsigned bad_lines, observed_lines, largest_line, summary_lines;
+static int pipe_read, reader_ready, host_first_written, summary_written, host_after_summary;
 static size_t actual_bound;
+/* Test-only scheduling at the actual write boundary; no queue is substituted.
+ * A real shim summary must be in the pipe before the host's second chunk. */
+ssize_t __wrap_write(int fd, const void *buf, size_t count)
+{
+    ssize_t r = inherited_audited_write(fd, buf, count);
+    if (r == (ssize_t)count && count && memmem(buf, count, "records_lost=1", 14))
+        __atomic_store_n(&summary_written, 1, __ATOMIC_RELEASE);
+    return r;
+}
 static void *pipe_reader(void *unused)
 {
     char *line = NULL;
@@ -27,10 +38,13 @@ static void *pipe_reader(void *unused)
         ++observed_lines;
         if ((size_t)n + 1 > largest_line) largest_line = (unsigned)n + 1;
         if ((size_t)n + 1 > actual_bound) ++bad_lines;
-        if (!strncmp(line, "[W6 host level=2 ", strlen("[W6 host level=2 ")))
+        if (!strncmp(line, "[W6 host level=2 ", strlen("[W6 host level=2 "))) {
+            if (actual_host.started && summary_lines) host_after_summary = 1;
             collect(&actual_host, line, (size_t)n);
-        else if (!strncmp(line, "[W6 core #7 level=0 ", strlen("[W6 core #7 level=0 ")))
-            collect(&actual_core, line, (size_t)n);
+        } else if (!strncmp(line, "[W6 core #7 level=0 ", strlen("[W6 core #7 level=0 "))) {
+            if (strstr(line, "records_lost=1") && strstr(line, " [W6-END]\n")) ++summary_lines;
+            else collect(&actual_core, line, (size_t)n);
+        }
         else ++bad_lines;
     }
     free(line);
@@ -41,7 +55,10 @@ static void *pipe_reader(void *unused)
 static ssize_t real_pipe_write(void *unused, int fd, const void *bytes, size_t length)
 {
     (void)unused;
-    return write(fd, bytes, length);
+    ssize_t r = write(fd, bytes, length);
+    if (r == (ssize_t)length && !__atomic_exchange_n(&host_first_written, 1, __ATOMIC_ACQ_REL))
+        for (unsigned i = 0; i < 2000 && !__atomic_load_n(&summary_written, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    return r;
 }
 int main(void)
 {
@@ -79,13 +96,17 @@ int main(void)
     if (!owner) return 2;
     core.log_owner = owner;
     usleep(10000);
-    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, core_body);
     qdp_host_async_record_v1 record = {
         .size = sizeof(record), .version = QDP_HOST_ASYNC_V1, .status = &status,
         .level = 2, .body = host_body, .body_len = sizeof(host_body) - 1,
         .total_len = sizeof(host_body) - 1,
     };
     int admitted = qdp_host_async_submit_v1(logger, &record);
+    for (unsigned i = 0; i < 2000 && !__atomic_load_n(&host_first_written, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, core_body);
+    pthread_mutex_lock(&shim_logger.lock);
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, "force-one-drop");
+    pthread_mutex_unlock(&shim_logger.lock);
     shim_logger_flush_shutdown();
     uint64_t target = __atomic_load_n(&shim_logger.flush_requested, __ATOMIC_ACQUIRE);
     for (unsigned i = 0; i < 3000 &&
@@ -97,9 +118,11 @@ int main(void)
     close(saved_stderr);
     pthread_join(reader, NULL);
     check(admitted == QDP_HOST_LOG_QUEUED && host_delivered, "host byte record reaches the real pipe consumer");
-    check(observed_lines >= 4 && !bad_lines && actual_host.valid && actual_core.valid &&
+    check(observed_lines >= 5 && !bad_lines && actual_host.valid && actual_core.valid &&
           actual_host.started && actual_core.started && largest_line <= actual_bound,
           "concurrent real-pipe chunks have valid complete markers and fit actual PIPE_BUF");
+    check(summary_lines == 1 && host_after_summary && __atomic_load_n(&summary_written, __ATOMIC_ACQUIRE),
+          "one complete shim drop summary is observed between host continuation chunks");
     check(actual_host.used == sizeof(host_body) - 1 && !memcmp(actual_host.bytes, host_body, actual_host.used) &&
           actual_core.used == sizeof(core_body) - 1 && !memcmp(actual_core.bytes, core_body, actual_core.used),
           "both records over PIPE_BUF reconstruct exactly, including embedded marker and newline bytes");
