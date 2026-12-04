@@ -90,24 +90,41 @@ static void contract_stop(Dev *d, int efd)
     shadow = NULL;
 }
 
-/* Once an eventfd was received, model the EOI QEMU sends after the
- * immediately preceding successful BAR access. */
-static uint64_t qemu_eoi(int efd)
+typedef struct QemuClient {
+    int efd;
+    bool pending;
+} QemuClient;
+
+/* A delivered eventfd makes the client pending. Scheduling this callback is
+ * explicit in the test; no actual QEMU or guest-controller timing is implied. */
+static uint64_t qemu_receive(QemuClient *client)
 {
+    uint64_t n = take(client->efd);
+    if (n) client->pending = true;
+    return n;
+}
+
+/* QEMU sends EOI after a successful BAR access only while pending. Model its
+ * eventfd handler immediately after UNMASK when it has a new assertion. */
+static uint64_t qemu_eoi(QemuClient *client)
+{
+    if (!client->pending) return 0;
+    client->pending = false;
     if (UNMASK() != 0) { perror("client: EOI"); exit(2); }
-    return take(efd);
+    return qemu_receive(client);
 }
 
 static void first_bar_eoi(const char *dir)
 {
     int fd;
     Dev *d = contract_start(dir, "first-bar-eoi.sock", &fd);
+    QemuClient client = { .efd = fd };
     publish(d, true, 1);
-    check(take(fd) == 1, "E1 stamp publication asserts once");
+    check(qemu_receive(&client) == 1, "E1 stamp publication asserts once");
     check(rd(0, PVG_INTX_ACK_DISPLAY_IRQ, 4) == 0, "E2 unrelated DISPLAY read clears no stamp");
-    check(qemu_eoi(fd) == 1, "E3 first-BAR EOI reasserts the unread stamp level");
+    check(qemu_eoi(&client) == 1, "E3 first-BAR EOI reasserts the unread stamp level");
     check(rd(0, PVG_INTX_ACK_EVENT_STAMPS, 4) == 1, "E4 the original stamp remained pending");
-    check(qemu_eoi(fd) == 0, "E5 after consuming that stamp, EOI has no further assertion");
+    check(qemu_eoi(&client) == 0, "E5 after consuming that stamp, EOI has no further assertion");
     contract_stop(d, fd);
 }
 
@@ -116,19 +133,47 @@ static void paired_source(const char *dir, bool second_is_stamp)
     int fd;
     const char *name = second_is_stamp ? "pair-stamp.sock" : "pair-display.sock";
     Dev *d = contract_start(dir, name, &fd);
+    QemuClient client = { .efd = fd };
     publish(d, true, 1);
-    check(take(fd) == 1, "%s first generic raise asserts", name);
+    check(qemu_receive(&client) == 1, "%s first generic raise asserts", name);
     check(rd(0, PVG_INTX_ACK_EVENT_STAMPS, 4) == 1, "%s first stamp read clears it", name);
-    check(qemu_eoi(fd) == 0, "%s first consumed stamp has no pending level", name);
+    check(qemu_eoi(&client) == 0, "%s first consumed stamp has no pending level", name);
     publish(d, second_is_stamp, 2);
-    check(take(fd) == 1, "%s second generic raise asserts", name);
+    check(qemu_receive(&client) == 1, "%s second generic raise asserts", name);
     check(rd(0, PVG_INTX_ACK_DISPLAY_IRQ, 4) == (second_is_stamp ? 0u : 2u),
           "%s display read observes only its own word", name);
-    check(qemu_eoi(fd) == (second_is_stamp ? 1u : 0u),
+    check(qemu_eoi(&client) == (second_is_stamp ? 1u : 0u),
           "%s post-read EOI reflects whether the second stamp is unread", name);
     check(rd(0, PVG_INTX_ACK_EVENT_STAMPS, 4) == (second_is_stamp ? 2u : 0u),
           "%s remaining stamp word has the reference value", name);
-    check(qemu_eoi(fd) == 0, "%s after all causes are consumed no storm occurs", name);
+    check(qemu_eoi(&client) == 0, "%s after all causes are consumed no storm occurs", name);
+    contract_stop(d, fd);
+}
+
+/* Both branches present the same callback sequence AND the same returned
+ * DISPLAY word: an older display bit is already pending in both. The second
+ * generic raise is either a new stamp or another display publication. */
+static void same_read_value(const char *dir, bool second_is_stamp)
+{
+    int fd;
+    const char *name = second_is_stamp ? "same-stamp.sock" : "same-display.sock";
+    Dev *d = contract_start(dir, name, &fd);
+    QemuClient client = { .efd = fd };
+    publish(d, false, 1);
+    check(qemu_receive(&client) == 1, "%s existing display asserts", name);
+    publish(d, true, 1);
+    check(qemu_receive(&client) == 0, "%s stamp coalesces while masked", name);
+    check(rd(0, PVG_INTX_ACK_EVENT_STAMPS, 4) == 1, "%s first stamp read returns 1", name);
+    check(qemu_eoi(&client) == 1, "%s EOI reasserts the old unread display", name);
+    publish(d, second_is_stamp, second_is_stamp ? 2u : 1u);
+    (void)qemu_receive(&client);
+    check(client.pending, "%s QEMU has a pending interrupt before display read", name);
+    check(rd(0, PVG_INTX_ACK_DISPLAY_IRQ, 4) == 1, "%s display read returns the same 1", name);
+    check(qemu_eoi(&client) == (second_is_stamp ? 1u : 0u),
+          "%s identical returned display value cannot hide an unread stamp", name);
+    check(rd(0, PVG_INTX_ACK_EVENT_STAMPS, 4) == (second_is_stamp ? 2u : 0u),
+          "%s final stamp word identifies the hidden difference", name);
+    check(qemu_eoi(&client) == 0, "%s fully consumed sources do not storm", name);
     contract_stop(d, fd);
 }
 
@@ -139,6 +184,8 @@ int main(void)
     first_bar_eoi(dir);
     paired_source(dir, false);
     paired_source(dir, true);
+    same_read_value(dir, false);
+    same_read_value(dir, true);
     rmdir(dir);
     printf("pvg_intx_status_transport_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
