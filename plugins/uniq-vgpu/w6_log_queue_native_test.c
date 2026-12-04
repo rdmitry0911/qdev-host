@@ -164,6 +164,40 @@ static void check_host_long(const char *path)
           observed[n - 1] == '\n', "ordinary host LOG keeps the complete 8192-byte message and newline");
 }
 
+/* D-W6-LOG-FRAME/MAXIN: 8192 payload bytes are within the input cap. The
+ * marker spelling below is a proposed fixture encoding of the owner's record
+ * marker; a valid line carries both the opening and closing marker. */
+static void check_core_long(ShimLogOwner *owner, const char *path)
+{
+    char payload[8193], *line = NULL;
+    size_t cap = 0, count = 0, lines = 0;
+    ssize_t n;
+    bool bounded = true, identified = true, dropped = false;
+    FILE *f;
+
+    memset(payload, 'Z', sizeof(payload) - 1);
+    payload[sizeof(payload) - 1] = '\0';
+    usleep(10000); /* let the logger worker reach its idle poll */
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, payload);
+    shim_logger_flush_shutdown();
+    f = fopen(path, "r");
+    if (!f) { check(false, "long core output is readable"); return; }
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        if (n == 1 && line[0] == '\n') continue;
+        lines++;
+        bounded &= n > 0 && n + 1 <= 4096 && line[n - 1] == '\n';
+        identified &= strstr(line, "[W6 ") && strstr(line, "core #7") &&
+                      strstr(line, "level=0") && strstr(line, "[W6-END]");
+        dropped |= strstr(line, "dropped=") != NULL;
+        for (ssize_t i = 0; i < n; i++) count += line[i] == 'Z';
+    }
+    free(line);
+    fclose(f);
+    check(!dropped, "long core record was admitted without a queue drop");
+    check(count == sizeof(payload) - 1, "long core message content survives queue and sink");
+    check(lines >= 2 && bounded && identified, "long core message uses bounded marked lines with its identity and severity");
+}
+
 static void check_line_integrity(ShimLogOwner *owner, const char *path)
 {
     pthread_t writer;
@@ -237,6 +271,12 @@ int main(void)
     if (!owner) return 2;
     core.log_owner = owner;
 
+    if (getenv("UVG_W6_LONG_CORE_ONLY")) {
+        check_core_long(owner, path);
+        shim_logger_abort_start();
+        printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
+        return failures ? 1 : 0;
+    }
     if (getenv("UVG_W6_HOST_LONG_ONLY")) {
         check_host_long(path);
         shim_logger_abort_start();
