@@ -94,10 +94,28 @@ static void test_growth(void)
     close(oldfd);
     destroy_state(s);
 }
+static void test_reserved_growth(void)
+{
+    PvgState *s = create_state();
+    int reserved = pvg_scanout_reserve(s);
+    check(reserved >= 0, "R-01 prepared frame reserves an actual destination slot");
+    uint8_t *old_map = s->scan.map;
+    unsigned char residency = 0;
+    check(pvg_scanout_ensure(s, 8192), "R-02 a larger mode obtains backing");
+    check(mincore(old_map, 4096, &residency) == 0,
+          "R-03 in-flight destination mapping remains valid across growth");
+    /* A reserved slot is not eligible for a new job until its original owner
+     * returns; the actual QMetal operation is deliberately not simulated. */
+    int next = pvg_scanout_reserve(s);
+    check(next >= 0 && next != reserved, "R-04 new reservation cannot alias an in-flight owner");
+    if (reserved >= 0) pvg_scanout_unreserve(s, reserved);
+    if (next >= 0) pvg_scanout_unreserve(s, next);
+    destroy_state(s);
+}
 int main(void)
 {
     unsetenv("UVG_DISP_D1_DEST");
-    test_recent_slots(); test_exhaustion(); test_growth();
+    test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
