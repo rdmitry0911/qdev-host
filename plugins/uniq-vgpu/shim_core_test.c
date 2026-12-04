@@ -197,6 +197,20 @@ static int log_count(Host *h, const char *needle)
     return n;
 }
 
+/* Count complete host-log lines containing every supplied fragment. */
+static int log_count_all(Host *h, const char *a, const char *b, const char *c)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[8192];
+    int n = 0;
+
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f))
+        n += strstr(line, a) && strstr(line, b) && strstr(line, c);
+    fclose(f);
+    return n;
+}
+
 /* Host callbacks and the shim sink share this file after the logger switch.
  * Count only complete lines from the named source, with the expected text. */
 static int log_count_source(Host *h, const char *prefix, const char *needle)
@@ -1986,6 +2000,67 @@ next_host:
     }
 }
 
+/* D-W6-BAD-OUTCOME: a capable boundary double deliberately breaks the
+ * result after entering its nested operation. Do not retry or retire the
+ * unproven core; the paired quiesce owner still has to be resumed. */
+static void test_bad_nested_outcomes(void)
+{
+    static const char *variants[] = { "missing", "malformed", "wrong-id" };
+
+    printf("== S5i invalid nested outcomes retain the owner and stop\n");
+    for (int control = 0; control != 2; control++) {
+        for (int i = 0; i != 3; i++) {
+            Host h = { 0 };
+            stub_slot *old;
+            char qpath[96], args[600], name[64], saved[2048], idstr[80];
+            uint64_t resumed, id;
+            bool contract, owner, down, logged;
+
+            snprintf(qpath, sizeof(qpath), "%s/bad-%d-%d.qmp", rundir, control, i);
+            snprintf(name, sizeof(name), "bad-%d-%d", control, i);
+            snprintf(args, sizeof(args), "core=%s", stub("A"));
+            qmp.stopped = qmp.stops = qmp.conts = qmp.drop = qmp.accepts = 0;
+            qmp_start(qpath);
+            host_extra[0] = "--vm-qmp"; host_extra[1] = qpath;
+            host_start(&h, name, args, NULL);
+            host_extra[0] = host_extra[1] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S5i.%d capable stub boots", control * 3 + i + 1);
+                goto next_bad_host;
+            }
+            client_connect(&h);
+            old = slot_of(bar0(0));
+            resumed = old ? old->resume : 0;
+            if (control)
+                ctl(&h, "core --vm-stopped --quiesced reload badoutcome-%s", variants[i]);
+            else
+                ctl(&h, "reload badoutcome-%s", variants[i]);
+            snprintf(saved, sizeof(saved), "%.2047s", reply);
+            id = kv_u64(saved, "request_id");
+            snprintf(idstr, sizeof(idstr), "request_id=%" PRIu64, id);
+            contract = starts(saved, "err ") && id && id != UINT64_MAX &&
+                       strstr(saved, "outcome=DOWN") && strstr(saved, "reason=protocol-error") &&
+                       strstr(saved, "kept stopped") && !strstr(saved, "could not be continued") &&
+                       qmp.stops == 1 && qmp.conts == 0 && qmp.stopped;
+            logged = log_wait(&h, "outcome-v1 entered", 1000) &&
+                     log_count_all(&h, "protocol-error", "stub-A", idstr) == 1;
+            owner = old && old->reload_backend == 1 && old->create == 1 && old->export_calls == 0 &&
+                    old->resume == resumed + 1 && old->retire_calls == 0 && !old->unloaded;
+            ctl(&h, "backend");
+            down = strstr(reply, "device=down") && bar0(0) == 0xffffffffu;
+            check(contract && logged && owner && down,
+                  "S5i.%d %s %s: protocol-error DOWN, one error, paired resume, no rollback and retained stop: %.200s",
+                  control * 3 + i + 1, control ? "v5" : "v4", variants[i], saved);
+            client_close();
+            host_stop(&h);
+next_bad_host:
+            shutdown(qmp.lfd, SHUT_RDWR);
+            close(qmp.lfd);
+            pthread_join(qmp.thread, NULL);
+        }
+    }
+}
+
 /* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
  * ownership when the same client's queued lines run. */
 static void test_control_qmp_outcomes(void)
@@ -3677,6 +3752,10 @@ int main(int argc, char **argv)
     if (getenv("UVG_SHIM_TEST_OUTCOME_V1_ONLY")) {
         if (real_core) test_nested_outcome_requests();
         else check(false, "outcome gate requires a production core");
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_BAD_OUTCOME_ONLY")) {
+        test_bad_nested_outcomes();
         goto report;
     }
     if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {

@@ -56,6 +56,34 @@ typedef int (*qdp_prepare_teardown_fn)(void *priv);
 /* v4 reload() flags */
 #define QDP_RELOAD_RESET 1u    /* trigger the in-place device-reset re-handshake */
 
+/* Optional per-request reload outcome v1. A refusal before handover has
+ * attempted=0 and no outcome; an attempted operation has exactly one of the
+ * three outcomes below. State loss/reset is a separate detail, not evidence
+ * that the old state was restored. The producer must fill size, version and
+ * the caller's nonzero request_id on every reply. */
+#define QDP_RELOAD_OUTCOME_VERSION 1u
+#define QDP_RELOAD_OUTCOME_SYMBOL "qdp_reload_outcome_v1"
+#define QDP_RELOAD_RELOADED   1u
+#define QDP_RELOAD_ROLLED_BACK 2u
+#define QDP_RELOAD_DOWN       3u
+#define QDP_RELOAD_DETAIL_LOST           (1u << 0)
+#define QDP_RELOAD_DETAIL_RESET          (1u << 1)
+#define QDP_RELOAD_DETAIL_PROTOCOL_ERROR (1u << 2)
+typedef struct qdp_reload_outcome_v1 {
+    uint32_t size;
+    uint32_t version;
+    uint64_t request_id;
+    uint32_t attempted;
+    uint32_t outcome;   /* one of QDP_RELOAD_* above only when attempted=1 */
+    uint32_t details;
+    uint32_t reserved;
+} qdp_reload_outcome_v1;
+
+/* An optional symbol in the plugin's own image. It runs in the same quiesce
+ * bracket as v4 reload and returns its status; the disposition is in result. */
+typedef int (*qdp_reload_outcome_v1_fn)(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                                        qdp_reload_outcome_v1 *result);
+
 /* v5 control() flags: the host state the command runs in */
 #define QDP_CONTROL_QUIESCED   1u  /* the host quiesced the device around the call (core --quiesced) */
 #define QDP_CONTROL_VM_STOPPED 2u  /* the guest's vCPUs are stopped (core --vm-stopped/--vm-paused), or no
@@ -212,6 +240,16 @@ typedef struct qdp_control_reply {
     void    *host;               /* first argument of fn */
     void   (*fn)(void *host, int status, const char *text);
 } qdp_control_reply;
+
+/* Extended host-owned channel. The original by-value reply layout stays
+ * frozen: cast only when base.size covers this whole extension and version
+ * is supported. Outcome replies use fn_outcome in place of base.fn. */
+typedef struct qdp_control_reply_outcome_v1 {
+    qdp_control_reply base;
+    uint32_t version;
+    uint64_t request_id;
+    void (*fn_outcome)(void *host, int status, const char *text, const qdp_reload_outcome_v1 *result);
+} qdp_control_reply_outcome_v1;
 
 typedef struct qdp_device_ops {
     uint32_t    abi_version;     /* QDP_ABI_VERSION the plugin was built for */

@@ -685,6 +685,27 @@ static int stub_reload_backend(void *priv, const char *path, uint32_t flags)
     return strstr(path, "nonexistent") ? -ENOENT : 0;
 }
 
+/* Test-only capable core. The badoutcome variants model a completed nested
+ * operation whose returned record is missing, malformed or for another id. */
+__attribute__((visibility("default")))
+int uvg_core_reload_outcome_v1(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                               qdp_reload_outcome_v1 *result)
+{
+    int r = stub_reload_backend(priv, path, flags);
+
+    stub_log(priv, "outcome-v1 entered %s", path);
+    if (!result) return -EINVAL;
+    if (strstr(path, "badoutcome-missing")) return r;
+    *result = (qdp_reload_outcome_v1){
+        .size = sizeof(*result), .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = request_id,
+        .attempted = r ? 0u : 1u, .outcome = r ? 0u : QDP_RELOAD_RELOADED,
+        .details = (flags & QDP_RELOAD_RESET) ? QDP_RELOAD_DETAIL_RESET : 0,
+    };
+    if (strstr(path, "badoutcome-malformed")) result->outcome = UINT32_MAX;
+    if (strstr(path, "badoutcome-wrong-id")) result->request_id++;
+    return r;
+}
+
 static const char *stub_report(void *priv, char *buf, size_t len)
 {
     CNT(report);

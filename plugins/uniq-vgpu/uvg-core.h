@@ -191,4 +191,11 @@ typedef struct uvg_core_ops {
 
 typedef const uvg_core_ops *(*uvg_core_v1_fn)(void);
 
+/* Optional symbol from the admitted core image (the frozen v1 ops table does
+ * not grow). Its output follows the request-associated QDP v1 outcome
+ * contract. An old core lacking this symbol cannot report nested outcomes. */
+#define UVG_CORE_RELOAD_OUTCOME_SYMBOL "uvg_core_reload_outcome_v1"
+typedef int (*uvg_core_reload_outcome_v1_fn)(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                                             qdp_reload_outcome_v1 *result);
+
 #endif /* UVG_CORE_H */
