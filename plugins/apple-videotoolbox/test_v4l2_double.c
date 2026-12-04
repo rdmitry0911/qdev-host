@@ -338,7 +338,9 @@ static int d_open(const char *path, int flags)
             memset(&F[i], 0, sizeof F[i]);
             F[i].used = 1;
             ST.opens++;
-            F[i].ctl_mode = !C.dec_order_fds || ST.opens <= C.dec_order_fds ? C.dec_order : C.dec_order_late;
+            F[i].ctl_mode = !C.dec_order_fds || ST.opens <= C.dec_order_fds ||
+                            (C.dec_order_late_fds && ST.opens > C.dec_order_fds + C.dec_order_late_fds)
+                            ? C.dec_order : C.dec_order_late;
             F[i].ctl_delay = C.delay_default;
             return FDBASE + i;
         }
@@ -469,6 +471,25 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         }
         if (c->id != V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) return fail(EINVAL);
         c->value = 4;
+        return 0;
+    }
+    case VIDIOC_QUERYCTRL: {
+        /* the pair as v4l2_ctrl_new_std creates it from the patched iris caps (min 0, max 1, step 1, default 0):
+         * ENABLE boolean, DELAY integer; cfg.ctrl_desc perturbs one field (a driver whose controls mean otherwise) */
+        struct v4l2_queryctrl *q = arg;
+        int en = q->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, dl = q->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
+        if ((!en && !dl) || !f->ctl_mode) return fail(EINVAL);
+        uint32_t id = q->id;
+        memset(q, 0, sizeof *q);
+        q->id = id;
+        q->type = en ? V4L2_CTRL_TYPE_BOOLEAN : V4L2_CTRL_TYPE_INTEGER;
+        q->minimum = 0; q->maximum = 1; q->step = 1; q->default_value = en ? 0 : C.delay_default;
+        if (C.ctrl_desc == 1 && en) q->type = V4L2_CTRL_TYPE_INTEGER;
+        if (C.ctrl_desc == 2 && dl) q->minimum = 1;
+        if (C.ctrl_desc == 3 && en) q->flags = V4L2_CTRL_FLAG_READ_ONLY;
+        if (C.ctrl_desc == 4 && dl) q->flags = V4L2_CTRL_FLAG_DISABLED;
+        if (C.ctrl_desc == 5 && en) q->maximum = 3;
+        ST.ctrl_queries++;
         return 0;
     }
     case VIDIOC_S_CTRL: {                                  /* the struct is never written back */

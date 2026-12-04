@@ -955,16 +955,20 @@ static void t_order(void)
           "V4L2-ADMIT-02: a reordering session whose reopened instance has no readable controls: that instance is "
           "refused (unproved %u), its units fail (%d/7), never decoded in display order (OUTPUT STREAMONs %d)",
           r.st.order_unproved, nf, ds->out_streamons);
-    /* the same for a non-reordering session: an unproved state is refused, not streamed */
+    /* the same for a non-reordering session: the unproved instance is refused, not streamed, and demotes the device
+     * (B1b r3); the next reopen then leaves the controls untouched - a POC type 2 stream's output order does not
+     * depend on them - and the session recovers at its IDR */
     tstream s2f;
     ts_poc(&s2f, 640, 360, 2, 10, 6);
     c.dec_order_late = 4;                                   /* reopen: DELAY held at 1 and ENABLE 0 refused */
     run_be(&c, &s2f, 300, 50, &r);
-    nf = 0; for (int i = 3; i < 10; i++) nf += r.rc[i] == VTPV_ERR_BACKEND;
-    check(count_exact(&r, 0, 3) == 3 && nf == 7 && ds->out_streamons == 1 && r.st.order_unproved >= 1,
+    nf = 0; for (int i = 3; i < 6; i++) nf += r.rc[i] == VTPV_ERR_BACKEND;
+    check(count_exact(&r, 0, 3) == 3 && nf == 3 && count_exact(&r, 6, 10) == 4 && ds->out_streamons == 2 &&
+          r.st.order_unproved == 1 && !r.st.decode_order && ds->order_streamons == 1 /* the first instance only */,
           "V4L2-ADMIT-02: a POC type 2 session whose reopened instance ends at ENABLE 1 / DELAY 1 with a failed withdrawal: "
-          "refused (unproved %u), units fail (%d/7), never streamed (OUTPUT STREAMONs %d)",
-          r.st.order_unproved, nf, ds->out_streamons);
+          "refused (unproved %u) and the device demoted; units 3-5 fail (%d/3), the next instance is not touched and "
+          "IDR unit 6 recovers (%d/4 exact; OUTPUT STREAMONs %d, in decode order %d)",
+          r.st.order_unproved, nf, count_exact(&r, 6, 10), ds->out_streamons, ds->order_streamons);
     ts_free(&s2f);
     ts_free(&sf);
 
@@ -988,7 +992,9 @@ static void t_order(void)
             check(rc == VTPV_OK && dor && r.open_rc == VTPV_OK && count_exact(&r, 0, 10) == 10 && !r.st.drains,
                   "V4L2-ADMIT-02: %s; a POC type 0 stream %d/10 exact", pm[k].what, count_exact(&r, 0, 10));
         else
-            check(rc == VTPV_OK && !dor && strstr(d, "decode order no (iris_driver, not confirmed)") &&
+            check(rc == VTPV_OK && !dor &&
+                  strstr(d, pm[k].mode >= 4 ? "decode order no (iris_driver, control state unproved: refused)"
+                                            : "decode order no (iris_driver, not confirmed)") &&
                   r.open_rc == VTPV_ERR_UNSUPPORTED && !ds->out_streamons,
                   "V4L2-ADMIT-02: %s; a POC type 0 stream refused at open (rc %d)", pm[k].what, r.open_rc);
     }
@@ -1022,6 +1028,82 @@ static void t_order(void)
           r.open_rc, why ? why : "-");
     ts_free(&s1);
     ts_free(&s0); ts_free(&s2); ts_free(&sx);
+}
+
+/* V4L2-ADMIT-02 (B1b r3): the driver name is necessary, not sufficient - the drain and the controls' QUERYCTRL
+ * description are required before they are touched; an instance whose state is unproved demotes the device for the
+ * rest of the handle's life */
+static void t_order_domain(void)
+{
+    v4d_cfg c; rres r; tstream s0, s2;
+    vtpv_v4l2 *v = NULL; vtpv_v4l2_dec *dec = NULL; char err[200] = "", d[200] = "";
+    const v4d_stats *ds = v4d_get_stats();
+    ts_poc(&s0, 640, 360, 0, 6, -1);
+    ts_simple(&s2, 640, 360, 6, 0);
+
+    memset(&c, 0, sizeof c); c.driver = VTPV_V4L2_ORDER_DRIVER; c.dec_order = 1;
+    v4d_install(&c);
+    int rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) && ds->ctrl_queries == 2,
+          "V4L2-ADMIT-02: iris_driver with the drain and both controls described as the patched source creates them "
+          "(QUERYCTRL %d): decode order", ds->ctrl_queries);
+    vtpv_v4l2_close(v); v = NULL;
+
+    static const char *const what[] = { "", "ENABLE an integer", "DELAY minimum 1", "ENABLE read-only", "DELAY disabled",
+                                        "ENABLE maximum 3" };
+    int allr = 1;
+    for (int k = 1; k <= 5; k++) {
+        memset(&c, 0, sizeof c); c.driver = VTPV_V4L2_ORDER_DRIVER; c.dec_order = 1; c.ctrl_desc = k;
+        v4d_install(&c);
+        rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+        vtpv_v4l2_describe(v, d, sizeof d);
+        int ok = rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && !ds->ctrl_sets && !ds->ctrl_gets &&
+                 strstr(d, "decode order no (iris_driver, not confirmed)");
+        vtpv_v4l2_close(v); v = NULL;
+        run_be(&c, &s0, 300, 50, &r);
+        ok &= r.open_rc == VTPV_ERR_UNSUPPORTED && !ds->out_streamons;
+        if (!ok) printf("    controls described with %s: decode order not refused (%s, rc %d)\n", what[k], d, r.open_rc);
+        allr &= ok;
+    }
+    check(allr, "V4L2-ADMIT-02: iris_driver whose controls are described otherwise (ENABLE an integer, DELAY minimum 1, "
+          "ENABLE read-only, DELAY disabled, ENABLE maximum 3): 5/5 not set, not read, no decode order, POC type 0 refused");
+
+    memset(&c, 0, sizeof c); c.driver = VTPV_V4L2_ORDER_DRIVER; c.dec_order = 1; c.no_drain = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    check(rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && !ds->ctrl_queries && !ds->ctrl_sets,
+          "V4L2-ADMIT-02: iris_driver without the drain: the controls are not queried or set, no decode order");
+    vtpv_v4l2_close(v); v = NULL;
+
+    /* probe ON; the first session instance fails its withdrawal (DELAY held 1, ENABLE 0 refused); later instances
+     * would conform again: the device stays refused for reordering streams for the rest of the handle's life */
+    memset(&c, 0, sizeof c); c.driver = VTPV_V4L2_ORDER_DRIVER; c.dec_order = 1;
+    c.dec_order_fds = 1; c.dec_order_late = 4; c.dec_order_late_fds = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    int on0 = v && vtpv_v4l2_decode_order(v);
+    int r1 = v ? vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 640, 360, s0.rec, s0.rl, &dec) : -1;
+    vtpv_v4l2_describe(v, d, sizeof d);
+    int opens1 = ds->opens, sets1 = ds->ctrl_sets, gets1 = ds->ctrl_gets;
+    vtpv_v4l2_dec *dec2 = NULL, *dec3 = NULL;
+    int r2 = v ? vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 640, 360, s0.rec, s0.rl, &dec2) : -1;
+    int opens2 = ds->opens;
+    int r3 = v ? vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 640, 360, s2.rec, s2.rl, &dec3) : -1;
+    vtpv_v4l2_stats st3; memset(&st3, 0, sizeof st3); vtpv_v4l2_get_stats(dec3, &st3);
+    check(rc == VTPV_OK && on0 && r1 == VTPV_ERR_UNSUPPORTED && !dec && !vtpv_v4l2_decode_order(v) &&
+          strstr(d, "decode order no (iris_driver, control state unproved: refused)"),
+          "V4L2-ADMIT-02: probe ON, a session instance with a failed withdrawal: refused (rc %d) and the device demoted (%s)",
+          r1, d);
+    check(r2 == VTPV_ERR_UNSUPPORTED && !dec2 && opens2 == opens1,
+          "V4L2-ADMIT-02: after the demotion a POC type 0 session is refused at open without a device instance (rc %d, "
+          "fds opened %d), although the next instance would conform", r2, opens2 - opens1);
+    check(r3 == VTPV_OK && dec3 && !st3.decode_order && ds->ctrl_sets == sets1 && ds->ctrl_gets == gets1,
+          "V4L2-ADMIT-02: after the demotion a POC type 2 session opens with the controls untouched (S_CTRL +%d, "
+          "G_CTRL +%d)", ds->ctrl_sets - sets1, ds->ctrl_gets - gets1);
+    vtpv_v4l2_close_decoder(dec3);
+    vtpv_v4l2_close(v); v = NULL;
+    v4d_uninstall();
+    ts_free(&s0); ts_free(&s2);
 }
 
 /* ---- the engine (+ worker) ---- */
@@ -1376,6 +1458,7 @@ int main(int argc, char **argv)
     t_carry();
     t_resync();
     t_order();
+    t_order_domain();
     t_engine_double();
     for (int i = 1; i <= NMAP; i++) surf_free(&g_surf[i]);
     if (argc >= 3) {

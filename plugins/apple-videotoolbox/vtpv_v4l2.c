@@ -63,7 +63,8 @@ struct vtpv_v4l2 {
     uint32_t  step_w, step_h;
     int       can_drain;
     int       iris;             /* VIDIOC_QUERYCAP driver "iris_driver" (the V4L2-ADMIT-02 domain)          */
-    int       dec_order;        /* the probe confirmed decode-order output (V4L2-ADMIT-02)                   */
+    int       dec_order;        /* the probe confirmed decode-order output (V4L2-ADMIT-02); atomic, only 1 -> 0 */
+    int       order_unproved;   /* an instance's control state was not proved: dec_order 0 for good; atomic   */
     unsigned  wait_ms, drain_ms;
     uint32_t  next_id;
     vtpv_v4l2_dec *decs[MAXDEC];
@@ -389,6 +390,37 @@ static int set_decode_order(int fd)
     return order_state(fd) == ORDER_OFF ? ORDER_OFF : ORDER_UNKNOWN;
 }
 
+/* V4L2-ADMIT-02 capability proof beyond the driver name: the pair is described (VIDIOC_QUERYCTRL) as the patched
+ * iris creates it - v4l2_ctrl_new_std from the caps min 0 / max 1 / step 1 / default 0 (patched iris_ctrls.c:404-410,
+ * iris_hfi_gen2.c:1109-1134): DISPLAY_DELAY_ENABLE a boolean 0..1, DISPLAY_DELAY an integer whose range holds 0 -
+ * readable and writable (no DISABLED / READ_ONLY / WRITE_ONLY flag). Anything else: the controls are not touched. */
+static int order_ctrl_ok(int fd, uint32_t id, uint32_t type)
+{
+    struct v4l2_queryctrl q;
+    memset(&q, 0, sizeof q);
+    q.id = id;
+    if (xioctl(fd, VIDIOC_QUERYCTRL, &q) || q.id != id || q.type != type) return 0;
+    if (q.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_WRITE_ONLY)) return 0;
+    if (type == V4L2_CTRL_TYPE_BOOLEAN) return q.minimum == 0 && q.maximum == 1;
+    return q.minimum <= 0 && q.maximum >= 0;
+}
+
+static int order_ctrls_described(int fd)
+{
+    return order_ctrl_ok(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, V4L2_CTRL_TYPE_BOOLEAN) &&
+           order_ctrl_ok(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, V4L2_CTRL_TYPE_INTEGER);
+}
+
+static int order_on(const vtpv_v4l2 *v) { return __atomic_load_n(&v->dec_order, __ATOMIC_ACQUIRE); }
+
+/* an instance whose control state could not be proved (neither ON nor a confirmed withdrawal): the device departs
+ * from the qualified source, so it serves no reordering stream for the rest of this handle's life */
+static void order_demote(vtpv_v4l2 *v)
+{
+    __atomic_store_n(&v->order_unproved, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&v->dec_order, 0, __ATOMIC_RELEASE);
+}
+
 int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen)
 {
     struct v4l2_capability cap;
@@ -396,7 +428,7 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     struct v4l2_format f;
     vtpv_v4l2 *v;
     uint32_t sw, sh, mw, mh;
-    int fd, drain, iris, order;
+    int fd, drain, iris, ost = ORDER_OFF;
 
     if (errbuf && errlen) errbuf[0] = 0;
     *out = NULL;
@@ -461,9 +493,11 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
         return VTPV_ERR_UNSUPPORTED;
     }
     drain = try_dec_cmd(fd, V4L2_DEC_CMD_STOP) && try_dec_cmd(fd, V4L2_DEC_CMD_START);
-    /* V4L2-ADMIT-02 only in its qualified domain; any other driver's controls are not touched */
+    /* V4L2-ADMIT-02 only in its qualified domain (the driver whose source was audited), and there only with the
+     * drain (the recovery of a unit whose picture does not come) and the pair described as that source creates it;
+     * any other device's controls are not touched. The probe fd never streams; it is closed next. */
     iris = !strncmp((const char *)cap.driver, VTPV_V4L2_ORDER_DRIVER, sizeof cap.driver);
-    order = iris && set_decode_order(fd) == ORDER_ON;      /* the probe fd never streams; closed next */
+    if (iris && drain && order_ctrls_described(fd)) ost = set_decode_order(fd);
     S->close(fd);
     v = calloc(1, sizeof *v);
     if (!v) return VTPV_ERR_BACKEND;
@@ -474,7 +508,8 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     v->step_w = sw; v->step_h = sh;
     v->can_drain = drain;
     v->iris = iris;
-    v->dec_order = order;
+    v->dec_order = ost == ORDER_ON;
+    v->order_unproved = ost == ORDER_UNKNOWN;
     v->wait_ms = VTPV_V4L2_WAIT_MS;
     v->drain_ms = VTPV_V4L2_DRAIN_MS;
     v->next_id = 1;
@@ -502,10 +537,12 @@ void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n)
     snprintf(buf, n, "coded frame sizes %ux%u..%ux%u (device max %ux%u, step %ux%u), drain %s, decode order %s",
              v->min_w, v->min_h, v->max_w, v->max_h, v->dev_max_w, v->dev_max_h, v->step_w, v->step_h,
              v->can_drain ? "yes" : "no",
-             v->dec_order ? "yes (iris_driver, confirmed by G_CTRL)" : v->iris ? "no (iris_driver, not confirmed)" : "no");
+             order_on(v) ? "yes (iris_driver, confirmed by G_CTRL)"
+             : __atomic_load_n(&v->order_unproved, __ATOMIC_ACQUIRE) ? "no (iris_driver, control state unproved: refused)"
+             : v->iris ? "no (iris_driver, not confirmed)" : "no");
 }
 
-int vtpv_v4l2_decode_order(const vtpv_v4l2 *v) { return v ? v->dec_order : 0; }
+int vtpv_v4l2_decode_order(const vtpv_v4l2 *v) { return v ? order_on(v) : 0; }
 
 int vtpv_v4l2_query_caps(vtpv_v4l2 *v, vtpv_caps *out, size_t out_cap)
 {
@@ -584,11 +621,18 @@ static int open_fd(vtpv_v4l2_dec *d)
     es.type = V4L2_EVENT_EOS;
     (void)xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es);
     /* V4L2-ADMIT-02: before this instance streams, read back; an instance whose state is not proved (neither ON nor
-     * a confirmed withdrawal) is refused, and a reordering session needs ON (never display order) */
-    if (d->v->dec_order) {
+     * a confirmed withdrawal) is refused and demotes the device (no reordering stream for the rest of the handle's
+     * life: new reordering sessions are refused at open, reopens of running ones here), and a reordering session
+     * needs ON (never display order) */
+    if (order_on(d->v)) {
         int st = set_decode_order(d->fd);
         d->dec_order = st == ORDER_ON;
-        if (st == ORDER_UNKNOWN) { d->st.order_unproved++; close_fd(d); return VTPV_ERR_UNSUPPORTED; }
+        if (st == ORDER_UNKNOWN) {
+            d->st.order_unproved++;
+            order_demote(d->v);
+            close_fd(d);
+            return VTPV_ERR_UNSUPPORTED;
+        }
     } else {
         d->dec_order = 0;                                  /* not probed: the controls are never touched */
     }
@@ -751,7 +795,7 @@ int vtpv_v4l2_open_decoder(vtpv_v4l2 *v, uint32_t codec, uint32_t width, uint32_
                 int poc = -1, a = sps_domain(extradata + q, l, &poc, &why);
                 if (a < 0) goto fail;
                 if (a == 0) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }
-                if (!poc_admitted(poc, v->dec_order)) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }   /* no instance */
+                if (!poc_admitted(poc, order_on(v))) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }   /* no instance */
                 if (poc != 2) d->reorder = 1;              /* V4L2-ADMIT-02 */
                 nsps++;
             }

@@ -30,9 +30,23 @@
  *         iris_vb2.c:208) and the CAPTURE buffer is the output copy; a CAPTURE buffer is returned whole (no read-only
  *         hold: HFI_BUF_FW_FLAG_READONLY is never consumed, iris_hfi_gen2_response.c:97-121/348-391). The backend
  *         reads the picture from the dequeued buffer and the guest gets a copy, never the buffer.
+ *     Why the driver name is the domain (B1b r3): the generic meaning of the pair (ext-ctrls-codec.rst: a frame is
+ *     returned after "display delay" frames, which "may result in frames returned out of display order") does not by
+ *     itself promise one picture per unit in decode order nor where reference pictures live; both were established
+ *     only from this driver's source, and the kernel names that driver to userspace only by
+ *     VIDIOC_QUERYCAP.driver (iris_vidc.c:21/499; srcversion is not visible through V4L2). The name alone is not
+ *     taken as proof of the patch: the probe also requires (a) the drain (TRY_DECODER_CMD STOP/START, the recovery
+ *     of a unit whose picture does not come), (b) both controls described by VIDIOC_QUERYCTRL as the patched source
+ *     creates them (v4l2_ctrl_new_std from caps 0..1 step 1 default 0, patched iris_ctrls.c:404-410: ENABLE boolean
+ *     0..1, DELAY integer with 0 in range, neither disabled, read-only nor write-only; the unpatched iris has
+ *     neither control), and (c) the requested state read back (below). Any of them missing: the controls are not
+ *     touched (a) (b) or withdrawn (c), and only V4L2-ADMIT-01 applies. Every unit still waits for its own timestamp.
  *     Control state is READ BACK (VIDIOC_G_CTRL; S_CTRL's value is write-only): the probe and every session instance
  *     (and every reopened one, VT-V4L2-FATAL-01) request ENABLE 1 / DELAY 0 before streaming; ON = read back 1 / 0;
- *     otherwise ENABLE 0 is requested and must read back 0 (OFF); neither proved -> that instance is refused. With ON
+ *     otherwise ENABLE 0 is requested and must read back 0 (OFF); neither proved -> that instance is refused AND the
+ *     device is demoted for the rest of the handle's life (a failed withdrawal departs from the audited source, where
+ *     ENABLE 0 is always accepted before streaming): decode order is off, every later reordering session is refused
+ *     at open_decoder and a running one's reopen is refused; describe says "control state unproved". With ON
  *     an SPS with pic_order_cnt_type 0 is admitted too (type 1 stays held: no qualified positive fixture). The
  *     one-picture-per-unit outcome is not inferred from the controls: every unit still waits for the CAPTURE buffer
  *     carrying its own timestamp within its bound (VT-V4L2-DEFER-01), else it fails. A reordering session whose

@@ -91,7 +91,13 @@ typedef struct v4d_cfg {
     int      dec_order;
     int      dec_order_fds;      /* nonzero: dec_order applies to the first that many opened fds, dec_order_late after */
     int      dec_order_late;
+    int      dec_order_late_fds; /* nonzero: dec_order_late only for that many fds after the first dec_order_fds, then
+                                    dec_order again (one misbehaving instance between conforming ones)                */
     int      delay_default;
+    /* VIDIOC_QUERYCTRL of the pair (present when dec_order != 0): 0 as the patched iris creates them (ENABLE boolean,
+     * DELAY integer, both 0..1); 1 ENABLE integer; 2 DELAY minimum 1; 3 ENABLE read-only; 4 DELAY disabled;
+     * 5 ENABLE maximum 3 */
+    int      ctrl_desc;
 } v4d_cfg;
 
 typedef struct v4d_stats {
@@ -116,6 +122,7 @@ typedef struct v4d_stats {
     int      ctrl_sets;                  /* accepted S_CTRL of the display-delay controls                              */
     int      ctrl_gets;                  /* G_CTRL of them answered                                                    */
     int      ctrl_while_streaming;       /* S_CTRL of them while OUTPUT streams (refused EBUSY)                        */
+    int      ctrl_queries;               /* VIDIOC_QUERYCTRL of them answered                                          */
     int      out_streamons, order_streamons; /* OUTPUT STREAMONs; of those with decode-order output in effect        */
     int      display_order_pics;         /* pictures of a POC type != 2 sequence held in display order                 */
     uint8_t  first_out[4096];            /* the first OUTPUT buffer queued on the latest fd                            */
