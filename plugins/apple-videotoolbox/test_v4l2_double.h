@@ -6,7 +6,7 @@
  * LAST buffer and every OUTPUT buffer queued before the STOP are dequeued), dynamic resolution change (LAST
  * of the old sequence and SOURCE_CHANGE, both visible together or - ev_at_last - the event only once that LAST is
  * dequeued; CAPTURE reallocated by the client; a drain in progress continues after the change to its own LAST, which
- * is the only LAST completing it), and fault injection. It does not
+ * is the only LAST completing it - or, drc_aborts_drain, ends at the change's CAPTURE STREAMOFF), and fault injection. It does not
  * decode: the "picture" of a unit is a deterministic NV12 pattern of an FNV-1a hash of the unit's VCL NAL bytes
  * (v4d_luma / v4d_chroma), written into the compose rectangle at the configured origin and data_offset; every other
  * byte of the buffer is 0xEE. The coded size comes from the SPS it is given (pic_width/height_in_mbs, frame cropping;
@@ -17,6 +17,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#define V4D_OUTLEN (1u << 20)   /* every OUTPUT (bitstream) buffer's length */
 
 typedef struct v4d_cfg {
     int      frmsize;            /* 0 stepwise 96x96..8192x8192, 1 a discrete list, 2 no enumeration, 3 continuous 16x16..1920x1088,

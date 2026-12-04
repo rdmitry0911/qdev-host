@@ -18,7 +18,7 @@
 #define DMAXFD 16
 #define DOUT   4
 #define DCAP   32
-#define OUTLEN (1u << 20)
+#define OUTLEN V4D_OUTLEN
 #define FDBASE 900
 #define CAPOFF 0x1000000u
 

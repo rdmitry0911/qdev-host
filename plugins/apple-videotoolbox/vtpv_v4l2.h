@@ -47,9 +47,11 @@
  *     "Dynamic resolution change"), then CAPTURE is reallocated for the new format and decoding continues. (r4) A
  *     LAST buffer is classified only after every queued event has been taken: the SOURCE_CHANGE is queued before the
  *     old sequence's LAST (DRC steps 1-2) but can arrive after the client's last DQEVENT, so the event may be seen
- *     after the LAST it explains. A change reached during a drain is handled first, then the drain continues to its
- *     own LAST ("Drain" step 2; iris keeps the drain sub-state across the CAPTURE STREAMOFF/STREAMON); a decoder that
- *     instead ends the drain there gives no drain LAST, the unit fails at the bound and VT-V4L2-FATAL-01 applies.
+ *     after the LAST it explains. (r5) A change reached during a drain is handled first; its CAPTURE STREAMOFF may end
+ *     the drain ("Drain": STREAMOFF on either queue aborts it) or the drain may continue past it ("Drain" step 2;
+ *     iris keeps the drain sub-state). The backend then STOPs again: EBUSY (a drain in progress) = it continues,
+ *     success = a new drain of the same input. Either way the unit's picture and exactly one drain LAST follow, then
+ *     START once both queues are drained; nothing waits for a retired drain's LAST.
  *   VT-V4L2-FATAL-01  POLLERR, a failing DQBUF on either queue, an OUTPUT buffer returned with ERROR, an unsolicited
  *     LAST, or the bound: the unit fails, the session's fd is closed and reopened, and decoding resumes at the next
  *     IDR unit (units before it fail without touching the device). The reopened instance first receives every
@@ -57,8 +59,10 @@
  *   VT-V4L2-CARRY-01  Non-picture units (parameter sets, SEI) are carried into the next picture unit up to 64 KiB;
  *     a unit that would exceed it fails with VTPV_ERR_TOO_LARGE before anything of it is stored, the carry is
  *     emptied, and the next picture unit is preceded by every held parameter set (so the decoder gets exactly the
- *     store, including the sets of the discarded carry). A picture unit that cannot be queued (TOO_LARGE) is handled
- *     the same way, and if it held a reference picture (nal_ref_idc != 0) recovery waits for an IDR.
+ *     store, including the sets of the discarded carry). A picture unit that cannot be queued (TOO_LARGE: larger than
+ *     the smallest OUTPUT buffer with the header it would carry) is handled the same way (r5: checked before anything
+ *     of it is committed - its parameter sets never enter the store and a pending resync stays), and if it held a
+ *     reference picture (nal_ref_idc != 0) recovery waits for an IDR.
  *   VT-V4L2-RESYNC-01  A unit whose parameter set is refused (an SPS outside V4L2-ADMIT-01, a parameter-set NAL over
  *     1 KiB -> VTPV_ERR_TOO_LARGE, a malformed one) fails without anything of it stored or sent; the store and the
  *     decoder keep the last coherent sets. Because the stream's next units were coded against the refused sets, every
@@ -128,6 +132,8 @@ uint32_t vtpv_v4l2_output_format(const vtpv_v4l2_dec *d);
 typedef struct vtpv_v4l2_stats {
     unsigned units, pictures, dropped, errors, timeouts, foreign, reopens;
     unsigned drains, src_changes, bad_payload, carry_overflows;
+    unsigned drain_restops;   /* resolution change inside a drain: the second STOP was accepted (the drain had ended) */
+    unsigned drain_continued; /* ... the second STOP was EBUSY (the drain continued past the change)                */
 } vtpv_v4l2_stats;
 void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out);
 

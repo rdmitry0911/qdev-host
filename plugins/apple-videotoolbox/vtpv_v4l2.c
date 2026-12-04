@@ -256,6 +256,44 @@ static size_t ps_header(const vtpv_v4l2_dec *d, uint8_t *dst)
     return n;
 }
 
+/* (r5) the size ps_header() will have once this unit's parameter sets are stored, computed WITHOUT storing them
+ * (VT-V4L2-CARRY-01: nothing of a unit is committed before its capacity check). The unit is already validated
+ * (framing, ids); the last set per id in the unit wins, as in ps_store. */
+static size_t ps_header_after(const vtpv_v4l2_dec *d, const uint8_t *u, size_t n)
+{
+    size_t h = ps_header(d, NULL);
+    for (size_t s = 0; s < n; ) {
+        size_t nl = 0, q;
+        for (int k = 0; k < d->nls; k++) nl = nl << 8 | u[s + k];
+        s += (size_t)d->nls;
+        int t = u[s] & 0x1f, id = (t == 7 || t == 8) ? ps_id(u + s, nl) : -1, later = 0;
+        if (id >= 0) {
+            for (q = s + nl; q < n && !later; ) {          /* a later set of the same type and id replaces this one */
+                size_t ml = 0;
+                for (int k = 0; k < d->nls; k++) ml = ml << 8 | u[q + k];
+                q += (size_t)d->nls;
+                later = (u[q] & 0x1f) == t && ps_id(u + q, ml) == id;
+                q += ml;
+            }
+            if (!later) {
+                const psn *e = (t == 7 ? d->sps : d->pps) + id;
+                h += 4 + nl;
+                if (e->p) h -= 4 + e->len;
+            }
+        }
+        s += nl;
+    }
+    return h;
+}
+
+/* the smallest OUTPUT buffer: a unit that fits it fits whichever buffer is free */
+static size_t out_cap(const vtpv_v4l2_dec *d)
+{
+    size_t m = 0;
+    for (unsigned i = 0; i < d->nout; i++) if (!i || d->ob[i].len < m) m = d->ob[i].len;
+    return m;
+}
+
 /* ---- device ----------------------------------------------------------------------------------------------------- */
 
 static int fmt_supported(int fd, uint32_t type, uint32_t fourcc)
@@ -694,6 +732,22 @@ static int take_events(vtpv_v4l2_dec *d, int *src)
     return VTPV_OK;
 }
 
+/* (r5) a resolution change handled inside a drain: its CAPTURE STREAMOFF may have ended the drain (dev-decoder.rst
+ * "Drain": STREAMOFF on either queue aborts it) or the drain continues past the change ("Drain" step 2; iris keeps
+ * IRIS_INST_SUB_DRAIN across the CAPTURE STREAMOFF/STREAMON, iris_state.c:89-106, iris_common.c:101-165). A second
+ * STOP decides without guessing: STOP during a drain is EBUSY ("Drain"; iris_vidc.c:631-634 with iris_allow_cmd,
+ * iris_state.c), so EBUSY = the drain continues, success = a new drain of the same (one in flight) input. Either way
+ * exactly one drain LAST follows. VTPV_OK or R_FATAL. */
+static int restop(vtpv_v4l2_dec *d)
+{
+    struct v4l2_decoder_cmd c;
+    memset(&c, 0, sizeof c);
+    c.cmd = V4L2_DEC_CMD_STOP;
+    if (xioctl(d->fd, VIDIOC_DECODER_CMD, &c) == 0) { d->st.drain_restops++; return VTPV_OK; }
+    if (errno == EBUSY) { d->st.drain_continued++; return VTPV_OK; }
+    return R_FATAL;
+}
+
 static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
 {
     int draining = 0, drained_last = 0, src = 0, got = 0, pic_err = 0;
@@ -751,14 +805,14 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
                  * IRIS_INST_SUB_DRC and queues the event in one handler, iris_hfi_gen2_response.c:675-680, and refuses
                  * the PSC LAST buffer without DRC, iris_hfi_gen2_response.c:363-367, iris_state.c:209-226) but can be
                  * queued after this pass's DQEVENT, so every queued event is taken before the LAST is classified. A
-                 * change reached during a drain is handled first, then the drain continues to its own LAST ("Drain"
-                 * step 2; iris keeps IRIS_INST_SUB_DRAIN across the CAPTURE STREAMOFF/STREAMON: iris_state.c:89-106,
-                 * iris_common.c:101-165). */
+                 * change reached during a drain is handled first; restop() then settles whether that drain continues
+                 * or a new one starts, and its single LAST completes it. */
                 if (!src && take_events(d, &src) != VTPV_OK) return R_FATAL;
                 if (src) {
                     if (setup_capture(d) != VTPV_OK) return R_FATAL;
                     src = 0;
                     d->st.src_changes++;
+                    if (draining && restop(d) != VTPV_OK) return R_FATAL;
                     break;
                 }
                 if (!draining) return R_FATAL;                 /* an unsolicited end of stream */
@@ -832,6 +886,15 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         d->st.errors++;
         return VTPV_ERR_TOO_LARGE;
     }
+    /* VT-V4L2-CARRY-01 (r5): a picture unit too large for an OUTPUT buffer is refused before anything of it is
+     * committed - its parameter sets never enter the store, a resync stays; the unchanged store (and the carry) go
+     * with the next unit, and a lost reference picture makes the following inter units wait for an IDR */
+    if (has_vcl && (d->need_hdr ? ps_header_after(d, sample, sample_len) : 0) + d->carry_len + len > out_cap(d)) {
+        d->need_hdr = 1;
+        if (ref) d->need_idr = 1;
+        d->st.errors++;
+        return VTPV_ERR_TOO_LARGE;
+    }
     if (d->resync) { d->resync = 0; d->need_idr = 1; }     /* an admitted SPS: recovery at an IDR (this or later) */
     /* the unit is well formed and admitted: its parameter sets are now the held ones (VT-V4L2-FATAL-01) */
     for (s = 0; s < sample_len; ) {
@@ -878,12 +941,9 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     if (rc == VTPV_OK) {
         hdr = d->need_hdr ? ps_header(d, NULL) : 0;
         add = hdr + d->carry_len + len;
-        if (add > d->ob[bi].len) {                         /* the unit never reaches the decoder */
-            d->need_hdr = 1;                               /* its parameter sets (stored) go with the next unit */
-            if (ref) d->need_idr = 1;                      /* a lost reference picture: inter units would mispredict */
-            d->st.errors++;
-            return VTPV_ERR_TOO_LARGE;
-        }
+        if (add > d->ob[bi].len) rc = R_FATAL;             /* unreachable: checked against out_cap() before commit */
+    }
+    if (rc == VTPV_OK) {
         dst = d->ob[bi].p;
         len = 0;
         if (hdr) len = ps_header(d, dst);
