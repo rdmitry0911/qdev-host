@@ -266,17 +266,22 @@ typedef struct PvgScanout {
     size_t owed_cap;
     uint32_t owed_w, owed_h, owed_stride;
     bool owed_frame, owed_mode, owed_wait;
-    /* KMS-ZC-FLIP-01 r3, growth keeps QDP_F_SCANOUT_RETAIN2: a larger mode gets a NEW memfd generation (fd, map); the
-     * old one (its bytes untouched) is retired and freed only when neither held nor prev_held is of it and every
-     * destination reservation made in it has come back after its owner's terminal release (owners: slot bits).
-     * gen numbers the current generation; held_gen / prev_held_gen the generation of held / prev_held.
-     * returning: reservations whose job was dropped; they become free on a device-loop job queued behind that
-     * job's terminal release (pvg_scanout_settle_bh), never before. */
+    /* KMS-ZC-FLIP-01 r3/r4, growth keeps QDP_F_SCANOUT_RETAIN2: a larger mode gets a NEW memfd generation (fd, map);
+     * the old one (its bytes untouched) is retired and freed only when nothing refers to it any more: held or
+     * prev_held of that generation, or a destination reservation made in it (r4: res_gen[i] is the generation
+     * reservation bit i was made in, so a reservation pins exactly its own generation).  At most 2 + nslots old
+     * generations can be referred to at once, so retired[] (8 >= 2 + PVG_SCANOUT_SLOTS, checked at build) never
+     * refuses a growth.  gen numbers the current generation; held_gen / prev_held_gen the generation of held /
+     * prev_held.  returning: reservations whose job was dropped; they become free on a device-loop job queued behind
+     * that job's terminal release (pvg_scanout_settle_bh), never before.  gens_freed / last_freed_gen: receipts,
+     * logged outside sc->lock. */
     uint32_t gen, held_gen, prev_held_gen;
     uint32_t returning;
+    uint32_t res_gen[8];
+    uint32_t gens_freed, last_freed_gen;
     uint64_t attach_log_count;   /* receipt lines of attached DISP-D1 destinations (rate-limited) */
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
-    struct { uint32_t gen; int fd; uint8_t *map; size_t len; uint32_t owners; bool used; } retired[4];
+    struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
 } PvgScanout;
 

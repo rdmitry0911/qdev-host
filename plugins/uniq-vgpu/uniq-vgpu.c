@@ -710,6 +710,9 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     sc->held = -1;
     sc->prev_held = -1;
     sc->gen = sc->held_gen = sc->prev_held_gen = 1;
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->res_gen); i++) {
+        sc->res_gen[i] = 1;      /* a reservation is of the generation current when it was made (init: the first) */
+    }
     sc->dmabuf_fd = -1;
     sc->nslots = PVG_SCANOUT_SLOTS;
     sc->fd = memfd_create("uniq-vgpu-scanout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -730,40 +733,68 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
 
 static void pvg_scanout_queue_owed_locked(PvgState *s);
 
-/* sc->lock held: free every retired generation nobody uses any more (KMS-ZC-FLIP-01 r3, pvg.h) */
-static void pvg_scanout_reap_locked(PvgState *s)
+G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->retired) >= PVG_SCANOUT_SLOTS + 2);
+G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->res_gen) >= PVG_SCANOUT_SLOTS);
+
+/* sc->lock held: generation g is still referred to (held, prev_held, or a reservation made in it; pvg.h) */
+static bool pvg_scanout_gen_in_use_locked(const PvgScanout *sc, uint32_t g)
+{
+    if ((sc->held >= 0 && sc->held_gen == g) || (sc->prev_held >= 0 && sc->prev_held_gen == g)) {
+        return true;
+    }
+    for (unsigned i = 0; i < sc->nslots; i++) {
+        if ((sc->reserved & (1u << i)) && sc->res_gen[i] == g) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* sc->lock held: free every retired generation nobody uses any more (KMS-ZC-FLIP-01 r3/r4, pvg.h); the number freed.
+ * A freed generation also counts as a release: what waits (owed) is queued.  No logging here (sc->lock held). */
+static unsigned pvg_scanout_reap_locked(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
+    unsigned n = 0;
 
     for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
-        if (!sc->retired[i].used || sc->retired[i].owners ||
-            (sc->held >= 0 && sc->held_gen == sc->retired[i].gen) ||
-            (sc->prev_held >= 0 && sc->prev_held_gen == sc->retired[i].gen)) {
+        if (!sc->retired[i].used || pvg_scanout_gen_in_use_locked(sc, sc->retired[i].gen)) {
             continue;
         }
         munmap(sc->retired[i].map, sc->retired[i].len);
         close(sc->retired[i].fd);
         sc->retired[i].used = false;
-        pvg_log(s, "[uniq-vgpu-ml][display] scanout generation %u freed (current %u)\n", sc->retired[i].gen, sc->gen);
+        sc->gens_freed++;
+        sc->last_freed_gen = sc->retired[i].gen;
+        n++;
+    }
+    if (n) {
+        pvg_scanout_queue_owed_locked(s);
+    }
+    return n;
+}
+
+/* after sc->lock is released: the receipt of generations freed meanwhile */
+static void pvg_scanout_log_freed(PvgState *s, unsigned n, uint32_t last)
+{
+    if (n) {
+        pvg_log(s, "[uniq-vgpu-ml][display] scanout generation %u freed (%u freed now)\n", last, n);
     }
 }
 
-/* sc->lock held: reservations bits are free again (their owners are done) */
-static void pvg_scanout_release_locked(PvgState *s, uint32_t bits)
+/* sc->lock held: reservations bits are free again (their owners are done); the number of generations freed */
+static unsigned pvg_scanout_release_locked(PvgState *s, uint32_t bits)
 {
     PvgScanout *sc = &s->scan;
+    unsigned n;
 
     sc->reserved &= ~bits;
     sc->returning &= ~bits;
-    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
-        if (sc->retired[i].used) {
-            sc->retired[i].owners &= ~bits;
-        }
-    }
-    pvg_scanout_reap_locked(s);
+    n = pvg_scanout_reap_locked(s);
     if (bits) {
         pvg_scanout_queue_owed_locked(s);   /* a buffer is free: what waits for one is published */
     }
+    return n;
 }
 
 /* device loop: room for one frame of frame_size bytes in every buffer.  KMS-ZC-FLIP-01 r3: a larger frame gets a new
@@ -775,19 +806,23 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     size_t slot = (frame_size + pvg_page_size() - 1) & ~(pvg_page_size() - 1);
     uint8_t *map;
     int fd, r = -1;
+    unsigned freed;
+    uint32_t last, kept = 0;
 
     if (frame_size <= sc->slot_size) {
         return true;
     }
     pthread_mutex_lock(&sc->lock);
-    pvg_scanout_reap_locked(s);
+    freed = pvg_scanout_reap_locked(s);
+    last = sc->last_freed_gen;
     for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired) && r < 0; i++) {
         if (!sc->retired[i].used) {
             r = (int)i;
         }
     }
     pthread_mutex_unlock(&sc->lock);
-    if (r < 0) {
+    pvg_scanout_log_freed(s, freed, last);
+    if (r < 0) {                         /* not reachable with retired[] >= 2 + nslots (pvg.h); kept as a refusal */
         pvg_log(s, "[uniq-vgpu-ml][display][ERROR] scanout grow: every retired generation is still in use\n");
         return false;
     }
@@ -826,17 +861,23 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     sc->retired[r].fd = sc->fd;
     sc->retired[r].map = sc->map;
     sc->retired[r].len = sc->slot_size * sc->nslots;
-    sc->retired[r].owners = sc->reserved;
+    for (unsigned i = 0; i < sc->nslots; i++) {
+        if ((sc->reserved & (1u << i)) && sc->res_gen[i] == sc->gen) {
+            kept |= 1u << i;             /* reservations of the retiring generation (for the receipt) */
+        }
+    }
     sc->fd = fd;
     sc->map = map;
     sc->slot_size = slot;
     sc->gen++;
     sc->front = -1;          /* a new generation: the host refetches */
-    pvg_scanout_reap_locked(s);
+    freed = pvg_scanout_reap_locked(s);
+    last = sc->last_freed_gen;
     pvg_scanout_queue_owed_locked(s);
     pthread_mutex_unlock(&sc->lock);
+    pvg_scanout_log_freed(s, freed, last);
     pvg_log(s, "[uniq-vgpu-ml][display] scanout buffers grown to %zu bytes (generation %u, %u retired with "
-            "reservations 0x%x)\n", slot, sc->gen, sc->gen - 1, sc->retired[r].owners);
+            "reservations 0x%x)\n", slot, sc->gen, sc->gen - 1, kept);
     return true;
 }
 
@@ -872,6 +913,7 @@ static int pvg_scanout_reserve(PvgState *s)
     for (int i = 0; i < (int)sc->nslots; i++) {
         if (pvg_scanout_slot_free(sc, i)) {
             sc->reserved |= 1u << i;
+            sc->res_gen[i] = sc->gen;    /* r4: the reservation pins exactly this generation */
             idx = i;
             break;
         }
@@ -885,21 +927,24 @@ static void pvg_scanout_unreserve(PvgState *s, int idx)
 {
     PvgScanout *sc = &s->scan;
 
+    unsigned freed;
+    uint32_t last;
+
     pthread_mutex_lock(&sc->lock);
-    pvg_scanout_release_locked(s, 1u << idx);
+    freed = pvg_scanout_release_locked(s, 1u << idx);
+    last = sc->last_freed_gen;
     pthread_mutex_unlock(&sc->lock);
+    pvg_scanout_log_freed(s, freed, last);
 }
 
 /* KMS-ZC-FLIP-01 r3: reservation idx was made in a generation that growth has since retired */
 static bool pvg_scanout_reservation_retired(PvgState *s, int idx)
 {
     PvgScanout *sc = &s->scan;
-    bool retired = false;
+    bool retired;
 
     pthread_mutex_lock(&sc->lock);
-    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
-        retired |= sc->retired[i].used && (sc->retired[i].owners & (1u << idx));
-    }
+    retired = sc->res_gen[idx] != sc->gen;
     pthread_mutex_unlock(&sc->lock);
     return retired;
 }
@@ -911,16 +956,21 @@ static void pvg_scanout_settle_bh(void *opaque)
     PvgState *s = opaque;
     PvgScanout *sc = &s->scan;
 
-    uint32_t bits;
+    uint32_t bits, last;
+    unsigned freed;
+    bool emit;
 
     pthread_mutex_lock(&sc->lock);
     bits = sc->returning;
-    pvg_scanout_release_locked(s, bits);
-    if (bits && pvg_log_should_emit(&sc->settle_log_count)) {
+    freed = pvg_scanout_release_locked(s, bits);
+    last = sc->last_freed_gen;
+    pthread_mutex_unlock(&sc->lock);
+    emit = bits && pvg_log_should_emit(&sc->settle_log_count);   /* the counter: device loop only */
+    if (emit) {
         pvg_log(s, "[uniq-vgpu-ml][display] scanout destination slots 0x%x returned after their terminal release "
                 "(#%" PRIu64 ")\n", bits, sc->settle_log_count);
     }
-    pthread_mutex_unlock(&sc->lock);
+    pvg_scanout_log_freed(s, freed, last);
 }
 
 /* KMS-ZC-FLIP-01 r3: a dropped frame's QMetal destination is done only after its terminal release, which the device
@@ -980,6 +1030,14 @@ static void pvg_scanout_deliver_owed(PvgState *s)
         sc->owed_frame = false;           /* a mode change since: its own surface supersedes the frame */
     }
     if (!sc->owed_frame && !sc->owed_mode) {
+        return;
+    }
+    /* r4: an owed mode whose backing could not be made yet (pvg_publish_display_mode) is retried here, on every
+     * release path; a failure keeps it owed and waiting */
+    if (sc->owed_mode && !pvg_scanout_ensure(s, (size_t)s->fb_height * s->fb_stride)) {
+        pthread_mutex_lock(&sc->lock);
+        sc->owed_wait = true;
+        pthread_mutex_unlock(&sc->lock);
         return;
     }
     pthread_mutex_lock(&sc->lock);
@@ -1068,8 +1126,23 @@ static void pvg_publish_display_mode(PvgState *s, uint32_t width, uint32_t heigh
     s->fb_iosurface_pixel_format = iosurface_pixel_format;
     s->fb_protection_requirements = protection_requirements;
     s->display_published = true;
-    if (replace && pvg_scanout_ensure(s, (size_t)height * stride)) {
-        int idx = pvg_scanout_back(s);
+    if (replace || s->scan.owed_mode) {   /* r4: an owed mode is retried even by a same-size callback */
+        int idx;
+
+        if (replace) {
+            s->scan.owed_frame = false;   /* a frame of the old geometry is superseded by this surface */
+        }
+        if (!pvg_scanout_ensure(s, (size_t)height * stride)) {
+            /* r4: no backing for this mode yet: owed, retried by pvg_scanout_deliver_owed on every release path
+             * (a reservation's return, a freed generation, a host fetch) without a later guest frame */
+            s->scan.owed_frame = false;
+            s->scan.owed_mode = true;
+            pthread_mutex_lock(&s->scan.lock);
+            s->scan.owed_wait = true;
+            pthread_mutex_unlock(&s->scan.lock);
+            return;
+        }
+        idx = pvg_scanout_back(s);
 
         if (idx < 0) {           /* every buffer is shown, fetched or in flight: owed until one is free */
             s->scan.owed_frame = false;   /* a frame of the old geometry is superseded by this surface */
@@ -3728,6 +3801,8 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
 {
     PvgState *s = priv;
     PvgScanout *sc = &s->scan;
+    unsigned freed = 0;
+    uint32_t last = 0;
 
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&sc->lock);
@@ -3738,7 +3813,8 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
             sc->prev_held_gen = sc->held_gen;
             sc->held = sc->front;
             sc->held_gen = sc->gen;
-            pvg_scanout_reap_locked(s);       /* r3: a retired generation neither fetch uses any more */
+            freed = pvg_scanout_reap_locked(s);   /* r3: a retired generation neither fetch uses any more */
+            last = sc->last_freed_gen;
             pvg_scanout_queue_owed_locked(s);  /* the one fetched before prev_held is free now */
         }
         out->enabled = true;
@@ -3749,6 +3825,7 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
         out->pixman_format = PIXMAN_x8r8g8b8;
     }
     pthread_mutex_unlock(&sc->lock);
+    pvg_scanout_log_freed(s, freed, last);
     return true;
 }
 

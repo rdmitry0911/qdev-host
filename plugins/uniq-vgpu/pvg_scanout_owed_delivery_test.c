@@ -1,4 +1,4 @@
-/* KMS-ZC-FLIP-01 revisions 2-3: no-free-buffer delivery contract of the uniq-vgpu scanout producer.
+/* KMS-ZC-FLIP-01 revisions 2-4: no-free-buffer delivery contract of the uniq-vgpu scanout producer.
  *
  * The production uniq-vgpu.c is compiled in (as pvg_scanout_ownership_contract_test.c does).  Boundary doubles,
  * explicit in scope: QMetal's terminal read (display_copy_selected_current_target fills the destination with a
@@ -20,9 +20,27 @@
  *   and its terminal frame released.  The owed surface must be published and announced with no later guest frame or
  *   fetch, and C must not be written before the device loop's terminal release of its destination returned.
  *   Item 1 (W-15..W-16): a growth keeps the fetched generation (fd, bytes) until two later distinct fetches.
+ * - KMS-ZC-FLIP-01 1202Z ruling (revision 4): one DISP-D1 destination of the first generation held through more than
+ *   four increasing mode callbacks (W-17..W-19): every mode is published and announced, the destination's bytes
+ *   survive to its terminal release, and its generation is freed after it; a mode whose backing could not be made
+ *   is owed and retried by a same-size callback (W-20) and by a release path (W-21), with no later guest frame.
+ *   Waits after a terminal release run device-loop barriers until the expected state or a bounded round count
+ *   (settle_until): every chain here is finite (completion -> settle -> owed delivery), so no sleep is needed.
+ *   Backing-creation failure is injected at ftruncate (the scope of this double: the call fails with ENOSPC).
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <stdbool.h>
+#include <unistd.h>
+static bool test_fail_truncate;   /* every ftruncate fails while set */
+static int owed_test_ftruncate(int fd, off_t length)
+{
+    if (test_fail_truncate) { errno = ENOSPC; return -1; }
+    return ftruncate(fd, length);
+}
+#define ftruncate owed_test_ftruncate
 #include "uniq-vgpu.c"
+#undef ftruncate
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what)
@@ -34,16 +52,16 @@ static void check(bool ok, const char *what)
 static unsigned ready_calls, release_calls;
 static uint64_t ready_seq;
 static void test_frame_ready(void *host, const qdp_frame_info *f) { (void)host; ready_calls++; ready_seq = f->seq; }
-static PvgState *release_state; static int release_watch = -1;
+static const uint8_t *release_watch;   /* the destination's bytes as its owner sees them at its release */
 static unsigned ready_at_release; static bool watch_untouched_at_release;
 static void test_release(qmu_owned_display_frame *frame)
 {
     (void)frame; release_calls++;
-    if (release_state && release_watch >= 0) {   /* what the destination's owner sees at its release */
+    if (release_watch) {
         ready_at_release = ready_calls;
         watch_untouched_at_release = true;
         for (size_t k = 0; k < 4096; k++) {
-            watch_untouched_at_release &= pvg_scanout_buffer(release_state, release_watch)[k] == 0x5c;
+            watch_untouched_at_release &= release_watch[k] == 0x5c;
         }
     }
 }
@@ -79,6 +97,15 @@ static PvgState *create_state(void)
 }
 static void noop(void *opaque) { (void)opaque; }
 static void barrier(PvgState *s) { pvg_loop_run_sync(s, noop, NULL); }   /* every job queued before has run */
+/* device-loop barriers until pred holds, at most 16 rounds; each round runs every job queued before it */
+static bool settle_until(PvgState *s, bool (*pred)(PvgState *, const void *), const void *arg)
+{
+    for (int i = 0; i < 16; i++) {
+        barrier(s);
+        if (pred(s, arg)) return true;
+    }
+    return false;
+}
 static void destroy_state(PvgState *s)
 {
     pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
@@ -213,6 +240,12 @@ static void test_mode_supersedes_frame(void)
 }
 
 static int reserved_slot;
+typedef struct { int slot; uint32_t width; unsigned ready; } RRExpect;
+static bool mode_published(PvgState *s, const void *arg)   /* front, geometry and announcement as expected */
+{
+    const RRExpect *e = arg;
+    return (e->slot < 0 || s->scan.front == e->slot) && s->scan.width == e->width && ready_calls >= e->ready;
+}
 static void reserve_call(void *opaque) { reserved_slot = pvg_scanout_reserve(opaque); }
 static void test_reservation_release(void)
 {
@@ -234,9 +267,10 @@ static void test_reservation_release(void)
     envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
     job->terminal_frame = envelope->terminal_frame;
     terminal_value = 0x7e;
-    release_state = s; release_watch = c;
-    pvg_loop_enqueue(s, envelope);
-    barrier(s);                           /* no guest frame and no host fetch from here on */
+    release_watch = pvg_scanout_buffer(s, c);
+    pvg_loop_enqueue(s, envelope);         /* no guest frame and no host fetch from here on */
+    RRExpect want = { c, 16, before + 1 };
+    (void)settle_until(s, mode_published, &want);
     check(release_calls == 1 && watch_untouched_at_release && ready_at_release == before,
           "W-12 the dropped old-mode completion's destination C is neither written nor published before its "
           "terminal release returned");
@@ -247,7 +281,7 @@ static void test_reservation_release(void)
     check(fetch(s) == c && slot_is(s, a, 0xA1, 4096) && slot_is(s, b, 0xB2, 4096) &&
           s->scan.held == c && s->scan.prev_held == b,
           "W-14 the host's next fetch returns that surface; A and B keep their bytes");
-    release_state = NULL; release_watch = -1;
+    release_watch = NULL;
     destroy_state(s);
 }
 
@@ -283,10 +317,95 @@ static void test_growth_generation(void)
     destroy_state(s);
 }
 
+typedef struct { PvgState *s; uint32_t w, h; } ModeArg;
+static void mode_size_call(void *opaque) { ModeArg *m = opaque; pvg_publish_display_mode(m->s, m->w, m->h, 0, 0); }
+static void unreserve_call(void *opaque) { PvgState *s = opaque; pvg_scanout_unreserve(s, reserved_slot); }
+static void test_growths_with_held_destination(void)
+{
+    PvgState *s = create_state();
+    frame(s, 0xA1); fetch(s);
+    pvg_loop_run_sync(s, reserve_call, s);   /* a DISP-D1 destination of the first generation, owned by a frame */
+    int c = reserved_slot;
+    if (c < 0) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    uint8_t *cbuf = pvg_scanout_buffer(s, c);
+    memset(cbuf, 0x5c, 4096);
+    int gen1_fd = s->scan.fd;
+    static const uint32_t sizes[] = { 48, 64, 80, 96, 112, 128 };   /* six increasing modes: six growths */
+    unsigned before = ready_calls;
+    bool all = true;
+    for (unsigned k = 0; k < G_N_ELEMENTS(sizes); k++) {
+        ModeArg m = { s, sizes[k], sizes[k] };
+        pvg_loop_run_sync(s, mode_size_call, &m);
+        all &= s->scan.width == sizes[k] && s->scan.height == sizes[k] && ready_calls == before + k + 1;
+        all &= fetch(s) >= 0;              /* the host fetches each new surface */
+    }
+    check(all, "W-17 six increasing mode callbacks while one first-generation DISP-D1 destination is held: every "
+               "mode is published and announced at once");
+    PvgFrameJob *job = g_new0(PvgFrameJob, 1);   /* the destination's owner: a 32x32 frame, dropped as a mode change */
+    job->state = s; job->frame_expected = true; job->dest_slot1 = c + 1;
+    PvgJob *envelope = g_new0(PvgJob, 1);
+    envelope->fn = pvg_frame_completed_bh; envelope->opaque = job;
+    envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
+    job->terminal_frame = envelope->terminal_frame;
+    release_watch = cbuf;
+    unsigned ready_before = ready_calls;
+    pvg_loop_enqueue(s, envelope);        /* no guest frame from here on */
+    RRExpect want = { -1, 128, ready_before };
+    bool settled = settle_until(s, mode_published, &want);
+    for (int i = 0; i < 16 && fcntl(gen1_fd, F_GETFD) != -1; i++) barrier(s);   /* bounded: the settle chain */
+    check(release_calls == 1 && watch_untouched_at_release,
+          "W-18 the held destination's first-generation bytes are intact when its owner's terminal release runs");
+    errno = 0;
+    bool closed = fcntl(gen1_fd, F_GETFD) == -1 && errno == EBADF;
+    check(settled && closed && s->scan.width == 128 && s->scan.front >= 0 && ready_calls == ready_before,
+          "W-19 after the owner returns its generation is freed; the latest 128x128 mode stays the published, "
+          "announced surface with no later guest frame");
+    release_watch = NULL;
+    destroy_state(s);
+}
+
+static void test_mode_retry_same_size(void)
+{
+    PvgState *s = create_state();
+    frame(s, 0xA1); fetch(s);
+    unsigned before = ready_calls;
+    ModeArg m = { s, 64, 64 };
+    test_fail_truncate = true;
+    pvg_loop_run_sync(s, mode_size_call, &m);
+    bool owed = s->scan.width == 32 && ready_calls == before;
+    test_fail_truncate = false;
+    pvg_loop_run_sync(s, mode_size_call, &m);   /* the same 64x64 again: replace is false */
+    RRExpect want = { -1, 64, before + 1 };
+    check(owed && settle_until(s, mode_published, &want),
+          "W-20 a mode whose backing failed is owed; a repeated same-size mode callback retries, publishes and "
+          "announces it");
+    destroy_state(s);
+}
+
+static void test_mode_retry_on_release(void)
+{
+    PvgState *s = create_state();
+    frame(s, 0xA1); fetch(s);
+    pvg_loop_run_sync(s, reserve_call, s);
+    unsigned before = ready_calls;
+    ModeArg m = { s, 64, 64 };
+    test_fail_truncate = true;
+    pvg_loop_run_sync(s, mode_size_call, &m);
+    bool owed = s->scan.width == 32 && ready_calls == before;
+    test_fail_truncate = false;
+    pvg_loop_run_sync(s, unreserve_call, s);   /* a release path: the destination comes back; no frame, no fetch */
+    RRExpect want = { -1, 64, before + 1 };
+    check(owed && reserved_slot >= 0 && settle_until(s, mode_published, &want),
+          "W-21 a mode whose backing failed is retried when a reservation returns, and published and announced "
+          "with no later guest frame or fetch");
+    destroy_state(s);
+}
+
 int main(void)
 {
     test_slots(); test_final_frame(); test_newer_frame(); test_terminal_lease();
     test_mode_surface(); test_mode_supersedes_frame(); test_reservation_release(); test_growth_generation();
+    test_growths_with_held_destination(); test_mode_retry_same_size(); test_mode_retry_on_release();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
