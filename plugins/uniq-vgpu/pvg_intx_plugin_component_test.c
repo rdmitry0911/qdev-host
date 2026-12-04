@@ -257,6 +257,45 @@ int main(void)
     check_contract(r == 0 && take(efd) == 0,
                    "served-page control: repeated UNMASKs after exchange do not storm");
 
+    /* A test-owned atomic observation can become stale when the guest ABI
+     * exchanges the page before qdev processes the already-pending EOI.
+     * This observes today's actual qdev UNMASK; it does not install or invoke
+     * a prospective status peer. The first-UNMASK count is recorded without
+     * ruling whether an extra stale-positive assertion would be permissible. */
+    publish_stamp(&state, shadow, 0x10000u);
+    n = await_irq(efd); pending = n != 0;
+    bool stale_case_pending = pending && n == 1;
+    uint32_t sampled_stamp = intx_shadow_page_stamp(shadow);
+    printf("OBS stale-sample: test-owned atomic stamp sample=0x%x\n", sampled_stamp);
+    check_contract(stale_case_pending && sampled_stamp == 0x10000u,
+                   "stale-sample case: positive atomic sample follows an asserted interrupt");
+    guest_stamp = 0;
+    guest_served = intx_shadow_guest_take_stamp(shadow, &guest_stamp);
+    check_contract(guest_served == 1 && guest_stamp == sampled_stamp &&
+                   intx_shadow_page_stamp(shadow) == 0,
+                   "stale-sample case: guest ABI exchange consumes the sampled bit");
+    uint32_t stale_display = rd(0, PVG_REG_DISPLAY_IRQ, 4);
+    check_contract(stale_display == 0,
+                   "stale-sample case: actual DISPLAY BAR read follows the exchange");
+    n = eoi_after_read(efd, &pending);
+    printf("OBS stale-sample: first actual UNMASK eventfd count=%llu\n",
+           (unsigned long long)n);
+    check_contract(stale_case_pending && n <= 1,
+                   "stale-sample case: actual UNMASK ran after the sample and exchange");
+    uint64_t later_signals = 0;
+    if (pending) {
+        (void)rd(0, PVG_REG_DISPLAY_IRQ, 4); /* a real modeled EOI for a first reassertion */
+        later_signals += eoi_after_read(efd, &pending);
+    }
+    for (int i = 0; i < 4; i++) {
+        if (UNMASK() < 0) die("stale-sample repeated UNMASK");
+        later_signals += take(efd);
+    }
+    check_contract(stale_case_pending && sampled_stamp == 0x10000u &&
+                   guest_served == 1 && guest_stamp == sampled_stamp &&
+                   stale_display == 0 && later_signals == 0,
+                   "stale-sample case: no repeated assertion without a new publication");
+
     /* In the real QMetal caller stop_live raises once after moving pending
      * bits. This fixture explicitly invokes that producer boundary. */
     publish_stamp(&state, shadow, 128);
