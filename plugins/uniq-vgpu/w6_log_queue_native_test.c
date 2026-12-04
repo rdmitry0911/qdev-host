@@ -84,7 +84,7 @@ static bool wait_flag(int *p, int value, unsigned ms)
     return false;
 }
 
-struct Stats { unsigned delivered, summaries, host_summaries; uint64_t dropped; bool selected_stderr, retained; };
+struct Stats { unsigned delivered, summaries, host_summaries, selected_stderr, retained; uint64_t dropped; };
 static struct Stats stats(const char *path)
 {
     struct Stats s = { 0 };
@@ -95,8 +95,12 @@ static struct Stats stats(const char *path)
         const char *p;
         if (!strstr(line, "core #7")) continue;
         if (strstr(line, "test-mixed")) s.delivered++;
-        if (strstr(line, "selected-stderr") && !strncmp(line, "[uniq-vgpu][shim]", 17)) s.selected_stderr = true;
-        if (strstr(line, "retained-after-close") && !strncmp(line, "[uniq-vgpu][shim]", 17)) s.retained = true;
+        /* Verify core identity, message and closing marker on the same line.
+         * Count occurrences so the final check also rejects duplicates. */
+        if (!strncmp(line, "[W6 core #7 level=2 ", strlen("[W6 core #7 level=2 "))) {
+            if (strstr(line, " selected-stderr [W6-END]\n")) s.selected_stderr++;
+            if (strstr(line, " retained-after-close [W6-END]\n")) s.retained++;
+        }
         p = strstr(line, "dropped=");
         if (p && strstr(line, "level=0")) {
             s.dropped += strtoull(p + 8, NULL, 10);
@@ -305,7 +309,7 @@ int main(void)
 
     shim_core_log_enqueue(owner, UVG_LOG_STDERR, 2, "selected-stderr");
     for (unsigned i = 0; i < 2000 && !(s = stats(path)).selected_stderr; i++) usleep(1000);
-    check(s.selected_stderr && !__atomic_load_n(&host_calls, __ATOMIC_ACQUIRE),
+    check(s.selected_stderr == 1 && !__atomic_load_n(&host_calls, __ATOMIC_ACQUIRE),
           "stderr-selected record stays on stderr while host admission is open");
     if (!block_host(owner, "test-block")) { check(false, "host callback enters"); return 1; }
     clock_gettime(CLOCK_MONOTONIC, &begin);
@@ -361,10 +365,13 @@ int main(void)
     pthread_mutex_lock(&test_lock); test_block = false; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
     pthread_join(closer, NULL);
     for (unsigned i = 0; i < 2000 && !(s = stats(path)).retained; i++) usleep(1000);
-    check(!close_call.rc && s.retained && __atomic_load_n(&host_calls, __ATOMIC_ACQUIRE) == before,
+    check(!close_call.rc && s.retained == 1 && __atomic_load_n(&host_calls, __ATOMIC_ACQUIRE) == before,
           "a producer holding the endpoint after close uses stderr without another host callback");
     shim_logger_flush_shutdown();
     shim_logger_abort_start();
+    s = stats(path);
+    check(s.selected_stderr == 1 && s.retained == 1,
+          "both complete framed core messages appear exactly once");
     printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
     return failures ? 1 : 0;
 }
