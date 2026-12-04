@@ -448,7 +448,9 @@ static void t_drc_drain(void)
                         memset(&c, 0, sizeof c);
                         c.hold_until_stop = mode > 0; c.drc_aborts_drain = mode == 2; c.combined_last = mode == 3;
                         c.defer = defer; c.ev_at_last = evl; c.out_lag = lag ? 4 : 0; c.last_payload = lp;
-                        run_be(&c, &s, 300, 5, &r);
+                        /* the drain timer: short where a drain is part of the order, long where none is wanted (a
+                         * 5 ms timer can fire under load before the change is seen - then it is a drain-held order) */
+                        run_be(&c, &s, 300, mode ? 5 : defer ? 20 : 100, &r);
                         int lost = mode == 3 && defer;       /* the combined drain ended before the deferred picture */
                         int ok = count_exact(&r, 0, 10) == 10 - lost && (!lost || r.rc[5] == VTPV_ERR_BACKEND) &&
                                  r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts &&
@@ -506,7 +508,7 @@ static void t_old_seq(void)
             for (int hold = 0; hold < 2; hold++) {
                 memset(&c, 0, sizeof c);
                 c.last_payload = lp; c.ev_at_last = evl; c.hold_until_stop = hold;
-                run_be(&c, &s, 300, 5, &r);
+                run_be(&c, &s, 300, hold ? 5 : 100, &r);           /* no drain wanted without hold: a long timer */
                 int ok = r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts && cap_owner_ok(d, 0) && !d->start_early &&
                          !d->start_ebusy && r.st.drains == (hold ? 10u : 0u) && d->stops == d->starts;
                 if (lp == 4)
