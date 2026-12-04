@@ -1,0 +1,158 @@
+/* Native owner-contract test of the production shim logger with a blocked
+ * host-callback boundary double. No guest, GPU, reload, or actual retained
+ * module is involved. */
+#define _GNU_SOURCE
+#include "uvg-shim.c"
+
+static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t test_cond = PTHREAD_COND_INITIALIZER;
+static bool test_block;
+static int test_entered, host_calls, checks, failures;
+
+static void check(bool ok, const char *what)
+{
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    fflush(stdout);
+    checks++;
+    failures += !ok;
+}
+
+static void test_host_log(void *opaque, int level, const char *fmt, ...)
+{
+    char line[2048];
+    va_list ap;
+    (void)opaque;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    __atomic_add_fetch(&host_calls, 1, __ATOMIC_RELAXED);
+    if (strstr(line, "test-block")) {
+        pthread_mutex_lock(&test_lock);
+        __atomic_store_n(&test_entered, 1, __ATOMIC_RELEASE);
+        while (test_block) pthread_cond_wait(&test_cond, &test_lock);
+        pthread_mutex_unlock(&test_lock);
+    }
+    fprintf(stderr, "HOST level=%d %s\n", level, line);
+}
+
+static bool wait_flag(int *p, int value, unsigned ms)
+{
+    for (unsigned i = 0; i < ms; i++) {
+        if (__atomic_load_n(p, __ATOMIC_ACQUIRE) == value) return true;
+        usleep(1000);
+    }
+    return false;
+}
+
+struct Stats { unsigned delivered, summaries, host_summaries; uint64_t dropped; bool selected_stderr, retained; };
+static struct Stats stats(const char *path)
+{
+    struct Stats s = { 0 };
+    char line[4096];
+    FILE *f = fopen(path, "r");
+    if (!f) return s;
+    while (fgets(line, sizeof(line), f)) {
+        const char *p;
+        if (!strstr(line, "core #7")) continue;
+        if (strstr(line, "test-mixed")) s.delivered++;
+        if (strstr(line, "selected-stderr") && !strncmp(line, "[uniq-vgpu][shim]", 17)) s.selected_stderr = true;
+        if (strstr(line, "retained-after-close") && !strncmp(line, "[uniq-vgpu][shim]", 17)) s.retained = true;
+        p = strstr(line, "dropped=");
+        if (p && strstr(line, "level=0")) {
+            s.dropped += strtoull(p + 8, NULL, 10);
+            s.summaries++;
+            if (!strncmp(line, "HOST ", 5)) s.host_summaries++;
+        }
+    }
+    fclose(f);
+    return s;
+}
+
+struct CloseCall { int done, rc; };
+static void *close_thread(void *arg)
+{
+    struct CloseCall *call = arg;
+    call->rc = qdp_prepare_teardown_v1(&sh);
+    __atomic_store_n(&call->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static bool block_host(ShimLogOwner *owner, const char *text)
+{
+    __atomic_store_n(&test_entered, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&test_lock); test_block = true; pthread_mutex_unlock(&test_lock);
+    for (unsigned i = 0; i < 200; i++) {
+        shim_core_log_enqueue(owner, UVG_LOG_HOST, 2, text);
+        if (wait_flag(&test_entered, 1, 10)) return true;
+    }
+    return false;
+}
+
+int main(void)
+{
+    enum { N = 2048 };
+    char path[] = "/tmp/uvg-log-queue-XXXXXX";
+    qdp_host_ops host = { .size = sizeof(host), .log = test_host_log };
+    ShimCore core = { .serial = 7, .services_open = true };
+    ShimLogOwner *owner;
+    struct timespec begin, end;
+    struct CloseCall close_call = { 0 };
+    struct Stats s = { 0 };
+    pthread_t closer;
+    int fd = mkstemp(path), before;
+    bool accounted = false, closed = false;
+
+    if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) return 2;
+    close(fd);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    sh.host_ops = &host;
+    sh.set_up = true;
+    sh.services_open = true;
+    sh.active = &core;
+    if (shim_logger_start()) return 2;
+    owner = shim_logger_new_owner(&core);
+    if (!owner) return 2;
+    core.log_owner = owner;
+
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 2, "selected-stderr");
+    for (unsigned i = 0; i < 2000 && !(s = stats(path)).selected_stderr; i++) usleep(1000);
+    check(s.selected_stderr && !__atomic_load_n(&host_calls, __ATOMIC_ACQUIRE),
+          "stderr-selected record stays on stderr while host admission is open");
+    if (!block_host(owner, "test-block")) { check(false, "host callback enters"); return 1; }
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+    for (unsigned i = 0; i < N; i++) {
+        shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, "test-mixed");
+        shim_core_log_enqueue(owner, UVG_LOG_HOST, 0, "test-mixed");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    check((end.tv_sec - begin.tv_sec) * 1000000000LL + end.tv_nsec - begin.tv_nsec < 2000000000LL,
+          "producers finish bounded enqueues while the selected host sink is blocked");
+    pthread_mutex_lock(&test_lock); test_block = false; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
+    for (unsigned i = 0; i < 5000; i++) {
+        s = stats(path);
+        if ((uint64_t)s.delivered + s.dropped == 2 * N && s.dropped) { accounted = true; break; }
+        usleep(1000);
+    }
+    check(accounted, "after output resumes delivery plus drops accounts for both sink selections");
+    check(s.summaries == 1 && s.host_summaries == 1,
+          "one core/severity summary aggregates mixed-sink drops at the current selected sink");
+
+    if (!block_host(owner, "test-block-close") || pthread_create(&closer, NULL, close_thread, &close_call)) return 2;
+    for (unsigned i = 0; i < 2000; i++) {
+        if (!__atomic_load_n(&sh.services_open, __ATOMIC_ACQUIRE)) { closed = true; break; }
+        usleep(1000);
+    }
+    check(closed && !__atomic_load_n(&close_call.done, __ATOMIC_ACQUIRE),
+          "service closure waits for an already admitted host callback");
+    before = __atomic_load_n(&host_calls, __ATOMIC_ACQUIRE);
+    shim_core_log_enqueue(owner, UVG_LOG_HOST, 2, "retained-after-close");
+    pthread_mutex_lock(&test_lock); test_block = false; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
+    pthread_join(closer, NULL);
+    for (unsigned i = 0; i < 2000 && !(s = stats(path)).retained; i++) usleep(1000);
+    check(!close_call.rc && s.retained && __atomic_load_n(&host_calls, __ATOMIC_ACQUIRE) == before,
+          "a producer holding the endpoint after close uses stderr without another host callback");
+    shim_logger_flush_shutdown();
+    shim_logger_abort_start();
+    printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
+    return failures ? 1 : 0;
+}
