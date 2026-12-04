@@ -266,6 +266,15 @@ typedef struct PvgScanout {
     size_t owed_cap;
     uint32_t owed_w, owed_h, owed_stride;
     bool owed_frame, owed_mode, owed_wait;
+    /* KMS-ZC-FLIP-01 r3, growth keeps QDP_F_SCANOUT_RETAIN2: a larger mode gets a NEW memfd generation (fd, map); the
+     * old one (its bytes untouched) is retired and freed only when neither held nor prev_held is of it and every
+     * destination reservation made in it has come back after its owner's terminal release (owners: slot bits).
+     * gen numbers the current generation; held_gen / prev_held_gen the generation of held / prev_held.
+     * returning: reservations whose job was dropped; they become free on a device-loop job queued behind that
+     * job's terminal release (pvg_scanout_settle_bh), never before. */
+    uint32_t gen, held_gen, prev_held_gen;
+    uint32_t returning;
+    struct { uint32_t gen; int fd; uint8_t *map; size_t len; uint32_t owners; bool used; } retired[4];
     uint64_t seq;
 } PvgScanout;
 

@@ -1,4 +1,4 @@
-/* KMS-ZC-FLIP-01 revision 2: no-free-buffer delivery contract of the uniq-vgpu scanout producer.
+/* KMS-ZC-FLIP-01 revisions 2-3: no-free-buffer delivery contract of the uniq-vgpu scanout producer.
  *
  * The production uniq-vgpu.c is compiled in (as pvg_scanout_ownership_contract_test.c does).  Boundary doubles,
  * explicit in scope: QMetal's terminal read (display_copy_selected_current_target fills the destination with a
@@ -15,6 +15,11 @@
  * - DRM_MODE_PAGE_FLIP_EVENT (drm_mode.h): the scanned buffer stays scanned until the flip event, so neither of
  *   the last two buffers the host fetched is written (QDP_F_SCANOUT_RETAIN2, qdp.h).
  * - KMS-ZC-FLIP-01 1055Z ruling, item 1: three buffers, so the whole-memfd DISP-D1 udmabuf stays within 64 MiB.
+ * - KMS-ZC-FLIP-01 1130Z ruling, item 2 (revision 3, W-11..W-14): the source-derived sequence fetch A, B; QMetal
+ *   destination reserved in C; smaller mode (no growth); the old-mode completion is dropped by the start-mode guard
+ *   and its terminal frame released.  The owed surface must be published and announced with no later guest frame or
+ *   fetch, and C must not be written before the device loop's terminal release of its destination returned.
+ *   Item 1 (W-15..W-16): a growth keeps the fetched generation (fd, bytes) until two later distinct fetches.
  */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -29,7 +34,19 @@ static void check(bool ok, const char *what)
 static unsigned ready_calls, release_calls;
 static uint64_t ready_seq;
 static void test_frame_ready(void *host, const qdp_frame_info *f) { (void)host; ready_calls++; ready_seq = f->seq; }
-static void test_release(qmu_owned_display_frame *frame) { (void)frame; release_calls++; }
+static PvgState *release_state; static int release_watch = -1;
+static unsigned ready_at_release; static bool watch_untouched_at_release;
+static void test_release(qmu_owned_display_frame *frame)
+{
+    (void)frame; release_calls++;
+    if (release_state && release_watch >= 0) {   /* what the destination's owner sees at its release */
+        ready_at_release = ready_calls;
+        watch_untouched_at_release = true;
+        for (size_t k = 0; k < 4096; k++) {
+            watch_untouched_at_release &= pvg_scanout_buffer(release_state, release_watch)[k] == 0x5c;
+        }
+    }
+}
 static unsigned char terminal_value;
 static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target, void *pixels,
                                      uint32_t width, uint32_t height, uint32_t stride, qmu_render_frame_completion *out)
@@ -79,6 +96,7 @@ static void compat_frame_call(void *opaque)
     PvgFrameJob job = { .state = a->s, .pixels = px, .width = 32, .height = 32, .stride = 128 };
     (void)pvg_apply_staged_frame(a->s, &job);
 }
+static void apply_call(void *opaque) { PvgFrameJob *j = opaque; (void)pvg_apply_staged_frame(j->state, j); }
 static void frame(PvgState *s, unsigned char v) { FrameArg a = { s, v }; pvg_loop_run_sync(s, compat_frame_call, &a); }
 /* the host's fetch (main loop) */
 static int fetch(PvgState *s)
@@ -194,10 +212,81 @@ static void test_mode_supersedes_frame(void)
     destroy_state(s);
 }
 
+static int reserved_slot;
+static void reserve_call(void *opaque) { reserved_slot = pvg_scanout_reserve(opaque); }
+static void test_reservation_release(void)
+{
+    PvgState *s = create_state();
+    frame(s, 0xA1); int a = fetch(s);
+    frame(s, 0xB2); int b = fetch(s);     /* held = B, prev_held = A */
+    pvg_loop_run_sync(s, reserve_call, s); /* the remaining buffer C: a QMetal destination of a 32x32 frame */
+    int c = reserved_slot;
+    if (a < 0 || b < 0 || c < 0 || a == b || c == a || c == b) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    memset(pvg_scanout_buffer(s, c), 0x5c, 4096);   /* the destination's bytes while QMetal owns it */
+    unsigned before = ready_calls;
+    pvg_loop_run_sync(s, mode_call, s);  /* 16x16: smaller, no growth, no free buffer */
+    check(s->scan.front == b && s->scan.width == 32 && ready_calls == before && slot_is(s, c, 0x5c, 4096),
+          "W-11 a smaller mode with A, B fetched and C reserved owes its surface and writes no taken buffer");
+    PvgFrameJob *job = g_new0(PvgFrameJob, 1);   /* the frame that reserved C, started in the old 32x32 mode */
+    job->state = s; job->frame_expected = true; job->dest_slot1 = c + 1;
+    PvgJob *envelope = g_new0(PvgJob, 1);
+    envelope->fn = pvg_frame_completed_bh; envelope->opaque = job;
+    envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
+    job->terminal_frame = envelope->terminal_frame;
+    terminal_value = 0x7e;
+    release_state = s; release_watch = c;
+    pvg_loop_enqueue(s, envelope);
+    barrier(s);                           /* no guest frame and no host fetch from here on */
+    check(release_calls == 1 && watch_untouched_at_release && ready_at_release == before,
+          "W-12 the dropped old-mode completion's destination C is neither written nor published before its "
+          "terminal release returned");
+    check(s->scan.front == c && s->scan.width == 16 && s->scan.height == 16 && s->scan.stride == 64 &&
+          slot_is(s, c, 0, 16 * 64) && ready_calls == before + 1,
+          "W-13 after that release the owed 16x16 black surface is published into C and announced, "
+          "with no later guest frame or fetch");
+    check(fetch(s) == c && slot_is(s, a, 0xA1, 4096) && slot_is(s, b, 0xB2, 4096) &&
+          s->scan.held == c && s->scan.prev_held == b,
+          "W-14 the host's next fetch returns that surface; A and B keep their bytes");
+    release_state = NULL; release_watch = -1;
+    destroy_state(s);
+}
+
+static void grow_call(void *opaque) { pvg_publish_display_mode(opaque, 64, 64, 0, 0); }
+static void test_growth_generation(void)
+{
+    PvgState *s = create_state();
+    frame(s, 0xA1); fetch(s);
+    frame(s, 0xB2);
+    qdp_scanout old;
+    if (!pvg_get_scanout(s, &old) || !old.enabled) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    struct stat before, now;
+    if (fstat(old.fd, &before)) { perror("fstat"); exit(2); }
+    pvg_loop_run_sync(s, grow_call, s);   /* 64x64 needs more than a slot: a new generation */
+    qdp_scanout first;
+    bool got = pvg_get_scanout(s, &first) && first.enabled && first.width == 64;
+    unsigned char byte = 0;
+    check(got && first.fd != old.fd && fstat(old.fd, &now) == 0 && now.st_ino == before.st_ino &&
+          pread(old.fd, &byte, 1, old.offset) == 1 && byte == 0xB2,
+          "W-15 after growth the last fetched old-generation buffer keeps its fd, backing and bytes while it is "
+          "prev_held (the host may still scan it until its flip away completes)");
+    s->fb_width = 64; s->fb_height = 64; s->fb_stride = 256;
+    s->rendering_frame_width = 64; s->rendering_frame_height = 64;
+    uint8_t px[64 * 256]; memset(px, 0xC3, sizeof(px));
+    PvgFrameJob j = { .state = s, .pixels = px, .width = 64, .height = 64, .stride = 256 };
+    pvg_loop_run_sync(s, apply_call, &j);
+    qdp_scanout second;
+    got = pvg_get_scanout(s, &second) && second.enabled && second.offset != first.offset;
+    barrier(s);
+    errno = 0;
+    check(got && fcntl(old.fd, F_GETFD) == -1 && errno == EBADF,
+          "W-16 the old generation is closed once neither of the last two fetched buffers is of it");
+    destroy_state(s);
+}
+
 int main(void)
 {
     test_slots(); test_final_frame(); test_newer_frame(); test_terminal_lease();
-    test_mode_surface(); test_mode_supersedes_frame();
+    test_mode_surface(); test_mode_supersedes_frame(); test_reservation_release(); test_growth_generation();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

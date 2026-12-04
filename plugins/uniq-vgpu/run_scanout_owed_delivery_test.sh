@@ -1,5 +1,5 @@
 #!/bin/bash
-# KMS-ZC-FLIP-01 revision 2: production scanout producer, no-free-buffer delivery. QMetal and frame_ready are boundary doubles.
+# KMS-ZC-FLIP-01 revisions 2-3: production scanout producer, no-free-buffer delivery. QMetal and frame_ready are boundary doubles.
 set -euo pipefail
 qmetal_src=${QMETAL_SOURCE:-/srv/project/qmetal-wt-v49pkg-17f8d719e}
 vfu_prefix=${VFU_PREFIX:-/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/main-v83-prep/qdev-build/src/build/vfu}

@@ -709,6 +709,7 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     sc->front = -1;
     sc->held = -1;
     sc->prev_held = -1;
+    sc->gen = sc->held_gen = sc->prev_held_gen = 1;
     sc->dmabuf_fd = -1;
     sc->nslots = PVG_SCANOUT_SLOTS;
     sc->fd = memfd_create("uniq-vgpu-scanout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -727,24 +728,80 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     return 0;
 }
 
-/* device loop: room for one frame of frame_size bytes in every buffer */
+static void pvg_scanout_queue_owed_locked(PvgState *s);
+
+/* sc->lock held: free every retired generation nobody uses any more (KMS-ZC-FLIP-01 r3, pvg.h) */
+static void pvg_scanout_reap_locked(PvgScanout *sc)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
+        if (!sc->retired[i].used || sc->retired[i].owners ||
+            (sc->held >= 0 && sc->held_gen == sc->retired[i].gen) ||
+            (sc->prev_held >= 0 && sc->prev_held_gen == sc->retired[i].gen)) {
+            continue;
+        }
+        munmap(sc->retired[i].map, sc->retired[i].len);
+        close(sc->retired[i].fd);
+        sc->retired[i].used = false;
+    }
+}
+
+/* sc->lock held: reservations bits are free again (their owners are done) */
+static void pvg_scanout_release_locked(PvgState *s, uint32_t bits)
+{
+    PvgScanout *sc = &s->scan;
+
+    sc->reserved &= ~bits;
+    sc->returning &= ~bits;
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
+        if (sc->retired[i].used) {
+            sc->retired[i].owners &= ~bits;
+        }
+    }
+    pvg_scanout_reap_locked(sc);
+    if (bits) {
+        pvg_scanout_queue_owed_locked(s);   /* a buffer is free: what waits for one is published */
+    }
+}
+
+/* device loop: room for one frame of frame_size bytes in every buffer.  KMS-ZC-FLIP-01 r3: a larger frame gets a new
+ * memfd generation; the old fd, mapping and bytes stay until the host and every destination owner let go of them
+ * (QDP_F_SCANOUT_RETAIN2), see pvg.h.  A failure leaves the current generation as it was. */
 static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
 {
     PvgScanout *sc = &s->scan;
     size_t slot = (frame_size + pvg_page_size() - 1) & ~(pvg_page_size() - 1);
     uint8_t *map;
+    int fd, r = -1;
 
     if (frame_size <= sc->slot_size) {
         return true;
     }
-    if (ftruncate(sc->fd, (off_t)(slot * sc->nslots)) < 0) {
-        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] scanout grow to %zu: %s\n",
-                slot * sc->nslots, strerror(errno));
+    pthread_mutex_lock(&sc->lock);
+    pvg_scanout_reap_locked(sc);
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired) && r < 0; i++) {
+        if (!sc->retired[i].used) {
+            r = (int)i;
+        }
+    }
+    pthread_mutex_unlock(&sc->lock);
+    if (r < 0) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] scanout grow: every retired generation is still in use\n");
         return false;
     }
-    map = mmap(NULL, slot * sc->nslots, PROT_READ | PROT_WRITE, MAP_SHARED, sc->fd, 0);
+    fd = memfd_create("uniq-vgpu-scanout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || ftruncate(fd, (off_t)(slot * sc->nslots)) < 0) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] scanout grow to %zu: %s\n",
+                slot * sc->nslots, strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);   /* lets the host wrap it into a dma-buf (udmabuf) */
+    map = mmap(NULL, slot * sc->nslots, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         pvg_log(s, "[uniq-vgpu-ml][display][ERROR] scanout map: %s\n", strerror(errno));
+        close(fd);
         return false;
     }
     /* DISP-D1: QMetal may hold host-pointer imports of the old mapping; frames still in flight keep theirs
@@ -759,14 +816,21 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     if (sc->dmabuf_fd >= 0) {
         close(sc->dmabuf_fd);   /* QMetal's imports keep their own references */
     }
-    sc->dmabuf_fd = pvg_disp_d1_dest_enabled() ? pvg_scanout_dmabuf(sc->fd, slot * sc->nslots) : -1;
+    sc->dmabuf_fd = pvg_disp_d1_dest_enabled() ? pvg_scanout_dmabuf(fd, slot * sc->nslots) : -1;
     pthread_mutex_lock(&sc->lock);
-    munmap(sc->map, sc->slot_size * sc->nslots);
+    sc->retired[r].used = true;            /* the old generation: kept while held, prev_held or a reservation uses it */
+    sc->retired[r].gen = sc->gen;
+    sc->retired[r].fd = sc->fd;
+    sc->retired[r].map = sc->map;
+    sc->retired[r].len = sc->slot_size * sc->nslots;
+    sc->retired[r].owners = sc->reserved;
+    sc->fd = fd;
     sc->map = map;
     sc->slot_size = slot;
-    sc->front = -1;          /* offsets moved: the host refetches */
-    sc->held = -1;
-    sc->prev_held = -1;
+    sc->gen++;
+    sc->front = -1;          /* a new generation: the host refetches */
+    pvg_scanout_reap_locked(sc);
+    pvg_scanout_queue_owed_locked(s);
     pthread_mutex_unlock(&sc->lock);
     pvg_log(s, "[uniq-vgpu-ml][display] scanout buffers grown to %zu bytes\n", slot);
     return true;
@@ -774,7 +838,8 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
 
 static bool pvg_scanout_slot_free(const PvgScanout *sc, int i)
 {
-    return i != sc->front && i != sc->held && i != sc->prev_held && !(sc->reserved & (1u << i));
+    return i != sc->front && !(i == sc->held && sc->held_gen == sc->gen) &&
+           !(i == sc->prev_held && sc->prev_held_gen == sc->gen) && !(sc->reserved & (1u << i));
 }
 
 /* a free buffer (not front, either of the last two fetched, or reserved), or -1 when none is */
@@ -811,13 +876,55 @@ static int pvg_scanout_reserve(PvgState *s)
     return idx;
 }
 
+/* the reservation's buffer is free now (its frame is the front, or no QMetal destination was attached) */
 static void pvg_scanout_unreserve(PvgState *s, int idx)
 {
     PvgScanout *sc = &s->scan;
 
     pthread_mutex_lock(&sc->lock);
-    sc->reserved &= ~(1u << idx);
+    pvg_scanout_release_locked(s, 1u << idx);
     pthread_mutex_unlock(&sc->lock);
+}
+
+/* KMS-ZC-FLIP-01 r3: reservation idx was made in a generation that growth has since retired */
+static bool pvg_scanout_reservation_retired(PvgState *s, int idx)
+{
+    PvgScanout *sc = &s->scan;
+    bool retired = false;
+
+    pthread_mutex_lock(&sc->lock);
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
+        retired |= sc->retired[i].used && (sc->retired[i].owners & (1u << idx));
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return retired;
+}
+
+static void pvg_loop_enqueue(PvgState *s, PvgJob *job);
+
+static void pvg_scanout_settle_bh(void *opaque)
+{
+    PvgState *s = opaque;
+    PvgScanout *sc = &s->scan;
+
+    pthread_mutex_lock(&sc->lock);
+    pvg_scanout_release_locked(s, sc->returning);
+    pthread_mutex_unlock(&sc->lock);
+}
+
+/* KMS-ZC-FLIP-01 r3: a dropped frame's QMetal destination is done only after its terminal release, which the device
+ * loop makes right after the job that dropped it; the buffer becomes free on a loop job queued behind that one. */
+static void pvg_scanout_unreserve_after_release(PvgState *s, int idx)
+{
+    PvgScanout *sc = &s->scan;
+    PvgJob *job = g_new0(PvgJob, 1);
+
+    pthread_mutex_lock(&sc->lock);
+    sc->returning |= 1u << idx;
+    pthread_mutex_unlock(&sc->lock);
+    job->fn = pvg_scanout_settle_bh;
+    job->opaque = s;
+    pvg_loop_enqueue(s, job);
 }
 
 static uint8_t *pvg_scanout_buffer(PvgState *s, int idx)
@@ -1041,7 +1148,7 @@ static void pvg_frame_completed(void *ctx, int frame_expected);
 static void pvg_free_frame_job(PvgFrameJob *job)
 {
     if (job && job->dest_slot1 && job->state) {
-        pvg_scanout_unreserve(job->state, job->dest_slot1 - 1);   /* dropped before its publish */
+        pvg_scanout_unreserve_after_release(job->state, job->dest_slot1 - 1);   /* dropped before its publish */
         job->dest_slot1 = 0;
     }
     if (job) {
@@ -1407,6 +1514,10 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
     if (!pvg_render_start_mode_is_current(s)) {
         return false;
     }
+    /* KMS-ZC-FLIP-01 r3: its destination is in a retired generation (the backing grew meanwhile): a mode change too */
+    if (job->dest_slot1 && pvg_scanout_reservation_retired(s, job->dest_slot1 - 1)) {
+        return false;
+    }
     if (job->terminal_frame) {
         qmu_render_frame_completion actual_read;
 
@@ -1457,7 +1568,12 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         pvg_scanout_publish(s, copy_pixels ? idx : -1);
     }
     if (job->dest_slot1) {
-        pvg_scanout_unreserve(s, job->dest_slot1 - 1);   /* now the front (or, on a nil read, free again) */
+        if (copy_pixels) {
+            pvg_scanout_unreserve(s, job->dest_slot1 - 1);   /* now the front: the read into it has returned */
+        } else {
+            /* nil read: free again only once QMetal's terminal release of the destination is done (r3) */
+            pvg_scanout_unreserve_after_release(s, job->dest_slot1 - 1);
+        }
         job->dest_slot1 = 0;
     }
 
@@ -3602,9 +3718,12 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     pthread_mutex_lock(&sc->lock);
     out->fd = sc->fd;
     if (sc->front >= 0 && sc->width && sc->height) {
-        if (sc->front != sc->held) {         /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
+        if (sc->front != sc->held || sc->held_gen != sc->gen) {   /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
             sc->prev_held = sc->held;
+            sc->prev_held_gen = sc->held_gen;
             sc->held = sc->front;
+            sc->held_gen = sc->gen;
+            pvg_scanout_reap_locked(sc);       /* r3: a retired generation neither fetch uses any more */
             pvg_scanout_queue_owed_locked(s);  /* the one fetched before prev_held is free now */
         }
         out->enabled = true;
