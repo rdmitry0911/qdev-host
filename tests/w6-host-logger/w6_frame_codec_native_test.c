@@ -33,47 +33,41 @@ static ssize_t write_sink(void *opaque, const void *buf, size_t n)
     s->used += n;
     return (ssize_t)n;
 }
-static int hexval(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 static bool reconstruct(const Sink *s, char *out, size_t *out_len)
 {
-    const char suffix[] = " [W6-END]";
+    const char suffix[] = " [W6-END]\n";
     size_t at = 0, used = 0;
-    unsigned part = 1;
+    unsigned expected_part = 1;
+    bool complete = false;
     while (at < s->used) {
-        char line[QDP_LOG_FRAME_MAX + 1], expected[32];
-        const char *payload, *end;
-        size_t n = 0;
-        if (s->bytes[at++] != '\n') return false;
-        while (at < s->used && s->bytes[at] != '\n' && n < sizeof(line) - 1) line[n++] = s->bytes[at++];
-        if (at == s->used || s->bytes[at++] != '\n') return false;
-        line[n] = '\0';
-        snprintf(expected, sizeof(expected), "seq=42 part=%u ", part++);
-        if (strncmp(line, "[W6 core #7 level=0 ", sizeof("[W6 core #7 level=0 ") - 1) || !strstr(line, expected) ||
-            n < sizeof(suffix) - 1 || strcmp(line + n - (sizeof(suffix) - 1), suffix)) return false;
-        payload = strstr(line, "] ");
-        if (!payload) return false;
-        payload += 2;
-        end = line + n - (sizeof(suffix) - 1);
-        while (payload < end) {
-            unsigned char c = (unsigned char)*payload++;
-            if (c == '\\') {
-                int a, b;
-                if (end - payload < 3 || *payload++ != 'x' || (a = hexval(payload[0])) < 0 ||
-                    (b = hexval(payload[1])) < 0) return false;
-                c = (unsigned char)((a << 4) | b);
-                payload += 2;
-            } else if (c == '[' || c < 0x20) return false;
-            if (used >= *out_len) return false;
-            out[used++] = (char)c;
-        }
+        char header[256];
+        const char *end;
+        size_t hlen;
+        unsigned long long seq;
+        unsigned part, more, len, nl;
+        int consumed = 0;
+        if (complete || s->bytes[at++] != '\n') return false;
+        end = memmem(s->bytes + at, s->used - at, "] ", 2);
+        if (!end || (hlen = (size_t)(end - (s->bytes + at)) + 1) >= sizeof(header)) return false;
+        memcpy(header, s->bytes + at, hlen);
+        header[hlen] = '\0';
+        if (sscanf(header, "[W6 core #7 level=0 seq=%llu part=%u more=%u len=%u nl=%u]%n",
+                   &seq, &part, &more, &len, &nl, &consumed) != 5 ||
+            consumed != (int)hlen || seq != 42 || part != expected_part++ || more > 1 ||
+            len > QDP_LOG_INPUT_MAX || nl > QDP_LOG_INPUT_MAX) return false;
+        at += hlen + 1;
+        if (len > s->used - at || sizeof(suffix) - 1 > s->used - at - len ||
+            memchr(s->bytes + at, '\n', len) || memcmp(s->bytes + at + len, suffix, sizeof(suffix) - 1) ||
+            used + len + nl > *out_len) return false;
+        memcpy(out + used, s->bytes + at, len);
+        used += len;
+        memset(out + used, '\n', nl);
+        used += nl;
+        at += len + sizeof(suffix) - 1;
+        complete = !more;
     }
     *out_len = used;
-    return true;
+    return complete;
 }
 int main(void)
 {

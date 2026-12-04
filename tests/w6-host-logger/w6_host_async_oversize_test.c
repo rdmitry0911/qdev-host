@@ -8,12 +8,8 @@ static unsigned char kept[QDP_HOST_LOG_MAX_INPUT + 2];
 static unsigned char received[3][QDP_HOST_LOG_MAX_INPUT + 128];
 static size_t received_len[3];
 static unsigned frames[3];
-static int hexval(int c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
+static unsigned long long sequences[3];
+static bool complete[3];
 static bool read_frames(int fd)
 {
     char *line = NULL;
@@ -24,33 +20,38 @@ static bool read_frames(int fd)
     FILE *f = fdopen(dup(fd), "r");
     if (!f) return false;
     while ((n = getline(&line, &cap, f)) >= 0) {
-        char *header, *end, *p;
+        unsigned long long owner, seq;
+        unsigned part, more, len, nl;
+        int level, header_len = 0;
         int which;
         if (n == 1 && line[0] == '\n') continue;
-        if (strstr(line, "core #7 level=1 ")) which = 0;
-        else if (strstr(line, "core #7 level=2 ")) which = 1;
-        else if (strstr(line, "core #9 level=3 ")) which = 2;
-        else { ok = false; break; }
-        header = strstr(line, "] ");
-        end = strstr(line, " [W6-END]\n");
-        if (strncmp(line, "[W6 ", 4) || !header || !end || end + 10 != line + n) { ok = false; break; }
-        frames[which]++;
-        for (p = header + 2; p < end;) {
-            int c = (unsigned char)*p++;
-            if (c == '\\') {
-                int a, b;
-                if (end - p < 3 || *p++ != 'x' || (a = hexval(p[0])) < 0 || (b = hexval(p[1])) < 0) { ok = false; break; }
-                c = (a << 4) | b;
-                p += 2;
-            }
-            if (received_len[which] == sizeof(received[which])) { ok = false; break; }
-            received[which][received_len[which]++] = (unsigned char)c;
+        if (sscanf(line, "[W6 core #%llu level=%d seq=%llu part=%u more=%u len=%u nl=%u]%n",
+                   &owner, &level, &seq, &part, &more, &len, &nl, &header_len) != 7 ||
+            !header_len || line[header_len] != ' ' || seq == 0 || more > 1 ||
+            len > QDP_LOG_INPUT_MAX || nl > QDP_LOG_INPUT_MAX ||
+            (size_t)n != (size_t)header_len + 1 + len + sizeof(" [W6-END]\n") - 1 ||
+            memchr(line + header_len + 1, '\n', len) ||
+            memcmp(line + header_len + 1 + len, " [W6-END]\n", sizeof(" [W6-END]\n") - 1)) {
+            ok = false; break;
         }
-        if (!ok) break;
+        if (owner == 7 && level == 1) which = 0;
+        else if (owner == 7 && level == 2) which = 1;
+        else if (owner == 9 && level == 3) which = 2;
+        else { ok = false; break; }
+        if (complete[which] || part != frames[which] + 1 ||
+            (frames[which] && seq != sequences[which]) ||
+            received_len[which] + len + nl > sizeof(received[which])) { ok = false; break; }
+        sequences[which] = seq;
+        frames[which]++;
+        memcpy(received[which] + received_len[which], line + header_len + 1, len);
+        received_len[which] += len;
+        memset(received[which] + received_len[which], '\n', nl);
+        received_len[which] += nl;
+        complete[which] = !more;
     }
     free(line);
     fclose(f);
-    return ok;
+    return ok && complete[0] && complete[1] && complete[2];
 }
 static bool submit_until_queued(qdp_host_sink_status_v1 *page, int level, size_t length, uint64_t total)
 {

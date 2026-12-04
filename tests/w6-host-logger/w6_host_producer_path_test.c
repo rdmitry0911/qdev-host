@@ -18,12 +18,6 @@ static uint64_t counter(const uint64_t *value)
 {
     return __atomic_load_n(value, __ATOMIC_ACQUIRE);
 }
-static int hexval(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 typedef struct Record {
     unsigned char body[QDP_LOG_RECORD_MAX];
     size_t len;
@@ -42,28 +36,22 @@ static bool read_records(int fd, Record *records, size_t count)
     if (!f) return false;
     while ((length = getline(&line, &capacity, f)) >= 0) {
         unsigned long long seq;
-        unsigned part, more;
-        int body_at = 0;
-        const char *end, *p;
+        unsigned part, more, len, nl;
+        int header_len = 0;
         if (length == 1 && line[0] == '\n') continue;
-        if (sscanf(line, "[W6 host level=2 seq=%llu part=%u more=%u] %n", &seq, &part, &more, &body_at) != 3 ||
-            !body_at || seq == 0 || seq >= count || more > 1 ||
-            !(end = strstr(line + body_at, " [W6-END]\n")) || end + 10 != line + length ||
+        if (sscanf(line, "[W6 host level=2 seq=%llu part=%u more=%u len=%u nl=%u]%n",
+                   &seq, &part, &more, &len, &nl, &header_len) != 5 ||
+            !header_len || line[header_len] != ' ' || seq == 0 || seq >= count || more > 1 ||
+            len > QDP_LOG_INPUT_MAX || nl > QDP_LOG_INPUT_MAX ||
+            (size_t)length != (size_t)header_len + 1 + len + sizeof(" [W6-END]\n") - 1 ||
+            memchr(line + header_len + 1, '\n', len) ||
+            memcmp(line + header_len + 1 + len, " [W6-END]\n", sizeof(" [W6-END]\n") - 1) ||
+            records[seq].len + len + nl > sizeof(records[seq].body) ||
             records[seq].complete || part != ++records[seq].part) { ok = false; break; }
-        for (p = line + body_at; p < end;) {
-            unsigned char c = (unsigned char)*p++;
-            if (c == '\\') {
-                int a, b;
-                if (end - p < 3 || *p++ != 'x' || (a = hexval(p[0])) < 0 || (b = hexval(p[1])) < 0) {
-                    ok = false; break;
-                }
-                c = (unsigned char)((a << 4) | b);
-                p += 2;
-            }
-            if (records[seq].len >= sizeof(records[seq].body)) { ok = false; break; }
-            records[seq].body[records[seq].len++] = c;
-        }
-        if (!ok) break;
+        memcpy(records[seq].body + records[seq].len, line + header_len + 1, len);
+        records[seq].len += len;
+        memset(records[seq].body + records[seq].len, '\n', nl);
+        records[seq].len += nl;
         records[seq].complete = !more;
     }
     free(line);
@@ -115,7 +103,7 @@ static int format_scenario(void)
 
 static int preworker_pipe_scenario(void)
 {
-    char buffer[1024] = {0};
+    char buffer[1024] = {0}, expected[256];
     int fds[2];
     if (pipe(fds) || dup2(fds[1], STDERR_FILENO) < 0) return 1;
     close(fds[1]);
@@ -125,7 +113,10 @@ static int preworker_pipe_scenario(void)
     host_log_finish();
     host_log_finish();
     ssize_t n = read(fds[0], buffer, sizeof(buffer) - 1);
-    check(n > 0 && strstr(buffer, "[W6 host level=2 seq=1 part=1 more=0] qdev-host: preworker-test [W6-END]\n") &&
+    snprintf(expected, sizeof(expected),
+             "[W6 host level=2 seq=1 part=1 more=0 len=%05zu nl=00000] qdev-host: preworker-test [W6-END]\n",
+             strlen("qdev-host: preworker-test"));
+    check(n > 0 && strstr(buffer, expected) &&
           counter(&host_log_status.delivered[2]) == 1 && counter(&host_log_status.sink_dropped[2]) == 0,
           "pre-worker pipe exit emits one complete frame and a second finish does nothing");
     close(fds[0]);

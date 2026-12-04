@@ -110,12 +110,17 @@ static bool exact_framed_once(const char *log, const char *message)
     if (!found || strstr(found + 1, message)) return false;
     const char *line = found;
     while (line > log && line[-1] != '\n') --line;
-    if (strncmp(line, "[W6 host level=2 seq=", 21) != 0) return false;
+    unsigned long long seq;
+    unsigned part, more, len, nl;
+    int header_len = 0;
+    if (sscanf(line, "[W6 host level=2 seq=%llu part=%u more=%u len=%u nl=%u]%n",
+               &seq, &part, &more, &len, &nl, &header_len) != 5 ||
+        !header_len || line[header_len] != ' ' || seq == 0 || part != 1 || more || nl ||
+        len != strlen(message)) return false;
     const char *end = strchr(found, '\n');
-    const char *body = strstr(line, " part=1 more=0] ");
+    const char *body = line + header_len + 1;
     static const char suffix[] = " [W6-END]";
-    if (!end || !body || body >= found || body >= end) return false;
-    body += strlen(" part=1 more=0] ");
+    if (!end || body > found || body >= end) return false;
     return body == found && (size_t)(end - found) == strlen(message) + sizeof(suffix) - 1 &&
            !memcmp(found + strlen(message), suffix, sizeof(suffix) - 1);
 }

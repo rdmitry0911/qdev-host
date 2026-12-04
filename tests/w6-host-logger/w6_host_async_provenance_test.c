@@ -42,7 +42,7 @@ static int oversize_scenario(void)
     if (admitted != QDP_HOST_LOG_QUEUED) return 1;
     bool finished = wait_terminal(&core_b, 1);
     ssize_t n = pread(get_int(&sink.observed_fd), output, sizeof(output) - 1, 0);
-    const char *marker = "\\x5Boversize total>=16385]";
+    const char *marker = "[oversize total>=16385]";
     char *first = n > 0 ? strstr(output, marker) : NULL;
     check(finished && get_u64(&core_b.delivered[1]) == 1 && first && !strstr(first + 1, marker),
           "the final framed sink carries the lower-bound marker exactly once");
@@ -77,7 +77,7 @@ static int exact_and_complete_scenario(void)
     if (exact != QDP_HOST_LOG_QUEUED || complete != QDP_HOST_LOG_QUEUED) return 1;
     bool done = wait_terminal(&core_a, 1) && wait_terminal(&core_b, 3);
     ssize_t n = pread(get_int(&sink.observed_fd), output, sizeof(output) - 1, 0);
-    const char *marker = "\\x5Boversize total=20000]";
+    const char *marker = "[oversize total=20000]";
     char *first = n > 0 ? strstr(output, marker) : NULL;
     check(done && first && !strstr(first + 1, marker) && !strstr(output, "total>=16385"),
           "the trusted marker appears once and the complete record receives none");
