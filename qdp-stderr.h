@@ -76,34 +76,31 @@ static inline void qdp_stderr_log_line(const char *fmt, ...)
     if (line != local) free(line);
 }
 
-static inline bool qdp_stderr_write(const char *text)
+/* Consumer-only one-shot sink: preserve a positive short count and errno for
+ * per-owner accounting. Producers must never call this to wait for output. */
+static inline ssize_t qdp_stderr_write_once(const void *text, size_t len)
 {
     struct stat st;
     sigset_t set, old, pending;
     int fd = -1, saved;
     bool had_sigpipe;
-    size_t len = strlen(text);
     ssize_t written;
 
-#ifdef QDEV_HOST_TEST_FAULTS
-    if (getenv("UVG_TEST_STALL_WATCHDOG_NOTICE") && strstr(text, "termination watchdog expired"))
-        for (;;) pause();
-#endif
-    if (fstat(STDERR_FILENO, &st) != 0) return false;
+    if (fstat(STDERR_FILENO, &st) != 0) return -1;
     if (S_ISSOCK(st.st_mode)) {
-        return send(STDERR_FILENO, text, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
+        return send(STDERR_FILENO, text, len, MSG_DONTWAIT | MSG_NOSIGNAL);
     }
     if (S_ISREG(st.st_mode)) {
         /* Use the existing open-file offset, so later stdio does not overwrite
          * the notice. The independent shutdown watchdog bounds a stuck write. */
         QDP_STDERR_WRITE_TEST_HOOK();
-        return write(STDERR_FILENO, text, len) == (ssize_t)len;
+        return write(STDERR_FILENO, text, len);
     }
     fd = open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     sigemptyset(&set);
     sigaddset(&set, SIGPIPE);
-    if (pthread_sigmask(SIG_BLOCK, &set, &old) != 0) { close(fd); return false; }
+    if (pthread_sigmask(SIG_BLOCK, &set, &old) != 0) { close(fd); errno = EIO; return -1; }
     sigpending(&pending);
     had_sigpipe = sigismember(&pending, SIGPIPE) == 1;
     written = write(fd, text, len);
@@ -114,7 +111,18 @@ static inline bool qdp_stderr_write(const char *text)
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     close(fd);
-    return written == (ssize_t)len;
+    if (written < 0) errno = saved;
+    return written;
+}
+
+static inline bool qdp_stderr_write(const char *text)
+{
+    size_t len = strlen(text);
+#ifdef QDEV_HOST_TEST_FAULTS
+    if (getenv("UVG_TEST_STALL_WATCHDOG_NOTICE") && strstr(text, "termination watchdog expired"))
+        for (;;) pause();
+#endif
+    return qdp_stderr_write_once(text, len) == (ssize_t)len;
 }
 
 static inline void qdp_stderr_try_write(const char *text)

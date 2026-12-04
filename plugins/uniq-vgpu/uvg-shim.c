@@ -31,6 +31,7 @@
 #include "uvg-record.h"
 #include "uvg-elf.h"
 #include "qdp-stderr.h"
+#include "qdp-log-frame.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
@@ -235,6 +236,7 @@ typedef struct ShimLogOwner {
     struct ShimCore *core;
     uint64_t serial;
     uint64_t dropped[4];                /* one counter per severity */
+    uint64_t sequence;                  /* framed records for this owner */
     unsigned selected_sink;             /* atomic, current core choice */
 } ShimLogOwner;
 
@@ -289,7 +291,7 @@ static struct {
 static pthread_mutex_t service_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define SHIM_LOG_QUEUE_LIMIT 512
-#define SHIM_LOG_TEXT_MAX 1024
+#define SHIM_LOG_TEXT_MAX (QDP_LOG_RECORD_MAX + 1u)
 typedef struct ShimLogRecord {
     ShimLogOwner *owner;
     unsigned sink;
@@ -326,6 +328,12 @@ static void shim_logger_drop(ShimLogOwner *owner, unsigned sink, int level)
     shim_logger_wake();
 }
 
+static void shim_logger_drop_n(ShimLogOwner *owner, int level, uint64_t count)
+{
+    __atomic_add_fetch(&owner->dropped[level], count, __ATOMIC_RELAXED);
+    shim_logger_wake();
+}
+
 /* Producers never wait for the queue or its output. Queue contention and a
  * full queue both account the affected core/severity as a dropped line. */
 static void shim_logger_vqueue(ShimLogOwner *owner, unsigned sink, int level, const char *fmt, va_list ap)
@@ -358,22 +366,39 @@ static void shim_logger_vqueue(ShimLogOwner *owner, unsigned sink, int level, co
     shim_logger_wake();
 }
 
-static void shim_logger_queue(ShimLogOwner *owner, unsigned sink, int level, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    shim_logger_vqueue(owner, sink, level, fmt, ap);
-    va_end(ap);
-}
-
 static void shim_core_log_enqueue(void *cookie, unsigned sink, int level, const char *text)
 {
     ShimLogOwner *owner = cookie;
+    ShimLogRecord *record;
+    size_t len;
+    static const char oversize[] = " [oversize total>=16385]";
     sink = sink == UVG_LOG_HOST ? UVG_LOG_HOST : UVG_LOG_STDERR;
     level = level < 0 ? 0 : level > 3 ? 3 : level;
     __atomic_store_n(&owner->selected_sink, sink, __ATOMIC_RELEASE);
-    if (!text) shim_logger_drop(owner, sink, level);
-    else shim_logger_queue(owner, sink, level, "%s", text);
+    if (!text) { shim_logger_drop(owner, sink, level); return; }
+    len = strnlen(text, QDP_LOG_INPUT_MAX + 1u);
+    if (len > QDP_LOG_INPUT_MAX) {
+        len = QDP_LOG_INPUT_MAX;
+        shim_logger_drop(owner, sink, level);
+    }
+    if (!__atomic_load_n(&shim_logger.started, __ATOMIC_ACQUIRE)) return;
+    if (pthread_mutex_trylock(&shim_logger.lock) != 0) { shim_logger_drop(owner, sink, level); return; }
+    if (shim_logger.count == SHIM_LOG_QUEUE_LIMIT) {
+        pthread_mutex_unlock(&shim_logger.lock);
+        shim_logger_drop(owner, sink, level);
+        return;
+    }
+    record = &shim_logger.queue[(shim_logger.head + shim_logger.count) % SHIM_LOG_QUEUE_LIMIT];
+    record->owner = owner;
+    record->sink = sink;
+    record->level = level;
+    memcpy(record->text, text, len);
+    if (len == QDP_LOG_INPUT_MAX && text[len] != '\0') {
+        memcpy(record->text + len, oversize, sizeof(oversize));
+    } else record->text[len] = '\0';
+    shim_logger.count++;
+    pthread_mutex_unlock(&shim_logger.lock);
+    shim_logger_wake();
 }
 
 static void shim_core_log_select(void *cookie, unsigned sink)
@@ -484,11 +509,31 @@ static ShimLogOwner *shim_logger_new_owner(ShimCore *m)
 
 /* The callback admission and the one-way sink switch share service_lock.
  * No queue or service lock remains held while the host callback runs. */
-static bool shim_logger_deliver(ShimLogOwner *owner, unsigned sink, int level, const char *text)
+static ssize_t shim_frame_write(void *unused, const void *bytes, size_t len)
+{
+    (void)unused;
+    return qdp_stderr_write_once(bytes, len);
+}
+
+static size_t shim_frame_bound(void)
+{
+    struct stat st;
+    size_t bound = QDP_LOG_FRAME_MAX;
+    if (fstat(STDERR_FILENO, &st) == 0 && S_ISFIFO(st.st_mode)) {
+        long n = fpathconf(STDERR_FILENO, _PC_PIPE_BUF);
+        if (n > 0 && (size_t)n < bound) bound = (size_t)n;
+    }
+    return bound;
+}
+
+/* Return the count of undelivered fragments; a void host callback remains
+ * explicitly best effort until a status-capable host service is negotiated. */
+static unsigned shim_logger_deliver(ShimLogOwner *owner, unsigned sink, int level, const char *text)
 {
     ShimCore *m = NULL;
-    bool host = false, ok;
-    char line[SHIM_LOG_TEXT_MAX + 128];
+    bool host = false;
+    char identity[96];
+    qdp_log_frame_result result;
     pthread_mutex_lock(&service_lock);
     if (sink == UVG_LOG_HOST && shim_logger.host_enabled && __atomic_load_n(&sh.services_open, __ATOMIC_RELAXED)) {
         if (owner != &shim_logger.global_owner) m = __atomic_load_n(&owner->core, __ATOMIC_ACQUIRE);
@@ -509,16 +554,17 @@ static bool shim_logger_deliver(ShimLogOwner *owner, unsigned sink, int level, c
             sh.host_ops->log(sh.host_ops->host, level, "core #%" PRIu64 " %s", owner->serial, text);
         shim_service_leave(m);
         __atomic_sub_fetch(&shim_logger.host_inflight, 1, __ATOMIC_RELEASE);
-        return true; /* qdp's void callback exposes invocation, not sink success */
+        return 0; /* qdp's void callback exposes invocation, not sink success */
     }
     if (owner == &shim_logger.global_owner)
-        snprintf(line, sizeof(line), "[uniq-vgpu][shim] level=%d %s\n", level, text);
+        snprintf(identity, sizeof(identity), "shim level=%d", level);
     else
-        snprintf(line, sizeof(line), "[uniq-vgpu][shim] core #%" PRIu64 " level=%d %s\n",
-                 owner->serial, level, text);
-    ok = qdp_stderr_write(line);
-    if (!ok) SHIM_TEST_LOG_SINK_FAILURE(owner->serial, level);
-    return ok;
+        snprintf(identity, sizeof(identity), "core #%" PRIu64 " level=%d", owner->serial, level);
+    result = qdp_log_frame_emit(shim_frame_write, NULL, shim_frame_bound(), identity,
+                                __atomic_add_fetch(&owner->sequence, 1, __ATOMIC_RELAXED),
+                                text, strnlen(text, QDP_LOG_RECORD_MAX + 1u));
+    if (result.dropped) SHIM_TEST_LOG_SINK_FAILURE(owner->serial, level);
+    return result.dropped;
 }
 
 static bool shim_logger_summarize_owner(ShimLogOwner *owner)
@@ -530,7 +576,7 @@ static bool shim_logger_summarize_owner(ShimLogOwner *owner)
         char text[96];
         if (!dropped) continue;
         snprintf(text, sizeof(text), "level=%d dropped=%" PRIu64, level, dropped);
-        if (!shim_logger_deliver(owner, sink, level, text)) {
+        if (shim_logger_deliver(owner, sink, level, text)) {
             __atomic_add_fetch(&owner->dropped[level], dropped, __ATOMIC_RELAXED);
             ok = false;
         }
@@ -580,8 +626,8 @@ static void *shim_logger_thread(void *unused)
             }
             pthread_mutex_unlock(&shim_logger.lock);
             if (!have) break;
-            if (!shim_logger_deliver(record.owner, record.sink, record.level, record.text))
-                shim_logger_drop(record.owner, record.sink, record.level);
+            unsigned lost = shim_logger_deliver(record.owner, record.sink, record.level, record.text);
+            if (lost) shim_logger_drop_n(record.owner, record.level, lost);
         }
         retry = !shim_logger_summarize() || shim_logger_has_drops();
         pthread_mutex_lock(&shim_logger.lock);
