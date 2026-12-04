@@ -164,6 +164,17 @@ int main(int argc, char **argv)
     close(fd);
     if (shm == MAP_FAILED) return 2;
 
+    if (getenv("UVG_W6_INTERLEAVED_CAPTURE")) {
+        Host captured = { 0 };
+        const char *path = getenv("UVG_W6_INTERLEAVED_CAPTURE");
+        const char *source = "[uniq-vgpu][shim] core #1 ";
+        const char *message = "ui_info: mode list";
+        if (snprintf(captured.log, sizeof(captured.log), "%s", path) >= (int)sizeof(captured.log)) return 2;
+        check(count_embedded_source(&captured, source, message) == 1,
+              "captured interleaving contains exactly one matching shim identity and message");
+        check(log_count_source(&captured, source, message) == 0,
+              "captured interleaving separately records the missing line boundary");
+    }
     if (getenv("UVG_W6_HEALTH_ONLY")) {
         check_health_long(real_core);
     } else if (getenv("UVG_W6_OLD_SHIM_ONLY")) {
