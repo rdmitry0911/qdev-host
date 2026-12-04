@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1906,6 +1907,85 @@ static void test_legacy_nested_refusal(void)
     }
 }
 
+/* D-W6-RELOAD-OUTCOME: one capable production core, several requests per
+ * process and both QDP routes. The id in each result must also identify its
+ * own log record, and a pause which this job did not acquire is never undone. */
+static void test_nested_outcome_requests(void)
+{
+    char faults[160], lib[700];
+
+    printf("== S5h nested reload outcome request identity and stop ownership\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+    for (int control = 0; control != 2; control++) {
+        Host h = { 0 };
+        char qpath[96], args[1200], name[64], saved[2048], marker[160];
+        uint64_t ids[5] = { 0 };
+
+        snprintf(qpath, sizeof(qpath), "%s/outcome-%d.qmp", rundir, control);
+        snprintf(name, sizeof(name), "outcome-%d", control);
+        snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+        qmp.stopped = 1; qmp.stops = qmp.conts = qmp.drop = qmp.accepts = 0;
+        qmp_start(qpath);
+        host_extra[0] = "--vm-qmp"; host_extra[1] = qpath; host_env[0] = faults;
+        host_start(&h, name, args, mlapi_dir);
+        host_extra[0] = host_extra[1] = host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S5h.%d capable production core boots", control ? 6 : 1);
+            goto next_host;
+        }
+        client_connect(&h);
+        for (int phase = 0; phase != 5; phase++) {
+            const char *want = phase < 3 ? "RELOADED" : phase == 3 ? "ROLLED_BACK" : "DOWN";
+            bool unique, fault_ok = true, state_ok, outcome_ok, logged;
+
+            if (phase == 2) qmp.stopped = 0; /* an external owner resumes it */
+            if (phase == 3) arm_fault("will_resume");
+            if (phase == 4) {
+                arm_fault("rollback_create_selector");
+                arm_fault("will_resume_then_create_fail");
+            }
+            if (control)
+                ctl(&h, "core %s --quiesced reload %s", phase == 0 ? "--vm-paused" : "--vm-stopped", lib);
+            else
+                ctl(&h, "reload %s%s", lib, phase == 0 ? " --vm-paused" : "");
+            snprintf(saved, sizeof(saved), "%.2047s", reply);
+            ids[phase] = kv_u64(saved, "request_id");
+            unique = ids[phase] != 0 && ids[phase] != UINT64_MAX;
+            for (int j = 0; j < phase; j++) if (ids[j] == ids[phase]) unique = false;
+            snprintf(marker, sizeof(marker), "request_id=%" PRIu64 " outcome=%s", ids[phase], want);
+            logged = unique && log_wait(&h, marker, 2000);
+            outcome_ok = strstr(saved, marker) && (phase < 3 ? starts(saved, "ok ") : starts(saved, "err "));
+            if (phase == 3) fault_ok = fault_consumed("will_resume");
+            if (phase == 4) fault_ok = fault_consumed("will_resume_then_create_fail") && fault_consumed("create_session");
+            if (phase == 0 || phase == 1)
+                state_ok = qmp.stops == 0 && qmp.conts == 0 && qmp.stopped;
+            else if (phase == 2)
+                state_ok = qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped;
+            else if (phase == 3)
+                state_ok = qmp.stops == 2 && qmp.conts == 2 && !qmp.stopped;
+            else
+                state_ok = qmp.stops == 3 && qmp.conts == 2 && qmp.stopped &&
+                           strstr(saved, "kept stopped") && !strstr(saved, "cont FAILED") &&
+                           !strstr(saved, "could not be continued");
+            if (phase == 4) {
+                ctl(&h, "backend");
+                state_ok = state_ok && strstr(reply, "device=down") && bar0(0) == 0xffffffffu;
+            }
+            check(unique && logged && outcome_ok && fault_ok && state_ok,
+                  "S5h.%d %s %s: request-associated outcome, log and owned stop (stop=%d cont=%d): %.180s",
+                  control * 5 + phase + 1, control ? "v5" : "v4", want,
+                  (int)qmp.stops, (int)qmp.conts, saved);
+        }
+        client_close();
+        host_stop(&h);
+next_host:
+        shutdown(qmp.lfd, SHUT_RDWR);
+        close(qmp.lfd);
+        pthread_join(qmp.thread, NULL);
+    }
+}
+
 /* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
  * ownership when the same client's queued lines run. */
 static void test_control_qmp_outcomes(void)
@@ -3592,6 +3672,11 @@ int main(int argc, char **argv)
     if (getenv("UVG_SHIM_TEST_LEGACY_NESTED_ONLY")) {
         if (real_core) test_legacy_nested_refusal();
         else check(false, "legacy nested gate requires a preserved production core");
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_OUTCOME_V1_ONLY")) {
+        if (real_core) test_nested_outcome_requests();
+        else check(false, "outcome gate requires a production core");
         goto report;
     }
     if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {
