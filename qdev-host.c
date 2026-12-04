@@ -42,6 +42,9 @@
 #include "kms-sink.h"
 #include "ui-info-reply.h"
 #include "ppm-format.h"
+#include "qdp-host-async.h"
+#include "qdp-log-format.h"
+#include "qdp-stderr.h"
 
 #define DISPLAY1_ROOT "/org/qemu/Display1"
 #define DBUS_TIMEOUT  5000
@@ -61,7 +64,89 @@ static kms_t *kms;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-#define LOG(...) do { fprintf(stderr, "qdev-host: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+/* LOG has its own process-lifetime status; legacy plugin callbacks keep their
+ * existing, separate void-callback route. Bootstrap queues before affinity
+ * without creating a thread, and the worker is activated only afterward. */
+static qdp_host_sink_status_v1 host_log_status = {
+    .size = sizeof(host_log_status), .version = QDP_HOST_ASYNC_V1,
+};
+static qdp_host_sink_status_v1 host_log_marker_status = {
+    .size = sizeof(host_log_marker_status), .version = QDP_HOST_ASYNC_V1,
+};
+static void *host_logger;
+static int host_log_worker, host_log_finished;
+
+static void host_log_bootstrap(void)
+{
+    (void)qdp_host_async_bootstrap_v1(&host_log_status, &host_logger);
+}
+
+static ssize_t host_log_sink(void *cookie, int fd, const void *bytes, size_t len)
+{
+    (void)cookie;
+    if (fd != STDERR_FILENO) { errno = EBADF; return -1; }
+    return qdp_stderr_write_once(bytes, len);
+}
+
+static void host_log_activate(void)
+{
+    if (host_logger && qdp_host_async_activate_v1(host_logger, STDERR_FILENO,
+                                                   host_log_sink, NULL) == 0)
+        host_log_worker = 1;
+}
+
+static void host_log_record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void host_log_record(const char *fmt, ...)
+{
+    static const char domain_marker[] = "qdev-host: [format outside bounded domain]";
+    char body[QDP_FORMAT_INPUT_MAX + 1];
+    qdp_format_result formatted;
+    qdp_host_async_record_v2 record = {
+        .base = { .size = sizeof(record), .version = QDP_HOST_ASYNC_RECORD_V2,
+                  .status = &host_log_status, .level = 2 },
+    };
+    int saved_errno = errno;
+    va_list ap;
+    va_start(ap, fmt);
+    qdp_format_v1(body, &formatted, fmt, ap);
+    va_end(ap);
+    if (formatted.status == QDP_FORMAT_DOMAIN) {
+        __atomic_fetch_add(&host_log_status.domain_dropped[2], 1, __ATOMIC_RELAXED);
+        /* Marker delivery/accounting is independent of the dropped original. */
+        record.base.status = &host_log_marker_status;
+        record.base.body = domain_marker;
+        record.base.body_len = sizeof(domain_marker) - 1;
+        record.base.total_len = sizeof(domain_marker) - 1;
+        record.provenance = QDP_HOST_LOG_COMPLETE;
+    } else {
+        record.base.body = body;
+        record.base.body_len = formatted.kept_len;
+        record.base.total_len = formatted.total_len;
+        record.provenance = formatted.status == QDP_FORMAT_OVERSIZE_EXACT ? QDP_HOST_LOG_OVERSIZE_EXACT :
+                            formatted.status == QDP_FORMAT_OVERSIZE_UNKNOWN ? QDP_HOST_LOG_OVERSIZE_UNKNOWN :
+                            QDP_HOST_LOG_COMPLETE;
+    }
+    if (host_logger) (void)qdp_host_async_submit_v1(host_logger, &record.base);
+    else __atomic_fetch_add(&record.base.status->admission_dropped[2], 1, __ATOMIC_RELAXED);
+    errno = saved_errno;
+}
+
+/* Every qdev-owned ordinary exit calls this once. A failed worker activation
+ * leaves the bootstrap ring available for the pre-worker exit policy. */
+static void host_log_finish(void)
+{
+    if (__atomic_exchange_n(&host_log_finished, 1, __ATOMIC_ACQ_REL) || !host_logger) return;
+    if (host_log_worker) (void)qdp_host_async_drain_v1(host_logger, 200);
+    else (void)qdp_host_async_preworker_flush_v1(host_logger, STDERR_FILENO);
+}
+
+static _Noreturn void host_log_exit(int status)
+{
+    host_log_finish();
+    exit(status);
+}
+
+#define LOG(...) host_log_record("qdev-host: " __VA_ARGS__)
 #define DBG(...) do { if (opt.verbose) LOG(__VA_ARGS__); } while (0)
 
 /* ------------------------------------------------------- plugin + vfio-user */
@@ -239,7 +324,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
     if (!attached) {
         if (vfu_attach_ctx(vfu) < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return G_SOURCE_CONTINUE;
-            LOG("vfu_attach_ctx: %s", strerror(errno)); exit(1);
+            LOG("vfu_attach_ctx: %s", strerror(errno)); host_log_exit(1);
         }
         attached = true;
         LOG("client attached");
@@ -255,7 +340,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return G_SOURCE_CONTINUE;
             /* a v1 plugin's own asynchronous quiesce is pending: it calls vfu_device_quiesced() */
             if (errno == EBUSY) return G_SOURCE_CONTINUE;
-            if (errno != ENOTCONN) { LOG("vfu_run_ctx: %s", strerror(errno)); exit(1); }
+            if (errno != ENOTCONN) { LOG("vfu_run_ctx: %s", strerror(errno)); host_log_exit(1); }
             attached = false;
             LOG("client detached, device state kept, waiting for the next client");
         } else {
@@ -270,13 +355,13 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
 static void load_plugin(void)
 {
     void *h = dlopen(opt.plugin, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);   /* never unloaded */
-    if (!h) { LOG("dlopen %s: %s", opt.plugin, dlerror()); exit(1); }
+    if (!h) { LOG("dlopen %s: %s", opt.plugin, dlerror()); host_log_exit(1); }
     qdp_plugin_v1_fn fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
-    if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); exit(1); }
+    if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); host_log_exit(1); }
     ops = fn();
     if (!ops || ops->abi_version < QDP_ABI_VERSION_MIN || ops->abi_version > QDP_ABI_VERSION) {
         LOG("%s: ABI %u, host supports %u..%u", opt.plugin, ops ? ops->abi_version : 0, QDP_ABI_VERSION_MIN, QDP_ABI_VERSION);
-        exit(1);
+        host_log_exit(1);
     }
     abi = ops->abi_version;
     if (abi >= 2) {
@@ -293,18 +378,18 @@ static void setup_vfu(void)
 {
     unlink(opt.socket);
     vfu = vfu_create_ctx(VFU_TRANS_SOCK, opt.socket, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
-    if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); exit(1); }
+    if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); host_log_exit(1); }
     qdp_host_env env = { .size = sizeof(env) };
     if (kms) env.edid = kms_edid(kms, &env.edid_len);
     if (abi >= 2) env.host_ops = &host_ops;
     int r = ops->setup(vfu, opt.plugin_args, &env, &priv);
-    if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); exit(1); }
-    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { LOG("reset cb: %s", strerror(errno)); exit(1); }
+    if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); host_log_exit(1); }
+    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { LOG("reset cb: %s", strerror(errno)); host_log_exit(1); }
     if (vfu_setup_device_dma(vfu, LIBVFIO_USER_MAX_DMA_REGIONS, dma_register, dma_unregister) < 0) {
-        LOG("dma setup: %s", strerror(errno)); exit(1);
+        LOG("dma setup: %s", strerror(errno)); host_log_exit(1);
     }
     if (v2.quiesce) vfu_setup_device_quiesce_cb(vfu, quiesce_cb);
-    if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); exit(1); }
+    if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); host_log_exit(1); }
     __atomic_store_n(&vfu_realized, 1, __ATOMIC_RELEASE);
     vfu_watch = g_unix_fd_add(vfu_get_poll_fd(vfu), G_IO_IN, vfu_io_cb, NULL);
     LOG("vfio-user socket %s", opt.socket);
@@ -557,8 +642,8 @@ static void host_exit(int status)
     kms = NULL;
     screen_dump_finish();
     if (ops && ops->teardown) ops->teardown(priv);
-    if (abi >= 2) { fflush(NULL); _exit(status); }
-    exit(status);
+    if (abi >= 2) { host_log_finish(); fflush(NULL); _exit(status); }
+    host_log_exit(status);
 }
 static gboolean on_term(gpointer data) { LOG("terminating"); host_exit(0); return G_SOURCE_REMOVE; }
 
@@ -1136,12 +1221,12 @@ static void setup_control(void)
 {
     if (!opt.control) return;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    if (strlen(opt.control) >= sizeof(a.sun_path)) { LOG("--control path too long"); exit(1); }
+    if (strlen(opt.control) >= sizeof(a.sun_path)) { LOG("--control path too long"); host_log_exit(1); }
     strcpy(a.sun_path, opt.control);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     unlink(opt.control);
     if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) {
-        LOG("control socket %s: %s", opt.control, strerror(errno)); exit(1);
+        LOG("control socket %s: %s", opt.control, strerror(errno)); host_log_exit(1);
     }
     ctls = g_ptr_array_new();
     g_unix_fd_add(fd, G_IO_IN, ctl_accept, NULL);
@@ -1539,14 +1624,14 @@ static void setup_input_forwarding(void)
     const char *dest = (opt.qemu_display_dest && *opt.qemu_display_dest) ? opt.qemu_display_dest : NULL;
     GDBusConnectionFlags fl = G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | (dest ? G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION : 0);
     fwd.conn = g_dbus_connection_new_for_address_sync(opt.qemu_display, fl, NULL, NULL, &err);
-    if (!fwd.conn) { LOG("qemu display %s: %s", opt.qemu_display, err->message); exit(1); }
+    if (!fwd.conn) { LOG("qemu display %s: %s", opt.qemu_display, err->message); host_log_exit(1); }
     g_autofree char *path = g_strdup_printf(DISPLAY1_ROOT "/Console_%d", opt.qemu_console);
     fwd.console = qemu_dbus_display1_console_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.console) { LOG("qemu console proxy: %s", err->message); exit(1); }
+    if (!fwd.console) { LOG("qemu console proxy: %s", err->message); host_log_exit(1); }
     fwd.kbd = qemu_dbus_display1_keyboard_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.kbd) { LOG("qemu keyboard proxy: %s", err->message); exit(1); }
+    if (!fwd.kbd) { LOG("qemu keyboard proxy: %s", err->message); host_log_exit(1); }
     fwd.mouse = qemu_dbus_display1_mouse_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.mouse) { LOG("qemu mouse proxy: %s", err->message); exit(1); }
+    if (!fwd.mouse) { LOG("qemu mouse proxy: %s", err->message); host_log_exit(1); }
     fwd.vm = qemu_dbus_display1_vm_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, DISPLAY1_ROOT "/VM", NULL, &err);
     if (!fwd.vm) { LOG("qemu VM proxy: %s", err->message); g_clear_error(&err); }
     if (vm_has("org.qemu.Display1.Audio")) {
@@ -1781,7 +1866,7 @@ static void setup_qmp(void)
     if (!opt.qemu_qmp) return;
     if (opt.qemu_display) { LOG("--qemu-display given: input goes to its Display1 console, --qemu-qmp is not used"); return; }
     const char *path = g_str_has_prefix(opt.qemu_qmp, "unix:") ? opt.qemu_qmp + 5 : opt.qemu_qmp;
-    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { LOG("--qemu-qmp path too long"); exit(1); }
+    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { LOG("--qemu-qmp path too long"); host_log_exit(1); }
     qmp_connect(NULL);
     g_timeout_add_seconds(1, qmp_connect, NULL);
 }
@@ -1989,7 +2074,7 @@ static void setup_display1(void)
         g_autofree char *addr = g_strdup_printf("unix:path=%s", opt.display_p2p);
         g_autofree char *guid = g_dbus_generate_guid();
         GDBusServer *srv = g_dbus_server_new_sync(addr, G_DBUS_SERVER_FLAGS_NONE, guid, NULL, NULL, &err);
-        if (!srv) { LOG("display p2p server: %s", err->message); exit(1); }
+        if (!srv) { LOG("display p2p server: %s", err->message); host_log_exit(1); }
         g_signal_connect(srv, "new-connection", G_CALLBACK(on_new_connection), NULL);
         g_dbus_server_start(srv);
         LOG("Display1 p2p: %s", addr);
@@ -1998,7 +2083,7 @@ static void setup_display1(void)
         GDBusConnection *bus = g_dbus_connection_new_for_address_sync(opt.display_bus,
             G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
             NULL, NULL, &err);
-        if (!bus) { LOG("display bus %s: %s", opt.display_bus, err->message); exit(1); }
+        if (!bus) { LOG("display bus %s: %s", opt.display_bus, err->message); host_log_exit(1); }
         export_display1(bus);
         g_bus_own_name_on_connection(bus, opt.display_name, G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
         LOG("Display1 bus: %s as %s", opt.display_bus, opt.display_name);
@@ -2036,7 +2121,7 @@ static void usage(void)
         "  --stats-interval S       print stats every S seconds (SIGUSR2 prints them once)\n"
         "  -v                       verbose\n"
         "env QDEV_CPU_AFFINITY=off|CPULIST: hybrid Intel CPUs default to the P-cores (see README)\n");
-    exit(2);
+    host_log_exit(2);
 }
 
 /* The device process takes over QEMU's role for the device: raise the soft
@@ -2194,6 +2279,7 @@ static void ensure_reload_safe_allocator_env(char **argv)
 int main(int argc, char **argv)
 {
     ensure_reload_safe_allocator_env(argv);
+    host_log_bootstrap();
     static const struct option lopts[] = {
         { "plugin", 1, 0, 'p' }, { "socket", 1, 0, 's' }, { "plugin-args", 1, 0, 'a' },
         { "display-p2p", 1, 0, 'P' }, { "display-bus", 1, 0, 'B' }, { "display-name", 1, 0, 'N' },
@@ -2206,6 +2292,7 @@ int main(int argc, char **argv)
     };
     setup_limits();
     setup_cpu_affinity();
+    host_log_activate();
     int c;
     while ((c = getopt_long(argc, argv, "p:s:a:P:B:N:V:D:f:K:Q:S:vh", lopts, NULL)) != -1) {
         switch (c) {
@@ -2239,7 +2326,7 @@ int main(int argc, char **argv)
     static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
     if (opt.kms) {
         kms = kms_open(opt.kms, opt.verbose);
-        if (!kms) exit(1);
+        if (!kms) host_log_exit(1);
         kms_set_dump_done(kms, kms_dump_done, NULL);
         kms_set_allow_zero_copy(kms, !opt.kms_copy);
         g_ptr_array_add(disp.sinks, &kms_sink);
@@ -2247,7 +2334,7 @@ int main(int argc, char **argv)
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); exit(1); }
+    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); host_log_exit(1); }
     g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
     load_plugin();
     setup_vfu();
@@ -2266,5 +2353,6 @@ int main(int argc, char **argv)
 
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(loop);
+    host_log_finish();
     return 0;
 }

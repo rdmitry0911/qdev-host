@@ -1,5 +1,5 @@
 /* Candidate bounded printf domain. See qdp-log-format.h and the native
- * contract test; this file is not yet wired to host or core logging. */
+ * contract test; host-only wiring is under review and core wiring remains open. */
 #define _GNU_SOURCE
 #include "qdp-log-format.h"
 #include <stdbool.h>

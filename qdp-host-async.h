@@ -34,6 +34,7 @@ typedef struct qdp_host_sink_status_v1 {
     uint64_t admission_dropped[4];
     uint64_t sink_dropped[4];
     uint64_t oversize[4];
+    uint64_t domain_dropped[4]; /* original records outside bounded format domain */
     /* Actual positive-short writes, separate from original-record loss. */
     uint64_t sink_fragments_dropped[4];
 } qdp_host_sink_status_v1;

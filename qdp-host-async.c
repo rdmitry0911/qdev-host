@@ -1,5 +1,5 @@
-/* Candidate byte-counted qdev-host log service. This file is intentionally
- * not yet wired into qdev-host; printf-domain and integration gates remain. */
+/* Candidate byte-counted qdev-host log service. Host-only production wiring
+ * is under review; core/shim routing and integration gates remain separate. */
 #define _GNU_SOURCE
 #include "qdp-host-async.h"
 #include "qdp-log-frame.h"
