@@ -444,6 +444,19 @@ and `e3b8120bdf890ae52bd2fb802c3ad98364fe11bfcc9cca4e9a1834ab6e4d814c`. The PVE 
 to 23/23, including the unsaved-source case. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/persist-red/` and
 `persist-green/` contain inputs and bounded logs. No real PVE, DRM or guest was exercised.
 
+Standalone attach and detach now preserve the actual delivered terminal when a subsequent configuration read or save
+fails with an I/O error, a removed-device error or invalid JSON. The error says saved ownership is unconfirmed and asks
+for the saved configuration and live status to be inspected before a cold restart. A degraded-detach terminal remains
+visible; these messages do not provide a persistence retry or serialize concurrent writers.
+
+The compiled persistence harness exercises the production standalone callers through scoped device/config doubles.
+With the same tests, `60e60d0` returned 6 pass / 7 fail and the repair returned 13/0, including I/O, missing-device and
+invalid-JSON cases for both operations, degraded detach and `persist=False` controls. Test and new driver SHA-256 values
+were `b52997acc75b773f3a8b35f2cb6f32fe78e55aa7007cbf1847b9f830528c5b32` and
+`e61fd0fc500b0dfe3bcf179779b8e192529fa7ea69d7f5524cae076f9c6c6a82`. The detach-identity fixture passed 6/6, binding
+fixture 205/205 and existing display suite 23/23. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/single-persist-red/`
+and `single-persist-green/` contain source hashes and bounded logs. This is component-double evidence, not PVE or E2E.
+
 The degraded-detach grammar also accepts canonical positive decimal errno values, as emitted when the binding has no
 symbolic name for a nonzero error. Numeric values are bounded to the producer's nonnegative 32-bit C `int` range;
 negative, leading-zero and out-of-range forms remain unknown outcomes. A compiled native test of the production PVE

@@ -194,7 +194,7 @@ pve-rollback-outcome-test: tools/pve-rollback-outcome-test
 	tools/pve-rollback-outcome-test
 
 # Native assertions for contextual move-persistence failure reporting.
-tools/pve-persist-outcome-test: tools/pve-persist-outcome-test.c tests/pve/persist_outcome_driver.py pve/qdev_pve.py
+tools/pve-persist-outcome-test: tools/pve-persist-outcome-test.c tests/pve/persist_outcome_driver.py tests/pve/single_persist_driver.py pve/qdev_pve.py
 	$(CC) $(CFLAGS) -o $@ $<
 .PHONY: pve-persist-outcome-test
 pve-persist-outcome-test: tools/pve-persist-outcome-test

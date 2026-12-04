@@ -772,7 +772,11 @@ def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = Fal
     r = display_attach(device_control(vmid, dev["id"]), spec, copy, follow, take_console)
     out = [f"VM {vmid} {dev['id']}: {r}"]
     if persist:
-        _persist_kms(vmid, dev["id"], spec, copy=copy, follow=follow, take_console=take_console)
+        try:
+            _persist_kms(vmid, dev["id"], spec, copy=copy, follow=follow, take_console=take_console)
+        except (OSError, QdevError, json.JSONDecodeError) as e:
+            raise QdevError(f"VM {vmid} {dev['id']}: {r}; attach returned success, but configuration save failed ({e}); "
+                            f"saved ownership is unconfirmed; inspect saved configuration and display-status before a cold restart")
         out.append(f"VM {vmid} {dev['id']}: kms={spec} {kms_policy(follow, take_console)} saved (kept across a cold start)")
     return out
 
@@ -789,7 +793,11 @@ def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> li
         raise QdevError(f"VM {vmid}: {e}; check display-status before retrying")
     out = [f"VM {vmid} {dev['id']}: {r}"]
     if persist:
-        _persist_kms(vmid, dev["id"], None)
+        try:
+            _persist_kms(vmid, dev["id"], None)
+        except (OSError, QdevError, json.JSONDecodeError) as e:
+            raise QdevError(f"VM {vmid} {dev['id']}: {r}; detach returned success, but configuration save failed ({e}); "
+                            f"saved ownership is unconfirmed; inspect saved configuration and display-status before a cold restart")
         out.append(f"VM {vmid} {dev['id']}: kms cleared")
     return out
 
