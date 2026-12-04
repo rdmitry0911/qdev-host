@@ -43,6 +43,8 @@ struct kms {
     uint8_t *edid; uint32_t edid_len;
     dumb_t buf[2];
     int front;
+    screen_dump_done_fn dump_done;
+    void *dump_context;
     bool mode_set, flip_pending, enabled, damage_while_pending;
     /* zero-copy: the plugin memfd imported as a dma-buf and scanned out directly */
     bool allow_zc, zero_copy;
@@ -687,19 +689,20 @@ void kms_stats(kms_t *k, FILE *out, bool reset)
     k->st.t_last_print = now;
 }
 
+void kms_set_dump_done(kms_t *k, screen_dump_done_fn done, void *context)
+{
+    k->dump_done = done;
+    k->dump_context = context;
+}
+
 bool kms_dump_front(kms_t *k, const char *path)
 {
-    if (!k->mode_set || k->zero_copy) return false;   /* zero-copy: the VRAM dump is the screen */
+    if (!k->mode_set || k->zero_copy) { errno = ENODATA; return false; } /* zero-copy: VRAM is the screen */
     dumb_t *b = &k->buf[k->front];
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    fprintf(f, "P6\n%u %u\n255\n", k->mode.hdisplay, k->mode.vdisplay);
-    for (uint32_t y = 0; y < k->mode.vdisplay; y++) {
-        const uint8_t *row = b->map + (size_t)y * b->pitch;
-        for (uint32_t x = 0; x < k->mode.hdisplay; x++) { fputc(row[x*4+2], f); fputc(row[x*4+1], f); fputc(row[x*4], f); }
-    }
-    fclose(f);
-    return true;
+    size_t size = (size_t)b->size;
+    if ((uint64_t)size != b->size) { errno = EOVERFLOW; return false; }
+    return screen_dump_submit(path, b->map, size, k->mode.hdisplay, k->mode.vdisplay, b->pitch,
+                              2, 1, 0, k->dump_done, k->dump_context);
 }
 
 void kms_close(kms_t *k)

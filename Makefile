@@ -93,8 +93,8 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
-qdev-host: qdev-host.c kms-sink.c kms-sink.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
-	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c kms-sink.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
+qdev-host: qdev-host.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -117,14 +117,30 @@ scanout-flip-test: tools/scanout-flip-test
 
 # Native cases of the guest cursor on a --kms monitor (KMS-CURSOR): the production kms-sink.c compiled into the test
 # with doubles for the DRM calls (no DRM device, no GPU, no VM): "make kms-cursor-test".
-tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h
-	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-cursor-e01 kms-dump-test
+.PHONY: kms-cursor-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-dump-test: tools/kms-cursor-test
 	tools/kms-cursor-test --dump
+
+tools/screen-dump-test: tools/screen-dump-test.c screen-dump.c screen-dump.h ppm-format.h
+	$(CC) $(CFLAGS) -I. -o $@ $< screen-dump.c -pthread -Wl,--wrap=fopen
+
+screen-dump-test: tools/screen-dump-test
+	tools/screen-dump-test
+
+tools/control-dump-hold.so: tools/control-dump-hold.c
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $< -ldl
+
+tools/control-dump-test: tools/control-dump-test.c tools/control-dump-hold.so
+	$(CC) $(CFLAGS) -o $@ $<
+
+control-dump-test: qdev-host plugins/test-v2/test-v2.so tools/control-dump-test
+	tools/control-dump-test control
+	tools/control-dump-test signal
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
 kms-cursor-e01: tools/kms-cursor-test
@@ -238,6 +254,7 @@ install: all
 
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
+	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so
 	rm -rf $(VT_DIR)/build
 
 distclean: clean
