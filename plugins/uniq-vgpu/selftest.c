@@ -61,8 +61,20 @@
 #include <unistd.h>
 #include "qdp.h"
 #include "qmu/pvg_regs.h"
-#include "avgl/avgl_host_profile.h"   /* QMetal's vendored copy of the apple-virgl shared ABI (TRANSPORT_CAPS bit 6) */
+/* The A64V step needs QMetal's vendored apple-virgl shared ABI with the ARM64-G2 verdict window (QMetal >= e545ae666).
+ * Against older QMetal headers (for example 17f8d719e, without avgl/avgl_a64_verdict.h) the generic selftest builds
+ * and runs as before; only --a64v-reload is unavailable and fails explicitly. */
+#if defined(__has_include)
+#if __has_include("avgl/avgl_a64_verdict.h") && __has_include("avgl/avgl_host_profile.h")
+#include "avgl/avgl_host_profile.h"   /* TRANSPORT_CAPS bit 6 */
 #include "avgl/avgl_a64_verdict.h"    /* the verdict window: PAGE_LO/PAGE_HI/SLOTS/STATUS */
+#endif
+#endif
+#if defined(AVGL_HP_TRANSPORT_A64_VERDICT) && defined(AVGL_HP_REG_A64V_STATUS) && defined(AVGL_A64V_RESULT_ARMED)
+#define SELFTEST_HAVE_A64V 1
+#else
+#define SELFTEST_HAVE_A64V 0
+#endif
 
 static int failures, checks;
 
@@ -968,6 +980,16 @@ int main(int argc, char **argv)
      *      (STATUS unchanged, no generation bump: D-G2-RELOAD-CARRY pt 1); the next PAGE_HI is generation 2;
      *   d. a --reset reload to an abi copy is accepted and is guest-visible: the new Session starts unregistered
      *      (STATUS 0).  This path is outside the transparent-retention claim (ruling 193533Z). */
+#if !SELFTEST_HAVE_A64V
+    if (a64v_golden) {
+        CHECK(0, "A64V: --a64v-reload requested, but this selftest was built without avgl/avgl_a64_verdict.h "
+                 "(QMetal headers before the ARM64-G2 verdict ABI)");
+        printf("SUMMARY a64v-reload: %d checks, %d failures; now teardown\n", checks, failures);
+        fflush(stdout);
+        ops->teardown(priv);
+        _exit(1);
+    }
+#else
     if (a64v_golden) {
         char root[256], sib[512], rep[2048], path0[512] = "", path1[512] = "", m[64];
         const char *slash = strrchr(a64v_golden, '/');
@@ -1094,6 +1116,7 @@ int main(int argc, char **argv)
         fflush(stdout);
         _exit(failures ? 1 : 0);
     }
+#endif
 
     /* 6. FIFO in region B (file offset != IOVA): stamps page, then ring */
     {
