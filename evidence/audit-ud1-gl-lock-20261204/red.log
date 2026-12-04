@@ -1,0 +1,4 @@
+FAIL stale takeover retains exactly one active installer
+FAIL interruption before PID publication does not permanently block
+FAIL surviving installer keeps exclusion after wrapper death
+RESULT 0 passed, 3 failed

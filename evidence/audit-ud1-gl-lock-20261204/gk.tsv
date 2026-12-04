@@ -1,0 +1,4 @@
+lock-native-build	2026-12-04T05:25:28Z	2026-12-04T05:25:29Z	1.2s	rc=0	group-leftovers=0	gk LIMIT=60 GRACE=5 setsid c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/uniq-vgpu/test_gl_lock_lifetime.cpp -o /tmp/qmac-gl-lock-lifetime-native
+lock-native-red-2e5e1af	2026-12-04T05:25:49Z	2026-12-04T05:25:51Z	2.0s	rc=1	group-leftovers=0	gk LIMIT=90 GRACE=5 setsid env PYTHONDONTWRITEBYTECODE=1 /tmp/qmac-gl-lock-lifetime-native
+lock-native-v2-build	2026-12-04T05:26:38Z	2026-12-04T05:26:39Z	1.2s	rc=0	group-leftovers=0	gk LIMIT=60 GRACE=5 setsid c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/uniq-vgpu/test_gl_lock_lifetime.cpp -o /tmp/qmac-gl-lock-lifetime-native-v2
+lock-native-v2-red-2e5e1af	2026-12-04T05:26:55Z	2026-12-04T05:26:57Z	1.8s	rc=1	group-leftovers=0	gk LIMIT=90 GRACE=5 setsid env PYTHONDONTWRITEBYTECODE=1 /tmp/qmac-gl-lock-lifetime-native-v2
