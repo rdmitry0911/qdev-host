@@ -475,6 +475,13 @@ successful edit or recreated a removed device. Existing native control cases and
 the display-move and reboot-policy suites. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/config-lock-audit-20261204/`
 retains the input hashes and bounded receipts. These are component tests, not real PVE or E2E evidence.
 
+A later native check drives the actual two-VM move while a competing current writer updates B or removes A. With
+identical expanded C fixture SHA-256 `242de62c439d71d8f2e4b6bef577dd94b18725a845b757363e3de6ab6c928cfe` and move
+scheduler SHA-256 `8dfb8982676d1bccfbc9ba4f5bab187e3319897e2953ed48ae05ca855cd9f5db`, the unlocked `f7a750c`
+returned 0/9 and the locked `ac3cc33` returned 9/9. In the two added cases both the move and the competing operation
+completed; B's update survived and a later A removal did not disrupt the already-running move. The earlier 7-case
+receipt keeps its original fixture identity. The `red5/` and `green4/` directories retain the separate measurements.
+
 Advisory locks only coordinate participating versions and cannot constrain manual or older writers. Deployment must
 qualify concurrent legacy processes and update/restart participants. Two config files are still saved separately; a
 crash or save failure between them, persistence recovery, and live-operation identity remain independent open gates.

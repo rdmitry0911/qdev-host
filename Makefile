@@ -201,7 +201,7 @@ pve-persist-outcome-test: tools/pve-persist-outcome-test
 	tools/pve-persist-outcome-test
 
 # Native assertions for concurrently scheduled production PVE configuration writers.
-tools/pve-config-lock-test: tools/pve-config-lock-test.c tests/pve/config_lock_driver.py pve/qdev_pve.py
+tools/pve-config-lock-test: tools/pve-config-lock-test.c tests/pve/config_lock_driver.py tests/pve/config_move_lock_driver.py pve/qdev_pve.py
 	$(CC) $(CFLAGS) -o $@ $<
 .PHONY: pve-config-lock-test
 pve-config-lock-test: tools/pve-config-lock-test

@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 static int checks, failures;
-static bool run_driver(const char *scenario, char *out, size_t cap)
+static bool run_driver(const char *driver, const char *scenario, char *out, size_t cap)
 {
     int p[2];
     if (pipe(p)) { perror("pipe"); exit(2); }
@@ -23,7 +23,7 @@ static bool run_driver(const char *scenario, char *out, size_t cap)
         if (dup2(p[1], STDOUT_FILENO) < 0) _exit(80);
         close(p[1]);
         setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
-        execlp("python3", "python3", "tests/pve/config_lock_driver.py", scenario, (char *)NULL);
+        execlp("python3", "python3", driver, scenario, (char *)NULL);
         _exit(81);
     }
     close(p[1]);
@@ -41,11 +41,21 @@ static bool run_driver(const char *scenario, char *out, size_t cap)
 static void test(const char *scenario, const char *expected)
 {
     char out[8192] = {0};
-    bool ok = run_driver(scenario, out, sizeof(out)) && strstr(out, expected);
+    bool ok = run_driver("tests/pve/config_lock_driver.py", scenario, out, sizeof(out)) && strstr(out, expected);
     if (strcmp(scenario, "guards")) {
         ok = ok && strstr(out, "RESULT attach=ok writer=ok\n");
         if (strcmp(scenario, "remove")) ok = ok && strstr(out, "OBS kms=/dev/dri/card7:DP-1\n");
     }
+    checks++;
+    if (!ok) failures++;
+    printf("%s %s: %s", ok ? "PASS" : "FAIL", scenario, out[0] ? out : "(no output)\n");
+}
+static void test_move(const char *scenario, const char *expected)
+{
+    char out[8192] = {0};
+    bool ok = run_driver("tests/pve/config_move_lock_driver.py", scenario, out, sizeof(out)) &&
+              strstr(out, "RESULT move=ok writer=ok\n") && strstr(out, expected) &&
+              strstr(out, "OBS dest_kms=/dev/dri/card7:DP-1\n");
     checks++;
     if (!ok) failures++;
     printf("%s %s: %s", ok ? "PASS" : "FAIL", scenario, out[0] ? out : "(no output)\n");
@@ -60,6 +70,8 @@ int main(void)
     test("process", "OBS device=present\nOBS args=new\nOBS kms=/dev/dri/card7:DP-1\n");
     test("guards", "OBS nested_exception=True\nOBS pair_finished=2\nOBS pair_alive=0\n"
                    "OBS second_refused=True\nOBS first_released=True\n");
+    test_move("destination_update", "OBS dest_args=new\n");
+    test_move("source_remove", "OBS source=absent\n");
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
