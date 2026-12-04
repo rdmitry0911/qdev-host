@@ -155,6 +155,12 @@ typedef struct qdp_ui_info {
 /* Plugin flags (qdp_device_ops.flags, v2). */
 #define QDP_F_PLUGIN_DAMAGE  (1u << 0)   /* frames are announced with frame_ready();
                                             the host does not poll/compare */
+/* KMS-ZC-FLIP-01 (appended capability, no ABI version change; a host that does not know it ignores it): the
+ * plugin never writes either of the last two DISTINCT buffers its get_scanout() returned (the newest one and the
+ * one before it), so a host may keep scanning the older one out until a page flip to the newer one completed.
+ * A host flips the plugin's memfd directly (zero-copy KMS) only for a plugin that sets this flag, and then
+ * calls get_scanout() for a newer buffer only after that flip completed; without the flag it copies. */
+#define QDP_F_SCANOUT_RETAIN2 (1u << 1)
 
 /* v2: returned by reset(VFU_RESET_LOST_CONN) when the device cannot serve
  * another client. The host then calls teardown() (not resume()) and exits
@@ -220,7 +226,10 @@ typedef struct qdp_device_ops {
      * ScanoutMap reads it on its own, asynchronously, until the next
      * ScanoutMap, and the zero-copy KMS sink scans the memfd out until it
      * switches to the new buffer; a plugin that reuses an older buffer may
-     * show torn frames there. */
+     * show torn frames there.  The zero-copy sink is used only with
+     * QDP_F_SCANOUT_RETAIN2, and then the call after a batch of frame_ready()
+     * waits until the page flip in flight completed (the batch is not lost:
+     * the host makes the call at that completion). */
     bool (*get_scanout)(void *priv, qdp_scanout *out);
 
     /* ------------------------------------------------------------ v2 */

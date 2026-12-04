@@ -98,9 +98,10 @@ static char *pvg_handle_path(void *h, const char *sym);
 #define AGFX_QUIT_STOP_LIMIT_MS 20000
 #define AGFX_QUIT_NOTICE_LIMIT_MS 1000
 #define PIXMAN_x8r8g8b8 0x20020888u
-/* KMS-ZC-FLIP-01: front, the last two slots the host fetched (one may still be scanned out until a page flip's vblank)
- * and a back buffer to read the next frame into */
-#define PVG_SCANOUT_SLOTS 4
+/* KMS-ZC-FLIP-01: three, as before: the whole-memfd DISP-D1 udmabuf of three 2880x1800 buffers stays within the
+ * default 64 MiB udmabuf size limit (four do not).  Front, held and prev_held can cover all three; a frame or mode
+ * surface that then finds no free buffer is delivered when the host's next fetch frees one (pvg_scanout_deliver_owed). */
+#define PVG_SCANOUT_SLOTS 3
 
 /* libvfio-user region callbacks get no private pointer (one device per
  * process, as tb-vga). */
@@ -657,8 +658,13 @@ static void pvg_irq_drop(PvgState *s)
  * A buffer is never written while it is the published front or one of the
  * two the host fetched last through get_scanout() (KMS-ZC-FLIP-01: a zero-copy
  * monitor scans the older one until the page flip to the newer one completed,
- * and the host fetches no further slot before that), so the host never sees
- * a half-written frame. */
+ * and the host fetches no further slot before that; QDP_F_SCANOUT_RETAIN2), so
+ * the host never sees a half-written frame.  When all three are taken that
+ * way, the completed frame (or a mode's black surface) waits in a private
+ * staging copy and is published when the host's next fetch frees a buffer
+ * (reference apple-gfx.m apple_gfx_render_frame_completed_bh /
+ * apple_gfx_fb_update_display: a completed frame of the current mode always
+ * reaches the surface; only its presentation waits for the consumer). */
 /* DISP-D1 knob (coordinator 2026-11-23, after the Intel A/B FAIL): UVG_DISP_D1_DEST=1 turns the scanout readback
  * destination on; unset or anything else = off = the pre-DISP-D1 path (no udmabuf, no forget, no attach, no reservation).
  * The launcher's device class sets it where its gate passed (discrete AMD). Read once per process. */
@@ -828,6 +834,8 @@ static void pvg_scanout_publish(PvgState *s, int idx)
 
     pthread_mutex_lock(&sc->lock);
     if (idx >= 0) {
+        sc->owed_frame = sc->owed_mode = false;   /* a newer frame or surface of the current mode supersedes them */
+        sc->owed_wait = false;
         sc->front = idx;
         sc->width = s->fb_width;
         sc->height = s->fb_height;
@@ -840,6 +848,86 @@ static void pvg_scanout_publish(PvgState *s, int idx)
     if (have && pvg_host_open(s)) {
         s->host_ops->frame_ready(s->host_ops->host, &info);
     }
+}
+
+/* KMS-ZC-FLIP-01, device loop: publish what is owed (pvg.h PvgScanout.owed*) if a buffer is free now; otherwise
+ * leave owed_wait set (atomically with the search, so a fetch that frees one cannot be missed). */
+static void pvg_scanout_deliver_owed(PvgState *s)
+{
+    PvgScanout *sc = &s->scan;
+    int idx = -1;
+
+    if (sc->owed_frame && (sc->owed_w != s->fb_width || sc->owed_h != s->fb_height ||
+                           sc->owed_stride != s->fb_stride)) {
+        sc->owed_frame = false;           /* a mode change since: its own surface supersedes the frame */
+    }
+    if (!sc->owed_frame && !sc->owed_mode) {
+        return;
+    }
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < (int)sc->nslots && idx < 0; i++) {
+        if (pvg_scanout_slot_free(sc, i)) {
+            idx = i;
+        }
+    }
+    sc->owed_wait = idx < 0;
+    pthread_mutex_unlock(&sc->lock);
+    if (idx < 0) {
+        return;
+    }
+    if (sc->owed_frame) {
+        memcpy(pvg_scanout_buffer(s, idx), sc->owed, (size_t)sc->owed_h * sc->owed_stride);
+    } else {
+        memset(pvg_scanout_buffer(s, idx), 0, (size_t)s->fb_height * s->fb_stride);
+    }
+    pvg_scanout_publish(s, idx);          /* clears owed_frame / owed_mode */
+}
+
+static void pvg_scanout_owed_bh(void *opaque)
+{
+    pvg_scanout_deliver_owed(opaque);
+}
+
+/* host main loop (get_scanout), sc->lock held: a buffer was freed while a delivery waits for one.  A plain device-loop
+ * job (no Session work: the delivery only copies bytes and calls frame_ready). */
+static void pvg_scanout_queue_owed_locked(PvgState *s)
+{
+    PvgJob *job;
+
+    if (!s->scan.owed_wait) {
+        return;
+    }
+    s->scan.owed_wait = false;
+    job = g_new0(PvgJob, 1);
+    job->fn = pvg_scanout_owed_bh;
+    job->opaque = s;
+    pvg_loop_enqueue(s, job);
+}
+
+/* device loop: the staging copy for a completed frame that finds no free buffer (never scanned out by the host) */
+static uint8_t *pvg_scanout_staging(PvgState *s, size_t size)
+{
+    PvgScanout *sc = &s->scan;
+
+    if (sc->owed_cap < size) {
+        g_free(sc->owed);
+        sc->owed = g_malloc(size);
+        sc->owed_cap = size;
+    }
+    return sc->owed;
+}
+
+/* device loop: the frame now in the staging copy is owed; publish it at once if a buffer freed meanwhile */
+static void pvg_scanout_owe_frame(PvgState *s, uint32_t width, uint32_t height, uint32_t stride)
+{
+    PvgScanout *sc = &s->scan;
+
+    sc->owed_frame = true;
+    sc->owed_mode = false;                /* the frame is of the current mode: it supersedes the black surface */
+    sc->owed_w = width;
+    sc->owed_h = height;
+    sc->owed_stride = stride;
+    pvg_scanout_deliver_owed(s);
 }
 
 /* =========================================================== display mode
@@ -865,9 +953,10 @@ static void pvg_publish_display_mode(PvgState *s, uint32_t width, uint32_t heigh
     if (replace && pvg_scanout_ensure(s, (size_t)height * stride)) {
         int idx = pvg_scanout_back(s);
 
-        if (idx < 0) {           /* every buffer is shown or in flight: the next frame publishes the mode */
-            pvg_log(s, "[uniq-vgpu-ml][display] mode %ux%u: no free scanout buffer for the black frame\n",
-                    width, height);
+        if (idx < 0) {           /* every buffer is shown, fetched or in flight: owed until one is free */
+            s->scan.owed_frame = false;   /* a frame of the old geometry is superseded by this surface */
+            s->scan.owed_mode = true;
+            pvg_scanout_deliver_owed(s);
             return;
         }
         memset(pvg_scanout_buffer(s, idx), 0, (size_t)height * stride);
@@ -1331,13 +1420,10 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         }
         /* DISP-D1: the reserved buffer already holds the frame; the read below then copies nothing */
         idx = job->dest_slot1 ? job->dest_slot1 - 1 : pvg_scanout_back(s);
-        if (idx < 0) {           /* every buffer is shown or in flight: this frame is dropped, the next one shows */
-            return false;
-        }
-        /* returns only after a real read, or a nil-receiver no-op */
+        /* returns only after a real read, or a nil-receiver no-op; with every buffer taken, into the staging copy */
         (void)qmu_display_copy_selected_current_target(job->terminal_frame,
-            s->display_target, pvg_scanout_buffer(s, idx), width, height, stride,
-            &actual_read);
+            s->display_target, idx >= 0 ? pvg_scanout_buffer(s, idx) : pvg_scanout_staging(s, frame_size),
+            width, height, stride, &actual_read);
         copy_pixels = actual_read.pixels != NULL;
         job->frame_expected = actual_read.frame_expected != 0;
     } else {
@@ -1356,18 +1442,20 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
             return false;
         }
         idx = pvg_scanout_back(s);
-        if (idx < 0) {
-            return false;
-        }
+        uint8_t *dst = idx >= 0 ? pvg_scanout_buffer(s, idx) :
+                       pvg_scanout_staging(s, (size_t)height * s->fb_stride);
         /* rows of the payload's stride into the scanout's stride */
         for (uint32_t y = 0; y < height; y++) {
-            memcpy(pvg_scanout_buffer(s, idx) + (size_t)y * s->fb_stride,
-                   job->pixels + (size_t)y * stride, (size_t)width * 4);
+            memcpy(dst + (size_t)y * s->fb_stride, job->pixels + (size_t)y * stride, (size_t)width * 4);
         }
         stride = s->fb_stride;
     }
-    /* nil read: the displayed bytes stay as they are (fork: console bytes) */
-    pvg_scanout_publish(s, copy_pixels ? idx : -1);
+    if (idx < 0 && copy_pixels) {
+        pvg_scanout_owe_frame(s, width, height, stride);   /* KMS-ZC-FLIP-01: published when a buffer is free */
+    } else {
+        /* nil read: the displayed bytes stay as they are (fork: console bytes) */
+        pvg_scanout_publish(s, copy_pixels ? idx : -1);
+    }
     if (job->dest_slot1) {
         pvg_scanout_unreserve(s, job->dest_slot1 - 1);   /* now the front (or, on a nil read, free again) */
         job->dest_slot1 = 0;
@@ -1375,7 +1463,9 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
 
     s->frame_count++;
     pc = pvg_atomic_fetch_inc(&s->present_count) + 1;
-    if (s->scan.front >= 0) {
+    if (s->scan.owed_frame) {             /* KMS-ZC-FLIP-01: this frame waits in the staging copy */
+        pvg_frame_diagnostics(s, s->scan.owed, width, height, stride, pc);
+    } else if (s->scan.front >= 0) {
         pvg_frame_diagnostics(s, pvg_scanout_buffer(s, s->scan.front), width, height,
                               stride, pc);
     }
@@ -3350,6 +3440,7 @@ static void pvg_display_release_call(void *opaque)
         s->display_target = NULL;
     }
     s->display_published = false;
+    s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
     pvg_atomic_set(&s->pending_frames, 0);
     if (s->deferred_frame_owner.state) {
         PvgHostWork owner = s->deferred_frame_owner;
@@ -3514,6 +3605,7 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
         if (sc->front != sc->held) {         /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
             sc->prev_held = sc->held;
             sc->held = sc->front;
+            pvg_scanout_queue_owed_locked(s);  /* the one fetched before prev_held is free now */
         }
         out->enabled = true;
         out->offset = (uint32_t)((size_t)sc->front * sc->slot_size);
@@ -3898,6 +3990,7 @@ static void pvg_reload_teardown(PvgState *s)
     s->guest_ram_region_installed = false;
     /* display target already released above; force a fresh one on re-publish */
     s->display_published = false;
+    s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
     pvg_atomic_set(&s->pending_frames, 0);
     memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
 }
@@ -4711,7 +4804,7 @@ static const qdp_device_ops ops = {
     .teardown = pvg_teardown,
     .reset = pvg_reset,
     .get_scanout = pvg_get_scanout,
-    .flags = QDP_F_PLUGIN_DAMAGE,
+    .flags = QDP_F_PLUGIN_DAMAGE | QDP_F_SCANOUT_RETAIN2,   /* KMS-ZC-FLIP-01: held + prev_held stay unwritten */
     .quiesce = pvg_quiesce,
     .resume = pvg_resume,
     .dma_register = pvg_dma_register,

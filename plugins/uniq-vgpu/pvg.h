@@ -258,6 +258,14 @@ typedef struct PvgScanout {
     int dmabuf_fd;               /* DISP-D1: udmabuf over the whole memfd (RADV import path), -1 if none */
     int held;                    /* buffer the host fetched last */
     int prev_held;               /* KMS-ZC-FLIP-01: the one it fetched before (zero-copy may scan it until a flip completes) */
+    /* KMS-ZC-FLIP-01 no-free-buffer delivery (device loop owns all but owed_wait): the latest completed frame
+     * (owed_frame, bytes in owed, owed_w x owed_h, owed_stride) or the mode's black surface (owed_mode) that found
+     * every buffer shown, fetched or in flight; published as soon as one is free.  owed_wait (under lock): the
+     * device loop found none and the host's next get_scanout() that frees one queues the delivery. */
+    uint8_t *owed;
+    size_t owed_cap;
+    uint32_t owed_w, owed_h, owed_stride;
+    bool owed_frame, owed_mode, owed_wait;
     uint64_t seq;
 } PvgScanout;
 

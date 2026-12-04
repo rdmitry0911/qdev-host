@@ -289,6 +289,24 @@ static void load_plugin(void)
     LOG("plugin %s %s (ABI %u%s)", ops->name, ops->version, abi, PLUGIN_DAMAGE ? ", plugin damage" : "");
 }
 
+/* KMS-ZC-FLIP-01: zero-copy KMS scans the plugin's memfd and flips to a new buffer at vblank, so the buffer on
+ * screen is still read after the get_scanout() that returned the next one.  Only a plugin that keeps the last two
+ * fetched buffers unwritten (QDP_F_SCANOUT_RETAIN2, a v2 flag) may be scanned out directly; any other plugin, or
+ * --kms-copy, gets the copy path. */
+static bool kms_zero_copy_permitted(void)
+{
+    return !opt.kms_copy && abi >= 2 && (v2.flags & QDP_F_SCANOUT_RETAIN2);
+}
+
+static void kms_negotiate_zero_copy(void)
+{
+    if (!kms) return;
+    bool zc = kms_zero_copy_permitted();
+    kms_set_allow_zero_copy(kms, zc);
+    if (!zc && !opt.kms_copy)
+        LOG("kms: plugin %s does not retain its last two scanout buffers (no QDP_F_SCANOUT_RETAIN2): copy path", ops->name);
+}
+
 static void setup_vfu(void)
 {
     unlink(opt.socket);
@@ -2270,7 +2288,7 @@ int main(int argc, char **argv)
         kms = kms_open(opt.kms, opt.verbose);
         if (!kms) exit(1);
         kms_set_dump_done(kms, kms_dump_done, NULL);
-        kms_set_allow_zero_copy(kms, !opt.kms_copy);
+        kms_set_allow_zero_copy(kms, false);   /* until the plugin's capability is known (kms_negotiate_zero_copy) */
         g_ptr_array_add(disp.sinks, &kms_sink);
         g_timeout_add(1000, kms_hotplug_poll, NULL);
     }
@@ -2279,6 +2297,7 @@ int main(int argc, char **argv)
     if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); exit(1); }
     g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
     load_plugin();
+    kms_negotiate_zero_copy();
     setup_vfu();
     disp_initial();
     setup_input_forwarding();
