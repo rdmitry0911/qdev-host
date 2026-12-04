@@ -356,7 +356,8 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         if (c->id == V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) { c->value = 4; return 0; }
         int en = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
         int dl = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
-        if ((!en && !dl) || !f->ctl_exist || (C.ctrl_reads_fail_instance && f->ordinal > 1)) return fail(EINVAL);
+        if ((!en && !dl) || !f->ctl_exist || (C.ctrl_reads_fail_instance && f->ordinal > 1) ||
+            (C.ctrl_reads_fail_probe && f->ordinal == 1)) return fail(EINVAL);
         ST.ctrl_reads++;
         c->value = en ? f->ctl_en : f->ctl_delay;
         return 0;
@@ -369,6 +370,7 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         if (f->out_on) { ST.ctrl_while_streaming++; return fail(EBUSY); }   /* not dynamic */
         if (c->value < 0 || c->value > 1) return fail(ERANGE);
         if (en && c->value == 0) {
+            if (C.disable_fails_probe && f->ordinal == 1) { ST.ctrl_withdraw_fails++; return fail(EIO); }
             if (C.disable_fails_instance && f->ordinal > 1) {
                 ST.ctrl_withdraw_fails++;
                 if (C.disable_fails_instance == 1) return fail(EIO);
@@ -376,6 +378,7 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
                 return 0; /* successful write, but effective ENABLE remains set */
             }
             ST.ctrl_withdraws++;
+            if (f->ordinal > 1) ST.instance_withdraws++;
         }
         if (en) f->ctl_en = f->ctl_mode == 4 && c->value == 1 ? 0 : c->value;
         else {

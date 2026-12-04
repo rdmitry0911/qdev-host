@@ -36,6 +36,8 @@ typedef struct v4d_cfg {
     int      dec_order_instance; /* nonzero: use this behaviour on fds opened after the device probe                 */
     int      disable_fails_instance; /* 1: refuse ENABLE=0 on instance; 2: accept but leave ENABLE unchanged         */
     int      ctrl_reads_fail_instance; /* G_CTRL fails on instance fds, including withdrawal verification          */
+    int      disable_fails_probe;     /* refuse ENABLE=0 on the probe fd after a partial setup                       */
+    int      ctrl_reads_fail_probe;   /* probe controls cannot be read; S_CTRL must not be attempted                 */
 } v4d_cfg;
 
 typedef struct v4d_stats {
@@ -44,7 +46,7 @@ typedef struct v4d_stats {
     int      src_streamoff_before_last;  /* violations of the resolution-change drain                                  */
     int      pictures, max_out_queued;
     int      ctrl_sets;                  /* accepted S_CTRL of the display-delay controls                              */
-    int      ctrl_reads, ctrl_withdraws, ctrl_withdraw_fails;
+    int      ctrl_reads, ctrl_withdraws, ctrl_withdraw_fails, instance_withdraws;
     int      ctrl_while_streaming;       /* S_CTRL of them while OUTPUT streams (refused EBUSY)                        */
     int      out_streamons, order_streamons; /* OUTPUT STREAMONs; of those with decode-order output in effect        */
     int      display_order_pics;         /* pictures of a POC type != 2 sequence held in display order                 */

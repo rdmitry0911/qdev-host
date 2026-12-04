@@ -67,7 +67,9 @@ static size_t mk_sps(uint8_t *out, uint32_t W, uint32_t H, int poc)
     bw w; memset(&w, 0, sizeof w);
     uint32_t cw = (W + 15) / 16, ch = (H + 15) / 16;
     wb(&w, 66, 8); wb(&w, 0xC0, 8); wb(&w, 40, 8); wue(&w, 0);
-    wue(&w, 0); wue(&w, (uint32_t)poc); if (poc == 0) wue(&w, 2);
+    wue(&w, 0); wue(&w, (uint32_t)poc);
+    if (poc == 0) wue(&w, 2);
+    else if (poc == 1) { wb(&w, 0, 1); wue(&w, 0); wue(&w, 0); wue(&w, 0); }
     wue(&w, 1); wb(&w, 0, 1); wue(&w, cw - 1); wue(&w, ch - 1);
     wb(&w, 1, 1); wb(&w, 1, 1);                            /* frame_mbs_only, direct_8x8 */
     if (cw * 16 != W || ch * 16 != H) { wb(&w, 1, 1); wue(&w, 0); wue(&w, (cw * 16 - W) / 2); wue(&w, 0); wue(&w, (ch * 16 - H) / 2); }
@@ -379,16 +381,19 @@ static void ts_inband_seq(tstream *s, int poc)
 
 static void t_order(void)
 {
-    v4d_cfg c; rres r; tstream s0, s2, sx, rejected;
+    v4d_cfg c; rres r; tstream s0, s1, s2, sx, rejected, rejected1;
     vtpv_v4l2 *v = NULL; char err[200] = "", d[200] = "";
     const v4d_stats *ds = v4d_get_stats();
     ts_poc(&s0, 640, 360, 0, 10, -1);                      /* POC type 0: a stream that may reorder */
+    ts_poc(&s1, 640, 360, 1, 4, -1);                       /* valid type 1, explicitly held */
     ts_simple(&s2, 640, 360, 8, 0);
     ts_simple(&sx, 640, 360, 4, 0);                         /* POC type 2, then an in-band POC type 0 sequence */
     ts_inband_seq(&sx, 0);
     for (int i = 0; i < 3; i++) ts_slice(&sx, 0);
     ts_simple(&rejected, 640, 360, 4, 0);
     ts_inband_seq(&rejected, 0);                            /* stop at the rejected parameter transition */
+    ts_simple(&rejected1, 640, 360, 4, 0);
+    ts_inband_seq(&rejected1, 1);
 
     /* the shipped module: no controls */
     memset(&c, 0, sizeof c);
@@ -416,8 +421,9 @@ static void t_order(void)
     v4d_install(&c);
     rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
     vtpv_v4l2_describe(v, d, sizeof d);
-    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) == 1 && strstr(d, "decode order yes") && !ds->out_streamons,
-          "V4L2-ADMIT-02 (controls accepted): the probe reports %s (the probe fd never streams)", d);
+    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) == 1 && strstr(d, "decode order yes") &&
+          !ds->out_streamons && ds->ctrl_withdraws && ds->ctrl_reads,
+          "V4L2-ADMIT-02 (controls accepted): the probe reports %s and confirms withdrawal before close", d);
     vtpv_v4l2_close(v); v = NULL;
     run_be(&c, &s0, 300, 50, &r);
     check(r.open_rc == VTPV_OK && count_exact(&r, 0, 10) == 10 && !r.st.drains && !ds->display_order_pics &&
@@ -426,6 +432,12 @@ static void t_order(void)
           "V4L2-ADMIT-02 (controls accepted): a POC type 0 stream admitted, decode order set before OUTPUT STREAMON "
           "(%d/%d), %d/10 units return their own picture at once (drains %u, held in display order %d)",
           ds->order_streamons, ds->out_streamons, count_exact(&r, 0, 10), r.st.drains, ds->display_order_pics);
+    run_be(&c, &s1, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_UNSUPPORTED && ds->opens == ds->closes && !ds->out_streamons,
+          "V4L2-ADMIT-02: type 1 avcC remains held even when controls read back (rc %d)", r.open_rc);
+    run_be(&c, &rejected1, 300, 50, &r);
+    check(count_exact(&r, 0, 4) == 4 && r.rc[4] == VTPV_ERR_UNSUPPORTED && !r.st.reorder,
+          "V4L2-ADMIT-02: an in-band type 1 SPS is held before it reaches the device (rc %d)", r.rc[4]);
     run_be(&c, &s2, 300, 50, &r);
     check(count_exact(&r, 0, 8) == 8 && ds->order_streamons == 1 && !r.st.reorder,
           "V4L2-ADMIT-02 (controls accepted): a POC type 2 stream %d/8 exact (decode order on every instance)",
@@ -476,13 +488,27 @@ static void t_order(void)
           "V4L2-ADMIT-02: successful withdrawal with ENABLE still set refuses before STREAMON (rc %d)", r.open_rc);
     c.disable_fails_instance = 0;
     run_be(&c, &s2, 300, 50, &r);
-    check(r.open_rc == VTPV_OK && count_exact(&r, 0, 8) == 8 && ds->ctrl_withdraws && ds->ctrl_reads && !r.st.decode_order,
+    check(r.open_rc == VTPV_OK && count_exact(&r, 0, 8) == 8 && ds->instance_withdraws && ds->ctrl_reads && !r.st.decode_order,
           "V4L2-ADMIT-02: confirmed disabled control permits the non-reordering session");
     memset(&c, 0, sizeof c); c.dec_order = 1; c.ctrl_reads_fail_instance = 1;
     run_be(&c, &s2, 300, 50, &r);
     check(r.open_rc == VTPV_ERR_BACKEND && ds->opens == ds->closes && !ds->out_streamons,
           "V4L2-ADMIT-02: unavailable instance readback refuses before STREAMON (rc %d)", r.open_rc);
-    ts_free(&s0); ts_free(&s2); ts_free(&sx); ts_free(&rejected);
+    memset(&c, 0, sizeof c); c.dec_order = 2; c.disable_fails_probe = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    check(rc == VTPV_ERR_UNSUPPORTED && !v && ds->opens == ds->closes && !ds->out_streamons,
+          "V4L2-ADMIT-02: unverified probe withdrawal refuses device before any session (rc %d)", rc);
+    if (v) vtpv_v4l2_close(v);
+    v = NULL; v4d_uninstall();
+    memset(&c, 0, sizeof c); c.dec_order = 1; c.ctrl_reads_fail_probe = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    check(rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && !ds->ctrl_sets,
+          "V4L2-ADMIT-02: unreadable probe controls are not written (rc %d, sets %d)", rc, ds->ctrl_sets);
+    if (v) vtpv_v4l2_close(v);
+    v4d_uninstall();
+    ts_free(&s0); ts_free(&s1); ts_free(&s2); ts_free(&sx); ts_free(&rejected); ts_free(&rejected1);
 }
 
 /* ---- the engine (+ worker) ---- */
