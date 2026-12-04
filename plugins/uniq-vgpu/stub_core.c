@@ -400,7 +400,21 @@ static int stub_export(void *priv, uint32_t flags, uvg_record *out, char *why, s
         s->async_live = false;
     }
 #ifdef STUB_EXPORT_BUSY
-    if (getenv("UVG_TEST_HOSTSERVICE_EXPORT_REFUSE")) test_exercise_host_services();
+    if (getenv("UVG_TEST_HOSTSERVICE_EXPORT_REFUSE")) {
+        test_exercise_host_services();
+        /* Two additional valid frames and a second cursor update exercise
+         * coalescing while the predecessor's service admission is closed. */
+        for (unsigned i = 0; i < 2; i++) {
+            qdp_frame_info frame = {
+                .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : i + 2,
+                .x = i + 1, .w = 1, .h = 1,
+            };
+            test_saved_services->host_ops->frame_ready(test_saved_services->host_ops->host, &frame);
+        }
+        test_saved_services->host_ops->cursor_changed(test_saved_services->host_ops->host);
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test closed export log from %s", STUB_ID);
+    }
     snprintf(why, whylen, "stub %s refuses to suspend (STUB_EXPORT_BUSY)", STUB_ID);
     return -EBUSY;
 #endif
@@ -512,7 +526,7 @@ static void test_exercise_shim_log(void)
 static void test_exercise_host_services(void)
 {
     const qdp_host_ops *ops = test_saved_services ? test_saved_services->host_ops : NULL;
-    qdp_frame_info frame = { .seq = 17 };
+    qdp_frame_info frame = { .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : 1 };
     if (!ops) return;
     if (me) __atomic_or_fetch(&me->service_attempts, 1u, __ATOMIC_SEQ_CST);
     int ir = ops->irq_trigger(ops->host, 0);
@@ -533,7 +547,11 @@ static void stub_teardown(void *priv)
     CNT(teardown);
     if (s && s->irq_a_live) { pthread_join(s->irq_a_thread, NULL); s->irq_a_live = false; }
     if (s && s->irq_b_live) { pthread_join(s->irq_b_thread, NULL); s->irq_b_live = false; }
-    if (getenv("UVG_TEST_HOSTSERVICE_TEARDOWN")) test_exercise_host_services();
+    if (getenv("UVG_TEST_HOSTSERVICE_TEARDOWN")) {
+        test_exercise_host_services();
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test teardown log from %s", STUB_ID);
+    }
     if (s && !s->exported) {
         pthread_mutex_lock(&s->lock);
         s->worker_stop = true;
@@ -694,7 +712,8 @@ static void *async_reply(void *arg)
 static void *test_async_frame(void *arg)
 {
     Stub *s = arg;
-    qdp_frame_info frame = { .seq = 99 };
+    qdp_frame_info frame = { .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : 1,
+                             .x = 11, .w = 1, .h = 1 };
     bool hold_stderr = getenv("UVG_TEST_HOLD_STDERR") != NULL;
     if (hold_stderr) {
         flockfile(stderr);
@@ -775,7 +794,23 @@ static int stub_control(void *priv, const char *line, uint32_t flags, const qdp_
     }
     if (!strcmp(line, "test-host-services")) {
         test_exercise_host_services();
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test live core log from %s", STUB_ID);
         reply->fn(reply->host, 0, "services attempted");
+        return 0;
+    }
+    if (!strcmp(line, "test-core-log")) {
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test nonblocking core log from %s", STUB_ID);
+        reply->fn(reply->host, 0, "log attempted");
+        return 0;
+    }
+    if (!strcmp(line, "test-log-burst")) {
+        for (unsigned i = 0; i < STUB_LOG_BURST_COUNT; i++) {
+            test_saved_services->host_ops->log(test_saved_services->host_ops->host, 0, "test-burst-error %u", i);
+            test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2, "test-burst-info %u", i);
+        }
+        reply->fn(reply->host, 0, "burst attempted");
         return 0;
     }
     if (!strcmp(line, "ident")) {

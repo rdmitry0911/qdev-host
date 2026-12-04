@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #define STUB_MAX_SLOTS 256
+#define STUB_LOG_BURST_COUNT 8192u
 
 typedef struct stub_slot {
     char     id[16];
@@ -32,6 +33,7 @@ typedef struct stub_shm {
     uint32_t  next;
     uint32_t  pad;
     stub_slot slot[STUB_MAX_SLOTS];
+    uint64_t  service_frame_sequence; /* shared across test-core generations */
     uint32_t  irq_a_done, irq_b_done;
     int32_t   irq_a_result, irq_b_result;
 } stub_shm;
