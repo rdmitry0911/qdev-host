@@ -10,7 +10,7 @@ extern int qdp_host_async_preworker_flush_v1(void *, int) __attribute__((weak));
 extern ssize_t __real_write(int, const void *, size_t);
 extern int __real_clock_gettime(clockid_t, struct timespec *);
 static int guarded_fd = -1, guarded_writes;
-static int fake_clock_enabled, fake_expired, framed_writes;
+static int fake_clock_enabled, fake_expired, framed_writes, inject_eintr, inject_short;
 int __wrap_clock_gettime(clockid_t which, struct timespec *value)
 {
     if (fake_clock_enabled && which == CLOCK_MONOTONIC) {
@@ -23,6 +23,13 @@ int __wrap_clock_gettime(clockid_t which, struct timespec *value)
 ssize_t __wrap_write(int fd, const void *buf, size_t count)
 {
     if (fd == guarded_fd) ++guarded_writes;
+    if (count && ((const char *)buf)[0] == '\n' && inject_eintr) {
+        inject_eintr = 0; errno = EINTR; return -1;
+    }
+    if (count && ((const char *)buf)[0] == '\n' && inject_short) {
+        inject_short = 0; ++framed_writes;
+        return __real_write(fd, buf, count > 20 ? 20 : count - 1);
+    }
     ssize_t n = __real_write(fd, buf, count);
     if (fake_clock_enabled && n > 0 && count && ((const char *)buf)[0] == '\n') {
         ++framed_writes;
@@ -114,6 +121,46 @@ static int deadline_scenario(void)
           "deadline after one long-record chunk counts the unattempted continuations");
     return failures ? 1 : 0;
 }
+static int short_scenario(void)
+{
+    int fds[2]; char body[8200], bytes[8192] = {0};
+    memset(body, 'L', sizeof(body));
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC)) return 1;
+    init_page(&global_status, 0);
+    if (qdp_host_async_bootstrap_v1(&global_status, &logger) ||
+        submit(&global_status, 2, body, sizeof(body), sizeof(body)) != QDP_HOST_LOG_QUEUED) return 1;
+    inject_short = 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
+    check(!rc && framed_writes == 1 && n == 20 && !strstr(bytes, "[W6-END]") &&
+          get_u64(&global_status.sink_dropped[2]) == 1 &&
+          get_u64(&global_status.sink_fragments_dropped[2]) >= 3,
+          "a short first chunk is not retried and all unwritten chunks are counted");
+    return failures ? 1 : 0;
+}
+static int eintr_scenario(void)
+{
+    int fds[2]; char bytes[4096] = {0};
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) || !bootstrap_one()) return 1;
+    inject_eintr = 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
+    check(!rc && !inject_eintr && n > 0 && strstr(bytes, "early-message") &&
+          strstr(bytes, "[W6-END]") && get_u64(&global_status.delivered[2]) == 1,
+          "EINTR is retried within the same deadline and the complete chunk is delivered");
+    return failures ? 1 : 0;
+}
+static int closed_pipe_scenario(void)
+{
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) || !bootstrap_one()) return 1;
+    close(fds[0]);
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    check(!rc && get_u64(&global_status.sink_dropped[2]) == 1 &&
+          get_u64(&global_status.delivered[2]) == 0,
+          "a closed pipe is counted without terminating the process");
+    return failures ? 1 : 0;
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -126,5 +173,8 @@ int main(void)
     bool c = run_child("pre-worker full-pipe progress", full_pipe_scenario, SCENARIO_MS);
     bool d = run_child("pre-worker socket output", socket_scenario, SCENARIO_MS);
     bool e = run_child("pre-worker long-record deadline", deadline_scenario, SCENARIO_MS);
-    return a && b && c && d && e ? 0 : 1;
+    bool f = run_child("pre-worker short write", short_scenario, SCENARIO_MS);
+    bool g = run_child("pre-worker EINTR", eintr_scenario, SCENARIO_MS);
+    bool h = run_child("pre-worker closed pipe", closed_pipe_scenario, SCENARIO_MS);
+    return a && b && c && d && e && f && g && h ? 0 : 1;
 }
