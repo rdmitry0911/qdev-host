@@ -8,6 +8,7 @@
 #include <sys/types.h>
 
 #define QDP_HOST_ASYNC_V1 1u
+#define QDP_HOST_ASYNC_RECORD_V2 2u
 #define QDP_HOST_LOG_MAX_INPUT 16384u
 #define QDP_HOST_LOG_TOTAL_UNKNOWN UINT64_MAX
 
@@ -47,6 +48,22 @@ typedef struct qdp_host_async_record_v1 {
     size_t body_len;               /* accessible bytes, copied before return */
     uint64_t total_len;            /* exact only when known, else UNKNOWN */
 } qdp_host_async_record_v1;
+
+/* A byte producer supplies unmarked kept bytes and asserts how it established
+ * the input boundary. Exact totals require a trusted source; UNKNOWN requires
+ * a separately observed byte beyond the cap. This is an internal candidate
+ * ABI, not a way to infer an output prefix for an unsupported printf input. */
+enum qdp_host_log_provenance_v2 {
+    QDP_HOST_LOG_COMPLETE = 0,
+    QDP_HOST_LOG_OVERSIZE_UNKNOWN = 1,
+    QDP_HOST_LOG_OVERSIZE_EXACT = 2,
+};
+#define QDP_HOST_LOG_UPSTREAM_COUNTED 1u
+typedef struct qdp_host_async_record_v2 {
+    qdp_host_async_record_v1 base;
+    uint32_t provenance;
+    uint32_t accounting_flags;
+} qdp_host_async_record_v2;
 
 typedef ssize_t (*qdp_host_async_sink_write_v1)(void *cookie, int fd,
                                                 const void *bytes, size_t len);

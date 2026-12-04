@@ -7,17 +7,18 @@
 
 enum { TEST_RECORD_V2 = 2, TEST_COMPLETE = 0, TEST_OVERSIZE_UNKNOWN = 1,
        TEST_OVERSIZE_EXACT = 2, TEST_UPSTREAM_COUNTED = 1 };
-typedef struct TestRecordV2 {
-    qdp_host_async_record_v1 base;
-    uint32_t provenance;
-    uint32_t accounting_flags;
-} TestRecordV2;
+_Static_assert(QDP_HOST_ASYNC_RECORD_V2 == TEST_RECORD_V2 &&
+               (unsigned)QDP_HOST_LOG_COMPLETE == TEST_COMPLETE &&
+               (unsigned)QDP_HOST_LOG_OVERSIZE_UNKNOWN == TEST_OVERSIZE_UNKNOWN &&
+               (unsigned)QDP_HOST_LOG_OVERSIZE_EXACT == TEST_OVERSIZE_EXACT &&
+               QDP_HOST_LOG_UPSTREAM_COUNTED == TEST_UPSTREAM_COUNTED,
+               "candidate provenance ABI differs from the native observer");
 static char body[QDP_HOST_LOG_MAX_INPUT];
 static char output[65536];
 static int submit_v2(qdp_host_sink_status_v1 *page, int level, size_t length,
                      uint64_t total, uint32_t provenance, uint32_t accounting_flags)
 {
-    TestRecordV2 r = { .base = {
+    qdp_host_async_record_v2 r = { .base = {
         .size = sizeof(r), .version = TEST_RECORD_V2, .status = page, .level = level,
         .body = body, .body_len = length, .total_len = total,
     }, .provenance = provenance, .accounting_flags = accounting_flags };

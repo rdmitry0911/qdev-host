@@ -174,17 +174,45 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
     qdp_host_sink_status_v1 *status;
     size_t kept, marker_len = 0, stored;
     char marker[80];
-    bool oversize;
+    bool oversize, upstream_counted = false, invalid = false;
     int level, n;
-    if (!logger || !record || record->size < sizeof(*record) || record->version != QDP_HOST_ASYNC_V1 ||
+    if (!logger || !record || record->size < sizeof(*record) ||
         !(status = record->status) || !status_valid(status) || record->level < 0 || record->level > 3 ||
-        (!record->body && record->body_len) || record->flags) return QDP_HOST_LOG_DROPPED;
+        (!record->body && record->body_len)) return QDP_HOST_LOG_DROPPED;
     level = record->level;
     kept = record->body_len > QDP_LOG_INPUT_MAX ? QDP_LOG_INPUT_MAX : record->body_len;
-    oversize = record->body_len > QDP_LOG_INPUT_MAX ||
-               (record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len > QDP_LOG_INPUT_MAX);
+    oversize = false;
+    if (record->flags) invalid = true;
+    else if (record->version == QDP_HOST_ASYNC_V1) {
+        invalid = record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN &&
+                  (record->total_len < record->body_len ||
+                   (record->total_len > record->body_len && record->body_len < QDP_LOG_INPUT_MAX));
+        oversize = record->body_len > QDP_LOG_INPUT_MAX ||
+                   (record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len > QDP_LOG_INPUT_MAX);
+    } else if (record->version == QDP_HOST_ASYNC_RECORD_V2 &&
+               record->size >= sizeof(qdp_host_async_record_v2)) {
+        const qdp_host_async_record_v2 *v2 = (const qdp_host_async_record_v2 *)record;
+        invalid = (v2->accounting_flags & ~QDP_HOST_LOG_UPSTREAM_COUNTED) != 0;
+        upstream_counted = (v2->accounting_flags & QDP_HOST_LOG_UPSTREAM_COUNTED) != 0;
+        if (v2->provenance == QDP_HOST_LOG_COMPLETE) {
+            invalid |= record->body_len > QDP_LOG_INPUT_MAX || upstream_counted ||
+                       (record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len != record->body_len);
+        } else if (v2->provenance == QDP_HOST_LOG_OVERSIZE_UNKNOWN) {
+            oversize = true;
+            invalid |= record->body_len != QDP_LOG_INPUT_MAX || record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN;
+        } else if (v2->provenance == QDP_HOST_LOG_OVERSIZE_EXACT) {
+            oversize = true;
+            invalid |= record->body_len != QDP_LOG_INPUT_MAX || record->total_len == QDP_HOST_LOG_TOTAL_UNKNOWN ||
+                       record->total_len <= QDP_LOG_INPUT_MAX;
+        } else invalid = true;
+        if (upstream_counted && !status->owner_id) invalid = true;
+    } else invalid = true;
+    if (invalid || (oversize && kept != QDP_LOG_INPUT_MAX)) {
+        count_inc(&status->admission_dropped[level]);
+        return QDP_HOST_LOG_DROPPED;
+    }
     if (oversize) {
-        count_inc(&status->oversize[level]);
+        if (!upstream_counted) count_inc(&status->oversize[level]);
         if (record->total_len == QDP_HOST_LOG_TOTAL_UNKNOWN)
             n = snprintf(marker, sizeof(marker), " [oversize total>=16385]");
         else n = snprintf(marker, sizeof(marker), " [oversize total=%llu]", (unsigned long long)record->total_len);
@@ -192,10 +220,7 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
         marker_len = (size_t)n;
     }
     stored = kept + marker_len;
-    if ((record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN &&
-         (record->total_len < record->body_len ||
-          (record->total_len > record->body_len && record->body_len < QDP_LOG_INPUT_MAX))) ||
-        (oversize && kept != QDP_LOG_INPUT_MAX) || stored > logger->max_bytes ||
+    if (stored > logger->max_bytes ||
         pthread_mutex_trylock(&logger->lock) != 0) {
         count_inc(&status->admission_dropped[level]);
         return QDP_HOST_LOG_DROPPED;
