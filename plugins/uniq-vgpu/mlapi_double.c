@@ -94,16 +94,6 @@ EXPORT qmu_session *qmu_create_extended(const qmu_extended_config *cfg, const qm
         have_cb = true;
     }
     dlog(QMU_LOG_INFO, "libmlapi built DOUBLE marker=mlapi-double session=%u", sessions_made);
-    /* Regression oracle for health taps: the significant text is beyond the
-     * shim logger's bounded record size. This is a fixture, not QMetal proof. */
-    if (getenv("UVG_W6_HEALTH_LONG")) {
-        char prefix[4097];
-        memset(prefix, 'x', sizeof(prefix) - 1);
-        prefix[sizeof(prefix) - 1] = '\0';
-        dlog(QMU_LOG_INFO, "%s gpuRestart", prefix);
-        dlog(QMU_LOG_ERROR, "%s GPU_HANG", prefix);
-        dlog(QMU_LOG_INFO, "%s libmlapi built HEALTH-LONG", prefix);
-    }
     return (qmu_session *)&session_obj;
 }
 EXPORT void qmu_destroy(qmu_session *s)
@@ -112,7 +102,21 @@ EXPORT void qmu_destroy(qmu_session *s)
     dlog(QMU_LOG_INFO, "double: session destroyed (live %d)", sessions_live);
 }
 EXPORT void qmu_set_debug_level(qmu_session *s, int level) {}
-EXPORT void qmu_log_set_callback(qmu_log_callback_fn cb, void *ctx) { log_cb = cb; log_ctx = ctx; }
+EXPORT void qmu_log_set_callback(qmu_log_callback_fn cb, void *ctx)
+{
+    log_cb = cb;
+    log_ctx = ctx;
+    /* Boot installs the callback after create_extended; emit only once it is
+     * installed. Significant text is beyond the shim's bounded record size. */
+    if (cb && getenv("UVG_W6_HEALTH_LONG")) {
+        char prefix[4097];
+        memset(prefix, 'x', sizeof(prefix) - 1);
+        prefix[sizeof(prefix) - 1] = '\0';
+        dlog(QMU_LOG_INFO, "%s gpuRestart", prefix);
+        dlog(QMU_LOG_ERROR, "%s GPU_HANG", prefix);
+        dlog(QMU_LOG_INFO, "%s libmlapi built HEALTH-LONG", prefix);
+    }
+}
 EXPORT const char *qmu_log_category_name(qmu_log_category c) { return "GENERAL"; }
 EXPORT const char *qmu_log_level_name(qmu_log_level l) { return l == QMU_LOG_ERROR ? "ERROR" : "INFO"; }
 EXPORT uint64_t qmu_mmio_read(qmu_session *s, uint32_t offset, unsigned size) { return 0xD0B1E000u | offset; }
