@@ -41,6 +41,7 @@
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
 #include "ui-info-reply.h"
+#include "ppm-format.h"
 
 #define DISPLAY1_ROOT "/org/qemu/Display1"
 #define DBUS_TIMEOUT  5000
@@ -554,6 +555,7 @@ static void host_exit(int status)
 {
     if (kms) kms_close(kms);
     kms = NULL;
+    screen_dump_finish();
     if (ops && ops->teardown) ops->teardown(priv);
     if (abi >= 2) { fflush(NULL); _exit(status); }
     exit(status);
@@ -562,53 +564,48 @@ static gboolean on_term(gpointer data) { LOG("terminating"); host_exit(0); retur
 
 /* --------------------------------------------------------------- PPM sink */
 static unsigned dump_count;
-/* Write the current scanout as binary PPM (P6), through FILE.tmp + rename so a
- * reader never sees a partial file. 32 bpp pixman formats of type ARGB, ABGR,
- * BGRA and RGBA (alpha/padding ignored). */
-static bool write_ppm(const char *path)
+/* Take an owned copy of the current scanout before the loop can change maps.
+ * Output, including atomic publication, is performed by the dump worker. */
+static bool submit_scanout(const char *path, screen_dump_done_fn done, void *context)
 {
     const qdp_scanout *s = &disp.cur;
     if (!s->enabled || !disp.pix) { errno = ENODATA; return false; }
-    uint32_t type = (s->pixman_format >> 16) & 0xff;
+    if (s->height && s->stride > SIZE_MAX / s->height) { errno = EOVERFLOW; return false; }
     int rs, gs, bs;
-    switch (type) {
-    case 2: rs = 16; gs = 8; bs = 0; break;      /* ARGB: x8r8g8b8, a8r8g8b8 */
-    case 3: rs = 0; gs = 8; bs = 16; break;      /* ABGR */
-    case 8: rs = 8; gs = 16; bs = 24; break;     /* BGRA */
-    case 9: rs = 24; gs = 16; bs = 8; break;     /* RGBA */
-    default: errno = ENOTSUP; return false;
-    }
-    if ((s->pixman_format >> 24) != 32) { errno = ENOTSUP; return false; }
-    g_autofree char *tmp = g_strdup_printf("%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    fprintf(f, "P6\n%u %u\n255\n", s->width, s->height);
-    g_autofree uint8_t *row = g_malloc((size_t)s->width * 3);
-    for (uint32_t y = 0; y < s->height; y++) {
-        const uint32_t *px = (const uint32_t *)(disp.pix + (size_t)y * s->stride);
-        for (uint32_t x = 0; x < s->width; x++) {
-            uint32_t v = px[x];
-            row[x * 3] = v >> rs; row[x * 3 + 1] = v >> gs; row[x * 3 + 2] = v >> bs;
-        }
-        fwrite(row, 3, s->width, f);
-    }
-    if (fclose(f) != 0 || rename(tmp, path) != 0) { int e = errno; unlink(tmp); errno = e; return false; }
-    return true;
+    if (!ppm_shifts(s->pixman_format, &rs, &gs, &bs)) return false;
+    return screen_dump_submit(path, disp.pix, (size_t)s->stride * s->height,
+                              s->width, s->height, s->stride, ppm_byte(rs), ppm_byte(gs), ppm_byte(bs),
+                              done, context);
 }
+
+static void fb_dump_done(const char *path, uint32_t width, uint32_t height, int error, void *context)
+{
+    (void)context;
+    if (error) LOG("dump: %s: %s", path, strerror(error));
+    else LOG("dump: %s (%ux%u)", path, width, height);
+}
+
+static void kms_dump_done(const char *path, uint32_t width, uint32_t height, int error, void *context)
+{
+    (void)width; (void)height; (void)context;
+    if (error) LOG("dump: %s: %s", path, strerror(error));
+    else LOG("dump: %s (scanned-out buffer)", path);
+}
+
 static void dump_ppm(void)
 {
     const qdp_scanout *s = &disp.cur;
     if (!s->enabled) { LOG("dump: scanout disabled"); return; }
     g_autofree char *name = g_strdup_printf("%s/qdev-fb-%u.ppm", opt.dump_dir, dump_count++);
-    if (!write_ppm(name)) { LOG("dump: %s: %s", name, strerror(errno)); return; }
-    LOG("dump: %s (%ux%u)", name, s->width, s->height);
+    if (submit_scanout(name, fb_dump_done, NULL)) return;
+    LOG("dump: %s: %s", name, strerror(errno));
 }
 static gboolean on_sigusr1(gpointer data)
 {
     dump_ppm();
     if (kms) {
         g_autofree char *name = g_strdup_printf("%s/qdev-kms-%u.ppm", opt.dump_dir, dump_count);
-        if (kms_dump_front(kms, name)) LOG("dump: %s (scanned-out buffer)", name);
+        if (!kms_dump_front(kms, name) && errno != ENODATA) LOG("dump: %s: %s", name, strerror(errno));
     }
     return G_SOURCE_CONTINUE;
 }
@@ -646,7 +643,9 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
  * half-closed (as `echo CMD | socat - UNIX-CONNECT:SOCK` does) while a reply was still owed: it is
  * kept until that reply is sent. */
-typedef struct { int fd; guint watch; GString *in; char *shot; guint shot_timer; bool busy, eof; } ctl_t;
+typedef struct ctl_shot_job ctl_shot_job_t;
+typedef struct { int fd; guint watch; GString *in; char *shot; guint shot_timer; bool busy, eof; ctl_shot_job_t *shot_job; } ctl_t;
+struct ctl_shot_job { ctl_t *client; uint64_t seq; uint32_t width, height; int error; };
 static GPtrArray *ctls;
 static double last_present_t;
 
@@ -661,7 +660,10 @@ static void ctl_reply(ctl_t *c, const char *fmt, ...)
 }
 static bool ctl_shots_pending(void)
 {
-    for (guint i = 0; ctls && i < ctls->len; i++) if (((ctl_t *)g_ptr_array_index(ctls, i))->shot) return true;
+    for (guint i = 0; ctls && i < ctls->len; i++) {
+        ctl_t *c = g_ptr_array_index(ctls, i);
+        if (c->shot && !c->shot_job) return true;
+    }
     return false;
 }
 static void ctl_process(ctl_t *c);
@@ -672,14 +674,48 @@ static void ctl_resume(ctl_t *c)
     ctl_process(c);
     if (c->eof && !c->shot && !c->busy) ctl_free(c);
 }
+/* The worker only fills error and schedules completion; it never touches the
+ * client. The loop may forget a disconnected client while the snapshot writes. */
+static gboolean ctl_shot_complete(gpointer data)
+{
+    ctl_shot_job_t *job = data;
+    ctl_t *c = job->client;
+    if (c) {
+        c->shot_job = NULL;
+        if (job->error) ctl_reply(c, "err %s: %s", c->shot, strerror(job->error));
+        else ctl_reply(c, "ok %" PRIu64 " %ux%u", job->seq, job->width, job->height);
+        g_clear_pointer(&c->shot, g_free);
+        ctl_resume(c);
+    }
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+static void ctl_shot_worker_done(const char *path, uint32_t width, uint32_t height, int error, void *context)
+{
+    (void)path; (void)width; (void)height;
+    ctl_shot_job_t *job = context;
+    job->error = error;
+    g_idle_add_full(G_PRIORITY_DEFAULT, ctl_shot_complete, job, NULL);
+}
 static void ctl_shot_done(ctl_t *c)
 {
     const qdp_scanout *s = &disp.cur;
-    if (!s->enabled) ctl_reply(c, "err scanout off");
-    else if (!write_ppm(c->shot)) ctl_reply(c, "err %s: %s", c->shot, strerror(errno));
-    else ctl_reply(c, "ok %" PRIu64 " %ux%u", disp.seq, s->width, s->height);
-    g_clear_pointer(&c->shot, g_free);
     if (c->shot_timer) { g_source_remove(c->shot_timer); c->shot_timer = 0; }
+    if (!s->enabled) ctl_reply(c, "err scanout off");
+    else {
+        ctl_shot_job_t *job = g_try_new0(ctl_shot_job_t, 1);
+        if (job) {
+            job->client = c; job->seq = disp.seq; job->width = s->width; job->height = s->height;
+            c->shot_job = job;
+            if (submit_scanout(c->shot, ctl_shot_worker_done, job)) return;
+            int error = errno;
+            c->shot_job = NULL;
+            g_free(job);
+            errno = error;
+        } else errno = ENOMEM;
+        ctl_reply(c, "err %s: %s", c->shot, strerror(errno));
+    }
+    g_clear_pointer(&c->shot, g_free);
     ctl_resume(c);
 }
 static gboolean ctl_shot_timeout(gpointer data)
@@ -695,7 +731,10 @@ static void disp_presented(uint64_t seq)
     disp.seq = seq; last_present_t = now_s();
     if (!ctls) return;
     g_autoptr(GPtrArray) done = g_ptr_array_new();
-    for (guint i = 0; i < ctls->len; i++) { ctl_t *c = g_ptr_array_index(ctls, i); if (c->shot) g_ptr_array_add(done, c); }
+    for (guint i = 0; i < ctls->len; i++) {
+        ctl_t *c = g_ptr_array_index(ctls, i);
+        if (c->shot && !c->shot_job) g_ptr_array_add(done, c);
+    }
     for (guint i = 0; i < done->len; i++) ctl_shot_done(g_ptr_array_index(done, i));
 }
 /* ------------------------------------------- reload with the guest's vCPUs stopped (--vm-qmp)
@@ -1065,6 +1104,7 @@ static void reload_job_forget_ctl(ctl_t *c);
 static void ctl_free(ctl_t *c)
 {
     reload_job_forget_ctl(c);
+    if (c->shot_job) c->shot_job->client = NULL;
     if (c->watch) g_source_remove(c->watch);
     if (c->shot_timer) g_source_remove(c->shot_timer);
     close(c->fd); g_string_free(c->in, TRUE); g_free(c->shot);
@@ -2200,6 +2240,7 @@ int main(int argc, char **argv)
     if (opt.kms) {
         kms = kms_open(opt.kms, opt.verbose);
         if (!kms) exit(1);
+        kms_set_dump_done(kms, kms_dump_done, NULL);
         kms_set_allow_zero_copy(kms, !opt.kms_copy);
         g_ptr_array_add(disp.sinks, &kms_sink);
         g_timeout_add(1000, kms_hotplug_poll, NULL);

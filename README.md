@@ -370,6 +370,11 @@ polling plugins the host counts the ticks that found damage (a pending
 `screendump` keeps the comparison running even with no other consumer). `FILE` is
 relative to `qdev-host`'s working directory; give an absolute path. 32 bpp pixman
 formats of type ARGB, ABGR, BGRA and RGBA are written; the cursor is not included.
+The frame is copied at capture time; image encoding and file output run on a
+worker. The reply is sent only after the complete file is published, and later
+commands from that client remain ordered. A full output queue or an I/O failure
+returns an error. SIGUSR1 framebuffer and copied KMS dumps use the same worker;
+their success or failure is logged when output finishes.
 
 ```bash
 printf 'screendump /tmp/shot.ppm\nframe\n' | socat - UNIX-CONNECT:/run/qdev/gpu0.ctl

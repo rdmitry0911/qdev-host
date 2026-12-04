@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "screen-dump.h"
 
 typedef struct kms kms_t;
 
@@ -23,7 +24,9 @@ void kms_set_allow_zero_copy(kms_t *k, bool allow);
 /* damage in scanout coordinates; pix is the current scanout base pointer */
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h);
 void kms_stats(kms_t *k, FILE *out, bool reset);
-/* write the buffer currently scanned out as PPM (what the monitor shows) */
+/* Capture the currently scanned-out buffer for asynchronous PPM output. The
+ * optional callback reports the completed output, including any I/O failure. */
+void kms_set_dump_done(kms_t *k, screen_dump_done_fn done, void *context);
 bool kms_dump_front(kms_t *k, const char *path);
 /* The guest's cursor on the CRTC's hardware cursor plane (the scanned-out
  * picture never carries it). argb: w*h ARGB8888 pixels when the image changed
