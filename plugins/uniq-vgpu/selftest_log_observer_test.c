@@ -25,11 +25,33 @@ static bool write_all(int fd, const char *s)
     return true;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     char banner[256] = "";
     bool written = true;
 
+    if (argc == 2 && !strcmp(argv[1], "blocked-tee")) {
+        int fds[2], flags;
+        char fill[4096] = { 0 };
+        if (pipe2(fds, O_NONBLOCK | O_CLOEXEC)) return 2;
+        while (write(fds[1], fill, sizeof(fill)) > 0) {}
+        if (errno != EAGAIN) return 2;
+        flags = fcntl(fds[1], F_GETFL);
+        if (flags < 0 || fcntl(fds[1], F_SETFL, flags & ~O_NONBLOCK) < 0 || dup2(fds[1], 2) < 0) return 2;
+        close(fds[1]);
+        banner_capture_start();
+        written = write_all(2, "[uniq-vgpu][shim] core #7 level=0 [uniq-vgpu-ml][qmetal][ERROR] blocked tee\n") &&
+                  write_all(2, "[qmetal] libmlapi built blocked-tee-end\n");
+        for (unsigned i = 0; i < 500; i++) {
+            get_live_banner(banner, sizeof(banner));
+            if (strstr(banner, "blocked-tee-end")) break;
+            usleep(1000);
+        }
+        observer_check(written && strstr(banner, "blocked-tee-end") && get_int(&qmetal_errors) == 1,
+                       "a blocked stderr tee does not prevent fallback observation");
+        fflush(NULL);
+        _exit(observer_failures ? 1 : 0);
+    }
     banner_capture_start();
     host_log(NULL, 0, "[uniq-vgpu-ml][qmetal][ERROR] callback witness");
     host_log(NULL, 2, "[uniq-vgpu-ml][display] display-ppi=72 callback witness");
@@ -39,6 +61,7 @@ int main(void)
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=0 [uniq-vgpu-ml][reset][ERROR] sink witness\n");
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 QMU_DEVICE_RESET_LIFECYCLE phase=complete status=0\n");
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 [uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE type=1 phase=qmu_reset_complete\n");
+    written &= write_all(2, "[uniq-vgpu][shim] core #7 level=0 level=0 dropped=3\n");
     written &= write_all(2, "[qmetal] libmlapi built observer-end\n");
     for (unsigned i = 0; i < 2000; i++) {
         get_live_banner(banner, sizeof(banner));
@@ -53,10 +76,13 @@ int main(void)
                    "fallback lifecycle witnesses reach the existing counters");
     observer_check(get_int(&display_ppi_lines) == 1, "callback echo is not counted twice as a display line");
 #ifdef UVG_SELFTEST_LOG_PROVENANCE
-    observer_check(get_int(&callback_log_lines) == 2 && get_int(&fallback_log_lines) == 4,
+    observer_check(get_int(&callback_log_lines) == 2 && get_int(&fallback_log_lines) == 5,
                    "callback and fallback records retain separate provenance");
+    observer_check(get_int(&logger_drop_summaries) == 1,
+                   "a fallback loss summary is visible to the gate");
 #else
     observer_check(false, "callback and fallback records retain separate provenance");
+    observer_check(false, "a fallback loss summary is visible to the gate");
 #endif
     banner_capture_start(); /* repeated users must still share one capture */
     written = write_all(2, "[qmetal] libmlapi built observer-again\n");
