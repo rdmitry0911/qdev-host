@@ -89,9 +89,10 @@ static int oversize_scenario(void)
     check(parsed && received_len[2] == QDP_HOST_LOG_MAX_INPUT &&
           !memcmp(received[2], kept, QDP_HOST_LOG_MAX_INPUT) && !get_u64(&core_b.oversize[3]),
           "exactly 16384 bytes has no oversize marker or event");
-    check(get_u64(&core_a.oversize[1]) == 1 && get_u64(&core_a.oversize[2]) == 1 &&
+    check(get_u64(&core_a.oversize[1]) == 1 + get_u64(&core_a.admission_dropped[1]) &&
+          get_u64(&core_a.oversize[2]) == 1 + get_u64(&core_a.admission_dropped[2]) &&
           get_u64(&core_a.delivered[1]) == 1 && get_u64(&core_a.delivered[2]) == 1,
-          "each kept oversize counts once independently of eventual delivery");
+          "each oversize call, including refused retries, counts once independently of delivery");
     printf("RESULT %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
