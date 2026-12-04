@@ -65,7 +65,7 @@ static unsigned ready_at_release; static bool watch_untouched_at_release;
 /* D-DISPD1-FINAL-RELEASE: in these fixtures the device loop's terminal release is the frame's final one (no native
  * reference outlives it; pvg_scanout_final_release_test.c covers that case), so the double makes QMetal's
  * final-release notification for the destination slot here, after the watch. */
-static PvgDestReturn *release_notify;
+static struct PvgDestRecord *release_notify;
 static void test_release(qmu_owned_display_frame *frame)
 {
     (void)frame; release_calls++;
@@ -77,17 +77,12 @@ static void test_release(qmu_owned_display_frame *frame)
         }
     }
     if (release_notify) {
-        PvgDestReturn *r = release_notify;
+        struct PvgDestRecord *r = release_notify;
         release_notify = NULL;
-        pvg_scanout_destination_released(r);
+        pvg_scanout_destination_released(r);   /* QMetal's notification (non-blocking; the final-release thread settles) */
     }
 }
-static PvgDestReturn *dest_return(PvgState *s, int slot)
-{
-    PvgDestReturn *r = g_new0(PvgDestReturn, 1);
-    r->state = s; r->idx = slot;
-    return r;
-}
+static struct PvgDestRecord *dest_return(PvgState *s, int slot) { return &s->scan.dest[slot]; }
 static unsigned char terminal_value;
 static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target, void *pixels,
                                      uint32_t width, uint32_t height, uint32_t stride, qmu_render_frame_completion *out)
@@ -115,6 +110,7 @@ static PvgState *create_state(void)
     pvg_qvt = &vt;
     pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
     if (pthread_create(&loop, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+    if (pvg_scanout_final_start(s)) { perror("pvg_scanout_final_start"); exit(2); }
     ready_calls = release_calls = 0;
     return s;
 }
@@ -140,6 +136,7 @@ static bool settle_until(PvgState *s, LoopPred pred, const void *arg)
 }
 static void destroy_state(PvgState *s)
 {
+    pvg_scanout_final_stop(s);
     pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
     pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
     pthread_join(loop, NULL);

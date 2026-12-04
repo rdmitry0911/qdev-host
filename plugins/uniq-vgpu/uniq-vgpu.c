@@ -842,6 +842,13 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     sc->held = -1;
     sc->prev_held = -1;
     sc->gen = sc->held_gen = sc->prev_held_gen = 1;
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->dest); i++) {
+        sc->dest[i].state = s;   /* D-DISPD1-FINAL-RELEASE: slot i's notification context */
+        sc->dest[i].idx = (int)i;
+    }
+    if (sem_init(&sc->final_sem, 0, 0)) {
+        return -errno;
+    }
     for (unsigned i = 0; i < G_N_ELEMENTS(sc->res_gen); i++) {
         sc->res_gen[i] = 1;      /* a reservation is of the generation current when it was made (init: the first) */
     }
@@ -872,6 +879,7 @@ static void pvg_scanout_queue_owed_locked(PvgState *s);
 G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->retired) >= PVG_SCANOUT_SLOTS + 2);
 G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->slot_sync_fd) >= PVG_SCANOUT_SLOTS);
 G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->res_gen) >= PVG_SCANOUT_SLOTS);
+G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->dest) >= PVG_SCANOUT_SLOTS);
 
 /* sc->lock held: generation g is still referred to (held, prev_held, or a reservation made in it; pvg.h) */
 static bool pvg_scanout_gen_in_use_locked(const PvgScanout *sc, uint32_t g)
@@ -1145,17 +1153,65 @@ static void pvg_scanout_unreserve_after_release(PvgState *s, int idx)
 /* D-DISPD1-FINAL-RELEASE: QMetal's notification of an attached frame's final release (any thread: a QMetal worker
  * after done() RETURN, the device loop's terminal release, or the render worker's unsubmitted release).  The slot,
  * held reserved (so unwritten, and its generation mapped) since the attach, returns on the device loop. */
-typedef struct PvgDestReturn {
-    PvgState *state;
-    int idx;
-} PvgDestReturn;
-
+/* QMetal's thread (or whichever drops the last reference): no lock, no allocation, no wait - an atomic bit and a
+ * semaphore post (both non-blocking). */
 static void pvg_scanout_destination_released(void *opaque)
 {
-    PvgDestReturn *ret = opaque;
+    struct PvgDestRecord *r = opaque;
+    PvgScanout *sc = &r->state->scan;
 
-    pvg_scanout_unreserve_after_release(ret->state, ret->idx);
-    g_free(ret);
+    __atomic_fetch_or(&sc->final_bits, 1u << r->idx, __ATOMIC_RELEASE);
+    sem_post(&sc->final_sem);
+}
+
+/* The final-release thread: hands finally released slots to the device loop (which may block: own thread). */
+static void *pvg_scanout_final_thread(void *opaque)
+{
+    PvgState *s = opaque;
+    PvgScanout *sc = &s->scan;
+
+    for (;;) {
+        uint32_t bits;
+
+        while (sem_wait(&sc->final_sem) != 0 && errno == EINTR) {
+        }
+        bits = __atomic_exchange_n(&sc->final_bits, 0, __ATOMIC_ACQUIRE);
+        for (unsigned i = 0; bits; i++) {
+            if (bits & (1u << i)) {
+                bits &= ~(1u << i);
+                pvg_scanout_unreserve_after_release(s, (int)i);
+            }
+        }
+        if (__atomic_load_n(&sc->final_stop, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&sc->final_bits, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* after the device loop started */
+static int pvg_scanout_final_start(PvgState *s)
+{
+    int r = pthread_create(&s->scan.final_thread, NULL, pvg_scanout_final_thread, s);
+
+    if (r == 0) {
+        pthread_setname_np(s->scan.final_thread, "agfx-d1-final");
+        s->scan.final_started = true;
+    }
+    return -r;
+}
+
+/* before the device loop stops: every slot already finally released is handed to the loop first (drained) */
+static G_GNUC_UNUSED void pvg_scanout_final_stop(PvgState *s)
+{
+    if (!s->scan.final_started) {
+        return;
+    }
+    __atomic_store_n(&s->scan.final_stop, true, __ATOMIC_RELEASE);
+    sem_post(&s->scan.final_sem);
+    pthread_join(s->scan.final_thread, NULL);
+    s->scan.final_started = false;
 }
 
 static uint8_t *pvg_scanout_buffer(PvgState *s, int idx)
@@ -1584,7 +1640,6 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
     size_t frame_size;
     int idx;
 
-    PvgDestReturn *ret;
     PvgDestRelease release;
 
     /* D-DISPD1-FINAL-RELEASE: attached bytes are QMetal's until the frame's final release, which may come on a
@@ -1597,21 +1652,17 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
     if (!pvg_scanout_ensure(s, frame_size) || (idx = pvg_scanout_reserve(s)) < 0) {
         return;
     }
-    ret = g_new0(PvgDestReturn, 1);
-    ret->state = s;
-    ret->idx = idx;
     release = (PvgDestRelease){ .size = sizeof(release), .released = pvg_scanout_destination_released,
-                                .context = ret };
+                                .context = &s->scan.dest[idx] };   /* pre-allocated: the callback allocates nothing */
     if (pvg_qvt->display_frame_attach_destination_notify(prepared, pvg_scanout_buffer(s, idx), s->scan.slot_size,
             s->fb_stride, s->scan.dmabuf_fd, (uint64_t)idx * s->scan.slot_size, &release) == 1) {
-        frame->dest_slot1 = idx + 1;   /* ret is QMetal's now: its final release calls back exactly once */
+        frame->dest_slot1 = idx + 1;   /* QMetal's final release of this frame notifies exactly once */
         if (pvg_log_should_emit(&s->scan.attach_log_count)) {   /* device loop only */
             pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 destination attached: slot %d generation %u (#%" PRIu64 ")\n",
                     idx, s->scan.gen, s->scan.attach_log_count);
         }
     } else {
-        g_free(ret);                      /* not attached: never called */
-        pvg_scanout_unreserve(s, idx);
+        pvg_scanout_unreserve(s, idx);    /* not attached (refused or error): never notified */
     }
 }
 
@@ -3764,6 +3815,10 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         goto fail;
     }
     s->loop_started = true;
+    r = pvg_scanout_final_start(s);
+    if (r) {
+        goto fail;
+    }
 
     /* Bind the backend vtable to the BASE libmlapi before the first qmu_* call.
      * dlopen by SONAME (RUNPATH-resolved) returns the already-mapped base copy
