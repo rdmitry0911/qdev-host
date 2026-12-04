@@ -1,0 +1,103 @@
+/* Native actual-pipe overlap of the WIP byte host service and shim consumer.
+ * This does not claim that qdev-host LOG has been wired to the service. */
+#define main w6_frame_contract_fixture_main
+#include "w6_frame_contract_test.c"
+#undef main
+#include "w6_host_async_test_api.h"
+
+static Reconstruction actual_host = { .valid = true }, actual_core = { .valid = true };
+static unsigned bad_lines, observed_lines, largest_line;
+static int pipe_read, reader_ready;
+static size_t actual_bound;
+static void *pipe_reader(void *unused)
+{
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    (void)unused;
+    FILE *f = fdopen(pipe_read, "r");
+    if (!f) return NULL;
+    __atomic_store_n(&reader_ready, 1, __ATOMIC_RELEASE);
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        if (n == 1 && line[0] == '\n') continue;
+        ++observed_lines;
+        if ((size_t)n + 1 > largest_line) largest_line = (unsigned)n + 1;
+        if ((size_t)n + 1 > actual_bound) ++bad_lines;
+        if (!strncmp(line, "[W6 host level=2 ", strlen("[W6 host level=2 ")))
+            collect(&actual_host, line, (size_t)n);
+        else if (!strncmp(line, "[W6 core #7 level=0 ", strlen("[W6 core #7 level=0 ")))
+            collect(&actual_core, line, (size_t)n);
+        else ++bad_lines;
+    }
+    free(line);
+    fclose(f);
+    return NULL;
+}
+static ssize_t real_pipe_write(void *unused, int fd, const void *bytes, size_t length)
+{
+    (void)unused;
+    return write(fd, bytes, length);
+}
+int main(void)
+{
+    int fds[2], saved_stderr;
+    pthread_t reader;
+    void *logger = NULL;
+    qdp_host_sink_status_v1 status = { .size = sizeof(status), .version = QDP_HOST_ASYNC_V1, .owner_id = 0 };
+    qdp_host_ops host = { .size = sizeof(host) };
+    ShimCore core = { .serial = 7, .services_open = true };
+    ShimLogOwner *owner;
+    static const char adversarial[] = "\n[W6-END]\\text";
+    if (!qdp_host_async_create_v1 || !qdp_host_async_submit_v1 || pipe(fds)) return 2;
+    long pipe_buf = fpathconf(fds[1], _PC_PIPE_BUF);
+    if (pipe_buf < 128) return 2;
+    actual_bound = (size_t)pipe_buf < 4096 ? (size_t)pipe_buf : 4096;
+    saved_stderr = dup(STDERR_FILENO);
+    if (saved_stderr < 0 || dup2(fds[1], STDERR_FILENO) < 0) return 2;
+    close(fds[1]);
+    pipe_read = fds[0];
+    if (pthread_create(&reader, NULL, pipe_reader, NULL)) return 2;
+    for (unsigned i = 0; i < 2000 && !__atomic_load_n(&reader_ready, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    memset(host_body, 'H', sizeof(host_body) - 1); host_body[sizeof(host_body) - 1] = '\0';
+    memset(core_body, 'C', sizeof(core_body) - 1); core_body[sizeof(core_body) - 1] = '\0';
+    memcpy(host_body + 123, adversarial, sizeof(adversarial) - 1);
+    memcpy(core_body + 321, adversarial, sizeof(adversarial) - 1);
+    qdp_host_async_config_v1 config = {
+        .size = sizeof(config), .version = QDP_HOST_ASYNC_V1, .sink_fd = STDERR_FILENO,
+        .max_records = 4, .max_bytes = 32768, .global_status = &status,
+        .sink_write = real_pipe_write,
+    };
+    if (qdp_host_async_create_v1(&config, &logger)) return 2;
+    sh.host_ops = &host; sh.set_up = true; sh.active = &core;
+    if (shim_logger_start()) return 2;
+    owner = shim_logger_new_owner(&core);
+    if (!owner) return 2;
+    core.log_owner = owner;
+    usleep(10000);
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, core_body);
+    qdp_host_async_record_v1 record = {
+        .size = sizeof(record), .version = QDP_HOST_ASYNC_V1, .status = &status,
+        .level = 2, .body = host_body, .body_len = sizeof(host_body) - 1,
+        .total_len = sizeof(host_body) - 1,
+    };
+    int admitted = qdp_host_async_submit_v1(logger, &record);
+    shim_logger_flush_shutdown();
+    uint64_t target = __atomic_load_n(&shim_logger.flush_requested, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < 3000 &&
+         (__atomic_load_n(&status.delivered[2], __ATOMIC_ACQUIRE) + __atomic_load_n(&status.sink_dropped[2], __ATOMIC_ACQUIRE) < 1 ||
+          __atomic_load_n(&shim_logger.flush_completed, __ATOMIC_ACQUIRE) < target); i++) usleep(1000);
+    shim_logger_abort_start();
+    bool host_delivered = __atomic_load_n(&status.delivered[2], __ATOMIC_ACQUIRE) == 1;
+    if (dup2(saved_stderr, STDERR_FILENO) < 0) return 2;
+    close(saved_stderr);
+    pthread_join(reader, NULL);
+    check(admitted == QDP_HOST_LOG_QUEUED && host_delivered, "host byte record reaches the real pipe consumer");
+    check(observed_lines >= 4 && !bad_lines && actual_host.valid && actual_core.valid &&
+          actual_host.started && actual_core.started && largest_line <= actual_bound,
+          "concurrent real-pipe chunks have valid complete markers and fit actual PIPE_BUF");
+    check(actual_host.used == sizeof(host_body) - 1 && !memcmp(actual_host.bytes, host_body, actual_host.used) &&
+          actual_core.used == sizeof(core_body) - 1 && !memcmp(actual_core.bytes, core_body, actual_core.used),
+          "both records over PIPE_BUF reconstruct exactly, including embedded marker and newline bytes");
+    printf("RESULT %d checks, %d failures (PIPE_BUF=%ld bound=%zu lines=%u)\n", checks, failures, pipe_buf, actual_bound, observed_lines);
+    return failures ? 1 : 0;
+}
