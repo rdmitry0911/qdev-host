@@ -72,6 +72,14 @@ VT_HDR += $(VT_DIR)/vtpv_lavc.h
 VT_VA_CFLAGS += -DVTPV_HAVE_LAVC $(shell $(PKG_CONFIG) --cflags libavcodec libavutil 2>/dev/null)
 VT_VA_LIBS += $(VT_LAVC_LIBS)
 endif
+# backend=v4l2 (vtpv_v4l2: a V4L2 stateful hardware decoder, e.g. the arm64 iris VPU) needs only the kernel UAPI
+# header; built in wherever $(CC) finds <linux/videodev2.h>. VT_V4L2=0 forces it off.
+VT_HAVE_V4L2 := $(if $(filter 0,$(VT_V4L2)),,$(shell printf '\043include <linux/videodev2.h>\n' | $(CC) -E -x c - >/dev/null 2>&1 && echo 1))
+ifeq ($(VT_HAVE_V4L2),1)
+VT_SRC += $(VT_DIR)/vtpv_v4l2.c
+VT_HDR += $(VT_DIR)/vtpv_v4l2.h
+VT_VA_CFLAGS += -DVTPV_HAVE_V4L2
+endif
 ifneq ($(VIDEOTOOLBOX),)
 PLUGINS += $(VT_DIR)/apple-videotoolbox.so
 endif

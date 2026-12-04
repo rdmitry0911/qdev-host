@@ -31,7 +31,11 @@ int main(int argc, char **argv)
     char p[1024];
     FILE *f;
     int i, k, w, h, n, hevc, ten;
-    if (argc < 6) { fprintf(stderr, "usage: %s <dir> h264|hevc|hevc10 <w> <h> <n> [mincu16]\n", argv[0]); return 2; }
+    if (argc < 6) { fprintf(stderr, "usage: %s <dir> h264|h264nob|h264nobhigh|hevc|hevc10 <w> <h> <n> [mincu16]\n", argv[0]); return 2; }
+    /* h264nob: the same H.264 without B-frames (x264 then writes pic_order_cnt_type 2: backend=v4l2's admitted
+     * streams, L22 B0/B1); h264nobhigh: that in High profile (CABAC, 8x8 transform) with the JVT scaling matrices
+     * in the SPS (the High SPS prelude of V4L2-ADMIT-01) */
+    const int nob = !strcmp(argv[2], "h264nob"), nobhigh = !strcmp(argv[2], "h264nobhigh");
     int mincu16 = argc > 6 && !strcmp(argv[6], "mincu16");
     ten = !strcmp(argv[2], "hevc10");
     hevc = ten || !strcmp(argv[2], "hevc");
@@ -40,6 +44,8 @@ int main(int argc, char **argv)
     if (make_stream(hevc ? "libx265" : "libx264",
                     hevc ? (mincu16 ? "bframes=3:keyint=8:scenecut=0:min-cu-size=16:log-level=error"
                                     : "bframes=3:keyint=8:scenecut=0:log-level=error")
+                         : nobhigh ? "bframes=0:ref=3:keyint=12:min-keyint=12:scenecut=0:cabac=1:8x8dct=1:cqm=jvt"
+                         : nob ? "bframes=0:ref=3:keyint=12:min-keyint=12:scenecut=0"
                          : "bframes=2:ref=3:keyint=12:min-keyint=12:scenecut=0",
                     ten ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P, w, h, n,
                     ten ? "pl265m10" : hevc ? "pl265" : "pl264", &s) != 0) return 1;

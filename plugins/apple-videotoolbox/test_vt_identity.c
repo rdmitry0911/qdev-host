@@ -13,6 +13,7 @@
  * Usage: test_vt_identity PLUGIN.so [SCRATCH_DIR]
  *   VT_TEST_EXPECT_LAVC=0: the plugin is the no-libavcodec build (VT_LAVC=0); backend=sw must then leave the device
  *   without codecs (default 1: the libavcodec build, backend=sw opens the software stream core).
+ *   VT_TEST_EXPECT_V4L2=0: the plugin is the VT_V4L2=0 build; backend=v4l2 must then leave the device without codecs.
  */
 #define _GNU_SOURCE
 #include "qdp.h"
@@ -251,6 +252,55 @@ int main(int argc, char **argv)
         /* (c) an over-long backend value is refused, not truncated */
         snprintf(args, sizeof(args), "%s,backend=swswswswswswswswsw", swbase);
         check(run_case(ops, dir, args, cfg, &s) < 0, "backend=swswswswswswswswsw (over-long): setup refused");
+    }
+
+    /* VT-V4L2-SELECT-01 (L22 B1, apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md): backend=v4l2 is the V4L2
+     * stateful hardware decoder at v4l2_dev= (default /dev/video0), chosen only explicitly; an unusable node leaves the
+     * device without codecs - never another backend, never software. v4l2_dev= belongs to backend=v4l2 only and is
+     * validated whole (VT-SW-ARGS-01). No decoder is opened for streaming by any of these cases. */
+    {
+        const char *vbase = "render_node=/nonexistent/renderD999,worker=0,vendor-id=0x106b,device-id=0x1a03,irq=auto";
+        const bool v4l2 = !getenv("VT_TEST_EXPECT_V4L2") || strcmp(getenv("VT_TEST_EXPECT_V4L2"), "0") != 0;
+        snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=/dev/nonexistent-l22-video", vbase);
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2 (missing node): setup (rc %d)", s.rc);
+        else {
+            check((v4l2 ? strstr(g_log, "V4L2 decoder unavailable: open /dev/nonexistent-l22-video") != NULL
+                        : strstr(g_log, "backend=v4l2 needs the V4L2 build") != NULL) &&
+                  strstr(g_log, "no backend)") != NULL && !strstr(g_log, "software") && !strstr(g_log, "VA-API") &&
+                  !strstr(g_log, "CUDA") && !strstr(g_log, "NVDEC") && !strstr(g_log, "legacy"),
+                  v4l2 ? "backend=v4l2 with a missing node: no codecs, no other backend tried, no software fallback"
+                       : "backend=v4l2 in the VT_V4L2=0 build: no codecs, no other backend tried");
+            check((cfg[0] | cfg[1] << 8) == 0x106b && (cfg[2] | cfg[3] << 8) == 0x1a03,
+                  "backend=v4l2: the arm64 identity 106b:1a03 is unchanged");
+            end_case(&s);
+        }
+        if (v4l2) {
+            /* a node that is not a decoder (/dev/null: QUERYCAP fails) is refused the same way */
+            snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=/dev/null", vbase);
+            if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2,v4l2_dev=/dev/null: setup (rc %d)", s.rc);
+            else {
+                check(strstr(g_log, "/dev/null: not a multiplanar mem2mem device") != NULL &&
+                      strstr(g_log, "no backend)") != NULL && !strstr(g_log, "software") && !strstr(g_log, "VA-API"),
+                      "backend=v4l2,v4l2_dev=/dev/null: not a decoder, no codecs, no fallback");
+                end_case(&s);
+            }
+        }
+        snprintf(args, sizeof(args), "%s,v4l2_dev=/dev/video0", nogpu);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "v4l2_dev= with backend=vaapi: setup refused (backend=v4l2 only)");
+        snprintf(args, sizeof(args), "%s,backend=sw,v4l2_dev=/dev/video0", vbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "v4l2_dev= with backend=sw: setup refused");
+        snprintf(args, sizeof(args), "%s,backend=v4l2,threads=2", vbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "threads=2 with backend=v4l2: setup refused (sw only)");
+        snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=video0", vbase);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=v4l2,v4l2_dev=video0 (not a /dev/ path): setup refused");
+        snprintf(args, sizeof(args), "%s,backend=v4l2,v4l2_dev=/dev/%0100d", vbase, 0);
+        check(run_case(ops, dir, args, cfg, &s) < 0, "backend=v4l2 with a 105-byte v4l2_dev (over-long): setup refused");
+        snprintf(args, sizeof(args), "%s,backend=v4l2x", vbase);
+        if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2x: setup (rc %d)", s.rc);
+        else {
+            check(!strstr(g_log, "V4L2"), "backend=v4l2x (not v4l2): the V4L2 backend is not selected");
+            end_case(&s);
+        }
     }
 
     /* bad args refuse setup */

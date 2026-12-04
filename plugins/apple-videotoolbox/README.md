@@ -94,6 +94,27 @@ the ISR reads and arg refusals; it needs no GPU. INTx assert/deassert itself is 
 `make uniq-vgpu-intx-test`. A video INTx raise end to end (through the virtqueues) is not covered yet: the E1-4 runtime
 check.
 
+## backend=v4l2: a V4L2 stateful hardware decoder (arm64 iris VPU, L22 B1, 2026-12-04)
+
+`backend=v4l2[,v4l2_dev=/dev/videoN]` (default `/dev/video0`) decodes on a V4L2 stateful mem2mem decoder
+(`vtpv_v4l2.c`), e.g. the Qualcomm iris VPU of the arm64 laptop. It is H.264 only and NV12 only, and it is never a
+fallback: an unusable node leaves the device without codecs. `v4l2_dev=` is accepted with `backend=v4l2` only.
+
+**Admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
+stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
+`evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md`). So only streams whose every SPS has
+`pic_order_cnt_type == 2` are admitted (output order = decoding order, H.264 8.2.1.3), in 4:2:0, 8-bit, progressive.
+Any other stream is refused at open with `VTPV_ERR_UNSUPPORTED`, and the guest decodes it itself. An in-band SPS that
+the admission refuses fails its unit.
+
+Built wherever `<linux/videodev2.h>` exists; `VT_V4L2=0` leaves it out. Tests:
+
+- `test-v4l2-admit`: SPS admission against spec-syntax fixtures, no device.
+- `test-vt-identity`: selection and refusals.
+- `test-v4l2-payload DEV DIR... DIR:refuse`, live: MD5 against the x86 software oracle per decode index, through the
+  vtable and the device's direct landing; also in-band parameter sets and two interleaved sessions. Payloads come from
+  `gva-payload ... h264nob|h264nobhigh`.
+
 ## Build & test
 
 Host dependency: `libva-dev` (VA-API headers; the runtime `libva2` +

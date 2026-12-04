@@ -7,11 +7,13 @@
   "env": {"PVG_MAPPER_BRIDGE_SHM": "/pvg-mapper-bridge"},
   "args": [
     {"name": "backend", "label": "Decoder", "type": "choice", "default": "auto",
-     "choices": [["auto", "CUDA/NVDEC first, then VA-API"], ["nvdec", "NVDEC (NVIDIA)"], ["vaapi", "VA-API (AMD, Intel)"]]},
+     "choices": [["auto", "CUDA/NVDEC first, then VA-API"], ["nvdec", "NVDEC (NVIDIA)"], ["vaapi", "VA-API (AMD, Intel)"], ["v4l2", "V4L2 hardware decoder (arm64, e.g. Qualcomm iris): H.264 without B-frames"]]},
     {"name": "render_node", "label": "Render node", "type": "render", "default": "/dev/dri/renderD128",
      "hint": "VA-API: the DRM render node of the GPU that decodes"},
     {"name": "gpu", "label": "CUDA device", "type": "string", "default": "",
      "hint": "NVDEC: the CUDA ordinal of the GPU; empty - device 0"},
+    {"name": "v4l2_dev", "label": "V4L2 decoder node", "type": "string", "default": "",
+     "hint": "V4L2 only: the stateful decoder's device node; empty - /dev/video0"},
     {"name": "hevc10", "label": "HEVC Main 10 in hardware", "type": "bool", "default": false,
      "hint": "only where Main 10 playback reaches 24 fps; off - Main 10 is decoded in software"}
   ]

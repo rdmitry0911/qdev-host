@@ -65,6 +65,15 @@
 #else
 #define VT_LAVC_CLOSE(d) do { (void)(d); } while (0)
 #endif
+#ifdef VTPV_HAVE_V4L2
+#include "vtpv_v4l2.h"     /* V4L2 stateful hardware decoder (arm64 iris VPU), L22 B1 */
+#define VT_V4L2_CLOSE(d) do { if ((d)->v4l2) { vtpv_v4l2_close((d)->v4l2); (d)->v4l2 = NULL; } } while (0)
+#else
+#define VT_V4L2_CLOSE(d) do { (void)(d); } while (0)
+#endif
+#if defined(VTPV_HAVE_LAVC) || defined(VTPV_HAVE_V4L2)
+#define VT_HAVE_DIRECT 1   /* a stream backend that exposes its picture's planes (direct landing) */
+#endif
 #include "../uniq-vgpu/pvg_mapper_bridge.h" /* increment 2: resolve mapping_id -> gpa-ranges */
 #include "../uniq-vgpu/pvg-intx.h"        /* irq= intx|auto: the level INTx line shared with uniq-vgpu */
 
@@ -166,6 +175,11 @@ typedef struct vt_dev {
     vtpv_lavc               *lavc;     /* preferred: DPB-correct stream decode    */
 #else
     void                    *lavc;
+#endif
+#ifdef VTPV_HAVE_V4L2
+    vtpv_v4l2               *v4l2;     /* backend=v4l2: V4L2 stateful decoder     */
+#else
+    void                    *v4l2;
 #endif
     const vtpv_decoder_backend *be;
     aw_engine               *engine;   /* contract-B wire session engine          */
@@ -572,14 +586,14 @@ static int vt_resolve_buffer(void *ctx, const uint8_t uuid[16], uint64_t mapping
                 if (r.plane_count >= 2) {
                     land->geom.uv_w = (uint32_t)r.planes[1].width; land->geom.uv_h = (uint32_t)r.planes[1].height;
                 }
-#ifdef VTPV_HAVE_LAVC
+#ifdef VT_HAVE_DIRECT
                 /* The stream core exposes its picture's planes: land them straight into
                  * the guest pages in vt_copy_frame (one copy of the visible rows, no 12 MB
                  * shadow, gather or write-back per 4K frame). Bytes outside the rows keep
                  * the guest's content, as the shadow round trip leaves them. Every page is
                  * resolved here (drop if one is unmapped) and again before the first byte
                  * moves (all-or-nothing). */
-                land->direct = d->lavc != NULL;
+                land->direct = d->lavc != NULL || d->v4l2 != NULL;   /* backend=v4l2: its mmapped picture */
 #endif
                 if (land->direct) {
                     land->y_off = y_off; land->y_stride = y_stride;
@@ -652,7 +666,30 @@ static int vt_resolve_buffer(void *ctx, const uint8_t uuid[16], uint64_t mapping
     out->width = w;         out->height = h;
     return 0;
 }
+#ifdef VT_HAVE_DIRECT
+/* The planes of a stream backend's current picture (the libavcodec core or the V4L2 decoder): 0 or -1. */
+typedef struct vt_planes { uint32_t width, height, pixfmt; const uint8_t *plane[2]; size_t stride[2]; } vt_planes;
+static int vt_get_planes(vt_dev *d, uint32_t surface_id, vt_planes *o)
+{
+#ifdef VTPV_HAVE_V4L2
+    if (d->v4l2) {
+        vtpv_v4l2_frame fr;
+        if (vtpv_v4l2_get_frame(d->v4l2, surface_id, &fr) != VTPV_OK) return -1;
+        *o = (vt_planes){ fr.width, fr.height, fr.pixfmt, { fr.plane[0], fr.plane[1] }, { fr.stride[0], fr.stride[1] } };
+        return 0;
+    }
+#endif
 #ifdef VTPV_HAVE_LAVC
+    if (d->lavc) {
+        vtpv_lavc_frame fr;
+        if (vtpv_lavc_get_frame(d->lavc, surface_id, &fr) != VTPV_OK) return -1;
+        *o = (vt_planes){ fr.width, fr.height, fr.pixfmt, { fr.plane[0], fr.plane[1] }, { fr.stride[0], fr.stride[1] } };
+        return 0;
+    }
+#endif
+    (void)d; (void)surface_id; (void)o;
+    return -1;
+}
 /* Direct landing of the stream core's picture into scattered guest pages: the same
  * rows and checks as read_luma/read_chroma into the shadow + vt_scatter_write (luma
  * width bytes x height rows at y_off/y_stride, CbCr width rounded to even x
@@ -660,11 +697,10 @@ static int vt_resolve_buffer(void *ctx, const uint8_t uuid[16], uint64_t mapping
  * both planes' ranges checked before the first byte moves. */
 static int vt_land_direct(vt_dev *d, const vtpv_decoded_frame *f, vt_landing *l)
 {
-    vtpv_lavc_frame fr;
+    vt_planes fr;
     vt_land_rows lr;
     uint32_t w = f->width, h = f->height;
-    if (!d->lavc || vtpv_lavc_get_frame(d->lavc, f->surface_id, &fr) != VTPV_OK ||
-        w > fr.width || h > fr.height || !w || !h)
+    if (vt_get_planes(d, f->surface_id, &fr) != 0 || w > fr.width || h > fr.height || !w || !h)
         return -1;
     /* D-GVA-P010: NV12 lands in a '420v'/'420f' surface a byte a sample, P010 in an
      * 'x420'/'xf20' one two bytes a sample (the pool Dpba asked for); any other pair
@@ -701,7 +737,7 @@ static int vt_copy_frame(void *ctx, const vtpv_decoded_frame *f, const aw_out_bu
 {
     vt_dev *d = ctx;
     int rc;
-#ifdef VTPV_HAVE_LAVC
+#ifdef VT_HAVE_DIRECT
     if (b->landing && ((const vt_landing *)b->landing)->direct)
         return vt_land_direct(d, f, b->landing);
 #endif
@@ -746,6 +782,18 @@ static int vt_copy_frame(void *ctx, const vtpv_decoded_frame *f, const aw_out_bu
         if (b->height && lh > b->height) lh = b->height;
         cw = lw; ch = lh;
     }
+#ifdef VTPV_HAVE_V4L2
+    if (d->v4l2) {
+        /* the bring-up / contiguous surfaces: the visible rows of the mmapped picture, as read_luma/read_chroma */
+        vt_planes fr;
+        rc = vt_get_planes(d, f->surface_id, &fr);
+        if (rc == 0 && (lw > fr.width || lh > fr.height || cw > fr.width || ch > fr.height)) rc = -1;
+        for (uint32_t y = 0; rc == 0 && y < lh; y++)
+            memcpy(b->y + y * b->y_stride, fr.plane[0] + y * fr.stride[0], lw);
+        for (uint32_t y = 0; rc == 0 && b->uv && y < (ch + 1) / 2; y++)
+            memcpy(b->uv + y * b->uv_stride, fr.plane[1] + y * fr.stride[1], (cw + 1) & ~1u);
+    } else
+#endif
 #ifdef VTPV_HAVE_LAVC
     if (d->lavc) {
         rc = vtpv_lavc_read_luma(d->lavc, f->surface_id, b->y, b->y_stride, lw, lh);
@@ -1158,7 +1206,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     {
         char want[16] = "auto";
         const char *gpu = NULL, *q;
-        int try_nvdec, try_vaapi, legacy, sw;
+        int try_nvdec, try_vaapi, legacy, sw, v4l2;
         /* VT-SW-ARGS-01: the backend key alone selects (a whole `backend=` token; "backend=sw" inside another
          * argument's value has no authority), and a value that does not fit is refused, never truncated */
         if (vt_arg(args, "backend", want, sizeof want) < 0) {
@@ -1169,9 +1217,39 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         }
         if (args && (q = strstr(args, "gpu=")))     gpu = q + 4;
         sw        = !strcmp(want, "sw");
+        v4l2      = !strcmp(want, "v4l2");
         legacy    = strstr(want, "-intra") != NULL;
-        try_nvdec = !sw && strncmp(want, "vaapi", 5) != 0; /* auto or nvdec */
-        try_vaapi = !sw && strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
+        try_nvdec = !sw && !v4l2 && strncmp(want, "vaapi", 5) != 0; /* auto or nvdec */
+        try_vaapi = !sw && !v4l2 && strncmp(want, "nvdec", 5) != 0; /* auto or vaapi */
+        {
+            /* VT-V4L2-SELECT-01 (L22 B1, apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md): backend=v4l2 is a
+             * V4L2 stateful hardware decoder (v4l2_dev=, default /dev/video0), chosen only explicitly; it never falls
+             * back to another backend or to software, and admits only non-reordering H.264 (vtpv_v4l2.h). v4l2_dev=
+             * belongs to backend=v4l2 only and is validated whole (VT-SW-ARGS-01). */
+            char vdev[96] = "/dev/video0";
+            int vr = vt_arg(args, "v4l2_dev", vdev, sizeof vdev);
+            if (vr < 0 || (vr > 0 && (!v4l2 || strncmp(vdev, "/dev/", 5) != 0))) {
+                vt_log(d, 1, "bad v4l2_dev= in the plugin args (backend=v4l2 only, a /dev/ path under 96 bytes)");
+                pthread_mutex_destroy(&d->m);
+                free(d);
+                return -EINVAL;
+            }
+            if (v4l2) {
+#ifdef VTPV_HAVE_V4L2
+                rc = vtpv_v4l2_open(vdev, &d->v4l2, err, sizeof(err));
+                if (rc != 0) {
+                    vt_log(d, 1, "V4L2 decoder unavailable: %s; the device will advertise no codecs", err);
+                    d->v4l2 = NULL;
+                } else {
+                    d->be = vtpv_v4l2_backend();
+                    vt_log(d, 2, "V4L2 stateful decoder %s (backend=v4l2): H.264 only, non-reordering streams only "
+                                 "(pic_order_cnt_type 2)", vdev);
+                }
+#else
+                vt_log(d, 1, "backend=v4l2 needs the V4L2 build (VT_V4L2=1): the device will advertise no codecs");
+#endif
+            }
+        }
         {
             /* threads= is a software-core setting: refused with any other backend, and unless the whole
              * value is 1-2 decimal digits within 0..VT_SW_THREADS_MAX (VT-SW-ARGS-01), rather than ignored */
@@ -1207,7 +1285,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
 #endif
         }
 #ifdef VTPV_HAVE_LAVC
-        if (!legacy && !sw) {
+        if (!legacy && !sw && !v4l2) {
             if (try_nvdec) {
                 char ord[16] = "0";
                 if (gpu) { size_t n = strcspn(gpu, ", "); if (n >= sizeof ord) n = sizeof ord - 1; memcpy(ord, gpu, n); ord[n] = 0; }
@@ -1219,7 +1297,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                 if (rc != 0) { vt_log(d, 1, "stream core: VA-API unavailable on %s: %s", node, err); d->lavc = NULL; }
             }
         }
-        if (!legacy) {
+        if (!legacy && !v4l2) {
             if (d->lavc) {
                 /* `hevc10=0|1` (D-GVA-P010): HEVC Main 10 into 'x420'/'xf20' pools where the
                  * device decodes it. Default VT_HEVC10_DEFAULT; 0 refuses Main 10 at dsta
@@ -1232,7 +1310,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
             }
         }
 #else
-        if (!legacy)
+        if (!legacy && !v4l2)
             vt_log(d, 1, "built without libavcodec: using the legacy intra-only backends");
 #endif
         if (!d->be && try_nvdec) {
@@ -1260,7 +1338,8 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         aw_session_cfg cfg;
         memset(&cfg, 0, sizeof cfg);
         cfg.be = d->be;
-        cfg.be_ctx = d->lavc ? (void *)d->lavc
+        cfg.be_ctx = d->v4l2 ? (void *)d->v4l2
+                   : d->lavc ? (void *)d->lavc
                    : d->nvdec ? vtpv_nvdec_ctx(d->nvdec)
                    : (d->va ? vtpv_vaapi_ctx(d->va) : NULL);
         cfg.emit = vt_emit; cfg.emit_ctx = d;
@@ -1304,6 +1383,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     }
     if (!d->engine) {
         VT_LAVC_CLOSE(d);
+        VT_V4L2_CLOSE(d);
         if (d->nvdec) vtpv_nvdec_close(d->nvdec);
         if (d->va) vtpv_vaapi_close(d->va);
         free(d);
@@ -1369,7 +1449,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     vt_log(d, 2, "apple-videotoolbox %04x:%04x up (%u virtqueues, irq=%s, %s)",
            d->pci_vendor, d->pci_device, VT_QUEUES,
            d->irq_mode == PVG_IRQ_MODE_INTX ? "intx" : d->irq_mode == PVG_IRQ_MODE_AUTO ? "auto" : "msix",
-           d->lavc ? vt_lavc_name(d) : d->nvdec ? "NVDEC intra decode"
+           d->v4l2 ? "stream decode (V4L2 stateful hardware decoder)" : d->lavc ? vt_lavc_name(d) : d->nvdec ? "NVDEC intra decode"
                     : d->va ? "VA-API intra decode" : d->be ? "stub decode" : "no backend");
     return 0;
 
@@ -1377,6 +1457,7 @@ fail:
     aw_engine_destroy(d->engine);   /* the worker never started on this path */
     if (d->worker_on) { vt_worker_destroy(&d->worker); pthread_rwlock_destroy(&d->mem); }
     VT_LAVC_CLOSE(d);
+    VT_V4L2_CLOSE(d);
     if (d->nvdec) vtpv_nvdec_close(d->nvdec);
     if (d->va) vtpv_vaapi_close(d->va);
     free(d);
@@ -1400,6 +1481,7 @@ static void vt_teardown(void *priv)
     aw_engine_destroy(d->engine);
     if (d->worker_on) { vt_worker_destroy(&d->worker); pthread_rwlock_destroy(&d->mem); }
     VT_LAVC_CLOSE(d);
+    VT_V4L2_CLOSE(d);
     if (d->nvdec) vtpv_nvdec_close(d->nvdec);
     if (d->va) vtpv_vaapi_close(d->va);
     pthread_mutex_destroy(&d->m);

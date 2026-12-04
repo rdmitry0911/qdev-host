@@ -30,6 +30,14 @@ PLUGIN_LAVC_SRC := vtpv_lavc.c
 PLUGIN_LAVC_CFLAGS := -DVTPV_HAVE_LAVC $(LAVC_CFLAGS)
 endif
 
+# backend=v4l2 (L22 B1): a V4L2 stateful hardware decoder, only the kernel UAPI header (no library). Built wherever
+# <linux/videodev2.h> exists; VT_V4L2=0 leaves it out (backend=v4l2 then advertises no codecs).
+HAVE_V4L2 := $(if $(filter 0,$(VT_V4L2)),,$(shell printf '\043include <linux/videodev2.h>\n' | $(CC) -E -x c - >/dev/null 2>&1 && echo 1))
+ifeq ($(HAVE_V4L2),1)
+PLUGIN_V4L2_SRC := vtpv_v4l2.c
+PLUGIN_V4L2_CFLAGS := -DVTPV_HAVE_V4L2
+endif
+
 .PHONY: all test plugin clean
 all: test
 
@@ -168,9 +176,9 @@ $(BUILD)/test-lavc-hevc10: vtpv_lavc.c vtpv_lavc.h test_lavc_hevc10.c test_lavc_
 $(BUILD)/gva-payload: gva_payload.c test_lavc_util.c test_lavc_util.h | $(BUILD)
 	$(CC) $(CFLAGS) $(LAVC_CFLAGS) -o $@ gva_payload.c test_lavc_util.c $(LAVC_LIBS) $(FMT_LIBS)
 
-$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_worker.h | $(BUILD)
-	$(CC) $(CFLAGS) -Wno-unused-parameter -fPIC -shared $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) \
-	    -o $@ apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c $(PLUGIN_LAVC_SRC) $(VA_LIBS) $(if $(PLUGIN_LAVC_SRC),$(LAVC_LIBS)) -ldl
+$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(PLUGIN_V4L2_SRC) vtpv_v4l2.h $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_worker.h | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-unused-parameter -fPIC -shared $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) $(PLUGIN_V4L2_CFLAGS) \
+	    -o $@ apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c $(PLUGIN_LAVC_SRC) $(PLUGIN_V4L2_SRC) $(VA_LIBS) $(if $(PLUGIN_LAVC_SRC),$(LAVC_LIBS)) -ldl
 
 # PCI identity + interrupt modes as a vfio-user client sees them (the real .so on a real libvfio-user context; no
 # VM, no GPU: render_node points nowhere).  Needs the top-level vendored libvfio-user (make vfu).
@@ -181,11 +189,28 @@ $(BUILD)/test-vt-identity: test_vt_identity.c ../uniq-vgpu/vfu_mini_client.h $(B
 
 # The supported no-libavcodec configuration (VT_LAVC=0, no VTPV_HAVE_LAVC): it must build, and the same identity test
 # on it requires backend=sw to leave the device without codecs (QMAC ruling 20261202T121730Z, VT-SW-ARGS-01).
+# The VT_V4L2=0 build (no V4L2 backend): it must build, and backend=v4l2 leaves the device without codecs.
+.PHONY: test-vt-identity-nov4l2
+test-vt-identity-nov4l2: $(BUILD)/test-vt-identity
+	@$(MAKE) --no-print-directory VT_V4L2=0 BUILD=$(BUILD)/nov4l2 $(BUILD)/nov4l2/apple-videotoolbox.so
+	@echo "== no-V4L2 build (VT_V4L2=0): builds; backend=v4l2 leaves no codecs =="; \
+	 VT_TEST_EXPECT_V4L2=0 $(BUILD)/test-vt-identity $(BUILD)/nov4l2/apple-videotoolbox.so
+
+# backend=v4l2 (L22 B1): V4L2-ADMIT-01 SPS admission, no device
+$(BUILD)/test-v4l2-admit: vtpv_v4l2.c vtpv_v4l2.h test_v4l2_admit.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ vtpv_v4l2.c test_v4l2_admit.c
+# backend=v4l2 on recorded payloads against a live V4L2 decoder (VT-V4L2-DECODE/ADMIT/INBAND/SESSIONS-01); no
+# libavcodec, so it runs on the target host. 77 without a decoder node.
+#   ./build/test-v4l2-payload /dev/video0 <h264nob dir> <h264nob1080 dir> <h264nobhigh dir> <h264 dir>:refuse
+$(BUILD)/test-v4l2-payload: vtpv_v4l2.c vtpv_v4l2.h vt_scatter.c vt_scatter.h vt_land.c vt_land.h test_v4l2_payload.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ vtpv_v4l2.c vt_scatter.c vt_land.c test_v4l2_payload.c
+
 .PHONY: test-vt-identity-nolavc
 test-vt-identity-nolavc: $(BUILD)/test-vt-identity
 	@$(MAKE) --no-print-directory VT_LAVC=0 BUILD=$(BUILD)/nolavc $(BUILD)/nolavc/apple-videotoolbox.so
 	@echo "== no-libavcodec build (VT_LAVC=0): builds; backend=sw leaves no codecs =="; \
-	 VT_TEST_EXPECT_LAVC=0 $(BUILD)/test-vt-identity $(BUILD)/nolavc/apple-videotoolbox.so
+	 VT_TEST_EXPECT_LAVC=0 VT_TEST_EXPECT_V4L2=$(if $(filter 1,$(HAVE_V4L2)),1,0) \
+	 $(BUILD)/test-vt-identity $(BUILD)/nolavc/apple-videotoolbox.so
 
 $(BUILD)/test-plugin: test_plugin.c $(BUILD)/apple-videotoolbox.so | $(BUILD)
 	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_plugin.c -ldl
@@ -202,6 +227,12 @@ test: $(BUILD)/test-proto $(BUILD)/test-virtq $(BUILD)/test-aw-wire $(BUILD)/tes
 	@echo "== scattered-page landing =="; $(BUILD)/test-vt-scatter
 	@echo "== landing bounds (GVA-LAND-BOUNDS) =="; $(BUILD)/test-vt-land
 	@echo "== IOSurface-mapper bridge (uniq-vgpu writer / VT reader) =="; $(BUILD)/test-pvg-mapper-bridge
+ifeq ($(HAVE_V4L2),1)
+	@$(MAKE) --no-print-directory $(BUILD)/test-v4l2-admit
+	@echo "== backend=v4l2 admission: H.264 SPS pic_order_cnt_type 2 only (V4L2-ADMIT-01) =="; $(BUILD)/test-v4l2-admit
+else
+	@echo "(no <linux/videodev2.h> or VT_V4L2=0: backend=v4l2 not built)"
+endif
 	@echo "== protocol handler =="; $(BUILD)/test-proto
 	@echo "== virtio virtqueue =="; $(BUILD)/test-virtq
 	@$(MAKE) --no-print-directory $(BUILD)/test-nvdec
@@ -227,8 +258,10 @@ ifeq ($(HAVE_VA),1)
 	@echo "== plugin ABI smoke =="; $(BUILD)/test-plugin $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory $(BUILD)/test-vt-identity
 	@echo "== PCI identity + irq modes (106b:1a03 for arm64, INTx) =="; \
-	 VT_TEST_EXPECT_LAVC=$(if $(filter 1,$(HAVE_LAVC)),1,0) $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
+	 VT_TEST_EXPECT_LAVC=$(if $(filter 1,$(HAVE_LAVC)),1,0) VT_TEST_EXPECT_V4L2=$(if $(filter 1,$(HAVE_V4L2)),1,0) \
+	 $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory test-vt-identity-nolavc
+	@$(MAKE) --no-print-directory test-vt-identity-nov4l2
 ifeq ($(HAVE_LAVC),1)
 	@$(MAKE) --no-print-directory $(BUILD)/test-lavc $(BUILD)/test-aw-replay-lavc $(BUILD)/test-lavc-land \
 	   $(BUILD)/test-lavc-payload $(BUILD)/gva-payload $(BUILD)/test-vt-land-lavc $(BUILD)/test-lavc-hevc10
@@ -260,6 +293,16 @@ ifeq ($(HAVE_LAVC),1)
 	 $(BUILD)/test-lavc-payload cuda 0 $(BUILD)/pl-h264 $(BUILD)/pl-hevc $(BUILD)/pl-hevc10 $(BUILD)/pl-hevc10-4k; rc=$$?; \
 	 if [ $$rc = 77 ]; then echo "(cuda payload test skipped: no NVIDIA GPU, or not the bundled libavcodec)"; \
 	 elif [ $$rc != 0 ]; then exit $$rc; fi
+ifeq ($(HAVE_V4L2),1)
+	@$(MAKE) --no-print-directory $(BUILD)/test-v4l2-payload
+	@echo "== backend=v4l2 on recorded payloads (live V4L2 decoder; admission only without one) =="; \
+	 mkdir -p $(BUILD)/pl-h264nob $(BUILD)/pl-h264nobhigh; \
+	 $(BUILD)/gva-payload $(BUILD)/pl-h264nob h264nob 640 360 30 >/dev/null 2>&1 && \
+	 $(BUILD)/gva-payload $(BUILD)/pl-h264nobhigh h264nobhigh 640 360 30 >/dev/null 2>&1 || { echo "(v4l2 payload test skipped: no encoder)"; exit 0; }; \
+	 $(BUILD)/test-v4l2-payload $${VT_V4L2_DEV:-/dev/video0} $(BUILD)/pl-h264nob $(BUILD)/pl-h264nobhigh $(BUILD)/pl-h264:refuse; rc=$$?; \
+	 if [ $$rc = 77 ]; then echo "(v4l2 decode skipped: no V4L2 decoder node; admission checks passed)"; \
+	 elif [ $$rc != 0 ]; then exit $$rc; fi
+endif
 	@echo "== Apple-wire engine + stream core, multi-frame IPB/HEVC through dfrm/Dbuf/Demt =="; \
 	 $(BUILD)/test-aw-replay-lavc; rc=$$?; \
 	 if [ $$rc = 77 ]; then echo "(engine+lavc test skipped: no usable render node)"; \
