@@ -32,10 +32,11 @@ typedef struct HostRecord {
 
 typedef struct HostLogger {
     pthread_mutex_t lock;
-    int wake_fd, sink_fd;
+    int wake_fd, drain_fd, sink_fd;
     size_t max_records, max_bytes, count, head, tail, bytes, byte_head, byte_tail;
     size_t frame_bound;
     uint64_t sequence;
+    uint64_t completed_sequence, drain_target;
     HostRecord *records;
     unsigned char *arena;
     qdp_host_async_sink_write_v1 sink_write;
@@ -46,7 +47,7 @@ typedef struct HostLogger {
 static HostRecord bootstrap_records[QDP_HOST_BOOTSTRAP_RECORDS];
 static unsigned char bootstrap_arena[QDP_HOST_ASYNC_MAX_BYTES];
 static HostLogger bootstrap_logger = {
-    .lock = PTHREAD_MUTEX_INITIALIZER, .wake_fd = -1,
+    .lock = PTHREAD_MUTEX_INITIALIZER, .wake_fd = -1, .drain_fd = -1,
     .max_records = QDP_HOST_BOOTSTRAP_RECORDS, .max_bytes = QDP_HOST_ASYNC_MAX_BYTES,
     .records = bootstrap_records, .arena = bootstrap_arena,
 };
@@ -127,6 +128,12 @@ static void *consumer_main(void *opaque)
                                    result.dropped, __ATOMIC_RELAXED);
                 count_inc(&record.status->sink_dropped[record.level]);
             } else count_inc(&record.status->delivered[record.level]);
+            __atomic_store_n(&logger->completed_sequence, record.sequence, __ATOMIC_RELEASE);
+            uint64_t target = __atomic_load_n(&logger->drain_target, __ATOMIC_ACQUIRE);
+            if (target && record.sequence >= target && logger->drain_fd >= 0) {
+                uint64_t one = 1;
+                (void)write(logger->drain_fd, &one, sizeof(one));
+            }
             continue;
         }
         if (poll(&wake, 1, 250) > 0) {
@@ -154,7 +161,7 @@ int qdp_host_async_activate_v1(void *opaque, int sink_fd,
     struct stat st;
     pthread_t thread;
     size_t bound = QDP_LOG_FRAME_MAX;
-    int fd, error;
+    int fd, drain_fd, error;
     if (logger != &bootstrap_logger || !sink_write || sink_fd < 0 ||
         !__atomic_load_n(&bootstrap_claimed, __ATOMIC_ACQUIRE)) return -EINVAL;
     if (fstat(sink_fd, &st) < 0) return -errno;
@@ -166,15 +173,20 @@ int qdp_host_async_activate_v1(void *opaque, int sink_fd,
     if (__atomic_exchange_n(&bootstrap_activated, 1, __ATOMIC_ACQ_REL)) return -EALREADY;
     fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (fd < 0) { error = errno; goto fail_claim; }
+    drain_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (drain_fd < 0) { error = errno; close(fd); goto fail_claim; }
     logger->sink_fd = sink_fd;
     logger->sink_write = sink_write;
     logger->sink_cookie = sink_cookie;
     logger->frame_bound = bound;
+    logger->drain_fd = drain_fd;
     __atomic_store_n(&logger->wake_fd, fd, __ATOMIC_RELEASE);
     error = pthread_create(&thread, NULL, consumer_main, logger);
     if (error) {
         __atomic_store_n(&logger->wake_fd, -1, __ATOMIC_RELEASE);
         close(fd);
+        close(drain_fd);
+        logger->drain_fd = -1;
         goto fail_claim;
     }
     pthread_detach(thread);
@@ -183,6 +195,24 @@ int qdp_host_async_activate_v1(void *opaque, int sink_fd,
 fail_claim:
     __atomic_store_n(&bootstrap_activated, 0, __ATOMIC_RELEASE);
     return -error;
+}
+
+int qdp_host_async_drain_v1(void *opaque, unsigned timeout_ms)
+{
+    HostLogger *logger = opaque;
+    struct pollfd completion;
+    uint64_t target;
+    int result;
+    if (!logger || logger->drain_fd < 0) return -EINVAL;
+    if (timeout_ms > 200) timeout_ms = 200;
+    target = __atomic_load_n(&logger->sequence, __ATOMIC_ACQUIRE);
+    if (!target) return 0;
+    __atomic_store_n(&logger->drain_target, target, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&logger->completed_sequence, __ATOMIC_ACQUIRE) >= target) return 0;
+    completion = (struct pollfd){ .fd = logger->drain_fd, .events = POLLIN };
+    result = poll(&completion, 1, (int)timeout_ms); /* exactly one bounded wait */
+    if (__atomic_load_n(&logger->completed_sequence, __ATOMIC_ACQUIRE) >= target) return 0;
+    return result < 0 ? -errno : -ETIMEDOUT;
 }
 
 typedef struct PreworkerSink {
@@ -303,6 +333,7 @@ int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
     logger = calloc(1, sizeof(*logger));
     if (!logger) return -ENOMEM;
     logger->wake_fd = -1;
+    logger->drain_fd = -1;
     logger->records = calloc(config->max_records, sizeof(*logger->records));
     logger->arena = malloc(config->max_bytes);
     if (!logger->records || !logger->arena) { error = ENOMEM; goto fail_memory; }
@@ -310,6 +341,8 @@ int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
     if (error) goto fail_memory;
     logger->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (logger->wake_fd < 0) { error = errno; goto fail_mutex; }
+    logger->drain_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (logger->drain_fd < 0) { error = errno; goto fail_fd; }
     logger->sink_fd = config->sink_fd;
     logger->max_records = config->max_records;
     logger->max_bytes = config->max_bytes;
@@ -318,14 +351,16 @@ int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
     logger->frame_bound = QDP_LOG_FRAME_MAX;
     if (!fstat(config->sink_fd, &st) && S_ISFIFO(st.st_mode)) {
         long pipe_bound = fpathconf(config->sink_fd, _PC_PIPE_BUF);
-        if (pipe_bound < 128) { error = EINVAL; goto fail_fd; }
+        if (pipe_bound < 128) { error = EINVAL; goto fail_drain_fd; }
         if ((size_t)pipe_bound < logger->frame_bound) logger->frame_bound = (size_t)pipe_bound;
     }
     error = pthread_create(&thread, NULL, consumer_main, logger);
-    if (error) goto fail_fd;
+    if (error) goto fail_drain_fd;
     pthread_detach(thread);
     *out = logger;
     return 0;
+fail_drain_fd:
+    close(logger->drain_fd);
 fail_fd:
     close(logger->wake_fd);
 fail_mutex:
@@ -401,7 +436,7 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
     }
     HostRecord *slot = &logger->records[logger->tail];
     *slot = (HostRecord){ .status = status, .offset = logger->byte_tail, .length = stored,
-                          .sequence = ++logger->sequence, .level = level };
+                          .sequence = __atomic_add_fetch(&logger->sequence, 1, __ATOMIC_RELAXED), .level = level };
     arena_copy_in(logger, record->body, kept);
     arena_copy_in(logger, marker, marker_len);
     logger->tail = (logger->tail + 1) % logger->max_records;

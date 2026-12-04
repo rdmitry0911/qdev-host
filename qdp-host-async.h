@@ -105,6 +105,9 @@ int qdp_host_async_activate_v1(void *logger, int sink_fd,
 /* Before worker activation, make one deadline-bounded best-effort attempt per
  * framed pipe/socket chunk; unqualified sink types are skipped and counted. */
 int qdp_host_async_preworker_flush_v1(void *logger, int sink_fd) W6_OPTIONAL_SYMBOL;
+/* One final wait for the captured accepted-record frontier, bounded to 200 ms.
+ * Production calls this at most once per logger before its exit frontier. */
+int qdp_host_async_drain_v1(void *logger, unsigned timeout_ms) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_submit_v1(void *logger,
                              const qdp_host_async_record_v1 *record) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_logf_v1(void *logger, int level, const char *fmt, ...)
