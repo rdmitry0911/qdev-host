@@ -115,6 +115,8 @@ typedef struct Stub {
     bool async_live;
     pthread_t watch_thread;
     bool watch_live;
+    pthread_t irq_a_thread, irq_b_thread;
+    bool irq_a_live, irq_b_live;
 } Stub;
 
 static void *stub_worker(void *arg)
@@ -529,6 +531,8 @@ static void stub_teardown(void *priv)
     Stub *s = priv;
 
     CNT(teardown);
+    if (s && s->irq_a_live) { pthread_join(s->irq_a_thread, NULL); s->irq_a_live = false; }
+    if (s && s->irq_b_live) { pthread_join(s->irq_b_thread, NULL); s->irq_b_live = false; }
     if (getenv("UVG_TEST_HOSTSERVICE_TEARDOWN")) test_exercise_host_services();
     if (s && !s->exported) {
         pthread_mutex_lock(&s->lock);
@@ -718,12 +722,45 @@ static void *test_watch_service_close(void *arg)
     return NULL;
 }
 
+static void *test_async_irq_a(void *arg)
+{
+    Stub *s = arg;
+    int r = s->svc->host_ops->irq_trigger(s->svc->host_ops->host, 0);
+    if (shm) {
+        __atomic_store_n(&shm->irq_a_result, r, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&shm->irq_a_done, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+static void *test_async_irq_b(void *arg)
+{
+    Stub *s = arg;
+    int r = s->svc->host_ops->irq_trigger(s->svc->host_ops->host, 0);
+    if (shm) {
+        __atomic_store_n(&shm->irq_b_result, r, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&shm->irq_b_done, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
 static int stub_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
 {
     Stub *s = priv;
     char text[256];
 
     CNT(control);
+    if (!strcmp(line, "test-start-irq-a")) {
+        if (s->irq_a_live || pthread_create(&s->irq_a_thread, NULL, test_async_irq_a, s) != 0) return -EBUSY;
+        s->irq_a_live = true;
+        reply->fn(reply->host, 0, "irq a started");
+        return 0;
+    }
+    if (!strcmp(line, "test-start-irq-b")) {
+        if (s->irq_b_live || pthread_create(&s->irq_b_thread, NULL, test_async_irq_b, s) != 0) return -EBUSY;
+        s->irq_b_live = true;
+        reply->fn(reply->host, 0, "irq b started");
+        return 0;
+    }
     if (!strcmp(line, "test-frame-async")) {
         if (s->async_live || pthread_create(&s->async_thread, NULL, test_async_frame, s) != 0) return -EBUSY;
         s->async_live = true;

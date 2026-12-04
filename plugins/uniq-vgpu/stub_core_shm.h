@@ -32,6 +32,8 @@ typedef struct stub_shm {
     uint32_t  next;
     uint32_t  pad;
     stub_slot slot[STUB_MAX_SLOTS];
+    uint32_t  irq_a_done, irq_b_done;
+    int32_t   irq_a_result, irq_b_result;
 } stub_shm;
 
 #endif

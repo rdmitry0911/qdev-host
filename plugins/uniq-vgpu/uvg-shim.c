@@ -38,6 +38,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,16 +76,37 @@ static void shim_test_hold_lock(void)
 {
     char path[512];
     const char *dir;
+    int fd;
     if (!shim_test_fault("shim_hold_lock")) return;
     dir = getenv("UVG_TEST_FAULT_DIR");
+    snprintf(path, sizeof(path), "%s/shim_lock_held", dir);
+    fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
     snprintf(path, sizeof(path), "%s/shim_release_lock", dir);
     while (access(path, F_OK) != 0) usleep(1000);
 }
 #define SHIM_TEST_HOLD_LOCK() shim_test_hold_lock()
+static void shim_test_hold_precheck(void)
+{
+    char path[512];
+    const char *dir, *which;
+    int fd;
+    if (shim_test_fault("shim_precheck_a")) which = "a";
+    else if (shim_test_fault("shim_precheck_b")) which = "b";
+    else return;
+    dir = getenv("UVG_TEST_FAULT_DIR");
+    snprintf(path, sizeof(path), "%s/shim_precheck_%s_held", dir, which);
+    fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof(path), "%s/shim_precheck_%s_release", dir, which);
+    while (access(path, F_OK) != 0) usleep(1000);
+}
+#define SHIM_TEST_HOLD_PRECHECK() shim_test_hold_precheck()
 #else
 #define SHIM_TEST_FAULT(point) false
 #define SHIM_TEST_HOLD_FRAME() ((void)0)
 #define SHIM_TEST_HOLD_LOCK() ((void)0)
+#define SHIM_TEST_HOLD_PRECHECK() ((void)0)
 #endif
 
 #define SHIM_NAME        "uniq-vgpu"
@@ -142,9 +164,18 @@ static pthread_mutex_t service_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool shim_service_enter(ShimCore *m)
 {
     bool admitted;
+    int lock_result;
     if (!__atomic_load_n(&sh.services_open, __ATOMIC_ACQUIRE) ||
         (m && !__atomic_load_n(&m->services_open, __ATOMIC_ACQUIRE))) return false;
-    pthread_mutex_lock(&service_lock);
+    SHIM_TEST_HOLD_PRECHECK();
+    /* A callback that saw an open gate must not sleep on the mutex after a
+     * concurrent close. The final check and reference remain serialized. */
+    while ((lock_result = pthread_mutex_trylock(&service_lock)) == EBUSY) {
+        if (!__atomic_load_n(&sh.services_open, __ATOMIC_ACQUIRE) ||
+            (m && !__atomic_load_n(&m->services_open, __ATOMIC_ACQUIRE))) return false;
+        sched_yield();
+    }
+    if (lock_result != 0) return false;
     SHIM_TEST_HOLD_LOCK();
     admitted = __atomic_load_n(&sh.services_open, __ATOMIC_RELAXED) &&
                (!m || __atomic_load_n(&m->services_open, __ATOMIC_RELAXED));

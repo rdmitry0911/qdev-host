@@ -75,6 +75,24 @@ static bool wait_u32(uint32_t *p, unsigned ms)
     }
     return false;
 }
+static bool wait_file(const char *path, unsigned ms)
+{
+    for (unsigned i = 0; i < ms; i++) {
+        if (access(path, F_OK) == 0) return true;
+        usleep(1000);
+    }
+    return false;
+}
+static bool create_marker(const char *dir, const char *name)
+{
+    char path[256];
+    int fd;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
 struct Reload { const qdp_device_ops *ops; void *priv; char path[1024]; int rc, done; };
 static void *reload_thread(void *arg)
 {
@@ -109,9 +127,10 @@ int main(int argc, char **argv)
     bool short_timeout = argc == 5 && !strcmp(argv[4], "timeout");
     bool no_cap = argc == 5 && !strcmp(argv[4], "no-cap");
     bool refuse = argc == 5 && !strcmp(argv[4], "refuse");
+    bool admission_race = argc == 5 && !strcmp(argv[4], "admission-race");
     int fd, r;
 
-    if ((argc != 4 && !short_timeout && !no_cap && !refuse) || !mkdtemp(dir)) return 2;
+    if ((argc != 4 && !short_timeout && !no_cap && !refuse && !admission_race) || !mkdtemp(dir)) return 2;
     snprintf(sock, sizeof(sock), "%s/device.sock", dir);
     snprintf(shmfile, sizeof(shmfile), "%s/stub.shm", dir);
     fd = open(shmfile, O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -163,6 +182,40 @@ int main(int argc, char **argv)
     r = ops->control(priv, "test-host-services", 0, &reply);
     check(r == 0 && reply_status == 0 && count(&before[0]) == 1 && count(&before[1]) == 1 &&
           count(&before[2]) == 1 && count(&before[3]) >= 1, "live old-ABI predecessor forwards all four services");
+    if (admission_race) {
+        char held_a[180], held_b[180], lock_held[180];
+        bool a, b, lock, returned, all_done;
+        setenv("UVG_TEST_FAULT_DIR", dir, 1);
+        snprintf(held_a, sizeof(held_a), "%s/shim_precheck_a_held", dir);
+        snprintf(held_b, sizeof(held_b), "%s/shim_precheck_b_held", dir);
+        snprintf(lock_held, sizeof(lock_held), "%s/shim_lock_held", dir);
+        if (!create_marker(dir, "shim_precheck_a") || !create_marker(dir, "shim_precheck_b") ||
+            !create_marker(dir, "shim_hold_lock")) return 2;
+        reply_status = 999;
+        r = ops->control(priv, "test-start-irq-a", 0, &reply);
+        a = !r && wait_file(held_a, 1000);
+        reply_status = 999;
+        r = ops->control(priv, "test-start-irq-b", 0, &reply);
+        b = !r && wait_file(held_b, 1000);
+        r = prepare ? prepare(priv) : -ENOSYS;
+        __atomic_store_n(&phase, 2, __ATOMIC_SEQ_CST);
+        check(a && b && r == 0, "two callbacks are paused after the open precheck when admission closes");
+        if (!create_marker(dir, "shim_precheck_b_release")) return 2;
+        lock = wait_file(lock_held, 1000);
+        if (!create_marker(dir, "shim_precheck_a_release")) return 2;
+        returned = wait_u32(&shm->irq_a_done, 500);
+        printf("INFO closed admission: lock-held=%d callback-returned=%d\n", lock, returned);
+        check(lock && returned && __atomic_load_n(&shm->irq_a_result, __ATOMIC_SEQ_CST) == -EINVAL,
+              "a prechecked callback returns promptly after admission closes even if the lock is held");
+        if (!create_marker(dir, "shim_release_lock")) return 2;
+        all_done = wait_u32(&shm->irq_a_done, 1000) && wait_u32(&shm->irq_b_done, 1000);
+        check(all_done && shm->irq_a_result == -EINVAL && shm->irq_b_result == -EINVAL && count(&after[0]) == 0,
+              "both rejected callbacks finish without forwarding after closure");
+        if (all_done && r == 0) ops->teardown(priv);
+        printf("RESULT %d checks, %d failures\n", checks, failures);
+        fflush(NULL);
+        _exit(failures ? 1 : 0);
+    }
     if (refuse) {
         char reload_path[1024];
         unsigned frames = count(&before[1]), cursors = count(&before[2]);
