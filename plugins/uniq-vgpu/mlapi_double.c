@@ -94,6 +94,16 @@ EXPORT qmu_session *qmu_create_extended(const qmu_extended_config *cfg, const qm
         have_cb = true;
     }
     dlog(QMU_LOG_INFO, "libmlapi built DOUBLE marker=mlapi-double session=%u", sessions_made);
+    /* Regression oracle for health taps: the significant text is beyond the
+     * shim logger's bounded record size. This is a fixture, not QMetal proof. */
+    if (getenv("UVG_W6_HEALTH_LONG")) {
+        char prefix[4097];
+        memset(prefix, 'x', sizeof(prefix) - 1);
+        prefix[sizeof(prefix) - 1] = '\0';
+        dlog(QMU_LOG_INFO, "%s gpuRestart", prefix);
+        dlog(QMU_LOG_ERROR, "%s GPU_HANG", prefix);
+        dlog(QMU_LOG_INFO, "%s libmlapi built HEALTH-LONG", prefix);
+    }
     return (qmu_session *)&session_obj;
 }
 EXPORT void qmu_destroy(qmu_session *s)

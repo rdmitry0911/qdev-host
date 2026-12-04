@@ -89,6 +89,33 @@ static void check_old_shim(const char *core, const char *label,
     check(host_stop(&h) != -1, "%s stops its owned host", name);
 }
 
+/* Preserve the preexisting health meaning independently of message truncation
+ * and queue delivery: the double places the health tokens after 4096 bytes. */
+static void check_health_long(const char *core)
+{
+    Host h = { 0 };
+    char args[1200];
+    const char *report;
+
+    snprintf(args, sizeof(args), "core=%s,log=host", core);
+    host_env[0] = "UVG_W6_HEALTH_LONG=1";
+    host_start(&h, "health-long", args, mlapi_dir);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) {
+        check(false, "health-long starts the production core");
+        return;
+    }
+    check(true, "health-long starts the production core");
+    report = ctl(&h, "backend");
+    check(kv_u64(report, "qmu_errors") == 1,
+          "health-long preserves error severity accounting");
+    check(kv_u64(report, "gpu_restarts") == 2,
+          "health-long sees both restart markers beyond the queue record");
+    check(strstr(report, "banner='libmlapi built HEALTH-LONG'") != NULL,
+          "health-long retains a banner beyond the queue record");
+    check(host_stop(&h) != -1, "health-long stops its owned host");
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128], faults[96];
@@ -113,7 +140,9 @@ int main(int argc, char **argv)
     close(fd);
     if (shm == MAP_FAILED) return 2;
 
-    if (getenv("UVG_W6_OLD_SHIM_ONLY")) {
+    if (getenv("UVG_W6_HEALTH_ONLY")) {
+        check_health_long(real_core);
+    } else if (getenv("UVG_W6_OLD_SHIM_ONLY")) {
         check_old_shim(real_core, "default", "", false);
         check_old_shim(real_core, "stderr", ",log=stderr", false);
         check_old_shim(real_core, "host", ",log=host", true);
@@ -125,7 +154,7 @@ int main(int argc, char **argv)
         check_route(real_core_extra, "stderr", ",log=stderr", true, false);
         check_route(real_core_extra, "host", ",log=host", true, true);
     }
-    if (!getenv("UVG_W6_OLD_SHIM_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
+    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
         check_bad_arg_route(real_core, "default", "", false);
         check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
         check_bad_arg_route(real_core_extra, "default", "", true);
@@ -133,7 +162,7 @@ int main(int argc, char **argv)
     }
     /* During setup failure the shim's host service window is not yet open,
      * so even a host-selected message uses the shim's stderr consumer. */
-    if (!getenv("UVG_W6_OLD_SHIM_ONLY")) {
+    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY")) {
         check_bad_arg_route(real_core, "host", ",log=host", false);
         check_bad_arg_route(real_core_extra, "host", ",log=host", true);
     }
