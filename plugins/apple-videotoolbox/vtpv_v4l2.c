@@ -27,6 +27,7 @@
 
 /* internal outcomes of the wait (never returned to the caller) */
 #define R_FATAL  (-100)   /* VT-V4L2-FATAL-01: reset the instance */
+enum { ORDER_UNKNOWN = -1, ORDER_OFF = 0, ORDER_ON = 1 };   /* V4L2-ADMIT-02 control state, read back */
 
 /* ---- the system-call boundary ---------------------------------------------------------------------------------- */
 
@@ -61,6 +62,8 @@ struct vtpv_v4l2 {
     uint32_t  min_w, min_h, max_w, max_h, dev_max_w, dev_max_h;   /* CODED sizes (V4L2-DOMAIN-01) */
     uint32_t  step_w, step_h;
     int       can_drain;
+    int       iris;             /* VIDIOC_QUERYCAP driver "iris_driver" (the V4L2-ADMIT-02 domain)          */
+    int       dec_order;        /* the probe confirmed decode-order output (V4L2-ADMIT-02)                   */
     unsigned  wait_ms, drain_ms;
     uint32_t  next_id;
     vtpv_v4l2_dec *decs[MAXDEC];
@@ -88,6 +91,8 @@ struct vtpv_v4l2_dec {
     uint64_t   seq;
     unsigned   wait_ms, drain_ms;
     int        can_drain;
+    int        dec_order;       /* this instance accepted the decode-order controls before streaming */
+    int        reorder;         /* an admitted SPS of this session has pic_order_cnt_type != 2       */
     vtpv_v4l2_stats st;
 };
 
@@ -156,15 +161,14 @@ static size_t to_rbsp(const uint8_t *nal, size_t len, uint8_t *buf, size_t cap)
     return n;
 }
 
-int vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why)
+/* V4L2-ADMIT-01 except the picture-order condition: 1 in the domain (*poc_type set), 0 refused (*why), <0 malformed */
+static int sps_domain(const uint8_t *sps, size_t len, int *poc_type, const char **why)
 {
-    static const char *dummy;
     uint8_t buf[512];
     size_t i;
     int chroma = 1, bd_l = 0, bd_c = 0, poc, frame_mbs_only;
     rbsp r;
 
-    if (!why) why = &dummy;
     *why = NULL;
     if (!sps || len < 4 || (sps[0] & 0x1f) != 7) { *why = "not an SPS"; return -1; }
     r = (rbsp){ buf, to_rbsp(sps, len, buf, sizeof buf), 0, 0 };
@@ -204,8 +208,31 @@ int vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why)
     if (chroma != 1)           { *why = "not 4:2:0"; return 0; }
     if (bd_l || bd_c)          { *why = "not 8-bit"; return 0; }
     if (!frame_mbs_only)       { *why = "interlaced (frame_mbs_only_flag 0)"; return 0; }
-    if (poc != 2)              { *why = "pic_order_cnt_type != 2 (the stream may reorder pictures)"; return 0; }
+    *poc_type = poc;
     return 1;
+}
+
+/* V4L2-ADMIT-01: type 2 always; V4L2-ADMIT-02: type 0 with confirmed decode-order output; type 1 is held (no
+ * qualified positive fixture) */
+static int poc_admitted(int poc, int decode_order) { return poc == 2 || (poc == 0 && decode_order); }
+
+int vtpv_v4l2_h264_admit_order(const uint8_t *sps, size_t len, int decode_order, const char **why)
+{
+    static const char *dummy;
+    int poc = -1, a;
+    if (!why) why = &dummy;
+    a = sps_domain(sps, len, &poc, why);
+    if (a == 1 && !poc_admitted(poc, decode_order)) {
+        *why = poc == 1 ? "pic_order_cnt_type 1 (held: not qualified)"
+                        : "pic_order_cnt_type != 2 (the stream may reorder pictures)";
+        return 0;
+    }
+    return a;
+}
+
+int vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why)
+{
+    return vtpv_v4l2_h264_admit_order(sps, len, 0, why);
 }
 
 /* seq_parameter_set_id (type 7) / pic_parameter_set_id (type 8): 0..31 / 0..255, or -1 malformed */
@@ -318,6 +345,50 @@ static uint32_t up16(uint32_t x) { return (x + 15u) & ~15u; }
 /* a frame-size step on which every multiple of 16 (an H.264 coded size, frame_mbs_only) from min is a grid point */
 static int step_ok(uint32_t step, uint32_t min) { return (step == 1 || step == 2 || step == 4 || step == 8 || step == 16) && !(min % step); }
 
+/* VIDIOC_S_CTRL's value is write-only (vidioc-g-ctrl.rst): success says nothing about the value in effect */
+static int set_ctrl(int fd, uint32_t id, int32_t value)
+{
+    struct v4l2_control c;
+    memset(&c, 0, sizeof c);
+    c.id = id; c.value = value;
+    return xioctl(fd, VIDIOC_S_CTRL, &c) == 0;
+}
+
+static int get_ctrl(int fd, uint32_t id, int32_t *value)
+{
+    struct v4l2_control c;
+    memset(&c, 0, sizeof c);
+    c.id = id;
+    if (xioctl(fd, VIDIOC_G_CTRL, &c)) return 0;
+    *value = c.value;
+    return 1;
+}
+
+/* the pair as the instance holds it (VIDIOC_G_CTRL): ON = ENABLE 1 and DELAY 0, OFF = ENABLE 0 (no display delay
+ * override: the decoder's own display order), UNKNOWN = anything else or not readable */
+static int order_state(int fd)
+{
+    int32_t en = -1, dl = -1;
+    if (!get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, &en)) return ORDER_UNKNOWN;
+    if (en == 0) return ORDER_OFF;
+    if (en == 1 && get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, &dl) && dl == 0) return ORDER_ON;
+    return ORDER_UNKNOWN;
+}
+
+/* V4L2-ADMIT-02: request DISPLAY_DELAY_ENABLE = 1 and DISPLAY_DELAY = 0 on a not yet streaming instance and return
+ * the state read back. A pair that did not end at ON is withdrawn (ENABLE 0) and the withdrawal is read back too:
+ * ORDER_UNKNOWN when neither ON nor OFF is proved (the caller refuses that instance). */
+static int set_decode_order(int fd)
+{
+    int st;
+    (void)set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 1);
+    (void)set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, 0);
+    st = order_state(fd);
+    if (st != ORDER_UNKNOWN) return st;
+    (void)set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 0);
+    return order_state(fd) == ORDER_OFF ? ORDER_OFF : ORDER_UNKNOWN;
+}
+
 int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen)
 {
     struct v4l2_capability cap;
@@ -325,7 +396,7 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     struct v4l2_format f;
     vtpv_v4l2 *v;
     uint32_t sw, sh, mw, mh;
-    int fd, drain;
+    int fd, drain, iris, order;
 
     if (errbuf && errlen) errbuf[0] = 0;
     *out = NULL;
@@ -390,6 +461,9 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
         return VTPV_ERR_UNSUPPORTED;
     }
     drain = try_dec_cmd(fd, V4L2_DEC_CMD_STOP) && try_dec_cmd(fd, V4L2_DEC_CMD_START);
+    /* V4L2-ADMIT-02 only in its qualified domain; any other driver's controls are not touched */
+    iris = !strncmp((const char *)cap.driver, VTPV_V4L2_ORDER_DRIVER, sizeof cap.driver);
+    order = iris && set_decode_order(fd) == ORDER_ON;      /* the probe fd never streams; closed next */
     S->close(fd);
     v = calloc(1, sizeof *v);
     if (!v) return VTPV_ERR_BACKEND;
@@ -399,6 +473,8 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     v->max_w = mw; v->max_h = mh;
     v->step_w = sw; v->step_h = sh;
     v->can_drain = drain;
+    v->iris = iris;
+    v->dec_order = order;
     v->wait_ms = VTPV_V4L2_WAIT_MS;
     v->drain_ms = VTPV_V4L2_DRAIN_MS;
     v->next_id = 1;
@@ -423,9 +499,13 @@ void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n)
 {
     if (!buf || !n) return;
     if (!v) { buf[0] = 0; return; }
-    snprintf(buf, n, "coded frame sizes %ux%u..%ux%u (device max %ux%u, step %ux%u), drain %s", v->min_w, v->min_h,
-             v->max_w, v->max_h, v->dev_max_w, v->dev_max_h, v->step_w, v->step_h, v->can_drain ? "yes" : "no");
+    snprintf(buf, n, "coded frame sizes %ux%u..%ux%u (device max %ux%u, step %ux%u), drain %s, decode order %s",
+             v->min_w, v->min_h, v->max_w, v->max_h, v->dev_max_w, v->dev_max_h, v->step_w, v->step_h,
+             v->can_drain ? "yes" : "no",
+             v->dec_order ? "yes (iris_driver, confirmed by G_CTRL)" : v->iris ? "no (iris_driver, not confirmed)" : "no");
 }
+
+int vtpv_v4l2_decode_order(const vtpv_v4l2 *v) { return v ? v->dec_order : 0; }
 
 int vtpv_v4l2_query_caps(vtpv_v4l2 *v, vtpv_caps *out, size_t out_cap)
 {
@@ -503,6 +583,16 @@ static int open_fd(vtpv_v4l2_dec *d)
     if (xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es)) goto fail;
     es.type = V4L2_EVENT_EOS;
     (void)xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es);
+    /* V4L2-ADMIT-02: before this instance streams, read back; an instance whose state is not proved (neither ON nor
+     * a confirmed withdrawal) is refused, and a reordering session needs ON (never display order) */
+    if (d->v->dec_order) {
+        int st = set_decode_order(d->fd);
+        d->dec_order = st == ORDER_ON;
+        if (st == ORDER_UNKNOWN) { d->st.order_unproved++; close_fd(d); return VTPV_ERR_UNSUPPORTED; }
+    } else {
+        d->dec_order = 0;                                  /* not probed: the controls are never touched */
+    }
+    if (d->reorder && !d->dec_order) { close_fd(d); return VTPV_ERR_UNSUPPORTED; }
     memset(&rb, 0, sizeof rb);
     rb.count = NOUT; rb.type = OUTQ; rb.memory = V4L2_MEMORY_MMAP;
     if (xioctl(d->fd, VIDIOC_REQBUFS, &rb) || rb.count < 1) goto fail;
@@ -658,9 +748,11 @@ int vtpv_v4l2_open_decoder(vtpv_v4l2 *v, uint32_t codec, uint32_t width, uint32_
             if (l > VTPV_V4L2_PS_MAX) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }
             if (!pass) {
                 const char *why = NULL;
-                int a = vtpv_v4l2_h264_admit(extradata + q, l, &why);
+                int poc = -1, a = sps_domain(extradata + q, l, &poc, &why);
                 if (a < 0) goto fail;
                 if (a == 0) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }
+                if (!poc_admitted(poc, v->dec_order)) { rc = VTPV_ERR_UNSUPPORTED; goto fail; }   /* no instance */
+                if (poc != 2) d->reorder = 1;              /* V4L2-ADMIT-02 */
                 nsps++;
             }
             if ((rc = ps_store(d, extradata + q, l)) != VTPV_OK) goto fail;
@@ -669,7 +761,7 @@ int vtpv_v4l2_open_decoder(vtpv_v4l2 *v, uint32_t codec, uint32_t width, uint32_
         }
     }
     if (!nsps) goto fail;
-    if (open_fd(d) != VTPV_OK) { rc = VTPV_ERR_BACKEND; goto fail; }
+    if ((rc = open_fd(d)) != VTPV_OK) { if (rc != VTPV_ERR_UNSUPPORTED) rc = VTPV_ERR_BACKEND; goto fail; }
     d->id = v->next_id++;
     if (!v->next_id) v->next_id = 1;
     v->decs[slot] = d;
@@ -695,7 +787,10 @@ uint32_t vtpv_v4l2_output_format(const vtpv_v4l2_dec *d) { (void)d; return VTPV_
 
 void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out)
 {
-    if (d && out) *out = d->st;
+    if (!d || !out) return;
+    *out = d->st;
+    out->decode_order = (unsigned)d->dec_order;
+    out->reorder = (unsigned)d->reorder;
 }
 
 static void fill_frame(const vtpv_v4l2_dec *d, vtpv_v4l2_frame *out)
@@ -883,7 +978,7 @@ static int commit_ps(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len)
 int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len, vtpv_v4l2_frame *out)
 {
     size_t s = 0, len = 0, add = 0, hdr = 0;
-    int has_vcl = 0, idr = 0, ref = 0, has_ps = 0, has_sps = 0, ps_refused = 0, bi = -1, rc;
+    int has_vcl = 0, idr = 0, ref = 0, has_ps = 0, has_sps = 0, ps_refused = 0, bi = -1, rc, reo = 0;
     uint8_t *dst;
     unsigned i;
 
@@ -917,9 +1012,15 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
             if (nl > VTPV_V4L2_PS_MAX) { ps_refused = 1; rc = VTPV_ERR_TOO_LARGE; break; }
             if (ps_id(sample + s, nl) < 0) { ps_refused = 1; rc = VTPV_ERR_MALFORMED; break; }
         }
-        if (t == 7) {
+        if (t == 7) {                                      /* V4L2-ADMIT-01/02 on this instance */
             const char *why = NULL;
-            if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { ps_refused = 1; rc = VTPV_ERR_UNSUPPORTED; break; }
+            int poc = -1;
+            if (sps_domain(sample + s, nl, &poc, &why) != 1 || !poc_admitted(poc, d->dec_order)) {
+                ps_refused = 1;
+                rc = VTPV_ERR_UNSUPPORTED;                 /* VT-V4L2-RESYNC-01 */
+                break;
+            }
+            if (poc != 2) reo = 1;
             has_sps = 1;
         }
         if (t >= 1 && t <= 5) { has_vcl = 1; if (sample[s] & 0x60) ref = 1; }
@@ -942,6 +1043,7 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
          * current ones - committed, the IDR's header carries them - and an admitted SPS ends a resync ("the next IDR
          * (this unit or a later one)", VT-V4L2-RESYNC-01). The carry belonged to this picture (VT-V4L2-CARRY-01). */
         if (has_ps && commit_ps(d, sample, sample_len) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
+        if (reo) d->reorder = 1;                           /* the committed SPS: a reopened instance orders by decode */
         if (has_ps || d->carry_len) d->need_hdr = 1;
         if (d->resync) { d->resync = 0; d->need_idr = 1; }
         d->carry_len = 0;
@@ -969,6 +1071,7 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     if (d->resync) { d->resync = 0; d->need_idr = 1; }     /* an admitted SPS: recovery at an IDR (this or later) */
     /* the unit is well formed and admitted: its parameter sets are now the held ones (VT-V4L2-FATAL-01) */
     if (has_ps && commit_ps(d, sample, sample_len) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
+    if (reo) d->reorder = 1;                               /* a reopened instance must order by decode too */
     if (!has_vcl) {                                        /* parameter sets / SEI: carried to the next picture unit */
         for (s = 0; s < sample_len; ) {
             size_t nl = 0;

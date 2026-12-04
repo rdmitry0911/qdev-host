@@ -13,6 +13,31 @@
  *   V4L2-ADMIT-01  H.264 whose every SPS has pic_order_cnt_type == 2 (ITU-T H.264 8.2.1.3: output order equals
  *     decoding order), 4:2:0, 8-bit, frame_mbs_only. Any other SPS: VTPV_ERR_UNSUPPORTED at open (the guest keeps its
  *     own decoder; the same refusal contract as hevc10=0), or that unit fails if the SPS arrives in-band.
+ *   V4L2-ADMIT-02  (B1b r2) Decode-order output, in one qualified domain only: the Qualcomm iris driver
+ *     (VIDIOC_QUERYCAP driver "iris_driver", iris_vidc.c:21/499) carrying the decode-order patch (apple-virgl
+ *     2c33f88daf, 0001-media-iris-add-decode-order-output, sha256 8cbc53f4...; the owner's module srcversion
+ *     DC927330716BE35E391ABBF = iris-glymur-src.tgz sha256 33b3cea7... + that patch). Any other driver: the controls
+ *     are never touched and only V4L2-ADMIT-01 applies. Source facts (patched tree):
+ *       - the pair V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE / _DISPLAY_DELAY exists only with the patch (the base
+ *         iris_ctrls.c maps neither; patched iris_ctrls.c:166-169/321-324, iris_hfi_gen2.c:1109-1134, both 0..1,
+ *         default 0, not dynamic: S_CTRL while OUTPUT streams is EINVAL, iris_ctrls.c:341-344);
+ *       - at OUTPUT STREAMON (iris_vdec.c:369-373 -> iris_set_properties, iris_ctrls.c:1653-1674) the instance sends
+ *         HFI_PROP_DECODE_ORDER_OUTPUT = ENABLE && !DELAY when the client set either (iris_ctrls.c:1625-1650); the
+ *         set result is not checked there (iris_ctrls.c:1670), so firmware acceptance is runtime evidence only;
+ *       - buffer ownership: every decoder CAPTURE format (NV12/QC08C/P010/QC10C, iris_vdec.c:66-71) runs in split
+ *         mode (iris_utils.c:43-48 -> HFI_PROP_OPB_ENABLE, iris_hfi_gen2_command.c:462-474): reference pictures live in
+ *         driver-internal BUF_DPB buffers (iris_buffer.c:463-467, iris_vpu_buffer.c:2583-2593, queued at STREAMON
+ *         iris_vb2.c:208) and the CAPTURE buffer is the output copy; a CAPTURE buffer is returned whole (no read-only
+ *         hold: HFI_BUF_FW_FLAG_READONLY is never consumed, iris_hfi_gen2_response.c:97-121/348-391). The backend
+ *         reads the picture from the dequeued buffer and the guest gets a copy, never the buffer.
+ *     Control state is READ BACK (VIDIOC_G_CTRL; S_CTRL's value is write-only): the probe and every session instance
+ *     (and every reopened one, VT-V4L2-FATAL-01) request ENABLE 1 / DELAY 0 before streaming; ON = read back 1 / 0;
+ *     otherwise ENABLE 0 is requested and must read back 0 (OFF); neither proved -> that instance is refused. With ON
+ *     an SPS with pic_order_cnt_type 0 is admitted too (type 1 stays held: no qualified positive fixture). The
+ *     one-picture-per-unit outcome is not inferred from the controls: every unit still waits for the CAPTURE buffer
+ *     carrying its own timestamp within its bound (VT-V4L2-DEFER-01), else it fails. A reordering session whose
+ *     instance is not ON fails its units (VTPV_ERR_BACKEND); an avcC with type 0 without ON is refused at
+ *     open_decoder; an in-band SPS outside this admission is VT-V4L2-RESYNC-01.
  *   V4L2-DOMAIN-01  The device must enumerate a stepwise/continuous H.264 frame-size range (VIDIOC_ENUM_FRAMESIZES on
  *     the coded format: CODED sizes); a device without one, or with a discrete list, is refused at open (the caps
  *     record can express only a range). The step must put every 16-aligned coded size (H.264, frame_mbs_only) of the
@@ -133,8 +158,12 @@ typedef struct vtpv_v4l2_frame {
 int  vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen);
 void vtpv_v4l2_close(vtpv_v4l2 *v);
 const char *vtpv_v4l2_dev(const vtpv_v4l2 *v);
-/* "coded frame sizes WxH..WxH (device max WxH, step WxH), drain yes|no" for the device's up-line */
+/* "coded frame sizes WxH..WxH (device max WxH, step WxH), drain yes|no, decode order yes (iris_driver, confirmed by
+ * G_CTRL)|no (iris_driver, not confirmed)|no" for the device's up-line */
 void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n);
+/* 1: an iris_driver device whose probe instance read back decode-order output ON (V4L2-ADMIT-02) */
+int  vtpv_v4l2_decode_order(const vtpv_v4l2 *v);
+#define VTPV_V4L2_ORDER_DRIVER "iris_driver"
 
 /* The unit wait bound (ms) for decoders opened afterwards; the first unit of a session gets twice that (capture
  * setup). Default VTPV_V4L2_WAIT_MS. The drain trigger (VT-V4L2-DEFER-01), default VTPV_V4L2_DRAIN_MS. */
@@ -169,12 +198,17 @@ typedef struct vtpv_v4l2_stats {
     unsigned drain_busy;      /* (B1 r5) ... the second STOP was EBUSY (a drain in progress)                         */
     unsigned old_seq_pictures;/* (B1 r5) this unit's picture in a CAPTURE generation a resolution change retires     */
     unsigned pic_errors;      /* (B1 r5) an ERROR CAPTURE buffer failed the unit                                      */
+    unsigned decode_order;   /* the current instance read back decode-order output ON (V4L2-ADMIT-02)       */
+    unsigned order_unproved; /* instances refused: control state neither ON nor a confirmed OFF            */
+    unsigned reorder;        /* the session holds an admitted SPS with pic_order_cnt_type != 2             */
 } vtpv_v4l2_stats;
 void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out);
 
 /* V4L2-ADMIT-01 on one SPS NAL (NAL header first, emulation prevention present): 1 admit, 0 refuse (*why set),
  * <0 malformed. */
 int  vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why);
+/* the same with V4L2-ADMIT-02: decode_order != 0 also admits pic_order_cnt_type 0 (type 1 stays held) */
+int  vtpv_v4l2_h264_admit_order(const uint8_t *sps, size_t len, int decode_order, const char **why);
 
 /* ---- vtpv_decoder_backend adapter (ctx = vtpv_v4l2 *) ---- */
 const vtpv_decoder_backend *vtpv_v4l2_backend(void);

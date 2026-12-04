@@ -98,6 +98,7 @@ static double now_ms(void)
 typedef struct payload {
     char dir[512], codec[8];
     int W, H, N, refuse;
+    int reorder;               /* ":reorder": a POC type != 2 stream, admitted only with decode order (V4L2-ADMIT-02) */
     char exp[MAXU][33];
     uint8_t *rec, *smp;
     size_t rl, sl;
@@ -129,7 +130,8 @@ static int __attribute__((unused)) load(payload *p, const char *arg)
     int i;
     memset(p, 0, sizeof *p);
     p->refuse = colon && !strcmp(colon, ":refuse");
-    snprintf(p->dir, sizeof p->dir, "%.*s", (int)(p->refuse ? (size_t)(colon - arg) : strlen(arg)), arg);
+    p->reorder = colon && !strcmp(colon, ":reorder");
+    snprintf(p->dir, sizeof p->dir, "%.*s", (int)(p->refuse || p->reorder ? (size_t)(colon - arg) : strlen(arg)), arg);
     snprintf(path, sizeof path, "%s/codec.txt", p->dir);
     if (!(f = fopen(path, "r")) || fscanf(f, "%4s %d %d %d", p->codec, &p->W, &p->H, &p->N) != 4) {
         if (f) fclose(f);

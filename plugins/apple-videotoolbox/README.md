@@ -128,6 +128,20 @@ the contract:
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
 `evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md`). So only streams whose every SPS has
 `pic_order_cnt_type == 2` are admitted (output order = decoding order, H.264 8.2.1.3), in 4:2:0, 8-bit, progressive.
+
+**Decode-order output (V4L2-ADMIT-02, B1b r2, the QMAC ruling 20261204T154028Z).** Served only for the Qualcomm iris
+driver (`VIDIOC_QUERYCAP` driver `iris_driver`) with the apple-virgl decode-order patch (2c33f88daf; the laptop module
+srcversion `DC927330716BE35E391ABBF`, the osx-over-proxmox build of that patch); any other driver's controls are never
+touched. The backend requests `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE=1` with `..._DISPLAY_DELAY=0` before
+OUTPUT STREAMON and reads both back with `VIDIOC_G_CTRL` (S_CTRL's value is write-only): ON (1/0) admits
+`pic_order_cnt_type` 0 too (type 1 stays held); otherwise ENABLE 0 is requested and must read back 0; an instance whose
+state is neither is refused. Up-line: "decode order yes (iris_driver, confirmed by G_CTRL)" / "no (iris_driver, not
+confirmed)" / "no". The `vtpv_v4l2.h` contract cites the iris source for the control path and for CAPTURE-buffer
+ownership (split mode: references in driver-internal DPB buffers, the CAPTURE buffer is the output copy; the guest gets
+a copy). One picture per unit is still checked per unit (its own timestamp within the bound), not inferred. A
+reordering session is never decoded in display order (its units fail instead); the shipped module has no such controls,
+and there everything stays as above. `test-v4l2-payload DEV DIR:reorder` checks such a stream (decode
+order, no drain); `gva-payload DIR annexb FILE.h264` turns an existing Annex-B stream into a payload with the oracle.
 Any other stream is refused at open with `VTPV_ERR_UNSUPPORTED`, and the guest decodes it itself. An in-band SPS that
 the admission refuses fails its unit.
 

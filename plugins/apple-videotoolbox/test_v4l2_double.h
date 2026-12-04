@@ -78,6 +78,20 @@ typedef struct v4d_cfg {
                                     picture with a foreign timestamp                                                  */
     uint64_t err_seq;            /* that unit's picture comes back ERROR (iris: payload 0, timestamp 0)               */
     int      err_keep_ts;        /* ... keeping the unit's timestamp (a generic driver)                                */
+    /* VIDIOC_QUERYCAP driver name; NULL: "v4l2_double" (V4L2-ADMIT-02 is served for "iris_driver" only) */
+    const char *driver;
+    /* V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE) (V4L2-ADMIT-02). S_CTRL never writes its struct back (the value is
+     * write-only, vidioc-g-ctrl.rst); G_CTRL returns the value held. Range 0..1, default ENABLE 0 / DELAY delay_default.
+     * 0 absent (S_CTRL/G_CTRL EINVAL, the shipped iris); 1 conforming, settable while OUTPUT is not streaming (EBUSY
+     * after; the decode-order iris module); 2 DELAY's S_CTRL refused (EINVAL), DELAY keeps its default; 3 DELAY = 0
+     * accepted but held as 1 (an adjusting driver); 4 as 3, and ENABLE = 0 is refused (a failed withdrawal); 5 S_CTRL
+     * accepted but the pair is not readable (G_CTRL EINVAL). A sequence whose SPS has pic_order_cnt_type != 2 is output
+     * in display order - modelled as every picture held until later input or a drain - unless ENABLE = 1 and DELAY = 0
+     * are held at the OUTPUT STREAMON. */
+    int      dec_order;
+    int      dec_order_fds;      /* nonzero: dec_order applies to the first that many opened fds, dec_order_late after */
+    int      dec_order_late;
+    int      delay_default;
 } v4d_cfg;
 
 typedef struct v4d_stats {
@@ -99,6 +113,11 @@ typedef struct v4d_stats {
     int      cap_qbuf_owned;             /* CAPTURE QBUF of a buffer the driver owns: EINVAL                          */
     uint8_t  snap[4096];                 /* the OUTPUT buffer with timestamp cfg.snap_seq                             */
     size_t   snap_len;
+    int      ctrl_sets;                  /* accepted S_CTRL of the display-delay controls                              */
+    int      ctrl_gets;                  /* G_CTRL of them answered                                                    */
+    int      ctrl_while_streaming;       /* S_CTRL of them while OUTPUT streams (refused EBUSY)                        */
+    int      out_streamons, order_streamons; /* OUTPUT STREAMONs; of those with decode-order output in effect        */
+    int      display_order_pics;         /* pictures of a POC type != 2 sequence held in display order                 */
     uint8_t  first_out[4096];            /* the first OUTPUT buffer queued on the latest fd                            */
     size_t   first_out_len;
 } v4d_stats;
