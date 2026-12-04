@@ -192,7 +192,9 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
         marker_len = (size_t)n;
     }
     stored = kept + marker_len;
-    if ((record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len < record->body_len) ||
+    if ((record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN &&
+         (record->total_len < record->body_len ||
+          (record->total_len > record->body_len && record->body_len < QDP_LOG_INPUT_MAX))) ||
         (oversize && kept != QDP_LOG_INPUT_MAX) || stored > logger->max_bytes ||
         pthread_mutex_trylock(&logger->lock) != 0) {
         count_inc(&status->admission_dropped[level]);
