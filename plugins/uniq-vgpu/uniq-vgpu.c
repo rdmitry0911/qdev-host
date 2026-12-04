@@ -641,7 +641,7 @@ static void pvg_core_intx_state(void *priv, uint32_t start, uint32_t count, bool
     bool deferred;
 
     (void)start; (void)count;
-    if (!s || s->producers_stuck) {
+    if (!s || s->producers_stuck || pvg_nested_down(s)) {
         return;
     }
     pthread_mutex_lock(&s->irq_lock);
@@ -2160,7 +2160,7 @@ static ssize_t pvg_core_bar0(void *priv, char *buf, size_t count, loff_t off, bo
     PvgState *s = priv;
     static uint64_t invalid;
 
-    if (s->producers_stuck) {
+    if (s->producers_stuck || pvg_nested_down(s)) {
         if (!is_write) memset(buf, 0xff, count);
         return (ssize_t)count;
     }
@@ -3612,7 +3612,7 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
 {
     PvgState *s = priv;
 
-    if (s && s->producers_stuck) {
+    if (s && (s->producers_stuck || pvg_nested_down(s))) {
         return type == VFU_RESET_LOST_CONN ? QDP_RESET_EXIT : 0;
     }
     if (s) {
@@ -3660,7 +3660,7 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     PvgScanout *sc = &s->scan;
 
     memset(out, 0, sizeof(*out));
-    if (s->producers_stuck) {
+    if (s->producers_stuck || pvg_nested_down(s)) {
         out->fd = -1;
         return false;
     }
@@ -3685,7 +3685,7 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
     PvgCursor *c = &s->cursor;
 
     memset(out, 0, sizeof(*out));
-    if (s->producers_stuck) return false;
+    if (s->producers_stuck || pvg_nested_down(s)) return false;
     pthread_mutex_lock(&c->lock);
     if (c->defined && c->data) {
         size_t n = (size_t)c->width * c->height;
@@ -3717,7 +3717,7 @@ static int pvg_quiesce(void *priv)
     PvgState *s = priv;
 
     /* A failed producer barrier cannot establish the qdp quiesce promise. */
-    if (s->producers_stuck) return -EBUSY;
+    if (s->producers_stuck || pvg_nested_down(s)) return -EBUSY;
     pvg_irq_hold(s);
     pvg_memory_quiesce(s);
     return 0;
@@ -3728,7 +3728,7 @@ static void pvg_resume(void *priv)
     PvgState *s = priv;
 
     pvg_memory_resume(s);
-    if (s->producers_stuck) {
+    if (s->producers_stuck || pvg_nested_down(s)) {
         pvg_irq_drop(s);
         return;
     }
@@ -3737,13 +3737,13 @@ static void pvg_resume(void *priv)
 
 static void pvg_dma_register(void *priv, const qdp_dma_region *region)
 {
-    if (((PvgState *)priv)->producers_stuck) return;
+    if (((PvgState *)priv)->producers_stuck || pvg_nested_down((PvgState *)priv)) return;
     pvg_memory_dma_register(priv, region);
 }
 
 static void pvg_dma_unregister(void *priv, const qdp_dma_region *region)
 {
-    if (((PvgState *)priv)->producers_stuck) return;
+    if (((PvgState *)priv)->producers_stuck || pvg_nested_down((PvgState *)priv)) return;
     pvg_memory_dma_unregister(priv, region);
 }
 
@@ -3939,7 +3939,7 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     if (!s || !info || info->size < sizeof(qdp_ui_info)) {
         return -EINVAL;
     }
-    if (s->producers_stuck) return -ENODEV;
+    if (s->producers_stuck || pvg_nested_down(s)) return -ENODEV;
     memset(&req, 0, sizeof(req));
     req.size = sizeof(req);
     req.width = info->width;
@@ -4677,7 +4677,17 @@ static int pvg_resume_from_blob(PvgState *s, const void *blob, size_t len, const
     return 0;
 }
 
-static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
+static void pvg_reload_down(PvgState *s, qdp_reload_outcome_v1 *result)
+{
+    pvg_atomic_set(&s->nested_reload_down, true);
+    pvg_irq_drop(s);
+    if (result) {
+        result->attempted = 1;
+        result->outcome = QDP_RELOAD_DOWN;
+    }
+}
+
+static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset, qdp_reload_outcome_v1 *result)
 {
     void *blob = NULL;
     size_t blob_len = 0;
@@ -4687,7 +4697,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     void *pre_ns = NULL;
     long pre_lmid = -1;
     int pre_img = -1;
-    bool stateful, ui_accepted0;
+    bool stateful, ui_accepted0, state_lost = false;
     int r;
 
     if (!s || !new_path || !*new_path) {
@@ -4781,6 +4791,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
             r = -EBUSY;
             goto refuse;
         }
+        if (result) result->attempted = 1;
         q = pvg_qvt->session_finish_suspend(s->qmu_dev, &owned, &blob_len);
         if (q == 0 && owned) {
             /* item 8: past willSuspend a failed copy is a qualified loss (as a failed finishSuspend), never a fatal
@@ -4799,21 +4810,27 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
                     q == 0 ? " (no memory for the state copy)" : "");
             free(blob);
             blob = NULL;
+            state_lost = true;
+            if (result) result->details |= QDP_RELOAD_DETAIL_LOST;
         } else {
             pvg_log(s, "[uniq-vgpu-ml][reload] suspend state captured: %zu bytes\n", blob_len);
         }
     } else if (s->qmu_dev && !reset) {
         pvg_log(s, "[uniq-vgpu-ml][reload] current libmlapi has no suspend API: legacy reload "
                 "(guest GPU state lost)\n");
+        state_lost = true;
+        if (result) result->details |= QDP_RELOAD_DETAIL_LOST;
     }
 
     /* On a re-entry after a FAILED reload the Session is already NULL (dead
      * device): skip the stop + teardown and go straight to loading a (rollback)
      * instance.  Otherwise do the reversible quiesce + symmetric teardown. */
     if (s->qmu_dev) {
+        if (result) result->attempted = 1;
         r = pvg_stop_phase_reversible(s);
         if (r) {
             pvg_nested_terminal(s);
+            pvg_reload_down(s, result);
             pthread_mutex_unlock(&s->backing_lock);
             free(blob);
             free(old_path);
@@ -4848,6 +4865,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
                 pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback impossible: the refused Session's producers did not "
                         "reach their barrier (%d); it is kept, the device is down: guest GPU state lost\n", rb);
                 pvg_nested_terminal(s);
+                pvg_reload_down(s, result);
                 pthread_mutex_unlock(&s->backing_lock);
                 free(blob);
                 free(old_path);
@@ -4872,8 +4890,12 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
             }
             pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK OK: %s resumed, reload of %s refused\n",
                     old_path, pre_path);
+            if (result) result->outcome = QDP_RELOAD_ROLLED_BACK;
         } else {
             pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                       "successor and rollback failed: device down, guest GPU state lost");
+            pvg_reload_down(s, result);
         }
         pthread_mutex_unlock(&s->backing_lock);
         free(blob);
@@ -4882,6 +4904,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
         return r;
     }
     if (r) {
+        pvg_reload_down(s, result);
         pthread_mutex_unlock(&s->backing_lock);
         free(blob);
         free(old_path);
@@ -4894,6 +4917,7 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     free(old_path);
     if (r) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] restart workers failed: %s\n", strerror(-r));
+        pvg_reload_down(s, result);
         free(new_qmu_path);
         pthread_mutex_unlock(&s->backing_lock);
         return r;
@@ -4914,8 +4938,14 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
             "handshake_gen=%" PRIu64 " qmu_errors=%" PRIu64 " banner='%s'\n",
             s->reload_count, pre_path, s->qmu_lmid, s->handshake_generation,
             s->qmu_error_count, s->backend_banner);
+    if (result) {
+        result->attempted = 1;
+        result->outcome = QDP_RELOAD_RELOADED;
+        if (state_lost)
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "guest GPU state lost; fresh Session serves");
+    }
     pthread_mutex_unlock(&s->backing_lock);
-    return 0;
+    return result && state_lost ? -ENOTRECOVERABLE : 0;
 
 refuse:
     /* before willSuspend: nothing changed, the current Session keeps serving (the preloaded copy stays mapped, never
@@ -4951,7 +4981,7 @@ refuse:
  * shape -- and take it back before returning to the host.  IRQs stay held (latched)
  * throughout; the host's resume delivers them.  Lifting also keeps the re-created
  * Session's own lookups on this thread off a read lock of a write side it holds. */
-int pvg_backend_reload(PvgState *s, const char *new_path, int reset)
+static int pvg_backend_reload_result(PvgState *s, const char *new_path, int reset, qdp_reload_outcome_v1 *result)
 {
     bool was_quiesced;
     int r;
@@ -4963,11 +4993,16 @@ int pvg_backend_reload(PvgState *s, const char *new_path, int reset)
     if (was_quiesced) {
         pvg_memory_resume(s);
     }
-    r = pvg_backend_reload_body(s, new_path, reset);
+    r = pvg_backend_reload_body(s, new_path, reset, result);
     if (was_quiesced && !s->producers_stuck) {
         pvg_memory_quiesce(s);
     }
     return r;
+}
+
+int pvg_backend_reload(PvgState *s, const char *new_path, int reset)
+{
+    return pvg_backend_reload_result(s, new_path, reset, NULL);
 }
 
 /* =========================================================== warm swap (v3)
@@ -5007,7 +5042,7 @@ static int pvg_swap(void *priv, const char *arg)
 {
     PvgState *s = priv;
     if (!s) return -EINVAL;
-    if (s->producers_stuck) return -ENODEV;
+    if (s->producers_stuck || pvg_nested_down(s)) return -ENODEV;
     const char *a = arg ? arg : "";
     const pvg_backing_v1 *b = NULL;
     void *newh = NULL;
@@ -5069,8 +5104,25 @@ static int pvg_reload_op(void *priv, const char *path, uint32_t flags)
 {
     PvgState *s = priv;
     if (!s) return -EINVAL;
-    if (s->producers_stuck) return -ENODEV;
+    if (s->producers_stuck || pvg_nested_down(s)) return -ENODEV;
     return pvg_backend_reload(s, path, (flags & QDP_RELOAD_RESET) ? 1 : 0);
+}
+
+/* A capable core reports the branch it actually completed. The old v1 ops
+ * table and its reload_backend entry remain available to an older shim. */
+__attribute__((visibility("default")))
+int uvg_core_reload_outcome_v1(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                               qdp_reload_outcome_v1 *result)
+{
+    PvgState *s = priv;
+
+    if (!result || result->size < sizeof(*result) || !request_id) return -EINVAL;
+    *result = (qdp_reload_outcome_v1){
+        .size = sizeof(*result), .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = request_id,
+        .details = (flags & QDP_RELOAD_RESET) ? QDP_RELOAD_DETAIL_RESET : 0,
+    };
+    if (!s || s->producers_stuck || pvg_nested_down(s)) return -ENODEV;
+    return pvg_backend_reload_result(s, path, (flags & QDP_RELOAD_RESET) ? 1 : 0, result);
 }
 
 /* qdp v4 backend_report op: the reload health-gate reads this before and after
@@ -5087,10 +5139,10 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                " state_handover=%d handover_flush=%d device=%s path=%s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
-               (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
-               (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
+               (!s->producers_stuck && !pvg_nested_down(s) && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
+               (!s->producers_stuck && !pvg_nested_down(s) && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               s->producers_stuck ? "down" : "up", s->qmu_path ? s->qmu_path : "?", s->backend_banner,
+               (s->producers_stuck || pvg_nested_down(s)) ? "down" : "up", s->qmu_path ? s->qmu_path : "?", s->backend_banner,
                s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
@@ -6543,8 +6595,8 @@ static int pvg_core_control(void *priv, const char *line, uint32_t flags, const 
     PvgState *s = priv;
     char text[1024];
 
-    if (s->producers_stuck) {
-        reply->fn(reply->host, -ENODEV, "device is down after a failed producer barrier");
+    if (s->producers_stuck || pvg_nested_down(s)) {
+        reply->fn(reply->host, -ENODEV, "device is down after a failed reload or producer barrier");
         return 0;
     }
     if (!strcmp(line, "info")) {

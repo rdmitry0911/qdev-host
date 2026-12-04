@@ -29,6 +29,7 @@
 #include <sys/un.h>
 #include <sys/eventfd.h>
 #include <inttypes.h>
+#include <link.h>
 #include <stdarg.h>
 #include <pthread.h>
 #include <poll.h>
@@ -77,6 +78,8 @@ static const qdp_device_ops *ops;
 static void *priv;
 static qdp_setup_complete_fn plugin_setup_complete;
 static qdp_prepare_teardown_fn plugin_prepare_teardown;
+static qdp_reload_outcome_v1_fn plugin_reload_outcome;
+static qdp_reload_quarantine_v1_fn plugin_reload_quarantine;
 static bool attached;
 static guint vfu_watch;
 static int vfu_realized;          /* atomic: vfu_irq_trigger() is usable from plugin threads */
@@ -308,11 +311,25 @@ static void load_plugin(void)
     /* A dependency with a same-named symbol is not this plugin's hook. */
     qdp_setup_complete_fn ready = (qdp_setup_complete_fn)dlsym(h, QDP_SETUP_COMPLETE_SYMBOL);
     qdp_prepare_teardown_fn prepare = (qdp_prepare_teardown_fn)dlsym(h, QDP_PREPARE_TEARDOWN_SYMBOL);
+    void *outcome = dlsym(h, QDP_RELOAD_OUTCOME_SYMBOL);
+    void *quarantine = dlsym(h, QDP_RELOAD_QUARANTINE_SYMBOL);
     Dl_info own, ri, pi;
     if (ready && prepare && dladdr((void *)fn, &own) && dladdr((void *)ready, &ri) &&
         dladdr((void *)prepare, &pi) && own.dli_fbase == ri.dli_fbase && own.dli_fbase == pi.dli_fbase) {
         plugin_setup_complete = ready;
         plugin_prepare_teardown = prepare;
+    }
+    {
+        struct link_map *image = NULL, *outcome_owner = NULL, *quarantine_owner = NULL;
+        Dl_info oi, qi;
+
+        if (outcome && quarantine && dlinfo(h, RTLD_DI_LINKMAP, &image) == 0 && image &&
+            dladdr1(outcome, &oi, (void **)&outcome_owner, RTLD_DL_LINKMAP) &&
+            dladdr1(quarantine, &qi, (void **)&quarantine_owner, RTLD_DL_LINKMAP) &&
+            outcome_owner == image && quarantine_owner == image) {
+            plugin_reload_outcome = (qdp_reload_outcome_v1_fn)outcome;
+            plugin_reload_quarantine = (qdp_reload_quarantine_v1_fn)quarantine;
+        }
     }
     ops = fn();
     if (!ops || ops->abi_version < QDP_ABI_VERSION_MIN || ops->abi_version > QDP_ABI_VERSION) {
@@ -956,6 +973,8 @@ typedef struct {
     uint32_t flags;
     int fd;
     bool was_running, stopped, cont_ok;
+    bool outcome_seen, kept_stopped;
+    qdp_reload_outcome_v1 outcome;
     bool stop_lost;                  /* stop sent, its reply lost, the guest then found paused on the same monitor */
     bool stop_unknown, cont_unknown; /* sent, reply lost, and the guest's state could not be established */
     pid_t mon_pid;                   /* the monitor's identity at the first connect (SO_PEERCRED), 0: unknown */
@@ -972,7 +991,9 @@ struct core_req {
     char *line;
     uint32_t flags;                  /* QDP_CONTROL_VM_STOPPED from --vm-paused or a stop job */
     bool quiesce;
-    qdp_control_reply reply;         /* handed to the plugin; lives until the reply was taken */
+    qdp_control_reply_outcome_v1 reply; /* base layout is unchanged; lives through an async reply */
+    bool outcome_seen, bad_outcome;
+    qdp_reload_outcome_v1 outcome;
     int status;
     char *text;
     reload_job_t *job;               /* the vCPU stop of --vm-stopped */
@@ -1287,24 +1308,82 @@ static void *reload_job_cont_thread(void *data)
     return NULL;
 }
 
+/* Request ids are allocated on the host main loop and never reused. */
+static uint64_t reload_request_counter;
+static uint64_t reload_request_id(void)
+{
+    if (reload_request_counter == UINT64_MAX) return 0;
+    return ++reload_request_counter;
+}
+
+static void reload_protocol_error(qdp_reload_outcome_v1 *result, uint64_t request_id)
+{
+    int q = plugin_reload_quarantine ? plugin_reload_quarantine(priv, request_id) : -ENOTSUP;
+
+    *result = (qdp_reload_outcome_v1){
+        .size = sizeof(*result), .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = request_id,
+        .attempted = 1, .outcome = QDP_RELOAD_DOWN, .details = QDP_RELOAD_DETAIL_PROTOCOL_ERROR,
+    };
+    if (q) LOG("plugin quarantine could not drain (%d); its owners remain retained", q);
+}
+
+static void reload_log_outcome(const qdp_reload_outcome_v1 *result)
+{
+    if (!result || !result->attempted) return;
+    LOG("plugin reload request_id=%" PRIu64 " outcome=%s%s", result->request_id,
+        qdp_reload_outcome_name(result->outcome),
+        (result->details & QDP_RELOAD_DETAIL_PROTOCOL_ERROR) ? " reason=protocol-error" : "");
+}
+
+static void reload_outcome_suffix(char *buf, size_t len, const qdp_reload_outcome_v1 *result)
+{
+    if (!result || !result->attempted) { if (len) buf[0] = 0; return; }
+    snprintf(buf, len, " request_id=%" PRIu64 " outcome=%s%s%s%s", result->request_id,
+             qdp_reload_outcome_name(result->outcome),
+             (result->details & QDP_RELOAD_DETAIL_PROTOCOL_ERROR) ? " reason=protocol-error" : "",
+             (result->details & QDP_RELOAD_DETAIL_LOST) ? " state=lost" : "",
+             (result->details & QDP_RELOAD_DETAIL_RESET) ? " reset=1" : "");
+}
+
 /* quiesce -> plugin reload -> resume, on this loop; > 0: quiesce refused */
-static int reload_run(const char *path, uint32_t flags)
+static int reload_run(const char *path, uint32_t flags, qdp_reload_outcome_v1 *result, bool *outcome_seen)
 {
     bool did_q = false;
+    uint64_t id = plugin_reload_outcome ? reload_request_id() : 0;
+    int r;
+
+    *outcome_seen = false;
+    if (plugin_reload_outcome && !id) return -EOVERFLOW;
     if (v2.quiesce) {
         if (quiesce_cb(vfu) != 0) return 1;
         did_q = true;
     }
-    int r = v2.reload(priv, path, flags);
+    if (plugin_reload_outcome) {
+        *result = (qdp_reload_outcome_v1){ .size = sizeof(*result) };
+        r = plugin_reload_outcome(priv, path, flags, id, result);
+        if (!qdp_reload_outcome_v1_valid(result, id) ||
+            (!r && (!result->attempted || result->outcome != QDP_RELOAD_RELOADED))) {
+            reload_protocol_error(result, id);
+            r = -EPROTO;
+        }
+        *outcome_seen = true;
+        reload_log_outcome(result);
+    } else {
+        r = v2.reload(priv, path, flags);
+    }
     if (did_q) plugin_resume();
     return r == 0 ? 0 : (r < 0 ? r : -r);
 }
 
-static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, const char *note)
+static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, const char *note,
+                         const qdp_reload_outcome_v1 *result)
 {
+    char outcome[256];
+
     if (!c) return;
+    reload_outcome_suffix(outcome, sizeof(outcome), result);
     if (r == 1) ctl_reply(c, "err quiesce refused");
-    else if (r == 0) ctl_reply(c, "ok reloaded %s%s%s", path, (flags & QDP_RELOAD_RESET) ? " (reset)" : "", note ? note : "");
+    else if (r == 0) ctl_reply(c, "ok reloaded %s%s%s%s", path, (flags & QDP_RELOAD_RESET) ? " (reset)" : "", note ? note : "", outcome);
     else {
         /* D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK: the plugin's backend report names why a reload was
          * refused (e.g. the dlopen reason); the errno text alone ("No such file or directory")
@@ -1317,7 +1396,7 @@ static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, cons
             const char *q = strrchr(e, '\'');
             if (q && q > e) snprintf(why, sizeof(why), " (%.*s)", (int)(q - e), e);
         }
-        ctl_reply(c, "err reload: %s%s", strerror(-r), why);
+        ctl_reply(c, "err reload: %s%s%s%s", strerror(-r), why, note ? note : "", outcome);
     }
 }
 
@@ -1325,6 +1404,10 @@ static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, cons
 static gboolean reload_job_continue(reload_job_t *j)
 {
     pthread_t t;
+    if (j->stopped && j->outcome_seen && j->outcome.attempted && j->outcome.outcome == QDP_RELOAD_DOWN) {
+        j->kept_stopped = true;
+        return reload_job_done(j);
+    }
     if (!j->stopped) return reload_job_done(j);
     if (pthread_create(&t, NULL, reload_job_cont_thread, j) != 0) { j->cont_ok = false; return reload_job_done(j); }
     pthread_detach(t);
@@ -1361,7 +1444,7 @@ static gboolean reload_job_stopped(gpointer data)
         core_dispatch(j->core);          /* the plugin's reply continues the job (core_reply_main) */
         return G_SOURCE_REMOVE;
     }
-    j->r = reload_run(j->path, j->flags);
+    j->r = reload_run(j->path, j->flags, &j->outcome, &j->outcome_seen);
     j->t_reloaded = now_s();
     return reload_job_continue(j);
 }
@@ -1372,12 +1455,13 @@ static gboolean reload_job_done(gpointer data)
     reload_job_t *j = data;
     /* the continuation's outcome, for a guest this job stopped */
     g_autofree char *cont = NULL;
-    if (j->stopped && !j->cont_ok)
+    if (j->stopped && !j->kept_stopped && !j->cont_ok)
         cont = j->cont_unknown ?
             g_strdup_printf("QMP cont outcome unknown, the guest may still be paused (%s)", j->err) :
             g_strdup_printf("the guest's vCPUs could not be continued over QMP (%s)", j->err);
     if (j->stopped) {
-        if (cont) LOG("%s %s: QMP cont FAILED: %s", j->core ? "core" : "reload", j->path, cont);
+        if (j->kept_stopped) LOG("%s %s: guest vCPUs kept stopped because the device is down", j->core ? "core" : "reload", j->path);
+        else if (cont) LOG("%s %s: QMP cont FAILED: %s", j->core ? "core" : "reload", j->path, cont);
         else LOG("%s %s: guest vCPUs continued after %.0f ms stopped", j->core ? "core" : "reload", j->path,
                  (now_s() - j->t_stopped) * 1e3);
     }
@@ -1387,7 +1471,10 @@ static gboolean reload_job_done(gpointer data)
     if (j->fd >= 0) { close(j->fd); j->fd = -1; }
     if (j->core) {
         core_req_t *q = j->core;
-        if (j->r == 2 && j->stopped) {
+        if (j->kept_stopped) {
+            g_autofree char *old = g_strdup(q->text ? q->text : "core failed");
+            core_req_set(q, q->status, "%s; vCPUs kept stopped", old);
+        } else if (j->r == 2 && j->stopped) {
             /* refused after a stop that was applied (its reply lost): the refusal names the continuation */
             g_autofree char *t = g_strdup_printf("%s; %s", q->text ? q->text : "core refused",
                                                  cont ? cont : "the guest's vCPUs were continued");
@@ -1406,9 +1493,10 @@ static gboolean reload_job_done(gpointer data)
     } else if (cont) {
         if (j->c) ctl_reply(j->c, "err reload: %s, but %s", j->r == 0 ? "backend reloaded" : "backend reload failed", cont);
     } else {
-        g_autofree char *note = g_strdup_printf(" (vCPUs %s %.0f ms)", j->was_running ? "stopped" : "already stopped",
-                                                (now_s() - j->t_stopped) * 1e3);
-        reload_reply(j->c, j->r, j->path, j->flags, note);
+        g_autofree char *note = j->kept_stopped ? g_strdup(" (vCPUs kept stopped)") :
+            g_strdup_printf(" (vCPUs %s %.0f ms)", j->was_running ? "stopped" : "already stopped",
+                            (now_s() - j->t_stopped) * 1e3);
+        reload_reply(j->c, j->r, j->path, j->flags, note, j->outcome_seen ? &j->outcome : NULL);
     }
     ctl_t *c = j->c;
     g_free(j->refusal); g_free(j->path); g_free(j);
@@ -1470,8 +1558,10 @@ static void core_req_answer(core_req_t *q)
 {
     ctl_t *c = q->c;
     if (c) {
-        if (q->status == 0) ctl_reply(c, "ok %s", q->text ? q->text : "");
-        else ctl_reply(c, "err %s", q->text && *q->text ? q->text : strerror(q->status < 0 ? -q->status : EIO));
+        char outcome[256];
+        reload_outcome_suffix(outcome, sizeof(outcome), q->outcome_seen ? &q->outcome : NULL);
+        if (q->status == 0) ctl_reply(c, "ok %s%s", q->text ? q->text : "", outcome);
+        else ctl_reply(c, "err %s%s", q->text && *q->text ? q->text : strerror(q->status < 0 ? -q->status : EIO), outcome);
         c->busy = false;
     }
     core_req_free(q);
@@ -1480,8 +1570,15 @@ static void core_req_answer(core_req_t *q)
 static gboolean core_reply_main(gpointer data)
 {
     core_req_t *q = data;
+    if (q->bad_outcome) {
+        reload_protocol_error(&q->outcome, q->reply.request_id);
+        q->status = -EPROTO;
+    }
+    if (q->outcome_seen) reload_log_outcome(&q->outcome);
     if (q->job) {                    /* --vm-stopped: continue the vCPUs first */
         q->job->t_reloaded = now_s();
+        q->job->outcome_seen = q->outcome_seen;
+        q->job->outcome = q->outcome;
         return reload_job_continue(q->job);
     }
     core_req_answer(q);
@@ -1497,10 +1594,29 @@ static void core_reply_fn(void *host, int status, const char *text)
     q->status = status > 0 ? -status : status;
     g_idle_add(core_reply_main, q);
 }
+
+static void core_reply_outcome_fn(void *host, int status, const char *text, const qdp_reload_outcome_v1 *result)
+{
+    core_req_t *q = host;
+
+    q->outcome_seen = true;
+    q->bad_outcome = !qdp_reload_outcome_v1_valid(result, q->reply.request_id) ||
+                     (!status && (!result->attempted || result->outcome != QDP_RELOAD_RELOADED));
+    if (!q->bad_outcome) q->outcome = *result;
+    core_reply_fn(host, status, text);
+}
+
 static void core_dispatch(core_req_t *q)
 {
     uint32_t flags = q->flags | (attached ? QDP_CONTROL_ATTACHED : QDP_CONTROL_VM_STOPPED);
+    uint64_t id = plugin_reload_outcome ? reload_request_id() : 0;
     int r;
+
+    if (plugin_reload_outcome && !id) {
+        core_req_set(q, -EOVERFLOW, "reload request id space exhausted");
+        g_idle_add(core_reply_main, q);
+        return;
+    }
     if (q->quiesce) {
         /* QUIESCED states a quiesce that happened: a plugin without the (optional) quiesce op cannot be bracketed */
         if (!v2.quiesce) {
@@ -1515,8 +1631,11 @@ static void core_dispatch(core_req_t *q)
         }
         flags |= QDP_CONTROL_QUIESCED;
     }
-    q->reply = (qdp_control_reply){ .size = sizeof(q->reply), .host = q, .fn = core_reply_fn };
-    r = v5.control(priv, q->line, flags, &q->reply);
+    q->reply = (qdp_control_reply_outcome_v1){
+        .base = { .size = plugin_reload_outcome ? sizeof(q->reply) : sizeof(q->reply.base), .host = q, .fn = core_reply_fn },
+        .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = id, .fn_outcome = core_reply_outcome_fn,
+    };
+    r = v5.control(priv, q->line, flags, &q->reply.base);
     if (q->quiesce) plugin_resume();
     if (r != 0) {                    /* refused: the plugin never calls the reply */
         core_req_set(q, r < 0 ? r : -r, "%s", strerror(r < 0 ? -r : r));
@@ -1726,8 +1845,10 @@ static void ctl_command(ctl_t *c, char *line)
             reload_job_start(c, arg, flags);
             return;
         }
-        int r = reload_run(arg, flags);
-        reload_reply(c, r, arg, flags, NULL);
+        qdp_reload_outcome_v1 outcome;
+        bool outcome_seen;
+        int r = reload_run(arg, flags, &outcome, &outcome_seen);
+        reload_reply(c, r, arg, flags, NULL, outcome_seen ? &outcome : NULL);
     } else if (!strcmp(line, "backend")) {
         /* Backend health/identity report for the reload health-gate (v4). */
         char buf[4096];

@@ -311,6 +311,7 @@ typedef struct PvgState {
     int qmu_image_fd;              /* UD1-W6: the exact image of the libmlapi this Session runs on (-1: unknown) */
     int qmu_prev_image_fd;         /* the previous instance's image, kept until the next switch (rollback) */
     bool producers_stuck;          /* UD1-W6: a Session whose callback producers did not quiesce */
+    bool nested_reload_down;       /* reload failed without a usable successor or restored predecessor */
     void *stuck_next;              /* UD1-W6: this core copy's list of states whose producers did not quiesce */
 
     vfu_ctx_t *vfu;
@@ -451,6 +452,11 @@ typedef struct PvgState {
     uint64_t qmu_error_count;      /* QMU [ERROR] log lines (health gate)            */
     uint64_t qmu_gpu_restart_count;/* QMetal gpuRestart/GPU-hang log lines (health)  */
 } PvgState;
+
+static inline bool pvg_nested_down(PvgState *s)
+{
+    return pvg_atomic_read(&s->nested_reload_down);
+}
 
 /* ------------------------------------------------------------ logging */
 void pvg_log(PvgState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);

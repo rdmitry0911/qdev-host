@@ -193,7 +193,15 @@ typedef const uvg_core_ops *(*uvg_core_v1_fn)(void);
 
 /* Optional symbol from the admitted core image (the frozen v1 ops table does
  * not grow). Its output follows the request-associated QDP v1 outcome
- * contract. An old core lacking this symbol cannot report nested outcomes. */
+ * contract. An old core lacking this symbol cannot report nested outcomes.
+ *
+ * The call is synchronous. On every return it preserves priv, its image and
+ * the current quiesce owner until the host's paired resume has run, even if
+ * its outcome record is invalid. The shim may then quarantine it: no device
+ * operation or rollback is permitted, and it remains the teardown(priv)
+ * owner at process exit. The core must retain every resource still reachable
+ * by a producer until its own terminal barrier establishes otherwise; host
+ * service admission/drain is not such a barrier. */
 #define UVG_CORE_RELOAD_OUTCOME_SYMBOL "uvg_core_reload_outcome_v1"
 typedef int (*uvg_core_reload_outcome_v1_fn)(void *priv, const char *path, uint32_t flags, uint64_t request_id,
                                              qdp_reload_outcome_v1 *result);

@@ -62,7 +62,8 @@ typedef int (*qdp_prepare_teardown_fn)(void *priv);
  * that the old state was restored. The producer must fill size, version and
  * the caller's nonzero request_id on every reply. */
 #define QDP_RELOAD_OUTCOME_VERSION 1u
-#define QDP_RELOAD_OUTCOME_SYMBOL "qdp_reload_outcome_v1"
+#define QDP_RELOAD_OUTCOME_SYMBOL "qdp_reload_request_v1"
+#define QDP_RELOAD_QUARANTINE_SYMBOL "qdp_reload_quarantine_v1"
 #define QDP_RELOAD_RELOADED   1u
 #define QDP_RELOAD_ROLLED_BACK 2u
 #define QDP_RELOAD_DOWN       3u
@@ -79,10 +80,37 @@ typedef struct qdp_reload_outcome_v1 {
     uint32_t reserved;
 } qdp_reload_outcome_v1;
 
+static inline bool qdp_reload_outcome_v1_valid(const qdp_reload_outcome_v1 *r, uint64_t request_id)
+{
+    const uint32_t known = QDP_RELOAD_DETAIL_LOST | QDP_RELOAD_DETAIL_RESET | QDP_RELOAD_DETAIL_PROTOCOL_ERROR;
+
+    if (!r || r->size < sizeof(*r) || r->version != QDP_RELOAD_OUTCOME_VERSION || !request_id ||
+        r->request_id != request_id || r->attempted > 1 || r->reserved || (r->details & ~known)) return false;
+    if (!r->attempted) return r->outcome == 0 && !(r->details & (QDP_RELOAD_DETAIL_LOST | QDP_RELOAD_DETAIL_PROTOCOL_ERROR));
+    if (r->outcome < QDP_RELOAD_RELOADED || r->outcome > QDP_RELOAD_DOWN) return false;
+    return !(r->details & QDP_RELOAD_DETAIL_PROTOCOL_ERROR) || r->outcome == QDP_RELOAD_DOWN;
+}
+
+static inline const char *qdp_reload_outcome_name(uint32_t outcome)
+{
+    switch (outcome) {
+    case QDP_RELOAD_RELOADED: return "RELOADED";
+    case QDP_RELOAD_ROLLED_BACK: return "ROLLED_BACK";
+    case QDP_RELOAD_DOWN: return "DOWN";
+    default: return "";
+    }
+}
+
 /* An optional symbol in the plugin's own image. It runs in the same quiesce
  * bracket as v4 reload and returns its status; the disposition is in result. */
 typedef int (*qdp_reload_outcome_v1_fn)(void *priv, const char *path, uint32_t flags, uint64_t request_id,
                                         qdp_reload_outcome_v1 *result);
+
+/* A host requires this same-image companion before using the outcome
+ * channel. On a bad plugin result it gates further device operations and
+ * preserves the quiesce owner, producer-reachable state and exit ownership;
+ * it must not roll back or retire an unproven device. */
+typedef int (*qdp_reload_quarantine_v1_fn)(void *priv, uint64_t request_id);
 
 /* v5 control() flags: the host state the command runs in */
 #define QDP_CONTROL_QUIESCED   1u  /* the host quiesced the device around the call (core --quiesced) */

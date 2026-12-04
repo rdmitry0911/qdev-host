@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <link.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -64,6 +65,7 @@ static bool shim_test_fault(const char *point)
     return unlink(path) == 0;
 }
 #define SHIM_TEST_FAULT(point) shim_test_fault(point)
+#include "shim_outcome_faults.h"
 static void shim_test_hold_frame(void)
 {
     char path[512];
@@ -210,6 +212,7 @@ static void shim_test_log_sink_failure(uint64_t serial, int level)
 #define SHIM_TEST_LOG_SHUTDOWN() shim_test_marker("shim_logger_shutdown")
 #else
 #define SHIM_TEST_FAULT(point) false
+#define SHIM_TEST_CORRUPT_RESULT(result) ((void)0)
 #define SHIM_TEST_HOLD_FRAME() ((void)0)
 #define SHIM_TEST_HOLD_LOCK() ((void)0)
 #define SHIM_TEST_MARK_LOCK_BUSY() ((void)0)
@@ -241,6 +244,7 @@ typedef struct ShimCore {
     struct ShimCore    *next_resident;  /* retired cores kept mapped (teardown(NULL) at process exit) */
     void               *handle;
     const uvg_core_ops *ops;
+    uvg_core_reload_outcome_v1_fn nested_outcome;
     char               *path;          /* as given */
     uint64_t            serial;        /* load order (1 = the boot core) */
     ShimLogOwner       *log_owner;     /* process-lifetime identity and loss counts */
@@ -266,6 +270,9 @@ static struct {
     ShimCore           *active;          /* NULL: the device is down (a core reload and its rollback both failed) */
     ShimCore           *residents;       /* retired cores whose retire() kept them mapped */
     void               *priv;            /* the active core's device */
+    bool                quarantined;     /* active/priv retained; no further device operations */
+    ShimCore           *quiesce_owner;   /* original owner paired after a malformed nested result */
+    void               *quiesce_priv;
     char                envelope[64];    /* frozen at setup */
     bool                quiesced;        /* between the host's quiesce() and resume() */
     qdp_dma_region     *regions;         /* COPIES of the host's registered regions, in order: qdp.h promises the fd
@@ -873,7 +880,7 @@ static ssize_t tramp_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, b
     static bool reported;
 
     (void)ctx;
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         if (!is_write) {
             memset(buf, 0xff, count);    /* no device behind the BAR: all-ones, as a master abort */
         }
@@ -889,7 +896,7 @@ static ssize_t tramp_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, b
 static void tramp_intx(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
     (void)ctx;
-    if (sh.active) {
+    if (sh.active && !sh.quarantined) {
         sh.active->ops->intx_state(sh.priv, start, count, mask);
     }
 }
@@ -958,6 +965,7 @@ static int shim_load_core(const char *given, bool copy, ShimCore **out, char *wh
     int ifd = -1;
     bool same;
     uvg_core_v1_fn fn;
+    uvg_core_reload_outcome_v1_fn nested = NULL;
     const uvg_core_ops *ops;
     ShimCore *m;
     void *h;
@@ -995,6 +1003,17 @@ static int shim_load_core(const char *given, bool copy, ShimCore **out, char *wh
         snprintf(why, whylen, "%.600s exports no %s (not a uniq-vgpu core)", path, UVG_CORE_SYMBOL);
         r = -ENOEXEC;
         goto refuse;
+    }
+    {
+        /* dlsym(handle) also searches dependencies; the capability is valid
+         * only when its code is in the admitted core's own link-map. */
+        void *sym = dlsym(h, UVG_CORE_RELOAD_OUTCOME_SYMBOL);
+        struct link_map *image = NULL, *owner = NULL;
+        Dl_info info;
+
+        if (sym && dlinfo(h, RTLD_DI_LINKMAP, &image) == 0 && image &&
+            dladdr1(sym, &info, (void **)&owner, RTLD_DL_LINKMAP) && owner == image)
+            nested = (uvg_core_reload_outcome_v1_fn)sym;
     }
     if (ops->abi_major != UVG_CORE_ABI_MAJOR) {
         snprintf(why, whylen, "core %.600s speaks core ABI major %u, this shim major %u", path, ops->abi_major,
@@ -1045,6 +1064,7 @@ static int shim_load_core(const char *given, bool copy, ShimCore **out, char *wh
     }
     m->handle = h;
     m->ops = ops;
+    m->nested_outcome = nested;
     m->serial = ++sh.loads;
     m->log_owner = shim_logger_new_owner(m);
     if (!m->log_owner) {
@@ -1169,7 +1189,7 @@ static void shim_note_record(const uvg_record *rec)
 }
 
 /* The orchestrator (FIX_CANDIDATE 2.5).  Runs inside the host's quiesce, with the guest's vCPUs stopped. */
-static int shim_core_reload(const char *spec, uint32_t flags)
+static int shim_core_reload(const char *spec, uint32_t flags, qdp_reload_outcome_v1 *result)
 {
     /* A qmu= hint holds the full admitted PATH_MAX path and its prefix. */
     char path[PATH_MAX], why[768] = "", why2[768] = "", hint[PATH_MAX + sizeof("qmu=")] = "";
@@ -1196,7 +1216,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         shim_core_fail("a core reload runs inside the host's quiesce bracket");
         return -EBUSY;
     }
-    if (!old) {
+    if (!old || sh.quarantined) {
         shim_core_fail("the device is down (an earlier core reload and its rollback failed): cold restart");
         return -ENODEV;
     }
@@ -1253,10 +1273,15 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         return r;
     }
     lost = r != 0;               /* UVG_EXPORT_LOST, or any other positive result: never trusted as a hand-over */
+    if (result) {
+        result->attempted = 1;
+        if (lost) result->details |= QDP_RELOAD_DETAIL_LOST;
+    }
     if (lost) {
         snprintf(lost_why, sizeof(lost_why), "%s", why[0] ? why : "no reason given");
     }
     if (lost && !rec.bytes) {
+        if (result) result->outcome = QDP_RELOAD_DOWN;
         /* nothing can be created from it: the device goes down, the exporter's resources are released once */
         old->ops->free_record(&rec);
         shim_set_active(NULL);
@@ -1278,6 +1303,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         r = -EPROTO;
     }
     if (r == -ENOTRECOVERABLE) {
+        if (result) result->outcome = QDP_RELOAD_DOWN;
         /* the failed creation pinned the record's backing (its Session's producers did not cease): never roll back onto
          * it, never release it; the device goes down */
         rec.adopted = true;
@@ -1295,6 +1321,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
 
         /* 5. switch, then the old core frees its record and retires */
         rec.adopted = true;
+        if (result) result->outcome = QDP_RELOAD_RELOADED;
         shim_set_active(nw);
         sh.priv = np;
         old->ops->free_record(&rec);
@@ -1316,6 +1343,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
     /* 6. rollback: the successor retires, the old core is re-created from the same record */
     shim_log(0, "[ERROR] core %s refused the record at create: %s; rolling back to %s", path, why, old->path);
     if (shim_release(nw, NULL, "create refused") != 0) {
+        if (result) result->outcome = QDP_RELOAD_DOWN;
         rec.adopted = true; /* the undrained successor may still reach it */
         old->ops->free_record(&rec);
         shim_set_active(NULL);
@@ -1339,6 +1367,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         }
 
         if (r2 == 0) {
+            if (result) result->outcome = QDP_RELOAD_ROLLED_BACK;
             rec.adopted = true;
             sh.priv = again;
             old->ops->free_record(&rec);
@@ -1363,6 +1392,7 @@ static int shim_core_reload(const char *spec, uint32_t flags)
             return r;
         }
         old->ops->free_record(&rec);
+        if (result) result->outcome = QDP_RELOAD_DOWN;
         shim_set_active(NULL);
         sh.priv = NULL;
         shim_core_error("core %s refused the record at create (%s) and the rollback to %s failed (%s): guest GPU state "
@@ -1563,7 +1593,7 @@ static void shim_teardown(void *priv)
 
 static int shim_reset(void *priv, vfu_reset_type_t type)
 {
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         return type == VFU_RESET_LOST_CONN ? QDP_RESET_EXIT : 0;
     }
     return sh.active->ops->reset(sh.priv, type);
@@ -1571,7 +1601,7 @@ static int shim_reset(void *priv, vfu_reset_type_t type)
 
 static bool shim_get_scanout(void *priv, qdp_scanout *out)
 {
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         memset(out, 0, sizeof(*out));
         out->fd = -1;
         return false;
@@ -1583,24 +1613,33 @@ static int shim_quiesce(void *priv)
 {
     /* A resident core may still own producers. With no active core there is
      * no operation that can establish the qdp guest-memory quiesce promise. */
-    int r = sh.active ? sh.active->ops->quiesce(sh.priv) : (sh.residents ? -EBUSY : 0);
+    int r;
+
+    if (sh.quarantined) return -EBUSY;
+    r = sh.active ? sh.active->ops->quiesce(sh.priv) : (sh.residents ? -EBUSY : 0);
 
     if (r == 0) {
         sh.quiesced = true;
+        sh.quiesce_owner = sh.active;
+        sh.quiesce_priv = sh.priv;
     }
     return r;
 }
 
 static void shim_resume(void *priv)
 {
+    ShimCore *owner = sh.quarantined ? sh.quiesce_owner : sh.active;
+    void *owner_priv = sh.quarantined ? sh.quiesce_priv : sh.priv;
+
     sh.quiesced = false;
-    if (sh.active) {
-        sh.active->ops->resume(sh.priv);
-    }
+    if (owner) owner->ops->resume(owner_priv);
+    sh.quiesce_owner = NULL;
+    sh.quiesce_priv = NULL;
 }
 
 static void shim_dma_register(void *priv, const qdp_dma_region *region)
 {
+    if (sh.quarantined) return; /* a successful quiesce is required before host map changes */
     if (sh.nregions == sh.cap) {
         size_t cap = sh.cap ? sh.cap * 2 : 16;
         qdp_dma_region *n = SHIM_TEST_FAULT("shim_registry_grow") ? NULL : realloc(sh.regions, cap * sizeof(*n));
@@ -1631,6 +1670,7 @@ static bool shim_region_same(const qdp_dma_region *a, const qdp_dma_region *b)
 
 static void shim_dma_unregister(void *priv, const qdp_dma_region *region)
 {
+    if (sh.quarantined) return;
     if (sh.active) {
         sh.active->ops->dma_unregister(sh.priv, region);
     }
@@ -1645,7 +1685,7 @@ static void shim_dma_unregister(void *priv, const qdp_dma_region *region)
 
 static bool shim_get_cursor(void *priv, qdp_cursor *out)
 {
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         memset(out, 0, sizeof(*out));
         return false;
     }
@@ -1654,7 +1694,7 @@ static bool shim_get_cursor(void *priv, qdp_cursor *out)
 
 static int shim_ui_info(void *priv, const qdp_ui_info *info)
 {
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         return -ENODEV;
     }
     return sh.active->ops->ui_info ? sh.active->ops->ui_info(sh.priv, info) : -ENOTSUP;
@@ -1667,22 +1707,109 @@ static const char *shim_abi_tag(void *priv)
 
 static int shim_swap(void *priv, const char *arg)
 {
-    if (!sh.active) {
+    if (!sh.active || sh.quarantined) {
         return -ENODEV;
     }
     return sh.active->ops->swap ? sh.active->ops->swap(sh.priv, arg) : -ENOTSUP;
 }
 
+/* A quarantine keeps the current owner mapped. If the operation changed
+ * cores, this is the current quiesce owner, not the retired predecessor. */
+static int shim_quarantine_current(void)
+{
+    ShimCore *m = sh.active;
+
+    if (sh.quarantined) return 0;
+    if (sh.quiesced) {
+        sh.quiesce_owner = m;
+        sh.quiesce_priv = sh.priv;
+    }
+    sh.quarantined = true;
+    return m ? shim_service_close_core(m, false) : 0;
+}
+
+__attribute__((visibility("default")))
+int qdp_reload_quarantine_v1(void *priv, uint64_t request_id)
+{
+    if (priv != &sh || !request_id) return -EINVAL;
+    return shim_quarantine_current();
+}
+
+static int shim_reload_outcome(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                               qdp_reload_outcome_v1 *result)
+{
+    qdp_reload_outcome_v1 nested = { .size = sizeof(nested) };
+    ShimCore *m;
+    int r;
+
+    if (!result || result->size < sizeof(*result) || !request_id) return -EINVAL;
+    *result = (qdp_reload_outcome_v1){
+        .size = sizeof(*result), .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = request_id,
+        .details = (flags & QDP_RELOAD_RESET) ? QDP_RELOAD_DETAIL_RESET : 0,
+    };
+    sh.core_error_pending = false;
+    if (path && !strncmp(path, "core:", 5)) {
+        return shim_core_reload(path + 5, flags, result);
+    }
+    if (!sh.active || sh.quarantined) {
+        shim_core_fail("device is down; restart is required");
+        return -ENODEV;
+    }
+    m = sh.active;
+    if (!m->nested_outcome) {
+        shim_core_fail("legacy core cannot report nested reload outcome");
+        return -ENOTSUP;
+    }
+    if (!sh.quiesced) {
+        shim_core_fail("nested reload needs the host's quiesce bracket");
+        return -EBUSY;
+    }
+    r = m->nested_outcome(sh.priv, path, flags, request_id, &nested);
+    if (r > 0) r = -r;
+    if (!qdp_reload_outcome_v1_valid(&nested, request_id) ||
+        (!r && (!nested.attempted || nested.outcome != QDP_RELOAD_RELOADED))) {
+        int drain;
+
+        /* No outcome bytes authorize a rollback, release or retirement. Keep
+         * this exact core and priv for the paired resume and process exit. */
+        drain = shim_quarantine_current();
+        *result = (qdp_reload_outcome_v1){
+            .size = sizeof(*result), .version = QDP_RELOAD_OUTCOME_VERSION, .request_id = request_id,
+            .attempted = 1, .outcome = QDP_RELOAD_DOWN,
+            .details = QDP_RELOAD_DETAIL_PROTOCOL_ERROR | ((flags & QDP_RELOAD_RESET) ? QDP_RELOAD_DETAIL_RESET : 0),
+        };
+        shim_core_error("core %s version=%s request_id=%" PRIu64 " outcome=DOWN reason=protocol-error%s",
+                        m->path, m->ops->build_id ? m->ops->build_id : "?", request_id,
+                        drain ? "; service drain incomplete, core retained" : "");
+        return -EPROTO;
+    }
+    *result = nested;
+    return r;
+}
+
+/* A host with the old v4 callback supplies no request id/outcome channel.
+ * Its nested operation must be refused before calling even a capable core. */
 static int shim_reload(void *priv, const char *path, uint32_t flags)
 {
     sh.core_error_pending = false;
-    if (path && !strncmp(path, "core:", 5)) {
-        return shim_core_reload(path + 5, flags);
-    }
-    if (!sh.active) {
-        return -ENODEV;
-    }
-    return sh.active->ops->reload_backend ? sh.active->ops->reload_backend(sh.priv, path, flags) : -ENOTSUP;
+    if (path && !strncmp(path, "core:", 5))
+        return shim_core_reload(path + 5, flags, NULL); /* old-host outer policy remains separately qualified */
+    if (!sh.active || sh.quarantined) return -ENODEV;
+    if (!sh.active->nested_outcome)
+        shim_core_fail("legacy core cannot report nested reload outcome");
+    else
+        shim_core_fail("host cannot report reload outcomes");
+    return -ENOTSUP;
+}
+
+__attribute__((visibility("default")))
+int qdp_reload_request_v1(void *priv, const char *path, uint32_t flags, uint64_t request_id,
+                          qdp_reload_outcome_v1 *result)
+{
+    int r = shim_reload_outcome(priv, path, flags, request_id, result);
+    if (result) SHIM_TEST_CORRUPT_RESULT(result);
+    return r;
+}
 }
 
 /* The core's report, then the shim's fields.  qdev-host reads the reason of a refused reload from the report's
@@ -1696,12 +1823,12 @@ static const char *shim_backend_report(void *priv, char *buf, size_t len)
     if (!buf || !len) {
         return NULL;
     }
-    if (sh.active && sh.active->ops->backend_report) {
+    if (sh.active && !sh.quarantined && sh.active->ops->backend_report) {
         cr = sh.active->ops->backend_report(sh.priv, core, sizeof(core));
     }
     if (!cr) {
         snprintf(core, sizeof(core), "envelope=%s state_handover=0 device=%s last_reload_error=''", sh.envelope,
-                 sh.active ? "up" : "down");
+                 sh.active && !sh.quarantined ? "up" : "down");
     }
     if (sh.core_error_pending) {
         char *e = strstr(core, "last_reload_error='");
@@ -1732,6 +1859,8 @@ static const char *shim_backend_report(void *priv, char *buf, size_t len)
 static void shim_control_reload(char *args, uint32_t flags, const qdp_control_reply *reply)
 {
     bool reset = false, allow_unflushed = false, allow_loss = false, bad = false;
+    const qdp_control_reply_outcome_v1 *extended = NULL;
+    qdp_reload_outcome_v1 outcome = { .size = sizeof(outcome) };
     char *spec = NULL, *save = NULL, text[1024];
     int r;
 
@@ -1788,15 +1917,24 @@ static void shim_control_reload(char *args, uint32_t flags, const qdp_control_re
             return;
         }
     }
-    r = shim_reload(NULL, spec, reset ? QDP_RELOAD_RESET : 0);
+    if (reply->size >= sizeof(*extended)) {
+        const qdp_control_reply_outcome_v1 *candidate = (const void *)reply;
+        if (candidate->version == QDP_RELOAD_OUTCOME_VERSION && candidate->request_id && candidate->fn_outcome)
+            extended = candidate;
+    }
+    r = extended ? shim_reload_outcome(NULL, spec, reset ? QDP_RELOAD_RESET : 0, extended->request_id, &outcome) :
+                   shim_reload(NULL, spec, reset ? QDP_RELOAD_RESET : 0);
     if (r == 0) {
         snprintf(text, sizeof(text), "reloaded %s%s", spec, reset ? " (reset)" : "");
-        reply->fn(reply->host, 0, text);
     } else {
         snprintf(text, sizeof(text), "reload: %s (%s)", strerror(-r),
                  sh.core_error_pending ? sh.last_core_error : "see the backend report");
-        reply->fn(reply->host, r, text);
     }
+    if (extended) {
+        SHIM_TEST_CORRUPT_RESULT(&outcome);
+        extended->fn_outcome(reply->host, r, text, &outcome);
+    }
+    else reply->fn(reply->host, r, text);
 }
 
 static int shim_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
@@ -1837,7 +1975,7 @@ static int shim_control(void *priv, const char *line, uint32_t flags, const qdp_
         free(args);
         return 0;
     }
-    if (sh.active && sh.active->ops->control) {
+    if (sh.active && !sh.quarantined && sh.active->ops->control) {
         return sh.active->ops->control(sh.priv, line, flags, reply);
     }
     snprintf(text, sizeof(text), "no core command '%.200s' (%s)", line, sh.active ? "the core has no control" :

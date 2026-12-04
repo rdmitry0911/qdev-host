@@ -192,7 +192,7 @@ plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c p
 	rm -f $@.c.o $@.cpp.o
 
 # the shim's test build (one-shot allocation faults under UVG_TEST_FAULT_DIR; never shipped)
-plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
+plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) plugins/uniq-vgpu/shim_outcome_faults.h $(VFU_DEP)
 	@mkdir -p plugins/uniq-vgpu/test-stubs
 	$(CC) $(CFLAGS) -DUVG_SHIM_TEST_FAULTS -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
 	    -o $@ $(UVG_SHIM_SRC) -ldl
