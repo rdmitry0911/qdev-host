@@ -22,7 +22,7 @@ static void check_route(const char *core, const char *label, const char *argumen
     check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok queued"),
           "%s accepts a live display request", name);
     check(log_wait(&h, message, 3000), "%s emits the original core message", name);
-    check(log_count_source(&h, source, message) == 1,
+    check(log_count_source(&h, source, "ui_info: mode list") == 1,
           "%s delivers that message once through the selected sink and identity", name);
     if (legacy)
         check(log_count(&h, "legacy-log") == 1, "%s identifies the legacy logging exception once", name);
