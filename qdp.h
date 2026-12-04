@@ -44,6 +44,15 @@
 #define QDP_ABI_VERSION 5
 #define QDP_ABI_VERSION_MIN 1
 
+/* Optional paired plugin lifecycle symbols. The host resolves both from the
+ * plugin itself and sets the capability only when it will call both. These do
+ * not change any qdp_device_ops or qdp_host_ops layout. */
+#define QDP_HOST_LIFECYCLE_HOOKS 1u
+#define QDP_SETUP_COMPLETE_SYMBOL "qdp_setup_complete_v1"
+#define QDP_PREPARE_TEARDOWN_SYMBOL "qdp_prepare_teardown_v1"
+typedef void (*qdp_setup_complete_fn)(void *priv);
+typedef int (*qdp_prepare_teardown_fn)(void *priv);
+
 /* v4 reload() flags */
 #define QDP_RELOAD_RESET 1u    /* trigger the in-place device-reset re-handshake */
 
@@ -185,6 +194,11 @@ typedef struct qdp_host_env {
     uint32_t        edid_len;
     /* v2 */
     const qdp_host_ops *host_ops;  /* never NULL for a v2 plugin */
+    /* Optional, present only when size covers it. If HOOKS is set the host
+     * calls setup_complete after setup returns, and prepare_teardown before
+     * any host resource destruction or teardown; a nonzero prepare result
+     * requires immediate failure exit without resource destruction. */
+    uint32_t host_lifecycle_caps;
 } qdp_host_env;
 
 /* ---------------------------------------------------------------- ABI v5 */

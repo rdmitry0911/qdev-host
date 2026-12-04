@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #define STUB_MAX_SLOTS 256
+#define STUB_LOG_BURST_COUNT 8192u
 
 typedef struct stub_slot {
     char     id[16];
@@ -19,6 +20,9 @@ typedef struct stub_slot {
              report, control, irq_delivered;
     uint64_t scan_ino;
     uint32_t created_quiesced, replayed, refuse_quiesce;
+    uint32_t service_attempts; /* independent attempts, not forwards */
+    int32_t service_irq_result;
+    uint32_t frame_done, watch_closed, watch_done, stderr_locked, shim_log_attempts;
     char     from[16];          /* STUB_ID of the record this copy was created from */
     char     skipped[32];       /* the last optional tag it skipped */
     char     probe_hint[256];   /* "opts|hint" its probe got */
@@ -29,6 +33,9 @@ typedef struct stub_shm {
     uint32_t  next;
     uint32_t  pad;
     stub_slot slot[STUB_MAX_SLOTS];
+    uint64_t  service_frame_sequence; /* shared across test-core generations */
+    uint32_t  irq_a_done, irq_b_done;
+    int32_t   irq_a_result, irq_b_result;
 } stub_shm;
 
 #endif

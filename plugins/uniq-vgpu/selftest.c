@@ -117,6 +117,10 @@ static char last_ui_info_refusal[4096];
 static int display_ppi_lines;
 static char last_display_ppi[4096];
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
+#define UVG_SELFTEST_LOG_PROVENANCE 1
+#define UVG_SELFTEST_RAW_LOG_PROVENANCE 1
+static int callback_log_lines, fallback_log_lines, raw_log_lines, logger_drop_summaries;
+static int stderr_observation_lost;
 
 static int host_irq_trigger(void *host, uint32_t subindex)
 {
@@ -148,17 +152,26 @@ static void host_cursor_changed(void *host)
     pthread_mutex_unlock(&host_lock);
 }
 
-static void host_log(void *host, int level, const char *fmt, ...)
+/* Caller holds host_lock. Both admitted callbacks and shim-sink records use
+ * the same classifications, but their provenance remains distinct. */
+static void observe_log_locked(const char *line, int level)
 {
-    char line[4096];
-    va_list ap;
+    const char *summary = line;
+    int lost_level;
+    uint64_t lost;
 
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
-    va_end(ap);
-    pthread_mutex_lock(&host_lock);
-    log_lines++;
     line_seq++;
+    if (!strncmp(summary, "[shim] ", 7)) summary += 7;
+    else if (!strncmp(summary, "core #", 6)) {
+        summary = strchr(summary, ' ');
+        if (summary) summary = strchr(summary + 1, ' ');
+        if (summary) summary++;
+    }
+    if (summary && sscanf(summary, "level=%d dropped=%" SCNu64, &lost_level, &lost) == 2 &&
+        lost_level >= 0 && lost_level <= 3 && lost) {
+        logger_drop_summaries++;
+        return;
+    }
     if (strstr(line, "QMU_DEVICE_RESET_LIFECYCLE phase=complete status=0")) {
         qmu_reset_done++;
     }
@@ -193,11 +206,28 @@ static void host_log(void *host, int level, const char *fmt, ...)
         snprintf(last_refusal, sizeof(last_refusal), "%s", line);
     } else if (strstr(line, "[uniq-vgpu-ml][qmetal][ERROR]")) {
         qmetal_errors++;
-    } else if (strstr(line, "[ERROR]")) {
+    } else if (strstr(line, "[ERROR]") || level == 0) {
         plugin_errors++;
     }
+}
+
+static void host_log(void *host, int level, const char *fmt, ...)
+{
+    char line[4096], echo[4096];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&host_lock);
+    log_lines++;
+    callback_log_lines++;
+    observe_log_locked(line, level);
     pthread_mutex_unlock(&host_lock);
-    fprintf(stderr, "host-log[%d] %s\n", level, line);
+    /* A callback's echo is one framed line even if its message is multiline. */
+    snprintf(echo, sizeof(echo), "%s", line);
+    for (char *p = echo; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+    fprintf(stderr, "host-log[%d] %s\n", level, echo);
 }
 
 /* ------ live banner capture: libmlapi prints "[qmetal] libmlapi built ..."
@@ -206,45 +236,167 @@ static void host_log(void *host, int level, const char *fmt, ...)
  * stderr through a pipe and scan it for the banner line. */
 static char live_banner[256];
 static int banner_real_err = -1;
+static int banner_tee_fd = -1;
+static bool banner_capture_started;
+static int banner_tee_lost;
+
+/* The console tee may stall; it must never stall the evidence reader. */
+static void *banner_tee(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    char buf[4096];
+    bool output_ok = true;
+    sigset_t set;
+    ssize_t n;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    for (;;) {
+        n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) __atomic_store_n(&banner_tee_lost, 1, __ATOMIC_RELEASE);
+            break;
+        }
+        size_t pos = 0;
+        while (output_ok && pos < (size_t)n) {
+            ssize_t w = write(banner_real_err, buf + pos, (size_t)n - pos);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                output_ok = false;
+                __atomic_store_n(&banner_tee_lost, 1, __ATOMIC_RELEASE);
+            } else {
+                pos += (size_t)w;
+            }
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
+static void banner_observe_line(char *line)
+{
+    const char prefix[] = "[uniq-vgpu][shim] ";
+    const char *payload = NULL;
+    int payload_level = -1;
+    char *b;
+
+    b = strstr(line, "libmlapi built");
+    if (b) {
+        pthread_mutex_lock(&host_lock);
+        snprintf(live_banner, sizeof(live_banner), "%.200s", b);
+        pthread_mutex_unlock(&host_lock);
+    }
+    /* Callback messages were already counted synchronously in host_log. */
+    if (!strncmp(line, "host-log[", 9)) return;
+    if (!strncmp(line, prefix, sizeof(prefix) - 1)) {
+        const char *p = line + sizeof(prefix) - 1;
+        char *end;
+        if (!strncmp(p, "core #", 6)) {
+            p = strchr(p, ' ');
+            if (!p) return;
+            p = strchr(p + 1, ' ');
+            if (!p) return;
+            p++;
+        }
+        if (!strncmp(p, "level=", 6)) {
+            long level = strtol(p + 6, &end, 10);
+            if (end != p + 6 && level >= 0 && level <= 3 && *end == ' ') {
+                payload_level = (int)level;
+                payload = end + 1;
+            }
+        }
+    }
+    if (payload) {
+        pthread_mutex_lock(&host_lock);
+        fallback_log_lines++;
+        observe_log_locked(payload, payload_level);
+        pthread_mutex_unlock(&host_lock);
+    } else if (!strncmp(line, "[uniq-vgpu-ml]", sizeof("[uniq-vgpu-ml]") - 1) ||
+               (!strncmp(line, "[qmetal]", sizeof("[qmetal]") - 1) &&
+                (strstr(line, "[ERROR]") || strstr(line, "QMU_DEVICE_RESET_LIFECYCLE")))) {
+        pthread_mutex_lock(&host_lock);
+        raw_log_lines++;
+        observe_log_locked(line, -1);
+        if (strstr(line, "[logger] dropped ")) logger_drop_summaries++;
+        pthread_mutex_unlock(&host_lock);
+    }
+}
+
 static void *banner_reader(void *arg)
 {
     int rfd = (int)(intptr_t)arg;
     char buf[8192];
+    char line[8192];
+    size_t used = 0;
+    bool overflow = false;
+    sigset_t set;
     ssize_t n;
-    while ((n = read(rfd, buf, sizeof(buf) - 1)) > 0) {
-        if (banner_real_err >= 0) { (void)!write(banner_real_err, buf, n); }
-        buf[n] = 0;
-        /* setup-time plugin lines go to stderr (the host log opens when setup returns) */
-        char *d = strstr(buf, "[uniq-vgpu-ml][display] display-ppi=");
-        if (d) {
-            char *e = strchr(d, '\n');
-            pthread_mutex_lock(&host_lock);
-            display_ppi_lines++;
-            snprintf(last_display_ppi, sizeof(last_display_ppi), "%.*s", e ? (int)(e - d) : 400, d);
-            pthread_mutex_unlock(&host_lock);
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                if (!overflow) {
+                    line[used] = '\0';
+                    banner_observe_line(line);
+                }
+                used = 0;
+                overflow = false;
+            } else if (!overflow && used + 1 < sizeof(line)) {
+                line[used++] = buf[i];
+            } else if (!overflow) {
+                overflow = true;
+                pthread_mutex_lock(&host_lock);
+                stderr_observation_lost++;
+                pthread_mutex_unlock(&host_lock);
+            }
         }
-        char *b = strstr(buf, "libmlapi built");
-        if (b) {
-            char *e = strchr(b, '\n');
-            pthread_mutex_lock(&host_lock);
-            snprintf(live_banner, sizeof(live_banner), "%.*s", e ? (int)(e - b) : 200, b);
-            pthread_mutex_unlock(&host_lock);
+        for (ssize_t pos = 0; pos < n;) {
+            size_t len = (size_t)(n - pos) > 4096 ? 4096 : (size_t)(n - pos);
+            ssize_t w = write(banner_tee_fd, buf + pos, len);
+            if (w < 0 && errno == EINTR) continue;
+            if (w != (ssize_t)len) __atomic_store_n(&banner_tee_lost, 1, __ATOMIC_RELEASE);
+            pos += (ssize_t)len;
         }
     }
+    close(rfd);
     return NULL;
 }
 static void banner_capture_start(void)
 {
-    int pfd[2];
-    pthread_t t;
+    int pfd[2], tee[2], flags;
+    pthread_t reader, writer;
+    if (banner_capture_started) return;
     fflush(stderr);
     banner_real_err = dup(2);
-    if (pipe(pfd) != 0) { return; }
-    dup2(pfd[1], 2);
+    if (banner_real_err < 0) return;
+    if (pipe2(pfd, O_CLOEXEC) != 0) { close(banner_real_err); banner_real_err = -1; return; }
+    if (pipe2(tee, O_CLOEXEC) != 0) {
+        close(pfd[0]); close(pfd[1]); close(banner_real_err); banner_real_err = -1; return;
+    }
+    flags = fcntl(tee[1], F_GETFL);
+    if (flags < 0 || fcntl(tee[1], F_SETFL, flags | O_NONBLOCK) < 0 ||
+        pthread_create(&writer, NULL, banner_tee, (void *)(intptr_t)tee[0]) != 0) {
+        close(tee[0]); close(tee[1]); close(pfd[0]); close(pfd[1]);
+        close(banner_real_err); banner_real_err = -1; return;
+    }
+    banner_tee_fd = tee[1];
+    if (pthread_create(&reader, NULL, banner_reader, (void *)(intptr_t)pfd[0]) != 0) {
+        close(pfd[0]); close(pfd[1]); close(tee[1]); pthread_join(writer, NULL);
+        close(banner_real_err); banner_real_err = -1; banner_tee_fd = -1; return;
+    }
+    if (dup2(pfd[1], 2) < 0) {
+        close(pfd[1]); pthread_join(reader, NULL); close(tee[1]); pthread_join(writer, NULL);
+        close(banner_real_err); banner_real_err = -1; banner_tee_fd = -1; return;
+    }
     close(pfd[1]);
     setvbuf(stderr, NULL, _IONBF, 0);
-    pthread_create(&t, NULL, banner_reader, (void *)(intptr_t)pfd[0]);
-    pthread_detach(t);
+    banner_capture_started = true;
+    pthread_detach(reader);
+    pthread_detach(writer);
 }
 static void get_live_banner(char *out, size_t len)
 {
@@ -675,6 +827,8 @@ int main(int argc, char **argv)
     qdp_host_env env = { .size = sizeof(env), .host_ops = &host_ops };
     const qdp_device_ops *ops;
     qdp_plugin_v1_fn fn;
+    qdp_setup_complete_fn ready;
+    qdp_prepare_teardown_fn prepare;
     vfu_ctx_t *ctx;
     void *priv = NULL, *h;
     uint8_t *cfg, *guest;
@@ -754,6 +908,9 @@ int main(int argc, char **argv)
     if (core_reload_n > 100) core_reload_n = 100;   /* the 10h ring (60 KiB) holds 100 cycles of 17 stamped commands */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    banner_capture_start();
+    CHECK(banner_capture_started, "stderr observation started before plugin setup");
+
     /* 1. plugin ABI */
     h = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
     CHECK(h != NULL, "dlopen %s%s%s", plugin, h ? "" : ": ", h ? "" : dlerror());
@@ -761,6 +918,9 @@ int main(int argc, char **argv)
         return 1;
     }
     fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
+    ready = (qdp_setup_complete_fn)dlsym(h, QDP_SETUP_COMPLETE_SYMBOL);
+    prepare = (qdp_prepare_teardown_fn)dlsym(h, QDP_PREPARE_TEARDOWN_SYMBOL);
+    if (ready && prepare) env.host_lifecycle_caps = QDP_HOST_LIFECYCLE_HOOKS;
     ops = fn ? fn() : NULL;
     CHECK(ops && ops->abi_version >= 3 && !strcmp(ops->name, "uniq-vgpu"),
           "qdp_plugin_v1: abi %u name %s", ops ? ops->abi_version : 0, ops ? ops->name : "-");
@@ -821,6 +981,7 @@ int main(int argc, char **argv)
     if (r) {
         return 1;
     }
+    if (ready && prepare) ready(priv);
     CHECK(bar0_cb && bar0_size == 0x4000 && bar0_fd == -1 &&
           bar0_flags == (VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM),
           "BAR0: %zu bytes, flags 0x%x (RW|MEM: 32-bit, non-prefetchable), fd %d (trapped)",
@@ -963,6 +1124,7 @@ int main(int argc, char **argv)
             printf("FAIL reset(VFU_RESET_LOST_CONN) returned %d with exit-on-disconnect on\n", r);
             return 1;
         }
+        if (prepare && prepare(priv) != 0) _exit(EXIT_FAILURE);
         ops->teardown(priv);
         printf("PASS reset(VFU_RESET_LOST_CONN) returned QDP_RESET_EXIT; teardown done\n");
         fflush(stdout);
@@ -1431,8 +1593,9 @@ int main(int argc, char **argv)
     r = ops->reset(priv, VFU_RESET_DEVICE);
     CHECK(r == 0 && rd(PVG_REG_DISPLAY_PORT_COUNT) == 1, "VFU_RESET_DEVICE: %d, registers live", r);
 
-    CHECK(get_int(&plugin_errors) == 0, "no plugin [ERROR] lines (%d host-log lines seen)",
-          get_int(&log_lines));
+    CHECK(!(ready && prepare) && get_int(&plugin_errors) == 0,
+          "no plugin [ERROR] lines (%d host-log lines seen%s)", get_int(&log_lines),
+          ready && prepare ? "; shim logger checkpoint unavailable" : "");
     printf("INFO QMetal [ERROR] log lines: %d\n", get_int(&qmetal_errors));
 
     /* 10b. IN-PROCESS REAL-RENDERER RELOAD (L-WARMSWAP-INPROC-RELOAD)
@@ -2571,9 +2734,13 @@ int main(int argc, char **argv)
         CHECK(ok == core_reload_n && px_ok == ok && ui_ok == ok && fw_ok == ok,
               "core reload: every handover kept valid equal contents (%d), the UI list (%d) and the firmware identity "
               "(%d) of %d cycles", px_ok, ui_ok, fw_ok, core_reload_n);
-        CHECK(get_int(&qmetal_errors) == errs0 && get_int(&plugin_errors) == perr0,
-              "core reload: 0 new QMU and plugin [ERROR] lines (%d, %d)", get_int(&qmetal_errors) - errs0,
+        CHECK(false, "core reload: zero-error observation needs an observable bounded logger checkpoint "
+              "(observed QMU/plugin errors %d, %d)", get_int(&qmetal_errors) - errs0,
               get_int(&plugin_errors) - perr0);
+        CHECK(banner_capture_started && !get_int(&stderr_observation_lost) &&
+              !__atomic_load_n(&banner_tee_lost, __ATOMIC_ACQUIRE) && !get_int(&logger_drop_summaries),
+              "core reload: stderr capture and logger reported no observed loss (callback %d, fallback %d, summaries %d)",
+              get_int(&callback_log_lines), get_int(&fallback_log_lines), get_int(&logger_drop_summaries));
         CHECK(core_reload_n >= CORE_RESIDUE_MIN_CYCLES && ok == core_reload_n,
               "core reload residue: %d of %d cycles completed (the gate needs >= %d)", ok, core_reload_n,
               CORE_RESIDUE_MIN_CYCLES);
@@ -2626,6 +2793,7 @@ int main(int argc, char **argv)
 
     /* 11. quit stop phase */
     t0 = now_s();
+    if (prepare && prepare(priv) != 0) _exit(EXIT_FAILURE);
     ops->teardown(priv);
     printf("INFO teardown (quit stop phase) %.2f s\n", now_s() - t0);
     CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == 0xffffffff, "MMIO after the stop phase reads all-ones");

@@ -196,6 +196,22 @@ static int log_count(Host *h, const char *needle)
     return n;
 }
 
+/* Host callbacks and the shim sink share this file after the logger switch.
+ * Count only complete lines from the named source, with the expected text. */
+static int log_count_source(Host *h, const char *prefix, const char *needle)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[8192];
+    size_t n = strlen(prefix);
+    int count = 0;
+
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f))
+        if (!strncmp(line, prefix, n) && strchr(line, '\n') && strstr(line + n, needle)) count++;
+    fclose(f);
+    return count;
+}
+
 /* ------------------------------------------------------------------------------------------------ control socket */
 static int ctl_open(Host *h)
 {
@@ -1699,6 +1715,128 @@ static void test_control_vm_stopped(void)
     pthread_join(qmp.thread, NULL);
 }
 
+/* D-G2-RELOAD-SCOPE: monitor and stub-core boundary doubles exercise the
+ * production host and shim. A successful rollback continues a VM which this
+ * host stopped; if both creates fail, it stays stopped for recovery. */
+static void test_qmp_rollback_disposition(void)
+{
+    printf("== S5e QMP disposition after rollback\n");
+    for (int control = 0; control != 2; ++control) {
+        for (int both_fail = 0; both_fail != 2; ++both_fail) {
+            Host h = { 0 };
+            char qpath[96], args[600], name[64];
+            stub_slot *old;
+            uint32_t after;
+
+            snprintf(qpath, sizeof(qpath), "%s/g2-%d-%d.qmp", rundir, control, both_fail);
+            snprintf(name, sizeof(name), "g2-qmp-%d-%d", control, both_fail);
+            snprintf(args, sizeof(args), "core=%s", stub(both_fail ? "failcreate" : "A"));
+            qmp.stopped = qmp.stops = qmp.conts = 0;
+            qmp_start(qpath);
+            host_extra[0] = "--vm-qmp";
+            host_extra[1] = qpath;
+            host_start(&h, name, args, NULL);
+            host_extra[0] = host_extra[1] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S5e host start control=%d both_fail=%d", control, both_fail);
+            } else {
+                client_connect(&h);
+                old = slot_of(bar0(0));
+                if (control)
+                    ctl(&h, "core --vm-stopped --quiesced reload core:%s", stub("failcreate"));
+                else
+                    ctl(&h, "reload core:%s", stub("failcreate"));
+                after = bar0(0);
+                if (both_fail) {
+                    check(old && old->create == 2 && old->create_failed == 1 &&
+                          starts(reply, "err ") && after == 0xffffffffu &&
+                          qmp.stops == 1 && qmp.conts == 0 && qmp.stopped,
+                          "S5e.%d both creates fail: device down, stop=1 cont=0; observed stops=%d conts=%d paused=%d: %.220s",
+                          control ? 4 : 2, (int)qmp.stops, (int)qmp.conts, (int)qmp.stopped, reply);
+                } else {
+                    check(old && old->create == 2 && old->create_failed == 0 &&
+                          starts(reply, "err ") && slot_of(after) == old &&
+                          qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+                          "S5e.%d successful rollback restores predecessor and continues; observed stops=%d conts=%d paused=%d: %.220s",
+                          control ? 3 : 1, (int)qmp.stops, (int)qmp.conts, (int)qmp.stopped, reply);
+                }
+                client_close();
+                host_stop(&h);
+            }
+            shutdown(qmp.lfd, SHUT_RDWR);
+            close(qmp.lfd);
+            pthread_join(qmp.thread, NULL);
+        }
+    }
+}
+
+/* Production core + libmlapi double: classify the QMP bracket when the
+ * successor and, separately, rollback create/resume refuse. */
+static void test_qmp_nested_rollback_disposition(void)
+{
+    char faults[160], lib[700];
+
+    printf("== S5f QMP disposition after nested rollback\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+    for (int control = 0; control != 2; control++) {
+        for (int failure = 0; failure != 3; failure++) {
+            Host h = { 0 };
+            char qpath[96], args[1200], name[64], saved_reply[1024];
+            bool fault_seen, was_error;
+
+            snprintf(qpath, sizeof(qpath), "%s/nested-%d-%d.qmp", rundir, control, failure);
+            snprintf(name, sizeof(name), "nested-qmp-%d-%d", control, failure);
+            snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+            qmp.stopped = qmp.stops = qmp.conts = qmp.drop = qmp.accepts = 0;
+            qmp_start(qpath);
+            host_extra[0] = "--vm-qmp"; host_extra[1] = qpath;
+            host_env[0] = faults;
+            host_start(&h, name, args, mlapi_dir);
+            host_extra[0] = host_extra[1] = host_env[0] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S5f host start control=%d failure=%d", control, failure);
+            } else {
+                client_connect(&h);
+                if (failure == 0) arm_fault("will_resume");
+                else {
+                    if (failure == 1) arm_fault("rollback_create_selector");
+                    arm_fault(failure == 1 ? "will_resume_then_create_fail" : "will_resume_twice");
+                }
+                if (control)
+                    ctl(&h, "core --vm-stopped --quiesced reload %s", lib);
+                else
+                    ctl(&h, "reload %s", lib);
+                snprintf(saved_reply, sizeof(saved_reply), "%s", reply);
+                was_error = starts(saved_reply, "err ");
+                if (failure == 0) {
+                    fault_seen = fault_consumed("will_resume") && log_wait(&h, "ROLLBACK OK", 2000);
+                    check(was_error && fault_seen && qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+                          "S5f.%d successful nested rollback continues the stopped guest (stop=%d cont=%d): %.140s",
+                          control ? 4 : 1, (int)qmp.stops, (int)qmp.conts, saved_reply);
+                } else {
+                    fault_seen = fault_consumed(failure == 1 ? "will_resume_then_create_fail" : "will_resume_twice") &&
+                                 fault_consumed(failure == 1 ? "create_session" : "will_resume") &&
+                                 log_wait(&h, "rollback failed", 2000);
+                    check(was_error && fault_seen && qmp.stops == 1 && qmp.conts == 0 && qmp.stopped,
+                          "S5f.%d nested rollback %s failure keeps guest stopped (stop=%d cont=%d): %.140s",
+                          control ? 4 + failure : 1 + failure, failure == 1 ? "create" : "resume",
+                          (int)qmp.stops, (int)qmp.conts, saved_reply);
+                    ctl(&h, "backend");
+                    check(strstr(reply, "device=down") != NULL,
+                          "S5f.%d nested rollback %s failure reports a down device: %.160s",
+                          control ? 7 + failure : 4 + failure, failure == 1 ? "create" : "resume", reply);
+                }
+                client_close();
+                host_stop(&h);
+            }
+            shutdown(qmp.lfd, SHUT_RDWR);
+            close(qmp.lfd);
+            pthread_join(qmp.thread, NULL);
+        }
+    }
+}
+
 /* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
  * ownership when the same client's queued lines run. */
 static void test_control_qmp_outcomes(void)
@@ -3028,6 +3166,304 @@ static void test_log_allocations(void)
     host_stop(&h);
 }
 
+/* Production qdev-host shutdown with the v1 active and resident core stubs.
+ * The callbacks record attempts independently of the host log forwarding. */
+static void test_host_service_shutdown(void)
+{
+    Host h = { 0 };
+    char args[1200];
+    uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+    int st, live_logs;
+
+    printf("== S7 host-service lifetime at shutdown\n");
+    snprintf(args, sizeof(args), "core=%s", stub("resident"));
+    host_env[0] = "UVG_TEST_HOSTSERVICE_TEARDOWN=1";
+    host_start(&h, "servicesexit", args, NULL);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) { check(false, "S7.1 qdev-host starts"); return; }
+    check(starts(ctl(&h, "core test-host-services"), "ok "), "S7.1 live old core can call all services");
+    for (int i = 0; i < 40 &&
+         !log_count_source(&h, "qdev-host: ", "test host-service-lifetime callback from resident"); i++)
+        usleep(50 * 1000);
+    live_logs = log_count_source(&h, "qdev-host: ", "test host-service-lifetime callback from");
+    check(live_logs == 1 && starts(ctl(&h, "reload core:%s --vm-paused", stub("A")), "ok "),
+          "S7.2 live log forwarded and successor loaded");
+    kill(h.pid, SIGTERM);
+    st = host_wait_exit(&h, 3000);
+    check(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && shm->next >= first + 2 &&
+          shm->slot[first].teardown == 1 && shm->slot[first + 1].teardown == 1 &&
+          shm->slot[first].service_attempts == 15 && shm->slot[first + 1].service_attempts == 15,
+          "S7.3 host teardown calls active and resident old-core callbacks");
+    check(log_count_source(&h, "qdev-host: ", "test host-service-lifetime callback from") == live_logs &&
+          log_count_source(&h, "[uniq-vgpu][shim] core #1 level=2 ",
+                           "test host-service-lifetime callback from resident") == 1 &&
+          log_count_source(&h, "[uniq-vgpu][shim] core #2 level=2 ",
+                           "test host-service-lifetime callback from A") == 1 &&
+          log_count_source(&h, "[uniq-vgpu][shim] core #1 level=2 ", "test teardown log from resident") == 1 &&
+          log_count_source(&h, "[uniq-vgpu][shim] core #2 level=2 ", "test teardown log from A") == 1 &&
+          shm->slot[first].service_irq_result == -EINVAL && shm->slot[first + 1].service_irq_result == -EINVAL,
+          "S7.4 host closes admission before teardown; old and new core logs reach the shim sink");
+    host_stop(&h);
+}
+
+/* A plugin boundary double returns a failed pre-teardown drain. The actual
+ * host must report it and leave without invoking the plugin's teardown. */
+static void test_host_prepare_failure(void)
+{
+    Host h = { 0 };
+    const char *saved = shim;
+    char *test_plugin = realpath("plugins/test-v2/test-v2-prepare-fail.so", NULL);
+    int st;
+
+    if (!test_plugin) { check(false, "S7.5 pre-teardown failure fixture exists"); return; }
+    shim = test_plugin;
+    host_start(&h, "servicesfail", "", NULL);
+    shim = saved;
+    if (!host_alive(&h)) { check(false, "S7.5 qdev-host accepts lifecycle fixture"); free(test_plugin); return; }
+    kill(h.pid, SIGTERM);
+    st = host_wait_exit(&h, 3000);
+    check(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == EXIT_FAILURE &&
+          log_has(&h, "TEST lifecycle ready") && log_has(&h, "TEST lifecycle drain failed") &&
+          log_has(&h, "host-service drain failed") && !log_has(&h, "teardown: irqs"),
+          "S7.5 failed pre-teardown drain reports failure and exits without plugin teardown");
+    host_stop(&h);
+    free(test_plugin);
+}
+
+/* An admitted service and stderr's stdio lock are held by a core thread.
+ * Shutdown must still reach its short drain bound and fail-stop. */
+static void test_host_blocked_shutdown(void)
+{
+    const char *saved_shim = shim, *saved_host = qdev_host;
+    char args[1200], faults[160], fault_shim[700];
+    char *test_host = realpath("./qdev-host-test", NULL);
+
+    if (!test_host) { check(false, "S7.6 test host exists"); return; }
+    snprintf(args, sizeof(args), "core=%s", stub("resident"));
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(fault_shim, sizeof(fault_shim), "%s/uniq-vgpu-shim-faults.so", stubdir);
+    for (int keep = 0; keep < 2; keep++) {
+        Host h = { 0 };
+        uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+        int st, cfd;
+        bool started, held;
+
+        shim = fault_shim;
+        qdev_host = test_host;
+        host_env[0] = faults;
+        host_env[1] = "UVG_TEST_HOLD_STDERR=1";
+        host_env[2] = "UVG_TEST_SIGNAL_WATCHDOG_SHORT=1";
+        host_start(&h, keep ? "servicesopen" : "servicesblocked", args, NULL);
+        host_env[0] = host_env[1] = host_env[2] = NULL;
+        shim = saved_shim;
+        qdev_host = saved_host;
+        if (!host_alive(&h)) { check(false, "S7.%d blocked-service host starts", keep ? 8 : 6); continue; }
+        arm_fault("shim_hold_frame");
+        cfd = ctl_open(&h);
+        started = false;
+        if (cfd >= 0) {
+            ctl_send(cfd, "core test-frame-async\n");
+            started = ctl_read_line(cfd, reply, sizeof(reply), 2000) && starts(reply, "ok ");
+        }
+        check(started, "S7.%d blocked callback starts", keep ? 8 : 6);
+        for (int i = 0; i < 200 && !fault_consumed("shim_hold_frame"); i++) usleep(1000);
+        held = fault_consumed("shim_hold_frame") && shm->slot[first].stderr_locked;
+        if (!keep && cfd >= 0) { close(cfd); cfd = -1; }
+        arm_fault("shim_drain_short");
+        kill(h.pid, SIGTERM);
+        st = host_wait_exit(&h, 1500);
+        check(held && st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == EXIT_FAILURE &&
+              shm->slot[first].teardown == 0 &&
+              (log_has(&h, "host-service drain failed") || log_has(&h, "termination watchdog expired")),
+              "S7.%d blocked service and stderr fail-stop before teardown (%s control)",
+              keep ? 9 : 7, keep ? "open" : "closed");
+        if (st == -1) { kill(h.pid, SIGKILL); (void)host_wait_exit(&h, 1000); }
+        if (cfd >= 0) close(cfd);
+        host_stop(&h);
+    }
+    free(test_host);
+}
+
+typedef struct ServiceReloadTest {
+    Host *host;
+    const char *successor;
+    int done;
+    char answer[2048];
+} ServiceReloadTest;
+
+static void *test_service_reload_thread(void *arg)
+{
+    ServiceReloadTest *t = arg;
+    snprintf(t->answer, sizeof(t->answer), "%s", ctl(t->host, "reload core:%s --vm-paused", t->successor));
+    __atomic_store_n(&t->done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* A test hook parks a core callback after it acquires the service lock. */
+static void test_host_service_lock_deadline(void)
+{
+    const char *saved_shim = shim, *saved_host = qdev_host;
+    char args[1200], faults[160], fault_shim[700];
+    char *test_host = realpath("./qdev-host-test", NULL);
+    if (!test_host) { check(false, "S7.10 test host exists"); return; }
+    snprintf(args, sizeof(args), "core=%s", stub("resident"));
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(fault_shim, sizeof(fault_shim), "%s/uniq-vgpu-shim-faults.so", stubdir);
+    for (int shutdown = 0; shutdown < 2; shutdown++) {
+        Host h = { 0 };
+        uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+        int st;
+        bool held;
+
+        shim = fault_shim;
+        qdev_host = test_host;
+        host_env[0] = faults;
+        host_env[1] = "UVG_TEST_SIGNAL_WATCHDOG_SHORT=1";
+        host_start(&h, shutdown ? "serviceslockexit" : "serviceslockreload", args, NULL);
+        host_env[0] = host_env[1] = NULL;
+        shim = saved_shim;
+        qdev_host = saved_host;
+        if (!host_alive(&h)) { check(false, "S7.%d lock fixture host starts", shutdown ? 12 : 10); continue; }
+        arm_fault("shim_hold_lock");
+        check(starts(ctl(&h, "core test-frame-async"), "ok "), "S7.%d lock-holder callback starts", shutdown ? 12 : 10);
+        for (int i = 0; i < 200 && !fault_consumed("shim_hold_lock"); i++) usleep(1000);
+        held = fault_consumed("shim_hold_lock");
+        arm_fault("shim_drain_short");
+        if (shutdown) {
+            kill(h.pid, SIGTERM);
+            st = host_wait_exit(&h, 1500);
+            check(held && st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == EXIT_FAILURE &&
+                  shm->slot[first].teardown == 0,
+                  "S7.13 a held admission lock cannot prevent shutdown fail-stop before teardown");
+            if (st == -1) { kill(h.pid, SIGKILL); (void)host_wait_exit(&h, 1000); }
+        } else {
+            ServiceReloadTest t = { .host = &h, .successor = stub("A") };
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, test_service_reload_thread, &t)) { host_stop(&h); continue; }
+            for (int i = 0; i < 500 && !__atomic_load_n(&t.done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+            bool refused = __atomic_load_n(&t.done, __ATOMIC_SEQ_CST) &&
+                           starts(t.answer, "err reload") && shm->slot[first].export_calls == 0;
+            check(held && refused, "S7.11 a held admission lock returns a bounded refusal before export");
+            char release_path[160];
+            arm_fault("shim_release_lock");
+            pthread_join(thread, NULL);
+            snprintf(release_path, sizeof(release_path), "%s/faults/shim_release_lock", rundir);
+            unlink(release_path);
+            host_stop(&h);
+        }
+        host_stop(&h);
+    }
+    free(test_host);
+}
+
+/* Optional immutable old-core binary, built before the lifecycle additions.
+ * The current qdev-host and shim exercise it through the real control path. */
+static void test_old_core_binary(void)
+{
+    const char *old = getenv("UVG_TEST_OLD_CORE");
+    Host h = { 0 };
+    char args[1200];
+    uint64_t frames, cursors;
+
+    if (!old || !*old) { printf("SKIP S7.14 old-core binary not supplied\n"); return; }
+    snprintf(args, sizeof(args), "core=%s", old);
+    host_env[0] = "UVG_STUB_SHM=/nonexistent-uvg-test-shm";
+    host_start(&h, "oldcorebinary", args, NULL);
+    host_env[0] = NULL;
+    if (!host_alive(&h)) { check(false, "S7.14 old core starts on new host"); return; }
+    ctl(&h, "stats");
+    frames = kv_u64(reply, "frame_calls");
+    cursors = kv_u64(reply, "cursor_calls");
+    check(starts(ctl(&h, "core test-host-services"), "ok "), "S7.14 old binary invokes its old service table");
+    ctl(&h, "stats");
+    check(kv_u64(reply, "frame_calls") == frames + 1 && kv_u64(reply, "cursor_calls") == cursors + 1,
+          "S7.15 new host receives the old binary's frame and cursor callbacks");
+    check(starts(ctl(&h, "reload core:%s --vm-paused", stub("A")), "ok ") &&
+          strstr(ctl(&h, "core ident"), "id=A"),
+          "S7.16 old binary exports to the new core on the production host");
+    host_stop(&h);
+}
+
+/* setup_control fails after a successful plugin setup. No finalizer may run
+ * with the core's worker live; the actual host must take its lifecycle path. */
+static void test_post_setup_fatal(void)
+{
+    Host h = { 0 };
+    char args[1200], path[220];
+    uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+
+    memset(path, 'x', sizeof(path));
+    path[0] = '/';
+    path[sizeof(path) - 1] = 0;
+    snprintf(args, sizeof(args), "core=%s", stub("A"));
+    host_extra[0] = "--control";
+    host_extra[1] = path;
+    host_start(&h, "postsetupfatal", args, NULL);
+    host_extra[0] = host_extra[1] = NULL;
+    check(!host_alive(&h) && log_has(&h, "--control path too long") && shm->next > first &&
+          shm->slot[first].loaded && shm->slot[first].teardown == 1 && !shm->slot[first].unloaded,
+          "S7.17 fatal error after setup drains and tears down without finalizers");
+    host_stop(&h);
+}
+
+/* A stuck raw notice must not prevent the independent termination guard from
+ * exiting. The hook exists only in qdev-host-test, never the shipped host. */
+static void test_stalled_watchdog_notice(void)
+{
+    Host h = { 0 };
+    const char *saved_shim = shim, *saved_host = qdev_host;
+    char args[1200], faults[160], fault_shim[700];
+    char *test_host = realpath("./qdev-host-test", NULL);
+    uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+    int st;
+    bool held;
+
+    if (!test_host) { check(false, "S7.18 test host exists"); return; }
+    snprintf(args, sizeof(args), "core=%s", stub("resident"));
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(fault_shim, sizeof(fault_shim), "%s/uniq-vgpu-shim-faults.so", stubdir);
+    shim = fault_shim;
+    qdev_host = test_host;
+    host_env[0] = faults;
+    host_env[1] = "UVG_TEST_HOLD_STDERR=1";
+    host_env[2] = "UVG_TEST_SIGNAL_WATCHDOG_SHORT=1";
+    host_env[3] = "UVG_TEST_STALL_WATCHDOG_NOTICE=1";
+    host_start(&h, "stallnotice", args, NULL);
+    host_env[0] = host_env[1] = host_env[2] = host_env[3] = NULL;
+    shim = saved_shim;
+    qdev_host = saved_host;
+    if (!host_alive(&h)) { check(false, "S7.18 watchdog notice fixture starts"); free(test_host); return; }
+    arm_fault("shim_hold_frame");
+    check(starts(ctl(&h, "core test-frame-async"), "ok "), "S7.18 held callback starts");
+    for (int i = 0; i < 200 && !fault_consumed("shim_hold_frame"); i++) usleep(1000);
+    held = fault_consumed("shim_hold_frame") && shm->slot[first].stderr_locked;
+    kill(h.pid, SIGTERM);
+    st = host_wait_exit(&h, 1500);
+    check(held && st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == EXIT_FAILURE &&
+          shm->slot[first].teardown == 0,
+          "S7.19 stalled raw watchdog notice cannot prevent fail-stop");
+    if (st == -1) { kill(h.pid, SIGKILL); (void)host_wait_exit(&h, 1000); }
+    host_stop(&h);
+    free(test_host);
+}
+
+/* This old-v1 fixture starts a worker then returns a NULL device on boot.
+ * Setup must refuse, but process finalizers must not race the live worker. */
+static void test_failed_setup_finalizers(void)
+{
+    Host h = { 0 };
+    char args[1200];
+    uint32_t first = __atomic_load_n(&shm->next, __ATOMIC_SEQ_CST);
+
+    snprintf(args, sizeof(args), "core=%s", stub("nullpriv"));
+    host_start(&h, "setupfatal", args, NULL);
+    check(!host_alive(&h) && log_has(&h, "plugin setup failed") && shm->next > first &&
+          shm->slot[first].loaded && shm->slot[first].create == 1 && !shm->slot[first].unloaded &&
+          shm->slot[first].teardown == 0,
+          "S7.20 failed setup exits without plugin finalizers or teardown");
+    host_stop(&h);
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128];
@@ -3064,6 +3500,26 @@ int main(int argc, char **argv)
     shm = mmap(NULL, sizeof(stub_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
 
+    if (getenv("UVG_SHIM_TEST_PREPFAIL_ONLY")) {
+        test_host_prepare_failure();
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_SERVICES_ONLY")) {
+        test_host_service_shutdown();
+        test_host_prepare_failure();
+        test_host_blocked_shutdown();
+        test_host_service_lock_deadline();
+        test_old_core_binary();
+        test_post_setup_fatal();
+        test_stalled_watchdog_notice();
+        test_failed_setup_finalizers();
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_ROLLBACK_QMP_ONLY")) {
+        test_qmp_rollback_disposition();
+        if (real_core) test_qmp_nested_rollback_disposition();
+        goto report;
+    }
     if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {
         test_quiesce_refused_on_disconnect();
         goto report;
@@ -3095,9 +3551,19 @@ int main(int argc, char **argv)
     test_control();
     test_control_vm_stopped();
     test_control_qmp_outcomes();
+    test_qmp_rollback_disposition();
     test_control_noquiesce_and_alloc();
     test_quiesce_refused_on_disconnect();
+    test_host_service_shutdown();
+    test_host_prepare_failure();
+    test_host_blocked_shutdown();
+    test_host_service_lock_deadline();
+    test_old_core_binary();
+    test_post_setup_fatal();
+    test_stalled_watchdog_notice();
+    test_failed_setup_finalizers();
     if (real_core) {
+        test_qmp_nested_rollback_disposition();
         test_real_core_outgoing();
         test_real_core_faults();
         test_record_qualification();

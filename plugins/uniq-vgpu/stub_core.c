@@ -58,6 +58,9 @@ static stub_slot *me;
 static __thread unsigned stub_tls;
 #endif
 static int my_cookie;
+static const uvg_shim_services *test_saved_services;
+static void test_exercise_host_services(void);
+static void test_exercise_shim_log(void);
 
 __attribute__((constructor)) static void stub_load(void)
 {
@@ -110,6 +113,10 @@ typedef struct Stub {
     bool pend_irq_at_export;
     pthread_t async_thread;      /* an accepted asynchronous control request, answered before export */
     bool async_live;
+    pthread_t watch_thread;
+    bool watch_live;
+    pthread_t irq_a_thread, irq_b_thread;
+    bool irq_a_live, irq_b_live;
 } Stub;
 
 static void *stub_worker(void *arg)
@@ -237,6 +244,8 @@ static int stub_create(const uvg_shim_services *svc, const uvg_record *rec, void
 
     CNT(create);
     s->svc = svc;
+    test_saved_services = svc;
+    if (getenv("UVG_TEST_HOSTSERVICE_SETUP")) test_exercise_host_services();
     s->scan_fd = -1;
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
@@ -385,11 +394,27 @@ static int stub_export(void *priv, uint32_t flags, uvg_record *out, char *why, s
     int r;
 
     CNT(export_calls);
+    if (s->watch_live) { pthread_join(s->watch_thread, NULL); s->watch_live = false; }
     if (s->async_live) {                 /* uvg-core.h: every accepted request is answered before export returns */
         pthread_join(s->async_thread, NULL);
         s->async_live = false;
     }
 #ifdef STUB_EXPORT_BUSY
+    if (getenv("UVG_TEST_HOSTSERVICE_EXPORT_REFUSE")) {
+        test_exercise_host_services();
+        /* Two additional valid frames and a second cursor update exercise
+         * coalescing while the predecessor's service admission is closed. */
+        for (unsigned i = 0; i < 2; i++) {
+            qdp_frame_info frame = {
+                .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : i + 2,
+                .x = i + 1, .w = 1, .h = 1,
+            };
+            test_saved_services->host_ops->frame_ready(test_saved_services->host_ops->host, &frame);
+        }
+        test_saved_services->host_ops->cursor_changed(test_saved_services->host_ops->host);
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test closed export log from %s", STUB_ID);
+    }
     snprintf(why, whylen, "stub %s refuses to suspend (STUB_EXPORT_BUSY)", STUB_ID);
     return -EBUSY;
 #endif
@@ -471,6 +496,9 @@ __attribute__((unused)) static int stub_retire(void *priv)
     Stub *s = priv;
 
     CNT(retire_calls);
+#ifdef STUB_RESIDENT
+    if (getenv("UVG_TEST_SHIM_SERVICE_LOG")) test_exercise_shim_log();
+#endif
     if (s) {
         if (s->scan_map) {
             munmap(s->scan_map, 64 * 64 * 4);
@@ -486,11 +514,44 @@ __attribute__((unused)) static int stub_retire(void *priv)
 #endif
 }
 
+static void test_exercise_shim_log(void)
+{
+    if (!test_saved_services || !test_saved_services->log) return;
+    if (me) __atomic_add_fetch(&me->shim_log_attempts, 1, __ATOMIC_SEQ_CST);
+    test_saved_services->log(2, "TEST shim service log from %s", STUB_ID);
+}
+
+/* A test-only retained callback: its attempt bits are independent of whether
+ * the shim forwards the four host services to the host double. */
+static void test_exercise_host_services(void)
+{
+    const qdp_host_ops *ops = test_saved_services ? test_saved_services->host_ops : NULL;
+    qdp_frame_info frame = { .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : 1 };
+    if (!ops) return;
+    if (me) __atomic_or_fetch(&me->service_attempts, 1u, __ATOMIC_SEQ_CST);
+    int ir = ops->irq_trigger(ops->host, 0);
+    if (me) __atomic_store_n(&me->service_irq_result, ir, __ATOMIC_SEQ_CST);
+    if (me) __atomic_or_fetch(&me->service_attempts, 2u, __ATOMIC_SEQ_CST);
+    ops->frame_ready(ops->host, &frame);
+    if (me) __atomic_or_fetch(&me->service_attempts, 4u, __ATOMIC_SEQ_CST);
+    ops->cursor_changed(ops->host);
+    if (me) __atomic_or_fetch(&me->service_attempts, 8u, __ATOMIC_SEQ_CST);
+    ops->log(ops->host, 2, "test host-service-lifetime callback from %s", STUB_ID);
+    if (getenv("UVG_TEST_SHIM_SERVICE_LOG")) test_exercise_shim_log();
+}
+
 static void stub_teardown(void *priv)
 {
     Stub *s = priv;
 
     CNT(teardown);
+    if (s && s->irq_a_live) { pthread_join(s->irq_a_thread, NULL); s->irq_a_live = false; }
+    if (s && s->irq_b_live) { pthread_join(s->irq_b_thread, NULL); s->irq_b_live = false; }
+    if (getenv("UVG_TEST_HOSTSERVICE_TEARDOWN")) {
+        test_exercise_host_services();
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test teardown log from %s", STUB_ID);
+    }
     if (s && !s->exported) {
         pthread_mutex_lock(&s->lock);
         s->worker_stop = true;
@@ -648,12 +709,110 @@ static void *async_reply(void *arg)
     return NULL;
 }
 
+static void *test_async_frame(void *arg)
+{
+    Stub *s = arg;
+    qdp_frame_info frame = { .seq = shm ? __atomic_add_fetch(&shm->service_frame_sequence, 1, __ATOMIC_SEQ_CST) : 1,
+                             .x = 11, .w = 1, .h = 1 };
+    bool hold_stderr = getenv("UVG_TEST_HOLD_STDERR") != NULL;
+    if (hold_stderr) {
+        flockfile(stderr);
+        if (me) __atomic_store_n(&me->stderr_locked, 1, __ATOMIC_SEQ_CST);
+    }
+    s->svc->host_ops->frame_ready(s->svc->host_ops->host, &frame);
+    if (hold_stderr) funlockfile(stderr);
+    if (me) __atomic_store_n(&me->frame_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void *test_watch_service_close(void *arg)
+{
+    Stub *s = arg;
+    const qdp_host_ops *ops = s->svc->host_ops;
+    for (unsigned i = 0; i < 2000; i++) {
+        if (ops->irq_trigger(ops->host, 0) < 0) {
+            if (me) __atomic_store_n(&me->watch_closed, 1, __ATOMIC_SEQ_CST);
+            test_exercise_host_services();
+            break;
+        }
+        usleep(1000);
+    }
+    if (me) __atomic_store_n(&me->watch_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void *test_async_irq_a(void *arg)
+{
+    Stub *s = arg;
+    int r = s->svc->host_ops->irq_trigger(s->svc->host_ops->host, 0);
+    if (shm) {
+        __atomic_store_n(&shm->irq_a_result, r, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&shm->irq_a_done, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+static void *test_async_irq_b(void *arg)
+{
+    Stub *s = arg;
+    int r = s->svc->host_ops->irq_trigger(s->svc->host_ops->host, 0);
+    if (shm) {
+        __atomic_store_n(&shm->irq_b_result, r, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&shm->irq_b_done, 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
 static int stub_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
 {
     Stub *s = priv;
     char text[256];
 
     CNT(control);
+    if (!strcmp(line, "test-start-irq-a")) {
+        if (s->irq_a_live || pthread_create(&s->irq_a_thread, NULL, test_async_irq_a, s) != 0) return -EBUSY;
+        s->irq_a_live = true;
+        reply->fn(reply->host, 0, "irq a started");
+        return 0;
+    }
+    if (!strcmp(line, "test-start-irq-b")) {
+        if (s->irq_b_live || pthread_create(&s->irq_b_thread, NULL, test_async_irq_b, s) != 0) return -EBUSY;
+        s->irq_b_live = true;
+        reply->fn(reply->host, 0, "irq b started");
+        return 0;
+    }
+    if (!strcmp(line, "test-frame-async")) {
+        if (s->async_live || pthread_create(&s->async_thread, NULL, test_async_frame, s) != 0) return -EBUSY;
+        s->async_live = true;
+        reply->fn(reply->host, 0, "frame started");
+        return 0;
+    }
+    if (!strcmp(line, "test-watch-close")) {
+        if (s->watch_live || pthread_create(&s->watch_thread, NULL, test_watch_service_close, s) != 0) return -EBUSY;
+        s->watch_live = true;
+        reply->fn(reply->host, 0, "close watcher started");
+        return 0;
+    }
+    if (!strcmp(line, "test-host-services")) {
+        test_exercise_host_services();
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test live core log from %s", STUB_ID);
+        reply->fn(reply->host, 0, "services attempted");
+        return 0;
+    }
+    if (!strcmp(line, "test-core-log")) {
+        test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2,
+                                           "test nonblocking core log from %s", STUB_ID);
+        reply->fn(reply->host, 0, "log attempted");
+        return 0;
+    }
+    if (!strcmp(line, "test-log-burst")) {
+        for (unsigned i = 0; i < STUB_LOG_BURST_COUNT; i++) {
+            test_saved_services->host_ops->log(test_saved_services->host_ops->host, 0, "test-burst-error %u", i);
+            test_saved_services->host_ops->log(test_saved_services->host_ops->host, 2, "test-burst-info %u", i);
+        }
+        reply->fn(reply->host, 0, "burst attempted");
+        return 0;
+    }
     if (!strcmp(line, "ident")) {
         snprintf(text, sizeof(text), "id=%s slot=%u from=%s scan_ino=%llu created_quiesced=%u replayed=%u",
                  STUB_ID, me ? me->slot : 999, me ? me->from : "?", me ? (unsigned long long)me->scan_ino : 0ull,

@@ -49,7 +49,7 @@ GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
 # reloadable CORE uniq-vgpu-core.so (the former plugin sources + uvg-record.c), loaded by the shim from core=PATH or
 # from next to it.  Both are built when QMETAL_INCLUDE is given.
 UVG_SHIM_SRC := plugins/uniq-vgpu/uvg-shim.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
-UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h qdp.h
+UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h qdp.h qdp-stderr.h
 UVG_CORE_SRC := $(UNIQ_VGPU_SRC) plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
 UVG_CORE_HDR := $(UNIQ_VGPU_HDR) plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h
 ifneq ($(QMETAL_INCLUDE),)
@@ -102,8 +102,12 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
-qdev-host: qdev-host.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
+qdev-host: qdev-host.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h qdp-stderr.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) $(JSON_CFLAGS) -o $@ qdev-host.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) $(JSON_LIBS) -ldl -lpthread
+
+# Test host only: exposes a short termination-watchdog interval.
+qdev-host-test: qdev-host.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h qdp-stderr.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -DQDEV_HOST_TEST_FAULTS -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) $(JSON_CFLAGS) -o $@ qdev-host.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) $(JSON_LIBS) -ldl -lpthread
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -174,6 +178,10 @@ plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 # ABI 5 variant without quiesce/resume (shim_core_test S5c: --quiesced is refused, never reported as done)
 plugins/test-v2/test-v5-noquiesce.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V5_NOQUIESCE -o $@ $< $(VFU_LIBS) -lpthread
+
+# Test-only v2 plugin with a failing lifecycle drain for the host fail-stop path.
+plugins/test-v2/test-v2-prepare-fail.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V2_PREPARE_FAIL -o $@ $< $(VFU_LIBS) -lpthread
 
 # the libmlapi double whose suspend state carries the display list (exports qmu_display_attach; shim_core_test S6e)
 plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
@@ -273,6 +281,14 @@ $(UVG_TDIR)/stub_%.so: $(UVG_STUB_SRC) $(UVG_STUB_HDR) $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) $(STUB_FLAGS_$*) \
 	    -Wl,-soname,uniq-vgpu-stub-core.so -o $@ $(UVG_STUB_SRC) $(VFU_LIBS)
 
+# Host-service lifetime contract with the production shim and native boundary doubles.
+plugins/uniq-vgpu/service_lifetime_test: plugins/uniq-vgpu/service_lifetime_test.c plugins/uniq-vgpu/stub_core_shm.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $< $(VFU_LIBS) -ldl
+
+.PHONY: uniq-vgpu-services-test
+uniq-vgpu-services-test: plugins/uniq-vgpu/service_lifetime_test plugins/uniq-vgpu/uniq-vgpu.so $(UVG_TDIR)/stub_A.so $(UVG_TDIR)/stub_resident.so
+	timeout 30 plugins/uniq-vgpu/service_lifetime_test plugins/uniq-vgpu/uniq-vgpu.so $(UVG_TDIR)/stub_resident.so $(UVG_TDIR)/stub_A.so
+
 # the libmlapi double (SONAME libmlapi.so, found through LD_LIBRARY_PATH by the production core under test)
 plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
 	@test -n "$(QMETAL_INCLUDE)" || { echo "the libmlapi double needs QMETAL_INCLUDE" >&2; exit 1; }
@@ -288,8 +304,8 @@ plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uni
 	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
 	    plugins/uniq-vgpu/uvg-record.c
 
-UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test \
-                      plugins/test-v2/test-v5-noquiesce.so plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so \
+UVG_SHIM_TEST_DEPS := qdev-host qdev-host-test plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test \
+                      plugins/test-v2/test-v5-noquiesce.so plugins/test-v2/test-v2-prepare-fail.so plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so \
                       plugins/uniq-vgpu/backing_A.so
 UVG_SHIM_TEST_REAL := $(wildcard plugins/uniq-vgpu/uvg-shim.c)
 ifneq ($(UVG_SHIM_TEST_REAL),)

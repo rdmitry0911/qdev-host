@@ -31,6 +31,8 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <poll.h>
+#include <signal.h>
 #include <sched.h>
 #include <glib.h>
 #include <glib-unix.h>
@@ -38,6 +40,7 @@
 #include <gio/gunixfdlist.h>
 #include <json-c/json.h>
 #include "qdp.h"
+#include "qdp-stderr.h"
 #include "scanout-flip.h" /* IDLE-PATH-1a */
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
@@ -72,6 +75,8 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 static vfu_ctx_t *vfu;
 static const qdp_device_ops *ops;
 static void *priv;
+static qdp_setup_complete_fn plugin_setup_complete;
+static qdp_prepare_teardown_fn plugin_prepare_teardown;
 static bool attached;
 static guint vfu_watch;
 static int vfu_realized;          /* atomic: vfu_irq_trigger() is usable from plugin threads */
@@ -108,7 +113,10 @@ static struct {
 static struct { uint64_t irq_ok, irq_drop, frame_calls, frames, cursor_calls, cursor_sent, quiesce, dma_maps, dma_unmaps; } hstat;
 
 static bool plugin_exit;           /* v2 reset(LOST_CONN) returned QDP_RESET_EXIT */
+static int host_drain_finished;
+static void *host_drain_watchdog(void *unused);
 static void host_exit(int status);
+static void host_exitf(int status, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 static int reset_cb(vfu_ctx_t *c, vfu_reset_type_t t)
 {
@@ -250,7 +258,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
     if (!attached) {
         if (vfu_attach_ctx(vfu) < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return G_SOURCE_CONTINUE;
-            LOG("vfu_attach_ctx: %s", strerror(errno)); exit(1);
+            host_exitf(1, "vfu_attach_ctx: %s", strerror(errno));
         }
         attached = true;
         LOG("client attached");
@@ -258,8 +266,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
         plugin_quiesce_refused = false;
         int r = vfu_run_ctx(vfu), e = errno;
         if (plugin_exit) {                /* lost client, and the plugin cannot serve another one */
-            LOG("client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting");
-            host_exit(0);
+            host_exitf(0, "client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting");
         }
         plugin_resume();                  /* the map change (or reset) of this request is done */
         if (plugin_quiesce_refused) {
@@ -272,8 +279,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
                 n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
             } while (n < 0 && errno == EINTR);
             if ((cond & G_IO_HUP) || n == 0) {
-                LOG("client disconnected and the plugin cannot quiesce: exiting");
-                host_exit(1);
+                host_exitf(1, "client disconnected and the plugin cannot quiesce: exiting");
             }
         }
         errno = e;
@@ -281,7 +287,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return G_SOURCE_CONTINUE;
             /* a v1 plugin's own asynchronous quiesce is pending: it calls vfu_device_quiesced() */
             if (errno == EBUSY) return G_SOURCE_CONTINUE;
-            if (errno != ENOTCONN) { LOG("vfu_run_ctx: %s", strerror(errno)); exit(1); }
+            if (errno != ENOTCONN) { host_exitf(1, "vfu_run_ctx: %s", strerror(errno)); }
             attached = false;
             LOG("client detached, device state kept, waiting for the next client");
         } else {
@@ -299,6 +305,15 @@ static void load_plugin(void)
     if (!h) { LOG("dlopen %s: %s", opt.plugin, dlerror()); exit(1); }
     qdp_plugin_v1_fn fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
     if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); exit(1); }
+    /* A dependency with a same-named symbol is not this plugin's hook. */
+    qdp_setup_complete_fn ready = (qdp_setup_complete_fn)dlsym(h, QDP_SETUP_COMPLETE_SYMBOL);
+    qdp_prepare_teardown_fn prepare = (qdp_prepare_teardown_fn)dlsym(h, QDP_PREPARE_TEARDOWN_SYMBOL);
+    Dl_info own, ri, pi;
+    if (ready && prepare && dladdr((void *)fn, &own) && dladdr((void *)ready, &ri) &&
+        dladdr((void *)prepare, &pi) && own.dli_fbase == ri.dli_fbase && own.dli_fbase == pi.dli_fbase) {
+        plugin_setup_complete = ready;
+        plugin_prepare_teardown = prepare;
+    }
     ops = fn();
     if (!ops || ops->abi_version < QDP_ABI_VERSION_MIN || ops->abi_version > QDP_ABI_VERSION) {
         LOG("%s: ABI %u, host supports %u..%u", opt.plugin, ops ? ops->abi_version : 0, QDP_ABI_VERSION_MIN, QDP_ABI_VERSION);
@@ -324,14 +339,31 @@ static void setup_vfu(void)
     qdp_host_env env = { .size = sizeof(env) };
     if (kms) env.edid = kms_edid(kms, &env.edid_len);
     if (abi >= 2) env.host_ops = &host_ops;
+    if (plugin_setup_complete && plugin_prepare_teardown) env.host_lifecycle_caps = QDP_HOST_LIFECYCLE_HOOKS;
     int r = ops->setup(vfu, opt.plugin_args, &env, &priv);
-    if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); exit(1); }
-    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { LOG("reset cb: %s", strerror(errno)); exit(1); }
+    if (r < 0) {
+        /* Failed setup may already have left core threads alive. Its priv is
+         * not a valid teardown target; never run v2 finalizers in this case. */
+        if (abi >= 2) {
+            pthread_t watchdog;
+            char notice[256];
+            __atomic_store_n(&host_drain_finished, 0, __ATOMIC_RELEASE);
+            if (pthread_create(&watchdog, NULL, host_drain_watchdog, NULL) != 0) _exit(EXIT_FAILURE);
+            pthread_detach(watchdog);
+            snprintf(notice, sizeof(notice), "qdev-host: plugin setup failed: %s\n", strerror(-r));
+            qdp_stderr_try_write(notice);
+            _exit(EXIT_FAILURE);
+        }
+        LOG("plugin setup failed: %s", strerror(-r));
+        exit(1);
+    }
+    if (plugin_setup_complete) plugin_setup_complete(priv);
+    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { host_exitf(1, "reset cb: %s", strerror(errno)); }
     if (vfu_setup_device_dma(vfu, LIBVFIO_USER_MAX_DMA_REGIONS, dma_register, dma_unregister) < 0) {
-        LOG("dma setup: %s", strerror(errno)); exit(1);
+        host_exitf(1, "dma setup: %s", strerror(errno));
     }
     if (v2.quiesce) vfu_setup_device_quiesce_cb(vfu, quiesce_cb);
-    if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); exit(1); }
+    if (vfu_realize_ctx(vfu) < 0) { host_exitf(1, "vfu_realize_ctx: %s", strerror(errno)); }
     __atomic_store_n(&vfu_realized, 1, __ATOMIC_RELEASE);
     vfu_watch = g_unix_fd_add(vfu_get_poll_fd(vfu), G_IO_IN, vfu_io_cb, NULL);
     LOG("vfio-user socket %s", opt.socket);
@@ -575,11 +607,47 @@ static gboolean kms_hotplug_poll(gpointer data)
     g_strlcpy(last, st, sizeof(last));
     return G_SOURCE_CONTINUE;
 }
+/* Covers the entire pre-teardown operation, including a stuck service lock or
+ * logging path. The limit is the existing 20 s quit-stop watchdog ceiling. */
+static void *host_drain_watchdog(void *unused)
+{
+    struct timespec deadline;
+    int ms = 20000;
+#ifdef QDEV_HOST_TEST_FAULTS
+    if (getenv("UVG_TEST_SIGNAL_WATCHDOG_SHORT")) ms = 300;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) _exit(EXIT_FAILURE);
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_nsec -= 1000000000L; deadline.tv_sec++; }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {}
+    if (!__atomic_load_n(&host_drain_finished, __ATOMIC_ACQUIRE)) _exit(EXIT_FAILURE);
+    return NULL;
+}
+
 /* Teardown is the last call into the plugin; the plugin is never dlclose()d.
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
-static void host_exit(int status)
+static void host_exit_common(int status, const char *notice)
 {
+    /* Admission and every already admitted callback must end before KMS or
+     * any other host resource reachable by those callbacks is destroyed. */
+    if (plugin_prepare_teardown) {
+        pthread_t watchdog;
+        int r;
+        __atomic_store_n(&host_drain_finished, 0, __ATOMIC_RELEASE);
+        if (pthread_create(&watchdog, NULL, host_drain_watchdog, NULL) != 0) _exit(EXIT_FAILURE);
+        pthread_detach(watchdog);
+        if (notice) qdp_stderr_try_write(notice);
+        r = plugin_prepare_teardown(priv);
+        if (r != 0) {
+            qdp_stderr_try_write("qdev-host: host-service drain failed; exiting without teardown or finalizers\n");
+            _exit(EXIT_FAILURE);
+        }
+        __atomic_store_n(&host_drain_finished, 1, __ATOMIC_RELEASE);
+    } else if (notice) {
+        qdp_stderr_try_write(notice);
+    }
     if (kms) kms_close(kms);
     kms = NULL;
     screen_dump_finish();
@@ -587,7 +655,104 @@ static void host_exit(int status)
     if (abi >= 2) { fflush(NULL); _exit(status); }
     exit(status);
 }
-static gboolean on_term(gpointer data) { LOG("terminating"); host_exit(0); return G_SOURCE_REMOVE; }
+
+static void host_exit(int status)
+{
+    host_exit_common(status, NULL);
+}
+
+static void host_exitf(int status, const char *fmt, ...)
+{
+    char message[1536], line[1600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof(message), fmt, ap);
+    va_end(ap);
+    snprintf(line, sizeof(line), "qdev-host: %s\n", message);
+    host_exit_common(status, line);
+}
+
+/* SIGTERM must arm a deadline even when the main loop is already blocked in
+ * an unrelated logger. A signal-safe eventfd write wakes the independent
+ * watchdog and the main loop separately; no stdio runs in the handler. */
+static volatile sig_atomic_t term_main_fd = -1, term_watch_fd = -1;
+static int term_dispatched;
+
+static void term_signal(int signo)
+{
+    uint64_t one = 1;
+    int saved = errno;
+    if (term_main_fd >= 0) (void)write((int)term_main_fd, &one, sizeof(one));
+    if (term_watch_fd >= 0) (void)write((int)term_watch_fd, &one, sizeof(one));
+    errno = saved;
+}
+
+static struct timespec term_deadline;
+
+static void *term_hard_guard(void *unused)
+{
+    int r;
+    do { r = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &term_deadline, NULL); } while (r == EINTR);
+    if (r || !__atomic_load_n(&term_dispatched, __ATOMIC_ACQUIRE)) _exit(EXIT_FAILURE);
+    return NULL;
+}
+
+static void *term_watchdog(void *unused)
+{
+    struct pollfd p = { .fd = (int)term_watch_fd, .events = POLLIN };
+    struct timespec report_at;
+    pthread_t guard;
+    uint64_t value;
+    int r, ms = 20000;
+
+    do { r = poll(&p, 1, -1); } while (r < 0 && errno == EINTR);
+    if (r <= 0 || read((int)term_watch_fd, &value, sizeof(value)) != sizeof(value)) _exit(EXIT_FAILURE);
+#ifdef QDEV_HOST_TEST_FAULTS
+    if (getenv("UVG_TEST_SIGNAL_WATCHDOG_SHORT")) ms = 50;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &term_deadline) != 0) _exit(EXIT_FAILURE);
+    term_deadline.tv_sec += ms / 1000;
+    term_deadline.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (term_deadline.tv_nsec >= 1000000000L) { term_deadline.tv_nsec -= 1000000000L; term_deadline.tv_sec++; }
+    /* A notice is best effort; a second thread enforces the absolute deadline
+     * even if its raw write itself stalls. */
+    if (pthread_create(&guard, NULL, term_hard_guard, NULL) != 0) _exit(EXIT_FAILURE);
+    pthread_detach(guard);
+    report_at = term_deadline;
+    report_at.tv_nsec -= 5000000L;
+    if (report_at.tv_nsec < 0) { report_at.tv_nsec += 1000000000L; report_at.tv_sec--; }
+    do { r = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &report_at, NULL); } while (r == EINTR);
+    if (r || !__atomic_load_n(&term_dispatched, __ATOMIC_ACQUIRE)) {
+        qdp_stderr_try_write("qdev-host: termination watchdog expired before teardown\n");
+        _exit(EXIT_FAILURE);
+    }
+    return NULL;
+}
+
+static gboolean on_term(gint fd, GIOCondition condition, gpointer data)
+{
+    uint64_t value;
+    (void)read(fd, &value, sizeof(value));
+    __atomic_store_n(&term_dispatched, 1, __ATOMIC_RELEASE);
+    host_exit(0);
+    return G_SOURCE_REMOVE;
+}
+
+static void setup_term_signals(void)
+{
+    struct sigaction sa = { 0 };
+    pthread_t thread;
+
+    term_main_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    term_watch_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (term_main_fd < 0 || term_watch_fd < 0 ||
+        pthread_create(&thread, NULL, term_watchdog, NULL) != 0) _exit(EXIT_FAILURE);
+    pthread_detach(thread);
+    if (!g_unix_fd_add((int)term_main_fd, G_IO_IN, on_term, NULL)) _exit(EXIT_FAILURE);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = term_signal;
+    if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0) _exit(EXIT_FAILURE);
+}
 
 /* --------------------------------------------------------------- PPM sink */
 static unsigned dump_count;
@@ -1625,12 +1790,12 @@ static void setup_control(void)
 {
     if (!opt.control) return;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    if (strlen(opt.control) >= sizeof(a.sun_path)) { LOG("--control path too long"); exit(1); }
+    if (strlen(opt.control) >= sizeof(a.sun_path)) { host_exitf(1, "--control path too long"); }
     strcpy(a.sun_path, opt.control);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     unlink(opt.control);
     if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) {
-        LOG("control socket %s: %s", opt.control, strerror(errno)); exit(1);
+        host_exitf(1, "control socket %s: %s", opt.control, strerror(errno));
     }
     ctls = g_ptr_array_new();
     g_unix_fd_add(fd, G_IO_IN, ctl_accept, NULL);
@@ -2028,14 +2193,14 @@ static void setup_input_forwarding(void)
     const char *dest = (opt.qemu_display_dest && *opt.qemu_display_dest) ? opt.qemu_display_dest : NULL;
     GDBusConnectionFlags fl = G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | (dest ? G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION : 0);
     fwd.conn = g_dbus_connection_new_for_address_sync(opt.qemu_display, fl, NULL, NULL, &err);
-    if (!fwd.conn) { LOG("qemu display %s: %s", opt.qemu_display, err->message); exit(1); }
+    if (!fwd.conn) { host_exitf(1, "qemu display %s: %s", opt.qemu_display, err->message); }
     g_autofree char *path = g_strdup_printf(DISPLAY1_ROOT "/Console_%d", opt.qemu_console);
     fwd.console = qemu_dbus_display1_console_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.console) { LOG("qemu console proxy: %s", err->message); exit(1); }
+    if (!fwd.console) { host_exitf(1, "qemu console proxy: %s", err->message); }
     fwd.kbd = qemu_dbus_display1_keyboard_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.kbd) { LOG("qemu keyboard proxy: %s", err->message); exit(1); }
+    if (!fwd.kbd) { host_exitf(1, "qemu keyboard proxy: %s", err->message); }
     fwd.mouse = qemu_dbus_display1_mouse_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, path, NULL, &err);
-    if (!fwd.mouse) { LOG("qemu mouse proxy: %s", err->message); exit(1); }
+    if (!fwd.mouse) { host_exitf(1, "qemu mouse proxy: %s", err->message); }
     fwd.vm = qemu_dbus_display1_vm_proxy_new_sync(fwd.conn, G_DBUS_PROXY_FLAGS_NONE, dest, DISPLAY1_ROOT "/VM", NULL, &err);
     if (!fwd.vm) { LOG("qemu VM proxy: %s", err->message); g_clear_error(&err); }
     if (vm_has("org.qemu.Display1.Audio")) {
@@ -2270,7 +2435,7 @@ static void setup_qmp(void)
     if (!opt.qemu_qmp) return;
     if (opt.qemu_display) { LOG("--qemu-display given: input goes to its Display1 console, --qemu-qmp is not used"); return; }
     const char *path = g_str_has_prefix(opt.qemu_qmp, "unix:") ? opt.qemu_qmp + 5 : opt.qemu_qmp;
-    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { LOG("--qemu-qmp path too long"); exit(1); }
+    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { host_exitf(1, "--qemu-qmp path too long"); }
     qmp_connect(NULL);
     g_timeout_add_seconds(1, qmp_connect, NULL);
 }
@@ -2478,7 +2643,7 @@ static void setup_display1(void)
         g_autofree char *addr = g_strdup_printf("unix:path=%s", opt.display_p2p);
         g_autofree char *guid = g_dbus_generate_guid();
         GDBusServer *srv = g_dbus_server_new_sync(addr, G_DBUS_SERVER_FLAGS_NONE, guid, NULL, NULL, &err);
-        if (!srv) { LOG("display p2p server: %s", err->message); exit(1); }
+        if (!srv) { host_exitf(1, "display p2p server: %s", err->message); }
         g_signal_connect(srv, "new-connection", G_CALLBACK(on_new_connection), NULL);
         g_dbus_server_start(srv);
         LOG("Display1 p2p: %s", addr);
@@ -2487,7 +2652,7 @@ static void setup_display1(void)
         GDBusConnection *bus = g_dbus_connection_new_for_address_sync(opt.display_bus,
             G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
             NULL, NULL, &err);
-        if (!bus) { LOG("display bus %s: %s", opt.display_bus, err->message); exit(1); }
+        if (!bus) { host_exitf(1, "display bus %s: %s", opt.display_bus, err->message); }
         export_display1(bus);
         g_bus_own_name_on_connection(bus, opt.display_name, G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
         LOG("Display1 bus: %s as %s", opt.display_bus, opt.display_name);
@@ -2749,8 +2914,7 @@ int main(int argc, char **argv)
     if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
     g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);
     g_unix_signal_add(SIGUSR2, on_sigusr2, NULL);
-    g_unix_signal_add(SIGTERM, on_term, NULL);
-    g_unix_signal_add(SIGINT, on_term, NULL);
+    setup_term_signals();
     if (opt.stats_interval > 0) g_timeout_add_seconds(opt.stats_interval, on_stats_timer, NULL);
 
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);

@@ -567,6 +567,13 @@ static int t5_control(void *priv, const char *line, uint32_t flags, const qdp_co
 }
 #endif
 
+/* Test-only plugin whose pre-teardown drain fails. The real host must not
+ * enter teardown after this result. */
+#ifdef TEST_V2_PREPARE_FAIL
+void qdp_setup_complete_v1(void *priv) { fprintf(stderr, "TEST lifecycle ready\n"); }
+int qdp_prepare_teardown_v1(void *priv) { fprintf(stderr, "TEST lifecycle drain failed\n"); return -ETIMEDOUT; }
+#endif
+
 static const qdp_device_ops ops = {
 #ifdef TEST_V5_NOQUIESCE
     .abi_version = 5,
