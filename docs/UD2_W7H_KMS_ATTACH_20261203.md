@@ -415,6 +415,20 @@ after repair they returned 192/0, and qdev-host compiled. Test SHA-256
 `evidence/runs/audit-ud2-w7h-r4-20261203/export-red/` and `export-green/` contain inputs and bounded logs. This is
 component-double evidence, not a K-core, real DRM or E2E run.
 
+### Auditor follow-up: zero-copy refusal errno
+
+The seal, udmabuf open and udmabuf-create refusal paths now capture the failing call's errno before logging or
+closing the temporary udmabuf file. The control status therefore reports that operation's actual errno even if a
+later close or log changes `errno`; the existing copied-frame fallback and ownership behavior are unchanged.
+
+QH-KMS-09c exercises the production binding and sink with a DRM boundary double, a real unsealable memfd and scoped
+udmabuf failures. Logging to `/dev/full` changes errno after the seal, open and ioctl refusals; a separate case has a
+successful close alter errno after an ioctl refusal. The identical native fixture SHA-256
+`9788ac4d95e63f247b894db50efa5f1bfd0401723bc5d730b524e5bbee836548` returned 205/209 on `de28c46` and 209/209
+after the repair, including the copied-picture and public-status checks. The production qdev-host build also passed.
+AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/zc-errno-audit-20261204/{red,green}/` contains the exact
+inputs and bounded receipts. This is native component-double evidence, not a real DRM, GPU, guest, or E2E run.
+
 ### Auditor follow-up: detached import on an occupied binding
 
 An empty detached record now returns `-EALREADY` if the destination binding already owns an output. It preserves the

@@ -126,18 +126,23 @@ static bool zc_import(kms_t *k, int memfd, uint64_t off, uint64_t len)
     int seals = fcntl(memfd, F_GET_SEALS);
     if (seals < 0 || !(seals & F_SEAL_SHRINK)) {
         if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
-            LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(errno)); zc_refused(k, "seal", errno); return false;
+            int e = errno;
+            LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(e)); zc_refused(k, "seal", e); return false;
         }
     }
     int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-    if (ufd < 0) { LOG("zero-copy: /dev/udmabuf: %s", strerror(errno)); zc_refused(k, "udmabuf", errno); return false; }
+    if (ufd < 0) {
+        int e = errno;
+        LOG("zero-copy: /dev/udmabuf: %s", strerror(e)); zc_refused(k, "udmabuf", e); return false;
+    }
     /* only the scanout region: udmabuf refuses buffers above its size_limit_mb (64 MB by default) */
     struct udmabuf_create c = { .memfd = memfd, .flags = UDMABUF_FLAGS_CLOEXEC, .offset = aoff, .size = alen };
     int dmabuf = ioctl(ufd, UDMABUF_CREATE, &c);
+    int e = dmabuf < 0 ? errno : 0;
     close(ufd);
     if (dmabuf < 0) {
-        LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(errno));
-        zc_refused(k, "udmabuf", errno); return false;
+        LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(e));
+        zc_refused(k, "udmabuf", e); return false;
     }
     uint32_t handle;
     int pr = drmPrimeFDToHandle(k->fd, dmabuf, &handle);

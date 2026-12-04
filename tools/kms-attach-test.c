@@ -202,6 +202,7 @@ static struct {
     profile_t prof;
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int zc_live; uint8_t zc_handle[NSLOT]; int udmabuf_src;   /* the memfd the last udmabuf was made of */
+    int udmabuf_open_errno, udmabuf_ioctl_errno, udmabuf_close_errno, udmabuf_fd;
     struct { uint32_t fb; bool stale; } q[8]; int nq;
     uint64_t capw, caph;
     int s2, moves, mx, my, bound;
@@ -266,7 +267,11 @@ int t_open(const char *path, int flags, ...)
         return fd;
     }
     if (!strncmp(path, "/dev/dri/renderD", 16)) { D.render_opens++; errno = EACCES; return -1; }
-    if (!strcmp(path, "/dev/udmabuf")) return eventfd(0, EFD_CLOEXEC);
+    if (!strcmp(path, "/dev/udmabuf")) {
+        if (D.udmabuf_open_errno) { errno = D.udmabuf_open_errno; return -1; }
+        D.udmabuf_fd = eventfd(0, EFD_CLOEXEC);
+        return D.udmabuf_fd;
+    }
     if (!strncmp(path, "/dev/fb", 7)) {
         D.fb_opens++;
         if (D.con2fb_unreadable) { errno = EACCES; return -1; }
@@ -276,6 +281,12 @@ int t_open(const char *path, int flags, ...)
 }
 int t_close(int fd)
 {
+    if (fd == D.udmabuf_fd) {
+        D.udmabuf_fd = -1;
+        int rc = close(fd);
+        if (D.udmabuf_close_errno) errno = D.udmabuf_close_errno;
+        return rc;
+    }
     if (fd == D.path_fd) { D.path_fd = -1; D.path_closes++; return close(fd); }
     if (card_fd(fd)) {
         TR("close");
@@ -309,6 +320,7 @@ int t_ioctl(int fd, unsigned long req, ...)
 {
     va_list ap; va_start(ap, req); void *arg = va_arg(ap, void *); va_end(ap);
     if (req == UDMABUF_CREATE) {
+        if (D.udmabuf_ioctl_errno) { errno = D.udmabuf_ioctl_errno; return -1; }
         const struct udmabuf_create *c = arg;
         D.udmabuf_src = (int)c->memfd;
         TR("udmabuf");
@@ -627,7 +639,7 @@ static void reset(const profile_t *prof)
     int memfd = D.memfd; uint8_t *mem = D.mem;
     memset(&D, 0, sizeof(D));
     D.memfd = memfd; D.mem = mem;
-    D.master_fd = -1; D.path_fd = -1; D.prof = *prof; D.capw = D.caph = 64; D.nconn = 3;
+    D.master_fd = -1; D.path_fd = -1; D.udmabuf_fd = -1; D.prof = *prof; D.capw = D.caph = 64; D.nconn = 3;
     D.rdev_path = D.rdev_open = makedev(226, 7); D.dpms = DRM_MODE_DPMS_OFF;
     D.conn[0] = (tconn_t){ CONN_DP1, DRM_MODE_CONNECTOR_DisplayPort, 1, 0, ENC_DP1, true, 600, 340, 5, { { 0 } } };
     D.conn[0].modes[0] = mode(96, 64, 60, DRM_MODE_TYPE_PREFERRED, 0);
@@ -1029,6 +1041,50 @@ static void qh09(void)
     CHECK(!st.zero_copy && tr_count("udmabuf") == 0 && tr_count("primeimport") == 0 && frame_diff_on(CRTC1, 0, 0) == 0,
           "QH-KMS-09 copy option: no import attempted, the copied frame shown (%s)", r);
     kmsb_free(b);
+}
+/* A failed operation owns its errno even when a later successful close or failed log changes errno. */
+static void qh09_zc_refusal_errno(void)
+{
+    static const struct { const char *name, *step, *terminal, *logdev; int expected; } cases[] = {
+        { "seal with failed log", "seal", "zc=seal:EPERM", "/dev/full", EPERM },
+        { "open with failed log", "udmabuf", "zc=udmabuf:EACCES", "/dev/full", EACCES },
+        { "ioctl with failed log", "udmabuf", "zc=udmabuf:EINVAL", "/dev/full", EINVAL },
+        { "ioctl with close errno change", "udmabuf", "zc=udmabuf:EINVAL", "/dev/null", EINVAL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset(&P_IMPORT_OK);
+        make_frame(FW, FH); /* the seal case needs a fresh, as-yet unsealed frame */
+        bool setup = true;
+        if (i == 0) setup = fcntl(F.fd, F_ADD_SEALS, F_SEAL_SEAL) == 0;
+        if (i == 1) D.udmabuf_open_errno = EACCES;
+        if (i >= 2) D.udmabuf_ioctl_errno = EINVAL;
+        if (i == 3) D.udmabuf_close_errno = EIO;
+        kmsb_t *b = mkb();
+        int saved = dup(STDERR_FILENO), logfd = open(cases[i].logdev, O_WRONLY | O_CLOEXEC);
+        if (!setup || saved < 0 || logfd < 0 || dup2(logfd, STDERR_FILENO) < 0) {
+            if (saved >= 0) close(saved);
+            if (logfd >= 0) close(logfd);
+            CHECK(false, "QH-KMS-09c %s: test setup", cases[i].name);
+            kmsb_free(b);
+            continue;
+        }
+        close(logfd);
+        clearerr(stderr);
+        char reply[512], status[1024];
+        int rc = attach(b, "", reply, sizeof(reply));
+        fflush(stderr);
+        bool restored = dup2(saved, STDERR_FILENO) >= 0;
+        close(saved);
+        clearerr(stderr);
+        kmsb_status st; kmsb_get_status(b, &st);
+        kmsb_control(b, "status", status, sizeof(status));
+        CHECK(restored && rc == 0 && !st.zero_copy && st.zc_errno == cases[i].expected &&
+              !strcmp(st.zc_step, cases[i].step) && strstr(status, cases[i].terminal) &&
+              frame_diff_on(CRTC1, 0, 0) == 0,
+              "QH-KMS-09c %s retains the original refusal and copied picture: errno=%d status=%s",
+              cases[i].name, st.zc_errno, status);
+        kmsb_free(b);
+    }
 }
 static void qh10(void)
 {
@@ -2023,13 +2079,14 @@ static void qh15_crtc_route(void)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stderr, NULL, _IONBF, 0);
     D.memfd = memfd_create("kms-attach-test", MFD_CLOEXEC);
     if (D.memfd < 0 || ftruncate(D.memfd, (off_t)SLOT * NSLOT) < 0) { perror("memfd"); return 2; }
     D.mem = mmap(NULL, (size_t)SLOT * NSLOT, PROT_READ | PROT_WRITE, MAP_SHARED, D.memfd, 0);
     snprintf(sysroot, sizeof(sysroot), "/tmp/kms-attach-test-%d", getpid());
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
-    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
+    qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh09_zc_refusal_errno(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh_dpms_after_modeset(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
