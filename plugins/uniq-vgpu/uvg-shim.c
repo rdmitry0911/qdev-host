@@ -235,7 +235,9 @@ typedef struct ShimLogOwner {
     struct ShimLogOwner *next;
     struct ShimCore *core;
     uint64_t serial;
-    uint64_t dropped[4];                /* one counter per severity */
+    uint64_t records_lost[4];           /* rejected record admissions */
+    uint64_t fragments_lost[4];         /* failed/unwritten output chunks */
+    uint64_t oversize[4];               /* kept record lost bytes beyond MAXIN */
     uint64_t sequence;                  /* framed records for this owner */
     unsigned selected_sink;             /* atomic, current core choice */
 } ShimLogOwner;
@@ -324,13 +326,19 @@ static void shim_logger_wake(void)
 static void shim_logger_drop(ShimLogOwner *owner, unsigned sink, int level)
 {
     (void)sink;
-    __atomic_add_fetch(&owner->dropped[level], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&owner->records_lost[level], 1, __ATOMIC_RELAXED);
     shim_logger_wake();
 }
 
 static void shim_logger_drop_n(ShimLogOwner *owner, int level, uint64_t count)
 {
-    __atomic_add_fetch(&owner->dropped[level], count, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&owner->fragments_lost[level], count, __ATOMIC_RELAXED);
+    shim_logger_wake();
+}
+
+static void shim_logger_oversize(ShimLogOwner *owner, int level)
+{
+    __atomic_add_fetch(&owner->oversize[level], 1, __ATOMIC_RELAXED);
     shim_logger_wake();
 }
 
@@ -379,7 +387,7 @@ static void shim_core_log_enqueue(void *cookie, unsigned sink, int level, const 
     len = strnlen(text, QDP_LOG_INPUT_MAX + 1u);
     if (len > QDP_LOG_INPUT_MAX) {
         len = QDP_LOG_INPUT_MAX;
-        shim_logger_drop(owner, sink, level);
+        shim_logger_oversize(owner, level);
     }
     if (!__atomic_load_n(&shim_logger.started, __ATOMIC_ACQUIRE)) return;
     if (pthread_mutex_trylock(&shim_logger.lock) != 0) { shim_logger_drop(owner, sink, level); return; }
@@ -571,13 +579,19 @@ static bool shim_logger_summarize_owner(ShimLogOwner *owner)
 {
     bool ok = true;
     for (int level = 0; level < 4; level++) {
-        uint64_t dropped = __atomic_exchange_n(&owner->dropped[level], 0, __ATOMIC_ACQ_REL);
+        uint64_t records = __atomic_exchange_n(&owner->records_lost[level], 0, __ATOMIC_ACQ_REL);
+        uint64_t fragments = __atomic_exchange_n(&owner->fragments_lost[level], 0, __ATOMIC_ACQ_REL);
+        uint64_t oversize = __atomic_exchange_n(&owner->oversize[level], 0, __ATOMIC_ACQ_REL);
         unsigned sink = __atomic_load_n(&owner->selected_sink, __ATOMIC_ACQUIRE);
-        char text[96];
-        if (!dropped) continue;
-        snprintf(text, sizeof(text), "level=%d dropped=%" PRIu64, level, dropped);
+        char text[192];
+        if (!records && !fragments && !oversize) continue;
+        snprintf(text, sizeof(text), "level=%d dropped=%" PRIu64 " records_lost=%" PRIu64
+                 " fragments_lost=%" PRIu64 " oversize=%" PRIu64,
+                 level, records + fragments + oversize, records, fragments, oversize);
         if (shim_logger_deliver(owner, sink, level, text)) {
-            __atomic_add_fetch(&owner->dropped[level], dropped, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&owner->records_lost[level], records, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&owner->fragments_lost[level], fragments, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&owner->oversize[level], oversize, __ATOMIC_RELAXED);
             ok = false;
         }
     }
@@ -595,10 +609,14 @@ static bool shim_logger_summarize(void)
 static bool shim_logger_has_drops(void)
 {
     for (int i = 0; i < 4; i++)
-        if (__atomic_load_n(&shim_logger.global_owner.dropped[i], __ATOMIC_ACQUIRE)) return true;
+        if (__atomic_load_n(&shim_logger.global_owner.records_lost[i], __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&shim_logger.global_owner.fragments_lost[i], __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&shim_logger.global_owner.oversize[i], __ATOMIC_ACQUIRE)) return true;
     for (ShimLogOwner *owner = __atomic_load_n(&shim_logger.owners, __ATOMIC_ACQUIRE); owner; owner = owner->next)
         for (int i = 0; i < 4; i++)
-            if (__atomic_load_n(&owner->dropped[i], __ATOMIC_ACQUIRE)) return true;
+            if (__atomic_load_n(&owner->records_lost[i], __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&owner->fragments_lost[i], __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&owner->oversize[i], __ATOMIC_ACQUIRE)) return true;
     return false;
 }
 
