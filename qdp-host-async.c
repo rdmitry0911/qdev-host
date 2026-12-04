@@ -5,14 +5,18 @@
 #include "qdp-log-frame.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define QDP_HOST_ASYNC_MAX_RECORDS 4096u
@@ -178,6 +182,99 @@ int qdp_host_async_activate_v1(void *opaque, int sink_fd,
 fail_claim:
     __atomic_store_n(&bootstrap_activated, 0, __ATOMIC_RELEASE);
     return -error;
+}
+
+typedef struct PreworkerSink {
+    int fd;
+    bool socket, usable, saw_epipe;
+    struct timespec deadline;
+} PreworkerSink;
+
+/* A nonblocking syscall per chunk. The frame helper may retry EINTR, but this
+ * check applies the same deadline to each retry and never retries short/EAGAIN. */
+static ssize_t preworker_write(void *opaque, const void *bytes, size_t len)
+{
+    PreworkerSink *sink = opaque;
+    struct timespec now;
+    ssize_t result;
+    if (!sink->usable || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec > sink->deadline.tv_sec ||
+        (now.tv_sec == sink->deadline.tv_sec && now.tv_nsec >= sink->deadline.tv_nsec)) {
+        errno = EAGAIN;
+        return -1;
+    }
+    result = sink->socket ? send(sink->fd, bytes, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
+                            write(sink->fd, bytes, len);
+    if (result < 0 && errno == EPIPE) sink->saw_epipe = true;
+    return result;
+}
+
+int qdp_host_async_preworker_flush_v1(void *opaque, int sink_fd)
+{
+    HostLogger *logger = opaque;
+    PreworkerSink sink = { .fd = -1 };
+    struct stat st;
+    struct timespec now;
+    HostRecord record;
+    unsigned char body[QDP_LOG_RECORD_MAX];
+    size_t bound = QDP_LOG_FRAME_MAX;
+    sigset_t set, old, pending;
+    bool masked = false, had_sigpipe = false;
+    if (logger != &bootstrap_logger || sink_fd < 0 ||
+        !__atomic_load_n(&bootstrap_claimed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&bootstrap_activated, __ATOMIC_ACQUIRE)) return -EINVAL;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        sink.deadline = now;
+        sink.deadline.tv_nsec += 200000000L;
+        if (sink.deadline.tv_nsec >= 1000000000L) { sink.deadline.tv_sec++; sink.deadline.tv_nsec -= 1000000000L; }
+        if (fstat(sink_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            sink.fd = sink_fd;
+            sink.socket = sink.usable = true;
+        } else if (fstat(sink_fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+            char path[64];
+            long pipe_bound = fpathconf(sink_fd, _PC_PIPE_BUF);
+            if (pipe_bound >= 128) {
+                if ((size_t)pipe_bound < bound) bound = (size_t)pipe_bound;
+                snprintf(path, sizeof(path), "/proc/self/fd/%d", sink_fd);
+                sink.fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                if (sink.fd >= 0) {
+                    sigemptyset(&set); sigaddset(&set, SIGPIPE);
+                    if (pthread_sigmask(SIG_BLOCK, &set, &old) == 0) {
+                        masked = true;
+                        if (sigpending(&pending) == 0) had_sigpipe = sigismember(&pending, SIGPIPE) == 1;
+                        sink.usable = true;
+                    }
+                }
+            }
+        }
+    }
+    while (queue_pop(logger, &record, body)) {
+        if (!sink.usable) {
+            count_inc(&record.status->sink_dropped[record.level]);
+            continue; /* regular file and unqualified sink: skip and count */
+        }
+        char identity[96];
+        if (record.status->owner_id)
+            snprintf(identity, sizeof(identity), "core #%llu level=%d",
+                     (unsigned long long)record.status->owner_id, record.level);
+        else snprintf(identity, sizeof(identity), "host level=%d", record.level);
+        qdp_log_frame_result result = qdp_log_frame_emit(preworker_write, &sink, bound, identity,
+                                                          record.sequence, body, record.length);
+        if (result.dropped) {
+            __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
+                               result.dropped, __ATOMIC_RELAXED);
+            count_inc(&record.status->sink_dropped[record.level]);
+        } else count_inc(&record.status->delivered[record.level]);
+    }
+    if (masked) {
+        if (sink.saw_epipe && !had_sigpipe) {
+            struct timespec zero = { 0, 0 };
+            (void)sigtimedwait(&set, NULL, &zero);
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    if (!sink.socket && sink.fd >= 0) close(sink.fd);
+    return 0;
 }
 
 int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)

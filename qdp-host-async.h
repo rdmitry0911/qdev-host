@@ -102,6 +102,9 @@ int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *global_status,
 int qdp_host_async_activate_v1(void *logger, int sink_fd,
                                qdp_host_async_sink_write_v1 sink_write,
                                void *sink_cookie) W6_OPTIONAL_SYMBOL;
+/* Before worker activation, make one deadline-bounded best-effort attempt per
+ * framed pipe/socket chunk; unqualified sink types are skipped and counted. */
+int qdp_host_async_preworker_flush_v1(void *logger, int sink_fd) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_submit_v1(void *logger,
                              const qdp_host_async_record_v1 *record) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_logf_v1(void *logger, int level, const char *fmt, ...)
