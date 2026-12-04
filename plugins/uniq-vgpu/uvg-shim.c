@@ -1810,7 +1810,6 @@ int qdp_reload_request_v1(void *priv, const char *path, uint32_t flags, uint64_t
     if (result) SHIM_TEST_CORRUPT_RESULT(result);
     return r;
 }
-}
 
 /* The core's report, then the shim's fields.  qdev-host reads the reason of a refused reload from the report's
  * trailing last_reload_error='...' (it takes everything up to the LAST quote), so after a failed core reload that
