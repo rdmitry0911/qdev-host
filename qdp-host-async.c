@@ -125,7 +125,7 @@ static void *consumer_main(void *opaque)
                                                               identity, record.sequence, body, record.length);
             if (result.dropped) {
                 __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
-                                   result.dropped, __ATOMIC_RELAXED);
+                                   result.positive_short, __ATOMIC_RELAXED);
                 count_inc(&record.status->sink_dropped[record.level]);
             } else count_inc(&record.status->delivered[record.level]);
             __atomic_store_n(&logger->completed_sequence, record.sequence, __ATOMIC_RELEASE);
