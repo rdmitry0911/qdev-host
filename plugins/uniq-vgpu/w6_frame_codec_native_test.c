@@ -96,6 +96,15 @@ int main(void)
     r = qdp_log_frame_emit(write_sink, &partial, partial.bound, "core #7 level=0", 42, input, sizeof(input));
     check(r.dropped > 0 && partial.calls == 1 && partial.used == 20,
           "a short write counts remaining fragments without another sink call");
+    partial.fault = 0;
+    r = qdp_log_frame_emit(write_sink, &partial, partial.bound, "host", 43, "next", 4);
+    {
+        const char *next = memmem(partial.bytes, partial.used, "\n[W6 host seq=43", 16);
+        const char *end = next ? memmem(next, partial.used - (size_t)(next - partial.bytes), " [W6-END]\n", 10) : NULL;
+        check(r.written == 1 && !r.dropped && next && end &&
+              !memmem(partial.bytes, (size_t)(next - partial.bytes), "[W6-END]", 8),
+              "a later writer separates and marks its record after an incomplete fragment");
+    }
     again.fault = 3;
     r = qdp_log_frame_emit(write_sink, &again, again.bound, "core #7 level=0", 42, input, sizeof(input));
     check(r.dropped > 0 && again.attempts == 1 && again.used == 0,
