@@ -25,6 +25,13 @@ int __wrap_qdp_host_async_activate_v1(void *logger, int fd,
     return __real_qdp_host_async_activate_v1(logger, fd, write_once, cookie);
 }
 
+int __real_qdp_host_async_submit_v1(void *, const qdp_host_async_record_v1 *);
+int __wrap_qdp_host_async_submit_v1(void *logger, const qdp_host_async_record_v1 *record)
+{
+    mark('L');
+    return __real_qdp_host_async_submit_v1(logger, record);
+}
+
 int __real_qdp_host_async_drain_v1(void *, unsigned);
 int __wrap_qdp_host_async_drain_v1(void *logger, unsigned timeout_ms)
 {

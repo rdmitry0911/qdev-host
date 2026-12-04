@@ -126,6 +126,17 @@ static void check(bool condition, const char *description, int *failures)
     if (!condition) ++*failures;
 }
 
+/* B before the affinity LOG, A afterward, one or more post-worker LOGs,
+ * and one final <=200 ms drain. The trace observes actual calls only. */
+static bool startup_and_one_drain(const char *trace)
+{
+    if (trace[0] != 'B' || trace[1] != 'L' || trace[2] != 'A') return false;
+    trace += 3;
+    if (*trace++ != 'L') return false;
+    while (*trace == 'L') ++trace;
+    return trace[0] == 'D' && trace[1] == '\0';
+}
+
 int main(int argc, char **argv)
 {
     static const char missing[] = "/definitely/not-installed-qdp-w6-test.so";
@@ -144,7 +155,7 @@ int main(int argc, char **argv)
           "missing plugin reaches the ordinary error-exit path", &failures);
     check(exact_framed_once(error_exit.log, early) && exact_framed_once(error_exit.log, expected_error),
           "early affinity and exact error are complete host records", &failures);
-    check(!strcmp(error_exit.trace, "BAD"),
+    check(startup_and_one_drain(error_exit.trace),
           "error exit bootstraps, activates after affinity and drains exactly once", &failures);
 
     bool term_ran = run_host(argv[1], argv[2], true, &term_exit);
@@ -153,7 +164,7 @@ int main(int argc, char **argv)
     check(exact_framed_once(term_exit.log, early) &&
           exact_framed_once(term_exit.log, "qdev-host: terminating"),
           "ABI-v2 termination retains exact framed host records", &failures);
-    check(!strcmp(term_exit.trace, "BAD"),
+    check(startup_and_one_drain(term_exit.trace),
           "ABI-v2 _exit drains exactly once after worker activation", &failures);
     if (failures) {
         fprintf(stderr, "error trace='%s' log:\n%s\nterm trace='%s' log:\n%s\n",
