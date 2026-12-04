@@ -19,6 +19,9 @@
 #ifndef QDP_STDERR_LOG_TEST_HOOK
 #define QDP_STDERR_LOG_TEST_HOOK() ((void)0)
 #endif
+#ifndef QDP_STDERR_WRITE_TEST_HOOK
+#define QDP_STDERR_WRITE_TEST_HOOK() ((void)0)
+#endif
 
 /* Ordinary qdev-host LOG lines (distinct from best-effort watchdog notices). */
 static inline void qdp_stderr_log_line(const char *fmt, ...)
@@ -51,6 +54,7 @@ static inline bool qdp_stderr_write(const char *text)
     if (S_ISREG(st.st_mode)) {
         /* Use the existing open-file offset, so later stdio does not overwrite
          * the notice. The independent shutdown watchdog bounds a stuck write. */
+        QDP_STDERR_WRITE_TEST_HOOK();
         return write(STDERR_FILENO, text, len) == (ssize_t)len;
     }
     fd = open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC);

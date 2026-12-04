@@ -3,7 +3,23 @@
  * module is involved. */
 #define _GNU_SOURCE
 static void test_log_gap(void);
+static void test_sink_pause(void);
 #define QDP_STDERR_LOG_TEST_HOOK() test_log_gap()
+#define QDP_STDERR_WRITE_TEST_HOOK() test_sink_pause()
+#include "qdp-stderr.h"
+#ifdef QDP_TEST_SHARED_FILE_LOCK
+/* Test-only candidate: demonstrate the dependency introduced by holding the
+ * FILE lock around the production stderr sink's write. Never shipped. */
+static bool test_locked_write(const char *text)
+{
+    bool ok;
+    flockfile(stderr);
+    ok = qdp_stderr_write(text);
+    funlockfile(stderr);
+    return ok;
+}
+#define qdp_stderr_write test_locked_write
+#endif
 #include "uvg-shim.c"
 
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -12,6 +28,17 @@ static bool test_block;
 static int test_entered, host_calls, checks, failures;
 static bool gap_enabled, gap_released;
 static int gap_entered;
+static bool sink_enabled, sink_released;
+static int sink_entered;
+
+static void test_sink_pause(void)
+{
+    if (!__atomic_load_n(&sink_enabled, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&test_lock);
+    __atomic_store_n(&sink_entered, 1, __ATOMIC_RELEASE);
+    while (!sink_released) pthread_cond_wait(&test_cond, &test_lock);
+    pthread_mutex_unlock(&test_lock);
+}
 
 static void test_log_gap(void)
 {
@@ -96,9 +123,26 @@ static bool line_begins(const char *path, const char *prefix, const char *needle
 
 static void *ordinary_host_line(void *unused)
 {
-    (void)unused;
+    int *done = unused;
     qdp_stderr_log_line("qdev-host: concurrent-host-line");
+    if (done) __atomic_store_n(done, 1, __ATOMIC_RELEASE);
     return NULL;
+}
+
+static void check_host_progress(ShimLogOwner *owner)
+{
+    pthread_t writer;
+    int done = 0;
+    bool entered, completed;
+    __atomic_store_n(&sink_enabled, true, __ATOMIC_RELEASE);
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 2, "stalled-sink");
+    entered = wait_flag(&sink_entered, 1, 2000);
+    if (pthread_create(&writer, NULL, ordinary_host_line, &done)) return;
+    completed = wait_flag(&done, 1, 500);
+    check(entered && completed, "host LOG completes while the shim's regular-file sink is stalled");
+    pthread_mutex_lock(&test_lock); sink_released = true; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
+    pthread_join(writer, NULL);
+    __atomic_store_n(&sink_enabled, false, __ATOMIC_RELEASE);
 }
 
 static void check_line_integrity(ShimLogOwner *owner, const char *path)
@@ -174,6 +218,13 @@ int main(void)
     if (!owner) return 2;
     core.log_owner = owner;
 
+    if (getenv("UVG_W6_HOST_PROGRESS_ONLY")) {
+        check_host_progress(owner);
+        shim_logger_flush_shutdown();
+        shim_logger_abort_start();
+        printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
+        return failures ? 1 : 0;
+    }
     if (getenv("UVG_W6_LINE_INTEGRITY_ONLY")) {
         check_line_integrity(owner, path);
         shim_logger_flush_shutdown();
