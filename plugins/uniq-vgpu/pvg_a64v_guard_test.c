@@ -1,0 +1,274 @@
+/* ARM64-G2 successor guard (D-W6-G2-SCOPE, coordinator 2026-12-04 00:11Z; DEC-2/DEC-3 2026-12-04): a backend reload
+ * whose current Session has the arm64 accelerator's verdict page ARMED must be refused BEFORE any suspend or teardown
+ * when the successor library does not serve that page (no qmu_a64_verdict_abi export, or a value below 1).  An
+ * unarmed Session, or a predecessor without qmu_a64_verdict_query (pre-G2: nothing can be armed), reloads as before.
+ *
+ * Production path: the actual uniq-vgpu.c is compiled in and the plugin's own qdp v4 reload op (pvg_reload_op ->
+ * pvg_backend_reload -> pvg_reload_preload -> pvg_qmu_vt_bind -> willSuspend) is driven.  Both libraries are real
+ * shared objects bound by the production binder: the predecessor through pvg_qmu_vt_bind, the successor through
+ * pvg_reload_preload's unique-SONAME copy + dlopen.  Boundary doubles, explicit in scope (stub_a64v_lib.c): the
+ * qmu_* exports; only qmu_a64_verdict_query / qmu_a64_verdict_abi / qmu_session_will_suspend behave, and willSuspend
+ * refuses (counted) so a reload the guard lets through stops at the first state-changing step with nothing torn down.
+ * No Session, Vulkan, guest, vfio-user client or qdev-host process is used; this is not E2E evidence.
+ *
+ * Oracle (independent of this implementation):
+ * - D-G2-HANDOVER-REFUSE (coordinator 2026-12-03 23:11Z): a live armed guest must never meet an unarmed successor;
+ *   a successor that does not support G2 must refuse a hand-over whose carried state has an armed page; handover of
+ *   an UNARMED state is unaffected.
+ * - D-W6-G2-SCOPE (2026-12-04 00:11Z): the guard sits at the qdev-host reload boundary before predecessor teardown,
+ *   using side-effect-free queries of the predecessor's armed-page state and the successor's G2 capability before
+ *   Session creation; an armed predecessor with an unsupported successor is refused; the unarmed path is unchanged.
+ * - DEC-3 (2026-12-04): the queries are qmu_a64_verdict_query (Session) and the exported qmu_a64_verdict_abi symbol.
+ * - The neighbouring pre-teardown refusals' contract (qdev-host 778b7278b D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK, 116b5ca /
+ *   6d12233 D-ARM64-DISPLAY-PHYSICAL-SIZE): -ENOSYS for a successor missing a needed export, the reason first in the
+ *   512-byte last_reload_error, the served library and Session unchanged.
+ * - Fail closed (D-G2 §5 "never report a verdict it did not compute"): a predecessor whose armed state cannot be
+ *   read is not treated as unarmed in front of an unsupported successor.
+ *
+ * Usage: pvg_a64v_guard_test FIXTURE_DIR (holds the stub variants built by run_a64v_guard_test.sh).  Every case runs
+ * in its own child process (a reload the guard does not stop may reach code the stub cannot serve).
+ */
+#define _GNU_SOURCE
+#include "uniq-vgpu.c"
+
+#include <sys/wait.h>
+
+static const char *fixture;
+static unsigned checks, failures;
+static void check(bool ok, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+static void check(bool ok, const char *fmt, ...)
+{
+    va_list ap;
+
+    printf("%s ", ok ? "PASS" : "FAIL");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+    checks++;
+    failures += !ok;
+}
+
+typedef struct {
+    PvgState *s;
+    struct pvg_qmu_vt vt;
+    void *h;
+    unsigned *will_suspend_calls;
+    unsigned *query_calls;
+    unsigned *teardown_calls;
+    qmu_session *dev;
+} GuardFixture;
+
+static char *fixture_path(const char *name)
+{
+    return g_strdup_printf("%s/%s", fixture, name);
+}
+
+/* The predecessor: a real .so bound by the production binder, as setup binds the base libmlapi. */
+static bool load_predecessor(GuardFixture *f, const char *name)
+{
+    const char *miss = NULL;
+    char *p = fixture_path(name);
+
+    memset(f, 0, sizeof(*f));
+    f->h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!f->h || !pvg_qmu_vt_bind(&f->vt, f->h, LM_ID_BASE, &miss)) {
+        printf("FAIL setup: predecessor %s: %s %s\n", p, f->h ? "missing" : dlerror(), miss ? miss : "");
+        g_free(p);
+        return false;
+    }
+    f->will_suspend_calls = dlsym(f->h, "stub_will_suspend_calls");
+    f->query_calls = dlsym(f->h, "stub_a64v_query_calls");
+    f->teardown_calls = dlsym(f->h, "stub_teardown_calls");
+    f->s = calloc(1, sizeof(*f->s));
+    pthread_mutex_init(&f->s->backing_lock, NULL);
+    pthread_mutex_init(&f->s->present_lock, NULL);
+    pthread_cond_init(&f->s->present_cond, NULL);
+    f->dev = (qmu_session *)(uintptr_t)0x5e550000u;   /* opaque: the stub never dereferences it */
+    f->s->qmu_dev = f->dev;
+    f->s->qmu_path = p;
+    pvg_qvt = &f->vt;
+    return f->will_suspend_calls && f->query_calls && f->teardown_calls;
+}
+
+typedef struct {
+    int rc;
+    unsigned will_suspend;
+    unsigned query;
+    unsigned teardown;
+    bool session_kept;
+    char err[sizeof(((PvgState *)0)->last_reload_error)];
+} ReloadOutcome;
+
+static ReloadOutcome reload_to(GuardFixture *f, const char *successor_path, uint32_t flags)
+{
+    ReloadOutcome o = { 0 };
+    const unsigned ws0 = *f->will_suspend_calls, q0 = *f->query_calls, t0 = *f->teardown_calls;
+
+    o.rc = pvg_reload_op(f->s, successor_path, flags);
+    o.will_suspend = *f->will_suspend_calls - ws0;
+    o.query = *f->query_calls - q0;
+    o.teardown = *f->teardown_calls - t0;
+    o.session_kept = pvg_qvt == &f->vt && f->s->qmu_dev == f->dev && f->s->qmu_path &&
+                     strstr(f->s->qmu_path, "/pred_");
+    g_strlcpy(o.err, f->s->last_reload_error, sizeof(o.err));
+    return o;
+}
+
+static void expect_refused(const char *id, const ReloadOutcome *o, const char *want1, const char *want2)
+{
+    check(o->rc == -ENOSYS, "%s refused before any teardown with -ENOSYS (rc=%d %s)", id, o->rc,
+          strerror(o->rc < 0 ? -o->rc : 0));
+    check(o->will_suspend == 0 && o->teardown == 0, "%s nothing suspended or torn down: willSuspend and the stop "
+          "phase were not entered (%u / %u calls)", id, o->will_suspend, o->teardown);
+    check(o->session_kept, "%s the current Session and library keep serving (vtable, Session and path unchanged)", id);
+    check(strstr(o->err, want1) && (!want2 || strstr(o->err, want2)),
+          "%s last_reload_error names the reason ('%s'%s%s): '%.300s'", id, want1, want2 ? ", '" : "",
+          want2 ? want2 : "", o->err);
+}
+
+static void expect_proceeds(const char *id, const ReloadOutcome *o)
+{
+    /* The guard let it through: the reload reached willSuspend (the stub refuses there, -EBUSY, nothing torn down). */
+    check(o->rc == -EBUSY && o->will_suspend == 1 && o->teardown == 0, "%s not refused by the guard: the reload "
+          "reached willSuspend (rc=%d, willSuspend calls %u, stop phase %u)", id, o->rc, o->will_suspend, o->teardown);
+    check(o->err[0] == '\0', "%s no pre-teardown refusal recorded (last_reload_error '%.200s')", id, o->err);
+    check(o->session_kept, "%s the current Session keeps serving after willSuspend's refusal", id);
+}
+
+static void case_g1(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    check(o.query >= 1, "G-1 the guard read the predecessor's verdict page state (%u queries)", o.query);
+    expect_refused("G-1 armed page + successor without qmu_a64_verdict_abi:", &o, "qmu_a64_verdict_abi", "armed");
+    g_free(succ);
+}
+
+static void case_g2(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_abi0.so");
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("G-2 armed page + successor qmu_a64_verdict_abi() = 0:", &o, "qmu_a64_verdict_abi", "armed");
+    g_free(succ);
+}
+
+static void case_g3(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_abi1.so");
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_proceeds("G-3 armed page + successor qmu_a64_verdict_abi() = 1:", &o);
+    g_free(succ);
+}
+
+static void case_g4(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_unarmed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_proceeds("G-4 unarmed page + successor without qmu_a64_verdict_abi (unchanged):", &o);
+    g_free(succ);
+}
+
+static void case_g5(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_noquery.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_proceeds("G-5 predecessor without qmu_a64_verdict_query (pre-G2) + old successor (unchanged):", &o);
+    g_free(succ);
+}
+
+static void case_g6(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_error.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("G-6 unreadable page state + successor without qmu_a64_verdict_abi (fail closed):", &o,
+                   "qmu_a64_verdict_query", "qmu_a64_verdict_abi");
+    g_free(succ);
+}
+
+static void case_g7(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, QDP_RELOAD_RESET);
+    expect_refused("G-7 armed page + unsupported successor, reload --reset:", &o, "qmu_a64_verdict_abi", "armed");
+    g_free(succ);
+}
+
+/* G-8 (the 6d12233 shape): a successor path longer than the 512-byte last_reload_error keeps the reason. */
+static void case_g8(void)
+{
+    GuardFixture f;
+    char deep[700];
+    size_t dl = (size_t)snprintf(deep, sizeof(deep), "%s", fixture);
+    while (dl < 520) {
+        size_t seg = 520 - dl;
+        if (seg > 200) { seg = 200; }
+        deep[dl++] = '/';
+        memset(deep + dl, 'p', seg - 1);
+        dl += seg - 1;
+        deep[dl] = '\0';
+        (void)mkdir(deep, 0700);
+    }
+    char *src = fixture_path("succ_noabi.so");
+    char *succ = g_strdup_printf("%s/succ_noabi.so", deep);
+    gchar *bytes = NULL;
+    gsize len = 0;
+    bool copied = g_file_get_contents(src, &bytes, &len, NULL) && g_file_set_contents(succ, bytes, (gssize)len, NULL);
+    g_free(bytes);
+    check(copied && strlen(succ) >= 511, "G-8 setup: unsupported successor at a %zu-byte path", strlen(succ));
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("G-8 long successor path:", &o, "qmu_a64_verdict_abi", "armed");
+    check(strlen(o.err) <= 511, "G-8 the reason fits the field (%zu bytes)", strlen(o.err));
+    g_free(src);
+    g_free(succ);
+}
+
+int main(int argc, char **argv)
+{
+    static void (*const cases[])(void) = { case_g1, case_g2, case_g3, case_g4, case_g5, case_g6, case_g7, case_g8 };
+    unsigned bad_children = 0;
+
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s FIXTURE_DIR\n", argv[0]);
+        return 2;
+    }
+    fixture = argv[1];
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(20);
+            cases[i]();
+            printf("CASE G-%zu checks %u failures %u\n", i + 1, checks, failures);
+            fflush(stdout);
+            _exit(failures ? 1 : 0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad_children++;
+            if (!WIFEXITED(st)) {
+                printf("FAIL G-%zu child ended abnormally (%s %d)\n", i + 1,
+                       WIFSIGNALED(st) ? "signal" : "status", WIFSIGNALED(st) ? WTERMSIG(st) : st);
+            }
+        }
+    }
+    printf("%s: %u of %zu cases failed\n", bad_children ? "RED/FAIL" : "ALL PASS", bad_children, G_N_ELEMENTS(cases));
+    return bad_children ? 1 : 0;
+}
