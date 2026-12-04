@@ -55,6 +55,7 @@ int main(int argc, char **argv)
     banner_capture_start();
     host_log(NULL, 0, "[uniq-vgpu-ml][qmetal][ERROR] callback witness");
     host_log(NULL, 2, "[uniq-vgpu-ml][display] display-ppi=72 callback witness");
+    host_log(NULL, 2, "callback continuation\n[uniq-vgpu-ml][display] display-ppi=73 callback witness");
     written &= write_all(2, "[uniq-vgpu][shim] core #7 lev");
     usleep(30000); /* force a read boundary inside the fallback prefix */
     written &= write_all(2, "el=0 [uniq-vgpu-ml][qmetal][ERROR] sink witness\n");
@@ -62,6 +63,7 @@ int main(int argc, char **argv)
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 QMU_DEVICE_RESET_LIFECYCLE phase=complete status=0\n");
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 [uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE type=1 phase=qmu_reset_complete\n");
     written &= write_all(2, "[uniq-vgpu][shim] core #7 level=0 level=0 dropped=3\n");
+    written &= write_all(2, "[uniq-vgpu-ml][qmetal][ERROR] raw stderr witness\n");
     written &= write_all(2, "[qmetal] libmlapi built observer-end\n");
     for (unsigned i = 0; i < 2000; i++) {
         get_live_banner(banner, sizeof(banner));
@@ -69,19 +71,23 @@ int main(int argc, char **argv)
         usleep(1000);
     }
     observer_check(written && strstr(banner, "observer-end"), "capture preserves the live banner");
-    observer_check(get_int(&qmetal_errors) == 2, "callback and fragmented fallback QMetal errors are each counted once");
+    observer_check(get_int(&qmetal_errors) == 3, "callback, fragmented fallback and raw QMetal errors are counted once");
     observer_check(get_int(&plugin_errors) == 1 && get_int(&plugin_reset_err) == 1,
                    "fallback plugin errors retain their classifications");
     observer_check(get_int(&qmu_reset_done) == 1 && get_int(&plugin_reset_ok) == 1,
                    "fallback lifecycle witnesses reach the existing counters");
-    observer_check(get_int(&display_ppi_lines) == 1, "callback echo is not counted twice as a display line");
+    observer_check(get_int(&display_ppi_lines) == 2, "single and multiline callback echoes are not counted twice");
 #ifdef UVG_SELFTEST_LOG_PROVENANCE
-    observer_check(get_int(&callback_log_lines) == 2 && get_int(&fallback_log_lines) == 5,
-                   "callback and fallback records retain separate provenance");
+#ifdef UVG_SELFTEST_RAW_LOG_PROVENANCE
+    observer_check(get_int(&callback_log_lines) == 3 && get_int(&fallback_log_lines) == 5 &&
+                   get_int(&raw_log_lines) == 1, "callback, fallback and raw records retain separate provenance");
+#else
+    observer_check(false, "callback, fallback and raw records retain separate provenance");
+#endif
     observer_check(get_int(&logger_drop_summaries) == 1,
                    "a fallback loss summary is visible to the gate");
 #else
-    observer_check(false, "callback and fallback records retain separate provenance");
+    observer_check(false, "callback, fallback and raw records retain separate provenance");
     observer_check(false, "a fallback loss summary is visible to the gate");
 #endif
     banner_capture_start(); /* repeated users must still share one capture */
@@ -91,7 +97,7 @@ int main(int argc, char **argv)
         if (strstr(banner, "observer-again")) break;
         usleep(1000);
     }
-    observer_check(written && strstr(banner, "observer-again") && get_int(&display_ppi_lines) == 1,
+    observer_check(written && strstr(banner, "observer-again") && get_int(&display_ppi_lines) == 2,
                    "restarting capture does not duplicate or loop the stream");
     fflush(NULL);
     _exit(observer_failures ? 1 : 0);
