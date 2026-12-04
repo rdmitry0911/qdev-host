@@ -3,6 +3,7 @@
 #define main w6_host_async_full_fixture_main
 #include "w6_host_async_native_test.c"
 #undef main
+#include <stdarg.h>
 #include <sys/socket.h>
 
 extern int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *, void **) __attribute__((weak));
