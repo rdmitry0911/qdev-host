@@ -274,6 +274,7 @@ typedef struct PvgScanout {
      * job's terminal release (pvg_scanout_settle_bh), never before. */
     uint32_t gen, held_gen, prev_held_gen;
     uint32_t returning;
+    uint64_t attach_log_count;   /* receipt lines of attached DISP-D1 destinations (rate-limited) */
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; uint32_t owners; bool used; } retired[4];
     uint64_t seq;

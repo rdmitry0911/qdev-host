@@ -1303,6 +1303,10 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
          : pvg_qvt->display_frame_attach_destination(prepared, pvg_scanout_buffer(s, idx),
                s->scan.slot_size, s->fb_stride)) == 1) {
         frame->dest_slot1 = idx + 1;
+        if (pvg_log_should_emit(&s->scan.attach_log_count)) {   /* device loop only */
+            pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 destination attached: slot %d generation %u (#%" PRIu64 ")\n",
+                    idx, s->scan.gen, s->scan.attach_log_count);
+        }
     } else {
         pvg_scanout_unreserve(s, idx);
     }
