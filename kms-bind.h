@@ -160,7 +160,8 @@ void    kmsb_poll(kmsb_t *b);
  * The adapter must carry that result; the record remains available for reconciliation in either case. */
 typedef struct { uint32_t size; bool attached; char spec[KMSB_SPEC_MAX]; kmsb_attach_opts opts; } kmsb_record;
 int     kmsb_export(kmsb_t *b, kmsb_record *rec);
-/* 0 attached or an exact detached record; -EINVAL for a record of another size, a detached record naming an output
- * or an unterminated/empty spec (nothing is touched); else kmsb_attach's result */
+/* 0 attached or an exact detached record on a detached binding; -EALREADY for a detached record on an attached
+ * binding; -EINVAL for a record of another size, a detached record naming an output or an unterminated/empty spec
+ * (nothing is touched); else kmsb_attach's result */
 int     kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n);
 #endif

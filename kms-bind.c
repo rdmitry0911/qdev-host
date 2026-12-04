@@ -597,6 +597,7 @@ int kmsb_import(kmsb_t *b, const kmsb_record *rec, char *msg, size_t n)
     bool term = memchr(rec->spec, 0, sizeof(rec->spec)) != NULL;
     if (!rec->attached) {
         if (!term || rec->spec[0]) { snprintf(msg, n, "a detached record that names an output: refused"); return -EINVAL; }
+        if (b->k) { snprintf(msg, n, "already attached to %s (detach first)", b->spec); return -EALREADY; }
         snprintf(msg, n, "detached");
         return 0;
     }

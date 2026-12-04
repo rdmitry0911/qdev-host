@@ -69,8 +69,9 @@ the same stable patch ID. The final stack and its evidence must be checked again
   plugin refusal in both replies.
 - **Core-reload record:** `kmsb_export` records `{size, spec, opts}` and detaches, returning
   `KMSB_DETACH_DEGRADED` when restoration was refused after release. `kmsb_import` re-attaches from a record of
-  exactly that size with a terminated, non-empty spec. A detached record must name no output. Anything else is
-  `-EINVAL`, with nothing touched. The future adapter must carry the export result and qualify its wire encoding.
+  exactly that size with a terminated, non-empty spec. A detached record must name no output and requires a detached
+  destination; an occupied destination is refused without changing its binding. Other invalid records are `-EINVAL`,
+  with nothing touched. The future adapter must carry the export result and qualify its wire encoding.
 - **`--kms` at start:**
   - Without `--kms-policy`: the legacy start-time attach with its old behaviour (QH-KMS-13; configs saved before r3).
   - With `--kms-policy strict[,follow|,no-follow][,take-console]` (written by qdevctl): the same probe and refusals
@@ -385,6 +386,19 @@ after repair they returned 192/0, and qdev-host compiled. Test SHA-256
 `e6f06ce07d3ad351c9f49c4837d3c8d7cbde23130b752a2b11e222584af3c6c7`; AppleVirgl
 `evidence/runs/audit-ud2-w7h-r4-20261203/export-red/` and `export-green/` contain inputs and bounded logs. This is
 component-double evidence, not a K-core, real DRM or E2E run.
+
+### Auditor follow-up: detached import on an occupied binding
+
+An empty detached record now returns `-EALREADY` if the destination binding already owns an output. It preserves the
+owner, options and generation, without sending a monitor event. An empty record on a detached binding remains a
+successful detached import; malformed records and attached-record imports keep their previous outcomes.
+
+The compiled QH-KMS-12h fixture attaches an output and then imports a detached record into the same binding. With the
+identical test, production `725b8f3` returned `0` and `detached` while the binding remained attached (195 pass / 1
+fail); after the repair it returned `-EALREADY` with the original owner unchanged (196/0), and qdev-host built. Test
+SHA-256 `1960091a35cedba855ab426e9b2f3c598a2985b622f876cb050440113d385d42`. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/import-occupied-red/` and `import-occupied-green/` contain the exact source
+inputs and bounded logs. These are native tests with a DRM double, not K-core, real DRM, guest, or E2E evidence.
 
 ### Auditor follow-up: persistence failure context
 

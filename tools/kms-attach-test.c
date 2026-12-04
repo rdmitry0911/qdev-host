@@ -1674,6 +1674,30 @@ static void qh12_records(void)
     rc = kmsb_import(b, &rec, r, sizeof(r));
     CHECK(rc == -EINVAL && D.opens == 0, "QH-KMS-12d a detached record naming an output: refused (%s)", r);
     CHECK(kmsb_import(b, NULL, r, sizeof(r)) == -EINVAL, "QH-KMS-12d no record: refused");
+
+    rc = attach(b, "copy follow", r, sizeof(r));
+    CHECK(rc == 0 && kmsb_kms(b) && D.master_fd >= 0,
+          "QH-KMS-12h precondition: an attached destination owns the output (%s)", r);
+    kmsb_status before, after;
+    kmsb_get_status(b, &before);
+    kms_t *owner = kmsb_kms(b);
+    int events = F.mon_events, removes = F.sink_removes, opens = D.opens;
+    rec = (kmsb_record){ .size = sizeof(rec) };
+    rc = kmsb_import(b, &rec, r, sizeof(r));
+    CHECK(rc == -EALREADY && strstr(r, "already attached"),
+          "QH-KMS-12h a detached record cannot claim an occupied destination is detached: rc %d, %s", rc, r);
+    kmsb_get_status(b, &after);
+    CHECK(kmsb_kms(b) == owner && after.attached && after.generation == before.generation &&
+          !strcmp(after.spec, before.spec) && after.opts.copy == before.opts.copy &&
+          after.opts.follow == before.opts.follow && after.opts.take_console == before.opts.take_console &&
+          after.opts.legacy == before.opts.legacy && F.mon_events == events && F.sink_removes == removes &&
+          D.opens == opens && D.master_fd >= 0,
+          "QH-KMS-12h the occupied binding, options, generation and callbacks stay unchanged");
+    rec.attached = true;
+    snprintf(rec.spec, sizeof(rec.spec), "%s", before.spec);
+    rc = kmsb_import(b, &rec, r, sizeof(r));
+    CHECK(rc == -EALREADY && kmsb_kms(b) == owner && strstr(r, "already attached"),
+          "QH-KMS-12h an attached record retains the existing occupied-destination refusal: rc %d, %s", rc, r);
     kmsb_free(b);
 }
 
