@@ -911,16 +911,16 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
                 _set_kms(db, spec, copy=copy_a, follow=follow_b, take_console=take_b)
                 _set_kms(da, None)
                 save_conf(conf)
-            except (OSError, QdevError) as e:
+            except (OSError, QdevError, json.JSONDecodeError) as e:
                 raise QdevError(f"move {spec} done live; VM {src_vmid}'s config could not be updated ({e}); {caution}")
         else:
             try:
                 _persist_kms(dst_vmid, dev_b["id"], spec, copy=copy_a, follow=follow_b, take_console=take_b)
-            except (OSError, QdevError) as e:
+            except (OSError, QdevError, json.JSONDecodeError) as e:
                 raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config could not be saved ({e}); {caution}")
             try:
                 _persist_kms(src_vmid, dev_a["id"], None)
-            except (OSError, QdevError) as e:
+            except (OSError, QdevError, json.JSONDecodeError) as e:
                 raise QdevError(f"move {spec} done live; VM {dst_vmid}'s config save returned success, but VM "
                                 f"{src_vmid}'s kms= could not be cleared ({e}); {caution}")
         out.append(f"saved: VM {dst_vmid} {dev_b['id']} kms={spec} {kms_policy(follow_b, take_b)}, VM {src_vmid} "

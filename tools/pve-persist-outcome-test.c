@@ -75,6 +75,9 @@ int main(void)
     test("source_clear", "SAVED A=/dev/dri/card7:DP-1 B=/dev/dri/card7:DP-1");
     test("removed_destination", "no device pvg0 any more");
     test("same_removed", "no device dst any more");
+    test("destination_json", "invalid destination config");
+    test("source_json", "invalid source config");
+    test("same_json", "invalid same-VM config");
     test_single("attach_os", true, true, "disk refused", false);
     test_single("detach_os", false, true, "disk refused", false);
     test_single("attach_missing", true, true, "device disappeared", false);

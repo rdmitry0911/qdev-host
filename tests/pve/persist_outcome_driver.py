@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the production move's post-live persistence errors with scoped doubles."""
+import json
 import os
 import sys
 
@@ -8,7 +9,7 @@ import qdev_pve as q
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"
-same_vm = scenario == "same_removed"
+same_vm = scenario in ("same_removed", "same_json")
 saved = {"A": None if scenario == "unsaved_destination" else spec, "B": None}
 state = {"A": True, "B": False, "writes": []}
 q.display_device = lambda vmid, dev_id: ({}, {"id": dev_id or "pvg0"})
@@ -37,13 +38,22 @@ def persist(vmid, dev_id, output, **kwargs):
         raise q.QdevError("VM 103 has no device pvg0 any more")
     if side == "A" and scenario == "source_clear":
         raise OSError("source write refused")
+    if side == "B" and scenario == "destination_json":
+        raise json.JSONDecodeError("invalid destination config", "x", 0)
+    if side == "A" and scenario == "source_json":
+        raise json.JSONDecodeError("invalid source config", "x", 0)
     saved[side] = output
 
 q.display_status = status
 q.display_detach = detach
 q.display_attach = attach
 q._persist_kms = persist
-q.load_conf = lambda vmid: {"vmid": vmid, "devices": [{"id": "src"}]}
+def load_config(vmid):
+    if scenario == "same_json":
+        raise json.JSONDecodeError("invalid same-VM config", "x", 0)
+    return {"vmid": vmid, "devices": [{"id": "src"}]}
+
+q.load_conf = load_config
 try:
     if same_vm:
         print("RETURN", q.display_move(145, 145, "src", "dst"))

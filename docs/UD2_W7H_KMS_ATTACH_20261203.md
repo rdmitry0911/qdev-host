@@ -457,6 +457,14 @@ were `b52997acc75b773f3a8b35f2cb6f32fe78e55aa7007cbf1847b9f830528c5b32` and
 fixture 205/205 and existing display suite 23/23. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/single-persist-red/`
 and `single-persist-green/` contain source hashes and bounded logs. This is component-double evidence, not PVE or E2E.
 
+The move path also applies its existing contextual failure report when destination, source or same-VM configuration
+loading encounters invalid JSON after the live transition. Three new cases in the same compiled native fixture went
+from 13 pass / 3 fail on `d3ab0b2` to 16/0 after the repair; the existing display suite remained 23/23. Test and
+move-driver SHA-256 values were `2732a201165dcc1fff94ce60fa1d780bd114a14a90118c2ee8ba2561b7562cbe` and
+`2052bba83ac97b0b1f2622f56d600608cfc49d82741e61f1b348dbfb8a5a85cb`. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/move-json-red/` and `move-json-green/` retain the inputs and bounded logs.
+Configuration concurrency, safe persistence recovery and other malformed schema remain open.
+
 The degraded-detach grammar also accepts canonical positive decimal errno values, as emitted when the binding has no
 symbolic name for a nonzero error. Numeric values are bounded to the producer's nonnegative 32-bit C `int` range;
 negative, leading-zero and out-of-range forms remain unknown outcomes. A compiled native test of the production PVE
