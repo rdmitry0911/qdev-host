@@ -699,6 +699,17 @@ int main(int argc, char **argv)
           ops->reset && ops->teardown && ops->ui_info,
           "v2 ops and the v3 ui_info present, QDP_F_PLUGIN_DAMAGE set");
 
+#if SELFTEST_HAVE_A64V
+    if (a64v_golden) {
+        const bool supported = ops && ops->abi_version >= 4 && ops->reload && ops->backend_report;
+        CHECK(supported, "A64V: plugin exposes qdp v4 reload + backend_report (abi %u)", ops ? ops->abi_version : 0);
+        if (!supported) {
+            fprintf(stderr, "selftest: --a64v-reload requires plugin ABI 4 with reload and backend_report\n");
+            return 1;
+        }
+    }
+#endif
+
     /* 2. setup on a real vfu context */
     snprintf(sock, sizeof(sock), "/tmp/uniq-vgpu-selftest-%d.sock", getpid());
     snprintf(cache, sizeof(cache), "/tmp/uniq-vgpu-selftest-%d.cache", getpid());
@@ -1014,8 +1025,6 @@ int main(int argc, char **argv)
             wr(AVGL_HP_REG_A64V_SLOTS, slots); \
             wr(AVGL_HP_REG_A64V_PAGE_HI, (uint32_t)(page >> 32)); \
         } while (0)
-        CHECK(ops->abi_version >= 4 && ops->reload && ops->backend_report,
-              "A64V: plugin exposes qdp v4 reload + backend_report (abi %u)", ops->abi_version);
         CHECK(rd(AVGL_HP_REG_TRANSPORT_CAPS) & AVGL_HP_TRANSPORT_A64_VERDICT,
               "A64V: TRANSPORT_CAPS 0x%x carries bit 6 (the arm64 stock route is active)",
               rd(AVGL_HP_REG_TRANSPORT_CAPS));

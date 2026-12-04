@@ -1,5 +1,5 @@
 #!/bin/bash
-# Exercise the selftest argument path with no plugin or backend to load.
+# Exercise selftest argument validation and the required plugin API without a backend.
 set -euo pipefail
 
 if [[ $# != 2 ]]; then
@@ -8,10 +8,12 @@ if [[ $# != 2 ]]; then
 fi
 
 scratch=$(mktemp -d)
-trap 'rmdir -- "$scratch"' EXIT
+trap 'rm -f -- "$scratch"/plugin-*.so "$scratch/plugin.c"; rmdir -- "$scratch"' EXIT
+repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 plugin=$scratch/nonexistent-plugin.so
 missing='selftest: --a64v-reload requires a GOLDEN library path'
 unsupported='selftest: --a64v-reload requires the QMetal ARM64-G2 verdict headers'
+api_required='selftest: --a64v-reload requires plugin ABI 4 with reload and backend_report'
 load_failure="FAIL dlopen $plugin"
 failures=0
 
@@ -20,7 +22,7 @@ expect() {
     local status=0 output
     shift 4
     output=$(timeout --signal=TERM --kill-after=1s 5s "$binary" "$plugin" "$@" 2>&1) || status=$?
-    if [[ $status == "$expected_status" && $output == "$expected_output"* ]]; then
+    if [[ $status == "$expected_status" && $output == *"$expected_output"* ]]; then
         printf 'PASS %s\n' "$name"
     else
         printf 'FAIL %s: expected exit %s and %s; got exit %s and %s\n' \
@@ -37,5 +39,27 @@ expect 'G2 headers do not consume the next option as GOLDEN' "$2" 2 "$missing" -
 expect 'legacy headers preserve ordinary entry' "$1" 1 "$load_failure"
 expect 'G2 headers admit a complete A64V request' "$2" 1 "$load_failure" --a64v-reload "$scratch/golden.so"
 
-printf 'A64V argument checks: %s/7 passed\n' "$((7 - failures))"
+cat > "$scratch/plugin.c" <<'EOF'
+#include "qdp.h"
+
+static const qdp_device_ops incomplete = {
+    .abi_version = TEST_ABI,
+    .name = "uniq-vgpu",
+};
+
+const qdp_device_ops *qdp_plugin_v1(void)
+{
+    return &incomplete;
+}
+EOF
+
+for abi in 3 4; do
+    plugin=$scratch/plugin-$abi.so
+    "${CC:-cc}" -shared -fPIC -I"$repo" -I"$repo/third_party/libvfio-user/include" \
+        -DTEST_ABI="$abi" -o "$plugin" "$scratch/plugin.c"
+    expect "G2 headers reject ABI $abi without reload callbacks" "$2" 1 "$api_required" \
+        --a64v-reload "$scratch/golden.so"
+done
+
+printf 'A64V entry checks: %s/9 passed\n' "$((9 - failures))"
 (( failures == 0 ))
