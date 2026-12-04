@@ -675,6 +675,8 @@ int main(int argc, char **argv)
     qdp_host_env env = { .size = sizeof(env), .host_ops = &host_ops };
     const qdp_device_ops *ops;
     qdp_plugin_v1_fn fn;
+    qdp_setup_complete_fn ready;
+    qdp_prepare_teardown_fn prepare;
     vfu_ctx_t *ctx;
     void *priv = NULL, *h;
     uint8_t *cfg, *guest;
@@ -761,6 +763,9 @@ int main(int argc, char **argv)
         return 1;
     }
     fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
+    ready = (qdp_setup_complete_fn)dlsym(h, QDP_SETUP_COMPLETE_SYMBOL);
+    prepare = (qdp_prepare_teardown_fn)dlsym(h, QDP_PREPARE_TEARDOWN_SYMBOL);
+    if (ready && prepare) env.host_lifecycle_caps = QDP_HOST_LIFECYCLE_HOOKS;
     ops = fn ? fn() : NULL;
     CHECK(ops && ops->abi_version >= 3 && !strcmp(ops->name, "uniq-vgpu"),
           "qdp_plugin_v1: abi %u name %s", ops ? ops->abi_version : 0, ops ? ops->name : "-");
@@ -821,6 +826,7 @@ int main(int argc, char **argv)
     if (r) {
         return 1;
     }
+    if (ready && prepare) ready(priv);
     CHECK(bar0_cb && bar0_size == 0x4000 && bar0_fd == -1 &&
           bar0_flags == (VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM),
           "BAR0: %zu bytes, flags 0x%x (RW|MEM: 32-bit, non-prefetchable), fd %d (trapped)",
@@ -963,6 +969,7 @@ int main(int argc, char **argv)
             printf("FAIL reset(VFU_RESET_LOST_CONN) returned %d with exit-on-disconnect on\n", r);
             return 1;
         }
+        if (prepare && prepare(priv) != 0) _exit(EXIT_FAILURE);
         ops->teardown(priv);
         printf("PASS reset(VFU_RESET_LOST_CONN) returned QDP_RESET_EXIT; teardown done\n");
         fflush(stdout);
@@ -2626,6 +2633,7 @@ int main(int argc, char **argv)
 
     /* 11. quit stop phase */
     t0 = now_s();
+    if (prepare && prepare(priv) != 0) _exit(EXIT_FAILURE);
     ops->teardown(priv);
     printf("INFO teardown (quit stop phase) %.2f s\n", now_s() - t0);
     CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == 0xffffffff, "MMIO after the stop phase reads all-ones");

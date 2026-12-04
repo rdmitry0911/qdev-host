@@ -319,6 +319,24 @@ EXPORT qmu_status qmu_session_will_resume(qmu_session *s, const void *blob, size
 {
     const size_t base = sizeof(DOUBLE_BLOB);
 
+    /* A successor refusal arms an independent failure of the rollback
+     * creation or resume. Test-only double, not a QMetal behavior claim. */
+    if (fault("will_resume_then_create_fail") || fault("will_resume_twice")) {
+        const char *dir = getenv("UVG_TEST_FAULT_DIR");
+        char path[512];
+        FILE *f;
+        bool create_fail = false;
+
+        /* The first marker is gone; the other marker, if any, is irrelevant.
+         * Select rollback creation by an additional explicit selector. */
+        if (fault("rollback_create_selector")) create_fail = true;
+        snprintf(path, sizeof(path), "%s/%s", dir, create_fail ? "create_session" : "will_resume");
+        f = fopen(path, "w");
+        if (f) fclose(f);
+        *code = 9;
+        dlog(QMU_LOG_INFO, "double: FAULT successor resume; armed rollback %s", create_fail ? "create" : "resume");
+        return QMU_INVALID_ARGUMENT;
+    }
     if (fault("will_resume_vread")) {
         *code = 9;
         vread_at_barrier = true;

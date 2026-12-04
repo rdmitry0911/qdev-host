@@ -30,12 +30,14 @@
 #include "uvg-core.h"
 #include "uvg-record.h"
 #include "uvg-elf.h"
+#include "qdp-stderr.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,8 +61,30 @@ static bool shim_test_fault(const char *point)
     return unlink(path) == 0;
 }
 #define SHIM_TEST_FAULT(point) shim_test_fault(point)
+static void shim_test_hold_frame(void)
+{
+    char path[512];
+    const char *dir;
+    if (!shim_test_fault("shim_hold_frame")) return;
+    dir = getenv("UVG_TEST_FAULT_DIR");
+    snprintf(path, sizeof(path), "%s/shim_release_frame", dir);
+    while (access(path, F_OK) != 0) usleep(1000);
+}
+#define SHIM_TEST_HOLD_FRAME() shim_test_hold_frame()
+static void shim_test_hold_lock(void)
+{
+    char path[512];
+    const char *dir;
+    if (!shim_test_fault("shim_hold_lock")) return;
+    dir = getenv("UVG_TEST_FAULT_DIR");
+    snprintf(path, sizeof(path), "%s/shim_release_lock", dir);
+    while (access(path, F_OK) != 0) usleep(1000);
+}
+#define SHIM_TEST_HOLD_LOCK() shim_test_hold_lock()
 #else
 #define SHIM_TEST_FAULT(point) false
+#define SHIM_TEST_HOLD_FRAME() ((void)0)
+#define SHIM_TEST_HOLD_LOCK() ((void)0)
 #endif
 
 #define SHIM_NAME        "uniq-vgpu"
@@ -74,11 +98,17 @@ typedef struct ShimCore {
     const uvg_core_ops *ops;
     char               *path;          /* as given */
     uint64_t            serial;        /* load order (1 = the boot core) */
+    bool                services_open, service_notice, pending_retire;
+    size_t              service_inflight;
+    void               *pending_priv;
+    qdp_host_ops        wrapped_host;
     uvg_shim_services   svc;
 } ShimCore;
 
 static struct {
     bool                set_up;
+    bool                services_open;  /* atomic; closure serialized with admission */
+    size_t              service_inflight;
     vfu_ctx_t          *vfu;
     const qdp_host_ops *host_ops;
     uint8_t            *edid;
@@ -102,6 +132,169 @@ static struct {
     char                rec_tags[1024];
 } sh;
 
+/* The 20 s ceiling is the existing AGFX_QUIT_STOP_LIMIT_MS quit-stop
+ * watchdog budget, not a timeout previously supplied by the producer barrier. */
+#define SHIM_SERVICE_DRAIN_LIMIT_MS 20000
+static pthread_mutex_t service_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* m == NULL is the shim-wide logging channel, whose ABI has no core cookie.
+ * Closed callbacks do not wait for service_lock. */
+static bool shim_service_enter(ShimCore *m)
+{
+    bool admitted;
+    if (!__atomic_load_n(&sh.services_open, __ATOMIC_ACQUIRE) ||
+        (m && !__atomic_load_n(&m->services_open, __ATOMIC_ACQUIRE))) return false;
+    pthread_mutex_lock(&service_lock);
+    SHIM_TEST_HOLD_LOCK();
+    admitted = __atomic_load_n(&sh.services_open, __ATOMIC_RELAXED) &&
+               (!m || __atomic_load_n(&m->services_open, __ATOMIC_RELAXED));
+    if (admitted) {
+        __atomic_add_fetch(&sh.service_inflight, 1, __ATOMIC_RELAXED);
+        if (m) __atomic_add_fetch(&m->service_inflight, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&service_lock);
+    return admitted;
+}
+
+static void shim_service_leave(ShimCore *m)
+{
+    if (m) __atomic_sub_fetch(&m->service_inflight, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&sh.service_inflight, 1, __ATOMIC_RELEASE);
+}
+
+static int shim_service_deadline(struct timespec *deadline)
+{
+    int ms = SHIM_SERVICE_DRAIN_LIMIT_MS;
+#ifdef UVG_SHIM_TEST_FAULTS
+    if (SHIM_TEST_FAULT("shim_drain_short")) ms = 50;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, deadline) != 0) return -errno;
+    deadline->tv_sec += ms / 1000;
+    deadline->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) { deadline->tv_nsec -= 1000000000L; deadline->tv_sec++; }
+    return 0;
+}
+
+/* Sleep at most 1 ms, always using the same absolute deadline for lock and
+ * in-flight drain. A waiter never has to reacquire the admission lock. */
+static int shim_service_pause(const struct timespec *deadline)
+{
+    struct timespec now, until;
+    int r;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -errno;
+    if (now.tv_sec > deadline->tv_sec ||
+        (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) return -ETIMEDOUT;
+    until = now;
+    until.tv_nsec += 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_nsec -= 1000000000L; until.tv_sec++; }
+    if (until.tv_sec > deadline->tv_sec ||
+        (until.tv_sec == deadline->tv_sec && until.tv_nsec > deadline->tv_nsec)) until = *deadline;
+    do { r = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL); } while (r == EINTR);
+    return r ? -r : 0;
+}
+
+static int shim_service_lock_until(const struct timespec *deadline)
+{
+    int r;
+    while ((r = pthread_mutex_trylock(&service_lock)) == EBUSY) {
+        r = shim_service_pause(deadline);
+        if (r) return r;
+    }
+    return r ? -r : 0;
+}
+
+static int shim_service_wait(ShimCore *m, const struct timespec *deadline)
+{
+    int r;
+    while (m ? __atomic_load_n(&m->service_inflight, __ATOMIC_ACQUIRE) :
+               __atomic_load_n(&sh.service_inflight, __ATOMIC_ACQUIRE)) {
+        r = shim_service_pause(deadline);
+        if (r) return r;
+    }
+    return 0;
+}
+
+/* Log once on the lifecycle thread, never from a rejected callback. */
+static void shim_service_notice(ShimCore *m)
+{
+    if (!m->service_notice) {
+        m->service_notice = true;
+        char line[128];
+        snprintf(line, sizeof(line), "[uniq-vgpu][shim] host services closed for core #%" PRIu64 "\n", m->serial);
+        qdp_stderr_try_write(line);
+    }
+}
+
+static int shim_service_close_core(ShimCore *m, bool reopen_on_failure)
+{
+    struct timespec deadline;
+    int r = shim_service_deadline(&deadline);
+    if (r) return r;
+    r = shim_service_lock_until(&deadline);
+    if (r) return r; /* no gate changed */
+    __atomic_store_n(&m->services_open, false, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&service_lock);
+    r = shim_service_wait(m, &deadline);
+    if (r && reopen_on_failure) __atomic_store_n(&m->services_open, true, __ATOMIC_RELEASE);
+    shim_service_notice(m);
+    return r;
+}
+
+static void shim_service_reopen_core(ShimCore *m)
+{
+    __atomic_store_n(&m->services_open, true, __ATOMIC_RELEASE);
+}
+
+static int shim_host_irq(void *host, uint32_t subindex)
+{
+    ShimCore *m = host;
+    int r;
+    if (!shim_service_enter(m)) return -EINVAL;
+    r = sh.host_ops->irq_trigger(sh.host_ops->host, subindex);
+    shim_service_leave(m);
+    return r;
+}
+static void shim_host_frame(void *host, const qdp_frame_info *frame)
+{
+    ShimCore *m = host;
+    if (!shim_service_enter(m)) return;
+    SHIM_TEST_HOLD_FRAME();
+    sh.host_ops->frame_ready(sh.host_ops->host, frame);
+    shim_service_leave(m);
+}
+static void shim_host_cursor(void *host)
+{
+    ShimCore *m = host;
+    if (!shim_service_enter(m)) return;
+    sh.host_ops->cursor_changed(sh.host_ops->host);
+    shim_service_leave(m);
+}
+static void shim_host_log(void *host, int level, const char *fmt, ...)
+{
+    ShimCore *m = host;
+    char fixed[1536], *text = fixed;
+    va_list ap, copy;
+    int n;
+    if (!shim_service_enter(m)) return;
+    va_start(ap, fmt);
+    va_copy(copy, ap);
+    n = vsnprintf(fixed, sizeof(fixed), fmt, ap);
+    va_end(ap);
+    if (n >= (int)sizeof(fixed)) {
+        text = malloc((size_t)n + 1);
+        if (text) vsnprintf(text, (size_t)n + 1, fmt, copy);
+        else text = fixed; /* qdev-host itself truncates at 1024 bytes */
+    }
+    va_end(copy);
+    sh.host_ops->log(sh.host_ops->host, level, "%s", n < 0 ? "(log formatting failed)" : text);
+    if (text != fixed) free(text);
+    shim_service_leave(m);
+}
+
+/* The lifecycle thread can report a failed drain without waiting behind a
+ * host logger that may itself be the in-flight call. */
+static _Thread_local bool shim_log_nonblocking;
+
 /* ------------------------------------------------------------------------------------------------ log */
 static void shim_vlog(int level, const char *fmt, va_list ap)
 {
@@ -109,10 +302,17 @@ static void shim_vlog(int level, const char *fmt, va_list ap)
 
     vsnprintf(buf, sizeof(buf), fmt, ap);
     /* qdp: host services only between setup() returning and teardown() */
-    if (sh.set_up && sh.host_ops && sh.host_ops->log) {
+    if (shim_log_nonblocking) {
+        char line[1600];
+        snprintf(line, sizeof(line), "[uniq-vgpu][shim] %s\n", buf);
+        qdp_stderr_try_write(line);
+    } else if (shim_service_enter(NULL)) {
         sh.host_ops->log(sh.host_ops->host, level, "[shim] %s", buf);
+        shim_service_leave(NULL);
     } else {
-        fprintf(stderr, "[uniq-vgpu][shim] %s\n", buf);
+        char line[1600];
+        snprintf(line, sizeof(line), "[uniq-vgpu][shim] %s\n", buf);
+        qdp_stderr_try_write(line);
     }
 }
 
@@ -319,9 +519,17 @@ static int shim_load_core(const char *given, bool copy, ShimCore **out, char *wh
     m->handle = h;
     m->ops = ops;
     m->serial = ++sh.loads;
+    m->services_open = true;
+    m->wrapped_host = (qdp_host_ops){
+        .size = sizeof(qdp_host_ops), .host = m,
+        .irq_trigger = sh.host_ops->irq_trigger ? shim_host_irq : NULL,
+        .frame_ready = sh.host_ops->frame_ready ? shim_host_frame : NULL,
+        .cursor_changed = sh.host_ops->cursor_changed ? shim_host_cursor : NULL,
+        .log = shim_host_log,
+    };
     m->svc = (uvg_shim_services){
         .size = sizeof(uvg_shim_services), .abi_major = UVG_SHIM_ABI_MAJOR, .abi_minor = UVG_SHIM_ABI_MINOR,
-        .vfu = sh.vfu, .host_ops = sh.host_ops, .edid = sh.edid, .edid_len = sh.edid_len, .args = sh.args,
+        .vfu = sh.vfu, .host_ops = &m->wrapped_host, .edid = sh.edid, .edid_len = sh.edid_len, .args = sh.args,
         .core_path = m->path, .bar0_access = tramp_bar0, .intx_state = tramp_intx, .quiesced = svc_quiesced,
         .region_foreach = svc_region_foreach, .log = svc_log,
     };
@@ -344,10 +552,30 @@ static void shim_unload(ShimCore *m)
 }
 
 /* a core that is not active any more: unloaded when its retire says nothing references its code */
-static void shim_release(ShimCore *m, void *priv, const char *what)
+static void shim_park_unretired(ShimCore *m, void *priv)
 {
-    int rr = m->ops->retire(priv);
+    /* A callback may still own the wrapper or the admission lock. Do not
+     * retire/unload this module before the process-wide drain succeeds. */
+    __atomic_store_n(&m->services_open, false, __ATOMIC_RELEASE);
+    m->pending_retire = true;
+    m->pending_priv = priv;
+    sh.resident++;
+    m->next_resident = sh.residents;
+    sh.residents = m;
+    shim_service_notice(m);
+}
 
+static int shim_release(ShimCore *m, void *priv, const char *what)
+{
+    int r = shim_service_close_core(m, false);
+    int rr;
+
+    if (r) {
+        shim_park_unretired(m, priv);
+        shim_log(0, "[ERROR] core %s service drain failed (%d); it stays resident", m->path, r);
+        return r;
+    }
+    rr = m->ops->retire(priv);
     if (rr == 0) {
         shim_log(2, "core %s (#%" PRIu64 ", %s) retired and unloaded", m->path, m->serial, what);
         shim_unload(m);
@@ -358,6 +586,7 @@ static void shim_release(ShimCore *m, void *priv, const char *what)
         shim_log(1, "core %s (#%" PRIu64 ", %s) retired with residue (%d): it stays mapped (%" PRIu64 " resident)",
                  m->path, m->serial, what, rr, sh.resident);
     }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------ core reload */
@@ -464,12 +693,25 @@ static int shim_core_reload(const char *spec, uint32_t flags)
         shim_release(nw, NULL, "probe refused");
         return r;
     }
+    /* Close the old core's host-service admission before its export can tear
+     * anything down. On timeout it is still unchanged and may serve again. */
+    r = shim_service_close_core(old, true);
+    if (r) {
+        shim_log_nonblocking = true;
+        shim_core_fail("the running core's host-service calls did not drain (%d); export was not started", r);
+        /* The shared lock may still be held, so keep the uncreated successor
+         * resident rather than start another unbounded release operation. */
+        shim_park_unretired(nw, NULL);
+        shim_log_nonblocking = false;
+        return r;
+    }
     /* 3. the running core suspends and serializes (uvg-core.h: REFUSED < 0 changed nothing; EXPORTED 0; LOST: the
      *    state is gone, the core is exported all the same and never stays active) */
     memset(&rec, 0, sizeof(rec));
     rec.size = sizeof(rec);
     r = old->ops->export_state(old_priv, (flags & QDP_RELOAD_RESET) ? UVG_EXPORT_RESET : 0, &rec, why, sizeof(why));
     if (r < 0) {
+        shim_service_reopen_core(old);
         shim_core_fail("the running core %s refused to export its state: %s", old->path, why[0] ? why : strerror(-r));
         shim_release(nw, NULL, "export refused");
         return r;
@@ -537,9 +779,19 @@ static int shim_core_reload(const char *spec, uint32_t flags)
     }
     /* 6. rollback: the successor retires, the old core is re-created from the same record */
     shim_log(0, "[ERROR] core %s refused the record at create: %s; rolling back to %s", path, why, old->path);
-    shim_release(nw, NULL, "create refused");
+    if (shim_release(nw, NULL, "create refused") != 0) {
+        rec.adopted = true; /* the undrained successor may still reach it */
+        old->ops->free_record(&rec);
+        sh.active = NULL;
+        sh.priv = NULL;
+        shim_core_error("core %s refused creation and its host-service call did not drain: device down", path);
+        shim_release(old, old_priv, "successor service drain failed");
+        return -ENOTRECOVERABLE;
+    }
     {
         void *again = NULL;
+        /* A nonempty export record guarantees the old producers ceased. */
+        shim_service_reopen_core(old);
         int r2 = old->ops->create(&old->svc, &rec, &again, why2, sizeof(why2));
 
         if (r2 == 0 && !again) {
@@ -616,9 +868,10 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         fprintf(stderr, "[uniq-vgpu][shim] [ERROR] one device per process\n");
         return -EBUSY;
     }
-    if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) || !env->host_ops ||
+    if (!env || env->size < offsetof(qdp_host_env, host_lifecycle_caps) + sizeof(env->host_lifecycle_caps) ||
+        !(env->host_lifecycle_caps & QDP_HOST_LIFECYCLE_HOOKS) || !env->host_ops ||
         env->host_ops->size < sizeof(qdp_host_ops) || !env->host_ops->log) {
-        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] the host provides no qdp v2 host services\n");
+        fprintf(stderr, "[uniq-vgpu][shim] [ERROR] host lacks qdp services or lifecycle hooks\n");
         return -ENOTSUP;
     }
     sh.vfu = ctx;
@@ -711,6 +964,36 @@ static int shim_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     return 0;
 }
 
+/* The host calls ready only after setup returned, and prepare before any
+ * resource destruction and before entering qdp teardown. */
+__attribute__((visibility("default")))
+void qdp_setup_complete_v1(void *priv)
+{
+    if (priv != &sh || !sh.set_up) return;
+    __atomic_store_n(&sh.services_open, true, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+int qdp_prepare_teardown_v1(void *priv)
+{
+    struct timespec deadline;
+    int r;
+    if (priv != &sh || !sh.set_up) return -EINVAL;
+    r = shim_service_deadline(&deadline);
+    if (r) return r;
+    r = shim_service_lock_until(&deadline);
+    if (r) return r;
+    __atomic_store_n(&sh.services_open, false, __ATOMIC_RELEASE);
+    if (sh.active) __atomic_store_n(&sh.active->services_open, false, __ATOMIC_RELEASE);
+    for (ShimCore *m = sh.residents; m; m = m->next_resident)
+        __atomic_store_n(&m->services_open, false, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&service_lock);
+    r = shim_service_wait(NULL, &deadline);
+    if (sh.active) shim_service_notice(sh.active);
+    for (ShimCore *m = sh.residents; m; m = m->next_resident) shim_service_notice(m);
+    return r;
+}
+
 static void shim_teardown(void *priv)
 {
     if (sh.active) {
@@ -719,6 +1002,7 @@ static void shim_teardown(void *priv)
     /* uvg-core.h: a retired core kept mapped gets teardown(NULL) at process exit (a Session it kept because its
      * producers never reached their barrier delivers the stored exception here, before the PCI parent goes) */
     for (ShimCore *m = sh.residents; m; m = m->next_resident) {
+        if (m->pending_retire && m->ops->retire(m->pending_priv) == 0) continue;
         m->ops->teardown(NULL);
     }
 }
