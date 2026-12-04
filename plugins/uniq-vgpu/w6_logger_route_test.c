@@ -5,6 +5,30 @@
 #include "shim_core_test.c"
 #undef main
 
+/* qdev-host and the shim share stderr. A qdev-host stdio write can be split
+ * around an otherwise complete shim write, so identity need not begin a line.
+ * This establishes identity and occurrence, not independent-line integrity. */
+static int count_embedded_source(Host *h, const char *source, const char *message)
+{
+    FILE *f = fopen(h->log, "r");
+    char line[8192];
+    size_t n = strlen(source);
+    int count = 0;
+
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char *p = line;
+        while ((p = strstr(p, source))) {
+            const char *next = strstr(p + n, source);
+            const char *msg = strstr(p + n, message);
+            if (msg && (!next || msg < next)) count++;
+            p += n;
+        }
+    }
+    fclose(f);
+    return count;
+}
+
 static void check_route(const char *core, const char *label, const char *argument,
                         bool legacy, bool host_sink)
 {
@@ -22,7 +46,7 @@ static void check_route(const char *core, const char *label, const char *argumen
     check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok queued"),
           "%s accepts a live display request", name);
     check(log_wait(&h, message, 3000), "%s emits the original core message", name);
-    check(log_count_source(&h, source, "ui_info: mode list") == 1,
+    check(count_embedded_source(&h, source, "ui_info: mode list") == 1,
           "%s delivers that message once through the selected sink and identity", name);
     if (legacy)
         check(log_count(&h, "legacy-log") == 1, "%s identifies the legacy logging exception once", name);
@@ -48,7 +72,7 @@ static void check_bad_arg_route(const char *core, const char *label,
     check(log_wait(&h, message, 3000), "%s reports the refused argument", name);
     alive = host_alive(&h);
     check(!alive, "%s does not start the device", name);
-    check(log_count_source(&h, source, message) == 1,
+    check(count_embedded_source(&h, source, message) == 1,
           "%s routes the early error once with the expected provenance", name);
     if (alive) host_stop(&h);
 }
@@ -81,7 +105,7 @@ static void check_old_shim(const char *core, const char *label,
           "%s accepts a live display request", name);
     check(log_wait(&h, "[uniq-vgpu-ml][display] ui_info: mode list", 3000),
           "%s emits the original core message", name);
-    check(log_count_source(&h, source, "ui_info: mode list") == 1,
+    check(count_embedded_source(&h, source, "ui_info: mode list") == 1,
           "%s delivers that message once through the selected legacy sink", name);
     after = kv_u64(ctl(&h, "backend"), "legacy_log_messages");
     check(before != UINT64_MAX && after != UINT64_MAX && after > before,
@@ -154,7 +178,8 @@ int main(int argc, char **argv)
         check_route(real_core_extra, "stderr", ",log=stderr", true, false);
         check_route(real_core_extra, "host", ",log=host", true, true);
     }
-    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
+    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
+        !getenv("UVG_W6_LOGGER_LIVE_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
         check_bad_arg_route(real_core, "default", "", false);
         check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
         check_bad_arg_route(real_core_extra, "default", "", true);
@@ -162,7 +187,8 @@ int main(int argc, char **argv)
     }
     /* During setup failure the shim's host service window is not yet open,
      * so even a host-selected message uses the shim's stderr consumer. */
-    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY")) {
+    if (!getenv("UVG_W6_HEALTH_ONLY") && !getenv("UVG_W6_OLD_SHIM_ONLY") &&
+        !getenv("UVG_W6_LOGGER_LIVE_ONLY")) {
         check_bad_arg_route(real_core, "host", ",log=host", false);
         check_bad_arg_route(real_core_extra, "host", ",log=host", true);
     }
