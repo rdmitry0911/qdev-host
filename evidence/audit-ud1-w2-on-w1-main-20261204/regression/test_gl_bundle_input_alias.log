@@ -1,0 +1,9 @@
+test_packager_reads_the_resolved_bundle (__main__.BundlePathTest.test_packager_reads_the_resolved_bundle) ... ok
+test_packager_writes_to_the_resolved_output_directory (__main__.BundlePathTest.test_packager_writes_to_the_resolved_output_directory) ... ok
+test_trust_writer_inspects_the_resolved_bundle (__main__.BundlePathTest.test_trust_writer_inspects_the_resolved_bundle) ... ok
+test_writer_and_packager_read_the_resolved_archive (__main__.BundlePathTest.test_writer_and_packager_read_the_resolved_archive) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.234s
+
+OK

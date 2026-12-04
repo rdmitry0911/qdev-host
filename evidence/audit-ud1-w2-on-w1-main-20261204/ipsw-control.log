@@ -1,0 +1,7 @@
+PASS absolute rc=0
+PASS relative_slash rc=0
+PASS bare_filename rc=0
+PASS symlink_parent rc=0
+PASS missing rc=1
+PASS not_executable rc=1
+RESULT 6 passed, 0 failed

@@ -1,0 +1,36 @@
+PASS untrusted initial package rc=0
+FAIL untrusted refusal preserves package rc=1
+  --gl-trust /tmp/gl-package-publication-qdaRIO/trust-a has no gl-family row for the shipped build's cdhash bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+PASS missing_extra initial package rc=0
+FAIL missing_extra refusal preserves package rc=1
+  Traceback (most recent call last):
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/bin/uniq-vgpu-mkbundle", line 462, in <module>
+    main()
+    ~~~~^^
+  File "/srv/project/_audit_ud1_gl_pair_r2_20261203T2132Z/bin/uniq-vgpu-mkbundle", line 410, in main
+    shutil.copyfile(src, dst)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/usr/lib/python3.13/shutil.py", line 260, in copyfile
+    with open(src, 'rb') as fsrc:
+         ~~~~^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/gl-package-publication-qdaRIO/missing'
+
+PASS exchange_error initial package rc=0
+FAIL exchange_error refusal preserves package rc=0
+  bundle written: /tmp/gl-package-publication-qdaRIO/out-exchange_error
+  name=test version=1 guest-only (no envelope)
+  gl=gl/UniqVGPUGL.bundle.tar installer=gl/install-gpu-bundle.sh sha=ba52dc9323e32e1bc719e5f1b97c59884b8ee567638ac635685c9665ef046cec
+  gl cdhash=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb id=bbbbbbbbbbbbbbbb (ipsw) trusted=2
+  4 file(s) in SHA256SUMS
+
+PASS success initial package rc=0
+PASS trusted replacement rc=0
+FAIL fresh publication error leaves no output rc=0
+  bundle written: /tmp/gl-package-publication-qdaRIO/out-fresh-error
+  name=test version=1 guest-only (no envelope)
+  gl=gl/UniqVGPUGL.bundle.tar installer=gl/install-gpu-bundle.sh sha=c5174a386c7b068810bb23fbc8e3fccc6a51fef518f3d1b50bcf04e054994fe6
+  gl cdhash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa id=aaaaaaaaaaaaaaaa (ipsw) trusted=1
+  3 file(s) in SHA256SUMS
+
+RESULT 5 passed, 4 failed
