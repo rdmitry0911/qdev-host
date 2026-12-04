@@ -31,6 +31,14 @@ int fake_ipsw(const std::string& kind) {
     else if (kind == "duplicate_valid") std::cout << "CDHash: " << hash64 << "\nCDHash: " << hash40 << "\n";
     else if (kind == "short") std::cout << "CDHash: " << std::string(39, 'a') << "\n";
     else if (kind == "nonzero") { std::cout << "CDHash: " << hash64 << " (computed)\n"; return 1; }
+    else if (kind == "invalid_stdout") {
+        std::cout << "CDHash: " << hash64 << " (computed)\n";
+        std::cout.put(static_cast<char>(0xff));
+    } else if (kind == "invalid_stderr" || kind == "invalid_stderr_nonzero") {
+        std::cout << "CDHash: " << hash64 << " (computed)\n";
+        std::cerr.put(static_cast<char>(0xff));
+        if (kind == "invalid_stderr_nonzero") return 1;
+    }
     else return 64;
     return 0;
 }
@@ -83,6 +91,7 @@ int main(int argc, char** argv) {
         {"valid64", hash64.substr(0, 40)}, {"valid40", hash40},
         {"other_field", ""}, {"attached_suffix", ""}, {"attached_punctuation", ""},
         {"duplicate_invalid", ""}, {"duplicate_valid", ""}, {"short", ""}, {"nonzero", ""},
+        {"invalid_stdout", ""}, {"invalid_stderr", ""}, {"invalid_stderr_nonzero", ""},
         {"real_ipsw", kPin},
     };
     int failed = 0;
@@ -92,10 +101,14 @@ int main(int argc, char** argv) {
         { std::ofstream initial(out, std::ios::binary); initial << "predecessor\n"; }
         const int rc = invoke(tool, tar, out, log, kind == "real_ipsw" ? "/home/dima/bin/ipsw" : self, kind);
         const std::string result = read_file(out);
-        const bool ok = expected.empty() ? (rc != 0 && result == "predecessor\n")
+        const std::string message = read_file(log);
+        const bool bad_encoding = kind.rfind("invalid_", 0) == 0;
+        const bool ok = expected.empty() ? (rc == 1 && result == "predecessor\n" &&
+                                             message.find("Traceback") == std::string::npos &&
+                                             (!bad_encoding || message.find("invalid UTF-8") != std::string::npos))
                                          : (rc == 0 && result.find(expected + " gl\n") != std::string::npos);
         std::cout << (ok ? "PASS " : "FAIL ") << kind << " rc=" << rc << '\n';
-        if (!ok) { ++failed; std::cout << "  " << read_file(log) << '\n'; }
+        if (!ok) { ++failed; std::cout << "  " << message << '\n'; }
     }
     std::filesystem::remove_all(tmp);
     std::cout << "RESULT " << (cases.size() - failed) << " passed, " << failed << " failed\n";

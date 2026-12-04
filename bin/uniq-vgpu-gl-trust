@@ -214,7 +214,9 @@ def cdhash_of_exe(exe, ipsw=None):
                 selected = f"/proc/self/fd/{snapshot.fileno()}"
                 try:
                     p = subprocess.run([tool, "macho", "info", "--sig", selected], capture_output=True, text=True,
-                                       timeout=120, pass_fds=(snapshot.fileno(),))
+                                       encoding="utf-8", errors="strict", timeout=120, pass_fds=(snapshot.fileno(),))
+                except UnicodeDecodeError as e:
+                    raise TrustError(f"ipsw macho info --sig {exe}: invalid UTF-8 output: {e}") from e
                 except (OSError, subprocess.TimeoutExpired) as e:
                     raise TrustError(f"ipsw macho info --sig {exe}: {e}") from e
         finally:

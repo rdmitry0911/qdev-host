@@ -1,0 +1,14 @@
+PASS valid64 rc=0
+PASS valid40 rc=0
+PASS other_field rc=1
+PASS attached_suffix rc=1
+PASS attached_punctuation rc=1
+PASS duplicate_invalid rc=1
+PASS duplicate_valid rc=1
+PASS short rc=1
+PASS nonzero rc=1
+PASS invalid_stdout rc=1
+PASS invalid_stderr rc=1
+PASS invalid_stderr_nonzero rc=1
+PASS real_ipsw rc=0
+RESULT 13 passed, 0 failed
