@@ -336,7 +336,17 @@ static void *banner_reader(void *arg)
     sigemptyset(&set);
     sigaddset(&set, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
-    while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+    for (;;) {
+        n = read(rfd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) {
+                pthread_mutex_lock(&host_lock);
+                stderr_observation_lost++;
+                pthread_mutex_unlock(&host_lock);
+            }
+            break;
+        }
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == '\n') {
                 if (!overflow) {

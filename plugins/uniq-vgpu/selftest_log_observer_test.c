@@ -1,8 +1,31 @@
 /* Native control for the real-component selftest's log observation only.
  * It does not create a QMetal device or claim GPU/guest coverage. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <unistd.h>
+
+/* Scoped to this test binary: inject one read result for the reader under
+ * test, then call the real libc read for all later calls. */
+static int observer_read_fd = -1;
+static int observer_read_error;
+static int observer_injections;
+static ssize_t observer_read(int fd, void *buf, size_t count);
+#define read observer_read
 #define main uniq_vgpu_real_selftest_main
 #include "selftest.c"
 #undef main
+#undef read
+
+static ssize_t observer_read(int fd, void *buf, size_t count)
+{
+    if (fd == observer_read_fd && observer_read_error) {
+        errno = observer_read_error;
+        observer_read_error = 0;
+        observer_injections++;
+        return -1;
+    }
+    return read(fd, buf, count);
+}
 
 static int observer_failures;
 
@@ -30,6 +53,33 @@ int main(int argc, char **argv)
     char banner[256] = "";
     bool written = true;
 
+    if (argc == 2 && (!strcmp(argv[1], "reader-eintr") || !strcmp(argv[1], "reader-eio") ||
+                      !strcmp(argv[1], "reader-eof"))) {
+        int source[2], tee[2];
+        bool interrupted = !strcmp(argv[1], "reader-eintr");
+        bool failed = !strcmp(argv[1], "reader-eio");
+
+        if (pipe(source) || pipe2(tee, O_NONBLOCK | O_CLOEXEC)) return 2;
+        written = write_all(source[1], "[uniq-vgpu][shim] core #7 level=0 "
+                                      "[uniq-vgpu-ml][qmetal][ERROR] reader witness\n");
+        close(source[1]);
+        banner_tee_fd = tee[1];
+        observer_read_fd = source[0];
+        observer_read_error = interrupted ? EINTR : failed ? EIO : 0;
+        banner_reader((void *)(intptr_t)source[0]);
+        if (failed) {
+            observer_check(written && observer_injections == 1 && get_int(&stderr_observation_lost) == 1,
+                           "a permanent reader error marks stderr observation lost");
+        } else {
+            observer_check(written && observer_injections == (interrupted ? 1 : 0) &&
+                           get_int(&qmetal_errors) == 1 && get_int(&stderr_observation_lost) == 0,
+                           interrupted ? "an interrupted read retries and observes the following error" :
+                                         "ordinary EOF preserves the observed error without reporting loss");
+        }
+        close(tee[0]);
+        close(tee[1]);
+        return observer_failures ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "blocked-tee")) {
         int fds[2], flags;
         char fill[4096] = { 0 };

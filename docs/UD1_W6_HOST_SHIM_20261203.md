@@ -307,3 +307,23 @@ VM145 live (25G342, RX 6600, candidate b0f8e14 = the head's binaries): the first
 windows of ~295 frames) advanced frames (2657 -> 2928 in 6.6 s): the r3 R1 window (no frame ~86 s after boot) does not
 recur in a settled guest; R2-R8 as in r3 (ok x 6 with frames advancing, the R6 rollback, the R8 consent refusal), WS pid
 and boot time unchanged, 2 expected ERROR lines (R6), 0 TERMINAL-FAULT, 0 kernel GPU errors; VM145 off, drop-in removed.
+
+### 8.f Audit continuation: selftest log-reader error outcomes
+
+Contract `W6-SELFTEST-READ-01` concerns the native selftest's stderr observer,
+not the guest or GPU. Linux `read(2)` may return `-1/EINTR` before reading data;
+EOF returns zero. The observer retries interrupted reads, records other read
+errors in the existing `stderr_observation_lost` counter, and leaves normal EOF
+unchanged. This prevents a terminated observer from leaving the no-loss check
+unaware of a permanent read failure.
+
+The native observer fixture injects each return only into `banner_reader`, then
+uses a real pipe and the actual line classifier. With the identical fixture
+SHA-256 `88b51402792b93d11ab3461080a97f3eaf868240d81ea234c2161431bc4d7b3d`,
+`reader-red/` records the EINTR and EIO assertions failing while EOF, the
+normal observer and blocked-console controls pass; `reader-green/` records all
+five modes passing. Both runs, exact source and binary identities, and gk
+receipts are in `apple-virgl/evidence/runs/w6-readonly-review-20261204T0635Z/`.
+The injection is a native test boundary, not a guest, GPU, performance or E2E
+measurement. The production logger-drain checkpoint, real-core sink and other
+W6 acceptance holds remain open.
