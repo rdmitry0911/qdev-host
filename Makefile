@@ -118,11 +118,13 @@ scanout-flip-test: tools/scanout-flip-test
 # Native cases of the guest cursor on a --kms monitor (KMS-CURSOR): the production kms-sink.c compiled into the test
 # with doubles for the DRM calls (no DRM device, no GPU, no VM): "make kms-cursor-test".
 tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h
-	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS)
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-cursor-e01
+.PHONY: kms-cursor-test kms-cursor-e01 kms-dump-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
+kms-dump-test: tools/kms-cursor-test
+	tools/kms-cursor-test --dump
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
 kms-cursor-e01: tools/kms-cursor-test

@@ -94,12 +94,37 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <pthread.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <linux/udmabuf.h>
+
+/* Test-only file boundary: park a dump's actual open while the caller models
+ * the GLib/BAR0 loop. The production sink is otherwise unchanged. */
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cv;
+    bool armed, entered, release, returned;
+} dump_gate = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false, false, false };
+
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode)
+{
+    pthread_mutex_lock(&dump_gate.mutex);
+    if (dump_gate.armed && strstr(path, "qmac-kms-dump.")) {
+        dump_gate.entered = true;
+        pthread_cond_broadcast(&dump_gate.cv);
+        while (!dump_gate.release) pthread_cond_wait(&dump_gate.cv, &dump_gate.mutex);
+    }
+    pthread_mutex_unlock(&dump_gate.mutex);
+    return __real_fopen(path, mode);
+}
 void *t_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 void *t_realloc(void *p, size_t n);
 int t_open(const char *path, int flags, ...);
@@ -1577,9 +1602,116 @@ static int e01(const char *which)
     return e01_fail ? 1 : 0;
 }
 
+struct dump_call {
+    kms_t *sink;
+    const char *path;
+    bool accepted;
+};
+
+static void *dump_call_on_loop(void *opaque)
+{
+    struct dump_call *call = opaque;
+    call->accepted = kms_dump_front(call->sink, call->path);
+    pthread_mutex_lock(&dump_gate.mutex);
+    dump_gate.returned = true;
+    pthread_cond_broadcast(&dump_gate.cv);
+    pthread_mutex_unlock(&dump_gate.mutex);
+    return NULL;
+}
+
+/* Caller holds dump_gate.mutex. The timeout is only a safety bound: the wait
+ * ends as soon as the named event arrives. */
+static bool dump_wait_flag(const bool *flag, unsigned seconds)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += seconds;
+    while (!*flag) {
+        int rc = pthread_cond_timedwait(&dump_gate.cv, &dump_gate.mutex, &deadline);
+        if (rc == ETIMEDOUT) break;
+    }
+    return *flag;
+}
+
+/* D-QDEV-KMS-DUMP-BLOCKS-BAR0: an output filesystem may block indefinitely.
+ * A front-buffer capture has to return control before its file is opened, and
+ * its completed P6 must retain the actual front pixels even if that KMS sink
+ * and its backing are destroyed in the meantime. The kernel scanout model
+ * supplies the independent pixel oracle; its pitch has 64 bytes of padding.
+ * This is a deterministic memfd/DRM and file-boundary double, not a VM or GPU. */
+static void test_dump_nonblocking(void)
+{
+    kms_t *k = mk(0, 64);
+    char dir[] = "/tmp/qmac-kms-dump.XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false, "dump fixture creates a temporary directory"); done(k); return; }
+    char path[256];
+    snprintf(path, sizeof(path), "%s/front.ppm", dir);
+    CHECK(k->mode_set && !k->zero_copy && k->buf[k->front].pitch > MW * 4,
+          "dump fixture has a copied front buffer with padded pitch");
+    k->zero_copy = true;
+    CHECK(!kms_dump_front(k, path), "zero-copy front has no KMS buffer to dump");
+    k->zero_copy = false;
+    k->mode_set = false;
+    CHECK(!kms_dump_front(k, path), "unset mode has no KMS buffer to dump");
+    k->mode_set = true;
+
+    uint8_t expected[MW * MH * 3];
+    for (int y = 0; y < MH; ++y) for (int x = 0; x < MW; ++x) {
+        uint32_t rgb = scr_mode(k, x, y);
+        size_t i = ((size_t)y * MW + x) * 3;
+        expected[i] = rgb >> 16; expected[i + 1] = rgb >> 8; expected[i + 2] = rgb;
+    }
+    struct dump_call call = { .sink = k, .path = path };
+    pthread_t caller;
+    pthread_mutex_lock(&dump_gate.mutex);
+    dump_gate.armed = true; dump_gate.entered = false; dump_gate.release = false; dump_gate.returned = false;
+    pthread_mutex_unlock(&dump_gate.mutex);
+    int rc = pthread_create(&caller, NULL, dump_call_on_loop, &call);
+    if (rc) { CHECK(false, "dump fixture starts its caller (%d)", rc); done(k); rmdir(dir); return; }
+    pthread_mutex_lock(&dump_gate.mutex);
+    bool entered = dump_wait_flag(&dump_gate.entered, 2);
+    bool returned = entered && dump_wait_flag(&dump_gate.returned, 1);
+    pthread_mutex_unlock(&dump_gate.mutex);
+    CHECK(entered, "dump reaches the intentionally held file-open boundary");
+    CHECK(returned, "KMS dump returns control while its file output is held");
+    if (returned) {
+        /* A correct asynchronous job owns its snapshot, not k or its mapping. */
+        memset(k->buf[k->front].map, 0, k->buf[k->front].size);
+        done(k); k = NULL;
+    }
+    pthread_mutex_lock(&dump_gate.mutex);
+    dump_gate.release = true; dump_gate.armed = false;
+    pthread_cond_broadcast(&dump_gate.cv);
+    pthread_mutex_unlock(&dump_gate.mutex);
+    pthread_join(caller, NULL);
+    CHECK(call.accepted, "the valid captured front is accepted");
+
+    FILE *f = NULL;
+    for (int n = 0; n < 3000 && !f; ++n) {
+        f = fopen(path, "rb");
+        if (!f) usleep(1000);
+    }
+    char header[64], actual_header[64];
+    int header_len = snprintf(header, sizeof(header), "P6\n%d %d\n255\n", MW, MH);
+    uint8_t actual[sizeof(expected)];
+    bool pixels = f && fread(actual_header, 1, (size_t)header_len, f) == (size_t)header_len &&
+        !memcmp(header, actual_header, (size_t)header_len) &&
+        fread(actual, 1, sizeof(actual), f) == sizeof(actual) && !memcmp(actual, expected, sizeof(actual)) &&
+        fgetc(f) == EOF;
+    if (f) fclose(f);
+    CHECK(pixels, "completed P6 contains the original front's exact RGB bytes and no padding");
+    if (k) done(k);
+    unlink(path); rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--e01")) return e01(argc > 2 ? argv[2] : NULL);
+    if (argc > 1 && !strcmp(argv[1], "--dump")) {
+        test_dump_nonblocking();
+        printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     test_hw();
     test_sw();
     test_owner();
