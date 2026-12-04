@@ -8,11 +8,27 @@
 extern int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *, void **) __attribute__((weak));
 extern int qdp_host_async_preworker_flush_v1(void *, int) __attribute__((weak));
 extern ssize_t __real_write(int, const void *, size_t);
+extern int __real_clock_gettime(clockid_t, struct timespec *);
 static int guarded_fd = -1, guarded_writes;
+static int fake_clock_enabled, fake_expired, framed_writes;
+int __wrap_clock_gettime(clockid_t which, struct timespec *value)
+{
+    if (fake_clock_enabled && which == CLOCK_MONOTONIC) {
+        value->tv_sec = 100;
+        value->tv_nsec = fake_expired ? 250000000 : 0;
+        return 0;
+    }
+    return __real_clock_gettime(which, value);
+}
 ssize_t __wrap_write(int fd, const void *buf, size_t count)
 {
     if (fd == guarded_fd) ++guarded_writes;
-    return __real_write(fd, buf, count);
+    ssize_t n = __real_write(fd, buf, count);
+    if (fake_clock_enabled && n > 0 && count && ((const char *)buf)[0] == '\n') {
+        ++framed_writes;
+        fake_expired = 1;
+    }
+    return n;
 }
 static bool bootstrap_one(void)
 {
@@ -79,6 +95,25 @@ static int socket_scenario(void)
           "a socket receives the marked early record through a nonblocking send");
     return failures ? 1 : 0;
 }
+static int deadline_scenario(void)
+{
+    int fds[2]; char body[8200], bytes[8192] = {0};
+    memset(body, 'L', sizeof(body));
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC)) return 1;
+    init_page(&global_status, 0);
+    if (qdp_host_async_bootstrap_v1(&global_status, &logger) ||
+        submit(&global_status, 2, body, sizeof(body), sizeof(body)) != QDP_HOST_LOG_QUEUED) return 1;
+    fake_clock_enabled = 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    fake_clock_enabled = 0;
+    ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
+    check(!rc && framed_writes == 1 && n > 0 && strstr(bytes, "[W6-END]") &&
+          get_u64(&global_status.sink_dropped[2]) == 1 &&
+          get_u64(&global_status.sink_fragments_dropped[2]) >= 2 &&
+          get_u64(&global_status.delivered[2]) == 0,
+          "deadline after one long-record chunk counts the unattempted continuations");
+    return failures ? 1 : 0;
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -90,5 +125,6 @@ int main(void)
     bool b = run_child("pre-worker pipe output", pipe_scenario, SCENARIO_MS);
     bool c = run_child("pre-worker full-pipe progress", full_pipe_scenario, SCENARIO_MS);
     bool d = run_child("pre-worker socket output", socket_scenario, SCENARIO_MS);
-    return a && b && c && d ? 0 : 1;
+    bool e = run_child("pre-worker long-record deadline", deadline_scenario, SCENARIO_MS);
+    return a && b && c && d && e ? 0 : 1;
 }
