@@ -318,11 +318,14 @@ drmModeCrtcPtr t_drmModeGetCrtc(int fd, uint32_t id) { return NULL; }
 /* the connector's modes: none (NULL: kms_scanout keeps the preferred mode and centers the scanout), or t_modes */
 static drmModeModeInfo t_modes[4];
 static int t_nmodes;
+#ifndef W7H_TEST_CONNECTOR_STATUS
+#define W7H_TEST_CONNECTOR_STATUS DRM_MODE_CONNECTED
+#endif
 drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 {
     if (!t_nmodes) return NULL;
     drmModeConnectorPtr c = calloc(1, sizeof(*c));   /* freed by libdrm's drmModeFreeConnector */
-    c->connector_id = id; c->connection = DRM_MODE_CONNECTED; c->count_modes = t_nmodes;
+    c->connector_id = id; c->connection = W7H_TEST_CONNECTOR_STATUS; c->count_modes = t_nmodes;
     c->modes = calloc(t_nmodes, sizeof(drmModeModeInfo));
     memcpy(c->modes, t_modes, t_nmodes * sizeof(drmModeModeInfo));
     return c;
