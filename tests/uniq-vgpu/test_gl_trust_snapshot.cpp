@@ -97,14 +97,16 @@ int main(int argc, char** argv) {
     const std::string output = root + "/trust", log = root + "/cli.log";
     std::filesystem::create_directories(bundle + "/Contents/MacOS");
     int passed = 0, failed = 0;
-    for (const std::string name : {"normal", "swap", "bad_header", "read", "fstat"}) {
-        write_file(executable, macho(name != "bad_header"));
+    for (const std::string name : {"normal", "swap", "bad_header", "bad_header_close", "read", "read_close", "fstat", "close"}) {
+        const bool bad_header = name == "bad_header" || name == "bad_header_close";
+        write_file(executable, macho(!bad_header));
         write_file(replacement, macho(false));
         std::filesystem::remove(observed);
         write_file(output, "predecessor\n");
         struct stat identity{};
         if (stat(executable.c_str(), &identity) != 0) return 2;
-        const std::string fault = (name == "read" || name == "fstat") ? name : "";
+        const std::string fault = name == "bad_header_close" ? "close" : name == "read_close" ? "read+close" :
+                                  (name == "read" || name == "fstat" || name == "close") ? name : "";
         const Result r = invoke(tool, output, bundle, log, self, argv[1], fault, identity,
                                 name == "swap" ? "swap" : "normal", executable, replacement, observed);
         bool ok;
@@ -115,13 +117,32 @@ int main(int argc, char** argv) {
         } else {
             ok = r.rc != 0 && read_file(output) == "predecessor\n" &&
                  r.log.find("Traceback") == std::string::npos &&
-                 ((name == "bad_header" && r.log.find("cputype") != std::string::npos) ||
-                  (name != "bad_header" && r.log.find("Input/output error") != std::string::npos));
+                 (!bad_header || r.log.find("cputype") != std::string::npos) &&
+                 (fault.empty() || r.log.find("Input/output error") != std::string::npos) &&
+                 (name != "read_close" || (r.log.find("No space left on device") != std::string::npos &&
+                                            r.log.find("clos") != std::string::npos));
         }
         std::cout << (ok ? "PASS " : "FAIL ") << name << " rc=" << r.rc
                   << " observed=" << read_file(observed);
         if (!ok) { ++failed; std::cout << "  " << r.log << '\n'; } else ++passed;
     }
+    // Both conditions are observed: refusal of the FIFO as an archive and an
+    // error after closing its exact inode-scoped descriptor. Neither may hide
+    // the other or change the predecessor trust file.
+    const std::string fifo = root + "/stream.tar";
+    if (mkfifo(fifo.c_str(), 0600) != 0) return 2;
+    struct stat fifo_identity{};
+    if (stat(fifo.c_str(), &fifo_identity) != 0) return 2;
+    write_file(output, "predecessor\n");
+    const Result fifo_close = invoke(tool, output, fifo, log, self, argv[1], "close", fifo_identity,
+                                     "normal", executable, replacement, observed);
+    const bool fifo_ok = fifo_close.rc != 0 && read_file(output) == "predecessor\n" &&
+                         fifo_close.log.find("Traceback") == std::string::npos &&
+                         fifo_close.log.find("archive is not a regular file") != std::string::npos &&
+                         fifo_close.log.find("Input/output error") != std::string::npos;
+    std::cout << (fifo_ok ? "PASS " : "FAIL ") << "nonregular_archive_close rc=" << fifo_close.rc << '\n';
+    if (fifo_ok) ++passed;
+    else { ++failed; std::cout << "  " << fifo_close.log << '\n'; }
     std::filesystem::remove_all(root);
     std::cout << "RESULT " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;

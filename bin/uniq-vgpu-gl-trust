@@ -56,6 +56,27 @@ class PublicationUncertainError(TrustError):
     """the successor is visible, but publication did not complete cleanly"""
 
 
+def close_input(fd, what):
+    """Close an inspected input without losing an earlier refusal or I/O error."""
+    primary = sys.exc_info()[1]
+    try:
+        os.close(fd)
+    except OSError as e:
+        # A failed Linux close may already have released fd: do not retry.
+        detail = f"cannot close {what}: {e}"
+        if isinstance(primary, TrustError):
+            primary.args = (f"{primary}; {detail}",)
+        elif isinstance(primary, (OSError, EOFError, tarfile.TarError)):
+            raise TrustError(f"{what}: {primary}; {detail}") from primary
+        elif primary is not None:
+            if hasattr(primary, "add_note"):
+                primary.add_note(detail)
+            else:
+                print(detail, file=sys.stderr)
+        else:
+            raise TrustError(detail) from e
+
+
 # ------------------------------------------------------------------ the grammar (QMetal parse_trust_text, byte exact)
 def parse_trust_bytes(data):
     """[(cdhash40 lowercase, flags)] in first-occurrence order, exactly as qmu::host_channel::parse_trust_text admits
@@ -197,7 +218,7 @@ def cdhash_of_exe(exe, ipsw=None):
                 except (OSError, subprocess.TimeoutExpired) as e:
                     raise TrustError(f"ipsw macho info --sig {exe}: {e}") from e
         finally:
-            os.close(fd)
+            close_input(fd, f"executable {exe}")
     except OSError as e:
         raise TrustError(f"cannot snapshot {exe}: {e.strerror}") from e
     if p.returncode != 0:
@@ -272,7 +293,7 @@ def archive_executable(tar_path, name):
                     raise TrustError(f"{tar_path}: no {want}")
                 return t.extractfile(exe).read()
         finally:
-            os.close(fd)
+            close_input(fd, f"archive {tar_path}")
     except (OSError, EOFError, tarfile.TarError) as e:
         raise TrustError(f"{tar_path}: not a readable tar: {e}")
 

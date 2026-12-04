@@ -22,7 +22,16 @@ bool target(int fd) {
 }
 bool selected(int fd, const char* operation) {
     const char* mode = std::getenv("UD1_IO_FAULT");
-    return mode && std::strcmp(mode, operation) == 0 && target(fd);
+    if (!mode || !target(fd)) return false;
+    const size_t wanted = std::strlen(operation);
+    for (const char* start = mode; *start;) {
+        const char* end = std::strchr(start, '+');
+        const size_t size = end ? static_cast<size_t>(end - start) : std::strlen(start);
+        if (size == wanted && std::strncmp(start, operation, size) == 0) return true;
+        if (!end) break;
+        start = end + 1;
+    }
+    return false;
 }
 }
 
@@ -39,7 +48,7 @@ extern "C" int fstat64(int fd, struct stat64* st) noexcept {
     return rc;
 }
 extern "C" ssize_t read(int fd, void* buffer, size_t count) {
-    if (selected(fd, "read")) { errno = EIO; return -1; }
+    if (selected(fd, "read")) { errno = selected(fd, "close") ? ENOSPC : EIO; return -1; }
     return static_cast<ssize_t>(syscall(SYS_read, fd, buffer, count));
 }
 extern "C" int close(int fd) {

@@ -1,0 +1,23 @@
+PASS gl-normal rc=0
+PASS gl-mkdir rc=1
+PASS gl-open rc=1
+PASS gl-write rc=1
+PASS gl-close rc=1
+PASS gl-unlink rc=1
+PASS gl-rmdir rc=1
+PASS gl-rmdir-after-invalid-header rc=1
+PASS gl-write-and-close rc=1
+PASS gl-write-and-clean rc=1
+PASS gl-close-and-clean rc=1
+PASS avd-normal rc=0
+PASS avd-mkdir rc=1
+PASS avd-open rc=1
+PASS avd-write rc=1
+PASS avd-close rc=1
+PASS avd-unlink rc=1
+PASS avd-rmdir rc=1
+PASS avd-rmdir-after-invalid-header rc=1
+PASS avd-write-and-close rc=1
+PASS avd-write-and-clean rc=1
+PASS avd-close-and-clean rc=1
+RESULT 22 passed, 0 failed

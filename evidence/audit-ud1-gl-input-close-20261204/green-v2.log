@@ -1,0 +1,5 @@
+PASS normal rc=0 observed=qualified
+PASS swap rc=0 observed=qualified
+PASS bad_header rc=1 observed=PASS bad_header_close rc=1 observed=PASS read rc=1 observed=PASS read_close rc=1 observed=PASS fstat rc=1 observed=PASS close rc=1 observed=qualified
+PASS nonregular_archive_close rc=1
+RESULT 9 passed, 0 failed
