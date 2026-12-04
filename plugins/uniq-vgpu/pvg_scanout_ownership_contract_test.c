@@ -120,6 +120,9 @@ static void test_growth(void)
     struct stat before, after;
     check(fstat(oldfd, &before) == 0 && pvg_scanout_ensure(s, 8192) &&
           fstat(s->scan.fd, &after) == 0, "G-02 mode growth publishes usable backing");
+    struct stat returned_fd;
+    check(fstat(old.fd, &returned_fd) == 0 && returned_fd.st_dev == before.st_dev && returned_fd.st_ino == before.st_ino,
+          "G-02b returned scanout fd stays open on its original backing until the next host fetch");
     check(before.st_dev != after.st_dev || before.st_ino != after.st_ino,
           "G-03 growth switches backing identity while old frame remains held");
     int back = pvg_scanout_back(s);
