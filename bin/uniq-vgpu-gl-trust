@@ -317,11 +317,41 @@ def cdhash_of_bundle(src, family, ipsw=None):
     if os.path.isdir(src):
         return cdhash_of_exe(directory_executable(src, name), ipsw)
     data = archive_executable(src, name)
-    with tempfile.TemporaryDirectory(prefix="uniq-vgpu-gl-trust-") as td:
-        exe = os.path.join(td, name)
-        with open(exe, "wb") as f:
+    stage_dir = None
+
+    def stage_cleanup(action, label):
+        # Preserve a refusal already in flight if cleanup also fails.
+        primary = sys.exc_info()[1]
+        try:
+            action()
+        except OSError as e:
+            detail = f"{src}: cannot {label} archive executable stage: {e}"
+            if isinstance(primary, TrustError):
+                primary.args = (f"{primary}; {detail}",)
+            elif isinstance(primary, OSError):
+                raise TrustError(f"{src}: cannot stage archive executable: {primary}; {detail}") from primary
+            elif primary is not None:
+                if hasattr(primary, "add_note"):
+                    primary.add_note(detail)
+                else:
+                    print(detail, file=sys.stderr)
+            else:
+                raise TrustError(detail) from e
+
+    try:
+        stage_dir = tempfile.TemporaryDirectory(prefix="uniq-vgpu-gl-trust-")
+        exe = os.path.join(stage_dir.name, name)
+        f = open(exe, "wb")
+        try:
             f.write(data)
+        finally:
+            stage_cleanup(f.close, "close")
         return cdhash_of_exe(exe, ipsw)
+    except OSError as e:
+        raise TrustError(f"{src}: cannot stage archive executable: {e}") from e
+    finally:
+        if stage_dir is not None:
+            stage_cleanup(stage_dir.cleanup, "clean")
 
 
 # ------------------------------------------------------------------ publication
