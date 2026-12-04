@@ -204,6 +204,8 @@ static int sps_domain(const uint8_t *sps, size_t len, int *poc_type, const char 
     if (chroma != 1)           { *why = "not 4:2:0"; return 0; }
     if (bd_l || bd_c)          { *why = "not 8-bit"; return 0; }
     if (!frame_mbs_only)       { *why = "interlaced (frame_mbs_only_flag 0)"; return 0; }
+    /* No reference/device receipt qualifies type 1 under this one-picture-per-unit contract. */
+    if (poc == 1)              { *why = "pic_order_cnt_type 1 is unqualified"; return 0; }
     *poc_type = poc;
     return 1;
 }
@@ -298,17 +300,39 @@ static int set_ctrl(int fd, uint32_t id, int32_t value)
     struct v4l2_control c;
     memset(&c, 0, sizeof c);
     c.id = id; c.value = value;
-    return xioctl(fd, VIDIOC_S_CTRL, &c) == 0 && c.value == value;   /* accepted, not adjusted */
+    return xioctl(fd, VIDIOC_S_CTRL, &c) == 0;
 }
 
-/* V4L2-ADMIT-02: DISPLAY_DELAY_ENABLE = 1 and DISPLAY_DELAY = 0 on a not yet streaming instance; 1 both accepted.
- * A half-accepted pair is withdrawn (ENABLE back to 0, best effort): the instance stays in display order. */
+static int get_ctrl(int fd, uint32_t id, int32_t *value)
+{
+    struct v4l2_control c;
+    memset(&c, 0, sizeof c);
+    c.id = id;
+    if (xioctl(fd, VIDIOC_G_CTRL, &c)) return 0;
+    *value = c.value;
+    return 1;
+}
+
+static int disable_decode_order(int fd)
+{
+    int32_t enabled;
+    (void)set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 0);
+    return get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, &enabled) && enabled == 0;
+}
+
+/* Effective control state on this non-streaming fd: 1 = both values verified, 0 = ENABLE verified disabled,
+ * -1 = neither state established. S_CTRL is write-only; reread both after the writes in case one changes the other.
+ * An attempted partial setup can be used for a non-reordering session only after ENABLE is confirmed disabled. */
 static int set_decode_order(int fd)
 {
-    if (!set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 1)) return 0;
-    if (set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, 0)) return 1;
-    (void)set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 0);
-    return 0;
+    int32_t enabled, delay;
+    if (set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 1) &&
+        set_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, 0) &&
+        get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, &enabled) &&
+        get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, &delay) && enabled == 1 && delay == 0)
+        return 1;
+    if (disable_decode_order(fd)) return 0;
+    return -1;
 }
 
 int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen)
@@ -317,6 +341,7 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     struct v4l2_frmsizeenum fs;
     vtpv_v4l2 *v;
     int fd, drain, order;
+    int32_t enabled, delay;
 
     if (errbuf && errlen) errbuf[0] = 0;
     *out = NULL;
@@ -352,8 +377,19 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
         return VTPV_ERR_UNSUPPORTED;
     }
     drain = try_dec_cmd(fd, V4L2_DEC_CMD_STOP) && try_dec_cmd(fd, V4L2_DEC_CMD_START);
-    order = set_decode_order(fd);                          /* the probe fd never streams; closed next */
+    /* A probe must not write controls that cannot be read, or alter a pre-enabled default. Even a successful probe
+     * withdraws and confirms ENABLE before close; an uncertain result cannot be carried into another session. */
+    order = 0;
+    if (get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, &enabled) && enabled == 0 &&
+        get_ctrl(fd, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, &delay)) {
+        order = set_decode_order(fd);
+        if (order == 1 && !disable_decode_order(fd)) order = -1;
+    }
     S->close(fd);
+    if (order < 0) {
+        snprintf(errbuf, errlen, "%s: display-delay probe state could not be withdrawn", dev);
+        return VTPV_ERR_UNSUPPORTED;
+    }
     v = calloc(1, sizeof *v);
     if (!v) return VTPV_ERR_BACKEND;
     snprintf(v->dev, sizeof v->dev, "%s", dev);
@@ -362,7 +398,7 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     v->max_w = v->dev_max_w < VTPV_V4L2_MAXDIM ? v->dev_max_w : VTPV_V4L2_MAXDIM;
     v->max_h = v->dev_max_h < VTPV_V4L2_MAXDIM ? v->dev_max_h : VTPV_V4L2_MAXDIM;
     v->can_drain = drain;
-    v->dec_order = order;
+    v->dec_order = order == 1;                             /* the probe fd has been closed */
     v->wait_ms = VTPV_V4L2_WAIT_MS;
     v->drain_ms = VTPV_V4L2_DRAIN_MS;
     v->next_id = 1;
@@ -432,6 +468,7 @@ static void unmap_capture(vtpv_v4l2_dec *d)
 
 static void close_fd(vtpv_v4l2_dec *d)
 {
+    d->dec_order = 0;
     if (d->fd < 0) return;
     int t = CAPQ; (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
     t = OUTQ;     (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
@@ -470,7 +507,12 @@ static int open_fd(vtpv_v4l2_dec *d)
     es.type = V4L2_EVENT_EOS;
     (void)xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es);
     /* V4L2-ADMIT-02: before this instance streams; a reordering session needs it (never display order) */
-    d->dec_order = d->v->dec_order && set_decode_order(d->fd);
+    d->dec_order = 0;
+    if (d->v->dec_order) {
+        int state = set_decode_order(d->fd);
+        if (state < 0) goto fail;                         /* unknown state: never stream this fd */
+        d->dec_order = state;
+    }
     if (d->reorder && !d->dec_order) { close_fd(d); return VTPV_ERR_UNSUPPORTED; }
     memset(&rb, 0, sizeof rb);
     rb.count = NOUT; rb.type = OUTQ; rb.memory = V4L2_MEMORY_MMAP;
