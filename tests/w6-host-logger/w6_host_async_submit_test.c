@@ -65,8 +65,8 @@ static int submit_scenario(void)
     pthread_mutex_lock(&sink.lock); sink.released = 1; pthread_cond_broadcast(&sink.cond); pthread_mutex_unlock(&sink.lock);
     check(wait_terminal(&core_a, 0) && get_u64(&core_a.delivered[0]) == 0 &&
           get_u64(&core_a.sink_dropped[0]) == 1 &&
-          get_u64(&core_a.sink_fragments_dropped[0]) == 1,
-          "a later EAGAIN counts one record and its failed fragment, not delivery");
+          get_u64(&core_a.sink_fragments_dropped[0]) == 0,
+          "a later EAGAIN counts the lost record without inventing a positive short fragment");
     check(wait_terminal(&core_a, 1) && wait_terminal(&core_b, 3),
           "every admitted tested record reaches a terminal sink status");
     bool copied = wait_terminal(&core_b, 0);
