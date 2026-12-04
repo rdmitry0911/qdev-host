@@ -23,6 +23,9 @@
 #ifndef QDP_STDERR_WRITE_TEST_HOOK
 #define QDP_STDERR_WRITE_TEST_HOOK() ((void)0)
 #endif
+#ifndef QDP_STDERR_LOG_WRITEV
+#define QDP_STDERR_LOG_WRITEV(fd, iov, count) writev((fd), (iov), (count))
+#endif
 
 /* Ordinary qdev-host LOG lines (distinct from best-effort watchdog notices). */
 static inline void qdp_stderr_log_line(const char *fmt, ...)
@@ -57,7 +60,7 @@ static inline void qdp_stderr_log_line(const char *fmt, ...)
     pieces[1] = (struct iovec){ .iov_base = "\n", .iov_len = 1 };
     QDP_STDERR_LOG_TEST_HOOK();
     while (remaining) {
-        ssize_t written = writev(STDERR_FILENO, part, remaining);
+        ssize_t written = QDP_STDERR_LOG_WRITEV(STDERR_FILENO, part, remaining);
         if (written < 0 && errno == EINTR) continue;
         if (written <= 0) break;
         while (remaining && (size_t)written >= part->iov_len) {
