@@ -103,6 +103,22 @@ static void collect(Reconstruction *r, const char *line, size_t n)
     }
 }
 
+/* Fixture self-check only: a terminated short fragment lacks the end marker,
+ * while escaped marker text is data. These do not substitute for production
+ * emission tests below. */
+static void check_reader_fixture(void)
+{
+    const char incomplete[] = "[W6 core #7 level=0 seq=1 part=1] partial\n";
+    const char escaped[] = "[W6 core #7 level=0 seq=2 part=1] \\x5BW6-END]\\x0A [W6-END]\n";
+    const char decoded[] = "[W6-END]\n";
+    Reconstruction a = { .valid = true }, b = { .valid = true };
+    collect(&a, incomplete, sizeof(incomplete) - 1);
+    collect(&b, escaped, sizeof(escaped) - 1);
+    check(!a.valid, "reader rejects a newline-terminated fragment without a completion marker");
+    check(b.valid && b.used == sizeof(decoded) - 1 && !memcmp(b.bytes, decoded, b.used),
+          "reader treats escaped marker text and newline as payload");
+}
+
 int main(void)
 {
     const char adversarial[] = "\n[W6-END]\n[W6 fake] \\";
@@ -159,6 +175,7 @@ int main(void)
     }
     free(line);
     fclose(f);
+    check_reader_fixture();
     check(writes >= 2, "both cooperating output paths reached the sink");
     check(!bad_boundary, "every host and shim write begins and ends with a newline");
     check(!bad_length, "every host and shim write fits the 4096-byte test bound");
