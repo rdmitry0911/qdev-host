@@ -181,7 +181,7 @@ restore with their DRM double. Real monitor restoration and E2E behavior remain 
 Strict admission now refuses when the connector property list or a property descriptor cannot be read, or when the
 requested DPMS-on operation is refused. It returns the first actual errno before publishing a sink. If DPMS-on already
 succeeded before a later metadata failure, open cleanup attempts to restore the saved value; a refused restore is
-reported separately while the original error remains the return value. The legacy admission path retains its earlier
+reported separately while the original error remains the return value. Legacy admission keeps its earlier property-read
 behavior, and failure to read an EDID blob alone is not treated as unknown DPMS metadata.
 
 QH-KMS-16a–h use the production binding and sink with a DRM/sysfs double: unreadable property lists and descriptors,
@@ -200,6 +200,24 @@ SHA-256 is `281eebfc316b826540a5e4291ea33bf8ee10583ce67be79eee832dd35339938e`; s
 receipts are in AppleVirgl `evidence/runs/audit-w7h-review-holds-20261203T225232Z/dpms-red/` and `dpms-green/`.
 The existing DPMS-first restore and restore-refusal cases remain passing. This is a DRM-boundary double, not a
 real connector or E2E measurement.
+
+### Auditor follow-up: DPMS restoration after a modeset
+
+Close now restores a captured DPMS property after either an explicit open-time change or a CRTC operation that could
+have changed it. This includes legacy admission after a refused DPMS-on and the route restoration performed without a
+scanout. Cursor, route, DPMS and release ordering remains unchanged. A refused DPMS restore is reported through the
+existing degraded-detach terminal; a property that was never read remains a separate qualification hold.
+
+The Linux 7.0.0-44 `include/drm/drm_connector.h` and `include/drm/drm_modeset_helper_vtables.h` describe atomic-core
+DPMS handling and mode-related enable/disable behavior; the r3 ruling identifies the atomic helper implementation.
+QH-KMS-16j–o use a scoped DRM double that models these possible mode effects. They cover initially OFF legacy admission
+with and without scanout, initially ON strict admission, both OFF and ON restore refusals, and an untouched strict
+no-scanout control. The identical test returned 200 pass / 5 fail on `a2099bc` and 205/0 after repair. Test SHA-256
+`98c00607cb6b9d45634ce74ee51c5edfae36fe0fb226924fe27c8d65a16eb27a`. qdev-host built and the cursor suite passed 98/0
+on the same production sources before the final test-only expansion. The earlier 171,366/0 E-01 cursor receipt keeps
+its original identity: its zero-initialized fixtures never set `dpms_prop`, so the new DPMS restoration branch cannot
+run in that fixture. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/dpms-modeset-red2/`, `dpms-modeset-green/`
+and `dpms-modeset-green2/` retain exact inputs and logs. These are component-double results, not real DRM or E2E evidence.
 
 ### Auditor follow-up: one connection status per provider generation
 
@@ -456,8 +474,8 @@ and `combined-green/` contain inputs and bounded logs. These are still component
   replaced and the pinned name unlinked. It does not exercise a DRM device or prove hotplug-generation identity.
   RED and GREEN receipts are under apple-virgl `evidence/runs/audit-ud2-w7h-r4-20261203/` and identify their own
   source and test inputs.
-- A connector with no readable DPMS property, and legacy restoration when a later modeset can change DPMS after a
-  refused explicit DPMS-on, remain unqualified. The strict cases above do not establish those outcomes.
+- A connector with no readable DPMS property remains unqualified. Legacy post-modeset DPMS restoration is covered by
+  the scoped double above, not by a physical connector or every DRM driver's mode behavior.
 - The libdrm GETCONNECTOR retry implementation and possible reuse of a numeric blob ID after the captured blob's
   lifetime ends remain qualification holds. The scoped double covers an old blob that remains available or disappears,
   not ID reuse or real kernel hotplug.

@@ -1042,12 +1042,14 @@ bool kms_dump_front(kms_t *k, const char *path)
  *     lit before (orig_conns); if we used the connector's own CRTC, that CRTC gets its saved state back;
  *   - otherwise (start-time --kms) the CRTC we used gets its saved state, or is switched off;
  * then DPMS as it was, the buffers, DropMaster, close.  Every refused step is reported (rep), none stops the rest. */
-static int restore_route(kms_t *k)
+static int restore_route(kms_t *k, bool *attempted)
 {
     int error = 0;
+    *attempted = false;
     if (k->route_kept) {
         if (!k->crtc_touched) return 0;                       /* nothing of ours reached a CRTC */
         if (k->orig_crtc != k->crtc_id) {
+            *attempted = true;
             int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
             if (r < 0) {
                 error = drm_err(r);
@@ -1055,6 +1057,7 @@ static int restore_route(kms_t *k)
             }
         }
         if (k->orig_crtc && k->orig_saved && k->orig_saved->mode_valid) {
+            *attempted = true;
             int r = drmModeSetCrtc(k->fd, k->orig_crtc, k->orig_saved->buffer_id, k->orig_saved->x, k->orig_saved->y,
                                    k->orig_conns, k->norig_conns, &k->orig_saved->mode);
             if (r < 0) {
@@ -1064,6 +1067,7 @@ static int restore_route(kms_t *k)
                 if (!error) error = e;                          /* report the first refused route operation */
             }
         } else if (k->orig_crtc == k->crtc_id) {              /* our own CRTC was dark: dark again */
+            *attempted = true;
             int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
             if (r < 0) {
                 error = drm_err(r);
@@ -1073,10 +1077,13 @@ static int restore_route(kms_t *k)
         return error;
     }
     int r = 0;
-    if (k->saved && k->saved->mode_valid)
+    if (k->saved && k->saved->mode_valid) {
+        *attempted = true;
         r = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
-    else if (k->mode_set)
+    } else if (k->mode_set) {
+        *attempted = true;
         r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    }
     if (r < 0) {
         error = drm_err(r);
         LOG("close: restoring the CRTC: %s", strerror(error));
@@ -1094,9 +1101,11 @@ void kms_close_ex(kms_t *k, kms_close_report *rep)
     /* the plane first, so the restored console never shows the guest's glyph */
     int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
     int cursor_err = cr < 0 ? drm_err(cr) : 0;
-    int crtc_err = restore_route(k);
+    bool route_attempted;
+    int crtc_err = restore_route(k, &route_attempted);
     int dpms_err = 0;
-    if (k->dpms_set) {
+    /* A successful modeset or a route restore can change DPMS even when the open-time setter did not. */
+    if (k->dpms_prop && (k->dpms_set || k->crtc_touched || route_attempted)) {
         int dr = drmModeConnectorSetProperty(k->fd, k->conn_id, k->dpms_prop, k->dpms_orig);
         if (dr < 0) {
             dpms_err = drm_err(dr);

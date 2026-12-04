@@ -193,6 +193,7 @@ static struct {
     uint32_t fail_conn_id; int fail_conn_n; uint32_t fail_enc_id, unknown_conn_id;
     int fail_dumb_at, dumbs; int fail_setcrtc_on, fail_setcrtc_off, fail_cursor_clear, fail_dpms_set, fail_props;
     int fail_dpms_on, fail_prop_id, fail_blob, dpms_first, unknown_zc_errno;
+    bool modeset_updates_dpms; /* scoped atomic-helper model: enabling/disabling the target can change DPMS */
     int cursor_submit_errno, cursor_move_errno, pageflip_errno;
     int fail_restore_console_errno; /* return -1 with this errno during the second CRTC restore */
     uint8_t edid[256], edid_alt[256]; uint32_t edid_len, current_edid_blob;
@@ -497,6 +498,12 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     if (!fb && D.fail_setcrtc_off) { errno = EACCES; return -EACCES; }
     if (fb == CONSOLE_FB && D.fail_restore_console_errno) { errno = D.fail_restore_console_errno; return -1; }
     if (fb && D.fail_setcrtc_off && fb == CONSOLE_FB) { errno = EACCES; return -EACCES; }   /* restores refused too */
+    if (D.modeset_updates_dpms) {
+        bool had_target = crtc_has((int)i, CONN_DP1), has_target = false;
+        for (int j = 0; fb && j < n; j++) if (conn[j] == CONN_DP1) has_target = true;
+        if (had_target && !has_target) D.dpms = DRM_MODE_DPMS_OFF;
+        if (has_target) D.dpms = DRM_MODE_DPMS_ON;
+    }
     for (int k = 0; k < D.nq; k++) D.q[k].stale = true;
     D.crtc_fb[i] = fb; D.crtc_valid[i] = fb && m; if (m) D.crtc_mode[i] = *m;
     route(crtc, conn, n, fb != 0);
@@ -1399,6 +1406,76 @@ static void qh_strict_dpms_admission(void)
     kmsb_free(b);
 }
 
+/* A SetCrtc may alter connector DPMS even when the explicit open-time setter did not. */
+static void qh_dpms_after_modeset(void)
+{
+    char msg[512];
+    kmsb_attach_opts legacy = { .legacy = true }, strict = {0};
+    kmsb_t *b;
+    int rc;
+
+    reset(&P_AMDGPU_DGPU);
+    D.fail_dpms_on = 1; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &legacy, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_ON && kmsb_kms(b),
+          "QH-KMS-16j legacy refused DPMS-on followed by a modeset changes the captured OFF state: %d %s", rc, msg);
+    rc = kmsb_detach(b, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_OFF && tr_count("dpms 3") == 1 && nothing_held(),
+          "QH-KMS-16j detach restores the captured OFF state after the modeset: %d %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false; D.fail_dpms_on = 1; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &legacy, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_OFF && strstr(msg, "no-scanout"),
+          "QH-KMS-16k legacy no-scanout starts with the captured OFF state: %d %s", rc, msg);
+    rc = kmsb_detach(b, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_OFF && tr_count("dpms 3") == 1 && nothing_held(),
+          "QH-KMS-16k route restoration cannot leave the captured OFF state changed: %d %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.fail_dpms_on = 1; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &legacy, msg, sizeof(msg));
+    D.fail_dpms_set = 1;
+    rc = rc == 0 ? kmsb_detach(b, msg, sizeof(msg)) : rc;
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(msg, "dpms=EIO") && D.dpms == DRM_MODE_DPMS_ON && nothing_held(),
+          "QH-KMS-16l refused restoration is reported as degraded while ownership is released: %d %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.dpms = DRM_MODE_DPMS_ON; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_ON, "QH-KMS-16m strict admission starts ON: %d %s", rc, msg);
+    rc = kmsb_detach(b, msg, sizeof(msg));
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_ON && tr_count("dpms 0") == 1 && nothing_held(),
+          "QH-KMS-16m a route disable restores the captured ON state: %d %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    D.dpms = DRM_MODE_DPMS_ON; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    D.fail_dpms_on = 1;
+    rc = rc == 0 ? kmsb_detach(b, msg, sizeof(msg)) : rc;
+    CHECK(rc == KMSB_DETACH_DEGRADED && strstr(msg, "dpms=EPERM") && D.dpms == DRM_MODE_DPMS_OFF && nothing_held(),
+          "QH-KMS-16o refused ON restoration reports its own error and releases ownership: %d %s", rc, msg);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    F.have_scan = false; D.dpms = DRM_MODE_DPMS_ON; D.modeset_updates_dpms = true;
+    b = mkb();
+    rc = kmsb_attach(b, "/dev/dri/card7:DP-1", &strict, msg, sizeof(msg));
+    rc = rc == 0 ? kmsb_detach(b, msg, sizeof(msg)) : rc;
+    CHECK(rc == 0 && D.dpms == DRM_MODE_DPMS_ON && tr_count("dpms ") == 0 && nothing_held(),
+          "QH-KMS-16n strict no-scanout with no route change needs no redundant DPMS setter: %d %s", rc, msg);
+    kmsb_free(b);
+}
+
 /* item 4: the follow owner only after acceptance; the request is the preferred progressive mode with its refresh */
 static void qh06_follow_outcomes(void)
 {
@@ -1953,7 +2030,7 @@ int main(int argc, char **argv)
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
-    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
+    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh_dpms_after_modeset(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);
