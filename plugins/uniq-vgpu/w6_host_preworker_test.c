@@ -1,0 +1,94 @@
+/* Owner EXIT/PREWORKER contract on a bootstrapped byte logger. Each case is
+ * fork-isolated; pipes/files/sockets are real native fd boundaries. */
+#define main w6_host_async_full_fixture_main
+#include "w6_host_async_native_test.c"
+#undef main
+#include <sys/socket.h>
+
+extern int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *, void **) __attribute__((weak));
+extern int qdp_host_async_preworker_flush_v1(void *, int) __attribute__((weak));
+extern ssize_t __real_write(int, const void *, size_t);
+static int guarded_fd = -1, guarded_writes;
+ssize_t __wrap_write(int fd, const void *buf, size_t count)
+{
+    if (fd == guarded_fd) ++guarded_writes;
+    return __real_write(fd, buf, count);
+}
+static bool bootstrap_one(void)
+{
+    init_page(&global_status, 0);
+    if (qdp_host_async_bootstrap_v1(&global_status, &logger) || !logger) return false;
+    return submit(&global_status, 2, "early-message", 13, 13) == QDP_HOST_LOG_QUEUED;
+}
+static bool deadline_ok(struct timespec a, struct timespec b)
+{
+    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec;
+    return ns >= 0 && ns <= 200000000;
+}
+static int regular_scenario(void)
+{
+    char path[] = "/tmp/w6-preworker-regular-XXXXXX";
+    struct stat st;
+    struct timespec a, b;
+    int fd = mkstemp(path);
+    if (fd < 0 || unlink(path) || !bootstrap_one()) return 1;
+    guarded_fd = fd;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int rc = qdp_host_async_preworker_flush_v1(logger, fd);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    check(!rc && deadline_ok(a, b) && !guarded_writes && !fstat(fd, &st) && st.st_size == 0 &&
+          get_u64(&global_status.sink_dropped[2]) == 1 && get_u64(&global_status.delivered[2]) == 0,
+          "regular-file bootstrap record is skipped and counted without a sink write");
+    return failures ? 1 : 0;
+}
+static int pipe_scenario(void)
+{
+    int fds[2]; char bytes[4096] = {0};
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) || !bootstrap_one()) return 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
+    check(!rc && n > 0 && bytes[0] == '\n' && bytes[n - 1] == '\n' && strstr(bytes, "[W6 host ") &&
+          strstr(bytes, "early-message") && strstr(bytes, "[W6-END]") &&
+          get_u64(&global_status.delivered[2]) == 1 && !get_u64(&global_status.sink_dropped[2]),
+          "a pipe receives one complete marked early record and terminal delivery status");
+    return failures ? 1 : 0;
+}
+static int full_pipe_scenario(void)
+{
+    int fds[2]; char fill[4096]; struct timespec a, b;
+    memset(fill, 'x', sizeof(fill));
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) || !bootstrap_one()) return 1;
+    while (write(fds[1], fill, sizeof(fill)) > 0) {}
+    if (errno != EAGAIN) return 1;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    check(!rc && deadline_ok(a, b) && get_u64(&global_status.sink_dropped[2]) == 1 &&
+          get_u64(&global_status.delivered[2]) == 0,
+          "a full nonblocking pipe drops and counts the record within the deadline");
+    return failures ? 1 : 0;
+}
+static int socket_scenario(void)
+{
+    int fds[2]; char bytes[4096] = {0};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) || !bootstrap_one()) return 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[0]);
+    ssize_t n = read(fds[1], bytes, sizeof(bytes) - 1);
+    check(!rc && n > 0 && bytes[0] == '\n' && bytes[n - 1] == '\n' && strstr(bytes, "early-message") &&
+          strstr(bytes, "[W6-END]") && get_u64(&global_status.delivered[2]) == 1,
+          "a socket receives the marked early record through a nonblocking send");
+    return failures ? 1 : 0;
+}
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!qdp_host_async_bootstrap_v1 || !qdp_host_async_preworker_flush_v1 || !qdp_host_async_submit_v1) {
+        fputs("RED: pre-worker exit logger capability is absent\n", stderr);
+        return 1;
+    }
+    bool a = run_child("pre-worker regular-file skip", regular_scenario, SCENARIO_MS);
+    bool b = run_child("pre-worker pipe output", pipe_scenario, SCENARIO_MS);
+    bool c = run_child("pre-worker full-pipe progress", full_pipe_scenario, SCENARIO_MS);
+    bool d = run_child("pre-worker socket output", socket_scenario, SCENARIO_MS);
+    return a && b && c && d ? 0 : 1;
+}
