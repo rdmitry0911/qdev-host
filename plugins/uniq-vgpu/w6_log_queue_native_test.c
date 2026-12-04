@@ -137,6 +137,29 @@ int main(void)
     check(s.summaries == 1 && s.host_summaries == 1,
           "one core/severity summary aggregates mixed-sink drops at the current selected sink");
 
+    /* A later parsed sink option must update the summary destination even if
+     * no subsequent message is emitted in that sink. */
+    {
+        struct Stats prior = s;
+        bool accounted_again = false;
+        if (!block_host(owner, "test-block-selection")) return 2;
+        for (unsigned i = 0; i < N; i++) {
+            shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, "test-mixed");
+            shim_core_log_enqueue(owner, UVG_LOG_HOST, 0, "test-mixed");
+        }
+        shim_core_log_select(owner, UVG_LOG_STDERR);
+        pthread_mutex_lock(&test_lock); test_block = false; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
+        for (unsigned i = 0; i < 5000; i++) {
+            s = stats(path);
+            if ((uint64_t)(s.delivered - prior.delivered) + s.dropped - prior.dropped == 2 * N &&
+                s.dropped > prior.dropped) { accounted_again = true; break; }
+            usleep(1000);
+        }
+        check(accounted_again && s.summaries == prior.summaries + 1 &&
+              s.host_summaries == prior.host_summaries,
+              "selection without a later message directs one combined summary to stderr");
+    }
+
     if (!block_host(owner, "test-block-close") || pthread_create(&closer, NULL, close_thread, &close_call)) return 2;
     for (unsigned i = 0; i < 2000; i++) {
         if (!__atomic_load_n(&sh.services_open, __ATOMIC_ACQUIRE)) { closed = true; break; }
