@@ -37,6 +37,7 @@
 #define UVG_CORE_SYMBOL     "uvg_core_v1"
 #define UVG_CORE_ABI_MAJOR  1
 #define UVG_CORE_ABI_MINOR  0
+#define UVG_CORE_ABI_MINOR_LOG_QUEUE 1 /* core uses the optional queue service below */
 #define UVG_SHIM_ABI_MAJOR  1
 #define UVG_SHIM_ABI_MINOR  0
 
@@ -73,8 +74,23 @@ typedef struct uvg_record {
 /* export_state() result LOST (positive; see uvg_core_ops.export_state) and the IDENT flag of such a record */
 #define UVG_EXPORT_LOST   2
 
+/* Optional per-core logging service. A caller copies enqueue and cookie while
+ * services are live. The shim retains the cookie for the process lifetime,
+ * including for queued records and producers retained by a resident core.
+ * enqueue never waits for the queue or its output; a NULL text reports a
+ * formatting failure as a dropped message of the supplied severity. */
+enum { UVG_LOG_STDERR = 0, UVG_LOG_HOST = 1 };
+#define UVG_LOG_QUEUE_V1 1u
+typedef struct uvg_log_queue_v1 {
+    uint32_t size;
+    uint32_t version;
+    void *cookie;
+    void (*enqueue)(void *cookie, unsigned sink, int level, const char *text);
+} uvg_log_queue_v1;
+
 /* ------------------------------------------------------------------------------------------------ shim services v1
- * What the shim gives a core.  Valid from create()/probe() until the core is retired.  Frozen. */
+ * What the shim gives a core. Valid from create()/probe() until retirement.
+ * The v1 prefix through log is frozen; optional tail fields are size-gated. */
 typedef struct uvg_shim_services {
     uint32_t                 size;          /* sizeof(uvg_shim_services) of the shim */
     uint16_t                 abi_major;     /* UVG_SHIM_ABI_MAJOR */
@@ -99,7 +115,10 @@ typedef struct uvg_shim_services {
     void (*region_foreach)(void (*fn)(void *opaque, const qdp_dma_region *region), void *opaque);
     /* the shim's log line (qdev-host log, "uniq-vgpu: [shim] ..."); level as qdp_host_ops.log */
     void (*log)(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+    const uvg_log_queue_v1  *log_queue;      /* optional, only when size includes this field */
 } uvg_shim_services;
+
+#define UVG_SHIM_SERVICES_V1_SIZE offsetof(uvg_shim_services, log_queue)
 
 /* ------------------------------------------------------------------------------------------------ core ops v1 */
 typedef struct uvg_core_ops {

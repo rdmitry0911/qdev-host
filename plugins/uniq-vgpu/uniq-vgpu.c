@@ -262,6 +262,45 @@ struct PvgLogEntry {
     char *text;
 };
 
+/* A shim loads every core as its own image. Copy the service endpoint rather
+ * than retaining the sized services tail: its cookie is process-lifetime in
+ * the shim, including when a core is retained after its service window. */
+static struct {
+    void (*enqueue)(void *, unsigned, int, const char *);
+    void *cookie;
+    uint64_t messages;
+    unsigned sink;
+    bool bound;
+} pvg_log_context;
+
+static void pvg_log_bind(const uvg_shim_services *svc)
+{
+    const uvg_log_queue_v1 *q = NULL;
+    if (pvg_log_context.bound) return;
+    if (svc->size >= offsetof(uvg_shim_services, log_queue) + sizeof(svc->log_queue))
+        q = svc->log_queue;
+    if (q && q->size >= sizeof(*q) && q->version == UVG_LOG_QUEUE_V1 && q->cookie && q->enqueue) {
+        pvg_log_context.cookie = q->cookie;
+        pvg_log_context.enqueue = q->enqueue;
+    } else {
+        __atomic_add_fetch(&pvg_log_context.messages, 1, __ATOMIC_RELAXED);
+        fprintf(stderr, "legacy-log: shim lacks log queue\n");
+    }
+    pvg_log_context.bound = true;
+}
+
+static int pvg_log_level(const char *text)
+{
+    return text && strstr(text, "[ERROR]") ? 0 : text && strstr(text, "[WARN]") ? 1 : 2;
+}
+
+static void pvg_log_queue(PvgState *s, int level, const char *text)
+{
+    unsigned sink = s ? (s->log_to_host ? UVG_LOG_HOST : UVG_LOG_STDERR) :
+                         __atomic_load_n(&pvg_log_context.sink, __ATOMIC_RELAXED);
+    pvg_log_context.enqueue(pvg_log_context.cookie, sink, level, text);
+}
+
 static bool pvg_host_open(PvgState *s)
 {
     return s && pvg_atomic_read(&s->host_open);
@@ -286,7 +325,15 @@ static void pvg_log_sink(PvgState *s, const char *text)
 void pvg_log_direct(PvgState *s, const char *text)
 {
     if (text) {
-        pvg_log_sink(s, text);
+        __atomic_add_fetch(&pvg_log_context.messages, 1, __ATOMIC_RELAXED);
+        if (pvg_log_context.enqueue) {
+            char line[1024];
+            size_t len;
+            snprintf(line, sizeof(line), "%s", text);
+            len = strlen(line);
+            while (len && line[len - 1] == '\n') line[--len] = '\0';
+            pvg_log_queue(s, pvg_log_level(line), line);
+        } else pvg_log_sink(s, text);
     }
 }
 
@@ -335,6 +382,7 @@ static void *pvg_log_thread(void *opaque)
 
 static void pvg_log_init(PvgState *s)
 {
+    if (pvg_log_context.enqueue) return;
     pthread_mutex_init(&s->log_lock, NULL);
     pthread_cond_init(&s->log_cond, NULL);
     s->log_started = pthread_create(&s->log_thread, NULL, pvg_log_thread, s) == 0;
@@ -412,7 +460,22 @@ void pvg_log(PvgState *s, const char *fmt, ...)
     va_list args;
     char *text;
 
+    __atomic_add_fetch(&pvg_log_context.messages, 1, __ATOMIC_RELAXED);
     va_start(args, fmt);
+    if (pvg_log_context.enqueue) {
+        char line[1024];
+        int n = vsnprintf(line, sizeof(line), fmt, args);
+        size_t len;
+        va_end(args);
+        if (n < 0) {
+            pvg_log_queue(s, pvg_log_level(fmt), NULL);
+            return;
+        }
+        len = strlen(line);
+        while (len && line[len - 1] == '\n') line[--len] = '\0';
+        pvg_log_queue(s, pvg_log_level(line), line);
+        return;
+    }
     if (vasprintf(&text, fmt, args) < 0) {
         text = NULL;                     /* item 8 sweep: no line rather than a fatal allocator (counted below) */
     }
@@ -445,6 +508,7 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
     if (!fmt) {
         return;
     }
+    __atomic_add_fetch(&pvg_log_context.messages, 1, __ATOMIC_RELAXED);
     if (file) {
         const char *slash = strrchr(file, '/');
         if (slash && slash[1]) {
@@ -458,7 +522,8 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
         s->qmu_error_count++;
     }
     if (!body) {
-        pvg_enqueue_log_owned(s, NULL);
+        if (pvg_log_context.enqueue) pvg_log_queue(s, level == QMU_LOG_ERROR ? 0 : 2, NULL);
+        else pvg_enqueue_log_owned(s, NULL);
         return;
     }
     /* Health + identity taps for the reload gate: record the per-instance build
@@ -473,6 +538,17 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
         if (strstr(body, "gpuRestart") || strstr(body, "GPU_HANG") || strstr(body, "gpu_hang")) {
             s->qmu_gpu_restart_count++;
         }
+    }
+    if (pvg_log_context.enqueue) {
+        char queued[1024];
+        int n = snprintf(queued, sizeof(queued), "[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s",
+                         qmu_log_level_name(level), qmu_log_category_name(category),
+                         base ? base : "?", line, func ? func : "?", body);
+        size_t len = strlen(queued);
+        while (len && queued[len - 1] == '\n') queued[--len] = '\0';
+        pvg_log_queue(s, level == QMU_LOG_ERROR ? 0 : pvg_log_level(queued), n < 0 ? NULL : queued);
+        free(body);
+        return;
     }
     if (PVG_TEST_FAULT("qmu_log_full_alloc") ||
         asprintf(&full, "[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s\n", qmu_log_level_name(level),
@@ -2683,7 +2759,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
     }
     copy = strdup(args);                 /* item 8: checked (probe and create from a record parse these args) */
     if (!copy) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] no memory for the plugin args\n");
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] no memory for the plugin args\n");
         return -ENOMEM;
     }
     for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
@@ -2691,7 +2767,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
         bool ok;
 
         if (!val) {
-            fprintf(stderr, "[uniq-vgpu-ml] [ERROR] arg '%s' has no value\n", tok);
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] arg '%s' has no value\n", tok);
             r = -EINVAL;
             break;
         }
@@ -2728,7 +2804,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
                  (s->guest_page_shift == 12 || s->guest_page_shift == 14);
 #ifndef QMU_EXTENDED_CONFIG_HAS_GUEST_PAGE_SHIFT
             if (ok && s->guest_page_shift != 12) {
-                fprintf(stderr, "[uniq-vgpu-ml] [ERROR] guest-page-shift=%u needs a QMetal header with "
+                pvg_log(s, "[uniq-vgpu-ml] [ERROR] guest-page-shift=%u needs a QMetal header with "
                         "qmu_extended_config::guest_page_shift (ARM64-PVG-PFN-01)\n", s->guest_page_shift);
                 ok = false;
             }
@@ -2743,6 +2819,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
         } else if (!strcmp(tok, "log")) {
             ok = !strcmp(val, "stderr") || !strcmp(val, "host");
             s->log_to_host = !strcmp(val, "host");
+            __atomic_store_n(&pvg_log_context.sink, s->log_to_host ? UVG_LOG_HOST : UVG_LOG_STDERR, __ATOMIC_RELAXED);
         } else if (!strcmp(tok, "exit-on-disconnect")) {
             ok = pvg_parse_bool(val, &s->exit_on_disconnect);
         } else if (!strcmp(tok, "display-modes")) {
@@ -2750,18 +2827,18 @@ static int pvg_parse_args(PvgState *s, const char *args)
             s->display_modes_follow = !strcmp(val, "follow");
         } else if (!strcmp(tok, "display-ppi")) {
             if (!pvg_display_ppi_parse(val, &s->display_ppi)) {
-                fprintf(stderr, "[uniq-vgpu-ml] [ERROR] display-ppi='%s': pixels per inch must be a whole "
+                pvg_log(s, "[uniq-vgpu-ml] [ERROR] display-ppi='%s': pixels per inch must be a whole "
                         "number of at least 1 (as VZMacGraphicsDisplayConfiguration requires)\n", val);
                 r = -EINVAL;
                 break;
             }
         } else {
-            fprintf(stderr, "[uniq-vgpu-ml] [ERROR] unknown arg '%s'\n", tok);
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] unknown arg '%s'\n", tok);
             r = -EINVAL;
             break;
         }
         if (!ok) {
-            fprintf(stderr, "[uniq-vgpu-ml] [ERROR] bad value '%s' for arg '%s'\n", val, tok);
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] bad value '%s' for arg '%s'\n", val, tok);
             r = -EINVAL;
             break;
         }
@@ -2769,7 +2846,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
     g_free(copy);
     if (!r && (!s->display_width || !s->display_height || s->display_width > 0xffff ||
                s->display_height > 0xffff || !s->vram_size_mb)) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] bad mode %ux%u or VRAM %u MiB\n",
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] bad mode %ux%u or VRAM %u MiB\n",
                 s->display_width, s->display_height, s->vram_size_mb);
         r = -EINVAL;
     }
@@ -2780,7 +2857,7 @@ static int pvg_parse_args(PvgState *s, const char *args)
 
         if (pvg_display_configured_install(s->display_width, s->display_height, s->display_ppi, modes,
                                            &count, &settings) != 1) {
-            fprintf(stderr, "[uniq-vgpu-ml] [ERROR] display-ppi=%u: %ux%u has a physical size above the "
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] display-ppi=%u: %ux%u has a physical size above the "
                     "display page's %u mm\n", s->display_ppi, s->display_width, s->display_height,
                     PVG_DISPLAY_PAGE_MM_MAX);
             r = -EINVAL;
@@ -3240,6 +3317,8 @@ static PvgState *pvg_state_new(const uvg_shim_services *svc, const char *alloc_p
         snprintf(why, whylen, "no memory for the device state");
         return NULL;
     }
+    s->svc = svc;
+    s->host_ops = svc->host_ops;
     s->qmu_image_fd = -1;
     s->qmu_prev_image_fd = -1;
     s->vram_size_mb = UNIQ_VGPU_ML_DEFAULT_VRAM_MB;
@@ -3255,7 +3334,7 @@ static PvgState *pvg_state_new(const uvg_shim_services *svc, const char *alloc_p
     s->fw_vendor_id = s->fw_device_id = UINT32_MAX;   /* "not given" */
     r = pvg_parse_args(s, args);
     if (!r && s->fw_identity && (s->fw_vendor_id == UINT32_MAX || s->fw_device_id == UINT32_MAX)) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] fw-vendor-id and fw-device-id go together\n");
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] fw-vendor-id and fw-device-id go together\n");
         r = -EINVAL;
     }
     if (r) {
@@ -3270,8 +3349,6 @@ static PvgState *pvg_state_new(const uvg_shim_services *svc, const char *alloc_p
         g_free(s);
         return NULL;
     }
-    s->svc = svc;
-    s->host_ops = svc->host_ops;
     s->vfu = svc->vfu;
     s->vram_size = (uint64_t)s->vram_size_mb << 20;
     pvg_diag_mmio_roundtrip = getenv("QMU_DIAG_MMIO_ROUNDTRIP") != NULL;
@@ -3315,7 +3392,7 @@ static int pvg_core_boot(const uvg_shim_services *svc, void **priv, char *why, s
 
     s = pvg_state_new(svc, "boot_state_alloc", why, whylen);
     if (!s) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] %s\n", why);
+        pvg_log(NULL, "[uniq-vgpu-ml] [ERROR] %s\n", why);
         return -EINVAL;
     }
     g = s;
@@ -5084,13 +5161,15 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d device=%s path=%s banner='%s' last_reload_error='%s'",
+               " state_handover=%d handover_flush=%d device=%s legacy_log_messages=%" PRIu64
+               " path=%s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
                (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
                (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               s->producers_stuck ? "down" : "up", s->qmu_path ? s->qmu_path : "?", s->backend_banner,
+               s->producers_stuck ? "down" : "up", __atomic_load_n(&pvg_log_context.messages, __ATOMIC_RELAXED),
+               s->qmu_path ? s->qmu_path : "?", s->backend_banner,
                s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
@@ -5243,6 +5322,12 @@ static int pvg_core_probe(const uvg_shim_services *svc, const char *opts, const 
     bool handover = false;
     PvgState *t;
     int r;
+
+    if (!svc || svc->size < UVG_SHIM_SERVICES_V1_SIZE || svc->abi_major != UVG_SHIM_ABI_MAJOR) {
+        g_snprintf(why, whylen, "shim services ABI not supported");
+        return -EPROTO;
+    }
+    pvg_log_bind(svc);
 
     for (size_t i = 0; i < ntags; i++) {
         if ((tags[i] & UVG_TAG_MUST_UNDERSTAND) && !pvg_core_knows(tags[i])) {
@@ -6463,11 +6548,12 @@ fail:
 
 static int pvg_core_create(const uvg_shim_services *svc, const uvg_record *rec, void **priv, char *why, size_t whylen)
 {
-    if (!svc || svc->size < sizeof(uvg_shim_services) || svc->abi_major != UVG_SHIM_ABI_MAJOR) {
+    if (!svc || svc->size < UVG_SHIM_SERVICES_V1_SIZE || svc->abi_major != UVG_SHIM_ABI_MAJOR) {
         g_snprintf(why, whylen, "shim services ABI %u (size %u) not supported", svc ? svc->abi_major : 0,
                    svc ? svc->size : 0);
         return -EPROTO;
     }
+    pvg_log_bind(svc);
     return rec ? pvg_core_create_from(svc, rec, priv, why, whylen) : pvg_core_boot(svc, priv, why, whylen);
 }
 
@@ -6572,7 +6658,7 @@ static int pvg_core_control(void *priv, const char *line, uint32_t flags, const 
 static const uvg_core_ops pvg_core_ops = {
     .size = sizeof(uvg_core_ops),
     .abi_major = UVG_CORE_ABI_MAJOR,
-    .abi_minor = UVG_CORE_ABI_MINOR,
+    .abi_minor = UVG_CORE_ABI_MINOR_LOG_QUEUE,
     .name = "uniq-vgpu-core",
     .build_id = PVG_CORE_BUILD_ID,
     .envelope = PVG_ENVELOPE_VERSION,
