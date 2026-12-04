@@ -423,7 +423,7 @@ void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n)
 {
     if (!buf || !n) return;
     if (!v) { buf[0] = 0; return; }
-    snprintf(buf, n, "frame sizes %ux%u..%ux%u (device max %ux%u), drain %s, decode order %s", v->min_w, v->min_h,
+    snprintf(buf, n, "frame sizes %ux%u..%ux%u (device max %ux%u), drain %s, delay controls %s", v->min_w, v->min_h,
              v->max_w, v->max_h, v->dev_max_w, v->dev_max_h, v->can_drain ? "yes" : "no", v->dec_order ? "yes" : "no");
 }
 
@@ -506,7 +506,7 @@ static int open_fd(vtpv_v4l2_dec *d)
     if (xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es)) goto fail;
     es.type = V4L2_EVENT_EOS;
     (void)xioctl(d->fd, VIDIOC_SUBSCRIBE_EVENT, &es);
-    /* V4L2-ADMIT-02: before this instance streams; a reordering session needs it (never display order) */
+    /* V4L2-ADMIT-02 candidate: verify the pair before streaming; the driver's ordering and lifetime contract is open. */
     d->dec_order = 0;
     if (d->v->dec_order) {
         int state = set_decode_order(d->fd);

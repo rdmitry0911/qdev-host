@@ -101,7 +101,7 @@ stateful mem2mem decoder (`vtpv_v4l2.c`), e.g. the Qualcomm iris VPU of the arm6
 only, and it is never a fallback: an unusable node leaves the device without codecs, and `force_h264=1` is ignored
 with it. A non-empty `v4l2_dev=` is accepted with `backend=v4l2` only.
 
-**Served domain and terminal outcomes (B1 r2, the QMAC ruling 20261204T144715Z).** `vtpv_v4l2.h` is the contract:
+**Served domain and terminal outcomes (B1 r2, pending the subsequent QMAC changes-requested review).** `vtpv_v4l2.h` is the contract:
 the device's enumerated H.264 frame-size range capped at 4096 (a device without a range is refused); the CAPTURE
 compose rectangle at its origin and the plane `data_offset`, with the payload checked per picture; the old sequence
 drained to its LAST buffer on a resolution change; a picture the decoder holds is drained
@@ -109,21 +109,25 @@ drained to its LAST buffer on a resolution change; a picture the decoder holds i
 reopens the instance, which first receives every held parameter set (avcC and later in-band, latest per id), and
 recovery waits for an IDR; carried non-picture units are bounded at 64 KiB.
 
-**Admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
+**Baseline admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
 `evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md`). So only streams whose every SPS has
 `pic_order_cnt_type == 2` are admitted (output order = decoding order, H.264 8.2.1.3), in 4:2:0, 8-bit, progressive.
 
-**Decode-order output (V4L2-ADMIT-02, B1b).** A decoder that accepts `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE=1`
-with `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY=0` (each frame returned at once, out of display order) before streaming
-also gets reordering streams (B-frames, `pic_order_cnt_type` 0/1). The controls are probed at device open (up-line
-"decode order yes|no") and set on every session instance and every reopened one before OUTPUT STREAMON; a reordering
-session is never decoded in display order (its units fail instead). The iris module of the arm64 laptop has them since
-srcversion `DC927330716BE35E391ABBF` (the osx-over-proxmox build with the apple-virgl decode-order patch); the shipped
-module does not, and there everything stays as above. `test-v4l2-payload DEV DIR:reorder` checks such a stream (decode
-order, no drain); `gva-payload DIR annexb FILE.h264` turns an existing Annex-B stream into a payload with the oracle.
-Any other stream is refused at open with `VTPV_ERR_UNSUPPORTED`, and the guest decodes it itself. An in-band SPS that
-the admission refuses fails its unit.
+**Decode-order candidate (V4L2-ADMIT-02, B1b): HOLD, not deployable.** The current candidate writes
+`V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE=1` and `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY=0` and reads both values
+back before allowing type-0 SPSs. Type 1 remains held. A partial instance setup must be verified disabled or the
+instance is refused. The probe does not write unreadable controls and verifies withdrawal before close. The up-line
+reports only whether the pair was read back; it does not prove decode-order output.
+
+Generic V4L2 low-delay controls do not establish one decode-order picture per submitted unit or the lifetime of a
+CAPTURE buffer still used as a decoder reference. The candidate therefore requires a separately reviewed driver and
+buffer-ownership contract before deployment. An earlier laptop receipt reports 60/60 and 30/30 exact pictures on the
+owner-installed iris module with srcversion `DC927330716BE35E391ABBF`; it did not record hashes of the executed
+binaries or establish the general reference-buffer lifetime. The shipped module has not been run with B1b, and this
+audit revision has not been run live. `test-v4l2-payload DEV DIR:reorder` and `gva-payload ... annexb ...` remain available for an admitted future
+verification; the boundary double is not real-driver evidence. An in-band SPS that admission refuses fails its unit;
+its later parameter-state recovery is owned by the B1 R2 parent repair.
 
 Built wherever `<linux/videodev2.h>` exists; `VT_V4L2=0` leaves it out. Tests:
 

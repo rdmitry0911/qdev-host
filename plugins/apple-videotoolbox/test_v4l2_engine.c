@@ -400,7 +400,7 @@ static void t_order(void)
     v4d_install(&c);
     int rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
     vtpv_v4l2_describe(v, d, sizeof d);
-    check(rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && strstr(d, "decode order no"),
+    check(rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && strstr(d, "delay controls no"),
           "V4L2-ADMIT-02 (no display-delay controls): the probe reports %s", d);
     vtpv_v4l2_close(v); v = NULL;
     run_be(&c, &s0, 300, 50, &r);
@@ -421,7 +421,7 @@ static void t_order(void)
     v4d_install(&c);
     rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
     vtpv_v4l2_describe(v, d, sizeof d);
-    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) == 1 && strstr(d, "decode order yes") &&
+    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) == 1 && strstr(d, "delay controls yes") &&
           !ds->out_streamons && ds->ctrl_withdraws && ds->ctrl_reads,
           "V4L2-ADMIT-02 (controls accepted): the probe reports %s and confirms withdrawal before close", d);
     vtpv_v4l2_close(v); v = NULL;
@@ -472,7 +472,7 @@ static void t_order(void)
         int dor = vtpv_v4l2_decode_order(v);
         vtpv_v4l2_close(v); v = NULL;
         run_be(&c, &s0, 300, 50, &r);
-        check(rc == VTPV_OK && !dor && strstr(d, "decode order no") && r.open_rc == VTPV_ERR_UNSUPPORTED,
+        check(rc == VTPV_OK && !dor && strstr(d, "delay controls no") && r.open_rc == VTPV_ERR_UNSUPPORTED,
               "V4L2-ADMIT-02: %s -> decode order no, a POC type 0 stream refused at open (rc %d)",
               m == 2 ? "ENABLE accepted, DELAY refused" : m == 3 ? "DELAY=0 adjusted to 1" :
               m == 4 ? "ENABLE=1 adjusted to 0" : "DELAY write clears ENABLE", r.open_rc);

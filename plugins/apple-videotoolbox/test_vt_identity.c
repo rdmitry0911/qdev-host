@@ -346,7 +346,7 @@ int main(int argc, char **argv)
             check(run_case(ops, dir, args, cfg, &s) < 0 && live() == 0 && v4d_get_stats()->opens == v4d_get_stats()->closes,
                   "backend=v4l2,threads=2 (double; the decoder probe succeeds first): setup refused and the backend owner "
                   "closed (handles %d)", live());
-            /* V4L2-ADMIT-02 (B1b): a decoder with decode-order output says so in the up-line; without, the r2 text */
+            /* The up-line reports verified controls and the remaining semantic hold; the double is not driver evidence. */
             {
                 v4d_cfg oc;
                 memset(&oc, 0, sizeof oc);
@@ -355,16 +355,16 @@ int main(int argc, char **argv)
                 snprintf(args, sizeof(args), "%s,backend=v4l2", vbase);
                 if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2 (double, decode order): setup (rc %d)", s.rc);
                 else {
-                    check(strstr(g_log, "reordering streams on decode-order output") != NULL &&
-                          strstr(g_log, "drain yes, decode order yes") != NULL,
-                          "backend=v4l2 (double with the display-delay controls): the up-line names decode-order output");
+                    check(strstr(g_log, "reordering admitted; output semantics unqualified") != NULL &&
+                          strstr(g_log, "drain yes, delay controls yes") != NULL,
+                          "backend=v4l2 (double with the display-delay controls): the up-line reports the qualification hold");
                     end_case(&s);
                 }
                 v4d_reset(NULL);
                 if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2 (double, no decode order): setup (rc %d)", s.rc);
                 else {
                     check(strstr(g_log, "non-reordering streams only (pic_order_cnt_type 2)") != NULL &&
-                          strstr(g_log, "decode order no") != NULL,
+                          strstr(g_log, "delay controls no") != NULL,
                           "backend=v4l2 (double without the controls): non-reordering streams only");
                     end_case(&s);
                 }

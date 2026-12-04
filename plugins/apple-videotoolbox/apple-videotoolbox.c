@@ -1226,8 +1226,8 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
             /* VT-V4L2-SELECT-01 (L22 B1, apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md): backend=v4l2 is a
              * V4L2 stateful hardware decoder (v4l2_dev=, default /dev/video0; an empty value is the default, as the
              * JSON field says), chosen only explicitly; it never falls back to another backend or to software (nor to
-             * the force_h264 selection stub), and admits non-reordering H.264, plus reordering H.264 where the decoder
-             * has decode-order output (V4L2-ADMIT-01/02, vtpv_v4l2.h). A non-empty
+             * the force_h264 selection stub). Candidate reordering admission remains unqualified (V4L2-ADMIT-01/02,
+             * vtpv_v4l2.h). A non-empty
              * v4l2_dev= belongs to backend=v4l2 only and is validated whole (VT-SW-ARGS-01). */
             char vdev[96] = "";
             int vr = vt_arg(args, "v4l2_dev", vdev, sizeof vdev);
@@ -1249,7 +1249,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
                     vtpv_v4l2_describe(d->v4l2, desc, sizeof desc);
                     d->be = vtpv_v4l2_backend();
                     vt_log(d, 2, "V4L2 stateful decoder %s (backend=v4l2): H.264 only, %s; %s", vdev,
-                           vtpv_v4l2_decode_order(d->v4l2) ? "reordering streams on decode-order output"
+                           vtpv_v4l2_decode_order(d->v4l2) ? "reordering admitted; output semantics unqualified"
                                                            : "non-reordering streams only (pic_order_cnt_type 2)", desc);
                 }
 #else
