@@ -23,6 +23,14 @@
  *                  without drain support the unit fails within the bound.
  *  VT-V4L2-CARRY-01 carried non-picture units bounded at 64 KiB (TOO_LARGE, then decoding continues); a parameter set
  *                  over 1 KiB fails its unit.
+ *  (B1 r5, the double's drain / resolution-change state from the iris driver source, test_v4l2_double.h)
+ *  VT-V4L2-SRC-01  CAPTURE generations: classification before ownership, no picture of a retired pool published, no
+ *                  buffer handed to the driver while the change's LAST is pending; QUALIFICATION HOLD: a drain the
+ *                  firmware drops ends at the bound with one clean reset.
+ *  VT-V4L2-ERR-01  an ERROR CAPTURE buffer fails its unit at once (no drain, no reset).
+ *  VT-V4L2-RESYNC-01 / IDR-01 / V4L2-ADMIT-03  only a refused parameter set starts a resync; an admitted SPS in an
+ *                  inter unit ends it; parameter sets of an inter unit waiting for an IDR are committed; a parameter
+ *                  set after a slice is refused. CARRY-01: a refused picture unit empties the carry.
  *  VT-V4L2-ENGINE-01 two sessions interleaved through the engine (sync and worker): one Demt per dfrm, decode order,
  *                  every landed picture exact (double) / md5 == oracle (live); distinct surfaces.
  *  VT-V4L2-ENGINE-02 terminal outcomes through the engine: a fatal unit and the units up to the next IDR get an error
@@ -372,17 +380,18 @@ static void t_defer(void)
     memset(&c, 0, sizeof c); c.defer = 1; c.out_lag = 4;
     run_be(&c, &s, 300, 5, &r);
     check(count_exact(&r, 0, 10) == 10 && r.st.drains == 10 && d->drains_completed == 10 && d->starts == 10 &&
-          !d->start_ebusy && !d->stop_ebusy && !r.st.reopens,
+          !d->start_ebusy && !d->start_early && !d->stop_ebusy && !r.st.reopens,
           "VT-V4L2-DEFER-01: OUTPUT buffers completing after the drain's LAST: %d/10 exact, START only once both queues "
-          "were drained (completed %d, START EBUSY %d, reopens %u)", count_exact(&r, 0, 10), d->drains_completed,
-          d->start_ebusy, r.st.reopens);
+          "were drained (completed %d, START EBUSY %d, early %d, reopens %u)", count_exact(&r, 0, 10), d->drains_completed,
+          d->start_ebusy, d->start_early, r.st.reopens);
     tstream s3;
     ts_simple(&s3, 640, 360, 3, 0);
     c.out_lag = 1000000;                                    /* the OUTPUT side never completes within the bound */
     run_be(&c, &s3, 60, 5, &r);
     check(r.rc[0] == VTPV_ERR_BACKEND && r.ms[0] < 2 * 60 + 40 && r.st.timeouts >= 1 && r.st.reopens >= 1 &&
-          !d->start_ebusy, "VT-V4L2-DEFER-01: a drain whose OUTPUT side does not complete: the unit fails at the bound "
-          "(%.0f ms), the instance is reset, START never sent early (EBUSY %d)", r.ms[0], d->start_ebusy);
+          !d->start_ebusy && !d->start_early, "VT-V4L2-DEFER-01: a drain whose OUTPUT side does not complete: the unit "
+          "fails at the bound (%.0f ms), the instance is reset, START never sent early (EBUSY %d, early %d)", r.ms[0],
+          d->start_ebusy, d->start_early);
     ts_free(&s3);
     memset(&c, 0, sizeof c); c.defer = 1;
     c.no_drain = 1;
@@ -393,62 +402,174 @@ static void t_defer(void)
     ts_free(&s);
 }
 
+/* the stream of the resolution-change tests: 5 units 640x360, unit 5 = in-band SPS 1280x720 + IDR, 4 P units */
+static void drc_stream(tstream *s)
+{
+    uint8_t sps[64], pps[64], sl[96];
+    ts_simple(s, 640, 360, 5, 0);
+    s->cw = 1280; s->ch = 720;
+    const uint8_t *p[3] = { sps, pps, sl };
+    size_t l[3] = { mk_sps(sps, 1280, 720, 2), mk_pps(pps, 0xA1, 0), mk_slice(sl, 1, 99, sizeof sl) };
+    ts_add(s, p, l, 3);
+    for (int i = 0; i < 4; i++) ts_slice(s, 0);
+}
+
+/* CAPTURE ownership across a CAPTURE reallocation, in every run: no QBUF of a buffer the driver owns (a stale index
+ * of the retired pool lands on a queued buffer of the new one) and no buffer handed to the driver while the change's
+ * LAST is pending - neither the dequeued old LAST requeued nor the new pool queued before STREAMON (iris returns it
+ * at once as another LAST, iris_vb2.c:321-336, vb2 hands pre-STREAMON buffers over before start_streaming). Only a
+ * drain whose LAST came with the change's (combined) is completed by such a LAST: `immediate` of them expected. */
+static int cap_owner_ok(const v4d_stats *d, int immediate) { return !d->cap_qbuf_owned && d->immediate_lasts == immediate; }
+
 /* VT-V4L2-DEFER-01 x VT-V4L2-SRC-01: a resolution change reached DURING a drain, in every independent order of the
- * three queues the client observes - the SOURCE_CHANGE event before or after the old sequence's LAST buffer, the
- * picture with the change or only at the drain, the OUTPUT buffers before or after the LASTs - with and without a
- * drain in progress, and both outcomes of the CAPTURE STREAMOFF the change needs: the drain continues past the change
- * (dev-decoder.rst "Drain" step 2; iris keeps IRIS_INST_SUB_DRAIN) or it ends there ("Drain": STREAMOFF on either
- * queue aborts it). "Dynamic Resolution Change" steps 1-2: the event is queued before the LAST. (r5) After the change
- * the client STOPs again: EBUSY = the drain continues, accepted = a new drain of the same input; one drain LAST
- * follows either way. */
+ * queues the client observes - the SOURCE_CHANGE event before or after the old sequence's LAST buffer, the picture
+ * with the change or only at the drain, the OUTPUT buffers before or after the LASTs, a picture riding on a LAST -
+ * on the iris drain model (test_v4l2_double.h: STOP EBUSY while DRAIN is set, even after the drain's LAST; START only
+ * after a LAST), for the firmware outcomes of the CAPTURE STREAMOFF the change needs that complete: the drain
+ * continues to its own LAST, ends with the change's LAST (one buffer, both firmware flags), or (a generic driver) is
+ * aborted. (B1 r5) Every LAST is classified before its buffer is held or requeued; the new pool is queued after
+ * CAPTURE STREAMON (so no buffer reaches iris while the change's LAST is pending); after the change the client STOPs
+ * again: accepted = a new drain; EBUSY = a drain in progress, whose LAST follows - from the firmware, or, if it ended
+ * with the change's LAST, as the first buffer queued after STREAMON (iris_common.c:163 + iris_vb2.c:321-336). After
+ * START one sweep collects a picture already done. A combined end of a drain that still holds this unit's picture
+ * (defer) cannot return it: that unit fails without a reset (qualification hold). */
 static void t_drc_drain(void)
 {
     v4d_cfg c; rres r; tstream s;
-    uint8_t sps[64], pps[64], sl[96];
-    ts_simple(&s, 640, 360, 5, 0);
-    s.cw = 1280; s.ch = 720;
-    const uint8_t *p[3] = { sps, pps, sl };
-    size_t l[3] = { mk_sps(sps, 1280, 720, 2), mk_pps(pps, 0xA1, 0), mk_slice(sl, 1, 99, sizeof sl) };
-    ts_add(&s, p, l, 3);
-    for (int i = 0; i < 4; i++) ts_slice(&s, 0);
+    drc_stream(&s);
     const v4d_stats *d = v4d_get_stats();
     int all = 1, n = 0;
-    for (int mode = 0; mode < 3; mode++)                    /* 0 no drain held, 1 drain continues, 2 drain aborted */
+    static const char *const mname[4] = { "no-hold", "drain-continues", "generic-abort", "combined-LAST" };
+    for (int mode = 0; mode < 4; mode++)
         for (int defer = 0; defer < 2; defer++)
             for (int evl = 0; evl < 2; evl++)
-                for (int lag = 0; lag < 2; lag++) {
-                    int hold = mode > 0, abort = mode == 2;
-                    memset(&c, 0, sizeof c);
-                    c.hold_until_stop = hold; c.drc_aborts_drain = abort;
-                    c.defer = defer; c.ev_at_last = evl; c.out_lag = lag ? 4 : 0;
-                    run_be(&c, &s, 300, 5, &r);
-                    int ok = count_exact(&r, 0, 10) == 10 && r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts &&
-                             !d->start_ebusy && !d->src_streamoff_before_last && d->starts == d->drains_completed &&
-                             d->stops == (int)(r.st.drains + r.st.drain_restops) &&
-                             d->drains_completed == d->stops - d->drains_aborted;
-                    if (mode == 0)                          /* without hold a slow unit may drain too (timing) */
-                        ok &= !d->stop_ebusy && !d->drains_aborted && !r.st.drain_restops && !r.st.drain_continued;
-                    else if (mode == 1)
-                        ok &= d->drc_in_drain == 1 && r.st.drains == 10 && d->stop_ebusy == 1 && !d->drains_aborted &&
-                              r.st.drain_continued == 1 && !r.st.drain_restops;
-                    else
-                        ok &= d->drc_in_drain == 1 && r.st.drains == 10 && !d->stop_ebusy && d->drains_aborted == 1 &&
-                              r.st.drain_restops == 1 && !r.st.drain_continued && d->drains_completed == 10;
-                    if (!ok)
-                        printf("    drc-in-drain case %s defer %d event-at-LAST %d out_lag %d: exact %d/10, reallocations %u, "
-                               "reopens %u, timeouts %u, drains %u (re-STOP accepted %u / EBUSY %u; STOP %d START %d completed "
-                               "%d aborted %d, DRC in drain %d), EBUSY START %d STOP %d\n",
-                               mode == 0 ? "no-hold" : mode == 1 ? "drain-continues" : "drain-aborted", defer, evl, c.out_lag,
-                               count_exact(&r, 0, 10), r.st.src_changes, r.st.reopens, r.st.timeouts, r.st.drains,
-                               r.st.drain_restops, r.st.drain_continued, d->stops, d->starts, d->drains_completed,
-                               d->drains_aborted, d->drc_in_drain, d->start_ebusy, d->stop_ebusy);
-                    all &= ok; n++;
-                }
-    check(all && n == 24, "VT-V4L2-DEFER-01 x SRC-01: a 640x360 -> 1280x720 change at unit 5 without a drain, during a "
-          "drain that continues past it, and during a drain its CAPTURE STREAMOFF ends; event before / after the old "
-          "LAST, picture with the change / only at the drain, OUTPUT before / after the LASTs: %d/24 orders give 10/10 "
-          "exact pictures in order, one reallocation, every drain completed by its own LAST (the second STOP: EBUSY / a "
-          "new drain), no START EBUSY, no timeout, no reopen", all ? n : 0);
+                for (int lag = 0; lag < 2; lag++)
+                    for (int lp = 0; lp < 2; lp++) {
+                        memset(&c, 0, sizeof c);
+                        c.hold_until_stop = mode > 0; c.drc_aborts_drain = mode == 2; c.combined_last = mode == 3;
+                        c.defer = defer; c.ev_at_last = evl; c.out_lag = lag ? 4 : 0; c.last_payload = lp;
+                        run_be(&c, &s, 300, 5, &r);
+                        int lost = mode == 3 && defer;       /* the combined drain ended before the deferred picture */
+                        int ok = count_exact(&r, 0, 10) == 10 - lost && (!lost || r.rc[5] == VTPV_ERR_BACKEND) &&
+                                 r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts &&
+                                 !d->src_streamoff_before_last && cap_owner_ok(d, mode == 3) && !d->start_early &&
+                                 !d->drain_cleared_by_streamon && !d->start_ebusy &&
+                                 d->stops == (int)(r.st.drains + r.st.drain_restops) &&
+                                 d->stops == d->starts + d->drains_aborted && !r.st.old_seq_pictures && !r.st.pic_errors;
+                        if (mode == 0)
+                            ok &= !d->stop_ebusy && !d->drains_aborted && !r.st.drain_restops && !r.st.drain_busy;
+                        else if (mode == 1 || mode == 3)
+                            ok &= d->drc_in_drain == 1 && r.st.drains == 10 && d->stop_ebusy == 1 && !d->drains_aborted &&
+                                  r.st.drain_busy == 1 && r.st.drain_continued == 1 && !r.st.drain_restops &&
+                                  d->drains_combined == (mode == 3);
+                        else
+                            ok &= d->drc_in_drain == 1 && r.st.drains == 10 && !d->stop_ebusy && d->drains_aborted == 1 &&
+                                  r.st.drain_restops == 1 && !r.st.drain_busy;
+                        if (!ok)
+                            printf("    drc-in-drain case %s defer %d event-at-LAST %d out_lag %d LAST-payload %d: exact %d/10 "
+                                   "(rc[5] %d), reallocations %u, reopens %u, timeouts %u, drains %u (re-STOP accepted %u / "
+                                   "EBUSY %u -> its LAST %u; STOP %d START %d aborted %d combined %d, DRC in drain %d), EBUSY "
+                                   "START %d STOP %d, START early %d, cleared by STREAMON %d, stale QBUF %d, immediate LAST "
+                                   "%d, old-sequence pictures %u, picture errors %u\n",
+                                   mname[mode], defer, evl, c.out_lag, lp, count_exact(&r, 0, 10), r.rc[5], r.st.src_changes,
+                                   r.st.reopens, r.st.timeouts, r.st.drains, r.st.drain_restops, r.st.drain_busy,
+                                   r.st.drain_continued, d->stops, d->starts, d->drains_aborted,
+                                   d->drains_combined, d->drc_in_drain, d->start_ebusy, d->stop_ebusy, d->start_early,
+                                   d->drain_cleared_by_streamon, d->cap_qbuf_owned, d->immediate_lasts,
+                                   r.st.old_seq_pictures, r.st.pic_errors);
+                        all &= ok; n++;
+                    }
+    check(all && n == 64, "VT-V4L2-DEFER-01 x SRC-01 (iris drain model): a 640x360 -> 1280x720 change at unit 5 without "
+          "a drain, during a drain that continues past it, one that ends with the change's LAST, one a generic driver "
+          "aborts; event before / after the old LAST, picture with the change / at the drain, OUTPUT before / after the "
+          "LASTs, pictures on / off the LAST buffers: %d/64 orders give 10/10 exact pictures in order (combined end + "
+          "deferred picture: unit 5 fails, 9/10, no reset), one reallocation, every STOP resolved by its START (or the "
+          "abort), no START early or EBUSY, no stale CAPTURE QBUF, no buffer handed over while the change's LAST is "
+          "pending, no timeout, no reopen", all ? n : 0);
+    ts_free(&s);
+}
+
+/* VT-V4L2-SRC-01 (B1 r5): CAPTURE generations. A picture carrying this unit's timestamp in the generation a
+ * resolution change retires - on the change's LAST (iris keeps a payload on the PSC LAST, iris_hfi_gen2_response.c:
+ * 363-396) or before it - would be a device deviation: the admitted unit carries every parameter set before its first
+ * slice (V4L2-ADMIT-03), so its picture follows the change point. It is refused (the unit fails, nothing of the old
+ * pool is held or requeued, nothing reads a retired buffer); the instance stays. A foreign picture on the change's
+ * LAST is not this unit's. Each with the event before / at the LAST, with / without a drain in progress. */
+static void t_old_seq(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    drc_stream(&s);
+    const v4d_stats *d = v4d_get_stats();
+    int all = 1, n = 0;
+    for (int lp = 2; lp <= 4; lp++)
+        for (int evl = 0; evl < 2; evl++)
+            for (int hold = 0; hold < 2; hold++) {
+                memset(&c, 0, sizeof c);
+                c.last_payload = lp; c.ev_at_last = evl; c.hold_until_stop = hold;
+                run_be(&c, &s, 300, 5, &r);
+                int ok = r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts && cap_owner_ok(d, 0) && !d->start_early &&
+                         !d->start_ebusy && r.st.drains == (hold ? 10u : 0u) && d->stops == d->starts;
+                if (lp == 4)
+                    ok &= count_exact(&r, 0, 10) == 10 && !r.st.old_seq_pictures && r.st.foreign == 1;
+                else
+                    ok &= r.rc[5] == VTPV_ERR_BACKEND && count_exact(&r, 0, 5) == 5 && count_exact(&r, 6, 10) == 4 &&
+                          r.st.old_seq_pictures == 1;
+                if (!ok)
+                    printf("    old-sequence case payload %d event-at-LAST %d hold %d: rc[5] %d, exact %d+%d, reallocations "
+                           "%u, reopens %u, timeouts %u, drains %u, old-sequence pictures %u, foreign %u, stale QBUF %d, "
+                           "immediate LAST %d, START early %d EBUSY %d, STOP %d START %d\n", lp, evl, hold, r.rc[5],
+                           count_exact(&r, 0, 5), count_exact(&r, 6, 10), r.st.src_changes, r.st.reopens, r.st.timeouts,
+                           r.st.drains, r.st.old_seq_pictures, r.st.foreign, d->cap_qbuf_owned, d->immediate_lasts,
+                           d->start_early, d->start_ebusy, d->stops, d->starts);
+                all &= ok; n++;
+            }
+    check(all && n == 12, "VT-V4L2-SRC-01: this unit's picture in the retired CAPTURE generation (on the change's LAST / "
+          "as a buffer before it) is refused - unit 5 fails, the 9 others exact, one reallocation, no reset, no read of a "
+          "retired buffer, no stale QBUF, no buffer handed over while the change's LAST is pending; a foreign picture on "
+          "the LAST is ignored: %d/12 cases",
+          all ? n : 0);
+    ts_free(&s);
+}
+
+/* VT-V4L2-ERR-01 (B1 r5): an ERROR CAPTURE buffer that is not LAST while this unit's picture is outstanding fails the
+ * unit at once - no drain, no reset. iris sends every ERROR buffer with payload 0 and timestamp 0 (iris_buffer.c:
+ * 899-904), so it cannot be matched by timestamp; with one unit in flight it can only be this unit's. A generic driver
+ * keeping the timestamp: the same. */
+static void t_pic_error(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    const v4d_stats *d = v4d_get_stats();
+    ts_simple(&s, 640, 360, 6, 0);
+    for (int keep = 0; keep < 2; keep++) {
+        memset(&c, 0, sizeof c); c.err_seq = 3; c.err_keep_ts = keep;
+        run_be(&c, &s, 300, 20, &r);
+        check(r.rc[2] == VTPV_ERR_BACKEND && count_exact(&r, 0, 2) == 2 && count_exact(&r, 3, 6) == 3 && !r.st.drains &&
+              !r.st.reopens && r.st.pic_errors == 1 && r.ms[2] < 20 && cap_owner_ok(d, 0),
+              "VT-V4L2-ERR-01: unit 2's picture returned ERROR (%s) -> rc %d in %.1f ms, no drain (%u), no reset (%u), the "
+              "other 5 exact", keep ? "timestamp kept" : "iris: payload 0, timestamp 0", r.rc[2], r.ms[2], r.st.drains,
+              r.st.reopens);
+    }
+    ts_free(&s);
+}
+
+/* QUALIFICATION HOLD VT-V4L2-SRC-01 x DEFER-01 (B1 r5): if the firmware forgets a pending drain at the CAPTURE
+ * STREAMOFF of a resolution change (not decidable from the driver source; iris then keeps DRAIN set, so STOP and START
+ * stay EBUSY and no LAST comes), the unit ends at its bound with a clean per-session reset and a guest-visible error,
+ * never a hang; decoding resumes at the next IDR. */
+static void t_drain_hold(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    const v4d_stats *d = v4d_get_stats();
+    drc_stream(&s);
+    ts_slice(&s, 1); ts_slice(&s, 0);                                       /* 10: IDR (1280x720), 11: P */
+    memset(&c, 0, sizeof c); c.hold_until_stop = 1; c.fw_drops_drain = 1;
+    run_be(&c, &s, 300, 5, &r);
+    check(count_exact(&r, 0, 5) == 5 && r.rc[5] == VTPV_ERR_BACKEND && r.ms[5] < 300 + 150 && d->drains_dropped == 1 &&
+          r.st.timeouts == 1 && r.st.reopens == 1 && r.rc[6] == VTPV_ERR_BACKEND && r.rc[9] == VTPV_ERR_BACKEND &&
+          count_exact(&r, 10, 12) == 2 && cap_owner_ok(d, 0),
+          "QUALIFICATION HOLD (firmware drops the drain across the change's CAPTURE STREAMOFF): unit 5 fails at its bound "
+          "(rc %d, %.0f ms <= 300 ms + slack), one clean reset (%u), the P units until the IDR fail, the IDR and its P "
+          "exact (%d/2)", r.rc[5], r.ms[5], r.st.reopens, count_exact(&r, 10, 12));
     ts_free(&s);
 }
 
@@ -574,6 +695,38 @@ static void t_carry(void)
           "VT-V4L2-CARRY-01: PPS 0 twice in a unit (large, then the stored PPS A): the header is sized by the last one, "
           "the unit filling exactly 1 MiB is sent (rc %d, %d/2 exact)", r.rc[2], count_exact(&r, 2, 4));
     ts_free(&s);
+    /* (B1 r5) a refused picture unit takes the carry with it (the header: "handled the same way" as an overflow - the
+     * carry is emptied): its SEI belonged to the dropped picture, the carried parameter sets are in the store and
+     * precede the next picture unit. Oversized (non-reference: the next P is sent), and waiting for an IDR. */
+    static uint8_t sei2[200];
+    size_t ls2 = mk_sei(sei2, sizeof sei2);
+    ts_init(&s, 640, 360, 2);
+    ts_slice(&s, 1);                                                        /* 0: IDR (seq 1) */
+    { const uint8_t *p[2] = { ppsb, sei2 }; size_t l[2] = { lb, ls2 }; ts_add(&s, p, l, 2); }  /* 1: PPS B + SEI */
+    mk_slice(bigsl, 0, 5, bn); bigsl[0] = 0x01;                             /* nal_ref_idc 0 */
+    { const uint8_t *p[1] = { bigsl }; size_t l[1] = { bn }; ts_add(&s, p, l, 1); }      /* 2: too large */
+    ts_slice(&s, 0);                                                        /* 3: P (seq 2) */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_DROPPED && r.rc[2] == VTPV_ERR_TOO_LARGE && count_exact(&r, 3, 4) == 1 &&
+          d->snap_len && !contains(d->snap, d->snap_len, sei2, ls2) && contains(d->snap, d->snap_len, ppsb, lb),
+          "VT-V4L2-CARRY-01: a carried SEI does not ride on the next picture after its own picture was refused as "
+          "oversized (rc %d); the carried PPS B precedes it from the store (P exact %d)", r.rc[2], count_exact(&r, 3, 4));
+    ts_free(&s);
+    ts_init(&s, 640, 360, 2);
+    ts_slice(&s, 1);                                                        /* 0: IDR (seq 1) */
+    mk_slice(bigsl, 0, 6, bn);                                              /* nal_ref_idc 2 */
+    { const uint8_t *p[1] = { bigsl }; size_t l[1] = { bn }; ts_add(&s, p, l, 1); }      /* 1: too large reference */
+    { const uint8_t *p[1] = { sei2 }; size_t l[1] = { ls2 }; ts_add(&s, p, l, 1); }      /* 2: SEI, carried */
+    ts_slice(&s, 0);                                                        /* 3: P: waits for the IDR */
+    ts_slice(&s, 1); ts_slice(&s, 0);                                       /* 4: IDR (seq 2), 5: P */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(r.rc[1] == VTPV_ERR_TOO_LARGE && r.rc[2] == VTPV_DROPPED && r.rc[3] == VTPV_ERR_BACKEND && count_exact(&r, 4, 6) == 2 &&
+          d->snap_len && !contains(d->snap, d->snap_len, sei2, ls2) && d->out_qbufs == 3,
+          "VT-V4L2-CARRY-01: a carried SEI goes with the P refused while waiting for an IDR (rc %d), not with the IDR "
+          "(IDR + P exact %d/2)", r.rc[3], count_exact(&r, 4, 6));
+    ts_free(&s);
     free(bigsl);
 }
 
@@ -612,6 +765,80 @@ static void t_resync(void)
           "is carried (%d), the P before the IDR fails (%d), the IDR and its P exact (%d/2); %d units reached the decoder",
           r.rc[9], r.rc[10], r.rc[11], r.rc[12], count_exact(&r, 13, 15), d->out_qbufs);
     ts_free(&s);
+
+    /* (B1 r5) recovery at "the next IDR (this unit or a later one)": an admitted SPS in an inter unit ends the resync -
+     * the unit itself fails (it waits for the IDR, no device work) but its parameter sets are committed, and the next
+     * IDR without an SPS decodes with them in its header */
+    uint8_t sps1[64], sl[96];
+    size_t l1 = mk_sps(sps1, 640, 360, 1);
+    ts_simple(&s, 640, 360, 1, 0);                                          /* 0: IDR (seq 1) */
+    { const uint8_t *p[1] = { sps1 }; size_t l[1] = { l1 }; ts_add(&s, p, l, 1); }  /* 1: refused SPS: resync */
+    { size_t ln = mk_slice(sl, 0, 61, sizeof sl); const uint8_t *p[2] = { sps2, sl }; size_t l[2] = { l2, ln };
+      ts_add(&s, p, l, 2); }                                                /* 2: admitted SPS + P */
+    ts_slice(&s, 1); ts_slice(&s, 0);                                       /* 3: IDR (seq 2), 4: P */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_UNSUPPORTED && r.rc[2] == VTPV_ERR_BACKEND &&
+          count_exact(&r, 3, 5) == 2 && d->out_qbufs == 3 && d->snap_len && contains(d->snap, d->snap_len, sps2, l2),
+          "VT-V4L2-RESYNC-01: an admitted SPS in an inter unit ends the resync (rc %d, no device work); the next IDR "
+          "without an SPS decodes with it in its header (%d/2 exact)", r.rc[2], count_exact(&r, 3, 5));
+    ts_free(&s);
+
+    /* (B1 r5) only a REFUSED parameter set starts a resync: a unit failing for its framing (a valid PPS, an IDR, one
+     * trailing byte) is MALFORMED, nothing of it stored or sent, and the next IDR decodes against the held sets */
+    uint8_t ppsb[64];
+    size_t lb = mk_pps(ppsb, 0xB2, 0);
+    ts_simple(&s, 640, 360, 1, 0);                                          /* 0: IDR (seq 1) */
+    { size_t li = mk_slice(idr, 1, 73, sizeof idr); const uint8_t *p[2] = { ppsb, idr }; size_t l[2] = { lb, li };
+      int k = ts_add(&s, p, l, 2);
+      s.u[k].p = realloc(s.u[k].p, s.u[k].n + 1); s.u[k].p[s.u[k].n++] = 0x99; }   /* 1: PPS B + IDR + 1 byte */
+    ts_slice(&s, 1); ts_slice(&s, 0);                                       /* 2: IDR (seq 2), 3: P */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_MALFORMED && count_exact(&r, 2, 4) == 2 && d->out_qbufs == 3 &&
+          d->snap_len && !contains(d->snap, d->snap_len, ppsb, lb),
+          "VT-V4L2-RESYNC-01: a unit malformed by its framing (rc %d) does not start a resync: the next IDR and P decode "
+          "(%d/2), the unit's PPS B never stored or sent", r.rc[1], count_exact(&r, 2, 4));
+    ts_free(&s);
+
+    /* (B1 r5) V4L2-ADMIT-03: a parameter set after a slice of the unit is refused (it would begin the next access
+     * unit, ITU-T H.264 7.4.1.2.3: the unit is not one picture, and a sequence change there would put this unit's
+     * picture before the change point) - a refused parameter set: resync until an admitted SPS */
+    uint8_t sps72[64];
+    size_t l72 = mk_sps(sps72, 1280, 720, 2);
+    ts_simple(&s, 640, 360, 1, 0);                                          /* 0: IDR (seq 1) */
+    { size_t li = mk_slice(idr, 1, 79, sizeof idr); const uint8_t *p[2] = { idr, sps72 }; size_t l[2] = { li, l72 };
+      ts_add(&s, p, l, 2); }                                                /* 1: IDR, then SPS 1280x720 */
+    ts_slice(&s, 0);                                                        /* 2: P: resync */
+    { size_t li = mk_slice(idr, 1, 83, sizeof idr); const uint8_t *p[2] = { sps2, idr }; size_t l[2] = { l2, li };
+      ts_add(&s, p, l, 2); }                                                /* 3: SPS + IDR (seq 2) */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_MALFORMED && r.rc[2] == VTPV_ERR_BACKEND &&
+          count_exact(&r, 3, 4) == 1 && d->out_qbufs == 2 && !r.st.src_changes && d->snap_len &&
+          !contains(d->snap, d->snap_len, sps72, l72),
+          "V4L2-ADMIT-03: a unit with an SPS after its slice refused before the device (rc %d), the P after it fails "
+          "(resync, rc %d), SPS + IDR recovers (%d/1); the late SPS never sent", r.rc[1], r.rc[2], count_exact(&r, 3, 4));
+    ts_free(&s);
+
+    /* (B1 r5) waiting for an IDR after a lost reference picture: the inter unit fails without device work, but its
+     * parameter sets are the stream's current ones - committed, and the IDR's header carries them */
+    size_t bn = (size_t)1200 << 10;
+    uint8_t *bigsl = malloc(bn);
+    mk_slice(bigsl, 0, 6, bn);                                              /* nal_ref_idc 2, over 1 MiB */
+    ts_simple(&s, 640, 360, 1, 0);                                          /* 0: IDR (seq 1) */
+    { const uint8_t *p[1] = { bigsl }; size_t l[1] = { bn }; ts_add(&s, p, l, 1); }      /* 1: reference, too large */
+    { size_t ln = mk_slice(sl, 0, 89, sizeof sl); const uint8_t *p[2] = { ppsb, sl }; size_t l[2] = { lb, ln };
+      ts_add(&s, p, l, 2); }                                                /* 2: PPS B + P: waits for the IDR */
+    ts_slice(&s, 1);                                                        /* 3: IDR (seq 2) */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    check(r.rc[1] == VTPV_ERR_TOO_LARGE && r.rc[2] == VTPV_ERR_BACKEND && count_exact(&r, 3, 4) == 1 && d->out_qbufs == 2 &&
+          d->snap_len && contains(d->snap, d->snap_len, ppsb, lb) && !contains(d->snap, d->snap_len, pps, lp),
+          "VT-V4L2-FATAL-01 x RESYNC-01: PPS B in an inter unit refused while waiting for the IDR (rc %d) is committed: "
+          "the IDR's bitstream carries PPS B, not the stale PPS A (%d/1 exact)", r.rc[2], count_exact(&r, 3, 4));
+    ts_free(&s);
+    free(bigsl);
 }
 
 /* ---- the engine (+ worker) ---- */
@@ -958,6 +1185,9 @@ int main(int argc, char **argv)
     t_fatal();
     t_defer();
     t_drc_drain();
+    t_old_seq();
+    t_pic_error();
+    t_drain_hold();
     t_carry();
     t_resync();
     t_engine_double();

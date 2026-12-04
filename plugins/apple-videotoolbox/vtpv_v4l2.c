@@ -525,14 +525,23 @@ fail:
     return VTPV_ERR_BACKEND;
 }
 
-/* V4L2-GEOM-01: (re)allocate CAPTURE for the current format and compose rectangle */
+static int requeue_capture(vtpv_v4l2_dec *d, unsigned i);
+
+/* V4L2-GEOM-01: (re)allocate CAPTURE for the current format and compose rectangle.
+ * (B1 r5) A reallocation after a resolution change queues the new pool only AFTER STREAMON: vb2 hands buffers queued
+ * before STREAMON to the driver ahead of its start_streaming (vb2_start_streaming), i.e. while the change's LAST is
+ * still pending, and iris returns such a buffer at once as another LAST when the old LAST was an empty (ERROR) one
+ * (iris_vb2.c:321-336; iris_hfi_gen2_response.c:392-395 and iris_buffer.c:899-904 leave "LAST returned" unset) - a
+ * LAST nobody asked for. CAPTURE STREAMON clears the pending change first (iris_common.c:112-121) and resets "LAST
+ * returned" (iris_common.c:163); vb2 starts a queue with no buffer when the driver sets no minimum (iris sets none).
+ * The first setup (no change pending) keeps queue-then-STREAMON. */
 static int setup_capture(vtpv_v4l2_dec *d)
 {
     struct v4l2_format f;
     struct v4l2_control c;
     struct v4l2_selection s;
     struct v4l2_requestbuffers rb;
-    int t = CAPQ;
+    int t = CAPQ, realloc = d->cap_on;
 
     if (d->cap_on) {                                   /* after the old sequence's LAST buffer (VT-V4L2-SRC-01) */
         (void)xioctl(d->fd, VIDIOC_STREAMOFF, &t);
@@ -576,10 +585,12 @@ static int setup_capture(vtpv_v4l2_dec *d)
         if (d->need > pl[0].length) return VTPV_ERR_BACKEND;
         d->cb[i].len = pl[0].length;
         if (!(d->cb[i].p = S->mmap(pl[0].length, PROT_READ, d->fd, pl[0].m.mem_offset))) return VTPV_ERR_BACKEND;
-        if (xioctl(d->fd, VIDIOC_QBUF, &b)) return VTPV_ERR_BACKEND;
+        if (!realloc && xioctl(d->fd, VIDIOC_QBUF, &b)) return VTPV_ERR_BACKEND;
     }
     if (xioctl(d->fd, VIDIOC_STREAMON, &t)) return VTPV_ERR_BACKEND;
     d->cap_on = 1;
+    for (unsigned i = 0; realloc && i < d->ncap; i++)
+        if (requeue_capture(d, i) != VTPV_OK) return VTPV_ERR_BACKEND;
     return VTPV_OK;
 }
 
@@ -732,104 +743,147 @@ static int take_events(vtpv_v4l2_dec *d, int *src)
     return VTPV_OK;
 }
 
-/* (r5) a resolution change handled inside a drain: its CAPTURE STREAMOFF may have ended the drain (dev-decoder.rst
- * "Drain": STREAMOFF on either queue aborts it) or the drain continues past the change ("Drain" step 2; iris keeps
- * IRIS_INST_SUB_DRAIN across the CAPTURE STREAMOFF/STREAMON, iris_state.c:89-106, iris_common.c:101-165). A second
- * STOP decides without guessing: STOP during a drain is EBUSY ("Drain"; iris_vidc.c:631-634 with iris_allow_cmd,
- * iris_state.c), so EBUSY = the drain continues, success = a new drain of the same (one in flight) input. Either way
- * exactly one drain LAST follows. VTPV_OK or R_FATAL. */
-static int restop(vtpv_v4l2_dec *d)
+/* a resolution change handled inside a drain: its CAPTURE STREAMOFF may have ended the drain (dev-decoder.rst
+ * "Drain": STREAMOFF on either queue aborts it) or not (iris clears no sub-state at it, iris_common.c:211-236). A
+ * second STOP decides without guessing: accepted = no drain was in progress, a new drain of the same (one in flight)
+ * input starts; EBUSY = a drain is in progress (iris: DRAIN set, iris_state.c:270-273) and its LAST follows - from the
+ * firmware, or, if the firmware ended it with the change's own LAST (DRAIN_LAST already set), as the first CAPTURE
+ * buffer queued after STREAMON (STREAMON resets "LAST returned", iris_common.c:163; a buffer queued while a drain LAST
+ * is pending comes back as an empty LAST, iris_vb2.c:321-336). If the firmware dropped the drain, no LAST comes: the
+ * bound ends the unit (qualification hold, VT-V4L2-SRC-01). VTPV_OK or R_FATAL. */
+static int restop(vtpv_v4l2_dec *d, int *busy)
 {
     struct v4l2_decoder_cmd c;
     memset(&c, 0, sizeof c);
     c.cmd = V4L2_DEC_CMD_STOP;
     if (xioctl(d->fd, VIDIOC_DECODER_CMD, &c) == 0) { d->st.drain_restops++; return VTPV_OK; }
-    if (errno == EBUSY) { d->st.drain_continued++; return VTPV_OK; }
+    if (errno == EBUSY) { d->st.drain_busy++; *busy = 1; return VTPV_OK; }
     return R_FATAL;
+}
+
+typedef struct wstate { int draining, drained_last, busy, src, got, pic_err; } wstate;
+
+/* (B1 r5) every dequeueable CAPTURE buffer, until EAGAIN or a LAST: VTPV_OK or R_FATAL.
+ * A LAST is classified BEFORE its buffer is held or requeued (the old sequence's or the drain's; the SOURCE_CHANGE is
+ * queued before the old sequence's LAST, dev-decoder.rst "Dynamic Resolution Change" steps 1-2 and
+ * iris_hfi_gen2_response.c:666-681 with the PSC LAST refused without DRC, :363-367 and iris_state.c:209-226, but can
+ * be queued after this pass's DQEVENT: every queued event is taken first). Once a change is known (w->src), every
+ * buffer dequeued is of the CAPTURE generation it retires: never held, never requeued (STREAMOFF returns it). This
+ * unit's picture there is refused (old_seq_pictures): the admitted unit carries every parameter set before its first
+ * slice (V4L2-ADMIT-03), so its picture follows the change point; a picture already held in that generation is
+ * released before the pool is (pointers into it are never published). An ERROR buffer that is not LAST fails this
+ * unit (iris sends ERROR buffers with payload 0 and timestamp 0, iris_buffer.c:899-904, so the timestamp cannot
+ * match; one unit is in flight, so it is this unit's: VT-V4L2-ERR-01). */
+static int cap_pass(vtpv_v4l2_dec *d, wstate *w)
+{
+    for (;;) {
+        struct v4l2_plane pl[1];
+        struct v4l2_buffer b;
+        int last = 0;
+        memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
+        b.type = CAPQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
+        if (xioctl(d->fd, VIDIOC_DQBUF, &b)) {
+            if (errno == EAGAIN) return VTPV_OK;
+            if (errno != EPIPE) return R_FATAL;
+            last = 2;                                          /* LAST already dequeued: no buffer */
+            if (!w->src && take_events(d, &w->src) != VTPV_OK) return R_FATAL;
+        } else {
+            uint64_t ts = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
+            uint32_t off = pl[0].data_offset, used = pl[0].bytesused;
+            int keep = 0, old;
+            if (b.index >= d->ncap || used > d->cb[b.index].len) return R_FATAL;
+            last = (b.flags & V4L2_BUF_FLAG_LAST) ? 1 : 0;
+            if (last && !w->src && take_events(d, &w->src) != VTPV_OK) return R_FATAL;
+            old = w->src;
+            if (b.flags & V4L2_BUF_FLAG_ERROR) {
+                if (!last && !w->got && !w->pic_err) { d->st.pic_errors++; w->pic_err = 1; }
+            } else if (used && ts == d->seq && !w->got) {
+                if (old) { d->st.old_seq_pictures++; w->pic_err = 1; }
+                else if (off >= used || (uint64_t)off + d->need > used) { d->st.bad_payload++; w->pic_err = 1; }
+                else { d->held = (int)b.index; d->held_off = off; w->got = keep = 1; }
+            } else if (used) {
+                d->st.foreign++;                               /* another unit's picture: not ours */
+            }
+            if (!keep && !old && requeue_capture(d, b.index) != VTPV_OK) return R_FATAL;
+        }
+        if (!last) continue;
+        if (w->src) {
+            if (w->got) {                                      /* held in the generation being retired */
+                w->got = 0; d->held = -1;
+                d->st.old_seq_pictures++; w->pic_err = 1;
+            }
+            if (setup_capture(d) != VTPV_OK) return R_FATAL;
+            w->src = 0;
+            d->st.src_changes++;
+            if (w->draining && restop(d, &w->busy) != VTPV_OK) return R_FATAL;
+            return VTPV_OK;
+        }
+        if (!w->draining) return R_FATAL;                      /* an unsolicited end of stream */
+        w->drained_last = 1;                                   /* START once the OUTPUT side is back too */
+        if (w->busy) d->st.drain_continued++;
+        return VTPV_OK;
+    }
 }
 
 static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
 {
-    int draining = 0, drained_last = 0, src = 0, got = 0, pic_err = 0;
+    wstate w;
+    memset(&w, 0, sizeof w);
     for (;;) {
         double t = now_ms(), left = deadline - t;
         short rev = 0;
         if (left <= 0) { d->st.timeouts++; return R_FATAL; }
-        if (!got && !pic_err && !draining && !src && d->can_drain && d->cap_on && t - t_queue >= d->drain_ms) {
+        if (!w.got && !w.pic_err && !w.draining && !w.src && d->can_drain && d->cap_on && t - t_queue >= d->drain_ms) {
             if (dec_cmd(d, V4L2_DEC_CMD_STOP) != VTPV_OK) return R_FATAL;
-            draining = 1;
+            w.draining = 1;
             d->st.drains++;
         }
         /* VT-V4L2-DEFER-01 drain completion (dev-decoder.rst "Drain"): the LAST CAPTURE buffer AND every OUTPUT
-         * buffer queued before STOP dequeued (one unit in flight: every OUTPUT buffer queued now), then START */
-        if (draining && drained_last && all_output_back(d)) {
+         * buffer queued before STOP dequeued (one unit in flight: every OUTPUT buffer queued now), then START. (B1 r5)
+         * The LAST no longer blocks the CAPTURE queue then: one sweep collects this unit's picture if it is already
+         * done (a drain that ended with a resolution change's LAST: the unit decodes after the reallocation). */
+        if (w.draining && w.drained_last && all_output_back(d)) {
             if (dec_cmd(d, V4L2_DEC_CMD_START) != VTPV_OK) return R_FATAL;   /* EBUSY included: reset */
-            return got ? VTPV_OK : VTPV_ERR_BACKEND;
+            w.draining = w.drained_last = 0;
+            if (!w.got && !w.pic_err && cap_pass(d, &w) != VTPV_OK) return R_FATAL;
+            return w.got ? VTPV_OK : VTPV_ERR_BACKEND;
         }
-        if (S->poll1(d->fd, drained_last ? (POLLOUT | POLLPRI) : (POLLIN | POLLOUT | POLLPRI), &rev,
+        if (S->poll1(d->fd, w.drained_last ? (POLLOUT | POLLPRI) : (POLLIN | POLLOUT | POLLPRI), &rev,
                      left > 5 ? 5 : (int)left + 1) < 0 && errno != EINTR)
             return R_FATAL;
         if ((rev & POLLERR) && d->cap_on) return R_FATAL;
-        if ((rev & POLLPRI) && take_events(d, &src) != VTPV_OK) return R_FATAL;
+        if ((rev & POLLPRI) && take_events(d, &w.src) != VTPV_OK) return R_FATAL;
         if (reclaim_output(d) != VTPV_OK) return R_FATAL;
-        if (!d->cap_on || drained_last) continue;
-        for (;;) {
-            struct v4l2_plane pl[1];
-            struct v4l2_buffer b;
-            int last = 0;
-            memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
-            b.type = CAPQ; b.memory = V4L2_MEMORY_MMAP; b.m.planes = pl; b.length = 1;
-            if (xioctl(d->fd, VIDIOC_DQBUF, &b)) {
-                if (errno == EAGAIN) break;
-                if (errno != EPIPE) return R_FATAL;
-                last = 2;                                      /* LAST already dequeued: no buffer */
-            } else {
-                uint64_t ts = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
-                uint32_t off = pl[0].data_offset, used = pl[0].bytesused;
-                int keep = 0;
-                if (b.index >= d->ncap || used > d->cb[b.index].len) return R_FATAL;
-                last = (b.flags & V4L2_BUF_FLAG_LAST) ? 1 : 0;
-                if (used && ts == d->seq && !src && !got) {
-                    if (b.flags & V4L2_BUF_FLAG_ERROR) pic_err = 1;
-                    else if (off >= used || (uint64_t)off + d->need > used) { d->st.bad_payload++; pic_err = 1; }
-                    else { d->held = (int)b.index; d->held_off = off; got = keep = 1; }
-                } else if (used) {
-                    d->st.foreign++;                           /* another unit's picture: not ours */
-                }
-                /* during a resolution change the old buffers are released by STREAMOFF, not requeued */
-                if (!keep && !src && requeue_capture(d, b.index) != VTPV_OK) return R_FATAL;
-            }
-            if (last) {
-                /* which LAST: the old sequence's (resolution change) or the drain's. The SOURCE_CHANGE is queued
-                 * before the old sequence's LAST (dev-decoder.rst "Dynamic Resolution Change" steps 1-2; iris sets
-                 * IRIS_INST_SUB_DRC and queues the event in one handler, iris_hfi_gen2_response.c:675-680, and refuses
-                 * the PSC LAST buffer without DRC, iris_hfi_gen2_response.c:363-367, iris_state.c:209-226) but can be
-                 * queued after this pass's DQEVENT, so every queued event is taken before the LAST is classified. A
-                 * change reached during a drain is handled first; restop() then settles whether that drain continues
-                 * or a new one starts, and its single LAST completes it. */
-                if (!src && take_events(d, &src) != VTPV_OK) return R_FATAL;
-                if (src) {
-                    if (setup_capture(d) != VTPV_OK) return R_FATAL;
-                    src = 0;
-                    d->st.src_changes++;
-                    if (draining && restop(d) != VTPV_OK) return R_FATAL;
-                    break;
-                }
-                if (!draining) return R_FATAL;                 /* an unsolicited end of stream */
-                drained_last = 1;                              /* START once the OUTPUT side is back too */
-                break;
-            }
-        }
-        if (src || draining) continue;
-        if (got) return VTPV_OK;
-        if (pic_err) return VTPV_ERR_BACKEND;
+        if (!d->cap_on || w.drained_last) continue;
+        if (cap_pass(d, &w) != VTPV_OK) return R_FATAL;
+        if (w.src || w.draining) continue;
+        if (w.got) return VTPV_OK;
+        if (w.pic_err) return VTPV_ERR_BACKEND;
     }
+}
+
+/* the unit's parameter sets become the held ones (VT-V4L2-FATAL-01); a partial store: re-supply it, resync */
+static int commit_ps(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len)
+{
+    for (size_t s = 0; s < sample_len; ) {
+        size_t nl = 0;
+        for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
+        s += (size_t)d->nls;
+        int t = sample[s] & 0x1f;
+        if ((t == 7 || t == 8) && ps_store(d, sample + s, nl) != VTPV_OK) {
+            d->need_hdr = 1;
+            d->resync = 1;
+            return VTPV_ERR_BACKEND;
+        }
+        s += nl;
+    }
+    return VTPV_OK;
 }
 
 int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len, vtpv_v4l2_frame *out)
 {
     size_t s = 0, len = 0, add = 0, hdr = 0;
-    int has_vcl = 0, idr = 0, ref = 0, has_ps = 0, has_sps = 0, bi = -1, rc;
+    int has_vcl = 0, idr = 0, ref = 0, has_ps = 0, has_sps = 0, ps_refused = 0, bi = -1, rc;
     uint8_t *dst;
     unsigned i;
 
@@ -856,12 +910,16 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         int t = sample[s] & 0x1f;
         if (t == 7 || t == 8) {
             has_ps = 1;
-            if (nl > VTPV_V4L2_PS_MAX) { rc = VTPV_ERR_TOO_LARGE; break; }
-            if (ps_id(sample + s, nl) < 0) { rc = VTPV_ERR_MALFORMED; break; }
+            /* V4L2-ADMIT-03 (B1 r5): every parameter set before the unit's first slice. One after a slice would
+             * begin the next access unit (ITU-T H.264 7.4.1.2.3), and a sequence change there would put this unit's
+             * picture before the change point (in the CAPTURE generation it retires): refused */
+            if (has_vcl) { ps_refused = 1; rc = VTPV_ERR_MALFORMED; break; }
+            if (nl > VTPV_V4L2_PS_MAX) { ps_refused = 1; rc = VTPV_ERR_TOO_LARGE; break; }
+            if (ps_id(sample + s, nl) < 0) { ps_refused = 1; rc = VTPV_ERR_MALFORMED; break; }
         }
         if (t == 7) {
             const char *why = NULL;
-            if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { rc = VTPV_ERR_UNSUPPORTED; break; }
+            if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { ps_refused = 1; rc = VTPV_ERR_UNSUPPORTED; break; }
             has_sps = 1;
         }
         if (t >= 1 && t <= 5) { has_vcl = 1; if (sample[s] & 0x60) ref = 1; }
@@ -871,14 +929,25 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     }
     if (rc == VTPV_OK && s != sample_len) rc = VTPV_ERR_MALFORMED;
     if (rc != VTPV_OK) {
-        /* a refused parameter change: the decoder never sees it and the store keeps the last coherent sets; the
-         * following units would decode against the old ones, so they fail until an admitted SPS (VT-V4L2-RESYNC-01) */
-        if (has_ps) { d->resync = 1; d->carry_len = 0; d->need_hdr = 1; }
+        /* a REFUSED parameter set (B1 r5: only that - a unit failing for its framing is just malformed): the decoder
+         * never sees it and the store keeps the last coherent sets; the following units would decode against the
+         * old ones, so they fail until an admitted SPS (VT-V4L2-RESYNC-01) */
+        if (ps_refused) { d->resync = 1; d->carry_len = 0; d->need_hdr = 1; }
         d->st.errors++;
         return rc;
     }
     if (d->resync && !has_sps) { d->st.errors++; return VTPV_ERR_BACKEND; }   /* no device work, nothing stored */
-    if (has_vcl && (d->need_idr || d->resync) && !idr) { d->st.errors++; return VTPV_ERR_BACKEND; }
+    if (has_vcl && (d->need_idr || d->resync) && !idr) {
+        /* (B1 r5) an inter unit while recovery waits for an IDR: no device work. Its parameter sets are the stream's
+         * current ones - committed, the IDR's header carries them - and an admitted SPS ends a resync ("the next IDR
+         * (this unit or a later one)", VT-V4L2-RESYNC-01). The carry belonged to this picture (VT-V4L2-CARRY-01). */
+        if (has_ps && commit_ps(d, sample, sample_len) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
+        if (has_ps || d->carry_len) d->need_hdr = 1;
+        if (d->resync) { d->resync = 0; d->need_idr = 1; }
+        d->carry_len = 0;
+        d->st.errors++;
+        return VTPV_ERR_BACKEND;
+    }
     if (!has_vcl && d->carry_len + len > VTPV_V4L2_CARRY_MAX) {    /* VT-V4L2-CARRY-01, before anything is stored */
         d->carry_len = 0;
         d->need_hdr = 1;                                   /* the discarded carry's parameter sets: re-supplied */
@@ -887,29 +956,19 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         return VTPV_ERR_TOO_LARGE;
     }
     /* VT-V4L2-CARRY-01 (r5): a picture unit too large for an OUTPUT buffer is refused before anything of it is
-     * committed - its parameter sets never enter the store, a resync stays; the unchanged store (and the carry) go
-     * with the next unit, and a lost reference picture makes the following inter units wait for an IDR */
+     * committed - its parameter sets never enter the store, a resync stays; the unchanged store goes with the next
+     * unit, and a lost reference picture makes the following inter units wait for an IDR. (B1 r5) The carry is
+     * emptied, as on an overflow: its SEI belonged to the refused picture, its parameter sets are in the store. */
     if (has_vcl && (d->need_hdr ? ps_header_after(d, sample, sample_len) : 0) + d->carry_len + len > out_cap(d)) {
         d->need_hdr = 1;
+        d->carry_len = 0;
         if (ref) d->need_idr = 1;
         d->st.errors++;
         return VTPV_ERR_TOO_LARGE;
     }
     if (d->resync) { d->resync = 0; d->need_idr = 1; }     /* an admitted SPS: recovery at an IDR (this or later) */
     /* the unit is well formed and admitted: its parameter sets are now the held ones (VT-V4L2-FATAL-01) */
-    for (s = 0; s < sample_len; ) {
-        size_t nl = 0;
-        for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
-        s += (size_t)d->nls;
-        int t = sample[s] & 0x1f;
-        if ((t == 7 || t == 8) && ps_store(d, sample + s, nl) != VTPV_OK) {
-            d->need_hdr = 1;                               /* partially stored: re-supply the store, resync */
-            d->resync = 1;
-            d->st.errors++;
-            return VTPV_ERR_BACKEND;
-        }
-        s += nl;
-    }
+    if (has_ps && commit_ps(d, sample, sample_len) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
     if (!has_vcl) {                                        /* parameter sets / SEI: carried to the next picture unit */
         for (s = 0; s < sample_len; ) {
             size_t nl = 0;

@@ -11,6 +11,28 @@
  * (v4d_luma / v4d_chroma), written into the compose rectangle at the configured origin and data_offset; every other
  * byte of the buffer is 0xEE. The coded size comes from the SPS it is given (pic_width/height_in_mbs, frame cropping;
  * profiles without the high-profile fields only). Not evidence of any real decoder, firmware or GPU behaviour.
+ *
+ * (B1 r5) The drain and resolution-change STATE follows the iris driver source exactly (the pinned patched tree,
+ * qcom-iris srcversion DC927330716BE35E391ABBF; file:line there), not the client under test:
+ *  - four sub-states DRAIN, DRAIN_LAST, DRC, DRC_LAST (iris_state.c); DRAIN_LAST / DRC_LAST are set when the firmware
+ *    returns the buffer flagged LAST / PSC_LAST (iris_hfi_gen2_response.c:357-367), not when the client dequeues it;
+ *  - STOP only while OUTPUT streams and DRAIN is clear, else EBUSY - also after the drain's LAST, until START
+ *    (iris_state.c:270-273, iris_vidc.c:632-635); START only with DRC+DRC_LAST (cleared first) or DRAIN+DRAIN_LAST,
+ *    else EBUSY (iris_state.c:266-269, iris_vdec.c:477-537); CAPTURE STREAMON clears DRC+DRC_LAST, else
+ *    DRAIN+DRAIN_LAST (iris_common.c:112-121); CAPTURE STREAMOFF clears neither (iris_common.c:211-236);
+ *  - an empty CAPTURE buffer without the firmware's drain LAST while both queues stream is ERROR
+ *    (iris_hfi_gen2_response.c:392-395), and every ERROR buffer goes out with payload 0, timestamp 0 and without
+ *    marking the LAST returned (iris_buffer.c:899-904): the empty old-sequence LAST of a resolution change is
+ *    LAST|ERROR; a CAPTURE buffer handed to the driver while a DRC or drain LAST is pending and no LAST was returned
+ *    comes back at once as an empty LAST (iris_vb2.c:321-336); CAPTURE STREAMON resets "LAST returned"
+ *    (iris_common.c:163);
+ *  - vb2: buffers queued before STREAMON reach the driver at STREAMON BEFORE its start_streaming
+ *    (vb2_start_streaming: __enqueue_in_driver for the queued list, then start_streaming) - so before iris clears a
+ *    pending DRC; QBUF of a buffer the driver owns is EINVAL (counted: a stale index across a CAPTURE reallocation
+ *    hits a buffer of the new pool that is queued).
+ * What the FIRMWARE does with a pending drain across the CAPTURE STREAMOFF of a resolution change is not in the
+ * driver source: the double offers it continuing (default), dropped (fw_drops_drain: DRAIN stays, no LAST ever) and
+ * ending with the change's own LAST (combined_last). drc_aborts_drain is a generic dev-decoder driver, not iris.
  */
 #ifndef TEST_V4L2_DOUBLE_H
 #define TEST_V4L2_DOUBLE_H
@@ -42,9 +64,20 @@ typedef struct v4d_cfg {
     int      ev_at_last;         /* a resolution change's SOURCE_CHANGE becomes dequeueable only as its LAST buffer is
                                     dequeued (the event is queued first, dev-decoder.rst "Dynamic Resolution Change"
                                     steps 1-2, but after the client's last DQEVENT: the client sees LAST first)          */
-    int      drc_aborts_drain;   /* the CAPTURE STREAMOFF of a resolution change aborts a drain in progress (the
-                                    generic "STREAMOFF aborts the drain" note) instead of the drain continuing after
-                                    the change (dev-decoder.rst "Drain" step 2; iris_common.c:101-165, iris_state.c:89-106) */
+    int      drc_aborts_drain;   /* a GENERIC driver (not iris): the CAPTURE STREAMOFF of a resolution change aborts a
+                                    drain in progress ("STREAMOFF aborts the drain"), its sub-state cleared            */
+    int      fw_drops_drain;     /* iris, firmware unproven: the drain pending at a resolution change's CAPTURE
+                                    STREAMOFF is forgotten by the firmware; DRAIN stays set, no drain LAST ever       */
+    int      combined_last;      /* iris, firmware unproven: a resolution change reached while a STOP is pending ends
+                                    the drain with the same buffer (firmware LAST and PSC_LAST together); input
+                                    resumes at CAPTURE STREAMON (resume_drain, iris_common.c:138-143)                */
+    int      last_payload;       /* 1 a pending picture rides on the LAST buffer (drain or resolution change) instead
+                                    of its own; 2 the resolution-changing unit's own picture is decoded in the OLD
+                                    sequence and rides on its LAST (a device deviation); 3 the same picture as an
+                                    ordinary OLD-sequence buffer before an empty LAST; 4 the change's LAST carries a
+                                    picture with a foreign timestamp                                                  */
+    uint64_t err_seq;            /* that unit's picture comes back ERROR (iris: payload 0, timestamp 0)               */
+    int      err_keep_ts;        /* ... keeping the unit's timestamp (a generic driver)                                */
 } v4d_cfg;
 
 typedef struct v4d_stats {
@@ -57,6 +90,13 @@ typedef struct v4d_stats {
     int      drains_completed;           /* LAST and every pre-STOP OUTPUT buffer dequeued                            */
     int      drc_in_drain;               /* resolution changes reached while a drain was in progress                  */
     int      drains_aborted;             /* drains ended by STREAMOFF before completion                               */
+    int      drains_dropped, drains_combined;   /* fw_drops_drain / combined_last applied                             */
+    int      start_early;                /* START accepted before the client dequeued the drain's LAST and every
+                                            OUTPUT buffer queued before the STOP (iris allows it; the client must not) */
+    int      drain_cleared_by_streamon;  /* CAPTURE STREAMON cleared DRAIN+DRAIN_LAST (no START for that drain)      */
+    int      immediate_lasts;            /* a CAPTURE buffer handed to the driver while a DRC or drain LAST is pending
+                                            and no LAST was returned: back at once as an empty LAST (iris_vb2.c:321-336) */
+    int      cap_qbuf_owned;             /* CAPTURE QBUF of a buffer the driver owns: EINVAL                          */
     uint8_t  snap[4096];                 /* the OUTPUT buffer with timestamp cfg.snap_seq                             */
     size_t   snap_len;
     uint8_t  first_out[4096];            /* the first OUTPUT buffer queued on the latest fd                            */

@@ -52,6 +52,27 @@
  *     iris keeps the drain sub-state). The backend then STOPs again: EBUSY (a drain in progress) = it continues,
  *     success = a new drain of the same input. Either way the unit's picture and exactly one drain LAST follow, then
  *     START once both queues are drained; nothing waits for a retired drain's LAST.
+ *     (B1 r5) CAPTURE generations: a LAST is classified BEFORE its buffer is held or requeued; once a change is known
+ *     every buffer dequeued belongs to the generation it retires - never held, never requeued (STREAMOFF returns it),
+ *     and a picture held in it is released before the pool is, so no pointer into a retired buffer is published.
+ *     This unit's picture in that generation (on the change's LAST - iris keeps a payload there - or before it) is
+ *     refused (the unit fails, VTPV_ERR_BACKEND; the instance stays): V4L2-ADMIT-03 puts every parameter set the
+ *     device sees before the unit's first slice, so the unit's picture follows the change point. The new pool is
+ *     queued only after CAPTURE STREAMON: vb2 hands buffers queued before STREAMON to the driver before its
+ *     start_streaming clears the pending change, and iris returns such a buffer at once as another LAST when the old
+ *     LAST was an empty (ERROR) one (iris_vb2.c:321-336, iris_hfi_gen2_response.c:392-395, iris_buffer.c:899-904).
+ *     After the change inside a drain, EBUSY on the second STOP is a drain in progress (iris: DRAIN set, also after
+ *     its LAST, until START): its LAST comes from the firmware or, if the firmware ended the drain with the change's
+ *     own LAST, as the first buffer queued after STREAMON (STREAMON resets "LAST returned", iris_common.c:163). After
+ *     START one sweep collects this unit's picture if it is already done; a drain that ended before the picture
+ *     exists fails the unit without a reset.
+ *     QUALIFICATION HOLD: what the firmware does with a pending drain across the change's CAPTURE STREAMOFF is not in
+ *     the driver source. If it drops the drain, no LAST ever comes and STOP/START stay EBUSY: the unit ends at its
+ *     bound with VT-V4L2-FATAL-01 (a clean per-session reset, the guest sees the error), never a hang.
+ *   VT-V4L2-ERR-01  (B1 r5) An ERROR CAPTURE buffer that is not LAST, while this unit's picture is outstanding, fails
+ *     the unit at once (VTPV_ERR_BACKEND, no drain, no reset): iris sends every ERROR buffer with payload 0 and
+ *     timestamp 0 (iris_buffer.c:899-904), so it cannot be matched by timestamp; one unit is in flight, so it is
+ *     this unit's.
  *   VT-V4L2-FATAL-01  POLLERR, a failing DQBUF on either queue, an OUTPUT buffer returned with ERROR, an unsolicited
  *     LAST, or the bound: the unit fails, the session's fd is closed and reopened, and decoding resumes at the next
  *     IDR unit (units before it fail without touching the device). The reopened instance first receives every
@@ -62,12 +83,23 @@
  *     store, including the sets of the discarded carry). A picture unit that cannot be queued (TOO_LARGE: larger than
  *     the smallest OUTPUT buffer with the header it would carry) is handled the same way (r5: checked before anything
  *     of it is committed - its parameter sets never enter the store and a pending resync stays), and if it held a
- *     reference picture (nal_ref_idc != 0) recovery waits for an IDR.
+ *     reference picture (nal_ref_idc != 0) recovery waits for an IDR. (B1 r5) Like the overflow, it empties the carry:
+ *     the carried SEI belonged to the refused picture, the carried parameter sets are in the store and precede the
+ *     next picture unit. So does an inter unit refused while recovery waits for an IDR.
  *   VT-V4L2-RESYNC-01  A unit whose parameter set is refused (an SPS outside V4L2-ADMIT-01, a parameter-set NAL over
- *     1 KiB -> VTPV_ERR_TOO_LARGE, a malformed one) fails without anything of it stored or sent; the store and the
- *     decoder keep the last coherent sets. Because the stream's next units were coded against the refused sets, every
- *     unit then fails (VTPV_ERR_BACKEND, no device work, nothing stored) until a unit carrying an admitted SPS; from
- *     there decoding resumes at the next IDR (this unit or a later one).
+ *     1 KiB -> VTPV_ERR_TOO_LARGE, a malformed one, one placed after a slice - V4L2-ADMIT-03) fails without anything of
+ *     it stored or sent; the store and the decoder keep the last coherent sets. Because the stream's next units were
+ *     coded against the refused sets, every unit then fails (VTPV_ERR_BACKEND, no device work, nothing stored) until a
+ *     unit carrying an admitted SPS; from there decoding resumes at the next IDR (this unit or a later one). (B1 r5)
+ *     Only a refused parameter set starts it: a unit failing for its framing (a bad NAL length, trailing bytes) is
+ *     VTPV_ERR_MALFORMED with nothing of it stored or sent, and decoding continues. An admitted SPS in an inter unit
+ *     ends it: that unit fails without device work (it waits for the IDR) but its parameter sets are committed.
+ *   VT-V4L2-IDR-01  (B1 r5) While recovery waits for an IDR (after VT-V4L2-FATAL-01, a refused reference picture or a
+ *     resync), an inter unit fails without device work, but its parameter sets are the stream's current ones: they
+ *     are committed and the IDR's bitstream is preceded by every held set.
+ *   V4L2-ADMIT-03  (B1 r5) Every parameter set of a unit comes before its first slice. A parameter set after a slice
+ *     would begin the next access unit (ITU-T H.264 7.4.1.2.3; the unit would not be one picture) and a sequence
+ *     change there would put this unit's picture before the change point: refused as above (VTPV_ERR_MALFORMED).
  * Written from the V4L2 stateful decoder interface documentation and ITU-T H.264; CLEAN-ROOM.
  */
 #ifndef VTPV_V4L2_H
@@ -133,7 +165,10 @@ typedef struct vtpv_v4l2_stats {
     unsigned units, pictures, dropped, errors, timeouts, foreign, reopens;
     unsigned drains, src_changes, bad_payload, carry_overflows;
     unsigned drain_restops;   /* resolution change inside a drain: the second STOP was accepted (the drain had ended) */
-    unsigned drain_continued; /* ... the second STOP was EBUSY (the drain continued past the change)                */
+    unsigned drain_continued; /* ... the second STOP was EBUSY and that drain's LAST came                           */
+    unsigned drain_busy;      /* (B1 r5) ... the second STOP was EBUSY (a drain in progress)                         */
+    unsigned old_seq_pictures;/* (B1 r5) this unit's picture in a CAPTURE generation a resolution change retires     */
+    unsigned pic_errors;      /* (B1 r5) an ERROR CAPTURE buffer failed the unit                                      */
 } vtpv_v4l2_stats;
 void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out);
 

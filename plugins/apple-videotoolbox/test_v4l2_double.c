@@ -28,7 +28,12 @@ static int  fpop(fifo *f) { int x = f->v[f->h]; f->h = (f->h + 1) % 64; f->n--; 
 static int  fpeek(const fifo *f) { return f->v[f->h]; }
 static void fclear(fifo *f) { f->h = f->n = 0; }
 
-typedef struct dbuf { uint8_t *mem; size_t len; uint32_t used, off, flags; uint64_t ts; int geom_done, outerr; } dbuf;
+typedef struct dbuf {
+    uint8_t *mem; size_t len; uint32_t used, off, flags; uint64_t ts; int geom_done, outerr;
+    int lastkind;                                     /* CAPTURE LAST: 1 the drain's, 2 the resolution change's, 3 both */
+    int no_pic;                                       /* OUTPUT: this unit's picture was already produced             */
+    int drc_begun;                                    /* OUTPUT: this unit's resolution change was already reached    */
+} dbuf;
 typedef struct pic { int have; uint32_t hash; uint64_t ts; } pic;
 typedef struct geom { uint32_t cw, ch, vw, vh; } geom;
 
@@ -38,7 +43,11 @@ typedef struct dfd {
     int      out_on, cap_on, geom_known, reconf, src_last_out, last_dequeued, epipe, stopped, stop_req, fatal;
     int      first_out_done;
     int      out_set;                                 /* H.264 selected on OUTPUT (S_FMT)                        */
-    int      drain_on, drain_last;                    /* a drain in progress; its LAST dequeued                  */
+    int      drain_on, drain_last;                    /* the CLIENT's view: a drain not yet complete (LAST and
+                                                         every pre-STOP OUTPUT buffer dequeued); its LAST dequeued */
+    int      sd, sdl, sdrc, sdrcl;                    /* iris sub-states DRAIN, DRAIN_LAST, DRC, DRC_LAST          */
+    int      drv_lbd;                                 /* iris inst->last_buffer_dequeued                          */
+    int      cown[DCAP];                              /* CAPTURE buffer owned by the driver (queued or done)      */
     int      ev_held;                                 /* cfg.ev_at_last: a SOURCE_CHANGE waiting for its LAST    */
     int      queued[DOUT], prestop[DOUT], lag[DOUT];  /* OUTPUT: not yet dequeued; queued before the STOP; delay */
     fifo     ol;                                      /* consumed OUTPUT buffers still lagging                    */
@@ -48,6 +57,7 @@ typedef struct dfd {
     dbuf     ob[DOUT], cb[DCAP];
     int      nout, ncap;
     fifo     oq, odone, cq, cdone, ev;
+    fifo     cpre;                                    /* CAPTURE queued before STREAMON (vb2 queued_list)        */
 } dfd;
 
 static v4d_cfg   C;
@@ -171,18 +181,38 @@ static int emit(dfd *f, const pic *p)
     b->used = C.data_offset + f->bpl * f->scan * 3 / 2;
     if (p->ts == C.short_seq)
         b->used = C.data_offset + f->bpl * f->scan + f->bpl * ((C.org_y + f->g.vh + 1) / 2) - 1;
-    b->ts = p->ts; b->flags = 0;
+    b->ts = p->ts; b->flags = 0; b->lastkind = 0;
+    if (C.err_seq && p->ts == C.err_seq) {               /* a picture that failed: ERROR, payload 0 (iris_buffer.c:899-904) */
+        b->flags = V4L2_BUF_FLAG_ERROR; b->used = 0; b->off = 0;
+        if (!C.err_keep_ts) b->ts = 0;
+    }
     fpush(&f->cdone, i);
     ST.pictures++;
     return 1;
 }
 
-static int emit_last(dfd *f)
+/* the LAST buffer of a drain (kind 1), of a resolution change (kind 2) or both (3), empty or carrying picture p */
+static int emit_last(dfd *f, int kind, const pic *p)
 {
+    dbuf *b;
     if (!f->cq.n) return 0;
-    int i = fpop(&f->cq);
-    f->cb[i].used = 0; f->cb[i].off = 0; f->cb[i].ts = 0; f->cb[i].flags = V4L2_BUF_FLAG_LAST;
-    fpush(&f->cdone, i);
+    if (p) {
+        emit(f, p);
+        b = &f->cb[f->cdone.v[(f->cdone.h + f->cdone.n - 1) % 64]];
+    } else {
+        int i = fpop(&f->cq);
+        b = &f->cb[i];
+        b->used = 0; b->off = 0; b->ts = 0; b->flags = 0;
+        fpush(&f->cdone, i);
+    }
+    b->flags |= V4L2_BUF_FLAG_LAST;
+    b->lastkind = kind;
+    if (kind & 1) f->sdl = 1;                            /* firmware LAST: DRAIN_LAST (iris_hfi_gen2_response.c:357-361) */
+    if (kind & 2) f->sdrcl = 1;                          /* PSC_LAST: DRC_LAST (iris_hfi_gen2_response.c:363-367)       */
+    /* empty without the firmware's drain LAST while both queues stream: ERROR (iris_hfi_gen2_response.c:392-395); an
+     * ERROR buffer goes out with timestamp 0 and does not mark the LAST returned (iris_buffer.c:899-904, 915-922) */
+    if (!b->used && !(kind & 1) && f->out_on && f->cap_on) { b->flags |= V4L2_BUF_FLAG_ERROR; b->ts = 0; }
+    else if (!(b->flags & V4L2_BUF_FLAG_ERROR)) f->drv_lbd = 1;
     ST.lasts_emitted++;
     return 1;
 }
@@ -193,17 +223,20 @@ static void process(dfd *f)
         if (f->fatal || f->stopped) return;
         if (!f->oq.n) {
             if (f->stop_req && f->cap_on) {
-                if (f->pend.have) { if (!emit(f, &f->pend)) return; f->pend.have = 0; }
-                if (!emit_last(f)) return;
+                if (f->cq.n < 1 + (f->pend.have && C.last_payload != 1)) return;
+                if (f->pend.have && C.last_payload != 1) { emit(f, &f->pend); f->pend.have = 0; }
+                emit_last(f, 1, f->pend.have ? &f->pend : NULL);
+                f->pend.have = 0;
                 f->stop_req = 0; f->stopped = 1;
                 fpush(&f->ev, V4L2_EVENT_EOS);
             }
             return;
         }
         if (!f->out_on || f->reconf || (f->geom_known && !f->cap_on)) return;
-        if (C.hold_until_stop && f->geom_known && !f->stop_req) return;
         int h = fpeek(&f->oq);
         dbuf *o = &f->ob[h];
+        /* a unit whose resolution change was already reached continues; any other waits for a STOP */
+        if (C.hold_until_stop && f->geom_known && !f->stop_req && !o->drc_begun) return;
         unitinfo u;
         parse_unit(o, &u);
         if (!o->geom_done && u.has_sps) {
@@ -213,19 +246,34 @@ static void process(dfd *f)
                 return;
             }
             if (memcmp(&u.g, &f->g, sizeof u.g)) {           /* resolution change: the old sequence ends */
-                if (f->pend.have) { if (!emit(f, &f->pend)) return; f->pend.have = 0; }
-                if (!emit_last(f)) return;
-                set_geom(f, u.g); o->geom_done = 1;
-                f->reconf = 1; f->src_last_out = 1; f->last_dequeued = 0;
-                if (f->drain_on) ST.drc_in_drain++;
+                pic own = { 1, u.hash, o->ts }, alien = { 1, u.hash ^ 0x5a5a5a5au, o->ts + 1000 };
+                const pic *lp = NULL;
+                int kind = 2;
+                if (f->cq.n < 1 + (f->pend.have && C.last_payload != 1) + (C.last_payload == 3 && u.has_vcl)) return;
+                if (f->drain_on || f->sd) ST.drc_in_drain++;
+                /* the SOURCE_CHANGE is queued with DRC before the PSC LAST (iris_hfi_gen2_response.c:666-681) */
+                f->sdrc = 1;
                 if (C.ev_at_last) f->ev_held = 1;
                 else fpush(&f->ev, V4L2_EVENT_SOURCE_CHANGE);
                 ST.src_events++;
+                if (f->pend.have && C.last_payload == 1) lp = &f->pend;
+                else if (f->pend.have) { emit(f, &f->pend); f->pend.have = 0; }
+                if (C.last_payload == 2 && u.has_vcl) lp = &own;
+                if (C.last_payload == 3 && u.has_vcl) emit(f, &own);
+                if (C.last_payload == 4) lp = &alien;
+                if (C.combined_last && f->stop_req) kind = 3;
+                emit_last(f, kind, lp);
+                if (lp == &f->pend) f->pend.have = 0;
+                if ((C.last_payload == 2 || C.last_payload == 3) && u.has_vcl) o->no_pic = 1;
+                o->drc_begun = 1;
+                if (kind == 3) { f->stop_req = 0; ST.drains_combined++; }
+                set_geom(f, u.g); o->geom_done = 1;
+                f->reconf = 1; f->src_last_out = 1; f->last_dequeued = 0;
                 return;
             }
         }
         o->geom_done = 1;
-        if (f->geom_known && u.has_vcl) {
+        if (f->geom_known && u.has_vcl && !o->no_pic) {
             if (C.fatal_seq && o->ts == C.fatal_seq && !g_fatal_fired) { g_fatal_fired = 1; f->fatal = 1; return; }
             pic p = { 1, u.hash, o->ts };
             if (C.defer) {
@@ -248,6 +296,22 @@ static void drain_check(dfd *f)
     for (int i = 0; i < DOUT; i++) if (f->prestop[i]) return;
     f->drain_on = 0;
     ST.drains_completed++;
+}
+
+/* iris_vb2_buf_queue for CAPTURE (iris_vb2.c:321-336): with a DRC or drain LAST pending and no LAST returned the
+ * buffer comes back at once as an empty LAST; else it goes to the firmware */
+static void drv_cap_queue(dfd *f, int i)
+{
+    dbuf *x = &f->cb[i];
+    if (!f->drv_lbd && ((f->sdrc && f->sdrcl) || (f->sd && f->sdl))) {
+        x->used = 0; x->off = 0; x->ts = 0; x->flags = V4L2_BUF_FLAG_LAST;
+        x->lastkind = (f->sdrc && f->sdrcl) ? 0 : 1;      /* only a pending drain makes it that drain's LAST */
+        fpush(&f->cdone, i);
+        f->drv_lbd = 1;
+        ST.immediate_lasts++;
+        return;
+    }
+    fpush(&f->cq, i);
 }
 
 static void lag_tick(dfd *f)
@@ -391,16 +455,28 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         struct v4l2_decoder_cmd *c = arg;
         if (C.no_drain || (c->cmd != V4L2_DEC_CMD_STOP && c->cmd != V4L2_DEC_CMD_START)) return fail(EINVAL);
         if (req == VIDIOC_TRY_DECODER_CMD) return 0;
-        if (f->drain_on) {                                /* not while a drain is in progress */
-            if (c->cmd == V4L2_DEC_CMD_START) ST.start_ebusy++; else ST.stop_ebusy++;
-            return fail(EBUSY);
-        }
         if (c->cmd == V4L2_DEC_CMD_STOP) {
+            /* iris_allow_cmd: STOP only while OUTPUT streams and no DRAIN sub-state (iris_state.c:270-273) */
+            if (!f->out_on || f->sd) { ST.stop_ebusy++; return fail(EBUSY); }
+            f->sd = 1; f->sdl = 0;
             f->stop_req = 1; ST.stops++;
             f->drain_on = 1; f->drain_last = 0;
             for (int i = 0; i < DOUT; i++) f->prestop[i] = f->queued[i];
         } else {
-            f->stopped = 0; f->epipe = 0; ST.starts++;
+            /* iris_allow_cmd (iris_state.c:266-269) + iris_vdec_start_cmd (iris_vdec.c:477-537) */
+            if (!(f->out_on || f->cap_on) || !((f->sdrc && f->sdrcl) || (f->sd && f->sdl))) {
+                ST.start_ebusy++;
+                return fail(EBUSY);
+            }
+            if (f->sdrc && f->sdrcl) {
+                f->sdrc = f->sdrcl = 0;                   /* the resolution change first (not used by the client) */
+            } else {
+                if (f->drain_on) ST.start_early++;
+                f->sd = f->sdl = 0;
+                f->drain_on = 0;
+                f->stopped = 0; ST.starts++;
+            }
+            f->epipe = 0;                                 /* vb2_clear_last_buffer_dequeued */
         }
         process(f);
         return 0;
@@ -421,8 +497,9 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         if (rb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) return fail(EINVAL);
         for (int i = 0; i < f->ncap; i++) free(f->cb[i].mem);
         memset(f->cb, 0, sizeof f->cb);
+        memset(f->cown, 0, sizeof f->cown);
         f->ncap = 0;
-        fclear(&f->cq); fclear(&f->cdone);
+        fclear(&f->cq); fclear(&f->cdone); fclear(&f->cpre);
         if (!rb->count) return 0;
         if (!f->geom_known) return fail(EINVAL);
         f->ncap = rb->count > DCAP ? DCAP : (int)rb->count;
@@ -446,21 +523,23 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
                 b->timestamp.tv_sec = (time_t)(f->ob[h].ts / 1000000u); b->timestamp.tv_usec = (suseconds_t)(f->ob[h].ts % 1000000u);
                 return 0;
             }
-            if (!f->cdone.n) return fail(f->epipe ? EPIPE : EAGAIN);
+            /* vb2 (__vb2_wait_for_done_vb): EPIPE once a LAST was dequeued, before looking at the done list */
+            if (f->epipe) return fail(EPIPE);
+            if (!f->cdone.n) return fail(EAGAIN);
             int i = fpop(&f->cdone);
             dbuf *c = &f->cb[i];
             b->index = (uint32_t)i; b->flags = c->flags;
             b->timestamp.tv_sec = (time_t)(c->ts / 1000000u); b->timestamp.tv_usec = (suseconds_t)(c->ts % 1000000u);
             b->m.planes[0].bytesused = c->used; b->m.planes[0].data_offset = c->used ? c->off : 0;
             b->m.planes[0].length = (uint32_t)c->len;
+            f->cown[i] = 0;
             if (c->flags & V4L2_BUF_FLAG_LAST) {
-                f->epipe = 1; ST.lasts_dequeued++;
-                if (f->src_last_out && !f->last_dequeued) {   /* the old sequence's LAST: not the drain's */
+                f->epipe = 1; ST.lasts_dequeued++;          /* vb2: EPIPE after any LAST until START/STREAMOFF */
+                if (c->lastkind & 2) {                      /* the old sequence's LAST */
                     f->last_dequeued = 1;
                     if (f->ev_held) { f->ev_held = 0; fpush(&f->ev, V4L2_EVENT_SOURCE_CHANGE); }
-                } else if (f->drain_on) {
-                    f->drain_last = 1; drain_check(f);
                 }
+                if ((c->lastkind & 1) && f->drain_on) { f->drain_last = 1; drain_check(f); }
             }
             return 0;
         }
@@ -471,7 +550,15 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             b->m.planes[0].m.mem_offset = (cap ? CAPOFF : 0) + b->index * 0x10000u;
             return 0;
         }
-        if (cap) { fpush(&f->cq, (int)b->index); process(f); return 0; }
+        if (cap) {
+            int i = (int)b->index;
+            if (f->cown[i]) { ST.cap_qbuf_owned++; return fail(EINVAL); }   /* vb2: not a dequeued buffer */
+            f->cown[i] = 1;
+            if (!f->cap_on) { fpush(&f->cpre, i); return 0; }               /* reaches the driver at STREAMON */
+            drv_cap_queue(f, i);
+            process(f);
+            return 0;
+        }
         x->used = b->m.planes[0].bytesused;
         x->ts = (uint64_t)b->timestamp.tv_sec * 1000000u + (uint64_t)b->timestamp.tv_usec;
         f->queued[b->index] = 1;
@@ -480,7 +567,7 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             ST.snap_len = x->used < sizeof ST.snap ? x->used : sizeof ST.snap;
             memcpy(ST.snap, x->mem, ST.snap_len);
         }
-        x->geom_done = 0;
+        x->geom_done = 0; x->no_pic = 0; x->drc_begun = 0;
         x->outerr = C.outerr_seq && x->ts == C.outerr_seq && !g_outerr_fired;
         if (x->outerr) g_outerr_fired = 1;
         if (!f->first_out_done) {
@@ -495,24 +582,38 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     }
     case VIDIOC_STREAMON: case VIDIOC_STREAMOFF: {
         int t = *(int *)arg, on = req == VIDIOC_STREAMON;
-        /* STREAMOFF aborts a drain - except the CAPTURE STREAMOFF of a resolution change reached during the drain,
-         * after which the drain continues (dev-decoder.rst "Drain" step 2; iris keeps IRIS_INST_SUB_DRAIN across it:
-         * iris_state.c:89-106, iris_common.c:101-165) unless cfg.drc_aborts_drain */
-        if (!on && f->drain_on &&
-            !(t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && f->src_last_out && f->last_dequeued && !C.drc_aborts_drain)) {
-            f->drain_on = 0; f->stop_req = 0; memset(f->prestop, 0, sizeof f->prestop);
+        int drc_off = !on && t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && f->src_last_out && f->last_dequeued;
+        if (drc_off) {
+            /* the CAPTURE STREAMOFF of a resolution change: iris clears no sub-state (iris_common.c:211-236); what the
+             * firmware does with a pending drain is the configured case */
+            if (C.drc_aborts_drain && f->sd) {             /* a generic driver: the drain is aborted */
+                f->sd = f->sdl = 0; f->drain_on = 0; f->stop_req = 0; memset(f->prestop, 0, sizeof f->prestop);
+                ST.drains_aborted++;
+            } else if (C.fw_drops_drain && f->stop_req) {
+                f->stop_req = 0;                           /* DRAIN stays set; no LAST will come */
+                ST.drains_dropped++;
+            }
+        } else if (!on && f->sd) {                         /* teardown: the instance ends */
+            f->sd = f->sdl = 0; f->drain_on = 0; f->stop_req = 0; memset(f->prestop, 0, sizeof f->prestop);
             ST.drains_aborted++;
         }
         if (t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             f->out_on = on;
+            if (on) f->drv_lbd = 0;                        /* iris_common.c:96 */
             if (!on) { fclear(&f->oq); fclear(&f->odone); fclear(&f->ol); memset(f->queued, 0, sizeof f->queued); }
         } else if (t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
             if (!on) {
                 if (f->src_last_out && !f->last_dequeued) ST.src_streamoff_before_last++;
-                fclear(&f->cq); fclear(&f->cdone);
+                fclear(&f->cq); fclear(&f->cdone); fclear(&f->cpre);
+                memset(f->cown, 0, sizeof f->cown);        /* every buffer back to the client */
                 f->cap_on = 0; f->epipe = 0;
             } else {
-                f->cap_on = 1; f->epipe = 0;
+                /* vb2_start_streaming: the buffers queued before STREAMON reach the driver first, then the driver's
+                 * start_streaming (iris_process_streamon_output) clears the pending DRC / drain */
+                while (f->cpre.n) drv_cap_queue(f, fpop(&f->cpre));
+                f->cap_on = 1; f->epipe = 0; f->drv_lbd = 0;   /* iris_common.c:163 */
+                if (f->sdrc && f->sdrcl) f->sdrc = f->sdrcl = 0;                   /* iris_common.c:112-121 */
+                else if (f->sd && f->sdl) { f->sd = f->sdl = 0; ST.drain_cleared_by_streamon++; }
                 if (f->reconf) { f->reconf = 0; f->src_last_out = 0; }
             }
         } else {

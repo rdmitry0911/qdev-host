@@ -107,15 +107,22 @@ the contract:
   looked for on CAPTURE), capped at 4096 and published 16-aligned; a device without a range, or with a step that
   leaves 16-aligned coded sizes off the grid, is refused; descriptions are checked by their coded size;
 - the CAPTURE compose rectangle at its origin and the plane `data_offset`, with the payload checked per picture;
-- the old sequence drained to its LAST buffer on a resolution change;
+- the old sequence drained to its LAST buffer on a resolution change; (B1 r5) a LAST is classified before its
+  buffer is held or requeued, no buffer of the retired CAPTURE generation is held, requeued or published (the unit's
+  picture there fails the unit), and the new pool is queued only after CAPTURE STREAMON;
+- (B1 r5) an ERROR CAPTURE buffer fails its unit at once (VT-V4L2-ERR-01); a drain the firmware drops across a
+  resolution change ends at the unit's bound with a clean reset (qualification hold, never a hang);
 - a picture the decoder holds is drained (`V4L2_DEC_CMD_STOP`, then START only once the LAST buffer and every
   OUTPUT buffer queued before the STOP are dequeued) within the unit's bound;
 - a fatal condition (POLLERR, a failing dequeue on either queue) reopens the instance, which first receives every
   held parameter set (avcC and later in-band, latest per id), and recovery waits for an IDR;
 - carried non-picture units are bounded at 64 KiB; nothing of a refused unit is stored, and after a discarded
-  carry the next picture unit gets the whole store;
-- a refused parameter change (SPS outside the admission, a parameter set over 1 KiB) fails its unit and every
-  following unit until an admitted SPS, then decoding resumes at an IDR (VT-V4L2-RESYNC-01).
+  carry the next picture unit gets the whole store; a picture unit refused (oversized, or an inter unit waiting for an
+  IDR) empties the carry, whose SEI was its own;
+- a refused parameter change (SPS outside the admission, a parameter set over 1 KiB, one after a slice -
+  V4L2-ADMIT-03) fails its unit and every following unit until an admitted SPS, then decoding resumes at an IDR
+  (VT-V4L2-RESYNC-01); a unit malformed only by its framing does not start that, and the parameter sets of an inter
+  unit waiting for an IDR are committed (VT-V4L2-IDR-01).
 
 **Admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
