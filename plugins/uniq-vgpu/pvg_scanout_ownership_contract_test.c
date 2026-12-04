@@ -318,6 +318,87 @@ static void test_no_free_producers(void)
      * a separate host/producer liveness contract and is not proved here. */
     destroy_state(s);
 }
+static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pending_cond = PTHREAD_COND_INITIALIZER;
+static unsigned pending_frame_ready;
+static _Thread_local bool pending_in_work;
+static void pending_ready(void *host, const qdp_frame_info *frame)
+{
+    (void)host; (void)frame;
+    pthread_mutex_lock(&pending_lock); pending_frame_ready++;
+    pthread_cond_broadcast(&pending_cond); pthread_mutex_unlock(&pending_lock);
+}
+static qmu_session_work *pending_acquire(qmu_session *s)
+{ (void)s; return (qmu_session_work *)(uintptr_t)1; }
+static qmu_session_work *pending_current(qmu_session *s)
+{ (void)s; return pending_in_work ? (qmu_session_work *)(uintptr_t)1 : NULL; }
+static qmu_session_work *pending_retain(qmu_session_work *w) { return w; }
+static void pending_release(qmu_session_work *w) { (void)w; }
+static void pending_invoke(qmu_session_work *w, void (*fn)(void *), void *opaque)
+{
+    (void)w; bool old = pending_in_work; pending_in_work = true;
+    fn(opaque); pending_in_work = old;
+}
+static void test_no_free_liveness_child(void)
+{
+    PvgState *s = create_state();
+    s->scan.front = 0; s->scan.held = 1;
+    s->scan.reserved = (1u << s->scan.nslots) - 1;
+    memset(s->scan.map, 0x5a, 4096);
+    s->display_published = true; s->fb_width = 32; s->fb_height = 32; s->fb_stride = 128;
+    s->rendering_frame_width = 32; s->rendering_frame_height = 32;
+    s->qmu_dev = (qmu_session *)(uintptr_t)1; s->pending_frames = 1; s->host_open = 1;
+    qdp_host_ops host = { .size = sizeof(host), .frame_ready = pending_ready };
+    s->host_ops = &host;
+    struct pvg_qmu_vt vt = { 0 };
+    vt.session_acquire_host_work = pending_acquire; vt.session_current_host_work = pending_current;
+    vt.session_retain_host_work = pending_retain; vt.session_release_host_work = pending_release;
+    vt.session_invoke_host_work = pending_invoke; pvg_qvt = &vt;
+    pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
+    PvgFrameJob *frame = g_new0(PvgFrameJob, 1);
+    frame->state = s; frame->frame_expected = true; frame->width = 32; frame->height = 32; frame->stride = 128;
+    frame->pixels = g_malloc(4096); memset(frame->pixels, 0x11, 4096);
+    PvgJob envelope = { .fn = pvg_frame_completed_bh, .opaque = frame, .sync = true,
+                        .owner = { .state=s, .work=(qmu_session_work *)(uintptr_t)1 } };
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pvg_loop_thread, s)) { perror("pthread_create"); _exit(2); }
+    pvg_loop_enqueue(s, &envelope);
+    pthread_mutex_lock(&s->loop_lock);
+    while (!envelope.done) pthread_cond_wait(&s->loop_cond, &s->loop_lock);
+    pthread_mutex_unlock(&s->loop_lock);
+    /* No new frame is generated. A consumer handover and the release of one
+     * modeled reservation are the only subsequent stimuli. */
+    pvg_scanout_unreserve(s, (int)s->scan.nslots - 1);
+    qdp_scanout observed;
+    if (!pvg_get_scanout(s, &observed)) _exit(2);
+    struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline); deadline.tv_sec += 1;
+    pthread_mutex_lock(&pending_lock);
+    while (!pending_frame_ready) {
+        if (pthread_cond_timedwait(&pending_cond, &pending_lock, &deadline) == ETIMEDOUT) break;
+    }
+    bool notified = pending_frame_ready > 0;
+    pthread_mutex_unlock(&pending_lock);
+    pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
+    pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
+    pthread_join(thread, NULL);
+    pthread_mutex_lock(&s->scan.lock);
+    bool latest = s->scan.front >= 0 && s->scan.front != 0 &&
+                  s->scan.map[(size_t)s->scan.front * s->scan.slot_size] == 0x11;
+    pthread_mutex_unlock(&s->scan.lock);
+    check(notified && latest, "L-01 latest accepted frame is published after slot release without another guest frame");
+    pthread_cond_destroy(&s->loop_cond); pthread_mutex_destroy(&s->loop_lock);
+    pvg_qvt = NULL; destroy_state(s);
+    _exit(notified && latest ? 0 : 1);
+}
+static void test_no_free_liveness(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) test_no_free_liveness_child();
+    int status; if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "L-02 accepted frame survives temporary slot exhaustion and handover");
+}
 static unsigned attached, valid_attach;
 static int test_attach_destination_fd(qmu_owned_display_frame *frame, void *bytes,
                                       size_t length, uint32_t stride, int fd, uint64_t offset)
@@ -375,7 +456,7 @@ int main(void)
     unsetenv("UVG_DISP_D1_DEST");
     test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth(); test_growth_failures();
     test_terminal_release_order();
-    test_no_free_producers();
+    test_no_free_producers(); test_no_free_liveness();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
