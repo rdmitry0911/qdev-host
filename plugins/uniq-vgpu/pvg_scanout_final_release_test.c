@@ -127,6 +127,13 @@ static bool settle_until(PvgState *s, LoopPred pred, const void *arg)
     for (int i = 0; i < 16; i++) if (on_loop(s, pred, arg)) return true;
     return false;
 }
+/* pred holds on the device loop in each of 4 rounds: every job a round's jobs queue (completion -> settle -> owed)
+ * runs before the next round, so a premature return would be seen */
+static bool holds(PvgState *s, LoopPred pred, const void *arg)
+{
+    for (int i = 0; i < 4; i++) if (!on_loop(s, pred, arg)) return false;
+    return true;
+}
 typedef struct { PvgState *s; unsigned char v; uint32_t w; } FrameArg;
 static void compat_frame_call(void *opaque)
 {
@@ -194,10 +201,10 @@ static void test_published_destination(void)
     terminal_value = 0x7e;
     complete(s, &ff, job);           /* the loop applies (C becomes the front) and releases ONE reference */
     SlotState k = { c, 0x7e, 0, &ff };
-    bool published = on_loop(s, p_reserved_unwritten, &k) && s->scan.front == c && ff.refs == 1;
+    bool published = holds(s, p_reserved_unwritten, &k) && s->scan.front == c && ff.refs == 1;
     frame_w(s, 0xB2, 32); int x = fetch(s);                   /* held = X, prev_held = A, C is not front any more */
     frame_w(s, 0xD4, 32);                                     /* no buffer is free unless C is reused */
-    check(published && x >= 0 && x != c && on_loop(s, p_reserved_unwritten, &k),
+    check(published && x >= 0 && x != c && holds(s, p_reserved_unwritten, &k),
           "F-01a a published DISP-D1 destination stays reserved and unwritten while QMetal's native reference "
           "outlives the device loop's release (a later frame is owed instead of written into it)");
     unsigned before = ready_calls;
@@ -240,7 +247,7 @@ static void test_dropped_retired_generation(void)
     if (s->scan.held_gen != s->scan.gen || s->scan.prev_held_gen != s->scan.gen) {
         fprintf(stderr, "invalid fixture: a fetched buffer is still of generation 1\n"); exit(2);
     }
-    bool kept = on_loop(s, p_gen1_kept, &gen1_fd) && ff.refs == 1 && ff.notified == 0;
+    bool kept = holds(s, p_gen1_kept, &gen1_fd) && ff.refs == 1 && ff.notified == 0;
     check(kept && fcntl(gen1_fd, F_GETFD) != -1 && bytes_are(cbuf, 0x5c, 4096),
           "F-02a a dropped destination of a retired generation keeps that generation mapped and unwritten while "
           "QMetal's native reference is held");
@@ -263,7 +270,7 @@ static void test_unsubmitted(void)
     ff.refs = 1;                                              /* the caller's prepare reference */
     pvg_loop_run_sync(s, free_call, job);                     /* the unsubmitted completion is discarded first */
     SlotState k = { c, 0x5c, 0, &ff };
-    check(on_loop(s, p_reserved_unwritten, &k),
+    check(holds(s, p_reserved_unwritten, &k),
           "F-03a an unsubmitted frame's destination stays reserved while the caller's reference is held");
     fake_drop(&ff);                                           /* the render worker's release: final */
     check(settle_until(s, p_returned, &k) && ff.notified == 1,
