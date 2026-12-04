@@ -53,6 +53,42 @@ static void check_bad_arg_route(const char *core, const char *label,
     if (alive) host_stop(&h);
 }
 
+/* D-W6-NEWCORE-OLDSHIM: absence of the optional queue is not a load error.
+ * The core counts attempted legacy messages; delivery is a separate concern.
+ * The backend report exposes that counter to this boundary fixture. */
+static void check_old_shim(const char *core, const char *label,
+                           const char *argument, bool host_sink)
+{
+    Host h = { 0 };
+    char args[1200], name[64];
+    const char *source = host_sink ? "qdev-host: uniq-vgpu: " :
+                                     "[uniq-vgpu-ml][display]";
+    uint64_t before, after;
+
+    snprintf(name, sizeof(name), "oldshim-%s", label);
+    snprintf(args, sizeof(args), "core=%s%s", core, argument);
+    host_start(&h, name, args, mlapi_dir);
+    if (!host_alive(&h)) {
+        check(false, "%s starts the new core without a shim queue", name);
+        return;
+    }
+    check(true, "%s starts the new core without a shim queue", name);
+    check(log_wait(&h, "legacy-log: shim lacks log queue", 3000) &&
+          log_count(&h, "legacy-log: shim lacks log queue") == 1,
+          "%s announces the fallback exactly once", name);
+    before = kv_u64(ctl(&h, "backend"), "legacy_log_messages");
+    check(starts(ctl(&h, "uiinfo 1280 800 300 190"), "ok queued"),
+          "%s accepts a live display request", name);
+    check(log_wait(&h, "[uniq-vgpu-ml][display] ui_info: mode list", 3000),
+          "%s emits the original core message", name);
+    check(log_count_source(&h, source, "ui_info: mode list") == 1,
+          "%s delivers that message once through the selected legacy sink", name);
+    after = kv_u64(ctl(&h, "backend"), "legacy_log_messages");
+    check(before != UINT64_MAX && after != UINT64_MAX && after > before,
+          "%s counts its attempted messages", name);
+    check(host_stop(&h) != -1, "%s stops its owned host", name);
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128], faults[96];
@@ -77,7 +113,11 @@ int main(int argc, char **argv)
     close(fd);
     if (shm == MAP_FAILED) return 2;
 
-    if (!getenv("UVG_W6_LOGGER_EARLY_ONLY")) {
+    if (getenv("UVG_W6_OLD_SHIM_ONLY")) {
+        check_old_shim(real_core, "default", "", false);
+        check_old_shim(real_core, "stderr", ",log=stderr", false);
+        check_old_shim(real_core, "host", ",log=host", true);
+    } else if (!getenv("UVG_W6_LOGGER_EARLY_ONLY")) {
         check_route(real_core, "default", "", false, false);
         check_route(real_core, "stderr", ",log=stderr", false, false);
         check_route(real_core, "host", ",log=host", false, true);
@@ -85,7 +125,7 @@ int main(int argc, char **argv)
         check_route(real_core_extra, "stderr", ",log=stderr", true, false);
         check_route(real_core_extra, "host", ",log=host", true, true);
     }
-    if (!getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
+    if (!getenv("UVG_W6_OLD_SHIM_ONLY") && !getenv("UVG_W6_LOGGER_EARLY_HOST_ONLY")) {
         check_bad_arg_route(real_core, "default", "", false);
         check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
         check_bad_arg_route(real_core_extra, "default", "", true);
@@ -93,8 +133,10 @@ int main(int argc, char **argv)
     }
     /* During setup failure the shim's host service window is not yet open,
      * so even a host-selected message uses the shim's stderr consumer. */
-    check_bad_arg_route(real_core, "host", ",log=host", false);
-    check_bad_arg_route(real_core_extra, "host", ",log=host", true);
+    if (!getenv("UVG_W6_OLD_SHIM_ONLY")) {
+        check_bad_arg_route(real_core, "host", ",log=host", false);
+        check_bad_arg_route(real_core_extra, "host", ",log=host", true);
+    }
     printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
     return failures ? 1 : 0;
 }
