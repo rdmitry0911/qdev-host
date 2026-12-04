@@ -58,7 +58,8 @@ int vtpv_v4l2_live(void) { return __atomic_load_n(&g_live, __ATOMIC_SEQ_CST); }
 
 struct vtpv_v4l2 {
     char      dev[128];
-    uint32_t  min_w, min_h, max_w, max_h, dev_max_w, dev_max_h;
+    uint32_t  min_w, min_h, max_w, max_h, dev_max_w, dev_max_h;   /* CODED sizes (V4L2-DOMAIN-01) */
+    uint32_t  step_w, step_h;
     int       can_drain;
     unsigned  wait_ms, drain_ms;
     uint32_t  next_id;
@@ -77,6 +78,7 @@ struct vtpv_v4l2_dec {
     psn        sps[NSPS], pps[NPPS];               /* latest admitted per id */
     uint8_t   *carry; size_t carry_len, carry_cap; /* non-VCL NALs for the next picture unit (Annex-B) */
     int        need_hdr, need_idr, out_on, cap_on, first;
+    int        resync;          /* VT-V4L2-RESYNC-01: a parameter set was refused; wait for an admitted SPS */
     mbuf       ob[NOUT]; int ob_free[NOUT]; unsigned nout;
     mbuf       cb[MAXCAP]; unsigned ncap;
     uint32_t   bpl, scan, need;                    /* need: bytes from data_offset that the rectangle's rows use */
@@ -273,11 +275,18 @@ static int try_dec_cmd(int fd, uint32_t cmd)
     return xioctl(fd, VIDIOC_TRY_DECODER_CMD, &c) == 0;
 }
 
+static uint32_t down16(uint32_t x) { return x & ~15u; }
+static uint32_t up16(uint32_t x) { return (x + 15u) & ~15u; }
+/* a frame-size step on which every multiple of 16 (an H.264 coded size, frame_mbs_only) from min is a grid point */
+static int step_ok(uint32_t step, uint32_t min) { return (step == 1 || step == 2 || step == 4 || step == 8 || step == 16) && !(min % step); }
+
 int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen)
 {
     struct v4l2_capability cap;
     struct v4l2_frmsizeenum fs;
+    struct v4l2_format f;
     vtpv_v4l2 *v;
+    uint32_t sw, sh, mw, mh;
     int fd, drain;
 
     if (errbuf && errlen) errbuf[0] = 0;
@@ -292,12 +301,13 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
         S->close(fd);
         return VTPV_ERR_UNSUPPORTED;
     }
-    if (!fmt_supported(fd, OUTQ, V4L2_PIX_FMT_H264) || !fmt_supported(fd, CAPQ, V4L2_PIX_FMT_NV12)) {
-        snprintf(errbuf, errlen, "%s (%s): no H.264 -> NV12 decode", dev, (const char *)cap.card);
+    if (!fmt_supported(fd, OUTQ, V4L2_PIX_FMT_H264)) {
+        snprintf(errbuf, errlen, "%s (%s): no H.264 decode", dev, (const char *)cap.card);
         S->close(fd);
         return VTPV_ERR_UNSUPPORTED;
     }
-    /* V4L2-DOMAIN-01: a frame-size range, or refuse (never a guessed maximum, never one entry of a list) */
+    /* V4L2-DOMAIN-01: the coded H.264 frame-size range with its step, or refuse (never a guessed maximum, never one
+     * entry of a list, never a grid the coded sizes are not on) */
     memset(&fs, 0, sizeof fs);
     fs.index = 0; fs.pixel_format = V4L2_PIX_FMT_H264;
     if (xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs)) {
@@ -306,10 +316,38 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
         return VTPV_ERR_UNSUPPORTED;
     }
     if (fs.type == V4L2_FRMSIZE_TYPE_DISCRETE || !fs.stepwise.min_width || !fs.stepwise.min_height ||
-        fs.stepwise.max_width < fs.stepwise.min_width || fs.stepwise.max_height < fs.stepwise.min_height ||
-        fs.stepwise.min_width > VTPV_V4L2_MAXDIM || fs.stepwise.min_height > VTPV_V4L2_MAXDIM) {
+        fs.stepwise.max_width < fs.stepwise.min_width || fs.stepwise.max_height < fs.stepwise.min_height) {
         snprintf(errbuf, errlen, "%s: H.264 frame sizes are %s (only a range is served)", dev,
                  fs.type == V4L2_FRMSIZE_TYPE_DISCRETE ? "a discrete list" : "not a usable range");
+        S->close(fd);
+        return VTPV_ERR_UNSUPPORTED;
+    }
+    sw = fs.type == V4L2_FRMSIZE_TYPE_STEPWISE ? fs.stepwise.step_width : 1;    /* CONTINUOUS: step 1 */
+    sh = fs.type == V4L2_FRMSIZE_TYPE_STEPWISE ? fs.stepwise.step_height : 1;
+    mw = down16(fs.stepwise.max_width < VTPV_V4L2_MAXDIM ? fs.stepwise.max_width : VTPV_V4L2_MAXDIM);
+    mh = down16(fs.stepwise.max_height < VTPV_V4L2_MAXDIM ? fs.stepwise.max_height : VTPV_V4L2_MAXDIM);
+    if (!step_ok(sw, fs.stepwise.min_width) || !step_ok(sh, fs.stepwise.min_height)) {
+        snprintf(errbuf, errlen, "%s: H.264 frame sizes %ux%u.. step %ux%u: not every 16-aligned coded size is on that "
+                 "grid (not served)", dev, fs.stepwise.min_width, fs.stepwise.min_height, sw, sh);
+        S->close(fd);
+        return VTPV_ERR_UNSUPPORTED;
+    }
+    if (mw < up16(fs.stepwise.min_width) || mh < up16(fs.stepwise.min_height)) {
+        snprintf(errbuf, errlen, "%s: H.264 frame sizes %ux%u..%ux%u hold no 16-aligned coded size up to %u", dev,
+                 fs.stepwise.min_width, fs.stepwise.min_height, fs.stepwise.max_width, fs.stepwise.max_height,
+                 VTPV_V4L2_MAXDIM);
+        S->close(fd);
+        return VTPV_ERR_UNSUPPORTED;
+    }
+    /* dev-decoder.rst "Querying capabilities": the raw (CAPTURE) formats are those of the current coded format, so
+     * H.264 is selected on OUTPUT before NV12 is looked for */
+    memset(&f, 0, sizeof f);
+    f.type = OUTQ;
+    f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264; f.fmt.pix_mp.num_planes = 1;
+    f.fmt.pix_mp.width = up16(fs.stepwise.min_width); f.fmt.pix_mp.height = up16(fs.stepwise.min_height);
+    if (xioctl(fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_H264 ||
+        !fmt_supported(fd, CAPQ, V4L2_PIX_FMT_NV12)) {
+        snprintf(errbuf, errlen, "%s (%s): no H.264 -> NV12 decode", dev, (const char *)cap.card);
         S->close(fd);
         return VTPV_ERR_UNSUPPORTED;
     }
@@ -320,8 +358,8 @@ int vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen
     snprintf(v->dev, sizeof v->dev, "%s", dev);
     v->min_w = fs.stepwise.min_width; v->min_h = fs.stepwise.min_height;
     v->dev_max_w = fs.stepwise.max_width; v->dev_max_h = fs.stepwise.max_height;
-    v->max_w = v->dev_max_w < VTPV_V4L2_MAXDIM ? v->dev_max_w : VTPV_V4L2_MAXDIM;
-    v->max_h = v->dev_max_h < VTPV_V4L2_MAXDIM ? v->dev_max_h : VTPV_V4L2_MAXDIM;
+    v->max_w = mw; v->max_h = mh;
+    v->step_w = sw; v->step_h = sh;
     v->can_drain = drain;
     v->wait_ms = VTPV_V4L2_WAIT_MS;
     v->drain_ms = VTPV_V4L2_DRAIN_MS;
@@ -347,8 +385,8 @@ void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n)
 {
     if (!buf || !n) return;
     if (!v) { buf[0] = 0; return; }
-    snprintf(buf, n, "frame sizes %ux%u..%ux%u (device max %ux%u), drain %s", v->min_w, v->min_h, v->max_w, v->max_h,
-             v->dev_max_w, v->dev_max_h, v->can_drain ? "yes" : "no");
+    snprintf(buf, n, "coded frame sizes %ux%u..%ux%u (device max %ux%u, step %ux%u), drain %s", v->min_w, v->min_h,
+             v->max_w, v->max_h, v->dev_max_w, v->dev_max_h, v->step_w, v->step_h, v->can_drain ? "yes" : "no");
 }
 
 int vtpv_v4l2_query_caps(vtpv_v4l2 *v, vtpv_caps *out, size_t out_cap)
@@ -413,7 +451,7 @@ static int open_fd(vtpv_v4l2_dec *d)
     if (d->fd < 0) return VTPV_ERR_BACKEND;
     memset(&f, 0, sizeof f);
     f.type = OUTQ;
-    f.fmt.pix_mp.width = d->w; f.fmt.pix_mp.height = d->h;
+    f.fmt.pix_mp.width = up16(d->w); f.fmt.pix_mp.height = up16(d->h);   /* the coded size (a placeholder) */
     f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264; f.fmt.pix_mp.num_planes = 1;
     f.fmt.pix_mp.plane_fmt[0].sizeimage = (d->w * d->h * 3 / 2 > (2u << 20)) ? d->w * d->h * 3 / 2 : (2u << 20);
     if (xioctl(d->fd, VIDIOC_S_FMT, &f)) goto fail;
@@ -544,7 +582,10 @@ int vtpv_v4l2_open_decoder(vtpv_v4l2 *v, uint32_t codec, uint32_t width, uint32_
     *out = NULL;
     if (!v) return VTPV_ERR_MALFORMED;
     if (codec != VTPV_CODEC_H264) return VTPV_ERR_UNSUPPORTED;
-    if (width < v->min_w || height < v->min_h || width > v->max_w || height > v->max_h) return VTPV_ERR_UNSUPPORTED;
+    /* V4L2-DOMAIN-01 on the CODED size (16-aligned, frame_mbs_only); max_* are 16-aligned, so visible <= max too */
+    if (!width || !height || width > VTPV_V4L2_MAXDIM || height > VTPV_V4L2_MAXDIM || up16(width) < v->min_w ||
+        up16(height) < v->min_h || up16(width) > v->max_w || up16(height) > v->max_h)
+        return VTPV_ERR_UNSUPPORTED;
     if (!extradata || extradata_len < 7 || extradata[0] != 1) return VTPV_ERR_MALFORMED;
     for (i = 0; i < MAXDEC; i++) if (!v->decs[i]) { slot = i; break; }
     if (slot < 0) return VTPV_ERR_NO_SLOTS;
@@ -634,9 +675,15 @@ static int reclaim_output(vtpv_v4l2_dec *d)
 /* Service events and buffers until this unit's picture (timestamp == d->seq) is held, within the bound, draining
  * a deferred picture (VT-V4L2-DEFER-01) and following a resolution change (VT-V4L2-SRC-01). VTPV_OK, VTPV_ERR_BACKEND
  * (this unit has no usable picture; the instance stays) or R_FATAL. */
+static int all_output_back(const vtpv_v4l2_dec *d)
+{
+    for (unsigned i = 0; i < d->nout; i++) if (!d->ob_free[i]) return 0;
+    return 1;
+}
+
 static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
 {
-    int draining = 0, src = 0, got = 0, pic_err = 0;
+    int draining = 0, drained_last = 0, src = 0, got = 0, pic_err = 0;
     for (;;) {
         double t = now_ms(), left = deadline - t;
         short rev = 0;
@@ -646,7 +693,14 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
             draining = 1;
             d->st.drains++;
         }
-        if (S->poll1(d->fd, POLLIN | POLLOUT | POLLPRI, &rev, left > 5 ? 5 : (int)left + 1) < 0 && errno != EINTR)
+        /* VT-V4L2-DEFER-01 drain completion (dev-decoder.rst "Drain"): the LAST CAPTURE buffer AND every OUTPUT
+         * buffer queued before STOP dequeued (one unit in flight: every OUTPUT buffer queued now), then START */
+        if (draining && drained_last && all_output_back(d)) {
+            if (dec_cmd(d, V4L2_DEC_CMD_START) != VTPV_OK) return R_FATAL;   /* EBUSY included: reset */
+            return got ? VTPV_OK : VTPV_ERR_BACKEND;
+        }
+        if (S->poll1(d->fd, drained_last ? (POLLOUT | POLLPRI) : (POLLIN | POLLOUT | POLLPRI), &rev,
+                     left > 5 ? 5 : (int)left + 1) < 0 && errno != EINTR)
             return R_FATAL;
         if ((rev & POLLERR) && d->cap_on) return R_FATAL;
         if (rev & POLLPRI) {
@@ -658,7 +712,7 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
             }
         }
         if (reclaim_output(d) != VTPV_OK) return R_FATAL;
-        if (!d->cap_on) continue;
+        if (!d->cap_on || drained_last) continue;
         for (;;) {
             struct v4l2_plane pl[1];
             struct v4l2_buffer b;
@@ -693,9 +747,8 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
                     break;
                 }
                 if (!draining) return R_FATAL;                 /* an unsolicited end of stream */
-                if (dec_cmd(d, V4L2_DEC_CMD_START) != VTPV_OK) return R_FATAL;
-                draining = 0;
-                return got ? VTPV_OK : VTPV_ERR_BACKEND;
+                drained_last = 1;                              /* START once the OUTPUT side is back too */
+                break;
             }
         }
         if (src || draining) continue;
@@ -707,7 +760,7 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
 int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len, vtpv_v4l2_frame *out)
 {
     size_t s = 0, len = 0, add = 0, hdr = 0;
-    int has_vcl = 0, idr = 0, bi = -1, rc;
+    int has_vcl = 0, idr = 0, ref = 0, has_ps = 0, has_sps = 0, bi = -1, rc;
     uint8_t *dst;
     unsigned i;
 
@@ -723,55 +776,78 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
         }
     }
     if (d->fd < 0 && fatal_reset(d) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
-    /* walk the NAL units: framing, admission of in-band SPS, parameter-set ids and sizes, VCL presence */
+    /* walk the NAL units: framing, admission of in-band SPS, parameter-set ids and sizes, VCL presence. Nothing is
+     * stored or sent before every check of the unit has passed (VT-V4L2-RESYNC-01). */
+    rc = VTPV_OK;
     while (s + (size_t)d->nls <= sample_len) {
         size_t nl = 0;
         for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
         s += (size_t)d->nls;
-        if (!nl || nl > sample_len - s) { d->st.errors++; return VTPV_ERR_MALFORMED; }
+        if (!nl || nl > sample_len - s) { rc = VTPV_ERR_MALFORMED; break; }
         int t = sample[s] & 0x1f;
         if (t == 7 || t == 8) {
-            if (nl > VTPV_V4L2_PS_MAX) { d->st.errors++; return VTPV_ERR_TOO_LARGE; }
-            if (ps_id(sample + s, nl) < 0) { d->st.errors++; return VTPV_ERR_MALFORMED; }
+            has_ps = 1;
+            if (nl > VTPV_V4L2_PS_MAX) { rc = VTPV_ERR_TOO_LARGE; break; }
+            if (ps_id(sample + s, nl) < 0) { rc = VTPV_ERR_MALFORMED; break; }
         }
         if (t == 7) {
             const char *why = NULL;
-            if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { d->st.errors++; return VTPV_ERR_UNSUPPORTED; }
+            if (vtpv_v4l2_h264_admit(sample + s, nl, &why) != 1) { rc = VTPV_ERR_UNSUPPORTED; break; }
+            has_sps = 1;
         }
-        if (t >= 1 && t <= 5) has_vcl = 1;
+        if (t >= 1 && t <= 5) { has_vcl = 1; if (sample[s] & 0x60) ref = 1; }
         if (t == 5) idr = 1;
         len += 4 + nl;
         s += nl;
     }
-    if (s != sample_len) { d->st.errors++; return VTPV_ERR_MALFORMED; }
+    if (rc == VTPV_OK && s != sample_len) rc = VTPV_ERR_MALFORMED;
+    if (rc != VTPV_OK) {
+        /* a refused parameter change: the decoder never sees it and the store keeps the last coherent sets; the
+         * following units would decode against the old ones, so they fail until an admitted SPS (VT-V4L2-RESYNC-01) */
+        if (has_ps) { d->resync = 1; d->carry_len = 0; d->need_hdr = 1; }
+        d->st.errors++;
+        return rc;
+    }
+    if (d->resync && !has_sps) { d->st.errors++; return VTPV_ERR_BACKEND; }   /* no device work, nothing stored */
+    if (has_vcl && (d->need_idr || d->resync) && !idr) { d->st.errors++; return VTPV_ERR_BACKEND; }
+    if (!has_vcl && d->carry_len + len > VTPV_V4L2_CARRY_MAX) {    /* VT-V4L2-CARRY-01, before anything is stored */
+        d->carry_len = 0;
+        d->need_hdr = 1;                                   /* the discarded carry's parameter sets: re-supplied */
+        d->st.carry_overflows++;
+        d->st.errors++;
+        return VTPV_ERR_TOO_LARGE;
+    }
+    if (d->resync) { d->resync = 0; d->need_idr = 1; }     /* an admitted SPS: recovery at an IDR (this or later) */
     /* the unit is well formed and admitted: its parameter sets are now the held ones (VT-V4L2-FATAL-01) */
     for (s = 0; s < sample_len; ) {
         size_t nl = 0;
         for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
         s += (size_t)d->nls;
         int t = sample[s] & 0x1f;
-        if ((t == 7 || t == 8) && ps_store(d, sample + s, nl) != VTPV_OK) { d->st.errors++; return VTPV_ERR_BACKEND; }
+        if ((t == 7 || t == 8) && ps_store(d, sample + s, nl) != VTPV_OK) {
+            d->need_hdr = 1;                               /* partially stored: re-supply the store, resync */
+            d->resync = 1;
+            d->st.errors++;
+            return VTPV_ERR_BACKEND;
+        }
         s += nl;
     }
     if (!has_vcl) {                                        /* parameter sets / SEI: carried to the next picture unit */
-        if (d->carry_len + len > VTPV_V4L2_CARRY_MAX) {    /* VT-V4L2-CARRY-01 */
-            d->carry_len = 0;
-            d->st.carry_overflows++;
-            d->st.errors++;
-            return VTPV_ERR_TOO_LARGE;
-        }
         for (s = 0; s < sample_len; ) {
             size_t nl = 0;
             for (int k = 0; k < d->nls; k++) nl = nl << 8 | sample[s + k];
             s += (size_t)d->nls;
             if (append(&d->carry, &d->carry_len, &d->carry_cap, (const uint8_t *)"\0\0\0\1", 4) ||
-                append(&d->carry, &d->carry_len, &d->carry_cap, sample + s, nl)) { d->st.errors++; return VTPV_ERR_BACKEND; }
+                append(&d->carry, &d->carry_len, &d->carry_cap, sample + s, nl)) {
+                d->need_hdr = 1;                           /* the store holds what the carry lost */
+                d->st.errors++;
+                return VTPV_ERR_BACKEND;
+            }
             s += nl;
         }
         d->st.dropped++;
         return VTPV_DROPPED;
     }
-    if (d->need_idr && !idr) { d->st.errors++; return VTPV_ERR_BACKEND; } /* after a reset: wait for an IDR */
     /* a free OUTPUT buffer (one unit in flight: the previous one is back within its own wait) */
     double t0 = now_ms(), deadline = t0 + (d->first ? 2.0 : 1.0) * d->wait_ms;
     for (rc = VTPV_OK;;) {
@@ -787,7 +863,12 @@ int vtpv_v4l2_decode(vtpv_v4l2_dec *d, const uint8_t *sample, size_t sample_len,
     if (rc == VTPV_OK) {
         hdr = d->need_hdr ? ps_header(d, NULL) : 0;
         add = hdr + d->carry_len + len;
-        if (add > d->ob[bi].len) { d->st.errors++; return VTPV_ERR_TOO_LARGE; }
+        if (add > d->ob[bi].len) {                         /* the unit never reaches the decoder */
+            d->need_hdr = 1;                               /* its parameter sets (stored) go with the next unit */
+            if (ref) d->need_idr = 1;                      /* a lost reference picture: inter units would mispredict */
+            d->st.errors++;
+            return VTPV_ERR_TOO_LARGE;
+        }
         dst = d->ob[bi].p;
         len = 0;
         if (hdr) len = ps_header(d, dst);

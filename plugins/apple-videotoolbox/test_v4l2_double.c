@@ -37,6 +37,10 @@ typedef struct dfd {
     uint32_t out_w, out_h;
     int      out_on, cap_on, geom_known, reconf, src_last_out, last_dequeued, epipe, stopped, stop_req, fatal;
     int      first_out_done;
+    int      out_set;                                 /* H.264 selected on OUTPUT (S_FMT)                        */
+    int      drain_on, drain_last;                    /* a drain in progress; its LAST dequeued                  */
+    int      queued[DOUT], prestop[DOUT], lag[DOUT];  /* OUTPUT: not yet dequeued; queued before the STOP; delay */
+    fifo     ol;                                      /* consumed OUTPUT buffers still lagging                    */
     geom     g;
     uint32_t fmt_w, scan, bpl, sizeimage;
     pic      pend;
@@ -227,7 +231,26 @@ static void process(dfd *f)
             }
         }
         fpop(&f->oq);
-        fpush(&f->odone, h);
+        if (C.out_lag) { f->lag[h] = C.out_lag; fpush(&f->ol, h); }
+        else fpush(&f->odone, h);
+    }
+}
+
+/* dev-decoder.rst "Drain": complete once LAST and every OUTPUT buffer queued before the STOP are dequeued */
+static void drain_check(dfd *f)
+{
+    if (!f->drain_on || !f->drain_last) return;
+    for (int i = 0; i < DOUT; i++) if (f->prestop[i]) return;
+    f->drain_on = 0;
+    ST.drains_completed++;
+}
+
+static void lag_tick(dfd *f)
+{
+    for (int k = f->ol.n; k > 0; k--) {
+        int h = fpop(&f->ol);
+        if (--f->lag[h] <= 0) fpush(&f->odone, h);
+        else fpush(&f->ol, h);
     }
 }
 
@@ -288,7 +311,11 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         struct v4l2_fmtdesc *d = arg;
         if (d->index) return fail(EINVAL);
         if (d->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) { d->pixelformat = V4L2_PIX_FMT_H264; return 0; }
-        if (d->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) { d->pixelformat = V4L2_PIX_FMT_NV12; return 0; }
+        if (d->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+            if (C.cap_after_out && !f->out_set) return fail(EINVAL);   /* raw formats of the coded format only */
+            d->pixelformat = V4L2_PIX_FMT_NV12;
+            return 0;
+        }
         return fail(EINVAL);
     }
     case VIDIOC_ENUM_FRAMESIZES: {
@@ -301,6 +328,13 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             return 0;
         }
         if (s->index) return fail(EINVAL);
+        if (C.frmsize == 4) {
+            s->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+            s->stepwise.min_width = C.fs_min_w; s->stepwise.min_height = C.fs_min_h;
+            s->stepwise.max_width = C.fs_max_w; s->stepwise.max_height = C.fs_max_h;
+            s->stepwise.step_width = C.fs_step_w; s->stepwise.step_height = C.fs_step_h;
+            return 0;
+        }
         s->type = C.frmsize == 3 ? V4L2_FRMSIZE_TYPE_CONTINUOUS : V4L2_FRMSIZE_TYPE_STEPWISE;
         s->stepwise.min_width = C.frmsize == 3 ? 16 : 96; s->stepwise.min_height = C.frmsize == 3 ? 16 : 96;
         s->stepwise.max_width = C.frmsize == 3 ? 1920 : 8192; s->stepwise.max_height = C.frmsize == 3 ? 1088 : 8192;
@@ -310,7 +344,11 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     case VIDIOC_S_FMT: case VIDIOC_G_FMT: {
         struct v4l2_format *x = arg;
         if (x->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-            if (req == VIDIOC_S_FMT) { f->out_w = x->fmt.pix_mp.width; f->out_h = x->fmt.pix_mp.height; }
+            if (req == VIDIOC_S_FMT) {
+                if (x->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_H264) return fail(EINVAL);
+                f->out_w = x->fmt.pix_mp.width; f->out_h = x->fmt.pix_mp.height;
+                f->out_set = 1;
+            }
             x->fmt.pix_mp.width = f->out_w; x->fmt.pix_mp.height = f->out_h;
             x->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264; x->fmt.pix_mp.num_planes = 1;
             x->fmt.pix_mp.plane_fmt[0].sizeimage = OUTLEN;
@@ -348,8 +386,17 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         struct v4l2_decoder_cmd *c = arg;
         if (C.no_drain || (c->cmd != V4L2_DEC_CMD_STOP && c->cmd != V4L2_DEC_CMD_START)) return fail(EINVAL);
         if (req == VIDIOC_TRY_DECODER_CMD) return 0;
-        if (c->cmd == V4L2_DEC_CMD_STOP) { f->stop_req = 1; ST.stops++; }
-        else { f->stopped = 0; f->epipe = 0; ST.starts++; }
+        if (f->drain_on) {                                /* not while a drain is in progress */
+            if (c->cmd == V4L2_DEC_CMD_START) ST.start_ebusy++; else ST.stop_ebusy++;
+            return fail(EBUSY);
+        }
+        if (c->cmd == V4L2_DEC_CMD_STOP) {
+            f->stop_req = 1; ST.stops++;
+            f->drain_on = 1; f->drain_last = 0;
+            for (int i = 0; i < DOUT; i++) f->prestop[i] = f->queued[i];
+        } else {
+            f->stopped = 0; f->epipe = 0; ST.starts++;
+        }
         process(f);
         return 0;
     }
@@ -362,7 +409,8 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             f->nout = rb->count > DOUT ? DOUT : (int)rb->count;
             for (int i = 0; i < f->nout; i++) { f->ob[i].mem = calloc(1, OUTLEN); f->ob[i].len = OUTLEN; }
             rb->count = (uint32_t)f->nout;
-            fclear(&f->oq); fclear(&f->odone);
+            fclear(&f->oq); fclear(&f->odone); fclear(&f->ol);
+            memset(f->queued, 0, sizeof f->queued); memset(f->prestop, 0, sizeof f->prestop);
             return 0;
         }
         if (rb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) return fail(EINVAL);
@@ -386,6 +434,8 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             if (!cap) {
                 if (!f->odone.n) return fail(EAGAIN);
                 int h = fpop(&f->odone);
+                f->queued[h] = 0; f->prestop[h] = 0;
+                drain_check(f);
                 if (f->ob[h].outerr) return fail(EIO);   /* only this dequeue fails: the client must route it itself */
                 b->index = (uint32_t)h; b->flags = 0;
                 b->timestamp.tv_sec = (time_t)(f->ob[h].ts / 1000000u); b->timestamp.tv_usec = (suseconds_t)(f->ob[h].ts % 1000000u);
@@ -401,6 +451,7 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             if (c->flags & V4L2_BUF_FLAG_LAST) {
                 f->epipe = 1; ST.lasts_dequeued++;
                 if (f->src_last_out) f->last_dequeued = 1;
+                if (f->drain_on) { f->drain_last = 1; drain_check(f); }
             }
             return 0;
         }
@@ -414,6 +465,12 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         if (cap) { fpush(&f->cq, (int)b->index); process(f); return 0; }
         x->used = b->m.planes[0].bytesused;
         x->ts = (uint64_t)b->timestamp.tv_sec * 1000000u + (uint64_t)b->timestamp.tv_usec;
+        f->queued[b->index] = 1;
+        ST.out_qbufs++;
+        if (C.snap_seq && x->ts == C.snap_seq) {
+            ST.snap_len = x->used < sizeof ST.snap ? x->used : sizeof ST.snap;
+            memcpy(ST.snap, x->mem, ST.snap_len);
+        }
         x->geom_done = 0;
         x->outerr = C.outerr_seq && x->ts == C.outerr_seq && !g_outerr_fired;
         if (x->outerr) g_outerr_fired = 1;
@@ -429,9 +486,10 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     }
     case VIDIOC_STREAMON: case VIDIOC_STREAMOFF: {
         int t = *(int *)arg, on = req == VIDIOC_STREAMON;
+        if (!on) { f->drain_on = 0; memset(f->prestop, 0, sizeof f->prestop); }   /* STREAMOFF aborts a drain */
         if (t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             f->out_on = on;
-            if (!on) { fclear(&f->oq); fclear(&f->odone); }
+            if (!on) { fclear(&f->oq); fclear(&f->odone); fclear(&f->ol); memset(f->queued, 0, sizeof f->queued); }
         } else if (t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
             if (!on) {
                 if (f->src_last_out && !f->last_dequeued) ST.src_streamoff_before_last++;
@@ -459,6 +517,7 @@ static int d_poll1(int fd, short events, short *rev, int ms)
     *rev = 0;
     if (!f) return fail(EBADF);
     process(f);
+    lag_tick(f);
     if (f->fatal) r = POLLERR;
     else {
         if (f->ev.n) r |= POLLPRI;

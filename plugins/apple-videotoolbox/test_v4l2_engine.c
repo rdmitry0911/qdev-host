@@ -205,7 +205,7 @@ static void t_domain(void)
     vtpv_v4l2_describe(v, d, sizeof d);
     int qc = v ? vtpv_v4l2_query_caps(v, caps, sizeof buf) : -1;
     check(rc == VTPV_OK && qc == 1 && cc->max_width == 4096 && cc->max_height == 4096 &&
-          strstr(d, "96x96..4096x4096 (device max 8192x8192), drain yes"),
+          strstr(d, "coded frame sizes 96x96..4096x4096 (device max 8192x8192, step 1x1), drain yes"),
           "V4L2-DOMAIN-01: stepwise 96..8192 -> caps max %ux%u (the H.264 domain cap 4096); %s", cc->max_width, cc->max_height, d);
     check(vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 64, 64, s.rec, s.rl, &dec) == VTPV_ERR_UNSUPPORTED && !dec &&
           vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 4112, 2160, s.rec, s.rl, &dec) == VTPV_ERR_UNSUPPORTED && !dec &&
@@ -227,6 +227,47 @@ static void t_domain(void)
           strstr(d, "drain no"), "V4L2-DOMAIN-01: continuous 16..1920x1088 -> caps max %ux%u; %s", cc->max_width, cc->max_height, d);
     check(v && vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 1920, 1200, s.rec, s.rl, &dec) == VTPV_ERR_UNSUPPORTED,
           "V4L2-DOMAIN-01: 1920x1200 above that device's 1088 refused");
+    vtpv_v4l2_close(v); v = NULL;
+
+    /* coded vs visible size, step grids, the OUTPUT-first format query */
+    struct { uint32_t mnw, mnh, mxw, mxh, sw, sh; int ok; uint32_t capw, caph; const char *what; } g[] = {
+        { 96, 96, 4096, 2304, 16, 16, 1, 4096, 2304, "stepwise 96..4096x2304 step 16 (every coded size on the grid)" },
+        { 96, 96, 4096, 4096, 32, 32, 0, 0, 0, "step 32 (1088 = 96 + 31x32 is on it, 1072 is not): refused" },
+        { 90, 90, 4096, 4096, 4, 4, 0, 0, 0, "min 90 step 4 (no 16-aligned size on the grid): refused" },
+        { 96, 96, 1912, 1080, 1, 1, 1, 1904, 1072, "max 1912x1080 step 1: published 1904x1072 (coded 16-aligned)" },
+        { 96, 96, 1920, 1080, 3, 3, 0, 0, 0, "step 3: refused" },
+    };
+    for (unsigned k = 0; k < sizeof g / sizeof g[0]; k++) {
+        memset(&c, 0, sizeof c);
+        c.frmsize = 4; c.fs_min_w = g[k].mnw; c.fs_min_h = g[k].mnh; c.fs_max_w = g[k].mxw; c.fs_max_h = g[k].mxh;
+        c.fs_step_w = g[k].sw; c.fs_step_h = g[k].sh;
+        v4d_install(&c);
+        err[0] = 0;
+        rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+        qc = v ? vtpv_v4l2_query_caps(v, caps, sizeof buf) : -1;
+        if (g[k].ok)
+            check(rc == VTPV_OK && qc == 1 && cc->max_width == g[k].capw && cc->max_height == g[k].caph,
+                  "V4L2-DOMAIN-01: %s -> caps max %ux%u", g[k].what, cc->max_width, cc->max_height);
+        else
+            check(rc == VTPV_ERR_UNSUPPORTED && !v && strstr(err, "grid"), "V4L2-DOMAIN-01: %s (%s)", g[k].what, err);
+        if (k == 3 && v) {
+            check(vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 1904, 1080, s.rec, s.rl, &dec) == VTPV_ERR_UNSUPPORTED && !dec &&
+                  vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 1910, 1072, s.rec, s.rl, &dec) == VTPV_ERR_UNSUPPORTED && !dec &&
+                  vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 1904, 1072, s.rec, s.rl, &dec) == VTPV_OK && dec,
+                  "V4L2-DOMAIN-01: visible 1904x1080 (coded 1904x1088 > 1080) and 1910x1072 (coded 1920 > 1912) refused; "
+                  "1904x1072 opens");
+            vtpv_v4l2_close_decoder(dec); dec = NULL;
+            check(vtpv_v4l2_open_decoder(v, VTPV_CODEC_H264, 88, 88, s.rec, s.rl, &dec) == VTPV_OK && dec,
+                  "V4L2-DOMAIN-01: visible 88x88 below the device minimum 96 has coded size 96x96: opens");
+            vtpv_v4l2_close_decoder(dec); dec = NULL;
+        }
+        vtpv_v4l2_close(v); v = NULL;
+    }
+    memset(&c, 0, sizeof c); c.cap_after_out = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    check(rc == VTPV_OK && v, "V4L2-DOMAIN-01: a decoder listing CAPTURE formats only for the selected coded format: "
+          "H.264 is set on OUTPUT before NV12 is looked for (rc %d %s)", rc, err);
     vtpv_v4l2_close(v);
     v4d_uninstall();
 }
@@ -327,6 +368,23 @@ static void t_defer(void)
     check(count_exact(&r, 0, 10) == 10 && r.st.drains == 10 && d->stops == 10 && d->starts == 10 && !r.st.foreign && !r.st.reopens,
           "VT-V4L2-DEFER-01: a decoder holding every picture: %d/10 units return their own picture in decode order (drains %u, "
           "STOP %d / START %d, foreign %u)", count_exact(&r, 0, 10), r.st.drains, d->stops, d->starts, r.st.foreign);
+    /* independent queue order: the drain's LAST comes before the OUTPUT buffer is dequeueable; START only after both */
+    memset(&c, 0, sizeof c); c.defer = 1; c.out_lag = 4;
+    run_be(&c, &s, 300, 5, &r);
+    check(count_exact(&r, 0, 10) == 10 && r.st.drains == 10 && d->drains_completed == 10 && d->starts == 10 &&
+          !d->start_ebusy && !d->stop_ebusy && !r.st.reopens,
+          "VT-V4L2-DEFER-01: OUTPUT buffers completing after the drain's LAST: %d/10 exact, START only once both queues "
+          "were drained (completed %d, START EBUSY %d, reopens %u)", count_exact(&r, 0, 10), d->drains_completed,
+          d->start_ebusy, r.st.reopens);
+    tstream s3;
+    ts_simple(&s3, 640, 360, 3, 0);
+    c.out_lag = 1000000;                                    /* the OUTPUT side never completes within the bound */
+    run_be(&c, &s3, 60, 5, &r);
+    check(r.rc[0] == VTPV_ERR_BACKEND && r.ms[0] < 2 * 60 + 40 && r.st.timeouts >= 1 && r.st.reopens >= 1 &&
+          !d->start_ebusy, "VT-V4L2-DEFER-01: a drain whose OUTPUT side does not complete: the unit fails at the bound "
+          "(%.0f ms), the instance is reset, START never sent early (EBUSY %d)", r.ms[0], d->start_ebusy);
+    ts_free(&s3);
+    memset(&c, 0, sizeof c); c.defer = 1;
     c.no_drain = 1;
     run_be(&c, &s, 60, 5, &r);
     check(r.rc[0] == VTPV_ERR_BACKEND && r.ms[0] < 2 * 60 + 40 && r.st.timeouts >= 1 && r.st.reopens >= 1 && r.rc[1] == VTPV_ERR_BACKEND &&
@@ -339,21 +397,85 @@ static void t_carry(void)
 {
     v4d_cfg c; rres r; tstream s;
     static uint8_t sei[8192];
-    uint8_t pps[1200];
-    size_t ls = mk_sei(sei, sizeof sei);
+    uint8_t ppsb[64], ppsc[64], ppsa[64];
+    size_t ls = mk_sei(sei, sizeof sei), lb = mk_pps(ppsb, 0xB2, 0), lc = mk_pps(ppsc, 0xC3, 0), la = mk_pps(ppsa, 0xA1, 0);
+    const v4d_stats *d = v4d_get_stats();
     ts_init(&s, 640, 360, 2);
-    for (int i = 0; i < 8; i++) { const uint8_t *p[1] = { sei }; size_t l[1] = { ls }; ts_add(&s, p, l, 1); }
-    ts_slice(&s, 1);
-    { size_t lp = mk_pps(pps, 0xC3, 1100); const uint8_t *p[1] = { pps }; size_t l[1] = { lp }; ts_add(&s, p, l, 1); }
-    ts_slice(&s, 0);
+    ts_slice(&s, 1);                                                                      /* 0: IDR (seq 1) */
+    { const uint8_t *p[2] = { ppsb, sei }; size_t l[2] = { lb, ls }; ts_add(&s, p, l, 2); }  /* 1: PPS B + SEI, carried */
+    for (int i = 0; i < 6; i++) { const uint8_t *p[1] = { sei }; size_t l[1] = { ls }; ts_add(&s, p, l, 1); } /* 2-7 */
+    { const uint8_t *p[2] = { ppsc, sei }; size_t l[2] = { lc, ls }; ts_add(&s, p, l, 2); }  /* 8: PPS C: overflow */
+    ts_slice(&s, 0); ts_slice(&s, 0);                                                     /* 9-10: P (seq 2, 3) */
+    memset(&c, 0, sizeof c); c.snap_seq = 2;
+    run_be(&c, &s, 300, 50, &r);
+    int drops = 0; for (int i = 1; i < 8; i++) drops += r.rc[i] == VTPV_DROPPED;
+    check(drops == 7 && r.rc[8] == VTPV_ERR_TOO_LARGE && r.st.carry_overflows == 1 && count_exact(&r, 9, 11) == 2 &&
+          count_exact(&r, 0, 1) == 1,
+          "VT-V4L2-CARRY-01: 7 carried units (~56 KiB), the 8th would pass 64 KiB -> rc %d, the carry emptied; the "
+          "following inter units decode exact (%d/2)", r.rc[8], count_exact(&r, 9, 11));
+    check(d->snap_len && contains(d->snap, d->snap_len, ppsb, lb) && !contains(d->snap, d->snap_len, ppsc, lc) &&
+          !contains(d->snap, d->snap_len, sei, 64),
+          "VT-V4L2-CARRY-01: the next picture unit is preceded by the store (PPS B of the discarded carry), not by the "
+          "overflowing unit's PPS C (never stored) nor the discarded SEI");
+    ts_free(&s);
+    (void)la;
+
+    /* a picture unit larger than the OUTPUT buffer: a non-reference one is just lost, a reference one makes the
+     * following inter units wait for an IDR (they would predict from a picture the decoder never had) */
+    size_t bn = (size_t)1200 << 10;
+    uint8_t *bigsl = malloc(bn);
+    ts_simple(&s, 640, 360, 2, 0);                                          /* 0 IDR, 1 P */
+    mk_slice(bigsl, 0, 5, bn); bigsl[0] = 0x01;                             /* nal_ref_idc 0 */
+    { const uint8_t *p[1] = { bigsl }; size_t l[1] = { bn }; ts_add(&s, p, l, 1); }   /* 2: non-ref, too large */
+    ts_slice(&s, 0);                                                        /* 3: P */
+    mk_slice(bigsl, 0, 6, bn);                                              /* nal_ref_idc 2 */
+    { const uint8_t *p[1] = { bigsl }; size_t l[1] = { bn }; ts_add(&s, p, l, 1); }   /* 4: reference, too large */
+    ts_slice(&s, 0); ts_slice(&s, 1); ts_slice(&s, 0);                      /* 5 P fails, 6 IDR, 7 P */
+    free(bigsl);
     memset(&c, 0, sizeof c);
     run_be(&c, &s, 300, 50, &r);
-    int drops = 0; for (int i = 0; i < 7; i++) drops += r.rc[i] == VTPV_DROPPED;
-    check(drops == 7 && r.rc[7] == VTPV_ERR_TOO_LARGE && r.st.carry_overflows == 1 && r.rc[8] == VTPV_OK && r.exact[8],
-          "VT-V4L2-CARRY-01: 7 SEI units of 8 KiB carried, the 8th would pass 64 KiB -> rc %d, the carry emptied, the next "
-          "picture unit decodes exact", r.rc[7]);
-    check(r.rc[9] == VTPV_ERR_TOO_LARGE && r.rc[10] == VTPV_OK && r.exact[10],
-          "VT-V4L2-CARRY-01: a parameter set over 1 KiB fails its unit (rc %d); decoding continues", r.rc[9]);
+    check(count_exact(&r, 0, 2) == 2 && r.rc[2] == VTPV_ERR_TOO_LARGE && r.rc[3] == VTPV_OK && r.exact[3] &&
+          r.rc[4] == VTPV_ERR_TOO_LARGE && r.rc[5] == VTPV_ERR_BACKEND && count_exact(&r, 6, 8) == 2,
+          "VT-V4L2-CARRY-01: a picture unit over the OUTPUT buffer: non-reference (rc %d) -> the next P decodes (%d); "
+          "reference (rc %d) -> the next P waits for the IDR (%d), the IDR and its P exact (%d/2)",
+          r.rc[2], r.rc[3], r.rc[4], r.rc[5], count_exact(&r, 6, 8));
+    ts_free(&s);
+}
+
+/* VT-V4L2-RESYNC-01: a refused parameter change, the inter units after it, and the permitted recovery */
+static void t_resync(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    uint8_t sps0[64], sps2[64], pps[64], big[1200], idr[96];
+    const v4d_stats *d = v4d_get_stats();
+    size_t l0 = mk_sps(sps0, 640, 360, 0), l2 = mk_sps(sps2, 640, 360, 2), lp = mk_pps(pps, 0xA1, 0);
+    size_t lbig = mk_pps(big, 0xC3, 1100);
+    ts_simple(&s, 640, 360, 3, 0);                                          /* 0-2: IDR P P (seq 1-3) */
+    { size_t li = mk_slice(idr, 1, 31, sizeof idr); const uint8_t *p[3] = { sps0, pps, idr }; size_t l[3] = { l0, lp, li };
+      ts_add(&s, p, l, 3); }                                                /* 3: refused SPS (POC 0) + IDR */
+    ts_slice(&s, 0); ts_slice(&s, 1);                                       /* 4: P, 5: IDR without an SPS */
+    { const uint8_t *p[1] = { pps }; size_t l[1] = { lp }; ts_add(&s, p, l, 1); }   /* 6: PPS only */
+    { size_t li = mk_slice(idr, 1, 47, sizeof idr); const uint8_t *p[3] = { sps2, pps, idr }; size_t l[3] = { l2, lp, li };
+      ts_add(&s, p, l, 3); }                                                /* 7: admitted SPS + IDR: recovery (seq 4) */
+    ts_slice(&s, 0);                                                        /* 8: P (seq 5) */
+    { const uint8_t *p[1] = { big }; size_t l[1] = { lbig }; ts_add(&s, p, l, 1); } /* 9: PPS over 1 KiB */
+    ts_slice(&s, 0);                                                        /* 10: P */
+    { const uint8_t *p[1] = { sps2 }; size_t l[1] = { l2 }; ts_add(&s, p, l, 1); }  /* 11: admitted SPS only: carried */
+    ts_slice(&s, 0); ts_slice(&s, 1); ts_slice(&s, 0);                      /* 12: P fails, 13: IDR (seq 6), 14 (seq 7) */
+    memset(&c, 0, sizeof c); c.snap_seq = 4;
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 3) == 3 && r.rc[3] == VTPV_ERR_UNSUPPORTED && r.rc[4] == VTPV_ERR_BACKEND &&
+          r.rc[5] == VTPV_ERR_BACKEND && r.rc[6] == VTPV_ERR_BACKEND && count_exact(&r, 7, 9) == 2,
+          "VT-V4L2-RESYNC-01: a refused in-band SPS (rc %d); the inter unit, an IDR without an SPS and a PPS-only unit "
+          "after it fail without device work (%d %d %d); an admitted SPS + IDR recovers, the next P exact (%d/2)",
+          r.rc[3], r.rc[4], r.rc[5], r.rc[6], count_exact(&r, 7, 9));
+    check(d->snap_len && contains(d->snap, d->snap_len, sps2, l2) && !contains(d->snap, d->snap_len, sps0, l0),
+          "VT-V4L2-RESYNC-01: the refused SPS never reached the decoder (the recovery unit's bitstream has only the admitted one)");
+    check(r.rc[9] == VTPV_ERR_TOO_LARGE && r.rc[10] == VTPV_ERR_BACKEND && r.rc[11] == VTPV_DROPPED &&
+          r.rc[12] == VTPV_ERR_BACKEND && count_exact(&r, 13, 15) == 2 && d->out_qbufs == 7 && !r.st.reopens,
+          "VT-V4L2-RESYNC-01: a parameter set over 1 KiB (rc %d), the P after it fails (%d); an admitted SPS-only unit "
+          "is carried (%d), the P before the IDR fails (%d), the IDR and its P exact (%d/2); %d units reached the decoder",
+          r.rc[9], r.rc[10], r.rc[11], r.rc[12], count_exact(&r, 13, 15), d->out_qbufs);
     ts_free(&s);
 }
 
@@ -701,6 +823,7 @@ int main(int argc, char **argv)
     t_fatal();
     t_defer();
     t_carry();
+    t_resync();
     t_engine_double();
     for (int i = 1; i <= NMAP; i++) surf_free(&g_surf[i]);
     if (argc >= 3) {
