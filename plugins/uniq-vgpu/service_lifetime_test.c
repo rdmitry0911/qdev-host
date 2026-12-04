@@ -21,7 +21,7 @@
 #include "qdp.h"
 #include "stub_core_shm.h"
 
-static unsigned before[4], after[4], setup_calls[4], core_log_lines, refusal_reason_lines, shim_log_lines;
+static unsigned before[4], after[4], setup_calls[4], core_log_lines, shim_log_lines;
 static uint64_t last_host_frame_seq;
 static unsigned last_host_frame_full;
 static int phase, failures, checks;
@@ -80,8 +80,6 @@ static void host_log(void *host, int level, const char *fmt, ...)
         __atomic_add_fetch(&late_core_log_count, 1, __ATOMIC_SEQ_CST);
     if (strstr(line, "test host-service-lifetime callback")) __atomic_add_fetch(&core_log_lines, 1, __ATOMIC_SEQ_CST);
     if (strstr(line, "TEST shim service log")) __atomic_add_fetch(&shim_log_lines, 1, __ATOMIC_SEQ_CST);
-    if (strstr(line, "refused to export its state") && strstr(line, "STUB_EXPORT_BUSY"))
-        __atomic_add_fetch(&refusal_reason_lines, 1, __ATOMIC_SEQ_CST);
     fprintf(stderr, "test-host[%d] %s\n", level, line);
 }
 static int reply_status = 999;
@@ -287,6 +285,7 @@ int main(int argc, char **argv)
     bool no_thread = argc == 5 && !strcmp(argv[4], "notify-thread");
     bool no_notifier = no_eventfd || no_thread;
     int fd, r, fd_before = -1, threads_before = -1;
+    unsigned global_sink_before, host_shim_before;
 
     if ((argc != 4 && !short_timeout && !no_cap && !refuse && !notify_drain && !notify_order && !notify_retire && !admission_race && !admission_open && !logger_burst && !logger_retire && !logger_sink_fail && !logger_cut && !logger_owner_alloc && !no_notifier) || !mkdtemp(dir)) return 2;
     snprintf(sock, sizeof(sock), "%s/device.sock", dir);
@@ -408,6 +407,11 @@ int main(int argc, char **argv)
     check(wait_log_count(logfile, "core #1", "test live core log", 1),
           "live core log reaches the shim logger with its core identity");
     check(wait_count(&host_live_core_count, 1, 2000), "live core log reaches the host callback with identity and severity");
+    check(wait_count(&shim_log_lines, 1, 2000) &&
+          wait_log_count(logfile, "[uniq-vgpu][shim] level=2", "TEST shim service log", 1),
+          "shim-global setup and live log records reach their respective sinks");
+    global_sink_before = log_count(logfile, "[uniq-vgpu][shim] level=2", "TEST shim service log");
+    host_shim_before = count(&shim_log_lines);
     {
         struct LogCall x = { .ops = ops, .priv = priv, .reply = &reply };
         bool entered, returned;
@@ -750,7 +754,7 @@ int main(int argc, char **argv)
               __atomic_load_n(&last_host_frame_full, __ATOMIC_SEQ_CST),
               "coalesced refresh reports the latest sequence and full damage");
         check(wait_log_count(logfile, "core #1", "test closed export log", 1) &&
-              count(&refusal_reason_lines) >= 1,
+              wait_log_count(logfile, "[uniq-vgpu][shim] level=1", "STUB_EXPORT_BUSY", 1),
               "closed export log reaches the shim logger and the refusal reason is reported");
         frames = count(&before[1]);
         cursors = count(&before[2]);
@@ -900,8 +904,10 @@ int main(int argc, char **argv)
         r = ops->control(priv, "test-host-services", 0, &reply);
         check(r == 0 && reply_status == 0 && count(&before[2]) == 2,
               "live old-ABI successor forwards host services");
-        check(shm->slot[0].shim_log_attempts >= 3 && count(&shim_log_lines) >= 2,
-              "retained old core uses the shim-global logger while the host remains open");
+        check(shm->slot[0].shim_log_attempts >= 3 &&
+              wait_log_count(logfile, "[uniq-vgpu][shim] level=2", "TEST shim service log", global_sink_before + 1) &&
+              count(&shim_log_lines) == host_shim_before,
+              "retained old core's shim-global log uses the sink after host-log admission closes");
     }
     for (unsigned i = 0; i < shm->next; i++) shm->slot[i].service_attempts = 0;
     r = prepare ? prepare(priv) : -ENOSYS;
