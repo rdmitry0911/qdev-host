@@ -267,6 +267,7 @@ struct PvgLogEntry {
  * the shim, including when a core is retained after its service window. */
 static struct {
     void (*enqueue)(void *, unsigned, int, const char *);
+    void (*select_sink)(void *, unsigned);
     void *cookie;
     uint64_t messages;
     unsigned sink;
@@ -280,9 +281,11 @@ static void pvg_log_bind(const uvg_shim_services *svc)
     if (svc->abi_minor >= UVG_SHIM_ABI_MINOR_LOG_QUEUE &&
         svc->size >= offsetof(uvg_shim_services, log_queue) + sizeof(svc->log_queue))
         q = svc->log_queue;
-    if (q && q->size >= sizeof(*q) && q->version == UVG_LOG_QUEUE_V1 && q->cookie && q->enqueue) {
+    if (q && q->size >= sizeof(*q) && q->version == UVG_LOG_QUEUE_V1 && q->cookie && q->enqueue && q->select_sink) {
         pvg_log_context.cookie = q->cookie;
         pvg_log_context.enqueue = q->enqueue;
+        pvg_log_context.select_sink = q->select_sink;
+        pvg_log_context.select_sink(pvg_log_context.cookie, UVG_LOG_STDERR);
     } else {
         __atomic_add_fetch(&pvg_log_context.messages, 1, __ATOMIC_RELAXED);
         fprintf(stderr, "legacy-log: shim lacks log queue\n");
@@ -2821,6 +2824,8 @@ static int pvg_parse_args(PvgState *s, const char *args)
             ok = !strcmp(val, "stderr") || !strcmp(val, "host");
             s->log_to_host = !strcmp(val, "host");
             __atomic_store_n(&pvg_log_context.sink, s->log_to_host ? UVG_LOG_HOST : UVG_LOG_STDERR, __ATOMIC_RELAXED);
+            if (pvg_log_context.select_sink)
+                pvg_log_context.select_sink(pvg_log_context.cookie, s->log_to_host ? UVG_LOG_HOST : UVG_LOG_STDERR);
         } else if (!strcmp(tok, "exit-on-disconnect")) {
             ok = pvg_parse_bool(val, &s->exit_on_disconnect);
         } else if (!strcmp(tok, "display-modes")) {

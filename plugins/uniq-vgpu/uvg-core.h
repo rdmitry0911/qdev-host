@@ -87,6 +87,8 @@ typedef struct uvg_log_queue_v1 {
     uint32_t version;
     void *cookie;
     void (*enqueue)(void *cookie, unsigned sink, int level, const char *text);
+    /* Update the current selection even if no record follows an option. */
+    void (*select_sink)(void *cookie, unsigned sink);
 } uvg_log_queue_v1;
 
 /* ------------------------------------------------------------------------------------------------ shim services v1

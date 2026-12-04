@@ -234,7 +234,8 @@ typedef struct ShimLogOwner {
     struct ShimLogOwner *next;
     struct ShimCore *core;
     uint64_t serial;
-    uint64_t dropped[2][4];             /* selected sink, then severity */
+    uint64_t dropped[4];                /* one counter per severity */
+    unsigned selected_sink;             /* atomic, current core choice */
 } ShimLogOwner;
 
 typedef struct ShimCore {
@@ -320,7 +321,8 @@ static void shim_logger_wake(void)
 
 static void shim_logger_drop(ShimLogOwner *owner, unsigned sink, int level)
 {
-    __atomic_add_fetch(&owner->dropped[sink][level], 1, __ATOMIC_RELAXED);
+    (void)sink;
+    __atomic_add_fetch(&owner->dropped[level], 1, __ATOMIC_RELAXED);
     shim_logger_wake();
 }
 
@@ -334,6 +336,7 @@ static void shim_logger_vqueue(ShimLogOwner *owner, unsigned sink, int level, co
     size_t len;
     if (!owner) owner = &shim_logger.global_owner;
     sink = sink == UVG_LOG_HOST ? UVG_LOG_HOST : UVG_LOG_STDERR;
+    __atomic_store_n(&owner->selected_sink, sink, __ATOMIC_RELEASE);
     level = level < 0 ? 0 : level > 3 ? 3 : level;
     if (!__atomic_load_n(&shim_logger.started, __ATOMIC_ACQUIRE)) return;
     n = vsnprintf(text, sizeof(text), fmt, ap);
@@ -368,8 +371,16 @@ static void shim_core_log_enqueue(void *cookie, unsigned sink, int level, const 
     ShimLogOwner *owner = cookie;
     sink = sink == UVG_LOG_HOST ? UVG_LOG_HOST : UVG_LOG_STDERR;
     level = level < 0 ? 0 : level > 3 ? 3 : level;
+    __atomic_store_n(&owner->selected_sink, sink, __ATOMIC_RELEASE);
     if (!text) shim_logger_drop(owner, sink, level);
     else shim_logger_queue(owner, sink, level, "%s", text);
+}
+
+static void shim_core_log_select(void *cookie, unsigned sink)
+{
+    ShimLogOwner *owner = cookie;
+    __atomic_store_n(&owner->selected_sink, sink == UVG_LOG_HOST ? UVG_LOG_HOST : UVG_LOG_STDERR,
+                     __ATOMIC_RELEASE);
 }
 
 static int shim_notify_fd = -1;
@@ -513,13 +524,14 @@ static bool shim_logger_deliver(ShimLogOwner *owner, unsigned sink, int level, c
 static bool shim_logger_summarize_owner(ShimLogOwner *owner)
 {
     bool ok = true;
-    for (unsigned sink = 0; sink < 2; sink++) for (int level = 0; level < 4; level++) {
-        uint64_t dropped = __atomic_exchange_n(&owner->dropped[sink][level], 0, __ATOMIC_ACQ_REL);
+    for (int level = 0; level < 4; level++) {
+        uint64_t dropped = __atomic_exchange_n(&owner->dropped[level], 0, __ATOMIC_ACQ_REL);
+        unsigned sink = __atomic_load_n(&owner->selected_sink, __ATOMIC_ACQUIRE);
         char text[96];
         if (!dropped) continue;
         snprintf(text, sizeof(text), "level=%d dropped=%" PRIu64, level, dropped);
         if (!shim_logger_deliver(owner, sink, level, text)) {
-            __atomic_add_fetch(&owner->dropped[sink][level], dropped, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&owner->dropped[level], dropped, __ATOMIC_RELAXED);
             ok = false;
         }
     }
@@ -536,11 +548,11 @@ static bool shim_logger_summarize(void)
 
 static bool shim_logger_has_drops(void)
 {
-    for (unsigned sink = 0; sink < 2; sink++) for (int i = 0; i < 4; i++)
-        if (__atomic_load_n(&shim_logger.global_owner.dropped[sink][i], __ATOMIC_ACQUIRE)) return true;
+    for (int i = 0; i < 4; i++)
+        if (__atomic_load_n(&shim_logger.global_owner.dropped[i], __ATOMIC_ACQUIRE)) return true;
     for (ShimLogOwner *owner = __atomic_load_n(&shim_logger.owners, __ATOMIC_ACQUIRE); owner; owner = owner->next)
-        for (unsigned sink = 0; sink < 2; sink++) for (int i = 0; i < 4; i++)
-            if (__atomic_load_n(&owner->dropped[sink][i], __ATOMIC_ACQUIRE)) return true;
+        for (int i = 0; i < 4; i++)
+            if (__atomic_load_n(&owner->dropped[i], __ATOMIC_ACQUIRE)) return true;
     return false;
 }
 
@@ -1086,7 +1098,7 @@ static int shim_load_core(const char *given, bool copy, ShimCore **out, char *wh
     };
     m->log_queue = (uvg_log_queue_v1){
         .size = sizeof(uvg_log_queue_v1), .version = UVG_LOG_QUEUE_V1,
-        .cookie = m->log_owner, .enqueue = shim_core_log_enqueue,
+        .cookie = m->log_owner, .enqueue = shim_core_log_enqueue, .select_sink = shim_core_log_select,
     };
     m->svc = (uvg_shim_services){
         .size = sizeof(uvg_shim_services), .abi_major = UVG_SHIM_ABI_MAJOR, .abi_minor = UVG_SHIM_ABI_MINOR,
