@@ -108,7 +108,8 @@ def add_gl(out, src, want_sha, T):
     sorted entries, root:wheel, source rwx modes/mtimes) or copy a .tar of one; refuse
     unless its ONE Contents/MacOS/UniqVGPUGL (T.archive_executable / directory_executable)
     has sha256 want_sha. Returns the sha."""
-    src = os.path.abspath(src)
+    # Resolve the caller's path through the filesystem, not lexical abspath:
+    # a parent symlink followed by '..' can otherwise select a different bundle.
     os.makedirs(os.path.join(out, "gl"), exist_ok=True)
     dst = os.path.join(out, GL_TAR)
     try:
@@ -272,7 +273,8 @@ def main():
         sys.exit("no gl.cdhash: ipsw not found ($IPSW or PATH) and no --gl-cdhash; a gl block is never written "
                  "without the build's CDHash")
 
-    out = os.path.abspath(a.outdir)
+    # Preserve symlink/.. path semantics for the output directory as well.
+    out = a.outdir
     os.makedirs(out, exist_ok=True)
     manifest = {"schema": SCHEMA, "name": a.name, "version": a.version}
     if a.envelope:
