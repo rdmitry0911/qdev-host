@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
 #include <stdarg.h>
 static int scanout_test_open(const char *, int, ...);
 static int scanout_test_ioctl(int, unsigned long, ...);
@@ -194,6 +195,61 @@ static void test_growth_failures(void)
           "F-02 failed mapping leaves the prior fetched generation usable");
     destroy_state(s);
 }
+static uint8_t *terminal_old_map;
+static bool terminal_release_called, terminal_mapping_valid_at_release;
+static struct stat terminal_old_identity;
+static void test_terminal_release(qmu_owned_display_frame *frame)
+{
+    (void)frame;
+    terminal_release_called = true;
+    /* A reused virtual address is not proof of the old mapping: inspect the
+     * kernel's map identity and compare it with a duplicate held old fd. */
+    FILE *maps = fopen("/proc/self/maps", "r");
+    char line[1024], perms[8];
+    unsigned long lo, hi, offset; unsigned major_id, minor_id; unsigned long long inode;
+    while (maps && fgets(line, sizeof(line), maps)) {
+        if (sscanf(line, "%lx-%lx %7s %lx %x:%x %llu", &lo, &hi, perms, &offset,
+                   &major_id, &minor_id, &inode) == 7 && (uintptr_t)terminal_old_map >= lo &&
+            (uintptr_t)terminal_old_map < hi && inode == terminal_old_identity.st_ino &&
+            makedev(major_id, minor_id) == terminal_old_identity.st_dev && offset == 0) {
+            terminal_mapping_valid_at_release = true;
+            break;
+        }
+    }
+    if (maps) fclose(maps);
+}
+static void test_terminal_release_order(void)
+{
+    PvgState *s = create_state();
+    int reserved = pvg_scanout_reserve(s);
+    if (reserved < 0) { fprintf(stderr, "invalid terminal-release fixture: no slot\n"); exit(2); }
+    terminal_old_map = s->scan.map;
+    int retained_fd = dup(s->scan.fd);
+    if (retained_fd < 0 || fstat(retained_fd, &terminal_old_identity)) { perror("retain old identity"); exit(2); }
+    test_terminal_release((qmu_owned_display_frame *)(uintptr_t)1);
+    check(terminal_mapping_valid_at_release,
+          "T-00 observer recognizes the exact live old mapping before growth");
+    terminal_release_called = terminal_mapping_valid_at_release = false;
+    check(pvg_scanout_ensure(s, 8192), "T-01 grow with an outstanding terminal destination");
+    struct pvg_qmu_vt vt = { 0 }; vt.owned_display_frame_release = test_terminal_release; pvg_qvt = &vt;
+    pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
+    PvgFrameJob *frame = g_new0(PvgFrameJob, 1);
+    frame->state = s; frame->dest_slot1 = reserved + 1; frame->frame_expected = false;
+    PvgJob *envelope = g_new0(PvgJob, 1);
+    envelope->fn = pvg_frame_completed_bh; envelope->opaque = frame;
+    envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+    pvg_loop_enqueue(s, envelope);
+    pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
+    pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
+    if (pthread_join(thread, NULL)) { perror("pthread_join"); exit(2); }
+    check(terminal_release_called, "T-02 the actual device loop releases the owned terminal after its callback");
+    check(terminal_mapping_valid_at_release,
+          "T-03 exact old destination mapping survives to terminal release callback entry");
+    pthread_cond_destroy(&s->loop_cond); pthread_mutex_destroy(&s->loop_lock);
+    close(retained_fd); pvg_qvt = NULL; destroy_state(s);
+}
 static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target,
                                      void *pixels, uint32_t width, uint32_t height, uint32_t stride,
                                      qmu_render_frame_completion *out)
@@ -318,6 +374,7 @@ int main(void)
     test_d1_limit();
     unsetenv("UVG_DISP_D1_DEST");
     test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth(); test_growth_failures();
+    test_terminal_release_order();
     test_no_free_producers();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
