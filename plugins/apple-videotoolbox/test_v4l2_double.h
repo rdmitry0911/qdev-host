@@ -2,7 +2,8 @@
  * test_v4l2_double.h - a deterministic V4L2 stateful H.264 decoder BOUNDARY DOUBLE for the backend=v4l2 tests
  * (installed through vtpv_v4l2_set_sys). Scope: the V4L2 stateful decoder interface as dev-decoder.rst describes it -
  * formats, frame-size enumeration, buffers on two queues, SOURCE_CHANGE and EOS events, the compose selection, drain
- * (V4L2_DEC_CMD_STOP -> pending pictures -> the LAST buffer, then EPIPE until START), dynamic resolution change (LAST
+ * (V4L2_DEC_CMD_STOP -> pending pictures -> the LAST buffer, then EPIPE until START; START/STOP are EBUSY until the
+ * LAST buffer and every OUTPUT buffer queued before the STOP are dequeued), dynamic resolution change (LAST
  * of the old sequence, then SOURCE_CHANGE; CAPTURE reallocated by the client), and fault injection. It does not
  * decode: the "picture" of a unit is a deterministic NV12 pattern of an FNV-1a hash of the unit's VCL NAL bytes
  * (v4d_luma / v4d_chroma), written into the compose rectangle at the configured origin and data_offset; every other
@@ -16,7 +17,13 @@
 #include <stdint.h>
 
 typedef struct v4d_cfg {
-    int      frmsize;            /* 0 stepwise 96x96..8192x8192, 1 a discrete list, 2 no enumeration, 3 continuous 16x16..1920x1088 */
+    int      frmsize;            /* 0 stepwise 96x96..8192x8192, 1 a discrete list, 2 no enumeration, 3 continuous 16x16..1920x1088,
+                                    4 stepwise fs_min..fs_max step fs_step (below)                                      */
+    uint32_t fs_min_w, fs_min_h, fs_max_w, fs_max_h, fs_step_w, fs_step_h;
+    int      cap_after_out;      /* ENUM_FMT CAPTURE lists NV12 only once H.264 is set on OUTPUT (else nothing)         */
+    int      out_lag;            /* an OUTPUT buffer is dequeueable only that many poll()s after its unit was consumed
+                                    (independent queue order: a drain's LAST can come before the OUTPUT buffers)       */
+    uint64_t snap_seq;           /* snapshot the OUTPUT buffer queued with that timestamp (v4d_stats.snap)              */
     int      no_drain;           /* VIDIOC_(TRY_)DECODER_CMD refused                                                    */
     int      defer;              /* a picture is released only by the next picture unit or a drain                      */
     uint32_t org_x, org_y;       /* compose rectangle origin in the CAPTURE buffer                                      */
@@ -32,6 +39,11 @@ typedef struct v4d_stats {
     int      stops, starts, lasts_emitted, lasts_dequeued, src_events;
     int      src_streamoff_before_last;  /* violations of the resolution-change drain                                  */
     int      pictures, max_out_queued;
+    int      out_qbufs;                  /* OUTPUT buffers queued (units that reached the decoder)                     */
+    int      start_ebusy, stop_ebusy;    /* DEC_CMD START/STOP refused EBUSY while a drain was incomplete             */
+    int      drains_completed;           /* LAST and every pre-STOP OUTPUT buffer dequeued                            */
+    uint8_t  snap[4096];                 /* the OUTPUT buffer with timestamp cfg.snap_seq                             */
+    size_t   snap_len;
     uint8_t  first_out[4096];            /* the first OUTPUT buffer queued on the latest fd                            */
     size_t   first_out_len;
 } v4d_stats;

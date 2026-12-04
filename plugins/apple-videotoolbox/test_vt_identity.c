@@ -333,7 +333,7 @@ int main(int argc, char **argv)
             if (run_case(ops, dir, args, cfg, &s) < 0) check(false, "backend=v4l2,v4l2_dev= (double): setup (rc %d)", s.rc);
             else {
                 check(strstr(g_log, "V4L2 stateful decoder /dev/video0 (backend=v4l2)") != NULL &&
-                      strstr(g_log, "frame sizes 96x96..4096x4096 (device max 8192x8192), drain yes") != NULL &&
+                      strstr(g_log, "coded frame sizes 96x96..4096x4096 (device max 8192x8192, step 1x1), drain yes") != NULL &&
                       strstr(g_log, "stream decode (V4L2 stateful hardware decoder)") != NULL && live() == 1,
                       "backend=v4l2 with an empty v4l2_dev= (double): /dev/video0, the decoder's enumerated domain and drain in "
                       "the up-line, one device handle");
