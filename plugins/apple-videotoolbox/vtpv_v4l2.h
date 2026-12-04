@@ -20,10 +20,13 @@
  *     are never touched and only V4L2-ADMIT-01 applies. Source facts (patched tree):
  *       - the pair V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE / _DISPLAY_DELAY exists only with the patch (the base
  *         iris_ctrls.c maps neither; patched iris_ctrls.c:166-169/321-324, iris_hfi_gen2.c:1109-1134, both 0..1,
- *         default 0, not dynamic: S_CTRL while OUTPUT streams is EINVAL, iris_ctrls.c:341-344);
+ *         default 0, not dynamic: S_CTRL while OUTPUT streams is EINVAL, iris_ctrls.c:343-345);
  *       - at OUTPUT STREAMON (iris_vdec.c:369-373 -> iris_set_properties, iris_ctrls.c:1653-1674) the instance sends
  *         HFI_PROP_DECODE_ORDER_OUTPUT = ENABLE && !DELAY when the client set either (iris_ctrls.c:1625-1650); the
  *         set result is not checked there (iris_ctrls.c:1670), so firmware acceptance is runtime evidence only;
+ *         (B1b r4) that pinned patch v1 also sends the value 0 for a withdrawn request (ENABLE back to 0); the kernel
+ *         patch v2 (apple-virgl analysis/20261204-L22-IRIS-DECODE-ORDER) sends the property only for ENABLE 1 / DELAY 0
+ *         and nothing otherwise. The backend's contract is the same on both: ON or OFF is proved by read-back;
  *       - buffer ownership: every decoder CAPTURE format (NV12/QC08C/P010/QC10C, iris_vdec.c:66-71) runs in split
  *         mode (iris_utils.c:43-48 -> HFI_PROP_OPB_ENABLE, iris_hfi_gen2_command.c:462-474): reference pictures live in
  *         driver-internal BUF_DPB buffers (iris_buffer.c:463-467, iris_vpu_buffer.c:2583-2593, queued at STREAMON

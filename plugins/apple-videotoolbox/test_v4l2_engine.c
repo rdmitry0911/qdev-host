@@ -863,6 +863,14 @@ static void ts_inband_seq(tstream *s, int poc)
     size_t l[3] = { mk_sps(sps, s->cw, s->ch, poc), mk_pps(pps, 0xA1, 0), mk_slice(sl, 1, 4242u + (uint32_t)s->n, sizeof sl) };
     ts_add(s, p, l, 3);
 }
+/* the same parameter sets with a non-IDR slice: a new sequence's sets inside an inter unit */
+static void ts_inband_inter(tstream *s, int poc)
+{
+    uint8_t sps[64], pps[64], sl[96];
+    const uint8_t *p[3] = { sps, pps, sl };
+    size_t l[3] = { mk_sps(sps, s->cw, s->ch, poc), mk_pps(pps, 0xA1, 0), mk_slice(sl, 0, 4243u + (uint32_t)s->n, sizeof sl) };
+    ts_add(s, p, l, 3);
+}
 
 static void t_order(void)
 {
@@ -947,6 +955,22 @@ static void t_order(void)
           "V4L2-ADMIT-02 + VT-V4L2-FATAL-01: POC type 0, fatal at unit 3: the reopened instance gets decode order before "
           "streaming too (%d/%d STREAMONs), recovery at IDR unit 6 (%d/4 exact)", ds->order_streamons, ds->out_streamons,
           count_exact(&r, 6, 10));
+    /* (B1b r4 x B1 r5 VT-V4L2-IDR-01) a POC type 2 session, fatal at unit 2; unit 3 is an inter unit carrying a POC
+     * type 0 SPS (admitted: the instance is ON) while recovery waits for an IDR: it fails without device work, its sets
+     * are committed - and so the session now holds a reordering SPS (a later reopen must order by decode) */
+    tstream sy;
+    ts_simple(&sy, 640, 360, 3, 0);
+    ts_inband_inter(&sy, 0);
+    ts_slice(&sy, 1);
+    ts_slice(&sy, 0);
+    c.fatal_seq = 3;
+    run_be(&c, &sy, 300, 50, &r);
+    check(count_exact(&r, 0, 2) == 2 && r.rc[2] == VTPV_ERR_BACKEND && r.st.reopens == 1 && r.rc[3] == VTPV_ERR_BACKEND &&
+          count_exact(&r, 4, 6) == 2 && r.st.reorder && !ds->display_order_pics,
+          "V4L2-ADMIT-02 x VT-V4L2-IDR-01: a POC type 0 SPS committed from an inter unit waiting for the IDR (rc %d) marks "
+          "the session reordering (%u); IDR + P after it exact (%d/2)", r.rc[3], r.st.reorder, count_exact(&r, 4, 6));
+    ts_free(&sy);
+    c.fatal_seq = 4;
     c.dec_order_fds = 2;                                    /* probe and session have the controls, the reopen not */
     run_be(&c, &sf, 300, 50, &r);
     int nf = 0; for (int i = 3; i < 10; i++) nf += r.rc[i] == VTPV_ERR_BACKEND;
