@@ -1,0 +1,25 @@
+PASS dry rollback projects interrupted flip without writes rc=0
+PASS live rollback resolves same interrupted flip rc=0
+PASS dry install projects unflipped pending without writes rc=0
+PASS live install resolves same unflipped pending rc=0
+PASS dry install refuses unresolved pending without writes rc=2
+PASS dry install refuses nonregular pending without writes rc=2
+PASS dry rollback refuses nonregular state destination without writes rc=2
+PASS missing-from-sha dry refuses incomplete record rc=2
+PASS missing-from-sha recovery retains record rc=2
+PASS bad-from-sha dry refuses incomplete record rc=2
+PASS bad-from-sha recovery retains record rc=2
+PASS missing-installer dry refuses incomplete record rc=2
+PASS missing-installer recovery retains record rc=2
+PASS bad-installer dry refuses incomplete record rc=2
+PASS bad-installer recovery retains record rc=2
+PASS missing-installer-sha dry refuses incomplete record rc=2
+PASS missing-installer-sha recovery retains record rc=2
+PASS bad-installer-sha dry refuses incomplete record rc=2
+PASS bad-installer-sha recovery retains record rc=2
+PASS none predecessor dry keeps valid dash sentinel rc=2
+PASS none predecessor recovery commits valid dash sentinel rc=0
+PASS none predecessor rejects a non-dash SHA in dry mode rc=2
+PASS none predecessor retains a non-dash record rc=2
+PASS incomplete pending preserves an existing state rc=2
+RESULT 24 passed, 0 failed

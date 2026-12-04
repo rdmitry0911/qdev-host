@@ -76,6 +76,15 @@ bool replace_line(std::string& text, const std::string& key, const std::string& 
     text.replace(start, end - start, prefix + value + "\"");
     return true;
 }
+bool remove_line(std::string& text, const std::string& key) {
+    const std::string prefix = key + "=\"";
+    const auto start = text.find(prefix);
+    if (start == std::string::npos) return false;
+    const auto end = text.find('\n', start);
+    if (end == std::string::npos) return false;
+    text.erase(start, end - start + 1);
+    return true;
+}
 }
 
 int main() {
@@ -86,7 +95,10 @@ int main() {
     if (!mkdtemp(tmp)) return 2;
     const fs::path base = tmp;
     const Result setup = run({"python3", fixture.string(), base.string(), "afterflip", "unflipped", "unresolved",
-                              "pending-dir", "state-dir"}, base / "setup.log", base / "no-calls",
+                              "pending-dir", "state-dir", "missing-from-sha", "bad-from-sha", "missing-installer",
+                              "bad-installer", "missing-installer-sha", "bad-installer-sha", "from-none",
+                              "bad-none-sha", "bad-existing-state"},
+                             base / "setup.log", base / "no-calls",
                              {{"PYTHONDONTWRITEBYTECODE", "1"}, {"UNIQVGPU_BIN_DIR", bin.string()}});
     if (setup.rc != 0) { std::cerr << "fixture setup failed: " << setup.log; return 2; }
     std::ifstream metadata(base / "fixture.txt");
@@ -196,6 +208,91 @@ int main() {
             const Result dry = guest(root, {"--gl-rollback", "--dry-run"});
             check("dry rollback refuses nonregular state destination without writes", dry.rc == 2 &&
                   snapshot(root) == before && dry.calls.find("glinst ") == std::string::npos, dry);
+        }
+    }
+    // A surviving record has to carry every identity needed to publish a
+    // usable state. Start with a real interrupted fixture, then independently
+    // remove or damage one field; keep the observed target and record intact.
+    struct BadRecord { const char* tag; const char* key; const char* value; bool remove; };
+    const BadRecord bad_records[] = {
+        {"missing-from-sha", "GL_PEND_FROM_SHA", "", true},
+        {"bad-from-sha", "GL_PEND_FROM_SHA", "not-a-sha", false},
+        {"missing-installer", "GL_PEND_INSTALLER", "", true},
+        {"bad-installer", "GL_PEND_INSTALLER", "wrong-name.sh", false},
+        {"missing-installer-sha", "GL_PEND_INSTALLER_SHA", "", true},
+        {"bad-installer-sha", "GL_PEND_INSTALLER_SHA", "not-a-sha", false},
+    };
+    for (const auto& bad : bad_records) {
+        const fs::path root = root_for(bad.tag), pending = live(root) / "pending.sh", state = live(root) / "state.sh";
+        const auto initial = interrupt_after_flip(root);
+        if (!initial.second) { check(std::string(bad.tag) + " fixture", false, initial.first); continue; }
+        std::string bytes = read_file(pending);
+        if (!(bad.remove ? remove_line(bytes, bad.key) : replace_line(bytes, bad.key, bad.value))) return 2;
+        write_file(pending, bytes);
+        const auto before = snapshot(root);
+        const Result dry = guest(root, {"--gl-rollback", "--dry-run"});
+        check(std::string(bad.tag) + " dry refuses incomplete record", dry.rc == 2 && snapshot(root) == before &&
+              dry.log.find("pending transition unresolved") != std::string::npos &&
+              dry.calls.find("glinst ") == std::string::npos, dry);
+        const Result actual = guest(root, {"--gl-rollback"});
+        check(std::string(bad.tag) + " recovery retains record", actual.rc == 2 && on_link(root, newid) &&
+              fs::is_regular_file(pending) && read_file(pending) == bytes && !present(state) &&
+              actual.calls.find("glinst ") == std::string::npos, actual);
+    }
+    {
+        const fs::path root = root_for("from-none"), pending = live(root) / "pending.sh", state = live(root) / "state.sh";
+        if (!fs::remove(link(root))) return 2;
+        const auto initial = interrupt_after_flip(root);
+        if (!initial.second) check("none predecessor fixture", false, initial.first);
+        else {
+            const std::string bytes = read_file(pending);
+            const auto before = snapshot(root);
+            const Result dry = guest(root, {"--gl-rollback", "--dry-run"});
+            check("none predecessor dry keeps valid dash sentinel", dry.rc == 2 && snapshot(root) == before &&
+                  bytes.find("GL_PEND_FROM=\"none\"") != std::string::npos &&
+                  bytes.find("GL_PEND_FROM_SHA=\"-\"") != std::string::npos &&
+                  dry.log.find("no previous GL version") != std::string::npos, dry);
+            const Result actual = guest(root, install);
+            check("none predecessor recovery commits valid dash sentinel", actual.rc == 0 && on_link(root, newid) &&
+                  !present(pending) && read_file(state).find("GL_LIVE_PREVIOUS=\"none\"") != std::string::npos &&
+                  read_file(state).find("GL_LIVE_PREVIOUS_SHA=\"-\"") != std::string::npos &&
+                  actual.calls.find("glinst ") == std::string::npos, actual);
+        }
+    }
+    {
+        const fs::path root = root_for("bad-none-sha"), pending = live(root) / "pending.sh", state = live(root) / "state.sh";
+        if (!fs::remove(link(root))) return 2;
+        const auto initial = interrupt_after_flip(root);
+        if (!initial.second) check("bad none predecessor fixture", false, initial.first);
+        else {
+            std::string bytes = read_file(pending);
+            if (!replace_line(bytes, "GL_PEND_FROM_SHA", std::string(64, 'a'))) return 2;
+            write_file(pending, bytes);
+            const auto before = snapshot(root);
+            const Result dry = guest(root, dry_install);
+            check("none predecessor rejects a non-dash SHA in dry mode", dry.rc == 2 && snapshot(root) == before &&
+                  dry.log.find("pending transition unresolved") != std::string::npos, dry);
+            const Result actual = guest(root, install);
+            check("none predecessor retains a non-dash record", actual.rc == 2 && on_link(root, newid) &&
+                  fs::is_regular_file(pending) && read_file(pending) == bytes && !present(state) &&
+                  actual.calls.find("glinst ") == std::string::npos, actual);
+        }
+    }
+    {
+        const fs::path root = root_for("bad-existing-state"), pending = live(root) / "pending.sh", state = live(root) / "state.sh";
+        const Result first = guest(root, install);
+        const std::string old_state = read_file(state);
+        const Result interrupted = guest(root, {"--gl-rollback"}, {{"FAKE_GL_DIE_AFTER_FLIP", "1"}});
+        if (first.rc != 0 || old_state.empty() || !on_link(root, oldid) || !fs::is_regular_file(pending))
+            check("existing state interrupted fixture", false, interrupted);
+        else {
+            std::string bytes = read_file(pending);
+            if (!remove_line(bytes, "GL_PEND_INSTALLER")) return 2;
+            write_file(pending, bytes);
+            const Result actual = guest(root, install);
+            check("incomplete pending preserves an existing state", actual.rc == 2 && on_link(root, oldid) &&
+                  fs::is_regular_file(pending) && read_file(pending) == bytes && read_file(state) == old_state &&
+                  actual.calls.find("glinst ") == std::string::npos, actual);
         }
     }
     fs::remove_all(base);

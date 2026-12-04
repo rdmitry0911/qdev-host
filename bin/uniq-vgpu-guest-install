@@ -287,7 +287,10 @@ gl_pending_classify() {
   _pf="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_FROM)"; _pfs="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_FROM_SHA)"
   _pt="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_TO)";   _pts="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_TO_SHA)"
   _pi="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_INSTALLER)"; _pis="$(gl_kv "$GL_LIVE_PENDING" GL_PEND_INSTALLER_SHA)"
-  { gl_token_ok "$_pf" && gl_token_ok "$_pt" && [[ "$_pts" =~ ^[0-9a-f]{64}$ ]]; } \
+  { gl_token_ok "$_pf" && gl_token_ok "$_pt" && [[ "$_pts" =~ ^[0-9a-f]{64}$ ]] \
+      && { { [ "$_pf" = none ] && [ "$_pfs" = - ]; } \
+        || { [ "$_pf" != none ] && [[ "$_pfs" =~ ^[0-9a-f]{64}$ ]]; }; } \
+      && [[ "$_pis" =~ ^[0-9a-f]{64}$ ]] && [ "$_pi" = "install-gpu-bundle.$_pis.sh" ]; } \
     || { GL_TERM="the pending record $GL_LIVE_PENDING is unreadable"; return 2; }
   set -- $(gl_link_now)
   if [ "$1" = "$_pt" ] && [ "$2" = "$_pts" ]; then
