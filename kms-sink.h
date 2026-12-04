@@ -20,6 +20,10 @@ const char *kms_connector_name(kms_t *k);
 void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset);
 bool kms_zero_copy(kms_t *k);
+/* KMS-ZC-FLIP-01: zero-copy scans the slot the host fetched only from the vblank of its page flip; until then the
+ * previously scanned slot must stay untouched.  ready(ctx) runs (on the main loop) once no flip of ours is in flight
+ * any more, i.e. the last slot handed to kms_scanout is on screen or zero-copy ended: then the host may fetch again. */
+void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx);
 void kms_set_allow_zero_copy(kms_t *k, bool allow);
 /* damage in scanout coordinates; pix is the current scanout base pointer */
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h);

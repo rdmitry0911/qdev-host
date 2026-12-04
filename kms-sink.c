@@ -46,9 +46,19 @@ struct kms {
     screen_dump_done_fn dump_done;
     void *dump_context;
     bool mode_set, flip_pending, enabled, damage_while_pending;
-    /* zero-copy: the plugin memfd imported as a dma-buf and scanned out directly */
+    /* zero-copy: the plugin memfd imported as a dma-buf and scanned out directly.  KMS-ZC-FLIP-01: every published
+     * slot of one geometry keeps its own import and fb (zc[], made once, cached by memfd identity + offset); the mode is
+     * set once (SETCRTC) and a slot change is a vblank-synchronised page flip, one in flight (zc_pend), a newer slot
+     * latched for after its event (zc_want).  An fb that is scanned (zc_scan) or pending is never removed: RmFB of a
+     * scanned fb disables the plane (drm.h DRM_IOCTL_MODE_RMFB), a dark vblank on the panel.  fetch_ready tells the host
+     * that the slot it asked for is on screen, so it may fetch (and the plugin may reuse) older slots again. */
     bool allow_zc, zero_copy;
-    int zc_memfd, zc_dmabuf; uint32_t zc_handle, zc_fb; uint64_t zc_off, zc_len;
+    int zc_memfd, zc_dmabuf;                       /* unused (-1): the per-slot imports below replaced them */
+    struct zc_slot { bool used; dev_t dev; ino_t ino; uint32_t offset, w, h, stride; int dmabuf; uint32_t handle, fb; } zc[4];
+    int zc_scan, zc_pend, zc_want;                 /* zc[] index + 1; 0: none (a zeroed sink holds no slot) */
+    guint zc_retry, zc_ready_idle;                 /* refused-flip retry timer; deferred fetch_ready */
+    unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
+    void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
     const uint8_t *spix;
@@ -84,59 +94,137 @@ static bool cursor_clear(kms_t *k);
 static void sw_cursor_blend(kms_t *k, dumb_t *b);
 static void sw_cursor_place(kms_t *k);
 static int drm_err(int r);
+static void flip_abandon(kms_t *k);
 
-static void zc_release(kms_t *k)
+#define ZC_N ((int)(sizeof(((kms_t *)0)->zc) / sizeof(((kms_t *)0)->zc[0])))
+
+static void zc_slot_free(kms_t *k, int i)
 {
-    if (k->zc_fb) { drmModeRmFB(k->fd, k->zc_fb); k->zc_fb = 0; }
-    if (k->zc_handle) { struct drm_gem_close c = { .handle = k->zc_handle }; drmIoctl(k->fd, DRM_IOCTL_GEM_CLOSE, &c); k->zc_handle = 0; }
-    if (k->zc_dmabuf >= 0) { close(k->zc_dmabuf); k->zc_dmabuf = -1; }
-    k->zc_memfd = -1; k->zero_copy = false;
+    struct zc_slot *z = &k->zc[i];
+    if (!z->used) return;
+    if (z->fb) drmModeRmFB(k->fd, z->fb);
+    if (z->handle) { struct drm_gem_close c = { .handle = z->handle }; drmIoctl(k->fd, DRM_IOCTL_GEM_CLOSE, &c); }
+    if (z->dmabuf >= 0) close(z->dmabuf);
+    memset(z, 0, sizeof(*z));
 }
 
-/* wrap the memfd into a dma-buf (udmabuf) and import it as a GEM handle */
-static bool zc_import(kms_t *k, int memfd, uint64_t off, uint64_t len)
+/* only once nothing of ours scans the imports (after SETCRTC to another fb or off, or at close) */
+static void zc_release(kms_t *k)
 {
-    long page = sysconf(_SC_PAGESIZE);
-    uint64_t aoff = off & ~(uint64_t)(page - 1), alen = ((off + len + page - 1) & ~(uint64_t)(page - 1)) - aoff;
-    if (k->zc_memfd == memfd && k->zc_handle && k->zc_off == aoff && k->zc_len == alen) return true;
-    zc_release(k);
+    if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
+    if (k->zc_pend) flip_abandon(k);              /* the commit that replaced it completed it; its event is swallowed */
+    for (int i = 0; i < ZC_N; i++) zc_slot_free(k, i);
+    k->zc_scan = k->zc_pend = k->zc_want = 0;
+    k->zc_refusals = 0;
+    k->zero_copy = false;
+}
+
+static bool zc_slot_busy(kms_t *k, int i) { return i + 1 == k->zc_scan || i + 1 == k->zc_pend || i + 1 == k->zc_want; }
+
+/* the slot's fb, imported and added once per (memfd identity, offset, geometry); -1 on refusal (nothing scanned is
+ * touched: only free or idle cache entries are reused) */
+static int zc_slot_get(kms_t *k, int memfd, uint32_t off, uint32_t w, uint32_t h, uint32_t stride)
+{
     struct stat st;
-    if (fstat(memfd, &st) < 0) return false;
-    if (aoff + alen > (uint64_t)st.st_size) { LOG("zero-copy: scanout beyond the memfd"); return false; }
+    if (fstat(memfd, &st) < 0) { LOG("zero-copy: fstat: %s", strerror(errno)); return -1; }
+    for (int i = 0; i < ZC_N; i++) {
+        struct zc_slot *z = &k->zc[i];
+        if (z->used && z->dev == st.st_dev && z->ino == st.st_ino && z->offset == off && z->w == w && z->h == h &&
+            z->stride == stride) return i;
+    }
+    int n = -1;
+    for (int i = 0; i < ZC_N && n < 0; i++) if (!k->zc[i].used) n = i;
+    for (int i = 0; i < ZC_N && n < 0; i++) if (!zc_slot_busy(k, i)) { zc_slot_free(k, i); n = i; }
+    if (n < 0) { LOG("zero-copy: no free slot entry"); return -1; }
+    long page = sysconf(_SC_PAGESIZE);
+    uint64_t len = (uint64_t)stride * h;
+    uint64_t aoff = off & ~(uint64_t)(page - 1), alen = ((off + len + page - 1) & ~(uint64_t)(page - 1)) - aoff;
+    if (aoff + alen > (uint64_t)st.st_size) { LOG("zero-copy: scanout beyond the memfd"); return -1; }
     int seals = fcntl(memfd, F_GET_SEALS);
     if (seals < 0 || !(seals & F_SEAL_SHRINK)) {
-        if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) { LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(errno)); return false; }
+        if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) { LOG("zero-copy: memfd cannot be sealed (F_SEAL_SHRINK): %s", strerror(errno)); return -1; }
     }
     int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-    if (ufd < 0) { LOG("zero-copy: /dev/udmabuf: %s", strerror(errno)); return false; }
-    /* only the scanout region: udmabuf refuses buffers above its size_limit_mb (64 MB by default) */
+    if (ufd < 0) { LOG("zero-copy: /dev/udmabuf: %s", strerror(errno)); return -1; }
+    /* only the slot: udmabuf refuses buffers above its size_limit_mb (64 MB by default) */
     struct udmabuf_create c = { .memfd = memfd, .flags = UDMABUF_FLAGS_CLOEXEC, .offset = aoff, .size = alen };
     int dmabuf = ioctl(ufd, UDMABUF_CREATE, &c);
     close(ufd);
-    if (dmabuf < 0) { LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(errno)); return false; }
+    if (dmabuf < 0) { LOG("zero-copy: UDMABUF_CREATE (offset %llu, %llu bytes): %s", (unsigned long long)aoff, (unsigned long long)alen, strerror(errno)); return -1; }
     uint32_t handle;
-    if (drmPrimeFDToHandle(k->fd, dmabuf, &handle) < 0) { LOG("zero-copy: drmPrimeFDToHandle: %s", strerror(errno)); close(dmabuf); return false; }
-    k->zc_memfd = memfd; k->zc_dmabuf = dmabuf; k->zc_handle = handle; k->zc_off = aoff; k->zc_len = alen;
+    if (drmPrimeFDToHandle(k->fd, dmabuf, &handle) < 0) { LOG("zero-copy: drmPrimeFDToHandle: %s", strerror(errno)); close(dmabuf); return -1; }
+    uint32_t handles[4] = { handle }, pitches[4] = { stride }, offsets[4] = { (uint32_t)(off - aoff) }, fb;
+    if (drmModeAddFB2(k->fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) < 0) {
+        LOG("zero-copy: drmModeAddFB2 %ux%u pitch %u offset %u: %s", w, h, stride, offsets[0], strerror(errno));
+        struct drm_gem_close gc = { .handle = handle }; drmIoctl(k->fd, DRM_IOCTL_GEM_CLOSE, &gc); close(dmabuf);
+        return -1;
+    }
+    k->zc[n] = (struct zc_slot){ .used = true, .dev = st.st_dev, .ino = st.st_ino, .offset = off, .w = w, .h = h,
+                                 .stride = stride, .dmabuf = dmabuf, .handle = handle, .fb = fb };
+    return n;
+}
+
+/* the mode set that starts (or re-places) zero-copy: SETCRTC straight to the slot's fb (the old picture, ours or not,
+ * stays until this commit replaces it); the sink's mode is the caller's to commit after this acknowledgement */
+static bool zc_modeset(kms_t *k, int i, const drmModeModeInfo *mode)
+{
+    if (drmModeSetCrtc(k->fd, k->crtc_id, k->zc[i].fb, 0, 0, &k->conn_id, 1, (drmModeModeInfoPtr)mode) < 0) {
+        LOG("zero-copy: drmModeSetCrtc: %s", strerror(errno)); return false;
+    }
+    flip_abandon(k);                               /* any flip in flight (copied or ours) is completed by this commit */
+    k->zc_scan = i + 1; k->zc_pend = k->zc_want = 0; k->zc_refusals = 0;
+    k->zero_copy = true; k->mode_set = true;
+    drmModeCrtc *c = drmModeGetCrtc(k->fd, k->crtc_id);
+    LOG("zero-copy: %s scans out the device memfd directly: CRTC fb %u (ours %u), %ux%u pitch %u offset %u",
+        k->conn_name, c ? c->buffer_id : 0, k->zc[i].fb, k->zc[i].w, k->zc[i].h, k->zc[i].stride, k->zc[i].offset);
+    if (c) drmModeFreeCrtc(c);
     return true;
 }
 
-/* scans the import out in `mode`; the sink's mode is the caller's to commit after this acknowledgement */
-static bool zc_setup_fb(kms_t *k, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset, const drmModeModeInfo *mode)
+static gboolean zc_ready_cb(gpointer data)
 {
-    uint32_t handles[4] = { k->zc_handle }, pitches[4] = { stride }, offsets[4] = { offset }, fb;
-    if (drmModeAddFB2(k->fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) < 0) {
-        LOG("zero-copy: drmModeAddFB2 %ux%u pitch %u offset %u: %s", w, h, stride, offset, strerror(errno)); return false;
+    kms_t *k = data;
+    k->zc_ready_idle = 0;
+    if (k->fetch_ready) k->fetch_ready(k->fetch_ready_ctx);
+    return G_SOURCE_REMOVE;
+}
+/* the last requested slot is on screen (or zero-copy ended): the host may fetch again.  From the DRM event handler the
+ * callback runs at once; from inside kms_scanout (the host's own call) it is deferred to the main loop. */
+static void zc_ready(kms_t *k, bool now)
+{
+    if (!k->fetch_ready || k->zc_pend || k->zc_want) return;
+    if (now) { if (k->zc_ready_idle) { g_source_remove(k->zc_ready_idle); k->zc_ready_idle = 0; } k->fetch_ready(k->fetch_ready_ctx); }
+    else if (!k->zc_ready_idle) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
+}
+
+static gboolean zc_retry_cb(gpointer data);
+/* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
+ * after 3 refusals by a SETCRTC to it - still no dark frame, the old fb is removed only after the switch) */
+static void zc_try_flip(kms_t *k)
+{
+    if (k->zc_pend || !k->zc_want) return;
+    if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; return; }
+    int r = drmModePageFlip(k->fd, k->crtc_id, k->zc[k->zc_want - 1].fb, DRM_MODE_PAGE_FLIP_EVENT, k);
+    if (r == 0) {
+        k->zc_pend = k->zc_want; k->zc_want = 0; k->zc_refusals = 0;
+        k->flip_pending = true; k->flip_failed = false;
+        return;
     }
-    if (drmModeSetCrtc(k->fd, k->crtc_id, fb, 0, 0, &k->conn_id, 1, (drmModeModeInfoPtr)mode) < 0) {
-        LOG("zero-copy: drmModeSetCrtc: %s", strerror(errno)); drmModeRmFB(k->fd, fb); return false;
+    int e = drm_err(r);
+    if (!k->flip_failed) LOG("zero-copy page flip: %s (the old frame stays; retried)", strerror(e));
+    k->flip_failed = true;
+    if (++k->zc_refusals >= 3 && e != EBUSY) {
+        if (zc_modeset(k, k->zc_want - 1, &k->mode)) { k->flip_failed = false; return; }
     }
-    if (k->zc_fb) drmModeRmFB(k->fd, k->zc_fb);
-    k->zc_fb = fb; k->zero_copy = true; k->mode_set = true;
-    drmModeCrtc *c = drmModeGetCrtc(k->fd, k->crtc_id);
-    LOG("zero-copy: %s scans out the device memfd directly: CRTC fb %u (ours %u), %ux%u pitch %u offset %u",
-        k->conn_name, c ? c->buffer_id : 0, fb, w, h, stride, offset);
-    if (c) drmModeFreeCrtc(c);
-    return true;
+    if (!k->zc_retry) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
+}
+static gboolean zc_retry_cb(gpointer data)
+{
+    kms_t *k = data;
+    k->zc_retry = 0;
+    zc_try_flip(k);
+    zc_ready(k, true);
+    return G_SOURCE_REMOVE;
 }
 
 bool kms_zero_copy(kms_t *k) { return k && k->zero_copy; }
@@ -198,7 +286,7 @@ kms_t *kms_open(const char *spec, bool verbose)
     char *want = strchr(path, ':');
     if (want) *want++ = 0;
     kms_t *k = g_new0(kms_t, 1);
-    k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;
+    k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;   /* zc_scan/pend/want 0: none */
     k->fd = open(path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { LOG("open %s: %s", path, strerror(errno)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
@@ -330,6 +418,14 @@ static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec,
 {
     kms_t *k = data;
     if (k->flips_abandoned) { k->flips_abandoned--; return; }
+    if (k->zero_copy) {                           /* KMS-ZC-FLIP-01: the pending slot is on screen from this vblank */
+        k->flip_pending = false;
+        if (k->zc_pend) { k->zc_scan = k->zc_pend; k->zc_pend = 0; }
+        k->st.flips++;
+        zc_try_flip(k);                           /* a newer slot latched while this one was in flight */
+        zc_ready(k, true);
+        return;
+    }
     k->flip_pending = false;
     k->front = 1 - k->front;
     k->st.flips++;
@@ -390,8 +486,8 @@ static void scanout_off(kms_t *k)
     }
 }
 
-void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
-                 int memfd, uint32_t offset)
+static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                        int memfd, uint32_t offset)
 {
     k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride;
     if (!enabled) { scanout_off(k); return; }
@@ -417,25 +513,36 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     }
     bool remode = !k->mode_set || memcmp(&best, &k->mode, sizeof(best)) != 0;
     int ox = ((int)best.hdisplay - (int)w) / 2, oy = ((int)best.vdisplay - (int)h) / 2;
-    bool was_zc = k->zero_copy;                    /* zc_import may release the old import before it fails */
+    bool was_zc = k->zero_copy;
+    if (!was_zc) zc_release(k);                    /* imports of a zero-copy start that never reached the CRTC */
     /* zero-copy needs a mode of exactly the guest size and a sealable memfd */
     if (k->allow_zc && exact && memfd >= 0) {
-        if (zc_import(k, memfd, offset, (uint64_t)stride * h) &&
-            zc_setup_fb(k, w, h, stride, (uint32_t)(offset - k->zc_off), &best)) {
-            if (!was_zc || remode || !was_on) k->crtc_epoch++;   /* a same-mode slot swap is not a new configuration */
+        int i = zc_slot_get(k, memfd, offset, w, h, stride);
+        const struct zc_slot *cur = k->zc_scan ? &k->zc[k->zc_scan - 1] : NULL;
+        if (i >= 0 && was_zc && !remode && was_on && k->mode_set && cur && cur->w == w && cur->h == h && cur->stride == stride) {
+            /* KMS-ZC-FLIP-01: another slot of the same mode is a page flip at vblank; the scanned fb stays until its
+             * event, a slot published while one is in flight is latched and flipped on that event */
+            k->zc_want = i + 1;
+            zc_try_flip(k);
+            k->off_failed = false; k->setup_failed = false;
+            cursor_sync(k);
+            return;
+        }
+        if (i >= 0 && zc_modeset(k, i, &best)) {
+            k->crtc_epoch++;
             k->mode = best; k->ox = ox; k->oy = oy;            /* acknowledged */
-            if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
-            flip_abandon(k);
-            for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
+            if (!k->ev_watch) k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
+            for (int j = 0; j < 2; j++) dumb_destroy(k, &k->buf[j]);   /* no longer scanned */
+            for (int j = 0; j < ZC_N; j++)             /* fbs of another geometry are not scanned any more either */
+                if (j != i && k->zc[j].used && (k->zc[j].w != w || k->zc[j].h != h || k->zc[j].stride != stride)) zc_slot_free(k, j);
             k->off_failed = false; k->setup_failed = false;
             cursor_sync(k);
             return;
         }
     }
-    if (was_zc || k->zc_handle) {                  /* the copy path from here: no import stays behind */
-        zc_release(k);
-        if (was_zc) { k->mode_set = false; remode = true; }
-    }
+    /* the copy path from here.  Leaving zero-copy: the copied mode set below replaces the scanned import first, the
+     * imports go only after SETCRTC acknowledged it (no dark vblank in between); a refusal keeps them */
+    if (was_zc) { k->mode_set = false; remode = true; }
     if (remode) {
         const char *why = NULL;
         /* the candidate geometry (best, ox, oy) stays local until SetCrtc acknowledges it: buffers of its size, the
@@ -458,6 +565,7 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->mode = best; k->ox = ox; k->oy = oy;    /* acknowledged */
         k->front = 0;
         k->mode_set = true;
+        if (was_zc) zc_release(k);                 /* the copied buffer is on screen now */
         k->crtc_epoch++;
         k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
         LOG("mode %ux%u@%u on %s (%s), guest %ux%u at +%d+%d", k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh,
@@ -472,6 +580,18 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     k->off_failed = false; k->setup_failed = false;
     cursor_sync(k);
     flip_sync(k);
+}
+
+void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                 int memfd, uint32_t offset)
+{
+    scanout_set(k, pix, w, h, stride, enabled, memfd, offset);
+    zc_ready(k, false);                            /* nothing in flight: the host may fetch again (deferred) */
+}
+
+void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
+{
+    k->fetch_ready = ready; k->fetch_ready_ctx = ctx;
 }
 
 /* the cursor buffer in the driver's cursor size (DRM_CAP_CURSOR_WIDTH/HEIGHT;
@@ -717,6 +837,7 @@ void kms_close(kms_t *k)
 {
     if (!k) return;
     if (k->ev_watch) g_source_remove(k->ev_watch);
+    if (k->zc_ready_idle) g_source_remove(k->zc_ready_idle);
     /* the plane first, so the restored console never shows the guest's glyph */
     int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
     int rr = 0;

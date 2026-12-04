@@ -98,7 +98,9 @@ static char *pvg_handle_path(void *h, const char *sym);
 #define AGFX_QUIT_STOP_LIMIT_MS 20000
 #define AGFX_QUIT_NOTICE_LIMIT_MS 1000
 #define PIXMAN_x8r8g8b8 0x20020888u
-#define PVG_SCANOUT_SLOTS 3
+/* KMS-ZC-FLIP-01: front, the last two slots the host fetched (one may still be scanned out until a page flip's vblank)
+ * and a back buffer to read the next frame into */
+#define PVG_SCANOUT_SLOTS 4
 
 /* libvfio-user region callbacks get no private pointer (one device per
  * process, as tb-vga). */
@@ -652,9 +654,11 @@ static void pvg_irq_drop(PvgState *s)
 /* =========================================================== scanout
  * The fork copied each completed frame into the QEMU console surface. Here
  * QMetal reads the CURRENT target straight into one of three memfd buffers.
- * A buffer is never written while it is the published front or the one the
- * host fetched last through get_scanout(), so the host, which reads the
- * buffer of its latest get_scanout() call, never sees a half-written frame. */
+ * A buffer is never written while it is the published front or one of the
+ * two the host fetched last through get_scanout() (KMS-ZC-FLIP-01: a zero-copy
+ * monitor scans the older one until the page flip to the newer one completed,
+ * and the host fetches no further slot before that), so the host never sees
+ * a half-written frame. */
 /* DISP-D1 knob (coordinator 2026-11-23, after the Intel A/B FAIL): UVG_DISP_D1_DEST=1 turns the scanout readback
  * destination on; unset or anything else = off = the pre-DISP-D1 path (no udmabuf, no forget, no attach, no reservation).
  * The launcher's device class sets it where its gate passed (discrete AMD). Read once per process. */
@@ -698,6 +702,7 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     pthread_mutex_init(&sc->lock, NULL);
     sc->front = -1;
     sc->held = -1;
+    sc->prev_held = -1;
     sc->dmabuf_fd = -1;
     sc->nslots = PVG_SCANOUT_SLOTS;
     sc->fd = memfd_create("uniq-vgpu-scanout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -755,22 +760,30 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     sc->slot_size = slot;
     sc->front = -1;          /* offsets moved: the host refetches */
     sc->held = -1;
+    sc->prev_held = -1;
     pthread_mutex_unlock(&sc->lock);
     pvg_log(s, "[uniq-vgpu-ml][display] scanout buffers grown to %zu bytes\n", slot);
     return true;
 }
 
+static bool pvg_scanout_slot_free(const PvgScanout *sc, int i)
+{
+    return i != sc->front && i != sc->held && i != sc->prev_held && !(sc->reserved & (1u << i));
+}
+
+/* a free buffer (not front, either of the last two fetched, or reserved), or -1 when none is */
 static int pvg_scanout_back(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
-    int idx = 0;
+    int idx = -1;
 
     pthread_mutex_lock(&sc->lock);
-    while (idx == sc->front || idx == sc->held || (sc->reserved & (1u << idx))) {
-        idx++;
+    for (int i = 0; i < (int)sc->nslots && idx < 0; i++) {
+        if (pvg_scanout_slot_free(sc, i)) {
+            idx = i;
+        }
     }
     pthread_mutex_unlock(&sc->lock);
-    g_assert(idx < (int)sc->nslots);
     return idx;
 }
 
@@ -782,7 +795,7 @@ static int pvg_scanout_reserve(PvgState *s)
 
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < (int)sc->nslots; i++) {
-        if (i != sc->front && i != sc->held && !(sc->reserved & (1u << i))) {
+        if (pvg_scanout_slot_free(sc, i)) {
             sc->reserved |= 1u << i;
             idx = i;
             break;
@@ -852,6 +865,11 @@ static void pvg_publish_display_mode(PvgState *s, uint32_t width, uint32_t heigh
     if (replace && pvg_scanout_ensure(s, (size_t)height * stride)) {
         int idx = pvg_scanout_back(s);
 
+        if (idx < 0) {           /* every buffer is shown or in flight: the next frame publishes the mode */
+            pvg_log(s, "[uniq-vgpu-ml][display] mode %ux%u: no free scanout buffer for the black frame\n",
+                    width, height);
+            return;
+        }
         memset(pvg_scanout_buffer(s, idx), 0, (size_t)height * stride);
         pvg_scanout_publish(s, idx);
     }
@@ -1313,6 +1331,9 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         }
         /* DISP-D1: the reserved buffer already holds the frame; the read below then copies nothing */
         idx = job->dest_slot1 ? job->dest_slot1 - 1 : pvg_scanout_back(s);
+        if (idx < 0) {           /* every buffer is shown or in flight: this frame is dropped, the next one shows */
+            return false;
+        }
         /* returns only after a real read, or a nil-receiver no-op */
         (void)qmu_display_copy_selected_current_target(job->terminal_frame,
             s->display_target, pvg_scanout_buffer(s, idx), width, height, stride,
@@ -1335,6 +1356,9 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
             return false;
         }
         idx = pvg_scanout_back(s);
+        if (idx < 0) {
+            return false;
+        }
         /* rows of the payload's stride into the scanout's stride */
         for (uint32_t y = 0; y < height; y++) {
             memcpy(pvg_scanout_buffer(s, idx) + (size_t)y * s->fb_stride,
@@ -3487,7 +3511,10 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     pthread_mutex_lock(&sc->lock);
     out->fd = sc->fd;
     if (sc->front >= 0 && sc->width && sc->height) {
-        sc->held = sc->front;
+        if (sc->front != sc->held) {         /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
+            sc->prev_held = sc->held;
+            sc->held = sc->front;
+        }
         out->enabled = true;
         out->offset = (uint32_t)((size_t)sc->front * sc->slot_size);
         out->width = sc->width;

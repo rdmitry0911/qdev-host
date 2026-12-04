@@ -257,6 +257,7 @@ typedef struct PvgScanout {
     uint32_t reserved;           /* DISP-D1: buffers a frame in flight reads back into (bit per slot) */
     int dmabuf_fd;               /* DISP-D1: udmabuf over the whole memfd (RADV import path), -1 if none */
     int held;                    /* buffer the host fetched last */
+    int prev_held;               /* KMS-ZC-FLIP-01: the one it fetched before (zero-copy may scan it until a flip completes) */
     uint64_t seq;
 } PvgScanout;
 

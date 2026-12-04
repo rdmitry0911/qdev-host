@@ -1507,7 +1507,9 @@ static const char *e_inv(kms_t *k, const char *lg, bool plane)
     if (T.early_commit) return "I10 SETCRTC was entered with an unacknowledged mode already in the sink";
     if (live_cursor_handles() > 2) return "I6 more than two cursor handles";
     if (live_frame_handles() > 2) return "I6 more than two frame handles";
-    if (T.zc_live > 1) return "I6 more than one zero-copy import";
+    /* KMS-ZC-FLIP-01 (L19, for the auditor's ruling): a page flip keeps the scanned fb and the pending one imported until
+     * its event, and each slot of one mode keeps its import (made once); the bound is the sink's slot cache, not 1 */
+    if (T.zc_live > (int)(sizeof(k->zc) / sizeof(k->zc[0]))) return "I6 more zero-copy imports than the slot cache holds";
     if (strstr(lg, "screen blanked") && scanned_lit() && !T.nq) return "I7 \"screen blanked\" while the screen is lit";
     if (plane && strstr(lg, "none drawn")) return "I7 \"none drawn\" on a plane device";
     if (plane && strstr(lg, "software cursor")) return "I7 \"software cursor\" on a plane device";

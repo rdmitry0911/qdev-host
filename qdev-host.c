@@ -212,7 +212,7 @@ static void host_frame_ready(void *h, const qdp_frame_info *f)
 static void host_cursor_changed(void *h)
 {
     pthread_mutex_lock(&hs_lock);
-    bool kick = !hs.frame && !hs.cursor;
+    bool kick = !hs.cursor;          /* KMS-ZC-FLIP-01: a frame may be held back for a pending flip; the cursor is not */
     hs.cursor = true; __atomic_add_fetch(&hstat.cursor_calls, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&hs_lock);
     if (kick) wake_main();
@@ -332,6 +332,10 @@ static struct {
     bool shadow_stale;
     GPtrArray *sinks;
     uint64_t seq;           /* last presented frame: the plugin's seq, or a count of damaged ticks */
+    /* KMS-ZC-FLIP-01: a zero-copy page flip to the last fetched slot is in flight.  The panel scans the slot fetched
+     * before it until the flip's vblank, and the plugin keeps only the last two fetched slots unwritten, so no new slot
+     * is fetched until kms_set_fetch_ready()'s callback; frame_ready() batches and their damage wait in hs meanwhile. */
+    bool zc_wait;
 } disp;
 static void disp_presented(uint64_t seq);
 static bool ctl_shots_pending(void);
@@ -437,6 +441,7 @@ static gboolean disp_tick(gpointer data)
 {
     if (ops->tick && abi < 2) ops->tick(priv);    /* v1 hosts always ticked at the poll rate; v2 honours tick_ms */
     if (!ops->get_scanout) return G_SOURCE_CONTINUE;
+    if (disp.zc_wait) return G_SOURCE_CONTINUE;   /* KMS-ZC-FLIP-01: the next tick after the flip's vblank fetches */
     qdp_scanout now;
     if (!ops->get_scanout(priv, &now)) return G_SOURCE_CONTINUE;
     if (disp_set_mode(&now)) {
@@ -530,10 +535,22 @@ static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
     kms_update(kms, disp.pix, disp.cur.stride, x, y, w, h);
 }
-/* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset) -> re-import as on a mode change; copy mode reads disp.pix */
+static void disp_take_frame(void);
+/* KMS-ZC-FLIP-01: the slot handed to zero-copy KMS is on screen (or zero-copy ended): fetch the frames that waited */
+static void disp_fetch_ready(void *ctx)
+{
+    (void)ctx;
+    disp.zc_wait = false;
+    disp_take_frame();
+}
+/* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset); copy mode reads disp.pix.  KMS-ZC-FLIP-01: the slot
+ * change is a page flip at vblank; no other slot is fetched until it completed (disp.zc_wait, disp_fetch_ready) */
 static void kms_sink_flip(sink_t *s)
 {
-    if (kms_zero_copy(kms)) kms_sink_scanout(s);
+    if (!kms_zero_copy(kms)) return;
+    kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
+    disp.zc_wait = true;
+    kms_sink_scanout(s);
 }
 /* physical connector hot-plug -> run the hooks (e.g. tbctl.py plug/unplug) */
 static gboolean kms_hotplug_poll(gpointer data)
@@ -1279,20 +1296,32 @@ static void cursor_update(void)
     hstat.cursor_sent++;
 }
 
+/* the batched frame_ready() calls; KMS-ZC-FLIP-01: while a zero-copy flip is in flight they stay batched in hs (latest
+ * seq, union of the damage) and disp_fetch_ready() takes them */
+static void disp_take_frame(void)
+{
+    if (disp.zc_wait) return;
+    pthread_mutex_lock(&hs_lock);
+    bool frame = hs.frame, full = hs.full;
+    uint64_t seq = hs.seq; uint32_t x0 = hs.x0, y0 = hs.y0, x1 = hs.x1, y1 = hs.y1;
+    hs.frame = hs.full = false;
+    pthread_mutex_unlock(&hs_lock);
+    if (frame) {
+        if (PLUGIN_DAMAGE) disp_frame(seq, full, x0, y0, x1, y1);
+        else DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE");
+    }
+}
+
 /* main loop side of frame_ready()/cursor_changed() */
 static gboolean wake_cb(gint fd, GIOCondition cond, gpointer data)
 {
     uint64_t v;
     if (read(wake_fd, &v, sizeof(v)) < 0 && errno != EAGAIN) LOG("wake read: %s", strerror(errno));
     pthread_mutex_lock(&hs_lock);
-    bool frame = hs.frame, cursor = hs.cursor, full = hs.full;
-    uint64_t seq = hs.seq; uint32_t x0 = hs.x0, y0 = hs.y0, x1 = hs.x1, y1 = hs.y1;
-    hs.frame = hs.cursor = hs.full = false;
+    bool cursor = hs.cursor;
+    hs.cursor = false;
     pthread_mutex_unlock(&hs_lock);
-    if (frame) {
-        if (PLUGIN_DAMAGE) disp_frame(seq, full, x0, y0, x1, y1);
-        else DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE");
-    }
+    disp_take_frame();
     if (cursor) cursor_update();
     return G_SOURCE_CONTINUE;
 }
