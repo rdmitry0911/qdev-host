@@ -113,6 +113,15 @@ recovery waits for an IDR; carried non-picture units are bounded at 64 KiB.
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl
 `evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md`). So only streams whose every SPS has
 `pic_order_cnt_type == 2` are admitted (output order = decoding order, H.264 8.2.1.3), in 4:2:0, 8-bit, progressive.
+
+**Decode-order output (V4L2-ADMIT-02, B1b).** A decoder that accepts `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE=1`
+with `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY=0` (each frame returned at once, out of display order) before streaming
+also gets reordering streams (B-frames, `pic_order_cnt_type` 0/1). The controls are probed at device open (up-line
+"decode order yes|no") and set on every session instance and every reopened one before OUTPUT STREAMON; a reordering
+session is never decoded in display order (its units fail instead). The iris module of the arm64 laptop has them since
+srcversion `DC927330716BE35E391ABBF` (the osx-over-proxmox build with the apple-virgl decode-order patch); the shipped
+module does not, and there everything stays as above. `test-v4l2-payload DEV DIR:reorder` checks such a stream (decode
+order, no drain); `gva-payload DIR annexb FILE.h264` turns an existing Annex-B stream into a payload with the oracle.
 Any other stream is refused at open with `VTPV_ERR_UNSUPPORTED`, and the guest decodes it itself. An in-band SPS that
 the admission refuses fails its unit.
 

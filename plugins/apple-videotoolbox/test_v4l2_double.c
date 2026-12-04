@@ -37,6 +37,8 @@ typedef struct dfd {
     uint32_t out_w, out_h;
     int      out_on, cap_on, geom_known, reconf, src_last_out, last_dequeued, epipe, stopped, stop_req, fatal;
     int      first_out_done;
+    int      ctl_en, ctl_delay, order_on, seq_poc;   /* display-delay controls; decode order latched at STREAMON */
+    int      ctl_exist;
     geom     g;
     uint32_t fmt_w, scan, bpl, sizeimage;
     pic      pend;
@@ -90,7 +92,7 @@ uint32_t v4d_hash_lp(const uint8_t *s, size_t n, int nls)
 typedef struct br { uint8_t b[256]; size_t n, pos; int err; } br;
 static uint32_t bu(br *r, int k) { uint32_t v = 0; while (k--) { if (r->pos >= r->n * 8) { r->err = 1; return 0; } v = v << 1 | ((r->b[r->pos >> 3] >> (7 - (r->pos & 7))) & 1u); r->pos++; } return v; }
 static uint32_t bue(br *r) { int z = 0; while (!r->err && !bu(r, 1)) if (++z > 31) { r->err = 1; return 0; } return r->err ? 0 : (uint32_t)((1ull << z) - 1 + bu(r, z)); }
-static int sps_geom(const uint8_t *nal, size_t len, geom *g)
+static int sps_geom(const uint8_t *nal, size_t len, geom *g, int *poc_type)
 {
     br r; int z = 0;
     memset(&r, 0, sizeof r);
@@ -105,6 +107,7 @@ static int sps_geom(const uint8_t *nal, size_t len, geom *g)
     uint32_t poc = bue(&r);
     if (poc == 0) (void)bue(&r);
     else if (poc == 1) return -1;
+    *poc_type = (int)poc;
     (void)bue(&r); (void)bu(&r, 1);
     uint32_t wm = bue(&r) + 1, hm = bue(&r) + 1;
     if (!bu(&r, 1)) return -1;
@@ -117,7 +120,7 @@ static int sps_geom(const uint8_t *nal, size_t len, geom *g)
     return 0;
 }
 
-typedef struct unitinfo { int has_sps, has_vcl; geom g; uint32_t hash; } unitinfo;
+typedef struct unitinfo { int has_sps, has_vcl, poc; geom g; uint32_t hash; } unitinfo;
 static void parse_unit(const dbuf *o, unitinfo *u)
 {
     const uint8_t *p = o->mem;
@@ -131,7 +134,7 @@ static void parse_unit(const dbuf *o, unitinfo *u)
         if (e + 3 > n) e = n;
         if (s < e) {
             int t = p[s] & 0x1f;
-            if (t == 7 && sps_geom(p + s, e - s, &u->g) == 0) u->has_sps = 1;
+            if (t == 7 && sps_geom(p + s, e - s, &u->g, &u->poc) == 0) u->has_sps = 1;
             if (t >= 1 && t <= 5) { u->has_vcl = 1; u->hash = fnv(u->hash, p + s, e - s); }
         }
         i = e;
@@ -200,6 +203,7 @@ static void process(dfd *f)
         dbuf *o = &f->ob[h];
         unitinfo u;
         parse_unit(o, &u);
+        if (u.has_sps) f->seq_poc = u.poc;
         if (!o->geom_done && u.has_sps) {
             if (!f->geom_known) {
                 set_geom(f, u.g); f->geom_known = 1; o->geom_done = 1;
@@ -219,9 +223,11 @@ static void process(dfd *f)
         if (f->geom_known && u.has_vcl) {
             if (C.fatal_seq && o->ts == C.fatal_seq && !g_fatal_fired) { g_fatal_fired = 1; f->fatal = 1; return; }
             pic p = { 1, u.hash, o->ts };
-            if (C.defer) {
+            int display_order = f->seq_poc != 2 && !f->order_on;   /* a reordering sequence in display order */
+            if (C.defer || display_order) {
                 if (f->pend.have && !emit(f, &f->pend)) return;
                 f->pend = p;
+                if (display_order) ST.display_order_pics++;
             } else if (!emit(f, &p)) {
                 return;
             }
@@ -236,7 +242,13 @@ static int d_open(const char *path, int flags)
 {
     (void)path; (void)flags;
     for (int i = 0; i < DMAXFD; i++)
-        if (!F[i].used) { memset(&F[i], 0, sizeof F[i]); F[i].used = 1; ST.opens++; return FDBASE + i; }
+        if (!F[i].used) {
+            memset(&F[i], 0, sizeof F[i]);
+            F[i].used = 1;
+            ST.opens++;
+            F[i].ctl_exist = C.dec_order && (!C.dec_order_fds || ST.opens <= C.dec_order_fds);
+            return FDBASE + i;
+        }
     errno = EMFILE;
     return -1;
 }
@@ -343,7 +355,18 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
         c->value = 4;
         return 0;
     }
-    case VIDIOC_S_CTRL: return fail(EINVAL);
+    case VIDIOC_S_CTRL: {
+        struct v4l2_control *c = arg;
+        int en = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, dl = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
+        if ((!en && !dl) || !f->ctl_exist) return fail(EINVAL);
+        if (C.dec_order == 2 && dl) return fail(EINVAL);
+        if (f->out_on) { ST.ctrl_while_streaming++; return fail(EBUSY); }   /* not dynamic */
+        if (c->value < 0 || c->value > 1) return fail(ERANGE);
+        if (en) f->ctl_en = c->value;
+        else f->ctl_delay = c->value = C.dec_order == 3 ? 1 : c->value;
+        ST.ctrl_sets++;
+        return 0;
+    }
     case VIDIOC_TRY_DECODER_CMD: case VIDIOC_DECODER_CMD: {
         struct v4l2_decoder_cmd *c = arg;
         if (C.no_drain || (c->cmd != V4L2_DEC_CMD_STOP && c->cmd != V4L2_DEC_CMD_START)) return fail(EINVAL);
@@ -430,6 +453,11 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     case VIDIOC_STREAMON: case VIDIOC_STREAMOFF: {
         int t = *(int *)arg, on = req == VIDIOC_STREAMON;
         if (t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            if (on && !f->out_on) {                   /* the output order is fixed when the bitstream starts */
+                f->order_on = f->ctl_en == 1 && f->ctl_delay == 0;
+                ST.out_streamons++;
+                ST.order_streamons += f->order_on;
+            }
             f->out_on = on;
             if (!on) { fclear(&f->oq); fclear(&f->odone); }
         } else if (t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {

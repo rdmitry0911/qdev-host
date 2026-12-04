@@ -13,6 +13,16 @@
  *   V4L2-ADMIT-01  H.264 whose every SPS has pic_order_cnt_type == 2 (ITU-T H.264 8.2.1.3: output order equals
  *     decoding order), 4:2:0, 8-bit, frame_mbs_only. Any other SPS: VTPV_ERR_UNSUPPORTED at open (the guest keeps its
  *     own decoder; the same refusal contract as hevc10=0), or that unit fails if the SPS arrives in-band.
+ *   V4L2-ADMIT-02  (B1b) Decode-order output. The V4L2 codec controls V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1
+ *     with V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY = 0 force the decoder to return each decoded frame after 0 frames,
+ *     i.e. at once, out of display order (ext-ctrls-codec.rst). When the instance accepts both (VIDIOC_S_CTRL succeeds
+ *     and returns exactly those values) before its OUTPUT STREAMON, an SPS with pic_order_cnt_type 0 or 1 is admitted
+ *     as well (every other V4L2-ADMIT-01 condition unchanged). Probed at device open (a probe fd, then closed); set on
+ *     every session instance, and on every reopened one (VT-V4L2-FATAL-01), before streaming. Where they are not
+ *     accepted, only pic_order_cnt_type 2 is admitted: an avcC with another type is refused at open_decoder without a
+ *     session instance, an in-band one fails its unit, and a reordering session whose reopened instance refuses them
+ *     fails its units (VTPV_ERR_BACKEND) instead of decoding in display order. A device without the controls behaves
+ *     exactly as before (they are only probed).
  *   V4L2-DOMAIN-01  The device must enumerate a stepwise/continuous H.264 frame-size range (VIDIOC_ENUM_FRAMESIZES);
  *     a device without one, or with a discrete list, is refused at open (the caps record can express only a range).
  *     Published: [device min .. min(device max, 4096)] (4096 = the H.264 domain of the other stream backends); a
@@ -77,8 +87,10 @@ typedef struct vtpv_v4l2_frame {
 int  vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen);
 void vtpv_v4l2_close(vtpv_v4l2 *v);
 const char *vtpv_v4l2_dev(const vtpv_v4l2 *v);
-/* "frame sizes WxH..WxH (device max WxH), drain yes|no" for the device's up-line */
+/* "frame sizes WxH..WxH (device max WxH), drain yes|no, decode order yes|no" for the device's up-line */
 void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n);
+/* 1: the device accepted the decode-order controls at the probe (V4L2-ADMIT-02) */
+int  vtpv_v4l2_decode_order(const vtpv_v4l2 *v);
 
 /* The unit wait bound (ms) for decoders opened afterwards; the first unit of a session gets twice that (capture
  * setup). Default VTPV_V4L2_WAIT_MS. The drain trigger (VT-V4L2-DEFER-01), default VTPV_V4L2_DRAIN_MS. */
@@ -108,12 +120,16 @@ uint32_t vtpv_v4l2_output_format(const vtpv_v4l2_dec *d);
 typedef struct vtpv_v4l2_stats {
     unsigned units, pictures, dropped, errors, timeouts, foreign, reopens;
     unsigned drains, src_changes, bad_payload, carry_overflows;
+    unsigned decode_order;   /* the current instance accepted the decode-order controls (V4L2-ADMIT-02)     */
+    unsigned reorder;        /* the session holds an admitted SPS with pic_order_cnt_type != 2             */
 } vtpv_v4l2_stats;
 void vtpv_v4l2_get_stats(const vtpv_v4l2_dec *d, vtpv_v4l2_stats *out);
 
 /* V4L2-ADMIT-01 on one SPS NAL (NAL header first, emulation prevention present): 1 admit, 0 refuse (*why set),
  * <0 malformed. */
 int  vtpv_v4l2_h264_admit(const uint8_t *sps, size_t len, const char **why);
+/* the same with V4L2-ADMIT-02: decode_order != 0 also admits pic_order_cnt_type 0 and 1 */
+int  vtpv_v4l2_h264_admit_order(const uint8_t *sps, size_t len, int decode_order, const char **why);
 
 /* ---- vtpv_decoder_backend adapter (ctx = vtpv_v4l2 *) ---- */
 const vtpv_decoder_backend *vtpv_v4l2_backend(void);

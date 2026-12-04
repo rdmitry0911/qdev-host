@@ -2,11 +2,14 @@
  * test_v4l2_payload.c - backend=v4l2 (vtpv_v4l2) on recorded payloads against a live V4L2 stateful decoder
  * (the arm64 laptop's iris VPU). No libavcodec: it runs on the target host with the plugin's own sources.
  *
- *   test-v4l2-payload DEVICE PAYLOAD_DIR[:refuse]...
+ *   test-v4l2-payload DEVICE PAYLOAD_DIR[:refuse|:reorder]...
  *     PAYLOAD_DIR: the gva-payload layout (codec.txt "avc1 W H N", record.bin avcC, samples.bin, md5.txt = the x86
  *     software libavcodec oracle per DECODE index), see test_lavc_payload.c.
  *     :refuse - the stream reorders pictures (its SPS has pic_order_cnt_type != 2): open_decoder must refuse it
  *     with VTPV_ERR_UNSUPPORTED before the device sees a byte (V4L2-ADMIT-01).
+ *     :reorder - such a stream under V4L2-ADMIT-02 (B1b): refused as :refuse when the device has no decode-order
+ *     output; with it, every unit must decode as VT-V4L2-DECODE-01 with decode order on the instance and no drain
+ *     (each picture came out before the next unit was queued).
  *
  * Contracts (apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md B1):
  *  VT-V4L2-DECODE-01: every unit of an admitted payload, through the backend vtable exactly as the device calls it
@@ -51,7 +54,7 @@ static void run_payload(vtpv_v4l2 *v, const vtpv_decoder_backend *be, payload *p
 {
     void *dec = NULL;
     int rc = be->open_decoder(v, VTPV_CODEC_H264, (uint32_t)p->W, (uint32_t)p->H, p->rec, p->rl, &dec);
-    if (p->refuse) {
+    if (p->refuse || (p->reorder && !vtpv_v4l2_decode_order(v))) {
         check(rc == VTPV_ERR_UNSUPPORTED && !dec, "%s: reordering stream refused at open (rc %d, want %d)", p->dir, rc,
               VTPV_ERR_UNSUPPORTED);
         if (dec) be->close_decoder(dec);
@@ -93,6 +96,10 @@ static void run_payload(vtpv_v4l2 *v, const vtpv_decoder_backend *be, payload *p
           "max %.2f ms",
           p->dir, p->W, p->H, pics, p->N, ok, p->N, st.foreign, st.timeouts, st.reopens, st.drains, st.bad_payload,
           first, p->N > 1 ? lat[1 + (p->N - 1) / 2] : 0.0, p->N > 1 ? lat[p->N - 1] : 0.0);
+    if (p->reorder)
+        check(st.decode_order && st.reorder && !st.drains && pics == p->N,
+              "%s: V4L2-ADMIT-02 a reordering stream on decode-order output: decode order on the instance %u, every "
+              "picture before the next unit without a drain (drains %u)", p->dir, st.decode_order, st.drains);
 }
 
 /* VT-V4L2-INBAND-01 */
@@ -201,10 +208,13 @@ int main(int argc, char **argv)
         const uint8_t *sps = rec_sps(&pl[np], &sl);
         const char *why = NULL;
         int a = sps ? vtpv_v4l2_h264_admit(sps, sl, &why) : -1;
-        check(a == (pl[np].refuse ? 0 : 1), "%s: V4L2-ADMIT-01 on the record's SPS: %s%s%s", pl[np].dir,
+        check(a == (pl[np].refuse || pl[np].reorder ? 0 : 1), "%s: V4L2-ADMIT-01 on the record's SPS: %s%s%s", pl[np].dir,
               a == 1 ? "admitted" : a == 0 ? "refused" : "malformed", why ? " - " : "", why ? why : "");
+        if (pl[np].reorder)
+            check(sps && vtpv_v4l2_h264_admit_order(sps, sl, 1, &why) == 1,
+                  "%s: V4L2-ADMIT-02 on the record's SPS: admitted with decode order", pl[np].dir);
         if (pl[np].refuse && first_ref < 0) first_ref = np;
-        if (!pl[np].refuse && first_ok < 0) first_ok = np;
+        if (!pl[np].refuse && !pl[np].reorder && first_ok < 0) first_ok = np;
         np++;
     }
     if (vtpv_v4l2_open(argv[1], &v, err, sizeof err) != VTPV_OK) {

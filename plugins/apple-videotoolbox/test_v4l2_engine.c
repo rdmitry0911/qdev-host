@@ -23,6 +23,10 @@
  *                  without drain support the unit fails within the bound.
  *  VT-V4L2-CARRY-01 carried non-picture units bounded at 64 KiB (TOO_LARGE, then decoding continues); a parameter set
  *                  over 1 KiB fails its unit.
+ *  V4L2-ADMIT-02   (B1b) without the display-delay controls a POC type 0 stream is refused at open without an
+ *                  instance and an in-band one fails its unit; with them (accepted before OUTPUT STREAMON, on every
+ *                  instance incl. a reopened one) it decodes, each unit's picture at once; a half-accepted or adjusted
+ *                  pair is not decode order; a reordering session never decodes in display order.
  *  VT-V4L2-ENGINE-01 two sessions interleaved through the engine (sync and worker): one Demt per dfrm, decode order,
  *                  every landed picture exact (double) / md5 == oracle (live); distinct surfaces.
  *  VT-V4L2-ENGINE-02 terminal outcomes through the engine: a fatal unit and the units up to the next IDR get an error
@@ -355,6 +359,110 @@ static void t_carry(void)
     check(r.rc[9] == VTPV_ERR_TOO_LARGE && r.rc[10] == VTPV_OK && r.exact[10],
           "VT-V4L2-CARRY-01: a parameter set over 1 KiB fails its unit (rc %d); decoding continues", r.rc[9]);
     ts_free(&s);
+}
+
+/* V4L2-ADMIT-02 on both module behaviours (the shipped iris: no display-delay controls; the decode-order module:
+ * accepted before streaming), plus a half-accepted and an adjusted pair, and a reopened instance without them */
+static void ts_poc(tstream *s, uint32_t W, uint32_t H, int poc, int n, int idr_at)
+{
+    ts_init(s, W, H, poc);
+    for (int i = 0; i < n; i++) ts_slice(s, i == 0 || i == idr_at);
+}
+/* a unit carrying an SPS (that POC type), a PPS and an IDR slice: a new sequence in-band */
+static void ts_inband_seq(tstream *s, int poc)
+{
+    uint8_t sps[64], pps[64], sl[96];
+    const uint8_t *p[3] = { sps, pps, sl };
+    size_t l[3] = { mk_sps(sps, s->cw, s->ch, poc), mk_pps(pps, 0xA1, 0), mk_slice(sl, 1, 4242u + (uint32_t)s->n, sizeof sl) };
+    ts_add(s, p, l, 3);
+}
+
+static void t_order(void)
+{
+    v4d_cfg c; rres r; tstream s0, s2, sx;
+    vtpv_v4l2 *v = NULL; char err[200] = "", d[200] = "";
+    const v4d_stats *ds = v4d_get_stats();
+    ts_poc(&s0, 640, 360, 0, 10, -1);                      /* POC type 0: a stream that may reorder */
+    ts_simple(&s2, 640, 360, 8, 0);
+    ts_simple(&sx, 640, 360, 4, 0);                         /* POC type 2, then an in-band POC type 0 sequence */
+    ts_inband_seq(&sx, 0);
+    for (int i = 0; i < 3; i++) ts_slice(&sx, 0);
+
+    /* the shipped module: no controls */
+    memset(&c, 0, sizeof c);
+    v4d_install(&c);
+    int rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    vtpv_v4l2_describe(v, d, sizeof d);
+    check(rc == VTPV_OK && !vtpv_v4l2_decode_order(v) && strstr(d, "decode order no"),
+          "V4L2-ADMIT-02 (no display-delay controls): the probe reports %s", d);
+    vtpv_v4l2_close(v); v = NULL;
+    run_be(&c, &s0, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_UNSUPPORTED && ds->opens == 1 && ds->closes == 1 && !ds->out_streamons,
+          "V4L2-ADMIT-02 (no controls): a POC type 0 stream refused at open (rc %d) without a session instance (fds %d/%d, "
+          "OUTPUT STREAMONs %d)", r.open_rc, ds->opens, ds->closes, ds->out_streamons);
+    run_be(&c, &s2, 300, 50, &r);
+    check(count_exact(&r, 0, 8) == 8 && !ds->ctrl_sets && !ds->order_streamons && !r.st.decode_order && !r.st.drains,
+          "V4L2-ADMIT-02 (no controls): a POC type 2 stream unchanged: %d/8 exact, no control set, no drain",
+          count_exact(&r, 0, 8));
+    run_be(&c, &sx, 300, 50, &r);
+    check(count_exact(&r, 0, 4) == 4 && r.rc[4] == VTPV_ERR_UNSUPPORTED && !r.st.reorder && r.rc[5] == VTPV_OK,
+          "V4L2-ADMIT-02 (no controls): an in-band POC type 0 SPS fails its unit (rc %d); the session goes on (unit 5 rc %d)",
+          r.rc[4], r.rc[5]);
+
+    /* the decode-order module: accepted before streaming */
+    c.dec_order = 1;
+    v4d_install(&c);
+    rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+    vtpv_v4l2_describe(v, d, sizeof d);
+    check(rc == VTPV_OK && vtpv_v4l2_decode_order(v) == 1 && strstr(d, "decode order yes") && !ds->out_streamons,
+          "V4L2-ADMIT-02 (controls accepted): the probe reports %s (the probe fd never streams)", d);
+    vtpv_v4l2_close(v); v = NULL;
+    run_be(&c, &s0, 300, 50, &r);
+    check(r.open_rc == VTPV_OK && count_exact(&r, 0, 10) == 10 && !r.st.drains && !ds->display_order_pics &&
+          ds->out_streamons == 1 && ds->order_streamons == 1 && !ds->ctrl_while_streaming && r.st.decode_order &&
+          r.st.reorder && !r.st.foreign,
+          "V4L2-ADMIT-02 (controls accepted): a POC type 0 stream admitted, decode order set before OUTPUT STREAMON "
+          "(%d/%d), %d/10 units return their own picture at once (drains %u, held in display order %d)",
+          ds->order_streamons, ds->out_streamons, count_exact(&r, 0, 10), r.st.drains, ds->display_order_pics);
+    run_be(&c, &s2, 300, 50, &r);
+    check(count_exact(&r, 0, 8) == 8 && ds->order_streamons == 1 && !r.st.reorder,
+          "V4L2-ADMIT-02 (controls accepted): a POC type 2 stream %d/8 exact (decode order on every instance)",
+          count_exact(&r, 0, 8));
+    run_be(&c, &sx, 300, 50, &r);
+    check(count_exact(&r, 0, 8) == 8 && r.st.reorder && !r.st.drains,
+          "V4L2-ADMIT-02 (controls accepted): an in-band POC type 0 sequence at unit 4 admitted: %d/8 exact",
+          count_exact(&r, 0, 8));
+    tstream sf;
+    ts_poc(&sf, 640, 360, 0, 10, 6);
+    c.fatal_seq = 4;
+    run_be(&c, &sf, 300, 50, &r);
+    check(r.rc[3] == VTPV_ERR_BACKEND && r.st.reopens == 1 && r.rc[4] == VTPV_ERR_BACKEND && count_exact(&r, 0, 3) == 3 &&
+          count_exact(&r, 6, 10) == 4 && ds->order_streamons == 2 && !ds->display_order_pics,
+          "V4L2-ADMIT-02 + VT-V4L2-FATAL-01: POC type 0, fatal at unit 3: the reopened instance gets decode order before "
+          "streaming too (%d/%d STREAMONs), recovery at IDR unit 6 (%d/4 exact)", ds->order_streamons, ds->out_streamons,
+          count_exact(&r, 6, 10));
+    c.dec_order_fds = 2;                                    /* probe and session have the controls, the reopen not */
+    run_be(&c, &sf, 300, 50, &r);
+    int nf = 0; for (int i = 3; i < 10; i++) nf += r.rc[i] == VTPV_ERR_BACKEND;
+    check(count_exact(&r, 0, 3) == 3 && nf == 7 && !ds->display_order_pics && ds->out_streamons == 1,
+          "V4L2-ADMIT-02: a reordering session whose reopened instance refuses the controls fails its units (%d/7) and "
+          "never decodes in display order (OUTPUT STREAMONs %d)", nf, ds->out_streamons);
+    ts_free(&sf);
+
+    /* half-accepted / adjusted: not decode order */
+    for (int m = 2; m <= 3; m++) {
+        memset(&c, 0, sizeof c); c.dec_order = m;
+        v4d_install(&c);
+        rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
+        vtpv_v4l2_describe(v, d, sizeof d);
+        int dor = vtpv_v4l2_decode_order(v);
+        vtpv_v4l2_close(v); v = NULL;
+        run_be(&c, &s0, 300, 50, &r);
+        check(rc == VTPV_OK && !dor && strstr(d, "decode order no") && r.open_rc == VTPV_ERR_UNSUPPORTED,
+              "V4L2-ADMIT-02: %s -> decode order no, a POC type 0 stream refused at open (rc %d)",
+              m == 2 ? "ENABLE accepted, DELAY refused" : "DELAY=0 adjusted to 1", r.open_rc);
+    }
+    ts_free(&s0); ts_free(&s2); ts_free(&sx);
 }
 
 /* ---- the engine (+ worker) ---- */
@@ -694,6 +802,8 @@ int main(int argc, char **argv)
         l = mk_sps(sps, 640, 360, 0);
         int a = vtpv_v4l2_h264_admit(sps, l, &why);
         check(a == 0, "fixture SPS with POC type 0 refused (%s)", why ? why : "");
+        check(vtpv_v4l2_h264_admit_order(sps, l, 1, &why) == 1 && vtpv_v4l2_h264_admit_order(sps, l, 0, &why) == 0,
+              "fixture SPS with POC type 0 admitted with decode order only (V4L2-ADMIT-02)");
     }
     t_domain();
     t_geom();
@@ -701,6 +811,7 @@ int main(int argc, char **argv)
     t_fatal();
     t_defer();
     t_carry();
+    t_order();
     t_engine_double();
     for (int i = 1; i <= NMAP; i++) surf_free(&g_surf[i]);
     if (argc >= 3) {

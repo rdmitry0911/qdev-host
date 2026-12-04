@@ -7,7 +7,7 @@
   "env": {"PVG_MAPPER_BRIDGE_SHM": "/pvg-mapper-bridge"},
   "args": [
     {"name": "backend", "label": "Decoder", "type": "choice", "default": "auto",
-     "choices": [["auto", "CUDA/NVDEC first, then VA-API"], ["nvdec", "NVDEC (NVIDIA)"], ["vaapi", "VA-API (AMD, Intel)"], ["v4l2", "V4L2 hardware decoder (arm64, e.g. Qualcomm iris): H.264 without B-frames"]]},
+     "choices": [["auto", "CUDA/NVDEC first, then VA-API"], ["nvdec", "NVDEC (NVIDIA)"], ["vaapi", "VA-API (AMD, Intel)"], ["v4l2", "V4L2 hardware decoder (arm64, e.g. Qualcomm iris): H.264; B-frames only with decode-order output"]]},
     {"name": "render_node", "label": "Render node", "type": "render", "default": "/dev/dri/renderD128",
      "hint": "VA-API: the DRM render node of the GPU that decodes"},
     {"name": "gpu", "label": "CUDA device", "type": "string", "default": "",
