@@ -31,6 +31,26 @@ static void check_route(const char *core, const char *label, const char *argumen
     check(host_stop(&h) != -1, "%s stops its owned host", name);
 }
 
+/* Parsing precedes normal core startup.  Its error is still a core message,
+ * and must have the same shim-owned route for a shim-aware core. */
+static void check_bad_arg_route(const char *core, const char *label,
+                                const char *argument, bool legacy)
+{
+    Host h = { 0 };
+    char args[1200], name[64];
+    const char *source = legacy ? "[uniq-vgpu-ml] [ERROR]" : "[uniq-vgpu][shim] core #1 ";
+    const char *message = "unknown arg 'w6-route-invalid'";
+
+    snprintf(name, sizeof(name), "%s-arg-%s", legacy ? "legacy" : "new", label);
+    snprintf(args, sizeof(args), "core=%s%s,w6-route-invalid=1", core, argument);
+    host_start(&h, name, args, mlapi_dir);
+    check(log_wait(&h, message, 3000), "%s reports the refused argument", name);
+    check(!host_alive(&h), "%s does not start the device", name);
+    check(log_count_source(&h, source, message) == 1,
+          "%s routes the early error once with the expected provenance", name);
+    if (h.pid > 0) host_stop(&h);
+}
+
 int main(int argc, char **argv)
 {
     char shmpath[128], faults[96];
@@ -55,12 +75,18 @@ int main(int argc, char **argv)
     close(fd);
     if (shm == MAP_FAILED) return 2;
 
-    check_route(real_core, "default", "", false, false);
-    check_route(real_core, "stderr", ",log=stderr", false, false);
-    check_route(real_core, "host", ",log=host", false, true);
-    check_route(real_core_extra, "default", "", true, false);
-    check_route(real_core_extra, "stderr", ",log=stderr", true, false);
-    check_route(real_core_extra, "host", ",log=host", true, true);
+    if (!getenv("UVG_W6_LOGGER_EARLY_ONLY")) {
+        check_route(real_core, "default", "", false, false);
+        check_route(real_core, "stderr", ",log=stderr", false, false);
+        check_route(real_core, "host", ",log=host", false, true);
+        check_route(real_core_extra, "default", "", true, false);
+        check_route(real_core_extra, "stderr", ",log=stderr", true, false);
+        check_route(real_core_extra, "host", ",log=host", true, true);
+    }
+    check_bad_arg_route(real_core, "default", "", false);
+    check_bad_arg_route(real_core, "stderr", ",log=stderr", false);
+    check_bad_arg_route(real_core_extra, "default", "", true);
+    check_bad_arg_route(real_core_extra, "stderr", ",log=stderr", true);
     printf("RESULT %d checks, %d failures (logs in %s)\n", checks, failures, rundir);
     return failures ? 1 : 0;
 }
