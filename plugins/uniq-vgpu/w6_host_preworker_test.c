@@ -9,8 +9,24 @@ extern int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *, void **) __att
 extern int qdp_host_async_preworker_flush_v1(void *, int) __attribute__((weak));
 extern ssize_t __real_write(int, const void *, size_t);
 extern int __real_clock_gettime(clockid_t, struct timespec *);
+extern void *__real_memcpy(void *, const void *, size_t);
 static int guarded_fd = -1, guarded_writes;
 static int fake_clock_enabled, fake_expired, framed_writes, inject_eintr, inject_short;
+static int frame_builds_after_expiry, body_copies_after_expiry;
+int __wrap_snprintf(char *output, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    if (fake_clock_enabled && fake_expired && strstr(fmt, "[W6 ")) ++frame_builds_after_expiry;
+    va_start(ap, fmt);
+    int result = vsnprintf(output, size, fmt, ap);
+    va_end(ap);
+    return result;
+}
+void *__wrap_memcpy(void *dest, const void *src, size_t size)
+{
+    if (fake_clock_enabled && fake_expired && size > 1000) ++body_copies_after_expiry;
+    return __real_memcpy(dest, src, size);
+}
 int __wrap_clock_gettime(clockid_t which, struct timespec *value)
 {
     if (fake_clock_enabled && which == CLOCK_MONOTONIC) {
@@ -116,9 +132,9 @@ static int deadline_scenario(void)
     ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
     check(!rc && framed_writes == 1 && n > 0 && strstr(bytes, "[W6-END]") &&
           get_u64(&global_status.sink_dropped[2]) == 1 &&
-          get_u64(&global_status.sink_fragments_dropped[2]) >= 2 &&
+          get_u64(&global_status.sink_fragments_dropped[2]) == 0 &&
           get_u64(&global_status.delivered[2]) == 0,
-          "deadline after one long-record chunk counts the unattempted continuations");
+          "deadline after one complete chunk drops the original without inventing short fragments");
     return failures ? 1 : 0;
 }
 static int short_scenario(void)
@@ -134,8 +150,8 @@ static int short_scenario(void)
     ssize_t n = read(fds[0], bytes, sizeof(bytes) - 1);
     check(!rc && framed_writes == 1 && n == 20 && !strstr(bytes, "[W6-END]") &&
           get_u64(&global_status.sink_dropped[2]) == 1 &&
-          get_u64(&global_status.sink_fragments_dropped[2]) >= 3,
-          "a short first chunk is not retried and all unwritten chunks are counted");
+          get_u64(&global_status.sink_fragments_dropped[2]) == 1,
+          "a short first chunk is not retried and the actual short fragment is counted once");
     return failures ? 1 : 0;
 }
 static int eintr_scenario(void)
@@ -161,6 +177,27 @@ static int closed_pipe_scenario(void)
           "a closed pipe is counted without terminating the process");
     return failures ? 1 : 0;
 }
+static int full_ring_deadline_scenario(void)
+{
+    enum { RECORDS = 64, BODY = 16000 };
+    static char body[BODY];
+    int fds[2];
+    memset(body, '[', sizeof(body)); /* every byte needs escaping */
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC)) return 1;
+    init_page(&global_status, 0);
+    if (qdp_host_async_bootstrap_v1(&global_status, &logger)) return 1;
+    for (unsigned i = 0; i < RECORDS; i++)
+        if (submit(&global_status, 2, body, sizeof(body), sizeof(body)) != QDP_HOST_LOG_QUEUED) return 1;
+    fake_clock_enabled = 1;
+    int rc = qdp_host_async_preworker_flush_v1(logger, fds[1]);
+    fake_clock_enabled = 0;
+    check(!rc && framed_writes == 1 && !frame_builds_after_expiry && !body_copies_after_expiry &&
+          get_u64(&global_status.accepted[2]) == RECORDS &&
+          get_u64(&global_status.sink_dropped[2]) == RECORDS &&
+          get_u64(&global_status.sink_fragments_dropped[2]) == 0,
+          "after deadline a full ring drops original records without copying or formatting later bodies");
+    return failures ? 1 : 0;
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -176,5 +213,6 @@ int main(void)
     bool f = run_child("pre-worker short write", short_scenario, SCENARIO_MS);
     bool g = run_child("pre-worker EINTR", eintr_scenario, SCENARIO_MS);
     bool h = run_child("pre-worker closed pipe", closed_pipe_scenario, SCENARIO_MS);
-    return a && b && c && d && e && f && g && h ? 0 : 1;
+    bool i = run_child("pre-worker full-ring deadline", full_ring_deadline_scenario, SCENARIO_MS);
+    return a && b && c && d && e && f && g && h && i ? 0 : 1;
 }
