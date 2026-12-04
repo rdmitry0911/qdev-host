@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -256,6 +257,7 @@ typedef struct PvgHostWork {
 /* qmu_display_destination_release v1 (QMetal qmu_owned_display_frame.h), mirrored so the plugin builds against an
  * older QMetal include.  PVG_D1_FINAL_RELEASE: this plugin returns DISP-D1 destinations at the frame's final release. */
 #define PVG_D1_FINAL_RELEASE 1
+#define PVG_D1_FINAL_RELEASE_R2 1   /* the notification only posts; a final-release thread settles */
 typedef struct PvgDestRelease {
     uint32_t size;
     uint32_t flags;
@@ -305,6 +307,18 @@ typedef struct PvgScanout {
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
+    /* D-DISPD1-FINAL-RELEASE r2 (rulings 1331Z/1335Z): QMetal's final-release notification must not block, so it only
+     * sets its slot's bit in final_bits (atomic) and posts final_sem; dest[i] is slot i's pre-allocated notification
+     * context (no allocation in the callback).  The final-release thread (final_thread; started after the device
+     * loop, stopped before it, draining pending bits) hands the bits to the device loop's settle, which takes the
+     * locks.  Lifetime: PvgState and both threads live until process exit (pvg_teardown destroys nothing); the slot
+     * stays reserved, so neither the bytes nor its generation can be reused before that settle. */
+    struct PvgDestRecord { struct PvgState *state; int idx; } dest[8];
+    uint32_t final_bits;
+    bool final_stop;
+    bool final_started;
+    sem_t final_sem;
+    pthread_t final_thread;
 } PvgScanout;
 
 typedef struct PvgCursor {

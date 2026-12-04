@@ -53,11 +53,13 @@ static void fake_drop(FakeFrame *ff)      /* one reference; the last is the fina
     }
 }
 static void test_release(qmu_owned_display_frame *frame) { fake_drop((FakeFrame *)(void *)frame); }
+static int attach_result = 1;      /* what QMetal's attach returns: 1 attached, 0 refused, -1 error */
 static int test_attach_notify(qmu_owned_display_frame *f, void *bytes, size_t length, uint32_t stride, int fd,
                               uint64_t off, const void *release)
 {
     FakeFrame *ff = (FakeFrame *)(void *)f;
     (void)length; (void)stride; (void)fd; (void)off;
+    if (attach_result != 1) return attach_result;   /* not attached: QMetal never notifies (header) */
     ff->bytes = bytes;
     if (release) { ff->rel = *(const PvgDestRelease *)release; ff->has_release = true; }
     return 1;
@@ -101,11 +103,18 @@ static PvgState *create_state(bool notify)
     pvg_qvt = &vt;
     pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
     if (pthread_create(&loop, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    if (pvg_scanout_final_start(s)) { perror("pvg_scanout_final_start"); exit(2); }
+#endif
     ready_calls = 0;
+    attach_result = 1;
     return s;
 }
 static void destroy_state(PvgState *s)
 {
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    pvg_scanout_final_stop(s);    /* before the loop: pending final releases are handed to it first */
+#endif
     pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
     pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
     pthread_join(loop, NULL);
@@ -285,7 +294,7 @@ static void test_no_notify(void)
     FakeFrame ff = { 0 };
     PvgFrameJob *job = attach(s, &ff);
     check(job->dest_slot1 == 0 && s->scan.reserved == 0 && ff.bytes == NULL,
-          "F-04 without the notifying entry point nothing is attached (the frame keeps the copy path)");
+          "F-04 old-symbol fallback: a QMetal without the notifying export gets nothing attached (copy path)");
     g_free(job);
     destroy_state(s);
 }
@@ -308,11 +317,98 @@ static void test_loop_final(void)
     destroy_state(s);
 }
 
+#ifdef PVG_D1_FINAL_RELEASE
+/* F-06 (1331Z): the notification must not block - called while the scanout lock and the device loop's lock are held
+ * by another thread, it returns; the slot is returned once they are released. */
+typedef struct { void *ctx; volatile bool returned; } CallArg;
+static void *call_released(void *opaque)
+{
+    CallArg *a = opaque;
+    pvg_scanout_destination_released(a->ctx);
+    a->returned = true;
+    return NULL;
+}
+static void test_callback_under_contention(void)
+{
+    PvgState *s = create_state(true);
+    frame_w(s, 0xA1, 32); fetch(s);
+    FakeFrame ff = { 0 };
+    PvgFrameJob *job = attach(s, &ff);
+    int c = job->dest_slot1 - 1;
+    if (c < 0) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    ff.refs = 1;
+    pthread_mutex_lock(&s->scan.lock);
+    pthread_mutex_lock(&s->loop_lock);
+    CallArg a = { ff.rel.context, false };
+    pthread_t t;
+    if (pthread_create(&t, NULL, call_released, &a)) { perror("pthread_create"); exit(2); }
+    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 2;
+    bool returned = pthread_timedjoin_np(t, NULL, &until) == 0 && a.returned;
+    pthread_mutex_unlock(&s->loop_lock);
+    pthread_mutex_unlock(&s->scan.lock);
+    if (!returned) pthread_join(t, NULL);
+    check(returned, "F-06a the final-release notification returns while the scanout and device-loop locks are held "
+                    "elsewhere (no wait, no allocation)");
+    SlotState k = { c, 0, 0, &ff };
+    check(settle_until(s, p_returned, &k), "F-06b the slot is returned on the device loop once they are released");
+    g_free(job);
+    destroy_state(s);
+}
+/* F-07: an attach QMetal refuses (0) or rejects (-1) reserves nothing and is never notified */
+static void test_attach_refused(void)
+{
+    for (int r = 0; r >= -1; r--) {
+        PvgState *s = create_state(true);
+        frame_w(s, 0xA1, 32); fetch(s);
+        attach_result = r;
+        FakeFrame ff = { 0 };
+        PvgFrameJob *job = attach(s, &ff);
+        check(job->dest_slot1 == 0 && s->scan.reserved == 0 && !ff.has_release,
+              r == 0 ? "F-07a a refused attach (0) reserves nothing: copy path, no notification"
+                     : "F-07b a rejected attach (-1) reserves nothing: copy path, no notification");
+        g_free(job);
+        destroy_state(s);
+    }
+}
+#endif
+#ifdef PVG_D1_FINAL_RELEASE_R2
+/* F-08: a final release notified just before stop is settled: the final-release thread drains into the loop, the
+ * loop drains its jobs before stopping */
+static void test_drained_at_stop(void)
+{
+    PvgState *s = create_state(true);
+    frame_w(s, 0xA1, 32); fetch(s);
+    FakeFrame ff = { 0 };
+    PvgFrameJob *job = attach(s, &ff);
+    int c = job->dest_slot1 - 1;
+    if (c < 0) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    ff.refs = 1;
+    fake_drop(&ff);                           /* the notification, then stop at once */
+    pvg_scanout_final_stop(s);
+    pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
+    pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
+    pthread_join(loop, NULL);
+    check(!(s->scan.reserved & (1u << c)) && !(s->scan.returning & (1u << c)) && s->scan.final_bits == 0,
+          "F-08 a final release notified just before stop is settled before the device loop stops");
+    g_free(job);
+    munmap(s->scan.map, s->scan.slot_size * s->scan.nslots); close(s->scan.fd);
+    pvg_qvt = NULL; free(s);
+}
+#endif
+
 int main(void)
 {
     setenv("UVG_DISP_D1_DEST", "1", 1);
     test_published_destination(); test_dropped_retired_generation(); test_unsubmitted(); test_no_notify();
     test_loop_final();
+#ifdef PVG_D1_FINAL_RELEASE
+    test_callback_under_contention(); test_attach_refused();
+#endif
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    test_drained_at_stop();
+#else
+    check(false, "F-08 needs the final-release thread's drain at stop (PVG_D1_FINAL_RELEASE_R2)");
+#endif
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
