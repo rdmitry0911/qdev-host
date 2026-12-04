@@ -5,6 +5,8 @@ import sys
 
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
+from config_sandbox import isolate
+_sandbox = isolate(q)
 
 saved = []
 q.display_device = lambda vmid, dev_id: ({}, {"id": "pvg0"})

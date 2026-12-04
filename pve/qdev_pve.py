@@ -8,6 +8,10 @@ processes, and the standard guest hookscript mechanism for VM start/stop.
 """
 from __future__ import annotations
 import json, os, re, shlex, shutil, socket, subprocess, sys, tempfile, time
+import fcntl
+import threading
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 CONF_DIR = Path("/etc/qdev-host/vms")
@@ -179,6 +183,58 @@ def run(cmd: list[str], check: bool = True, quiet: bool = False) -> subprocess.C
     return r
 
 # ------------------------------------------------------------------ config
+_config_lock_state = threading.local()
+
+@contextmanager
+def config_locks(*vmids: int):
+    """Hold stable per-VM writer locks in order, reusing this thread's nested acquisitions."""
+    root = os.path.abspath(CONF_DIR)
+    keys = [(root, vmid) for vmid in sorted(set(vmids))]
+    held = getattr(_config_lock_state, "held", None)
+    if held is None:
+        held = _config_lock_state.held = {}
+    acquired = []
+    try:
+        try:
+            CONF_DIR.mkdir(parents=True, exist_ok=True)
+            for key in keys:
+                if key in held:
+                    held[key][1] += 1
+                else:
+                    if any(other > key for other in held):
+                        raise QdevError("configuration lock order would be inverted")
+                    fd = os.open(os.path.join(root, f".{key[1]}.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    held[key] = [fd, 1]
+                acquired.append(key)
+        except OSError as e:
+            raise QdevError(f"cannot lock VM configuration: {e}") from e
+        yield
+    finally:
+        for key in reversed(acquired):
+            held[key][1] -= 1
+            if not held[key][1]:
+                fd = held.pop(key)[0]
+                os.close(fd)
+
+def _lock_one_config(fn):
+    @wraps(fn)
+    def wrapped(vmid, *args, **kwargs):
+        with config_locks(vmid):
+            return fn(vmid, *args, **kwargs)
+    return wrapped
+
+def _lock_two_configs(fn):
+    @wraps(fn)
+    def wrapped(src_vmid, dst_vmid, *args, **kwargs):
+        with config_locks(src_vmid, dst_vmid):
+            return fn(src_vmid, dst_vmid, *args, **kwargs)
+    return wrapped
+
 def conf_path(vmid: int) -> Path:
     return CONF_DIR / f"{vmid}.json"
 
@@ -758,6 +814,7 @@ def _set_kms(dev: dict, spec: str | None, copy: bool = False, follow: bool = Fal
     else:
         dev.pop("kms_policy", None)
 
+@_lock_one_config
 def _persist_kms(vmid: int, dev_id: str, spec: str | None, **kw) -> None:
     conf = load_conf(vmid)
     dev = find_device(conf, dev_id)
@@ -766,6 +823,7 @@ def _persist_kms(vmid: int, dev_id: str, spec: str | None, **kw) -> None:
     _set_kms(dev, spec, **kw)
     save_conf(conf)
 
+@_lock_one_config
 def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = False, follow: bool = False,
                       take_console: bool = False, persist: bool = True) -> list[str]:
     conf, dev = display_device(vmid, dev_id)
@@ -780,6 +838,7 @@ def display_attach_vm(vmid: int, dev_id: str | None, spec: str, copy: bool = Fal
         out.append(f"VM {vmid} {dev['id']}: kms={spec} {kms_policy(follow, take_console)} saved (kept across a cold start)")
     return out
 
+@_lock_one_config
 def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> list[str]:
     conf, dev = display_device(vmid, dev_id)
     cp = device_control(vmid, dev["id"])
@@ -817,6 +876,7 @@ def _observed_attach(st: dict) -> str:
     return (f"{st['spec']} (copy={st['copy']} follow={st['follow']} "
             f"take_console={st['take_console']} legacy={st['legacy']})")
 
+@_lock_two_configs
 def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id: str | None = None,
                  follow: bool | None = None, take_console: bool = False, persist: bool = True) -> list[str]:
     """Move the monitor VM A -> VM B: both ends qualified first (devices that take a monitor, A drives a canonical
@@ -1055,6 +1115,7 @@ def ensure_relay(vmid: int) -> None:
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     run(["systemctl", "start", relay_unit(vmid)], check=False)
 
+@_lock_one_config
 def set_reboot_policy(vmid: int, policy: str) -> list[str]:
     """Write the policy into the VM's args (a pending change while it runs: effective at its next start), record it
     in /etc/qdev-host/vms/VMID.json and enable (cold) or disable (reset) the relay unit."""
@@ -1507,6 +1568,7 @@ def list_kms_outputs() -> list[dict]:
     return out
 
 # ------------------------------------------------------------- operations
+@_lock_one_config
 def add_device(vmid: int, dev_id: str, plugin: str, args: str = "", bus: str = "", display: bool = True,
                kms: str | None = None, persistent: bool = False, port_addr: str | None = None,
                extra: list[str] | None = None) -> list[str]:
@@ -1625,6 +1687,7 @@ def add_vug_device(vmid: int, conf: dict, cfg: dict[str, str], dev: dict, had_tb
     msgs.append("the GPU is present from the next VM start" + (": stop and start the VM" if vm_running(vmid) else ""))
     return msgs
 
+@_lock_one_config
 def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | None = None,
                   display: bool | None = None, persistent: bool | None = None) -> list[str]:
     """Change a device's settings: kms '' removes the KMS output, None keeps a value."""
@@ -1685,6 +1748,7 @@ def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | No
     return ([f"VM {vmid}: device {dev_id} updated" + (", unplugged and plugged again" if was_attached else "")] + msgs
             + [f"note: {n}" for n in notes])
 
+@_lock_one_config
 def remove_device(vmid: int, dev_id: str, keep_process: bool = False, purge_port: bool = False) -> list[str]:
     msgs = []
     conf = load_conf(vmid)

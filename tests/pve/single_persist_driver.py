@@ -6,6 +6,8 @@ import sys
 
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
+from config_sandbox import isolate
+_sandbox = isolate(q)
 
 scenario = sys.argv[1]
 is_attach = scenario.startswith("attach_")

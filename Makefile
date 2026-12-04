@@ -200,6 +200,13 @@ tools/pve-persist-outcome-test: tools/pve-persist-outcome-test.c tests/pve/persi
 pve-persist-outcome-test: tools/pve-persist-outcome-test
 	tools/pve-persist-outcome-test
 
+# Native assertions for concurrently scheduled production PVE configuration writers.
+tools/pve-config-lock-test: tools/pve-config-lock-test.c tests/pve/config_lock_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-config-lock-test
+pve-config-lock-test: tools/pve-config-lock-test
+	tools/pve-config-lock-test
+
 # Native assertions for source identity in detach consumers.
 tools/pve-detach-identity-test: tools/pve-detach-identity-test.c tests/pve/detach_identity_driver.py pve/qdev_pve.py
 	$(CC) $(CFLAGS) -o $@ $<

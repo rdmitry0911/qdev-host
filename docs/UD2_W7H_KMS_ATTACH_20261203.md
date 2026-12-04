@@ -84,9 +84,9 @@ the same stable patch ID. The final stack and its evidence must be checked again
     (a card-only legacy spec is refused untouched), B drives none, and both generations are read. Then it detaches
     A and attaches B, each pinned to its generation. Replies are typed: a delivered `err` is a refusal; a lost or
     malformed reply (a bare `ok` included) is reconciled from the device's status. A refusal by B attaches A again.
-  - Move attempts to save B's config before clearing A's. An unsaved source or concurrent config writer can leave
-    saved ownership unconfirmed after a failure. `save_conf` writes through a private temporary file in the config
-    directory; serialization and a safe persistence retry remain open.
+  - Move attempts to save B's config before clearing A's. An unsaved source or a failed save can leave saved
+    ownership unconfirmed. Current cooperating qdev-host writers serialize each VM's config transaction; mixed-version
+    or other nonparticipating writers, cross-VM crash recovery and a safe persistence retry remain open.
   - The verb is `core kms` when the device's core answers it, else `kms`. The W6 production core answers
     `core kms status` with an error, so `kms` is used.
 
@@ -456,6 +456,28 @@ fail); after the repair it returned `-EALREADY` with the original owner unchange
 SHA-256 `1960091a35cedba855ab426e9b2f3c598a2985b622f876cb050440113d385d42`. AppleVirgl
 `evidence/runs/audit-ud2-w7h-r4-20261203/import-occupied-red/` and `import-occupied-green/` contain the exact source
 inputs and bounded logs. These are native tests with a DRM double, not K-core, real DRM, guest, or E2E evidence.
+
+### Auditor follow-up: serialize current configuration writers
+
+Current qdev-host configuration writers hold stable per-VM advisory lock files across their complete read, mutation,
+and save or unlink. The display commands, device add/update/remove, reboot policy and TB command use the same lock.
+A move takes distinct VM locks in numeric order; nested calls on the same thread reuse the held lock. Lock files stay
+in the configuration directory so different processes refer to the same inode. Lock failures refuse before the guarded
+operation. The lock also covers a `--no-persist` display operation so a concurrent participating device removal does
+not pass it midway through the live operation.
+
+A compiled native harness schedules the production writer entry points with temporary real config files and scoped
+device/system doubles. The identical C fixture SHA-256 `dc820b0b5211b1a4e65675a024eb6d0527d887a634f70fe84562ddb60e05a73d`
+and scheduler SHA-256 `720a6b578f3aaf9e02c56765f25f5b6b2f4cde6519f8a868cf33667d536edb34` returned 0/7 on `f7a750c`
+and 7/7 after repair: five threaded add/update/remove/policy/TB schedules, one separate-process update, plus nested,
+ordered and failed-acquisition controls. The old source did not have the guard API; its six writer cases each lost a
+successful edit or recreated a removed device. Existing native control cases and the binding fixture passed, as did
+the display-move and reboot-policy suites. AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/config-lock-audit-20261204/`
+retains the input hashes and bounded receipts. These are component tests, not real PVE or E2E evidence.
+
+Advisory locks only coordinate participating versions and cannot constrain manual or older writers. Deployment must
+qualify concurrent legacy processes and update/restart participants. Two config files are still saved separately; a
+crash or save failure between them, persistence recovery, and live-operation identity remain independent open gates.
 
 ### Auditor follow-up: persistence failure context
 
