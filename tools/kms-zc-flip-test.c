@@ -96,6 +96,28 @@ static void z_disable_pending(void)
     done(k);
 }
 
+/* A failed new import/FB creation must not disable the currently scanned
+ * framebuffer. A replacement may be published only after it is accepted by
+ * the kernel; holding the previous picture is also a valid failure result. */
+static void z_import_refusal(int site)
+{
+    kms_t *k = mk(0, 64); exact_modes(k);
+    scan(k, 48, 32, true, zmem, 0); settle(k);
+    uint32_t previous = T.scan_fb;
+    uint32_t handle = previous >= 2000 && previous - 2000 < 1024 ? z_handle_for_fb[previous - 2000] : 0;
+    int dark = z_dark;
+    if (site == 0) T.udmabuf_errno = ENOMEM;
+    else if (site == 1) T.prime_errno = ENOMEM;
+    else T.addfb2_errno = ENOMEM;
+    scan(k, 48, 32, true, zmem, 65536);
+    CHECK(T.scan_fb != 0 && z_dark == dark &&
+          (T.scan_fb != previous || (handle && T.zc_handle[handle])),
+          "Z-13%c refused %s cannot remove the currently scanned FB before safe replacement",
+          'a' + site, site == 0 ? "UDMABUF_CREATE" : site == 1 ? "PRIME import" : "AddFB2");
+    T.udmabuf_errno = T.prime_errno = T.addfb2_errno = 0;
+    done(k);
+}
+
 /* A numeric descriptor can be closed and reused for a different memfd while
  * the old FB still retains its own imported backing. File identity is not fd
  * number, offset or geometry; preserve the old kernel-held import until the
@@ -133,6 +155,7 @@ int main(void)
     z_cases();
     z_flip_refusal();
     z_disable_pending();
+    z_import_refusal(0); z_import_refusal(1); z_import_refusal(2);
     z_fd_reuse();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
