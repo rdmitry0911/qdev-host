@@ -681,6 +681,19 @@ static int all_output_back(const vtpv_v4l2_dec *d)
     return 1;
 }
 
+/* every queued event: a SOURCE_CHANGE before CAPTURE exists sets CAPTURE up; one after it marks the old sequence as
+ * ending at its LAST buffer (*src) */
+static int take_events(vtpv_v4l2_dec *d, int *src)
+{
+    struct v4l2_event e;
+    while (xioctl(d->fd, VIDIOC_DQEVENT, &e) == 0) {
+        if (e.type != V4L2_EVENT_SOURCE_CHANGE) continue;
+        if (!d->cap_on) { if (setup_capture(d) != VTPV_OK) return R_FATAL; }
+        else *src = 1;
+    }
+    return VTPV_OK;
+}
+
 static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
 {
     int draining = 0, drained_last = 0, src = 0, got = 0, pic_err = 0;
@@ -703,14 +716,7 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
                      left > 5 ? 5 : (int)left + 1) < 0 && errno != EINTR)
             return R_FATAL;
         if ((rev & POLLERR) && d->cap_on) return R_FATAL;
-        if (rev & POLLPRI) {
-            struct v4l2_event e;
-            while (xioctl(d->fd, VIDIOC_DQEVENT, &e) == 0) {
-                if (e.type != V4L2_EVENT_SOURCE_CHANGE) continue;
-                if (!d->cap_on) { if (setup_capture(d) != VTPV_OK) return R_FATAL; }
-                else src = 1;                                  /* the old sequence ends at its LAST buffer */
-            }
-        }
+        if ((rev & POLLPRI) && take_events(d, &src) != VTPV_OK) return R_FATAL;
         if (reclaim_output(d) != VTPV_OK) return R_FATAL;
         if (!d->cap_on || drained_last) continue;
         for (;;) {
@@ -740,6 +746,15 @@ static int wait_picture(vtpv_v4l2_dec *d, double t_queue, double deadline)
                 if (!keep && !src && requeue_capture(d, b.index) != VTPV_OK) return R_FATAL;
             }
             if (last) {
+                /* which LAST: the old sequence's (resolution change) or the drain's. The SOURCE_CHANGE is queued
+                 * before the old sequence's LAST (dev-decoder.rst "Dynamic Resolution Change" steps 1-2; iris sets
+                 * IRIS_INST_SUB_DRC and queues the event in one handler, iris_hfi_gen2_response.c:675-680, and refuses
+                 * the PSC LAST buffer without DRC, iris_hfi_gen2_response.c:363-367, iris_state.c:209-226) but can be
+                 * queued after this pass's DQEVENT, so every queued event is taken before the LAST is classified. A
+                 * change reached during a drain is handled first, then the drain continues to its own LAST ("Drain"
+                 * step 2; iris keeps IRIS_INST_SUB_DRAIN across the CAPTURE STREAMOFF/STREAMON: iris_state.c:89-106,
+                 * iris_common.c:101-165). */
+                if (!src && take_events(d, &src) != VTPV_OK) return R_FATAL;
                 if (src) {
                     if (setup_capture(d) != VTPV_OK) return R_FATAL;
                     src = 0;

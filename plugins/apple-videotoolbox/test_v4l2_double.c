@@ -39,6 +39,7 @@ typedef struct dfd {
     int      first_out_done;
     int      out_set;                                 /* H.264 selected on OUTPUT (S_FMT)                        */
     int      drain_on, drain_last;                    /* a drain in progress; its LAST dequeued                  */
+    int      ev_held;                                 /* cfg.ev_at_last: a SOURCE_CHANGE waiting for its LAST    */
     int      queued[DOUT], prestop[DOUT], lag[DOUT];  /* OUTPUT: not yet dequeued; queued before the STOP; delay */
     fifo     ol;                                      /* consumed OUTPUT buffers still lagging                    */
     geom     g;
@@ -200,6 +201,7 @@ static void process(dfd *f)
             return;
         }
         if (!f->out_on || f->reconf || (f->geom_known && !f->cap_on)) return;
+        if (C.hold_until_stop && f->geom_known && !f->stop_req) return;
         int h = fpeek(&f->oq);
         dbuf *o = &f->ob[h];
         unitinfo u;
@@ -215,7 +217,10 @@ static void process(dfd *f)
                 if (!emit_last(f)) return;
                 set_geom(f, u.g); o->geom_done = 1;
                 f->reconf = 1; f->src_last_out = 1; f->last_dequeued = 0;
-                fpush(&f->ev, V4L2_EVENT_SOURCE_CHANGE); ST.src_events++;
+                if (f->drain_on) ST.drc_in_drain++;
+                if (C.ev_at_last) f->ev_held = 1;
+                else fpush(&f->ev, V4L2_EVENT_SOURCE_CHANGE);
+                ST.src_events++;
                 return;
             }
         }
@@ -450,8 +455,12 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
             b->m.planes[0].length = (uint32_t)c->len;
             if (c->flags & V4L2_BUF_FLAG_LAST) {
                 f->epipe = 1; ST.lasts_dequeued++;
-                if (f->src_last_out) f->last_dequeued = 1;
-                if (f->drain_on) { f->drain_last = 1; drain_check(f); }
+                if (f->src_last_out && !f->last_dequeued) {   /* the old sequence's LAST: not the drain's */
+                    f->last_dequeued = 1;
+                    if (f->ev_held) { f->ev_held = 0; fpush(&f->ev, V4L2_EVENT_SOURCE_CHANGE); }
+                } else if (f->drain_on) {
+                    f->drain_last = 1; drain_check(f);
+                }
             }
             return 0;
         }
@@ -486,7 +495,14 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     }
     case VIDIOC_STREAMON: case VIDIOC_STREAMOFF: {
         int t = *(int *)arg, on = req == VIDIOC_STREAMON;
-        if (!on) { f->drain_on = 0; memset(f->prestop, 0, sizeof f->prestop); }   /* STREAMOFF aborts a drain */
+        /* STREAMOFF aborts a drain - except the CAPTURE STREAMOFF of a resolution change reached during the drain,
+         * after which the drain continues (dev-decoder.rst "Drain" step 2; iris keeps IRIS_INST_SUB_DRAIN across it:
+         * iris_state.c:89-106, iris_common.c:101-165) unless cfg.drc_aborts_drain */
+        if (!on && f->drain_on &&
+            !(t == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && f->src_last_out && f->last_dequeued && !C.drc_aborts_drain)) {
+            f->drain_on = 0; f->stop_req = 0; memset(f->prestop, 0, sizeof f->prestop);
+            ST.drains_aborted++;
+        }
         if (t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             f->out_on = on;
             if (!on) { fclear(&f->oq); fclear(&f->odone); fclear(&f->ol); memset(f->queued, 0, sizeof f->queued); }

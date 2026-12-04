@@ -393,6 +393,59 @@ static void t_defer(void)
     ts_free(&s);
 }
 
+/* VT-V4L2-DEFER-01 x VT-V4L2-SRC-01: a resolution change reached DURING a drain, in every independent order of the
+ * three queues the client observes - the SOURCE_CHANGE event before or after the old sequence's LAST buffer, the
+ * picture with the change or only at the drain, the OUTPUT buffers before or after the LASTs - with and without a
+ * drain in progress. dev-decoder.rst "Drain" step 2: the client handles the Dynamic Resolution Change sequence, then
+ * the drain continues to its own LAST; "Dynamic Resolution Change" steps 1-2: the event is queued before the LAST. */
+static void t_drc_drain(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    uint8_t sps[64], pps[64], sl[96];
+    ts_simple(&s, 640, 360, 5, 0);
+    s.cw = 1280; s.ch = 720;
+    const uint8_t *p[3] = { sps, pps, sl };
+    size_t l[3] = { mk_sps(sps, 1280, 720, 2), mk_pps(pps, 0xA1, 0), mk_slice(sl, 1, 99, sizeof sl) };
+    ts_add(&s, p, l, 3);
+    for (int i = 0; i < 4; i++) ts_slice(&s, 0);
+    const v4d_stats *d = v4d_get_stats();
+    int all = 1, n = 0;
+    for (int hold = 0; hold < 2; hold++)
+        for (int defer = 0; defer < 2; defer++)
+            for (int evl = 0; evl < 2; evl++)
+                for (int lag = 0; lag < 2; lag++) {
+                    memset(&c, 0, sizeof c);
+                    c.hold_until_stop = hold; c.defer = defer; c.ev_at_last = evl; c.out_lag = lag ? 4 : 0;
+                    run_be(&c, &s, 300, 5, &r);
+                    int ok = count_exact(&r, 0, 10) == 10 && r.st.src_changes == 1 && !r.st.reopens && !r.st.timeouts &&
+                             !d->start_ebusy && !d->stop_ebusy && !d->drains_aborted && !d->src_streamoff_before_last &&
+                             (int)r.st.drains == d->stops && d->starts == d->stops && d->drains_completed == d->stops &&
+                             (!hold || (d->drc_in_drain == 1 && r.st.drains == 10));   /* without hold a slow unit
+                                                                    may drain too (timing): allowed by DEFER-01 */
+                    if (!ok)
+                        printf("    drc-in-drain case hold %d defer %d event-at-LAST %d out_lag %d: exact %d/10, reallocations %u, "
+                               "reopens %u, timeouts %u, drains %u (STOP %d START %d completed %d aborted %d, DRC in drain %d), "
+                               "EBUSY START %d STOP %d\n", hold, defer, evl, c.out_lag, count_exact(&r, 0, 10), r.st.src_changes,
+                               r.st.reopens, r.st.timeouts, r.st.drains, d->stops, d->starts, d->drains_completed,
+                               d->drains_aborted, d->drc_in_drain, d->start_ebusy, d->stop_ebusy);
+                    all &= ok; n++;
+                }
+    check(all && n == 16, "VT-V4L2-DEFER-01 x SRC-01: a 640x360 -> 1280x720 change at unit 5 reached during a drain (and "
+          "without one), event before / after the old LAST, picture with the change / only at the drain, OUTPUT before / "
+          "after the LASTs: %d/16 orders give 10/10 exact pictures, one reallocation, every drain completed, no START/STOP "
+          "EBUSY, no timeout, no reopen", all ? n : 0);
+    /* a decoder whose resolution-change CAPTURE STREAMOFF aborts the drain (no drain LAST follows): fail-safe -
+     * the unit fails at the bound, the instance is reset, no unit ever lands a picture that is not its own */
+    memset(&c, 0, sizeof c); c.hold_until_stop = 1; c.drc_aborts_drain = 1;
+    run_be(&c, &s, 60, 5, &r);
+    int wrong = 0; for (int i = 0; i < 10; i++) wrong += r.rc[i] == VTPV_OK && !r.exact[i];
+    check(count_exact(&r, 0, 5) == 5 && r.rc[5] == VTPV_ERR_BACKEND && r.ms[5] < 2 * 60 + 40 && r.st.reopens >= 1 && !wrong &&
+          !d->start_ebusy, "VT-V4L2-DEFER-01 x SRC-01: a decoder that aborts the drain at the resolution change: unit 5 fails "
+          "at the bound (%.0f ms), reset (reopens %u), no wrong picture (%d), START never sent early (EBUSY %d)",
+          r.ms[5], r.st.reopens, wrong, d->start_ebusy);
+    ts_free(&s);
+}
+
 static void t_carry(void)
 {
     v4d_cfg c; rres r; tstream s;
@@ -822,6 +875,7 @@ int main(int argc, char **argv)
     t_src();
     t_fatal();
     t_defer();
+    t_drc_drain();
     t_carry();
     t_resync();
     t_engine_double();

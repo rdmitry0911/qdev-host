@@ -44,7 +44,12 @@
  *     within the bound, or a refused START, is VT-V4L2-FATAL-01. A device that refuses VIDIOC_TRY_DECODER_CMD
  *     STOP/START cannot drain: a deferred unit then fails at the bound.
  *   VT-V4L2-SRC-01  SOURCE_CHANGE mid-stream: the old sequence is drained to its LAST buffer (dev-decoder.rst
- *     "Dynamic resolution change"), then CAPTURE is reallocated for the new format and decoding continues.
+ *     "Dynamic resolution change"), then CAPTURE is reallocated for the new format and decoding continues. (r4) A
+ *     LAST buffer is classified only after every queued event has been taken: the SOURCE_CHANGE is queued before the
+ *     old sequence's LAST (DRC steps 1-2) but can arrive after the client's last DQEVENT, so the event may be seen
+ *     after the LAST it explains. A change reached during a drain is handled first, then the drain continues to its
+ *     own LAST ("Drain" step 2; iris keeps the drain sub-state across the CAPTURE STREAMOFF/STREAMON); a decoder that
+ *     instead ends the drain there gives no drain LAST, the unit fails at the bound and VT-V4L2-FATAL-01 applies.
  *   VT-V4L2-FATAL-01  POLLERR, a failing DQBUF on either queue, an OUTPUT buffer returned with ERROR, an unsolicited
  *     LAST, or the bound: the unit fails, the session's fd is closed and reopened, and decoding resumes at the next
  *     IDR unit (units before it fail without touching the device). The reopened instance first receives every
