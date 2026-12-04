@@ -162,6 +162,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_get_private_ordinary_physical_comparison_v1",  (void **)&vt->get_private_ordinary_physical_comparison_v1 },
         { "qmu_get_private_ordinary_task_memory_v1",          (void **)&vt->get_private_ordinary_task_memory_v1 },
         { "qmu_display_set_mode_list",                        (void **)&vt->display_set_mode_list },
+        { "qmu_display_frame_attach_destination_notify",      (void **)&vt->display_frame_attach_destination_notify },
         { "qmu_session_reset_for_device_reset",               (void **)&vt->session_reset_for_device_reset },
         { "qmu_display_frame_attach_destination",             (void **)&vt->display_frame_attach_destination },
         { "qmu_display_frame_attach_destination_fd",          (void **)&vt->display_frame_attach_destination_fd },
@@ -1120,14 +1121,14 @@ static void pvg_scanout_settle_bh(void *opaque)
     pthread_mutex_unlock(&sc->lock);
     emit = bits && pvg_log_should_emit(&sc->settle_log_count);   /* the counter: device loop only */
     if (emit) {
-        pvg_log(s, "[uniq-vgpu-ml][display] scanout destination slots 0x%x returned after their terminal release "
+        pvg_log(s, "[uniq-vgpu-ml][display] scanout destination slots 0x%x returned after their final release "
                 "(#%" PRIu64 ")\n", bits, sc->settle_log_count);
     }
     pvg_scanout_log_freed(s, freed, last);
 }
 
-/* KMS-ZC-FLIP-01 r3: a dropped frame's QMetal destination is done only after its terminal release, which the device
- * loop makes right after the job that dropped it; the buffer becomes free on a loop job queued behind that one. */
+/* A DISP-D1 destination is returned by its frame's final release (D-DISPD1-FINAL-RELEASE; any thread): the buffer
+ * becomes free on a device-loop job queued now. */
 static void pvg_scanout_unreserve_after_release(PvgState *s, int idx)
 {
     PvgScanout *sc = &s->scan;
@@ -1139,6 +1140,22 @@ static void pvg_scanout_unreserve_after_release(PvgState *s, int idx)
     job->fn = pvg_scanout_settle_bh;
     job->opaque = s;
     pvg_loop_enqueue(s, job);
+}
+
+/* D-DISPD1-FINAL-RELEASE: QMetal's notification of an attached frame's final release (any thread: a QMetal worker
+ * after done() RETURN, the device loop's terminal release, or the render worker's unsubmitted release).  The slot,
+ * held reserved (so unwritten, and its generation mapped) since the attach, returns on the device loop. */
+typedef struct PvgDestReturn {
+    PvgState *state;
+    int idx;
+} PvgDestReturn;
+
+static void pvg_scanout_destination_released(void *opaque)
+{
+    PvgDestReturn *ret = opaque;
+
+    pvg_scanout_unreserve_after_release(ret->state, ret->idx);
+    g_free(ret);
 }
 
 static uint8_t *pvg_scanout_buffer(PvgState *s, int idx)
@@ -1438,9 +1455,8 @@ static void pvg_frame_completed(void *ctx, int frame_expected);
 
 static void pvg_free_frame_job(PvgFrameJob *job)
 {
-    if (job && job->dest_slot1 && job->state) {
-        pvg_scanout_unreserve_after_release(job->state, job->dest_slot1 - 1);   /* dropped before its publish */
-        job->dest_slot1 = 0;
+    if (job) {
+        job->dest_slot1 = 0;   /* D-DISPD1-FINAL-RELEASE: QMetal's final-release notification returns the slot */
     }
     if (job) {
         g_free(job->pixels);
@@ -1568,8 +1584,12 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
     size_t frame_size;
     int idx;
 
-    if (!pvg_disp_d1_dest_enabled() ||
-        (!pvg_qvt->display_frame_attach_destination_fd && !pvg_qvt->display_frame_attach_destination) ||
+    PvgDestReturn *ret;
+    PvgDestRelease release;
+
+    /* D-DISPD1-FINAL-RELEASE: attached bytes are QMetal's until the frame's final release, which may come on a
+     * QMetal thread after its done() returned; only the notifying attach tells the plugin when that is. */
+    if (!pvg_disp_d1_dest_enabled() || !pvg_qvt->display_frame_attach_destination_notify ||
         !prepared || !s->fb_width || !s->fb_height || s->fb_stride != s->fb_width * 4u) {
         return;
     }
@@ -1577,17 +1597,20 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
     if (!pvg_scanout_ensure(s, frame_size) || (idx = pvg_scanout_reserve(s)) < 0) {
         return;
     }
-    if ((pvg_qvt->display_frame_attach_destination_fd
-         ? pvg_qvt->display_frame_attach_destination_fd(prepared, pvg_scanout_buffer(s, idx),
-               s->scan.slot_size, s->fb_stride, s->scan.dmabuf_fd, (uint64_t)idx * s->scan.slot_size)
-         : pvg_qvt->display_frame_attach_destination(prepared, pvg_scanout_buffer(s, idx),
-               s->scan.slot_size, s->fb_stride)) == 1) {
-        frame->dest_slot1 = idx + 1;
+    ret = g_new0(PvgDestReturn, 1);
+    ret->state = s;
+    ret->idx = idx;
+    release = (PvgDestRelease){ .size = sizeof(release), .released = pvg_scanout_destination_released,
+                                .context = ret };
+    if (pvg_qvt->display_frame_attach_destination_notify(prepared, pvg_scanout_buffer(s, idx), s->scan.slot_size,
+            s->fb_stride, s->scan.dmabuf_fd, (uint64_t)idx * s->scan.slot_size, &release) == 1) {
+        frame->dest_slot1 = idx + 1;   /* ret is QMetal's now: its final release calls back exactly once */
         if (pvg_log_should_emit(&s->scan.attach_log_count)) {   /* device loop only */
             pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 destination attached: slot %d generation %u (#%" PRIu64 ")\n",
                     idx, s->scan.gen, s->scan.attach_log_count);
         }
     } else {
+        g_free(ret);                      /* not attached: never called */
         pvg_scanout_unreserve(s, idx);
     }
 }
@@ -1868,15 +1891,9 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         /* nil read: the displayed bytes stay as they are (fork: console bytes) */
         pvg_scanout_publish(s, copy_pixels ? idx : -1);
     }
-    if (job->dest_slot1) {
-        if (copy_pixels) {
-            pvg_scanout_unreserve(s, job->dest_slot1 - 1);   /* now the front: the read into it has returned */
-        } else {
-            /* nil read: free again only once QMetal's terminal release of the destination is done (r3) */
-            pvg_scanout_unreserve_after_release(s, job->dest_slot1 - 1);
-        }
-        job->dest_slot1 = 0;
-    }
+    /* D-DISPD1-FINAL-RELEASE: a DISP-D1 destination stays reserved (unwritten, its generation mapped) whether it
+     * is now the front or was dropped; only the frame's final release returns it (pvg_scanout_destination_released). */
+    job->dest_slot1 = 0;
 
     s->frame_count++;
     pc = pvg_atomic_fetch_inc(&s->present_count) + 1;
@@ -3815,8 +3832,8 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
      * once host_open is set, so a line enqueued before it reached the host log or stderr depending on when the log thread drained
      * it (D-QDEV-SELFTEST-DISPD1-LOG-RACE: a faster session create lost the race every time). Enqueued here it always reaches the
      * host log. (The scanout is set up earlier in realize; the values are unchanged.) */
-    pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 dest=%d dmabuf=%d (UVG_DISP_D1_DEST)\n",
-            pvg_disp_d1_dest_enabled(), s->scan.dmabuf_fd);
+    pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 dest=%d dmabuf=%d final_release=%d (UVG_DISP_D1_DEST)\n",
+            pvg_disp_d1_dest_enabled(), s->scan.dmabuf_fd, pvg_qvt->display_frame_attach_destination_notify != NULL);
     *priv = s;
     return 0;
 

@@ -107,6 +107,13 @@ struct pvg_qmu_vt {
     int (*display_frame_attach_destination_fd)(qmu_owned_display_frame *, void *bytes, size_t length,
                                                uint32_t stride, int dmabuf_fd, uint64_t dmabuf_offset);
     void (*display_forget_destinations)(struct qmu_vulkan_ctx *, const void *base, size_t length);
+    /* Optional (D-DISPD1-FINAL-RELEASE, QMetal lane/l19-d1-final-release-20261204 de8b41df): the same attach plus a
+     * notification of the frame's FINAL release (qmu_owned_display_frame.h); `release` is a PvgDestRelease (the
+     * layout of qmu_display_destination_release v1).  DISP-D1 attaches only through it: without it the plugin cannot
+     * learn when the attached bytes are its own again, so the frame keeps the copy path. */
+    int (*display_frame_attach_destination_notify)(qmu_owned_display_frame *, void *bytes, size_t length,
+                                                   uint32_t stride, int dmabuf_fd, uint64_t dmabuf_offset,
+                                                   const void *release);
     /* Optional: the PGDevice suspend/resume state hand-over (apple-virgl plan
      * 20261118 Q4-Q6; DSGP v2 blob = reference serializeSuspendState format).
      * Plain pointer types, so the plugin builds against an older header; NULL
@@ -253,6 +260,21 @@ typedef struct PvgHostWork {
     struct PvgState *state;
     qmu_session_work *work;
 } PvgHostWork;
+
+/* qmu_display_destination_release v1 (QMetal qmu_owned_display_frame.h), mirrored so the plugin builds against an
+ * older QMetal include.  PVG_D1_FINAL_RELEASE: this plugin returns DISP-D1 destinations at the frame's final release. */
+#define PVG_D1_FINAL_RELEASE 1
+typedef struct PvgDestRelease {
+    uint32_t size;
+    uint32_t flags;
+    void (*released)(void *context);
+    void *context;
+} PvgDestRelease;
+#ifdef QMU_DISPLAY_DESTINATION_RELEASE_V1_SIZE
+G_STATIC_ASSERT(sizeof(PvgDestRelease) == QMU_DISPLAY_DESTINATION_RELEASE_V1_SIZE &&
+                offsetof(PvgDestRelease, released) == offsetof(qmu_display_destination_release, released) &&
+                offsetof(PvgDestRelease, context) == offsetof(qmu_display_destination_release, context));
+#endif
 
 typedef struct PvgScanout {
     pthread_mutex_t lock;
