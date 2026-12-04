@@ -1161,6 +1161,7 @@ static void pvg_scanout_destination_released(void *opaque)
     PvgScanout *sc = &r->state->scan;
 
     __atomic_fetch_or(&sc->final_bits, 1u << r->idx, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sc->final_posted, 1, __ATOMIC_RELEASE);
     sem_post(&sc->final_sem);
 }
 
@@ -1182,6 +1183,7 @@ static void *pvg_scanout_final_thread(void *opaque)
                 pvg_scanout_unreserve_after_release(s, (int)i);
             }
         }
+        __atomic_fetch_add(&sc->final_handed, 1, __ATOMIC_RELEASE);   /* this post's bits are queued on the loop */
         if (__atomic_load_n(&sc->final_stop, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&sc->final_bits, __ATOMIC_ACQUIRE)) {
             break;
