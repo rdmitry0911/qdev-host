@@ -2061,6 +2061,55 @@ next_bad_host:
     }
 }
 
+/* A host with lifecycle hooks but without the per-request reply channel must
+ * load/run the new shim and refuse nested work before the core is entered. */
+static void test_old_host_nested_refusal(void)
+{
+    printf("== S5j old host: nested reload refused without outcome transport\n");
+    for (int control = 0; control != 2; control++) {
+        Host h = { 0 };
+        stub_slot *old;
+        char qpath[96], args[600], name[64], saved[2048];
+        uint64_t resumed;
+        bool unchanged, logged;
+
+        snprintf(qpath, sizeof(qpath), "%s/oldhost-%d.qmp", rundir, control);
+        snprintf(name, sizeof(name), "oldhost-%d", control);
+        snprintf(args, sizeof(args), "core=%s", stub("A"));
+        qmp.stopped = qmp.stops = qmp.conts = qmp.drop = qmp.accepts = 0;
+        qmp_start(qpath);
+        host_extra[0] = "--vm-qmp"; host_extra[1] = qpath;
+        host_start(&h, name, args, NULL);
+        host_extra[0] = host_extra[1] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S5j.%d old host loads new shim and core", control + 1);
+            goto next_old_host;
+        }
+        client_connect(&h);
+        old = slot_of(bar0(0));
+        resumed = old ? old->resume : 0;
+        if (control)
+            ctl(&h, "core --vm-stopped --quiesced reload supported-test-backend");
+        else
+            ctl(&h, "reload supported-test-backend");
+        snprintf(saved, sizeof(saved), "%.2047s", reply);
+        logged = log_wait(&h, "host cannot report reload outcomes", 1000);
+        unchanged = old && old->reload_backend == 0 && old->create == 1 && old->export_calls == 0 &&
+                    old->resume == resumed + 1 && slot_of(bar0(0)) == old;
+        check(starts(saved, "err ") && strstr(saved, "host cannot report reload outcomes") &&
+              logged && log_count(&h, "host cannot report reload outcomes") == 1 && unchanged &&
+              qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+              "S5j.%d %s old host refuses before nested mutation, retains core and continues its stop: %.200s",
+              control + 1, control ? "v5" : "v4", saved);
+        client_close();
+        host_stop(&h);
+next_old_host:
+        shutdown(qmp.lfd, SHUT_RDWR);
+        close(qmp.lfd);
+        pthread_join(qmp.thread, NULL);
+    }
+}
+
 /* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
  * ownership when the same client's queued lines run. */
 static void test_control_qmp_outcomes(void)
@@ -3756,6 +3805,10 @@ int main(int argc, char **argv)
     }
     if (getenv("UVG_SHIM_TEST_BAD_OUTCOME_ONLY")) {
         test_bad_nested_outcomes();
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_OLD_HOST_ONLY")) {
+        test_old_host_nested_refusal();
         goto report;
     }
     if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {
