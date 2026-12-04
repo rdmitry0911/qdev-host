@@ -115,7 +115,7 @@ static bool dynamic_spec(FormatSpec *s, va_list *args)
     return true;
 }
 
-static void skip_value(const FormatSpec *s, va_list *args)
+static bool skip_value(const FormatSpec *s, va_list *args)
 {
     switch (s->conversion) {
     case 'd': case 'i':
@@ -136,11 +136,12 @@ static void skip_value(const FormatSpec *s, va_list *args)
         default: (void)va_arg(*args, unsigned int); break;
         } break;
     case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': (void)va_arg(*args, double); break;
-    case 's': (void)va_arg(*args, const char *); break;
+    case 's': return va_arg(*args, const char *) != NULL;
     case 'c': (void)va_arg(*args, int); break;
     case 'p': (void)va_arg(*args, void *); break;
     default: break;
     }
+    return true;
 }
 
 static bool validate(const char *fmt, va_list args)
@@ -153,7 +154,7 @@ static bool validate(const char *fmt, va_list args)
         FormatSpec s;
         if (*p++ != '%') continue;
         if (!parse_spec(&p, &s) || !dynamic_spec(&s, &copy)) { ok = false; break; }
-        skip_value(&s, &copy);
+        if (!skip_value(&s, &copy)) { ok = false; break; }
     }
     va_end(copy);
     return ok;

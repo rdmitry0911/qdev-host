@@ -54,6 +54,9 @@ int main(void)
     check(r.status == QDP_FORMAT_OVERSIZE_UNKNOWN && r.kept_len == QDP_FORMAT_INPUT_MAX &&
           r.total_len == QDP_FORMAT_TOTAL_UNKNOWN && output[0] == 'L' && output[QDP_FORMAT_INPUT_MAX - 1] == 'L',
           "long unbounded string preserves the exact kept prefix with unknown total");
+    r = render("%s%s", long_text, (const char *)NULL);
+    check(r.status == QDP_FORMAT_DOMAIN && r.kept_len == 0,
+          "an unqualified later NULL string rejects even after an oversize prefix");
     r = render("%.*s", (int)QDP_FORMAT_INPUT_MAX, long_text);
     check(r.status == QDP_FORMAT_COMPLETE && r.kept_len == QDP_FORMAT_INPUT_MAX &&
           r.total_len == QDP_FORMAT_INPUT_MAX && output[QDP_FORMAT_INPUT_MAX - 1] == 'L',
