@@ -1,0 +1,72 @@
+/* Native control for the real-component selftest's log observation only.
+ * It does not create a QMetal device or claim GPU/guest coverage. */
+#define main uniq_vgpu_real_selftest_main
+#include "selftest.c"
+#undef main
+
+static int observer_failures;
+
+static void observer_check(bool ok, const char *what)
+{
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    observer_failures += !ok;
+}
+
+static bool write_all(int fd, const char *s)
+{
+    size_t left = strlen(s);
+    while (left) {
+        ssize_t n = write(fd, s, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        s += n;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
+int main(void)
+{
+    char banner[256] = "";
+    bool written = true;
+
+    banner_capture_start();
+    host_log(NULL, 0, "[uniq-vgpu-ml][qmetal][ERROR] callback witness");
+    host_log(NULL, 2, "[uniq-vgpu-ml][display] display-ppi=72 callback witness");
+    written &= write_all(2, "[uniq-vgpu][shim] core #7 lev");
+    usleep(30000); /* force a read boundary inside the fallback prefix */
+    written &= write_all(2, "el=0 [uniq-vgpu-ml][qmetal][ERROR] sink witness\n");
+    written &= write_all(2, "[uniq-vgpu][shim] core #7 level=0 [uniq-vgpu-ml][reset][ERROR] sink witness\n");
+    written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 QMU_DEVICE_RESET_LIFECYCLE phase=complete status=0\n");
+    written &= write_all(2, "[uniq-vgpu][shim] core #7 level=2 [uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE type=1 phase=qmu_reset_complete\n");
+    written &= write_all(2, "[qmetal] libmlapi built observer-end\n");
+    for (unsigned i = 0; i < 2000; i++) {
+        get_live_banner(banner, sizeof(banner));
+        if (strstr(banner, "observer-end")) break;
+        usleep(1000);
+    }
+    observer_check(written && strstr(banner, "observer-end"), "capture preserves the live banner");
+    observer_check(get_int(&qmetal_errors) == 2, "callback and fragmented fallback QMetal errors are each counted once");
+    observer_check(get_int(&plugin_errors) == 1 && get_int(&plugin_reset_err) == 1,
+                   "fallback plugin errors retain their classifications");
+    observer_check(get_int(&qmu_reset_done) == 1 && get_int(&plugin_reset_ok) == 1,
+                   "fallback lifecycle witnesses reach the existing counters");
+    observer_check(get_int(&display_ppi_lines) == 1, "callback echo is not counted twice as a display line");
+#ifdef UVG_SELFTEST_LOG_PROVENANCE
+    observer_check(get_int(&callback_log_lines) == 2 && get_int(&fallback_log_lines) == 4,
+                   "callback and fallback records retain separate provenance");
+#else
+    observer_check(false, "callback and fallback records retain separate provenance");
+#endif
+    banner_capture_start(); /* repeated users must still share one capture */
+    written = write_all(2, "[qmetal] libmlapi built observer-again\n");
+    for (unsigned i = 0; i < 500; i++) {
+        get_live_banner(banner, sizeof(banner));
+        if (strstr(banner, "observer-again")) break;
+        usleep(1000);
+    }
+    observer_check(written && strstr(banner, "observer-again") && get_int(&display_ppi_lines) == 1,
+                   "restarting capture does not duplicate or loop the stream");
+    fflush(NULL);
+    _exit(observer_failures ? 1 : 0);
+}
