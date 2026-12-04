@@ -329,6 +329,14 @@ static int test_attach_destination_fd(qmu_owned_display_frame *frame, void *byte
         length <= (uint64_t)size - offset) valid_attach++;
     return size > 0 && offset <= (uint64_t)size && length <= (uint64_t)size - offset;
 }
+/* D-DISPD1-FINAL-RELEASE (ruling 1331Z item 2): the producer attaches only through the notifying entry point; this
+ * double applies the same size/offset/64 MiB oracle as the _fd double above (the notification is not exercised). */
+static int test_attach_destination_notify(qmu_owned_display_frame *frame, void *bytes, size_t length,
+                                          uint32_t stride, int fd, uint64_t offset, const void *release)
+{
+    (void)release;
+    return test_attach_destination_fd(frame, bytes, length, stride, fd, offset);
+}
 static void test_d1_limit_child(void)
 {
     setenv("UVG_DISP_D1_DEST", "1", 1);
@@ -346,6 +354,9 @@ static void test_d1_limit_child(void)
     s->fb_width = 2880; s->fb_height = 1800; s->fb_stride = 2880 * 4;
     struct pvg_qmu_vt vt = { 0 };
     vt.display_frame_attach_destination_fd = test_attach_destination_fd;
+#ifdef PVG_D1_FINAL_RELEASE
+    vt.display_frame_attach_destination_notify = test_attach_destination_notify;
+#endif
     pvg_qvt = &vt;
     PvgFrameJob jobs[4] = { 0 };
     for (unsigned i = 0; i < 4; ++i)
