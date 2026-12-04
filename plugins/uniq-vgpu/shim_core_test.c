@@ -2260,7 +2260,8 @@ static void test_producer_ownership(void)
 {
     char faults[160], args[1200];
     Host h = { 0 };
-    int st;
+    int st, mem;
+    bool mapped;
 
     printf("== S6d T-HA-RB: producer ownership before Session teardown\n");
     snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
@@ -2407,6 +2408,8 @@ static void test_producer_ownership(void)
         return;
     }
     client_connect(&h);
+    mem = memfd_create("s6d-export-ram", MFD_CLOEXEC);
+    mapped = mem >= 0 && ftruncate(mem, 1 << 20) == 0 && dma_map_fd(0x40000000, 1 << 20, mem, 0) == 0;
     arm_fault("quiesce_producers_loop");
     ctl(&h, "reload core:%s --vm-paused", real_core);
     check(fault_consumed("quiesce_producers_loop") && starts(reply, "err reload") && strstr(reply, "device is down") &&
@@ -2414,8 +2417,13 @@ static void test_producer_ownership(void)
           log_has(&h, "double: retained producer read_vram rc=0") &&
           log_wait(&h, "cursor_show: display=7 visible=1", 2000) && host_alive(&h),
           "S6d.13 export with producers retained: their VRAM view and device-loop job are served: %.160s", reply);
+    check(mapped && dma_unmap(0x40000000, 1 << 20) < 0 && host_alive(&h),
+          "S6d.24 export terminal refuses a guest-memory unmap while the client is connected");
+    if (mem >= 0) close(mem);
     client_close();
-    usleep(200 * 1000);
+    st = host_wait_exit_or_quiesce_loop(&h);
+    check(st != -1 && WIFEXITED(st),
+          "S6d.26 export terminal exits after client loss without retrying quiescence forever");
     host_stop(&h);
 
     /* Nested libmlapi reload: a non-OK producer barrier retains the Session,
@@ -2432,6 +2440,8 @@ static void test_producer_ownership(void)
             return;
         }
         client_connect(&h);
+        mem = memfd_create("s6d-nested-ram", MFD_CLOEXEC);
+        mapped = mem >= 0 && ftruncate(mem, 1 << 20) == 0 && dma_map_fd(0x40000000, 1 << 20, mem, 0) == 0;
         arm_fault("quiesce_producers_loop");
         ctl(&h, "reload %s --vm-paused", lib);
         check(fault_consumed("quiesce_producers_loop") && starts(reply, "err reload") && host_alive(&h) &&
@@ -2442,8 +2452,28 @@ static void test_producer_ownership(void)
               log_wait(&h, "cursor_show: display=7 visible=1", 2000) &&
               !log_after(&h, "FAULT quiesce_producers_loop", "session destroyed"),
               "S6d.15 nested predecessor retains its VRAM view and callback executor");
+        {
+            bool core_down = starts(ctl(&h, "core info"), "err ");
+            bool swap_down = false, ui_down = false, reload_down = false;
+
+            if (core_down) {
+                swap_down = starts(ctl(&h, "swap A"), "err ");
+                ui_down = starts(ctl(&h, "uiinfo 1280 800 300 190"), "err ");
+                reload_down = starts(ctl(&h, "reload %s --allow-guest-gpu-loss --vm-paused", lib), "err ");
+            }
+            check(core_down && swap_down && ui_down && reload_down,
+                  "S6d.22 terminal core, swap, UI and nested reload requests are refused");
+            ctl(&h, "backend");
+            check(strstr(reply, "device=down") && strstr(reply, "state_handover=0"),
+                  "S6d.23 backend report exposes the terminal device state: %.180s", reply);
+        }
+        check(mapped && dma_unmap(0x40000000, 1 << 20) < 0 && host_alive(&h),
+              "S6d.25 nested terminal refuses a guest-memory unmap while the client is connected");
+        if (mem >= 0) close(mem);
         client_close();
-        usleep(200 * 1000);
+        st = host_wait_exit_or_quiesce_loop(&h);
+        check(st != -1 && WIFEXITED(st),
+              "S6d.27 nested terminal exits after client loss without retrying quiescence forever");
         host_stop(&h);
 
         host_env[0] = faults;
@@ -2466,6 +2496,65 @@ static void test_producer_ownership(void)
               "S6d.17 nested successor retains its VRAM view and callback executor without rollback");
         client_close();
         usleep(200 * 1000);
+        host_stop(&h);
+    }
+
+    /* A stored producer exception must follow the terminal reply and remain
+     * the original exception at the process-exit teardown boundary. */
+    {
+        const char *points[] = { "quiesce_throw", "will_resume_throw" };
+        char lib[600];
+
+        snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+        for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+            bool replied, down;
+
+            host_env[0] = faults;
+            host_start(&h, i ? "nestednewthrow" : "nestedthrow", args, mlapi_dir);
+            host_env[0] = NULL;
+            if (!host_alive(&h)) {
+                check(false, "S6d.%zu qdev-host up", 18 + i * 2);
+                continue;
+            }
+            client_connect(&h);
+            arm_fault(points[i]);
+            ctl(&h, "reload %s --vm-paused", lib);
+            replied = starts(reply, "err reload");
+            down = replied && fault_consumed(points[i]) && bar0(0) == 0xffffffffu;
+            check(down, "S6d.%zu %s returns a terminal reply before exit: %.160s", 18 + i * 2, points[i], reply);
+            client_close();
+            if (replied) kill(h.pid, SIGTERM);
+            st = host_wait_exit(&h, 10000);
+            check(replied && st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT &&
+                  log_has(&h, "instance of 'OriginalEscape'"),
+                  "S6d.%zu %s delivers the original exception at exit (status 0x%x)", 19 + i * 2, points[i], st);
+            host_stop(&h);
+        }
+    }
+
+    /* A lost client also follows teardown, where a retained producer's
+     * original exception is delivered, without a separate termination signal. */
+    {
+        char lib[600];
+        bool replied;
+
+        snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+        host_env[0] = faults;
+        host_start(&h, "nestedthrowlost", args, mlapi_dir);
+        host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S6d.28 qdev-host up");
+            return;
+        }
+        client_connect(&h);
+        arm_fault("quiesce_throw");
+        ctl(&h, "reload %s --vm-paused", lib);
+        replied = starts(reply, "err reload") && fault_consumed("quiesce_throw");
+        client_close();
+        st = host_wait_exit_or_quiesce_loop(&h);
+        check(replied && st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT &&
+              log_has(&h, "instance of 'OriginalEscape'"),
+              "S6d.28 client loss delivers the original retained exception at teardown (status 0x%x)", st);
         host_stop(&h);
     }
 }
@@ -2988,6 +3077,11 @@ int main(int argc, char **argv)
     if (getenv("UVG_SHIM_TEST_LOGS_ONLY")) {
         if (real_core) test_log_allocations();
         else check(false, "log-allocation gate requires a production core");
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_PRODUCERS_ONLY")) {
+        if (real_core) test_producer_ownership();
+        else check(false, "producer gate requires a production core");
         goto report;
     }
     test_codec();

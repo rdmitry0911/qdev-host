@@ -88,7 +88,7 @@ whose path or SONAME is already loaded (`RTLD_NOLOAD`) is now skipped.
    |---|---|---|---|---|
    | REFUSED (< 0) | before willSuspend accepted (willSuspend refused, preconditions, a libmlapi without suspend and no `--reset`) | keeps serving, unchanged | none | successor retired; error |
    | EXPORTED (0) | state handed over, or `--reset` | only `retire()`; workers joined, producers ceased, Session destroyed | complete | successor created; `ok` (or rollback from the same record: "ROLLBACK OK" only when that restored the state) |
-   | LOST (`UVG_EXPORT_LOST`) | past willSuspend: finishSuspend failed, a callback producer did not quiesce, the record writer failed | only `retire()`; own workers joined on every path; producers not quiescing = the core and its state stay mapped (`retire` > 0) | no Session state, IDENT flag LOST (a minimal record is retried), or none | never active, never `ok`: successor starts the guest protocol fresh (identity re-armed, handshake +1) and the reply is an error; a refusing successor rolls back to the exporter from the LOST record, also an error; no record = the device is down, resources freed once |
+   | LOST (`UVG_EXPORT_LOST`) | past willSuspend: finishSuspend failed, a callback producer did not quiesce, the record writer failed | only `retire()`; an OK producer barrier joins workers; on a non-OK barrier the core, Session, backing and workers stay live (`retire` > 0) | no Session state, IDENT flag LOST (a minimal record is retried), or none | never active, never `ok`: successor starts the guest protocol fresh (identity re-armed, handshake +1) and the reply is an error; a refusing successor rolls back to the exporter from the LOST record, also an error; no record = the device is down; resources remain retained where a producer has not quiesced |
 
    Every control request a core accepted is answered before `export_state` returns.
 3. **Record qualification.** The core refuses a repeated tag id, checks the record against the frozen v1 schema
@@ -251,6 +251,7 @@ allocation faults `probe_state_alloc`, `state_alloc`, `path_alloc`, `cursor_allo
 | producer barrier | OK / non-OK (stored exception or not) | teardown / Session, backing, loop and workers kept, rethrow at exit |
 | `pvg_reinstall_ui_info_mode_list` | 0 / -errno | continue / creation refused (core and nested routes) |
 | nested rollback barrier | OK / non-OK | teardown + load the predecessor / the refused Session kept, device down, error |
+| nested predecessor barrier | OK / non-OK | continue handover / Session and callback executors retained, new device operations refused, original exception delivered at exit (S6d.14–28) |
 | `retire` | 0 / > 0 | dlclose / kept resident, `teardown(NULL)` at exit |
 | host quiesce refusal | connected client / lost request stream | fail the request and keep serving / run plugin teardown and exit instead of retrying a lost connection (S5d.1–3, native socket/stub fixture) |
 | QMP connect | path empty or too long / connect, greeting, caps or status fails | definite refusal, nothing stopped |
