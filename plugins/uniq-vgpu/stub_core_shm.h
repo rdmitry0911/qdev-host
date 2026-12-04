@@ -1,0 +1,34 @@
+/*
+ * stub_core_shm.h - TEST ONLY: the shared counter file of stub_core.c copies (UVG_STUB_SHM), read by shim_core_test.c.
+ * One slot per loaded copy (assigned by its constructor).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef STUB_CORE_SHM_H
+#define STUB_CORE_SHM_H
+#include <stdint.h>
+
+#define STUB_MAX_SLOTS 256
+
+typedef struct stub_slot {
+    char     id[16];
+    uint32_t slot, loaded, unloaded, alive;
+    uint64_t describe, probe, create, create_failed, export_calls, records_made, records_freed, free_record_calls,
+             foreign_free, retire_calls, teardown;
+    uint64_t bar0, intx, reset, quiesce, resume, dma_reg, dma_unreg, scanout, cursor, ui_info, swap, reload_backend,
+             report, control, irq_delivered;
+    uint64_t scan_ino;
+    uint32_t created_quiesced, replayed, refuse_quiesce;
+    char     from[16];          /* STUB_ID of the record this copy was created from */
+    char     skipped[32];       /* the last optional tag it skipped */
+    char     probe_hint[256];   /* "opts|hint" its probe got */
+    char     replay[1024];      /* "iova:len:dev:ino:fd_offset:prot;" per region replayed at create */
+} stub_slot;
+
+typedef struct stub_shm {
+    uint32_t  next;
+    uint32_t  pad;
+    stub_slot slot[STUB_MAX_SLOTS];
+} stub_shm;
+
+#endif

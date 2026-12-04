@@ -23,6 +23,8 @@ GLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags gio-unix-2.0 glib-2.0)
 GLIB_LIBS   := $(shell $(PKG_CONFIG) --libs gio-unix-2.0 glib-2.0)
 DRM_CFLAGS  := $(shell $(PKG_CONFIG) --cflags libdrm)
 DRM_LIBS    := $(shell $(PKG_CONFIG) --libs libdrm)
+JSON_CFLAGS := $(shell $(PKG_CONFIG) --cflags json-c)
+JSON_LIBS   := $(shell $(PKG_CONFIG) --libs json-c)
 CFLAGS ?= -O2 -g -Wall -Wno-unused-parameter
 PLUGINS := plugins/tb-vga/tb-vga.so plugins/test-v2/test-v2.so plugins/test-v2/test-v2-reload.so
 
@@ -43,8 +45,15 @@ UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plug
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
 GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
+# UD-1 H-A: uniq-vgpu.so is the frozen SHIM qdev-host loads (uvg-shim.c: no QMetal, no libmlapi); the device is the
+# reloadable CORE uniq-vgpu-core.so (the former plugin sources + uvg-record.c), loaded by the shim from core=PATH or
+# from next to it.  Both are built when QMETAL_INCLUDE is given.
+UVG_SHIM_SRC := plugins/uniq-vgpu/uvg-shim.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
+UVG_SHIM_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h qdp.h
+UVG_CORE_SRC := $(UNIQ_VGPU_SRC) plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/uvg-elf.c
+UVG_CORE_HDR := $(UNIQ_VGPU_HDR) plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/uvg-elf.h
 ifneq ($(QMETAL_INCLUDE),)
-PLUGINS += plugins/uniq-vgpu/uniq-vgpu.so
+PLUGINS += plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so
 endif
 
 # apple-videotoolbox (paravirt VideoToolbox codec device, PCI 1b36:eee2; Apple's is 106b:1a03)
@@ -94,7 +103,7 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
 qdev-host: qdev-host.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
-	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
+	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) $(JSON_CFLAGS) -o $@ qdev-host.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) $(JSON_LIBS) -ldl -lpthread
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -162,14 +171,46 @@ plugins/%.so: plugins/%.c qdp.h $(VFU_DEP)
 plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V2_RELOAD -o $@ $< $(VFU_LIBS) -lpthread
 
-plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
+# ABI 5 variant without quiesce/resume (shim_core_test S5c: --quiesced is refused, never reported as done)
+plugins/test-v2/test-v5-noquiesce.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V5_NOQUIESCE -o $@ $< $(VFU_LIBS) -lpthread
+
+# the libmlapi double whose suspend state carries the display list (exports qmu_display_attach; shim_core_test S6e)
+plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
+	@mkdir -p plugins/uniq-vgpu/test-mlapi-w7k
+	$(CC) $(CFLAGS) -DDOUBLE_W7K -fPIC -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) -c -o $@.c.o $<
+	$(CXX) $(CFLAGS) -fPIC -fvisibility=hidden -c -o $@.cpp.o plugins/uniq-vgpu/mlapi_double_throw.cpp
+	$(CXX) -shared -Wl,-soname,libmlapi.so -o $@ $@.c.o $@.cpp.o
+	rm -f $@.c.o $@.cpp.o
+
+# the shim's test build (one-shot allocation faults under UVG_TEST_FAULT_DIR; never shipped)
+plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
+	@mkdir -p plugins/uniq-vgpu/test-stubs
+	$(CC) $(CFLAGS) -DUVG_SHIM_TEST_FAULTS -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
+	    -o $@ $(UVG_SHIM_SRC) -ldl
+
+# the shim: frozen after VM103's last-reboot package; libvfio-user only for its types (it calls none)
+plugins/uniq-vgpu/uniq-vgpu.so: $(UVG_SHIM_SRC) $(UVG_SHIM_HDR) $(VFU_DEP)
+	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) \
+	    -o $@ $(UVG_SHIM_SRC) -ldl
+
+# the core: a SONAME (the shim stamps a unique one into each co-resident copy), no static TLS, no NODELETE
+plugins/uniq-vgpu/uniq-vgpu-core.so: $(UVG_CORE_SRC) $(UVG_CORE_HDR) qdp.h $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" -a -n "$(QMETAL_LIBDIR)" || \
-	    { echo "uniq-vgpu needs QMETAL_INCLUDE and QMETAL_LIBDIR" >&2; exit 1; }
-	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
-	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -o $@ $(UNIQ_VGPU_SRC) \
+	    { echo "uniq-vgpu-core needs QMETAL_INCLUDE and QMETAL_LIBDIR" >&2; exit 1; }
+	$(CC) $(CFLAGS) $(UVG_CORE_CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
+	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -Wl,-soname,uniq-vgpu-core.so -o $@ $(UVG_CORE_SRC) \
 	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
 	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) \
 	    $(GLIB_ONLY_LIBS) -ldl
+
+# TEST ONLY (T-HA-OUT): the same core writing one more, optional, record tag (0x7e)
+plugins/uniq-vgpu/test-stubs/uniq-vgpu-core-extra.so: $(UVG_CORE_SRC) $(UVG_CORE_HDR) qdp.h $(VFU_DEP)
+	@mkdir -p plugins/uniq-vgpu/test-stubs
+	$(CC) $(CFLAGS) -DUVG_CORE_TEST_EXTRA_TAG -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
+	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -Wl,-soname,uniq-vgpu-core.so -o $@ $(UVG_CORE_SRC) \
+	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
+	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) $(GLIB_ONLY_LIBS) -ldl
 
 # Warm-swap VARIABLE backings (increment 2): tiny backend-identity .so's the
 # plugin dlopen-swaps under a live guest (quiesce -> swap -> resume). The frozen
@@ -193,11 +234,73 @@ plugins/uniq-vgpu/selftest: plugins/uniq-vgpu/selftest.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -pthread -rdynamic -I. -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) -o $@ $< \
 	    $(VFU_LIBS) -ldl
 
-uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
+uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-core.so plugins/uniq-vgpu/selftest
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	UVG_DISP_D1_DEST=1 plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --personality 0xeee1
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --display-ppi 72
+
+# ---------------------------------------------------------------- UD-1 H-A: shim / reloadable core (W6a)
+# Tier-1 native tests (no GPU, no VM, no QMetal): the qdev-host binary + the shim uniq-vgpu.so driven by an in-test
+# vfio-user client, with stub cores (stub_core.c variants) and, for T-HA-OUT, the production core over a libmlapi
+# double (mlapi_double.c).  "make uniq-vgpu-shim-test QMETAL_INCLUDE=... QMETAL_LIBDIR=...".
+UVG_TDIR := plugins/uniq-vgpu/test-stubs
+UVG_STUB_VARIANTS := A B badmajor small nosym env statictls failcreate busy extraopt extramu resident nodelete noop \
+                     exportlost exportdown nullpriv
+UVG_STUBS := $(foreach v,$(UVG_STUB_VARIANTS),$(UVG_TDIR)/stub_$(v).so)
+STUB_FLAGS_A          := -DSTUB_ID='"A"'
+STUB_FLAGS_B          := -DSTUB_ID='"B"'
+STUB_FLAGS_badmajor   := -DSTUB_ID='"badmajor"' -DSTUB_ABI_MAJOR=2
+STUB_FLAGS_small      := -DSTUB_ID='"small"' -DSTUB_SMALL_OPS
+STUB_FLAGS_nosym      := -DSTUB_ID='"nosym"' -DSTUB_NO_SYMBOL
+STUB_FLAGS_env        := -DSTUB_ID='"env"' -DSTUB_ENVELOPE='"pvg-envelope-2"'
+STUB_FLAGS_statictls  := -DSTUB_ID='"statictls"' -DSTUB_STATIC_TLS -ftls-model=initial-exec
+STUB_FLAGS_failcreate := -DSTUB_ID='"failcreate"' -DSTUB_FAIL_CREATE
+STUB_FLAGS_busy       := -DSTUB_ID='"busy"' -DSTUB_EXPORT_BUSY
+STUB_FLAGS_extraopt   := -DSTUB_ID='"extraopt"' -DSTUB_EXTRA_OPT
+STUB_FLAGS_extramu    := -DSTUB_ID='"extramu"' -DSTUB_EXTRA_MU
+STUB_FLAGS_resident   := -DSTUB_ID='"resident"' -DSTUB_RESIDENT
+STUB_FLAGS_nodelete   := -DSTUB_ID='"nodelete"' -Wl,-z,nodelete
+STUB_FLAGS_noop       := -DSTUB_ID='"noop"' -DSTUB_NO_OP
+STUB_FLAGS_exportlost := -DSTUB_ID='"exportlost"' -DSTUB_EXPORT_LOST
+STUB_FLAGS_exportdown := -DSTUB_ID='"exportdown"' -DSTUB_EXPORT_DOWN
+STUB_FLAGS_nullpriv   := -DSTUB_ID='"nullpriv"' -DSTUB_NULL_PRIV
+UVG_STUB_SRC := plugins/uniq-vgpu/stub_core.c plugins/uniq-vgpu/uvg-record.c plugins/uniq-vgpu/pvg-intx.c
+UVG_STUB_HDR := plugins/uniq-vgpu/uvg-core.h plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
+                plugins/uniq-vgpu/pvg-intx.h qdp.h
+$(UVG_TDIR)/stub_%.so: $(UVG_STUB_SRC) $(UVG_STUB_HDR) $(VFU_DEP)
+	@mkdir -p $(UVG_TDIR)
+	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) $(STUB_FLAGS_$*) \
+	    -Wl,-soname,uniq-vgpu-stub-core.so -o $@ $(UVG_STUB_SRC) $(VFU_LIBS)
+
+# the libmlapi double (SONAME libmlapi.so, found through LD_LIBRARY_PATH by the production core under test)
+plugins/uniq-vgpu/test-mlapi/libmlapi.so: plugins/uniq-vgpu/mlapi_double.c plugins/uniq-vgpu/mlapi_double_throw.cpp
+	@test -n "$(QMETAL_INCLUDE)" || { echo "the libmlapi double needs QMETAL_INCLUDE" >&2; exit 1; }
+	@mkdir -p plugins/uniq-vgpu/test-mlapi
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) -c -o $@.c.o $<
+	$(CXX) $(CFLAGS) -fPIC -fvisibility=hidden -c -o $@.cpp.o plugins/uniq-vgpu/mlapi_double_throw.cpp
+	$(CXX) -shared -Wl,-soname,libmlapi.so -o $@ $@.c.o $@.cpp.o
+	rm -f $@.c.o $@.cpp.o
+
+plugins/uniq-vgpu/shim_core_test: plugins/uniq-vgpu/shim_core_test.c plugins/uniq-vgpu/uvg-record.c \
+                                  plugins/uniq-vgpu/uvg-record.h plugins/uniq-vgpu/stub_core_shm.h \
+                                  plugins/uniq-vgpu/vfu_mini_client.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/shim_core_test.c \
+	    plugins/uniq-vgpu/uvg-record.c
+
+UVG_SHIM_TEST_DEPS := qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_STUBS) plugins/uniq-vgpu/shim_core_test \
+                      plugins/test-v2/test-v5-noquiesce.so plugins/uniq-vgpu/test-stubs/uniq-vgpu-shim-faults.so \
+                      plugins/uniq-vgpu/backing_A.so
+UVG_SHIM_TEST_REAL := $(wildcard plugins/uniq-vgpu/uvg-shim.c)
+ifneq ($(UVG_SHIM_TEST_REAL),)
+UVG_SHIM_TEST_DEPS += plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so \
+                      plugins/uniq-vgpu/test-mlapi/libmlapi.so plugins/uniq-vgpu/test-mlapi-w7k/libmlapi.so
+UVG_SHIM_TEST_ARGS = plugins/uniq-vgpu/uniq-vgpu-core.so $(UVG_TDIR)/uniq-vgpu-core-extra.so plugins/uniq-vgpu/test-mlapi
+endif
+.PHONY: uniq-vgpu-shim-test uvg-stubs
+uvg-stubs: $(UVG_STUBS)
+uniq-vgpu-shim-test: $(UVG_SHIM_TEST_DEPS)
+	timeout 600 plugins/uniq-vgpu/shim_core_test ./qdev-host plugins/uniq-vgpu/uniq-vgpu.so $(UVG_TDIR) $(UVG_SHIM_TEST_ARGS)
 
 # Native unit test of the process-VM provider and the ordinary physical capture
 # (production pvg-process-vm.c / pvg-memory.c / pvg-dmabuf.c; no VM, GPU or
@@ -255,7 +358,8 @@ install: all
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so
-	rm -rf $(VT_DIR)/build
+	rm -rf $(VT_DIR)/build plugins/uniq-vgpu/test-stubs plugins/uniq-vgpu/test-mlapi plugins/uniq-vgpu/test-mlapi-w7k
+	rm -f plugins/uniq-vgpu/shim_core_test
 
 distclean: clean
 	rm -rf build

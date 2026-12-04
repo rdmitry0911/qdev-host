@@ -37,7 +37,9 @@ int main(int argc, char **argv)
     if (!ops) { printf("FAIL: qdp_plugin_v1 returned NULL\n"); return 1; }
 
 #define CK(c, m) do { if (!(c)) { fail++; printf("  FAIL: %s\n", m); } } while (0)
-    CK(ops->abi_version == QDP_ABI_VERSION, "abi_version");
+    /* the VT plugin implements qdp ABI 4 (no v5 control op) and declares exactly that, so a host of any ABI >= 4
+     * loads it (qdev-host UD1-W6: QDP_ABI_VERSION became 5) */
+    CK(ops->abi_version == 4 && ops->abi_version <= QDP_ABI_VERSION, "abi_version 4");
     CK(ops->name && !strcmp(ops->name, "apple-videotoolbox"), "name");
     CK(ops->version != NULL, "version string");
     CK(ops->setup != NULL, "setup present");

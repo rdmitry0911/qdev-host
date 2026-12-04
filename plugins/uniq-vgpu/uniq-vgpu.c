@@ -68,14 +68,69 @@
 #include <limits.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 #include "qmu/pvg_regs.h"
 #include "pvg_backing.h"
 #include "pvg-display-size.h"
 #include "pci_caps/msi.h"
+#include "uvg-record.h"
+#include "uvg-elf.h"
 
 static char *pvg_handle_path(void *h, const char *sym);
+
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+/* TEST ONLY (the -extra test build): one-shot fault points of the outgoing half (W6 rework).  With UVG_TEST_FAULT_DIR
+ * set, a file named after the point makes the next pass through it fail, and is removed: record_write (the record writer
+ * fails once), record_write_all (every record write of that export fails), short_config (CONFIG lacks its last v1 field),
+ * dup_tag (CURSOR is written twice), no_counters (COUNTERS is not written), bad_front (SCANOUT names front slot ==
+ * nslots), bad_irq_index (IRQ names trigger index 99), bad_ui (DISPLAY: an accepted ui_info of 0x0), rel_lib
+ * (QMU_INSTANCE names a relative library path), blob_alloc (the copy of the Session state fails), render_start2 (the
+ * second render thread does not start), replay_region (a guest RAM region of the replay cannot be mapped),
+ * bad_held (SCANOUT names held slot == nslots), bad_map_len (the VRAM map is handed over at half its size),
+ * resume_refuse (the creator refuses the Session state before resuming
+ * it: tier-2 T-HA-RB-GPU on a real libmlapi).
+ * r4 (ruling 20261203T131554Z): image_pin (the boot finds no mapped image of its libmlapi), image_dup (the export cannot
+ * reserve the rollback image descriptor); writer faults outside the v1 domain: wide_stride (SCANOUT 1024x8 stride 2^61:
+ * stride x height wraps), wide_offset (SCANOUT slots of 2 GiB, the memfd grown to hold them: a front offset past 32
+ * bits), wide_ui (an accepted ui_info width 2^32 + 1280), wide_fb (DISPLAY stride 2^32 + 7680), bad_bool (IRQ pending
+ * 2), wide_cursor (CURSOR x 2^40), footer_flags (footer flags 1), entry_pad (a nonzero padding byte, CRC recomputed),
+ * with_cursor (a 2x2 cursor image); allocation exhaustion (the request is made unsatisfiable, SIZE_MAX / 2):
+ * probe_state_alloc / state_alloc (the device state at probe / at create), cursor_alloc (the cursor image import),
+ * path_alloc (the libmlapi path at create), region_alloc / live_alloc / table_alloc (the strict DMA replay's region,
+ * live registry and table), nested_blob_alloc (the libmlapi reload's copy of the Session state). */
+static bool pvg_test_fault(const char *point)
+{
+    const char *dir = getenv("UVG_TEST_FAULT_DIR");
+    char path[512];
+
+    if (!dir) {
+        return false;
+    }
+    g_snprintf(path, sizeof(path), "%s/%s", dir, point);
+    return unlink(path) == 0;
+}
+#define PVG_TEST_FAULT(point) pvg_test_fault(point)
+bool pvg_test_fault_point(const char *point)
+{
+    return pvg_test_fault(point);
+}
+#else
+#define PVG_TEST_FAULT(point) false
+bool pvg_test_fault_point(const char *point)
+{
+    (void)point;
+    return false;
+}
+#endif
+/* an allocation request made unsatisfiable at a fault point (the test build's resource exhaustion) */
+#define PVG_TEST_ALLOC(point, n) (PVG_TEST_FAULT(point) ? (SIZE_MAX >> 1) : (size_t)(n))
+
+/* tentative definitions (UD1-W6; defined with the core ops below): the states kept for their stuck producers and
+ * whether this core copy must stay mapped */
+static PvgState *pvg_stuck_states;
+static bool pvg_module_residue;
 
 /* qmu_vk_consume_current_frame_signal is forward-declared in pvg.h (QMetal's
  * qmu_vulkan.h is C++).  The private peers (qmu_get_private_*) and the optional
@@ -98,10 +153,12 @@ static char *pvg_handle_path(void *h, const char *sym);
 #define AGFX_QUIT_STOP_LIMIT_MS 20000
 #define AGFX_QUIT_NOTICE_LIMIT_MS 1000
 #define PIXMAN_x8r8g8b8 0x20020888u
-#define PVG_SCANOUT_SLOTS 3
+/* The back buffer must coexist with a front and a distinct held buffer. */
+#define PVG_SCANOUT_MIN_SLOTS 3
+#define PVG_SCANOUT_SLOTS PVG_SCANOUT_MIN_SLOTS
 
-/* libvfio-user region callbacks get no private pointer (one device per
- * process, as tb-vga). */
+/* The live device of this core copy (one device per process).  libvfio-user's callbacks reach the core through the
+ * shim's trampolines with the device as priv (UD-1 H-A); g only guards against a second device. */
 static PvgState *g;
 
 static bool pvg_diag_mmio_roundtrip;
@@ -305,6 +362,12 @@ static void pvg_enqueue_log_owned(PvgState *s, char *text)
     PvgLogEntry *entry;
 
     if (!text) {
+        if (s && s->log_started) {
+            pthread_mutex_lock(&s->log_lock);
+            s->log_dropped++;
+            pthread_cond_signal(&s->log_cond);
+            pthread_mutex_unlock(&s->log_lock);
+        }
         return;
     }
     if (!s || !s->log_started) {
@@ -325,7 +388,13 @@ static void pvg_enqueue_log_owned(PvgState *s, char *text)
         g_free(text);
         return;
     }
-    entry = g_new0(PvgLogEntry, 1);
+    entry = calloc(1, sizeof(*entry));   /* item 8 sweep: the logger never aborts; a line it cannot queue is dropped */
+    if (!entry) {
+        s->log_dropped++;
+        pthread_mutex_unlock(&s->log_lock);
+        g_free(text);
+        return;
+    }
     entry->text = text;
     if (s->log_tail) {
         s->log_tail->next = entry;
@@ -344,8 +413,18 @@ void pvg_log(PvgState *s, const char *fmt, ...)
     char *text;
 
     va_start(args, fmt);
-    text = g_strdup_vprintf(fmt, args);
+    if (vasprintf(&text, fmt, args) < 0) {
+        text = NULL;                     /* item 8 sweep: no line rather than a fatal allocator (counted below) */
+    }
     va_end(args);
+    if (!text) {
+        if (s && s->log_started) {
+            pthread_mutex_lock(&s->log_lock);
+            s->log_dropped++;
+            pthread_mutex_unlock(&s->log_lock);
+        }
+        return;
+    }
     pvg_enqueue_log_owned(s, text);
 }
 
@@ -372,7 +451,16 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
             base = slash + 1;
         }
     }
-    body = g_strdup_vprintf(fmt, args);
+    if (PVG_TEST_FAULT("qmu_log_body_alloc") || vasprintf(&body, fmt, args) < 0) {
+        body = NULL;
+    }
+    if (level == QMU_LOG_ERROR) {
+        s->qmu_error_count++;
+    }
+    if (!body) {
+        pvg_enqueue_log_owned(s, NULL);
+        return;
+    }
     /* Health + identity taps for the reload gate: record the per-instance build
      * banner the renderer prints on create, and count errors / GPU restarts. */
     if (body) {
@@ -382,20 +470,17 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
             char *nl = strchr(s->backend_banner, '\n');
             if (nl) { *nl = '\0'; }
         }
-        if (level == QMU_LOG_ERROR) {
-            s->qmu_error_count++;
-        }
         if (strstr(body, "gpuRestart") || strstr(body, "GPU_HANG") || strstr(body, "gpu_hang")) {
             s->qmu_gpu_restart_count++;
         }
     }
-    full = g_strdup_printf("[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s\n",
-                           qmu_log_level_name(level),
-                           qmu_log_category_name(category),
-                           base ? base : "?", line, func ? func : "?",
-                           body ? body : "");
-    g_free(body);
-    pvg_enqueue_log_owned(s, full);
+    if (PVG_TEST_FAULT("qmu_log_full_alloc") ||
+        asprintf(&full, "[uniq-vgpu-ml][qmetal][%s][%s] %s:%d %s: %s\n", qmu_log_level_name(level),
+                 qmu_log_category_name(category), base ? base : "?", line, func ? func : "?", body ? body : "") < 0) {
+        full = NULL;
+    }
+    free(body);
+    pvg_enqueue_log_owned(s, full);     /* NULL: dropped */
 }
 
 /* =========================================================== host work
@@ -547,15 +632,16 @@ static const char *pvg_irq_index_name(int idx)
            idx == VFU_DEV_MSIX_IRQ ? "MSI-X" : "nothing (disabled)";
 }
 
-/* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  An UNMASK is the
- * client's EOI: the line is down again and re-asserts while a raise is unacknowledged (pvg-intx.h). */
-static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
+/* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread, through the shim's
+ * trampoline).  An UNMASK is the client's EOI: the line is down again and re-asserts while a raise is unacknowledged
+ * (pvg-intx.h). */
+static void pvg_core_intx_state(void *priv, uint32_t start, uint32_t count, bool mask)
 {
-    PvgState *s = g;
+    PvgState *s = priv;
     bool deferred;
 
-    (void)ctx; (void)start; (void)count;
-    if (!s) {
+    (void)start; (void)count;
+    if (!s || s->producers_stuck) {
         return;
     }
     pthread_mutex_lock(&s->irq_lock);
@@ -2069,13 +2155,15 @@ static void pvg_mmio_write64(PvgState *s, uint32_t offset, uint64_t value)
  * 0 and drop writes, as QEMU does for a rejected access. */
 static inline void pvg_fw_identity_bar0(PvgState *s, loff_t off, bool is_write);
 
-static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off,
-                               bool is_write)
+static ssize_t pvg_core_bar0(void *priv, char *buf, size_t count, loff_t off, bool is_write)
 {
-    PvgState *s = g;
+    PvgState *s = priv;
     static uint64_t invalid;
 
-    (void)ctx;
+    if (s->producers_stuck) {
+        if (!is_write) memset(buf, 0xff, count);
+        return (ssize_t)count;
+    }
     pvg_fw_identity_bar0(s, off, is_write);
     if (off < 0 || (count != 4 && count != 8) || ((uint64_t)off & (count - 1)) ||
         (uint64_t)off + count > UNIQ_VGPU_ML_MMIO_SIZE) {
@@ -2474,9 +2562,10 @@ static void pvg_stop_phase(PvgState *s)
         s->render_stop = true;
         pthread_cond_broadcast(&s->render_cond);
         pthread_mutex_unlock(&s->render_lock);
-        for (int i = 0; i < PVG_RENDER_THREADS; i++) {
+        for (int i = 0; i < s->render_nstarted; i++) {
             pthread_join(s->render_threads[i], NULL);
         }
+        s->render_nstarted = 0;
         s->render_started = false;
     }
     s->stop_phase_done = true;
@@ -2592,7 +2681,11 @@ static int pvg_parse_args(PvgState *s, const char *args)
     if (!args || !args[0]) {
         return 0;
     }
-    copy = g_strdup(args);
+    copy = strdup(args);                 /* item 8: checked (probe and create from a record parse these args) */
+    if (!copy) {
+        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] no memory for the plugin args\n");
+        return -ENOMEM;
+    }
     for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         char *val = strchr(tok, '=');
         bool ok;
@@ -2617,8 +2710,8 @@ static int pvg_parse_args(PvgState *s, const char *args)
             ok = pvg_parse_bool(val, &s->direct_scanout);
         } else if (!strcmp(tok, "spirv_cache_dir")) {
             g_free(s->spirv_cache_dir);
-            s->spirv_cache_dir = g_strdup(val);
-            ok = true;
+            s->spirv_cache_dir = strdup(val);
+            ok = s->spirv_cache_dir != NULL;
         } else if (!strcmp(tok, "device-id") || !strcmp(tok, "x-pci-device-id")) {
             ok = pvg_parse_u32(val, &s->pci_device_id) && s->pci_device_id <= 0xffff;
         } else if (!strcmp(tok, "vendor-id") || !strcmp(tok, "x-pci-vendor-id")) {
@@ -2711,12 +2804,15 @@ static void pvg_initial_mode_call(void *opaque)
     s->rendering_frame_height = s->fb_height;
 }
 
-/* Keep libmlapi and this plugin mapped for the life of the process: QMetal's
- * threads survive the stop phase (as in the fork, where the session is never
- * destroyed on quit), so neither object may be unloaded under them. */
+/* Keep the boot libmlapi mapped for the life of the process: QMetal's threads
+ * survive the stop phase (as in the fork, where the session is never destroyed
+ * on quit).  UD-1 H-A: the core itself is NOT pinned -- the shim (which
+ * qdev-host loads NODELETE) unloads a retired core copy -- and a core whose
+ * Session ran on this pinned instance reports residue at retire, so it stays
+ * mapped too (pvg_core_retire). */
 static void pvg_pin_libraries(void)
 {
-    const void *syms[] = { (const void *)qmu_create_extended, (const void *)pvg_pin_libraries };
+    const void *syms[] = { (const void *)qmu_create_extended };
 
     for (size_t i = 0; i < G_N_ELEMENTS(syms); i++) {
         Dl_info info;
@@ -2836,7 +2932,8 @@ static int pvg_pci_setup(PvgState *s, vfu_ctx_t *ctx)
     }
     /* MSI capability + 1 vector unless irq=intx; INTA# (level, D-ARM64-INTX) unless irq=msi */
     pvg_irq_line_init(&s->irq_line, s->irq_mode, ctx, s->host_ops->irq_trigger, s->host_ops->host);
-    r = pvg_irq_line_setup(&s->irq_line, pvg_intx_state_cb);
+    /* the shim's trampolines: libvfio-user keeps these pointers longer than any core copy lives */
+    r = pvg_irq_line_setup(&s->irq_line, s->svc->intx_state);
     if (r < 0) {
         pvg_log(s, "[uniq-vgpu-ml] irq_init FAILED (irq=%s): %d\n",
                 s->irq_mode == PVG_IRQ_MODE_MSI ? "msi" : s->irq_mode == PVG_IRQ_MODE_INTX ? "intx" : "auto", r);
@@ -2850,7 +2947,7 @@ static int pvg_pci_setup(PvgState *s, vfu_ctx_t *ctx)
                 s->irq_mode == PVG_IRQ_MODE_AUTO ? "auto: MSI once the guest enables it" : "intx, no MSI capability");
     }
     if (vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX, UNIQ_VGPU_ML_MMIO_SIZE,
-                         pvg_bar0_access, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
+                         s->svc->bar0_access, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
                          NULL, 0, -1, 0) < 0) {
         return -errno;
     }
@@ -3040,7 +3137,8 @@ static int pvg_create_session(PvgState *s)
     }
     /* The Session's VkInstance has the ICD loaded now. */
     pvg_pin_static_tls_objects(s);
-    r = pvg_install_configured_mode_list(s);
+    /* item 6: a Session about to resume a state that continues the client's list gets no construction default */
+    r = s->create_restores_list ? 0 : pvg_install_configured_mode_list(s);
     if (r) {
         return r;
     }
@@ -3101,19 +3199,49 @@ static int pvg_start_thread(pthread_t *t, void *(*fn)(void *), void *arg, const 
 static const pvg_backing_v1 pvg_builtin_A;
 static void pvg_apply_backing(PvgState *s, const pvg_backing_v1 *b);
 
-static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, void **priv)
+/* The device state from the plugin args (both creations, UD-1 H-A): defaults, argument parsing, the host services.
+ * NULL with the reason in why. */
+/* The file the dynamic linker mapped for the base instance `handle`, as an open descriptor of `path` (its link-map
+ * name): accepted only when the handle's own mapping has that file's device and inode (uvg_elf_handle_is_file: the
+ * handle-to-image identity, no pathname spelling compared, so a symlinked spelling qualifies and a path replaced since
+ * the load does not).  The identity a rollback to the base instance loads from; -1 when it cannot be established, and
+ * every reload is then refused before its point of no return (pvg_core_export, item 4). */
+static int pvg_open_mapped_image(PvgState *s, const char *path, void *handle)
 {
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+
+    if (fd < 0) {
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: the base libmlapi image %s cannot be opened: no rollback image, "
+                "reloads are refused\n", path ? path : "?");
+        return -1;
+    }
+    if (!uvg_elf_handle_is_file(handle, fd)) {
+        close(fd);
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: %s is not the file mapped for the base libmlapi (replaced since "
+                "the load): no rollback image, reloads are refused\n", path);
+        return -1;
+    }
+    return fd;
+}
+
+static PvgState *pvg_state_new(const uvg_shim_services *svc, const char *alloc_point, char *why, size_t whylen)
+{
+    const char *args = svc->args;
     PvgState *s;
-    pthread_condattr_t cattr;
-    size_t max_frame;
-    PvgModeCall mode = { 0 };
     int r;
 
     if (g) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] one device per process\n");
-        return -EBUSY;
+        snprintf(why, whylen, "one device per process");
+        return NULL;
     }
-    s = g_new0(PvgState, 1);
+    /* item 8: a checked allocation (probe and create from a record refuse on exhaustion; never a fatal allocator) */
+    s = calloc(1, PVG_TEST_ALLOC(alloc_point, sizeof(PvgState)));
+    if (!s) {
+        snprintf(why, whylen, "no memory for the device state");
+        return NULL;
+    }
+    s->qmu_image_fd = -1;
+    s->qmu_prev_image_fd = -1;
     s->vram_size_mb = UNIQ_VGPU_ML_DEFAULT_VRAM_MB;
     s->display_width = 1920;
     s->display_height = 1080;
@@ -3131,27 +3259,66 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         r = -EINVAL;
     }
     if (r) {
+        snprintf(why, whylen, "plugin args refused (%s)", strerror(-r));
         g_free(s);
-        return r;
+        return NULL;
     }
-    if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) ||
-        !env->host_ops || env->host_ops->size < sizeof(qdp_host_ops) ||
-        !env->host_ops->irq_trigger || !env->host_ops->frame_ready ||
-        !env->host_ops->cursor_changed || !env->host_ops->log) {
-        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] the host provides no qdp v2 host services "
-                "(irq_trigger, frame_ready, cursor_changed, log)\n");
+    if (!svc->host_ops || svc->host_ops->size < sizeof(qdp_host_ops) ||
+        !svc->host_ops->irq_trigger || !svc->host_ops->frame_ready ||
+        !svc->host_ops->cursor_changed || !svc->host_ops->log) {
+        snprintf(why, whylen, "the host provides no qdp v2 host services (irq_trigger, frame_ready, cursor_changed, log)");
         g_free(s);
-        return -ENOTSUP;
+        return NULL;
     }
-    s->host_ops = env->host_ops;
-    s->vfu = ctx;
+    s->svc = svc;
+    s->host_ops = svc->host_ops;
+    s->vfu = svc->vfu;
     s->vram_size = (uint64_t)s->vram_size_mb << 20;
-    g = s;
     pvg_diag_mmio_roundtrip = getenv("QMU_DIAG_MMIO_ROUNDTRIP") != NULL;
     {
         const char *all = getenv("QMU_DIAG_MMIO_ALL");
         pvg_diag_mmio_all = all && all[0] && strcmp(all, "0") != 0;
     }
+    return s;
+}
+
+/* the device locks and condition variables (both creations) */
+static void pvg_state_init_locks(PvgState *s)
+{
+    pthread_condattr_t cattr;
+
+    pvg_memory_init(&s->mem);
+    pthread_mutex_init(&s->backing_lock, NULL);
+    pthread_mutex_init(&s->irq_lock, NULL);
+    pthread_mutex_init(&s->cursor.lock, NULL);
+    pthread_mutex_init(&s->loop_lock, NULL);
+    pthread_cond_init(&s->loop_cond, NULL);
+    pthread_mutex_init(&s->render_lock, NULL);
+    pthread_cond_init(&s->render_cond, NULL);
+    pthread_mutex_init(&s->present_lock, NULL);
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&s->present_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+}
+
+/* The device's first creation (qdev-host setup() through the shim: PCI config space, regions and IRQs on the context
+ * before vfu_realize_ctx).  The former qdp setup(), unchanged but for the host services and the trampolines coming
+ * from the shim. */
+static int pvg_core_boot(const uvg_shim_services *svc, void **priv, char *why, size_t whylen)
+{
+    PvgState *s;
+    size_t max_frame;
+    PvgModeCall mode = { 0 };
+    vfu_ctx_t *ctx = svc->vfu;
+    int r;
+
+    s = pvg_state_new(svc, "boot_state_alloc", why, whylen);
+    if (!s) {
+        fprintf(stderr, "[uniq-vgpu-ml] [ERROR] %s\n", why);
+        return -EINVAL;
+    }
+    g = s;
 
     pvg_log_init(s);
     pvg_log(s, "[uniq-vgpu-ml] Realizing device: %ux%u, VRAM=%uMB\n",
@@ -3171,21 +3338,9 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         goto fail;
     }
 
-    pvg_memory_init(&s->mem);
-    pthread_mutex_init(&s->backing_lock, NULL);
+    pvg_state_init_locks(s);
     pvg_apply_backing(s, &pvg_builtin_A);   /* boot backend A */
-    pthread_mutex_init(&s->irq_lock, NULL);
     s->irq_gate = PVG_IRQ_DROP;   /* opened when setup returns */
-    pthread_mutex_init(&s->cursor.lock, NULL);
-    pthread_mutex_init(&s->loop_lock, NULL);
-    pthread_cond_init(&s->loop_cond, NULL);
-    pthread_mutex_init(&s->render_lock, NULL);
-    pthread_cond_init(&s->render_cond, NULL);
-    pthread_mutex_init(&s->present_lock, NULL);
-    pthread_condattr_init(&cattr);
-    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&s->present_cond, &cattr);
-    pthread_condattr_destroy(&cattr);
 
     max_frame = MAX((size_t)s->display_width * s->display_height,
                     MAX((size_t)1440 * 1080, (size_t)1280 * 1024)) * 4;
@@ -3231,6 +3386,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
                     "a rollback to it cannot be re-created\n");
             s->qmu_path = g_strdup("libmlapi.so");
         }
+        s->qmu_image_fd = PVG_TEST_FAULT("image_pin") ? -1 : pvg_open_mapped_image(s, s->qmu_path, base);
     }
 
     r = pvg_create_session(s);
@@ -3238,11 +3394,14 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         goto fail;
     }
 
+    s->render_nstarted = 0;
     for (int i = 0; i < PVG_RENDER_THREADS; i++) {
         r = pvg_start_thread(&s->render_threads[i], pvg_render_thread, s, "agfx-render");
         if (r) {
+            s->render_started = s->render_nstarted > 0;   /* the started ones are joined exactly */
             goto fail;
         }
+        s->render_nstarted++;
     }
     s->render_started = true;
     r = pvg_start_thread(&s->present_thread, pvg_present_thread, s, "agfx-present");
@@ -3275,6 +3434,7 @@ fail:
     /* A failed setup ends the host process (qdev-host exits); threads and
      * the Session are left to process exit rather than torn down here. */
     pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize failed: %s\n", strerror(-r));
+    snprintf(why, whylen, "realize failed: %s", strerror(-r));
     pvg_log_stop(s);
     return r;
 }
@@ -3284,7 +3444,19 @@ static void pvg_teardown(void *priv)
 {
     PvgState *s = priv;
 
+    if (s && s->producers_stuck) {
+        /* The retained Session's exception still belongs at exit. */
+        pvg_teardown(NULL);
+        return;
+    }
     if (!s) {
+        /* uvg-core.h: a retired core kept mapped, at process exit: deliver each stuck Session's stored producer
+         * exception (QMetal ec9e59932: rethrow on the main thread before the PCI parent teardown) */
+        for (PvgState *t = pvg_stuck_states; t; t = t->stuck_next) {
+            if (t->qmu_dev && t->qvt_storage.session_rethrow_quiesce) {
+                t->qvt_storage.session_rethrow_quiesce(t->qmu_dev);
+            }
+        }
         return;
     }
     /* teardown closes the host-services window: no IRQ, frame, cursor or
@@ -3360,9 +3532,10 @@ static bool pvg_display_reset_stop(PvgState *s)
         s->render_stop = true;
         pthread_cond_broadcast(&s->render_cond);
         pthread_mutex_unlock(&s->render_lock);
-        for (int i = 0; i < PVG_RENDER_THREADS; i++) {
+        for (int i = 0; i < s->render_nstarted; i++) {
             pthread_join(s->render_threads[i], NULL);   /* drains queued jobs first */
         }
+        s->render_nstarted = 0;
         s->render_started = false;
     }
     pvg_loop_run_sync(s, pvg_display_release_call, s);
@@ -3439,6 +3612,9 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
 {
     PvgState *s = priv;
 
+    if (s && s->producers_stuck) {
+        return type == VFU_RESET_LOST_CONN ? QDP_RESET_EXIT : 0;
+    }
     if (s) {
         pthread_mutex_lock(&s->irq_lock);
         pvg_irq_line_reset(&s->irq_line);
@@ -3484,6 +3660,10 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     PvgScanout *sc = &s->scan;
 
     memset(out, 0, sizeof(*out));
+    if (s->producers_stuck) {
+        out->fd = -1;
+        return false;
+    }
     pthread_mutex_lock(&sc->lock);
     out->fd = sc->fd;
     if (sc->front >= 0 && sc->width && sc->height) {
@@ -3505,6 +3685,7 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
     PvgCursor *c = &s->cursor;
 
     memset(out, 0, sizeof(*out));
+    if (s->producers_stuck) return false;
     pthread_mutex_lock(&c->lock);
     if (c->defined && c->data) {
         size_t n = (size_t)c->width * c->height;
@@ -3535,6 +3716,8 @@ static int pvg_quiesce(void *priv)
 {
     PvgState *s = priv;
 
+    /* A failed producer barrier cannot establish the qdp quiesce promise. */
+    if (s->producers_stuck) return -EBUSY;
     pvg_irq_hold(s);
     pvg_memory_quiesce(s);
     return 0;
@@ -3545,16 +3728,22 @@ static void pvg_resume(void *priv)
     PvgState *s = priv;
 
     pvg_memory_resume(s);
+    if (s->producers_stuck) {
+        pvg_irq_drop(s);
+        return;
+    }
     pvg_irq_release(s);
 }
 
 static void pvg_dma_register(void *priv, const qdp_dma_region *region)
 {
+    if (((PvgState *)priv)->producers_stuck) return;
     pvg_memory_dma_register(priv, region);
 }
 
 static void pvg_dma_unregister(void *priv, const qdp_dma_region *region)
 {
+    if (((PvgState *)priv)->producers_stuck) return;
     pvg_memory_dma_unregister(priv, region);
 }
 
@@ -3712,16 +3901,25 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s has no qmu_display_set_mode_list: the accepted "
                 "ui_info mode list %ux%u is not re-installed\n", who, s->ui_info_last.width,
                 s->ui_info_last.height);
+        s->ui_info_accepted = false;
         return -ENOSYS;
     }
     (void)pvg_ui_info_mode_list(&s->ui_info_last, s->display_ppi, &call.modes[0], &call.settings);
     call.count = 1;
     owner = pvg_host_work_ref(s, true);
+    if (!owner.work) {
+        /* no accepted Session work: the call never ran; never read its default status as success */
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s: re-install of the ui_info mode list %ux%u: no Session work\n",
+                who, s->ui_info_last.width, s->ui_info_last.height);
+        s->ui_info_accepted = false;   /* not served: an identical request must not be answered "unchanged" */
+        return -ENODEV;
+    }
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
     if (call.status != QMU_OK) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s: re-install of the ui_info mode list %ux%u: "
                 "status %d\n", who, s->ui_info_last.width, s->ui_info_last.height, (int)call.status);
+        s->ui_info_accepted = false;   /* not served: an identical request must not be answered "unchanged" */
         return -EIO;
     }
     pvg_log(s, "[uniq-vgpu-ml][reload] %s: ui_info mode list [%ux%u @ %u mHz] re-installed\n", who,
@@ -3741,6 +3939,7 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     if (!s || !info || info->size < sizeof(qdp_ui_info)) {
         return -EINVAL;
     }
+    if (s->producers_stuck) return -ENODEV;
     memset(&req, 0, sizeof(req));
     req.size = sizeof(req);
     req.width = info->width;
@@ -3875,11 +4074,33 @@ static void pvg_reload_teardown(PvgState *s)
     memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
 }
 
-/* Reversible mirror of pvg_stop_phase: stop uniq-vgpu's present/render workers
- * and quiesce the Session's host-callback producers, but DO NOT set the
- * terminal retired/exiting/stop_phase_done flags -- the device is coming back
- * on a new instance.  Returns 0 or -errno. */
-static int pvg_stop_phase_reversible(PvgState *s)
+/* Reversible mirror of pvg_stop_phase, in two halves.  pvg_quiesce_producers: close the autonomous present roots and
+ * quiesce the Session's host-callback producers (0 or -errno).  pvg_join_own_workers: stop and join uniq-vgpu's own
+ * present/render workers; it never fails and is safe after a failed producer quiesce (the core export joins them on
+ * every path, so no thread of a core outlives its export).  Neither sets the terminal retired/exiting/stop_phase_done
+ * flags -- the device is coming back on a new instance. */
+/* This core copy's states whose Session callback producers did not reach their terminal barrier (export or a refused
+ * creation): kept with their Session, never freed, the copy never unloaded.  QMetal's deferred barrier stored the
+ * producer's exception for the main thread; it is rethrown at process exit, before the PCI parent goes (qdp teardown:
+ * the shim calls teardown(NULL) on every retired core it kept mapped), never in the middle of a reload. */
+static PvgState *pvg_stuck_states;
+
+static void pvg_mark_stuck(PvgState *s)
+{
+    if (!s->producers_stuck) {
+        if (pvg_qvt && pvg_qvt != &s->qvt_storage) {
+            s->qvt_storage = *pvg_qvt;    /* the instance this Session runs on, for the rethrow at exit */
+        }
+        s->producers_stuck = true;
+        s->stuck_next = pvg_stuck_states;
+        pvg_stuck_states = s;
+    }
+    pvg_module_residue = true;
+}
+
+/* A non-OK producer barrier retains the Session (pvg_mark_stuck). Current callers defer its stored exception until
+ * process exit (pvg_teardown); they must not treat a failed barrier as permission to release its owners. */
+static int pvg_quiesce_producers_ex(PvgState *s, bool rethrow_now)
 {
     qmu_status status;
 
@@ -3893,12 +4114,19 @@ static int pvg_stop_phase_reversible(PvgState *s)
     pthread_mutex_unlock(&s->present_lock);
 
     status = qmu_session_quiesce_host_callback_producers_deferred(s->qmu_dev);
-    qmu_session_rethrow_quiesce(s->qmu_dev);
+    if (rethrow_now) {
+        qmu_session_rethrow_quiesce(s->qmu_dev);
+    }
     if (status != QMU_OK) {
-        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] quiesce producers status=%d\n", (int)status);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] quiesce producers status=%d%s\n", (int)status,
+                rethrow_now ? "" : ": the Session is kept; a stored producer exception is rethrown at exit");
         return -EIO;
     }
+    return 0;
+}
 
+static void pvg_join_own_workers(PvgState *s)
+{
     pthread_mutex_lock(&s->present_lock);
     s->present_worker_stop = true;
     pthread_cond_signal(&s->present_cond);
@@ -3916,12 +4144,40 @@ static int pvg_stop_phase_reversible(PvgState *s)
         s->render_stop = true;
         pthread_cond_broadcast(&s->render_cond);
         pthread_mutex_unlock(&s->render_lock);
-        for (int i = 0; i < PVG_RENDER_THREADS; i++) {
+        for (int i = 0; i < s->render_nstarted; i++) {
             pthread_join(s->render_threads[i], NULL);
         }
+        s->render_nstarted = 0;
         s->render_started = false;
     }
+}
+
+/* Both halves; a non-OK barrier leaves the Session and its workers in place.
+ * Its stored exception is delivered at the process-exit teardown boundary. */
+static int pvg_stop_phase_reversible(PvgState *s)
+{
+    int r;
+
+    if (!s->qmu_dev) {
+        return 0;
+    }
+    r = pvg_quiesce_producers_ex(s, false);
+    if (r) {
+        return r;
+    }
+    pvg_join_own_workers(s);
     return 0;
+}
+
+/* A failed nested producer barrier is terminal for new device operations, but
+ * its Session, backing and callback executors remain live until process exit. */
+static void pvg_nested_terminal(PvgState *s)
+{
+    pvg_mark_stuck(s);
+    s->realized = false;
+    pvg_irq_drop(s);
+    g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+               "the Session's callback producers did not reach their barrier; the device is down and its owners stay");
 }
 
 /* D-R7-PRESENT, hand-over: the display continues at the geometry and format it
@@ -3979,11 +4235,17 @@ static int pvg_restart_workers_ex(PvgState *s, bool handover)
     s->render_head = s->render_tail = NULL;
     pthread_mutex_unlock(&s->render_lock);
 
+    s->render_nstarted = 0;
     for (int i = 0; i < PVG_RENDER_THREADS; i++) {
-        r = pvg_start_thread(&s->render_threads[i], pvg_render_thread, s, "agfx-render");
+        r = (i == 1 && PVG_TEST_FAULT("render_start2")) ? -EAGAIN :
+            pvg_start_thread(&s->render_threads[i], pvg_render_thread, s, "agfx-render");
         if (r) {
+            /* a partial start: the threads already running are this state's and are joined exactly (no thread of
+             * a refused creation outlives it) */
+            s->render_started = s->render_nstarted > 0;
             return r;
         }
+        s->render_nstarted++;
     }
     s->render_started = true;
     r = pvg_start_thread(&s->present_thread, pvg_present_thread, s, "agfx-present");
@@ -4016,11 +4278,11 @@ static char *pvg_handle_path(void *h, const char *sym)
 
     if (!h) return NULL;
     if (dlinfo(h, RTLD_DI_LINKMAP, &lm) == 0 && lm && lm->l_name && lm->l_name[0] == '/') {
-        return g_strdup(lm->l_name);
+        return strdup(lm->l_name);            /* NULL on exhaustion: no path, the callers refuse */
     }
     p = sym ? dlsym(h, sym) : NULL;
     if (p && dladdr(p, &di) && di.dli_fname && di.dli_fname[0] == '/') {
-        return g_strdup(di.dli_fname);
+        return strdup(di.dli_fname);
     }
     return NULL;
 }
@@ -4047,111 +4309,41 @@ static char *pvg_handle_path(void *h, const char *sym)
  * than requiring an external patchelf.  The new name must be no longer than the
  * original so it fits the existing string slot.  Returns 0 or -errno; on success
  * `out` holds the copy's path. */
-static int pvg_stamp_unique_soname_copy(PvgState *s, const char *src,
-                                        char *out, size_t outsz)
+static int pvg_stamp_unique_soname_copy(PvgState *s, const char *src, int src_fd,
+                                        char *out, size_t outsz, int *fd_out)
 {
-    static uint64_t ctr;   /* process-local monotonic; unique per reload */
-    uint64_t id = __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED);
-    unsigned char *buf = NULL;
-    int fd = -1, ofd = -1, rc = -EIO;
-    struct stat st;
+    static uint64_t ctr;   /* monotonic in THIS core copy only */
+    char soname[32], why[512] = "";
+    uvg_elf_info info;
+    uint64_t id;
+    int rc;
 
     /* The copy lives beside `src` so libmlapi's $ORIGIN RUNPATH still resolves
      * its sibling deps (they are already resident at reload time, but keep the
-     * invariant). */
-    if (g_snprintf(out, outsz, "%s.pvgns%06" PRIx64, src, id & 0xffffff) >= (int)outsz) {
-        return -ENAMETOOLONG;
-    }
+     * invariant), in a PRIVATE file (uvg-elf.c: O_EXCL, "<src>.pvgns-XXXXXX"):
+     * two qdev-host processes copying one installed libmlapi never share a file.
+     * UD-1 H-A: every core copy has its own counter, so a reloaded core would
+     * name its first SONAME like its predecessor's, which is still loaded under
+     * that name: dlopen would return the predecessor's instance (both cores on one
+     * libmlapi copy; caught by T-HA-OUT).  Skip every id whose SONAME a loaded
+     * object already has. */
+    for (;;) {
+        void *h;
 
-    /* D-QDEV-RELOAD-ROLLBACK-EIO: report the real cause (a missing or unreadable
-     * file was printed as "Input/output error"); -EIO stays for a short read only. */
-    fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { rc = -errno; goto out; }
-    if (fstat(fd, &st) != 0) { rc = -errno; goto out; }
-    if (st.st_size < (off_t)sizeof(Elf64_Ehdr)) { rc = -ENOEXEC; goto out; }
-    buf = g_malloc((size_t)st.st_size);
-    for (size_t got = 0; got < (size_t)st.st_size; ) {
-        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
-        if (n < 0) { if (errno == EINTR) continue; rc = -errno; goto out; }
-        if (n == 0) { rc = -EIO; goto out; }   /* truncated */
-        got += (size_t)n;
-    }
-
-    if (memcmp(buf, ELFMAG, SELFMAG) != 0 || buf[EI_CLASS] != ELFCLASS64) {
-        rc = -ENOEXEC;
-        goto out;
-    }
-    Elf64_Ehdr *eh = (Elf64_Ehdr *)buf;
-    if (eh->e_phoff == 0 ||
-        eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > (uint64_t)st.st_size) {
-        rc = -ENOEXEC;
-        goto out;
-    }
-    Elf64_Phdr *ph = (Elf64_Phdr *)(buf + eh->e_phoff);
-
-    Elf64_Dyn *dyn = NULL;
-    size_t dync = 0;
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type == PT_DYNAMIC) {
-            if (ph[i].p_offset + ph[i].p_filesz > (uint64_t)st.st_size) { rc = -ENOEXEC; goto out; }
-            dyn = (Elf64_Dyn *)(buf + ph[i].p_offset);
-            dync = ph[i].p_filesz / sizeof(Elf64_Dyn);
+        id = __atomic_add_fetch(&ctr, 1, __ATOMIC_RELAXED);
+        if (id > 0xffffff) {
+            return -EEXIST;
+        }
+        g_snprintf(soname, sizeof(soname), "ml%06" PRIx64 ".so", id);
+        h = dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
+        if (!h) {
             break;
         }
+        dlclose(h);
     }
-    if (!dyn) { rc = -ENOEXEC; goto out; }
-
-    Elf64_Addr strtab_va = 0;
-    Elf64_Xword soname_off = 0;
-    int has_soname = 0;
-    for (size_t i = 0; i < dync && dyn[i].d_tag != DT_NULL; i++) {
-        if (dyn[i].d_tag == DT_STRTAB) strtab_va = dyn[i].d_un.d_ptr;
-        else if (dyn[i].d_tag == DT_SONAME) { soname_off = dyn[i].d_un.d_val; has_soname = 1; }
-    }
-    if (!has_soname || strtab_va == 0) { rc = -ENOEXEC; goto out; }
-
-    /* Map DT_STRTAB's virtual address to a file offset via its PT_LOAD segment. */
-    uint64_t strtab_fo = 0;
-    int found = 0;
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type == PT_LOAD &&
-            strtab_va >= ph[i].p_vaddr &&
-            strtab_va < ph[i].p_vaddr + ph[i].p_filesz) {
-            strtab_fo = ph[i].p_offset + (strtab_va - ph[i].p_vaddr);
-            found = 1;
-            break;
-        }
-    }
-    if (!found || strtab_fo + soname_off >= (uint64_t)st.st_size) { rc = -ENOEXEC; goto out; }
-
-    char *oldname = (char *)(buf + strtab_fo + soname_off);
-    size_t maxlen = (size_t)st.st_size - (strtab_fo + soname_off);
-    size_t oldlen = strnlen(oldname, maxlen);
-    if (oldlen == maxlen) { rc = -ENOEXEC; goto out; }   /* unterminated */
-
-    char newname[64];
-    /* "ml%06x.so" is <= 10 chars; fits any real libmlapi SONAME length (>= 11). */
-    int nl = g_snprintf(newname, sizeof(newname), "ml%06" PRIx64 ".so", id & 0xffffff);
-    if (nl < 0 || (size_t)nl > oldlen) { rc = -ENAMETOOLONG; goto out; }
-    memset(oldname, 0, oldlen + 1);
-    memcpy(oldname, newname, (size_t)nl);
-
-    ofd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
-    if (ofd < 0) { rc = -errno; goto out; }
-    for (size_t put = 0; put < (size_t)st.st_size; ) {
-        ssize_t n = write(ofd, buf + put, (size_t)st.st_size - put);
-        if (n < 0) { if (errno == EINTR) continue; rc = -errno; goto out; }
-        put += (size_t)n;
-    }
-    rc = 0;
-
-out:
-    if (buf) g_free(buf);
-    if (fd >= 0) close(fd);
-    if (ofd >= 0) close(ofd);
+    rc = uvg_elf_private_copy_fd(src_fd, src, "pvgns", soname, false, out, outsz, fd_out, &info, why, sizeof(why));
     if (rc) {
-        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] stamp unique SONAME on %s: %s\n",
-                src, strerror(-rc));
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] stamp unique SONAME on %s: %s\n", src, why);
     }
     return rc;
 }
@@ -4166,16 +4358,50 @@ out:
  * display-ppi also qmu_display_set_mode_list, which every new Session then needs).  A
  * copy that dlopen'ed but failed the bind stays mapped (it is never used, and its
  * constructors already ran; this is the previous behaviour). */
-static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
-                              struct pvg_qmu_vt *nvt, long *lmid_out)
+/* src_fd >= 0: load the exact image an earlier load kept (a rollback: the predecessor's bytes, whatever new_path holds
+ * now); else one read of new_path.  *img_fd: the private image's descriptor (the caller's), the identity a later
+ * rollback to this instance loads from. */
+/* Item 3: the path a load admits is absolute and names the file its image is read from: a relative spelling is
+ * resolved against the working directory here, once, before the read; the image, the record's QMU_INSTANCE and every
+ * later rollback use that one string.  0, or -errno (no working directory, too long). */
+static int pvg_admit_path(const char *in, char *out, size_t outsz)
+{
+    char cwd[PATH_MAX];
+
+    if (!in || !in[0]) {
+        return -EINVAL;
+    }
+    if (in[0] == '/') {
+        return (size_t)g_snprintf(out, outsz, "%s", in) < outsz ? 0 : -ENAMETOOLONG;
+    }
+    if (!getcwd(cwd, sizeof(cwd))) {
+        return -errno;
+    }
+    return (size_t)g_snprintf(out, outsz, "%s/%s", strcmp(cwd, "/") ? cwd : "", in) < outsz ? 0 : -ENAMETOOLONG;
+}
+
+static int pvg_reload_preload(PvgState *s, const char *new_path_in, int src_fd, void **ns_out,
+                              struct pvg_qmu_vt *nvt, long *lmid_out, int *img_fd, char *admitted, size_t admsz)
 {
     const char *miss = NULL;
+    const char *new_path = admitted;
     void *ns;
     long lmid = -1;
     char uniq_path[PATH_MAX];
-    int r;
+    int r, ifd = -1;
+    bool same;
 
-    r = pvg_stamp_unique_soname_copy(s, new_path, uniq_path, sizeof(uniq_path));
+    *img_fd = -1;
+    r = pvg_admit_path(new_path_in, admitted, admsz);
+    if (r) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "library path %.300s is not admissible: %s",
+                   new_path_in ? new_path_in : "(none)", strerror(-r));
+        if (admsz) {
+            admitted[0] = '\0';
+        }
+        return r;
+    }
+    r = pvg_stamp_unique_soname_copy(s, new_path, src_fd, uniq_path, sizeof(uniq_path), &ifd);
     if (r) {
         g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
                    "cannot copy %s for loading: %s", new_path, strerror(-r));
@@ -4184,9 +4410,22 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
     /* No RTLD_NODELETE: a copy that retires cleanly is unloaded after the next
      * reload (qmu_retired_ns); one without the retire entry is never dlclosed. */
     ns = dlopen(uniq_path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    /* the object mapped is the private image written from the one read of new_path (uvg-elf.c) */
+    same = ns && uvg_elf_handle_is_file(ns, ifd);   /* the handle's own mapping (item 4), not a path */
     /* The mapping survives unlink on Linux; drop the on-disk copy so reloads do
      * not accumulate files. */
     unlink(uniq_path);
+    if (ns && same) {
+        *img_fd = ifd;            /* kept: the identity of this instance's bytes */
+    } else {
+        close(ifd);
+    }
+    if (ns && !same) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "the private image of %s was replaced before "
+                   "it was loaded", new_path);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s\n", s->last_reload_error);
+        return -EIO;   /* the copy stays mapped, never used (as for a failed bind) */
+    }
     if (!ns) {
         const char *why = dlerror();
 
@@ -4204,6 +4443,8 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
                    new_path, miss ? miss : "(unknown)");
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s missing %s (not a libmlapi?)\n",
                 new_path, miss ? miss : "(unknown)");
+        close(*img_fd);
+        *img_fd = -1;
         return -ENOSYS;
     }
     /* D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): the binder takes qmu_display_set_mode_list as
@@ -4217,6 +4458,8 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
                    "no qmu_display_set_mode_list, which display-ppi=%u needs, in %s", s->display_ppi, new_path);
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_display_set_mode_list, which display-ppi=%u needs, in %s\n",
                 s->display_ppi, new_path);
+        close(*img_fd);
+        *img_fd = -1;
         return -ENOSYS;
     }
     *ns_out = ns;
@@ -4224,14 +4467,109 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
     return 0;
 }
 
-/* Switch the active vtable to a preloaded instance (pvg_reload_preload) and
- * re-create the Session on it (re-adopting the parked PvgState).  Caller holds
- * backing_lock and has torn the previous Session down; on failure the device is
+/* Item 6 (ruling 20261203T131554Z): does this Session state continue the display client's list?  The QMetal-private
+ * QMXT extension after the DSGP bytes (QMetal UD2-W7K 07e0c7e8a src/unified/qmu_suspend_state.h kExt*, ported from
+ * qmu_suspend_state.cpp ext_find :349 and crc32_ieee :318): a footer { u32 'QMXT', u32 version 1, u32 records_bytes,
+ * u32 crc32(records) } at the very end, preceded by records { u32 tag, u32 length, payload, zero pad to 8 }, and a DSGP
+ * header (8 bytes) before them.  True exactly when the extension is well framed and holds one kExtDisplayAttach (7)
+ * record: the suspender handed the client's list over.  A legacy state (QMetal ec9e59932: no extension, or no tag 7)
+ * does not; a damaged extension or a duplicated tag 7 does not either (the resume refuses it, QMetal 07e0c7e8a
+ * qmu_session.cpp :24840). */
+static uint32_t pvg_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+#define PVG_QMXT_MAGIC        0x54584d51u
+#define PVG_QMXT_FOOTER_BYTES 16u
+#define PVG_QMXT_DISPLAY_ATTACH 7u
+static bool pvg_state_carries_display_list(const void *blob, size_t len)
+{
+    const uint8_t *b = blob, *f, *p;
+    uint32_t bytes, tag7 = 0;
+    size_t at = 0;
+
+    if (!b || len < PVG_QMXT_FOOTER_BYTES + 8) {
+        return false;
+    }
+    f = b + len - PVG_QMXT_FOOTER_BYTES;
+    if (pvg_le32(f) != PVG_QMXT_MAGIC || pvg_le32(f + 4) != 1) {
+        return false;
+    }
+    bytes = pvg_le32(f + 8);
+    if (bytes > len - PVG_QMXT_FOOTER_BYTES - 8 || (bytes & 7u) || uvg_crc32(f - bytes, bytes) != pvg_le32(f + 12)) {
+        return false;
+    }
+    p = f - bytes;
+    while (at < bytes) {
+        uint32_t n;
+
+        if (bytes - at < 8) {
+            return false;
+        }
+        n = pvg_le32(p + at + 4);
+        if (n > bytes - at - 8) {
+            return false;
+        }
+        tag7 += pvg_le32(p + at) == PVG_QMXT_DISPLAY_ATTACH;
+        at += ((size_t)8 + n + 7) & ~(size_t)7;
+    }
+    return tag7 == 1;
+}
+
+/* A libmlapi whose resume restores the display client's list (QMetal UD2-W7K: kExtDisplayAttach format 2) exports
+ * qmu_display_attach.  The export alone proves nothing about the state being resumed (a legacy suspender's state has
+ * no list): the list is continued exactly when this instance can consume it AND the state carries it. */
+static bool pvg_instance_restores_display_list(const struct pvg_qmu_vt *vt)
+{
+    return vt && vt->handle && dlsym(vt->handle, "qmu_display_attach") != NULL;
+}
+
+static bool pvg_resume_continues_display_list(const struct pvg_qmu_vt *vt, const void *blob, size_t len)
+{
+    return blob && pvg_instance_restores_display_list(vt) && pvg_state_carries_display_list(blob, len);
+}
+
+/* The Session a creation makes, then the display client's list: a Session that will resume a state continuing the
+ * client's list gets no list before the resume (neither the configured display-ppi list, a construction default that
+ * QMetal 07e0c7e8a would take for newer client input, nor the single accepted mode); every other Session gets the
+ * configured list at construction and the accepted ui_info mode before any resume (setNub: -> setModeList:, as
+ * before).  0, or -errno: the Session could not be created, or the accepted mode could not be installed (the
+ * accepted state is cleared and the creation is refused, never continued into a resume). */
+static int pvg_create_session_for(PvgState *s, const void *blob, size_t len, const char *who)
+{
+    bool continues = pvg_resume_continues_display_list(pvg_qvt, blob, len);
+    int r;
+
+    s->create_restores_list = continues;
+    r = pvg_create_session(s);
+    s->create_restores_list = false;
+    if (r) {
+        return r;
+    }
+    if (continues) {
+        pvg_log(s, "[uniq-vgpu-ml][reload] %s: the resumed state continues the display client's list (QMXT tag 7): "
+                "no list installed before the resume\n", who);
+        return 0;
+    }
+    return pvg_reinstall_ui_info_mode_list(s, who);
+}
+
+/* Switch the active vtable to a preloaded instance (pvg_reload_preload) and re-create the Session on it (re-adopting
+ * the parked PvgState).  Caller holds backing_lock and has torn the previous Session down.  blob: the state the new
+ * Session will resume (NULL: a fresh Session).  On failure the caller rolls back (a stateful reload) or the device is
  * down. */
 static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *ns,
-                                       const struct pvg_qmu_vt *nvt, long lmid)
+                                       const struct pvg_qmu_vt *nvt, long lmid, int img_fd, const void *blob,
+                                       size_t blob_len)
 {
     int r;
+
+    /* the new instance's image identity; the previous one is kept until the next switch (a rollback loads it) */
+    if (s->qmu_prev_image_fd >= 0) {
+        close(s->qmu_prev_image_fd);
+    }
+    s->qmu_prev_image_fd = s->qmu_image_fd;
+    s->qmu_image_fd = img_fd;
 
     /* Switch the active vtable: every qmu_* call now targets the NEW instance. */
     s->qvt_storage = *nvt;
@@ -4263,31 +4601,30 @@ static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *
      * is captured in s->backend_banner for the health/identity report. */
     qmu_log_set_callback(pvg_qmu_log_callback, s);
 
-    /* Re-resolve the private peers + re-create the Session on the new instance,
-     * re-adopting the parked PvgState (same config built from s). */
-    r = pvg_create_session(s);
+    /* Re-resolve the private peers + re-create the Session on the new instance, re-adopting the parked PvgState (same
+     * config built from s), with the display client's list as pvg_create_session_for decides (item 6: a failed
+     * re-install of the accepted mode is returned, never dropped before a resume). */
+    r = pvg_create_session_for(s, blob, blob_len, new_path);
     if (r) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] re-create Session on %s failed: %s\n",
                 new_path, strerror(-r));
-        return r;   /* device dead; caller rolls back */
+        return r;
     }
-    /* The display client's accepted mode list goes to the new Session before
-     * any resume (setNub: -> setModeList:).  A failure is logged; the Session
-     * then keeps its configured list, as before this step. */
-    (void)pvg_reinstall_ui_info_mode_list(s, new_path);
     return 0;
 }
 
 /* Preload + adopt in one step: the rollback path, whose library served the guest
  * a moment ago.  On failure the device is down. */
-static int pvg_reload_load_and_create(PvgState *s, const char *new_path)
+static int pvg_reload_load_and_create(PvgState *s, const char *new_path, int src_fd, const void *blob,
+                                      size_t blob_len)
 {
     struct pvg_qmu_vt nvt;
     void *ns = NULL;
     long lmid = -1;
-    int r = pvg_reload_preload(s, new_path, &ns, &nvt, &lmid);
+    char adm[PATH_MAX];
+    int img = -1, r = pvg_reload_preload(s, new_path, src_fd, &ns, &nvt, &lmid, &img, adm, sizeof(adm));
 
-    return r ? r : pvg_reload_adopt_and_create(s, new_path, ns, &nvt, lmid);
+    return r ? r : pvg_reload_adopt_and_create(s, adm, ns, &nvt, lmid, img, blob, blob_len);
 }
 
 /* Plan Q4-Q6 / H1 (apple-virgl analysis/20261118-QMETAL-PLAN-SUSPEND-RESUME-RELOAD.md
@@ -4344,25 +4681,30 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
 {
     void *blob = NULL;
     size_t blob_len = 0;
-    char *old_path = NULL;
+    char *old_path = NULL, *new_qmu_path = NULL;
+    char pre_path[PATH_MAX];
     struct pvg_qmu_vt pre_vt;
     void *pre_ns = NULL;
     long pre_lmid = -1;
+    int pre_img = -1;
+    bool stateful, ui_accepted0;
     int r;
 
     if (!s || !new_path || !*new_path) {
         return -EINVAL;
     }
     pthread_mutex_lock(&s->backing_lock);
+    ui_accepted0 = s->ui_info_accepted;
 
     /* D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK: load and bind the successor FIRST, before the
      * suspend (after finishSuspend the old Session cannot simply continue) and before
      * the teardown.  A successor that cannot be loaded (missing, not a libmlapi, or a
      * dlopen failure such as an undefined symbol) is refused here: nothing has been
      * suspended or destroyed, the current Session keeps serving the guest, and the
-     * reason is kept for the backend report and the host's reply. */
+     * reason is kept for the backend report and the host's reply.  Item 3: the path it
+     * admits (pre_path) is absolute, the one its image was read from. */
     s->last_reload_error[0] = '\0';
-    r = pvg_reload_preload(s, new_path, &pre_ns, &pre_vt, &pre_lmid);
+    r = pvg_reload_preload(s, new_path, -1, &pre_ns, &pre_vt, &pre_lmid, &pre_img, pre_path, sizeof(pre_path));
     if (r) {
         if (s->qmu_dev) {
             pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK: reload of %s refused before any teardown (%s): "
@@ -4375,11 +4717,55 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
         pthread_mutex_unlock(&s->backing_lock);
         return r;
     }
+    stateful = s->qmu_dev && !reset && pvg_vt_can_suspend(pvg_qvt);
+
+    /* Item 4/8: what a stateful reload needs past willSuspend is acquired before it, so a failure there is a refusal
+     * that changes nothing: the rollback image of the running instance, the predecessor's path (resolved when an older
+     * realize stored a bare SONAME, D-QDEV-RELOAD-ROLLBACK-EIO) and the successor's admitted path. */
+    if (stateful && s->qmu_image_fd < 0) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "no rollback image of the running libmlapi %s "
+                   "is pinned: the reload is refused before willSuspend", s->qmu_path ? s->qmu_path : "?");
+        r = -ENOENT;
+        goto refuse;
+    }
+    if (s->qmu_path && s->qmu_path[0] != '/') {
+        void *h = dlopen(s->qmu_path, RTLD_NOW | RTLD_NOLOAD);
+
+        old_path = pvg_handle_path(h, "qmu_destroy");
+        if (h) dlclose(h);
+        if (old_path) {
+            pvg_log(s, "[uniq-vgpu-ml][reload] previous library %s resolved to %s\n", s->qmu_path, old_path);
+        } else {
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] previous library %s is not a resolvable file path: "
+                    "a rollback cannot re-create it\n", s->qmu_path);
+        }
+        if (stateful && !old_path) {
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "the running libmlapi %s has no resolvable "
+                       "file path for a rollback: the reload is refused before willSuspend", s->qmu_path);
+            r = -ENOENT;
+            goto refuse;
+        }
+    } else if (s->qmu_path) {
+        old_path = strdup(s->qmu_path);
+        if (!old_path) {
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "no memory for the predecessor's path: the "
+                       "reload is refused before willSuspend");
+            r = -ENOMEM;
+            goto refuse;
+        }
+    }
+    new_qmu_path = strdup(pre_path);
+    if (!new_qmu_path) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "no memory for the successor's path: the reload "
+                   "is refused before willSuspend");
+        r = -ENOMEM;
+        goto refuse;
+    }
 
     /* Transparent reload (no --reset): suspend the live Session first, while the
      * vtable is still A and before the reversible stop (whose producer quiesce
      * closes root admission for good, so a drain could not finish after it). */
-    if (s->qmu_dev && !reset && pvg_vt_can_suspend(pvg_qvt)) {
+    if (stateful) {
         void *owned = NULL;
         int q = pvg_qvt->session_will_suspend(s->qmu_dev);
         if (q != 0) {
@@ -4392,20 +4778,26 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
              * restart to change the library. */
             pvg_log(s, "[uniq-vgpu-ml][reload] suspend refused (%d) by the loaded library: reload of %s "
                     "refused, the current Session continues unchanged (cold restart to change it)\n", q, new_path);
-            pthread_mutex_unlock(&s->backing_lock);
-            return -EBUSY;
+            r = -EBUSY;
+            goto refuse;
         }
         q = pvg_qvt->session_finish_suspend(s->qmu_dev, &owned, &blob_len);
         if (q == 0 && owned) {
-            blob = g_memdup2(owned, blob_len);        /* plugin-owned copy */
+            /* item 8: past willSuspend a failed copy is a qualified loss (as a failed finishSuspend), never a fatal
+             * allocator */
+            blob = blob_len <= UINT32_MAX ? malloc(PVG_TEST_ALLOC("nested_blob_alloc", blob_len ? blob_len : 1)) : NULL;
+            if (blob) {
+                memcpy(blob, owned, blob_len);       /* plugin-owned copy */
+            }
             pvg_qvt->suspend_state_free(owned);       /* released by the instance that made it */
         }
         if (q != 0 || !blob) {
-            /* finishSuspend failed after willSuspend accepted (e.g. a drain timeout):
-             * the readers are already quiesced, so the old Session cannot simply
-             * continue: fall back to the legacy re-create. */
-            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] suspend refused (%d): reload: guest GPU state lost\n", q);
-            g_free(blob);
+            /* finishSuspend failed after willSuspend accepted (e.g. a drain timeout), or its state could not be
+             * copied: the readers are already quiesced, so the old Session cannot simply continue: fall back to the
+             * legacy re-create. */
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] suspend refused (%d)%s: reload: guest GPU state lost\n", q,
+                    q == 0 ? " (no memory for the state copy)" : "");
+            free(blob);
             blob = NULL;
         } else {
             pvg_log(s, "[uniq-vgpu-ml][reload] suspend state captured: %zu bytes\n", blob_len);
@@ -4414,23 +4806,6 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
         pvg_log(s, "[uniq-vgpu-ml][reload] current libmlapi has no suspend API: legacy reload "
                 "(guest GPU state lost)\n");
     }
-    old_path = s->qmu_path ? g_strdup(s->qmu_path) : NULL;
-    if (old_path && old_path[0] != '/') {
-        /* D-QDEV-RELOAD-ROLLBACK-EIO guard: a non-absolute record (an older realize
-         * stored the bare SONAME) is resolved from the loaded instance before the
-         * Session is torn down, so a rollback can re-create it. */
-        void *h = dlopen(old_path, RTLD_NOW | RTLD_NOLOAD);
-        char *abs = pvg_handle_path(h, "qmu_destroy");
-        if (h) dlclose(h);
-        if (abs) {
-            pvg_log(s, "[uniq-vgpu-ml][reload] previous library %s resolved to %s\n", old_path, abs);
-            g_free(old_path);
-            old_path = abs;
-        } else {
-            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] previous library %s is not a resolvable file path: "
-                    "a rollback cannot re-create it\n", old_path);
-        }
-    }
 
     /* On a re-entry after a FAILED reload the Session is already NULL (dead
      * device): skip the stop + teardown and go straight to loading a (rollback)
@@ -4438,9 +4813,14 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     if (s->qmu_dev) {
         r = pvg_stop_phase_reversible(s);
         if (r) {
+            pvg_nested_terminal(s);
             pthread_mutex_unlock(&s->backing_lock);
-            g_free(blob);
-            g_free(old_path);
+            free(blob);
+            free(old_path);
+            free(new_qmu_path);
+            if (pre_img >= 0) {
+                close(pre_img);
+            }
             return r;
         }
         /* crash-safe full in-process teardown: qmu_destroy joins the four QMetal
@@ -4450,46 +4830,71 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     }
     g_assert(!s->qmu_dev);
 
-    r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid);
+    r = pvg_reload_adopt_and_create(s, pre_path, pre_ns, &pre_vt, pre_lmid, pre_img, blob, blob_len);
     if (!r && blob) {
-        r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
-        if (r && old_path) {
-            /* Rollback (plan section 3 step 5): B refused the state; re-create A and
-             * resume it from the SAME blob.  The reload itself still fails. */
-            int rb;
-            pvg_log(s, "[uniq-vgpu-ml][reload] rolling back to %s with the same suspend state\n", old_path);
-            if (s->qmu_dev && (s->present_started || s->render_started)) {
-                (void)pvg_stop_phase_reversible(s);   /* B's workers, if didResume failed */
+        r = pvg_resume_from_blob(s, blob, blob_len, pre_path);   /* starts the workers itself */
+    }
+    if (r && blob && old_path) {
+        /* Rollback (plan section 3 step 5): B refused the state, or its creation (Session, accepted mode) failed;
+         * re-create A and resume it from the SAME blob.  The reload itself still fails.  B goes only after an OK
+         * producer barrier (QMetal ec9e59932: a non-OK status never authorizes qmu_destroy); a B whose producers
+         * did not reach it is kept, and A is not loaded over it. */
+        int rb;
+
+        pvg_log(s, "[uniq-vgpu-ml][reload] rolling back to %s with the same suspend state\n", old_path);
+        if (s->qmu_dev) {
+            rb = pvg_stop_phase_reversible(s);   /* B's producers, then B's workers, if any */
+            if (rb) {
+                pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback impossible: the refused Session's producers did not "
+                        "reach their barrier (%d); it is kept, the device is down: guest GPU state lost\n", rb);
+                pvg_nested_terminal(s);
+                pthread_mutex_unlock(&s->backing_lock);
+                free(blob);
+                free(old_path);
+                free(new_qmu_path);
+                return r;
             }
             pvg_reload_teardown(s);
-            rb = pvg_reload_load_and_create(s, old_path);
-            if (!rb) rb = pvg_resume_from_blob(s, blob, blob_len, old_path);
-            if (!rb) {
-                g_free(s->qmu_path);
-                s->qmu_path = g_strdup(old_path);
-                pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK OK: %s resumed, reload of %s refused\n",
-                        old_path, new_path);
-            } else {
-                pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
-            }
-            pthread_mutex_unlock(&s->backing_lock);
-            g_free(blob);
-            g_free(old_path);
-            return r;
         }
+        s->ui_info_accepted = ui_accepted0;  /* A's client state, as the guest saw it before this reload */
+        /* the predecessor's exact image (kept at its load), never a reread of old_path */
+        rb = s->qmu_prev_image_fd >= 0 ? pvg_reload_load_and_create(s, old_path, s->qmu_prev_image_fd, blob, blob_len)
+                                       : -ENOENT;
+        if (!rb) rb = pvg_resume_from_blob(s, blob, blob_len, old_path);
+        if (!rb) {
+            if (strcmp(s->qmu_path ? s->qmu_path : "", old_path)) {
+                char *keep = strdup(old_path);
+
+                if (keep) {
+                    g_free(s->qmu_path);
+                    s->qmu_path = keep;
+                }
+            }
+            pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK OK: %s resumed, reload of %s refused\n",
+                    old_path, pre_path);
+        } else {
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
+        }
+        pthread_mutex_unlock(&s->backing_lock);
+        free(blob);
+        free(old_path);
+        free(new_qmu_path);
+        return r;
     }
     if (r) {
         pthread_mutex_unlock(&s->backing_lock);
-        g_free(blob);
-        g_free(old_path);
+        free(blob);
+        free(old_path);
+        free(new_qmu_path);
         return r;   /* device dead; caller rolls back */
     }
     /* a hand-over started the workers before didResume (pvg_resume_from_blob) */
     r = blob ? 0 : pvg_restart_workers(s);
-    g_free(blob);
-    g_free(old_path);
+    free(blob);
+    free(old_path);
     if (r) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] restart workers failed: %s\n", strerror(-r));
+        free(new_qmu_path);
         pthread_mutex_unlock(&s->backing_lock);
         return r;
     }
@@ -4503,14 +4908,27 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     }
     s->reload_count++;
     g_free(s->qmu_path);
-    s->qmu_path = g_strdup(new_path);
+    s->qmu_path = new_qmu_path;          /* reserved before willSuspend (item 8) */
 
     pvg_log(s, "[uniq-vgpu-ml][reload] RELOAD #%" PRIu64 " OK -> %s lmid=%ld "
             "handshake_gen=%" PRIu64 " qmu_errors=%" PRIu64 " banner='%s'\n",
-            s->reload_count, new_path, s->qmu_lmid, s->handshake_generation,
+            s->reload_count, pre_path, s->qmu_lmid, s->handshake_generation,
             s->qmu_error_count, s->backend_banner);
     pthread_mutex_unlock(&s->backing_lock);
     return 0;
+
+refuse:
+    /* before willSuspend: nothing changed, the current Session keeps serving (the preloaded copy stays mapped, never
+     * used, as after a failed bind) */
+    pvg_log(s, "[uniq-vgpu-ml][reload] reload of %s refused before willSuspend: %s\n", new_path,
+            s->last_reload_error[0] ? s->last_reload_error : strerror(-r));
+    pthread_mutex_unlock(&s->backing_lock);
+    if (pre_img >= 0) {
+        close(pre_img);
+    }
+    free(old_path);
+    free(new_qmu_path);
+    return r;
 }
 
 /* The host runs reload() quiesced (qdev-host: quiesce -> reload -> resume, all on its
@@ -4546,7 +4964,7 @@ int pvg_backend_reload(PvgState *s, const char *new_path, int reset)
         pvg_memory_resume(s);
     }
     r = pvg_backend_reload_body(s, new_path, reset);
-    if (was_quiesced) {
+    if (was_quiesced && !s->producers_stuck) {
         pvg_memory_quiesce(s);
     }
     return r;
@@ -4589,6 +5007,7 @@ static int pvg_swap(void *priv, const char *arg)
 {
     PvgState *s = priv;
     if (!s) return -EINVAL;
+    if (s->producers_stuck) return -ENODEV;
     const char *a = arg ? arg : "";
     const pvg_backing_v1 *b = NULL;
     void *newh = NULL;
@@ -4639,9 +5058,8 @@ static int pvg_swap(void *priv, const char *arg)
     return 0;
 }
 
-/* qdp v3 abi_tag op: the FROZEN envelope/transport version (NOT the backend
- * command/capability set). An updater compares this across a bundle swap. */
-static const char *pvg_abi_tag(void *priv) { (void)priv; return PVG_ENVELOPE_VERSION; }
+/* The FROZEN envelope/transport version (NOT the backend command/capability set) is the core's
+ * uvg_core_ops.envelope; the shim answers qdp v3 abi_tag with it (UD-1 H-A). */
 
 /* qdp v4 reload op: full in-process REAL-renderer (libmlapi/QMetal) reload.
  * The host has already quiesced the device (memory write-lock + IRQ hold); it
@@ -4651,6 +5069,7 @@ static int pvg_reload_op(void *priv, const char *path, uint32_t flags)
 {
     PvgState *s = priv;
     if (!s) return -EINVAL;
+    if (s->producers_stuck) return -ENODEV;
     return pvg_backend_reload(s, path, (flags & QDP_RELOAD_RESET) ? 1 : 0);
 }
 
@@ -4665,37 +5084,1520 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d path=%s banner='%s' last_reload_error='%s'",
+               " state_handover=%d handover_flush=%d device=%s path=%s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
-               (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
-               (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
+               (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
+               (!s->producers_stuck && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error);
+               s->producers_stuck ? "down" : "up", s->qmu_path ? s->qmu_path : "?", s->backend_banner,
+               s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }
 
-static const qdp_device_ops ops = {
-    .abi_version = QDP_ABI_VERSION,
-    .name = "uniq-vgpu",
-    .version = "0.3-reload",
-    .setup = pvg_setup,
+/* =========================================================== UD-1 H-A: the reloadable core
+ * This file is uniq-vgpu-core.so: the shim (uvg-shim.c, frozen) loads it and can replace it under a live guest
+ * (apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-SHIM.md section 2).  A core reload is the libmlapi reload's
+ * hand-over one level up: the old core suspends its Session (willSuspend + finishSuspend, DSGP v2 + QMXT blob), stops
+ * and joins every thread of its own, destroys the Session and serializes the device state it holds outside QMetal
+ * (scanout memfd, VRAM, IRQ line, PCI identity, cursor, display client, counters) into a UVGH record; the new core
+ * builds the device from that record on a fresh libmlapi copy and resumes the Session from the blob (willResume +
+ * didResume), quiesced.  Every record tag below is in the record; the must-understand ones (MU) cannot be skipped by
+ * a successor. */
+enum {
+    UVGT_IDENT = 1,         /* MU: build id, envelope, export flags */
+    UVGT_CONFIG = 2,        /* MU: the device configuration fixed in config space / the Session config */
+    UVGT_QMU_STATE = 3,     /* MU: the QMetal suspend blob (absent: --reset, or the suspend failed) */
+    UVGT_QMU_INSTANCE = 4,  /* MU: the libmlapi file the Session ran on */
+    UVGT_SCANOUT = 5,       /* MU: the scanout memfd (fd index), slots, front, held, geometry, DISP-D1 dmabuf */
+    UVGT_IRQ = 6,           /* MU: gate, latched raise, the client's trigger index, the INTx level state */
+    UVGT_PCI_ID = 7,        /* MU: firmware identity armed */
+    UVGT_CURSOR = 8,        /* MU: the cursor image and position */
+    UVGT_DISPLAY = 9,       /* MU: the display client (fb geometry, render-start mode, accepted UI request) */
+    UVGT_COUNTERS = 10,     /* monotonic counters */
+    UVGT_STRINGS = 11,      /* banner, backing identity, last reload error */
+    UVGT_VRAM = 12,         /* MU: the internal VRAM mapping (map index) */
+    UVGT_TEST_EXTRA = 0x7e, /* TEST ONLY (UVG_CORE_TEST_EXTRA_TAG): an optional tag older cores do not know */
+};
+#define UVG_MU UVG_TAG_MUST_UNDERSTAND
+#define UVGH_EXPORT_FLAG_RESET 1u
+#define UVGH_EXPORT_FLAG_LOST  ((uint64_t)UVG_EXPORT_LOST)   /* the exporter lost the Session state (uvg-core.h) */
+
+#ifndef UVG_CORE_BUILD
+#define UVG_CORE_BUILD "dev"
+#endif
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+#define PVG_CORE_BUILD_ID "uniq-vgpu-core 0.4 " UVG_CORE_BUILD " test-extra-tag"
+#else
+#define PVG_CORE_BUILD_ID "uniq-vgpu-core 0.4 " UVG_CORE_BUILD
+#endif
+
+static const uint32_t pvg_core_tags[] = {
+    UVGT_IDENT | UVG_MU, UVGT_CONFIG | UVG_MU, UVGT_QMU_STATE | UVG_MU, UVGT_QMU_INSTANCE | UVG_MU,
+    UVGT_SCANOUT | UVG_MU, UVGT_IRQ | UVG_MU, UVGT_PCI_ID | UVG_MU, UVGT_CURSOR | UVG_MU, UVGT_DISPLAY | UVG_MU,
+    UVGT_COUNTERS, UVGT_STRINGS, UVGT_VRAM | UVG_MU,
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+    UVGT_TEST_EXTRA,
+#endif
+};
+
+static bool pvg_core_knows(uint32_t tag)
+{
+    uint32_t id = UVG_TAG_ID(tag);
+
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+    if (id == UVGT_TEST_EXTRA) {
+        return true;
+    }
+#endif
+    return id >= UVGT_IDENT && id <= UVGT_VRAM;
+}
+
+
+/* the cookie that marks a record this core copy allocated (free_record) */
+static int pvg_record_cookie;
+
+/* The successor's libmlapi, loaded by probe() before anything of the running core changes (D-QDEV-RELOAD-DLOPEN-
+ * NO-ROLLBACK one level up), adopted by create(). */
+static struct {
+    bool ready;
+    void *ns;
+    struct pvg_qmu_vt vt;
+    long lmid;
+    int img_fd;                       /* the probed copy's image identity */
+    char path[PATH_MAX];
+} pvg_probed = { .img_fd = -1 };
+
+/* a core copy that leaked something its unload would break (pvg_core_retire) */
+static bool pvg_module_residue;
+
+/* "key=VALUE" in a ' '/','-separated line */
+static bool pvg_kv(const char *line, const char *key, char *out, size_t outsz)
+{
+    size_t kl = strlen(key);
+
+    for (const char *p = line; p && *p;) {
+        size_t n = strcspn(p, " ,");
+
+        if (n > kl && !strncmp(p, key, kl) && p[kl] == '=') {
+            g_snprintf(out, outsz, "%.*s", (int)(n - kl - 1), p + kl + 1);
+            return out[0] != '\0';
+        }
+        p += n;
+        p += strspn(p, " ,");
+    }
+    return false;
+}
+
+/* The device loop is a process-lifetime thread of a boot-only device; a core that hands its device over joins it. */
+static void pvg_loop_stop(PvgState *s)
+{
+    if (!s->loop_started) {
+        return;
+    }
+    pthread_mutex_lock(&s->loop_lock);
+    s->loop_stop = true;
+    pthread_cond_broadcast(&s->loop_cond);
+    pthread_mutex_unlock(&s->loop_lock);
+    pthread_join(s->loop_thread, NULL);    /* runs the queued jobs first */
+    s->loop_started = false;
+}
+
+static void pvg_probed_release(void)
+{
+    int rr;
+
+    if (!pvg_probed.ready) {
+        return;
+    }
+    pvg_probed.ready = false;
+    if (pvg_probed.img_fd >= 0) {
+        close(pvg_probed.img_fd);
+        pvg_probed.img_fd = -1;
+    }
+    rr = pvg_probed.vt.library_retire ? (int)pvg_probed.vt.library_retire() : -1;
+    if (rr != 0 || dlclose(pvg_probed.ns) != 0) {
+        fprintf(stderr, "[uniq-vgpu-ml][core] the probed libmlapi copy of %s stays mapped (retire %d)\n",
+                pvg_probed.path, rr);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ describe / probe */
+static size_t pvg_core_describe(void *priv, uint32_t *tags, size_t max, char *hint, size_t hintlen)
+{
+    PvgState *s = priv;
+    size_t n = G_N_ELEMENTS(pvg_core_tags);
+
+    for (size_t i = 0; i < n && i < max; i++) {
+        tags[i] = pvg_core_tags[i];
+    }
+    g_snprintf(hint, hintlen, "qmu=%s", s && s->qmu_path ? s->qmu_path : "");
+    return n;
+}
+
+static int pvg_core_probe(const uvg_shim_services *svc, const char *opts, const char *hint, const uint32_t *tags,
+                          size_t ntags, char *why, size_t whylen)
+{
+    char lib[PATH_MAX] = "";
+    bool handover = false;
+    PvgState *t;
+    int r;
+
+    for (size_t i = 0; i < ntags; i++) {
+        if ((tags[i] & UVG_TAG_MUST_UNDERSTAND) && !pvg_core_knows(tags[i])) {
+            g_snprintf(why, whylen, "must-understand record tag 0x%x is not adoptable by %s", tags[i],
+                       PVG_CORE_BUILD_ID);
+            return -EPROTO;
+        }
+        handover |= UVG_TAG_ID(tags[i]) == UVGT_QMU_STATE;
+    }
+    if (!pvg_kv(opts, "qmu", lib, sizeof(lib)) && !pvg_kv(hint, "qmu", lib, sizeof(lib))) {
+        g_snprintf(why, whylen, "no libmlapi to load (core:PATH,qmu=LIB, or the running core's qmu= hint)");
+        return -EINVAL;
+    }
+    pvg_probed_release();
+    t = pvg_state_new(svc, "probe_state_alloc", why, whylen);
+    if (!t) {
+        return -EINVAL;
+    }
+    pvg_atomic_set(&t->host_open, 1);      /* its log lines go to the host log */
+    r = pvg_reload_preload(t, lib, -1, &pvg_probed.ns, &pvg_probed.vt, &pvg_probed.lmid, &pvg_probed.img_fd,
+                           pvg_probed.path, sizeof(pvg_probed.path));
+    if (r) {
+        g_snprintf(why, whylen, "%s", t->last_reload_error);
+    } else {
+        pvg_probed.ready = true;
+        if (handover && !(pvg_vt_can_suspend(&pvg_probed.vt) && pvg_vt_can_resume(&pvg_probed.vt))) {
+            g_snprintf(why, whylen, "%s has no suspend/resume API: it cannot adopt the running Session's state", lib);
+            pvg_probed_release();
+            r = -ENOSYS;
+        }
+    }
+    g_free(t->spirv_cache_dir);
+    g_free(t);
+    return r;
+}
+
+/* The UVGH v1 record of this device (the v1 schema pvg_record_schema[] qualifies on the reading side).  blob: the
+ * Session's suspend state, or NULL (reset / lost).  test_fail: the -extra test build's writer fault.  0 and the
+ * container in *bytes, or -errno (nothing allocated). */
+static int pvg_core_write_record(PvgState *s, uint64_t export_flags, const void *blob, size_t blob_len, int gate,
+                                 bool pending, const PvgIrqLine *irq_line, uint64_t qmu_image_index, bool test_fail,
+                                 uint8_t **bytes, size_t *len)
+{
+    uvg_wbuf wb, *w = &wb;
+    PvgIrqLine line = *irq_line;
+    int r;
+
+    uvg_w_init(w);
+    uvg_w_begin(w, UVGT_IDENT | UVG_MU);
+    uvg_p_str(w, PVG_CORE_BUILD_ID);
+    uvg_p_str(w, PVG_ENVELOPE_VERSION);
+    uvg_p_u64(w, export_flags);
+    uvg_w_end(w);
+    uvg_w_begin(w, UVGT_CONFIG | UVG_MU);
+    uvg_p_u64(w, s->vram_size_mb);
+    uvg_p_u64(w, s->display_width);
+    uvg_p_u64(w, s->display_height);
+    uvg_p_u64(w, s->pci_vendor_id);
+    uvg_p_u64(w, s->pci_device_id);
+    uvg_p_u64(w, s->fw_vendor_id);
+    uvg_p_u64(w, s->fw_device_id);
+    uvg_p_u64(w, s->fw_identity);
+    uvg_p_u64(w, s->guest_page_shift);
+    uvg_p_u64(w, (uint64_t)s->irq_mode);
+    if (!PVG_TEST_FAULT("short_config")) {
+        uvg_p_u64(w, s->display_ppi);
+    }
+    uvg_w_end(w);
+    if (blob) {
+        if (blob_len > UINT32_MAX - 8) {
+            uvg_w_free(w);
+            return -EOVERFLOW;                       /* never a narrowed tag length */
+        }
+        uvg_w_tag(w, UVGT_QMU_STATE | UVG_MU, blob, (uint32_t)blob_len);
+    }
+    uvg_w_begin(w, UVGT_QMU_INSTANCE | UVG_MU);
+    uvg_p_str(w, PVG_TEST_FAULT("rel_lib") ? "libmlapi.so" : s->qmu_path);
+    uvg_p_u64(w, qmu_image_index);                    /* fds[i]: the exact libmlapi image, UINT64_MAX: unknown */
+    uvg_w_end(w);
+    bool wide_stride = PVG_TEST_FAULT("wide_stride"), wide_offset = PVG_TEST_FAULT("wide_offset");
+
+    if (wide_offset && ftruncate(s->scan.fd, (off_t)((uint64_t)s->scan.nslots << 31)) != 0) {
+        wide_offset = false;
+    }
+    uvg_w_begin(w, UVGT_SCANOUT | UVG_MU);
+    uvg_p_u64(w, 0);                                         /* fds[0]: the memfd */
+    uvg_p_u64(w, s->scan.dmabuf_fd >= 0 ? 1 : UINT64_MAX);   /* fds[1]: the DISP-D1 udmabuf, if any */
+    uvg_p_u64(w, wide_offset ? (1ull << 31) : s->scan.slot_size);
+    uvg_p_u64(w, PVG_TEST_FAULT("single_scanout_slot") ? 1 :
+                 PVG_TEST_FAULT("undersized_scanout_ring") ? PVG_SCANOUT_SLOTS - 1 : s->scan.nslots);
+    uvg_p_u64(w, wide_stride ? 1024 : s->scan.width);
+    uvg_p_u64(w, wide_stride ? 8 : s->scan.height);
+    uvg_p_u64(w, wide_stride ? (1ull << 61) : s->scan.stride);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_front") ? (uint64_t)s->scan.nslots : (uint64_t)(int64_t)s->scan.front);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_held") ? (uint64_t)s->scan.nslots : (uint64_t)(int64_t)s->scan.held);
+    uvg_w_end(w);
+    uvg_w_begin(w, UVGT_IRQ | UVG_MU);
+    uvg_p_u64(w, (uint64_t)gate);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_bool") ? 2 : pending);
+    uvg_p_u64(w, PVG_TEST_FAULT("bad_irq_index") ? 99u : (uint64_t)(int64_t)line.index);
+    uvg_p_u64(w, line.intx.masked);
+    uvg_p_u64(w, line.intx.asserted);
+    uvg_p_u64(w, line.intx.raise_seq);
+    uvg_p_u64(w, line.intx.signalled_seq);
+    uvg_p_u64(w, line.intx.ack_seq[PVG_INTX_ACK_GPU]);
+    uvg_p_u64(w, line.intx.ack_seq[PVG_INTX_ACK_MAPPER]);
+    uvg_p_u64(w, line.intx.acked[PVG_INTX_ACK_GPU]);
+    uvg_p_u64(w, line.intx.acked[PVG_INTX_ACK_MAPPER]);
+    uvg_w_end(w);
+    uvg_w_begin(w, UVGT_PCI_ID | UVG_MU);
+    uvg_p_u64(w, s->fw_identity_armed);
+    uvg_w_end(w);
+    pthread_mutex_lock(&s->cursor.lock);
+    uvg_w_begin(w, UVGT_CURSOR | UVG_MU);
+    uvg_p_u64(w, s->cursor.defined);
+    uvg_p_u64(w, s->cursor.visible);
+    uvg_p_u64(w, PVG_TEST_FAULT("wide_cursor") ? (1ull << 40) : (uint64_t)(int64_t)s->cursor.x);
+    uvg_p_u64(w, (uint64_t)(int64_t)s->cursor.y);
+    uvg_p_u64(w, s->cursor.hot_x);
+    uvg_p_u64(w, s->cursor.hot_y);
+    {
+        static const uint8_t px2x2[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        bool with_cursor = PVG_TEST_FAULT("with_cursor");
+
+        uvg_p_u64(w, with_cursor ? 2 : s->cursor.width);
+        uvg_p_u64(w, with_cursor ? 2 : s->cursor.height);
+        if (with_cursor) {
+            uvg_p_bytes(w, px2x2, sizeof(px2x2));
+        } else {
+            uvg_p_bytes(w, s->cursor.data, s->cursor.data ? s->cursor.width * s->cursor.height * 4u : 0);
+        }
+    }
+    uvg_p_u64(w, s->cursor_display_id);
+    uvg_p_u64(w, (uint64_t)pvg_atomic_read(&s->cursor_show));
+    uvg_w_end(w);
+    if (PVG_TEST_FAULT("dup_tag")) {
+        uvg_w_begin(w, UVGT_CURSOR | UVG_MU);
+        uvg_p_u64(w, 0);
+        uvg_w_end(w);
+    }
+    pthread_mutex_unlock(&s->cursor.lock);
+    uvg_w_begin(w, UVGT_DISPLAY | UVG_MU);
+    uvg_p_u64(w, s->fb_width);
+    uvg_p_u64(w, s->fb_height);
+    uvg_p_u64(w, PVG_TEST_FAULT("wide_fb") ? (1ull << 32) + 7680 : s->fb_stride);
+    uvg_p_u64(w, s->rendering_frame_width);
+    uvg_p_u64(w, s->rendering_frame_height);
+    uvg_p_u64(w, s->fb_iosurface_pixel_format);
+    uvg_p_u64(w, s->fb_protection_requirements);
+    bool bad_ui = PVG_TEST_FAULT("bad_ui"), wide_ui = PVG_TEST_FAULT("wide_ui");
+
+    uvg_p_u64(w, bad_ui || wide_ui ? 1 : s->ui_info_accepted);
+    uvg_p_u64(w, bad_ui ? 0 : wide_ui ? (1ull << 32) + 1280 : s->ui_info_last.width);
+    uvg_p_u64(w, wide_ui ? 800 : s->ui_info_last.height);
+    uvg_p_u64(w, wide_ui ? 300 : s->ui_info_last.width_mm);
+    uvg_p_u64(w, wide_ui ? 190 : s->ui_info_last.height_mm);
+    uvg_p_u64(w, wide_ui ? 60000 : s->ui_info_last.refresh_mhz);
+    uvg_p_u64(w, wide_ui ? 0 : s->ui_info_last.flags);
+    uvg_w_end(w);
+    bool no_counters = PVG_TEST_FAULT("no_counters");
+
+    if (!no_counters) {
+    uvg_w_begin(w, UVGT_COUNTERS);
+    uvg_p_u64(w, s->reload_count);
+    uvg_p_u64(w, s->handshake_generation);
+    uvg_p_u64(w, s->qmu_error_count);
+    uvg_p_u64(w, s->qmu_gpu_restart_count);
+    uvg_p_u64(w, s->frame_count);
+    uvg_p_u64(w, s->present_count);
+    uvg_p_u64(w, s->irq_count);
+    uvg_p_u64(w, s->irq_dropped);
+    uvg_p_u64(w, s->scan.seq);
+    uvg_p_u64(w, s->cursor.serial);
+    uvg_p_u64(w, s->fw_identity_switches);
+    uvg_p_u64(w, line.intx.asserts);
+    uvg_p_u64(w, line.intx.reasserts);
+    uvg_p_u64(w, line.intx.suppressed);
+    uvg_p_u64(w, line.intx.held);
+    uvg_p_u64(w, s->core_generation);
+    uvg_w_end(w);
+    }
+    uvg_w_begin(w, UVGT_STRINGS);
+    uvg_p_str(w, s->backend_banner);
+    uvg_p_str(w, s->backing_tag);
+    uvg_p_str(w, s->backend_version);
+    uvg_p_str(w, s->last_reload_error);
+    uvg_w_end(w);
+    uvg_w_begin(w, UVGT_VRAM | UVG_MU);
+    uvg_p_u64(w, 0);                 /* maps[0] */
+    uvg_p_u64(w, s->vram_size);
+    uvg_w_end(w);
+#ifdef UVG_CORE_TEST_EXTRA_TAG
+    uvg_w_tag(w, UVGT_TEST_EXTRA, "test-extra", 10);
+#endif
+    r = uvg_w_finish(w, bytes, len);
+    if (!r && *len >= UVGH_FOOTER_LEN + 8 && PVG_TEST_FAULT("footer_flags")) {
+        (*bytes)[*len - UVGH_FOOTER_LEN + 6] = 1;                     /* footer flags: not covered by the CRC */
+    }
+    if (!r && *len >= UVGH_FOOTER_LEN + 8 && PVG_TEST_FAULT("entry_pad")) {
+        size_t body = *len - UVGH_FOOTER_LEN;
+        uint32_t crc;
+
+        (*bytes)[body - 1] = 0x5a;                                     /* the last entry's padding (test-extra: 6) */
+        crc = uvg_crc32(*bytes, body);
+        for (int i = 0; i < 4; i++) {
+            (*bytes)[*len - 4 + i] = (uint8_t)(crc >> (8 * i));
+        }
+    }
+    if (!r && test_fail) {
+        free(*bytes);
+        *bytes = NULL;
+        *len = 0;
+        r = -ENOMEM;
+    }
+    if (r) {
+        uvg_w_free(w);
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------------------------------------------ export
+ * uvg-core.h export_state: REFUSED (< 0, nothing changed) only before willSuspend accepted; past it the outcome is
+ * EXPORTED (0) or LOST (UVG_EXPORT_LOST): the record then carries no Session state and the LOST flag, so the successor
+ * starts the guest protocol fresh, and the shim reports the loss.  The core's own workers are joined on every path past
+ * the point of no return; a core whose Session callback producers did not quiesce is never unloaded (residue) and its
+ * state is never freed (pvg_core_retire). */
+static int pvg_core_export(void *priv, uint32_t flags, uvg_record *out, char *why, size_t whylen)
+{
+    PvgState *s = priv;
+    const bool reset = flags & UVG_EXPORT_RESET;
+    const bool fail_all = PVG_TEST_FAULT("record_write_all");
+    bool was_quiesced = s->mem.quiesced;
+    void *blob = NULL;
+    size_t blob_len = 0;
+    PvgIrqLine line;
+    char lost[256] = "";
+    uint64_t export_flags = reset ? UVGH_EXPORT_FLAG_RESET : 0, qidx = UINT64_MAX;
+    int out_img = -1;
+    int gate, r;
+    bool pending;
+
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+    if (s->exported || !s->realized) {
+        g_snprintf(why, whylen, "the device was not created or is already exported");
+        return -EINVAL;
+    }
+    if (s->qmu_dev && !reset && !pvg_vt_can_suspend(pvg_qvt)) {
+        /* nothing to hand over: only an explicit --reset (the operator's consent to the loss) may proceed */
+        g_snprintf(why, whylen, "%s has no suspend API: the Session state cannot be handed over (reload with --reset)",
+                   s->qmu_path ? s->qmu_path : "the running libmlapi");
+        return -ENOSYS;
+    }
+    /* item 4: the rollback image (the exact bytes this device's libmlapi was mapped from, pvg_open_mapped_image /
+     * pvg_reload_preload) is reserved before the point of no return: a predecessor's creator needs it to roll back
+     * onto this record, so an export that could not carry it is refused while nothing has changed */
+    if (s->qmu_image_fd < 0) {
+        g_snprintf(why, whylen, "no rollback image of the running libmlapi %s is pinned (its mapped file could not be "
+                   "identified at load): the export is refused before willSuspend", s->qmu_path ? s->qmu_path : "?");
+        return -ENOENT;
+    }
+    errno = 0;
+    out_img = PVG_TEST_FAULT("image_dup") ? -1 : fcntl(s->qmu_image_fd, F_DUPFD_CLOEXEC, 0);
+    if (out_img < 0) {
+        int e = errno ? errno : EMFILE;   /* the test build's fault: as a full descriptor table */
+
+        g_snprintf(why, whylen, "the rollback image descriptor of %s cannot be reserved (%s): the export is refused "
+                   "before willSuspend", s->qmu_path ? s->qmu_path : "?", strerror(e));
+        return -e;
+    }
+    /* the drain below waits for accepted work that reads guest memory: lift the host's write side for it, as the
+     * libmlapi reload does (pvg_backend_reload) */
+    if (was_quiesced) {
+        pvg_memory_resume(s);
+    }
+    pthread_mutex_lock(&s->backing_lock);
+    if (s->qmu_dev && !reset) {
+        void *owned = NULL;
+        int q = pvg_qvt->session_will_suspend(s->qmu_dev);
+
+        if (q != 0) {
+            /* D-MAPPER-RELOAD: willSuspend refuses before it changes anything: the Session keeps serving */
+            pthread_mutex_unlock(&s->backing_lock);
+            if (was_quiesced) {
+                pvg_memory_quiesce(s);
+            }
+            close(out_img);
+            g_snprintf(why, whylen, "willSuspend refused (%d) by %s: the current Session continues unchanged", q,
+                       s->qmu_path ? s->qmu_path : "?");
+            pvg_log(s, "[uniq-vgpu-ml][core] core reload refused: %s\n", why);
+            return -EBUSY;
+        }
+        /* the point of no return */
+        q = pvg_qvt->session_finish_suspend(s->qmu_dev, &owned, &blob_len);
+        if (q == 0 && owned) {
+            /* this core's copy, with a qualified allocation (past the point of no return a failure is LOST, never a
+             * fatal allocator); the record's tag length is 32 bits */
+            if (blob_len <= UINT32_MAX - 8 && !PVG_TEST_FAULT("blob_alloc")) {
+                blob = malloc(blob_len ? blob_len : 1);
+                if (blob) {
+                    memcpy(blob, owned, blob_len);
+                }
+            }
+            pvg_qvt->suspend_state_free(owned);       /* released by the instance that made it */
+            if (!blob) {
+                g_snprintf(lost, sizeof(lost), "the %zu-byte Session state could not be copied into the record",
+                           blob_len);
+            }
+        }
+        if (!lost[0] && (q != 0 || !blob)) {
+            g_snprintf(lost, sizeof(lost), "finishSuspend failed (%d) after willSuspend", q);
+            free(blob);
+            blob = NULL;
+            blob_len = 0;
+        } else {
+            pvg_log(s, "[uniq-vgpu-ml][core] suspend state captured: %zu bytes\n", blob_len);
+        }
+    }
+    if (!s->qmu_dev && !reset) {
+        g_snprintf(lost, sizeof(lost), "the device had no Session to suspend");
+    }
+    /* stop the Session's callback producers, join every thread of this core (always, whatever the producers did),
+     * then the Session goes (its libmlapi copy retires) */
+    if (s->qmu_dev) {
+        /* QMetal ec9e59932 (qmetal_unified.h): only an OK barrier authorizes qmu_destroy; a stored callback exception
+         * is rethrown unchanged by pvg_quiesce_producers (it never returns then) */
+        r = pvg_quiesce_producers_ex(s, false);
+        if (r) {
+            /* the producers still own what they may reach: the Session is not destroyed and no backing (scanout memfd,
+             * DISP-D1 udmabuf, VRAM) is transferred; this core keeps them, stays mapped, and the device goes down.
+             * Ruling 20261203T131554Z item 1: the retained Session's callbacks keep everything they can reach until
+             * its owners reach a terminal: its VRAM view (read_vram), the device loop that runs the jobs they submit
+             * and the render and present workers those jobs feed are neither stopped nor joined (process exit ends
+             * them, after teardown(NULL) delivered a stored exception). */
+            pthread_mutex_lock(&s->irq_lock);
+            s->irq_gate = PVG_IRQ_DROP;
+            s->irq_pending = false;
+            pthread_mutex_unlock(&s->irq_lock);
+            free(blob);
+            close(out_img);
+            pvg_mark_stuck(s);
+            s->exported = true;
+            s->realized = false;
+            out->owner = &pvg_record_cookie;  /* an empty record: nothing to adopt, nothing to free */
+            pthread_mutex_unlock(&s->backing_lock);
+            g_snprintf(why, whylen, "guest GPU state lost at export: the Session's callback producers did not reach "
+                       "their terminal barrier (%d); the Session and its backing stay with this core, no record", r);
+            pvg_log(s, "[uniq-vgpu-ml][core][ERROR] export: %s\n", why);
+            if (g == s) {
+                g = NULL;
+            }
+            return UVG_EXPORT_LOST;
+        }
+        pvg_join_own_workers(s);             /* an OK barrier: this core's own threads go before the Session */
+        pvg_reload_teardown(s);
+    } else {
+        pvg_join_own_workers(s);
+    }
+    pvg_loop_stop(s);
+    if (pvg_qvt) {
+        qmu_log_set_callback(NULL, NULL);   /* the instance names no function of this core any more */
+    }
+    pthread_mutex_lock(&s->irq_lock);
+    gate = s->irq_gate;
+    pending = s->irq_pending;
+    line = s->irq_line;
+    s->irq_gate = PVG_IRQ_DROP;
+    s->irq_pending = false;
+    pthread_mutex_unlock(&s->irq_lock);
+
+    if (lost[0]) {
+        free(blob);
+        blob = NULL;
+        blob_len = 0;
+    }
+    qidx = s->scan.dmabuf_fd >= 0 ? 2u : 1u;          /* the reserved image: the record's last fd */
+    r = pvg_core_write_record(s, export_flags | (lost[0] ? UVGH_EXPORT_FLAG_LOST : 0), blob, blob_len, gate, pending,
+                              &line, qidx, fail_all || PVG_TEST_FAULT("record_write"), &out->bytes, &out->len);
+    if (r) {
+        /* past finishSuspend the state cannot be given back: a minimal record without it, the LOST flag set */
+        if (!lost[0]) {
+            g_snprintf(lost, sizeof(lost), "the hand-over record could not be written (%s)", strerror(-r));
+        }
+        r = pvg_core_write_record(s, export_flags | UVGH_EXPORT_FLAG_LOST, NULL, 0, gate, pending, &line, qidx,
+                                  fail_all, &out->bytes, &out->len);
+        if (r) {
+            out->bytes = NULL;
+            out->len = 0;
+        }
+    }
+    free(blob);
+    /* the scanout memfd, its dmabuf and the VRAM mapping move to the record (freed by free_record unless adopted) */
+    out->owner = &pvg_record_cookie;
+    out->fds[out->nfds++] = s->scan.fd;
+    if (s->scan.dmabuf_fd >= 0) {
+        out->fds[out->nfds++] = s->scan.dmabuf_fd;
+    }
+    if (out_img >= 0) {
+        out->fds[out->nfds++] = out_img;
+    }
+    out->maps[out->nmaps].addr = s->vram;
+    out->maps[out->nmaps++].len = PVG_TEST_FAULT("bad_map_len") ? s->vram_size / 2 : s->vram_size;
+    s->scan.fd = -1;
+    s->scan.dmabuf_fd = -1;
+    s->vram = NULL;
+    s->exported = true;
+    s->realized = false;
+    pthread_mutex_unlock(&s->backing_lock);
+    if (lost[0]) {
+        g_snprintf(why, whylen, "guest GPU state lost at export: %s%s", lost,
+                   out->bytes ? "" : "; no record could be written");
+        pvg_log(s, "[uniq-vgpu-ml][core][ERROR] device exported LOST: %s (%zu-byte record, %u fds, VRAM moved)\n", why,
+                out->len, out->nfds);
+    } else {
+        pvg_log(s, "[uniq-vgpu-ml][core] device exported: %zu-byte record, Session %s, %u fds, VRAM moved\n", out->len,
+                blob_len ? "suspended" : (reset ? "not suspended (--reset)" : "absent"), out->nfds);
+    }
+    pvg_log_stop(s);
+    if (g == s) {
+        g = NULL;
+    }
+    return lost[0] ? UVG_EXPORT_LOST : 0;
+}
+
+static void pvg_core_free_record(uvg_record *rec)
+{
+    if (!rec || rec->owner != &pvg_record_cookie) {
+        fprintf(stderr, "[uniq-vgpu-ml][core][ERROR] free_record of a record another core copy allocated\n");
+        return;
+    }
+    if (!rec->adopted) {
+        for (uint32_t i = 0; i < rec->nfds; i++) {
+            if (rec->fds[i] >= 0) {
+                close(rec->fds[i]);
+            }
+        }
+        for (uint32_t i = 0; i < rec->nmaps; i++) {
+            if (rec->maps[i].addr) {
+                munmap(rec->maps[i].addr, rec->maps[i].len);
+            }
+        }
+    }
+    free(rec->bytes);
+    rec->bytes = NULL;
+    rec->len = 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ create from */
+typedef struct PvgReplay {
+    PvgState *s;
+    unsigned  regions, failed;
+    uint64_t  first_failed_iova;
+} PvgReplay;
+
+/* one region of the shim's registry: mapped exactly as the predecessor had it, or the creation is refused */
+static void pvg_core_replay_region(void *opaque, const qdp_dma_region *region)
+{
+    PvgReplay *rp = opaque;
+    int r = PVG_TEST_FAULT("replay_region") ? -ENOMEM : pvg_memory_dma_register_checked(rp->s, region);
+
+    rp->regions++;
+    if (r && !rp->failed++) {
+        rp->first_failed_iova = region->iova;
+    }
+}
+
+/* What a failed creation took, given back; never the record's fds or maps.  Returns false when something stays that
+ * this core's code may still be reached through (the module then reports residue at retire). */
+static bool pvg_core_unwind(PvgState *s, bool *stuck)
+{
+    bool clean = true;
+
+    *stuck = false;
+    if (s->qmu_dev) {
+        /* as the export: only an OK producer barrier authorizes the Session's destruction (a stored exception is
+         * rethrown unchanged); otherwise the Session, this state and what it reached (the record's backing) stay */
+        *stuck = pvg_quiesce_producers_ex(s, false) != 0;
+        if (*stuck) {
+            /* item 1: the retained Session keeps the record's backing in view (VRAM, scanout), its device loop and the
+             * workers its jobs feed; the shim pins the record (adopted) and never rolls back onto it */
+            pvg_mark_stuck(s);
+            if (g == s) {
+                g = NULL;
+            }
+            return false;
+        }
+        pvg_join_own_workers(s);      /* an OK barrier: no worker of a refused creation outlives it */
+        pvg_reload_teardown(s);
+    } else {
+        pvg_join_own_workers(s);
+    }
+    pvg_loop_stop(s);
+    /* the producers ceased (OK barrier) and the loop ran its last job: nothing reaches the record's backing through
+     * this state any more; it was never this creation's (the record keeps it) */
+    s->scan.fd = -1;
+    s->scan.dmabuf_fd = -1;
+    s->vram = NULL;
+    if (pvg_qvt == &s->qvt_storage) {
+        qmu_log_set_callback(NULL, NULL);
+        if (s->qmu_retired_ns) {
+            clean = clean && dlclose(s->qmu_retired_ns) == 0;
+        } else if (s->qmu_ns) {
+            int rr = pvg_qvt->library_retire ? (int)pvg_qvt->library_retire() : -1;
+
+            clean = clean && rr == 0 && dlclose(s->qmu_ns) == 0;
+        }
+        pvg_qvt = NULL;
+    }
+    (void)pvg_memory_release_all(s);
+    if (s->scan.map) {
+        munmap(s->scan.map, s->scan.slot_size * s->scan.nslots);
+    }
+    g_free(s->cursor.data);
+    g_free(s->cursor.host_copy);
+    pvg_log_stop(s);
+    if (g == s) {
+        g = NULL;
+    }
+    if (clean) {
+        pvg_memory_free_live(s);
+        if (s->qmu_image_fd >= 0) close(s->qmu_image_fd);
+        if (s->qmu_prev_image_fd >= 0) close(s->qmu_prev_image_fd);
+        g_free(s->qmu_path);
+        g_free(s->spirv_cache_dir);
+        g_free(s);
+    } else {
+        pvg_module_residue = true;    /* its libmlapi instance stays: keep what its owners may still name */
+    }
+    return clean;
+}
+
+/* The v1 record schema (frozen with the LRP core's outgoing half): every tag, whether a v1 record must carry it, and
+ * its v1 fields in order (u = u64, s = string, b = byte string).  A required tag must be present and carry every v1
+ * field, well framed; QMU_STATE is opaque (the Session's suspend state) and absent exactly when IDENT's flags say reset
+ * or lost; STRINGS is optional per-instance identity whose fields default to "".  A later writer may append fields;
+ * a later tag needs the must-understand bit to be required. */
+static const struct {
+    uint32_t    id;
+    bool        required;
+    const char *v1;
+    const char *name;
+} pvg_record_schema[] = {
+    { UVGT_IDENT, true, "ssu", "IDENT" },          { UVGT_CONFIG, true, "uuuuuuuuuuu", "CONFIG" },
+    { UVGT_QMU_STATE, false, NULL, "QMU_STATE" },  { UVGT_QMU_INSTANCE, true, "su", "QMU_INSTANCE" },
+    { UVGT_SCANOUT, true, "uuuuuuuuu", "SCANOUT" }, { UVGT_IRQ, true, "uuuuuuuuuuu", "IRQ" },
+    { UVGT_PCI_ID, true, "u", "PCI_ID" },          { UVGT_CURSOR, true, "uuuuuuuubuu", "CURSOR" },
+    { UVGT_DISPLAY, true, "uuuuuuuuuuuuuu", "DISPLAY" },
+    { UVGT_COUNTERS, true, "uuuuuuuuuuuuuuuu", "COUNTERS" },
+    { UVGT_STRINGS, false, "ssss", "STRINGS" },    { UVGT_VRAM, true, "uu", "VRAM" },
+};
+
+/* A string field that fits the reader's buffer exactly as written (no silent truncation) and carries no NUL inside:
+ * the name a creator uses is the name the writer recorded.  Absent: !required (an optional field defaults to ""). */
+static bool pvg_f_str_fits(uvg_fields *f, size_t bufsz, bool required)
+{
+    uint32_t n;
+    const uint8_t *p = required ? uvg_f_req_bytes(f, &n) : uvg_f_bytes(f, &n);
+
+    if (!p) {
+        return !required;
+    }
+    return n < bufsz && !memchr(p, '\0', n);
+}
+
+#define PVG_BOOL_DOMAIN(v) ((v) <= 1u)
+#define PVG_REC_BUILD_MAX 160      /* IDENT build id buffer of a creator */
+#define PVG_REC_ENV_MAX   64       /* IDENT envelope buffer of a creator */
+#define PVG_FIELD_SIZE(m) sizeof(((PvgState *)0)->m)
+
+/* The identities a record names and the v1 domain of every field the creator narrows, checked in the wire domain (u64)
+ * before any of the record is used (ruling 20261203T131554Z item 5): the record struct, its fd and map tables, the
+ * scanout slots against the record-owned memfd (every slot offset inside qdp_scanout's u32 offset), the frame inside a
+ * slot (stride bounded before it multiplies), the IRQ gate, flags and trigger index, the cursor geometry and position,
+ * the display client and the accepted ui_info (u32/u16 fields bounded before narrowing), the strings (exact fit), the
+ * libmlapi path a rollback would load. */
+static int pvg_record_identities(const uvg_record *rec, const uvg_tag_view *tv, char *why, size_t whylen)
+{
+    uvg_fields f;
+    uint64_t fdi, dmi, slot, nslots, w, h, stride, front, held, mapi;
+    struct stat st;
+
+    if (rec->size < sizeof(uvg_record) || rec->nfds > UVG_RECORD_MAX_FDS || rec->nmaps > UVG_RECORD_MAX_MAPS) {
+        g_snprintf(why, whylen, "the record struct (size %u, %u fds, %u maps) is not a v1 record", rec->size, rec->nfds,
+                   rec->nmaps);
+        return -EPROTO;
+    }
+    /* IDENT: the build id and envelope fit their buffers */
+    uvg_f_init(&f, &tv[UVGT_IDENT]);
+    if (!pvg_f_str_fits(&f, PVG_REC_BUILD_MAX, true) || !pvg_f_str_fits(&f, PVG_REC_ENV_MAX, true)) {
+        g_snprintf(why, whylen, "the record's IDENT build id or envelope is not a v1 string");
+        return -EPROTO;
+    }
+    /* SCANOUT: fd index, optional udmabuf index (distinct), slots inside the memfd, a frame inside a slot */
+    uvg_f_init(&f, &tv[UVGT_SCANOUT]);
+    fdi = uvg_f_req_u64(&f);
+    dmi = uvg_f_req_u64(&f);
+    slot = uvg_f_req_u64(&f);
+    nslots = uvg_f_req_u64(&f);
+    w = uvg_f_req_u64(&f);
+    h = uvg_f_req_u64(&f);
+    stride = uvg_f_req_u64(&f);
+    front = uvg_f_req_u64(&f);
+    held = uvg_f_req_u64(&f);
+    if (fdi >= rec->nfds || rec->fds[fdi] < 0 || (dmi != UINT64_MAX && (dmi >= rec->nfds || dmi == fdi ||
+        rec->fds[dmi] < 0))) {
+        g_snprintf(why, whylen, "the record's scanout fds (%" PRIu64 ", %" PRIu64 ") are not record fds", fdi, dmi);
+        return -EPROTO;
+    }
+    if (nslots < PVG_SCANOUT_MIN_SLOTS) {
+        g_snprintf(why, whylen, "the record's scanout ring has %" PRIu64 " slots; at least %u are required",
+                   nslots, PVG_SCANOUT_MIN_SLOTS);
+        return -EPROTO;
+    }
+    if (!slot || slot % pvg_page_size() || nslots > 32 || slot > SIZE_MAX / nslots ||
+        fstat(rec->fds[fdi], &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size < slot * nslots) {
+        g_snprintf(why, whylen, "the record's scanout backing (%" PRIu64 " x %" PRIu64 " bytes) is not inside its memfd",
+                   nslots, slot);
+        return -EPROTO;
+    }
+    if ((nslots - 1) > UINT32_MAX / slot) {
+        /* qdp_scanout.offset is u32: every slot's offset must be one */
+        g_snprintf(why, whylen, "the record's scanout slots (%" PRIu64 " x %" PRIu64 " bytes) put a slot offset past "
+                   "the qdp scanout offset's 32 bits", nslots, slot);
+        return -EPROTO;
+    }
+    {
+        uvg_fields fq;
+        uint64_t qi;
+
+        uvg_f_init(&fq, &tv[UVGT_QMU_INSTANCE]);
+        (void)uvg_f_req_bytes(&fq, (uint32_t[]){ 0 });
+        qi = uvg_f_req_u64(&fq);
+        if (rec->nfds != 1u + (dmi != UINT64_MAX) + (qi != UINT64_MAX) || rec->nmaps != 1 ||
+            (qi != UINT64_MAX && (qi != rec->nfds - 1 || qi == fdi || qi == dmi || rec->fds[qi] < 0))) {
+            g_snprintf(why, whylen, "the record carries %u fds and %u maps; its tags name scanout %" PRIu64 ", udmabuf "
+                       "%" PRId64 ", libmlapi image %" PRId64 " and one map", rec->nfds, rec->nmaps, fdi, (int64_t)dmi,
+                       (int64_t)qi);
+            return -EPROTO;
+        }
+    }
+    if (dmi != UINT64_MAX) {
+        off_t end = lseek(rec->fds[dmi], 0, SEEK_END);    /* a dma-buf reports its size at SEEK_END */
+
+        (void)lseek(rec->fds[dmi], 0, SEEK_SET);
+        if (end < 0 || (uint64_t)end < slot * nslots) {
+            g_snprintf(why, whylen, "the record's DISP-D1 udmabuf (%lld bytes) does not cover the %" PRIu64 " scanout "
+                       "bytes", (long long)end, slot * nslots);
+            return -EPROTO;
+        }
+    }
+    if ((front != UINT64_MAX && front >= nslots) || (held != UINT64_MAX && held >= nslots)) {
+        g_snprintf(why, whylen, "the record's scanout front %" PRId64 " / held %" PRId64 " names no slot of %" PRIu64,
+                   (int64_t)front, (int64_t)held, nslots);
+        return -EPROTO;
+    }
+    /* the stride is bounded to its u32 field and to the slot before it multiplies the height */
+    if (w > 16384 || h > 16384 || stride > UINT32_MAX ||
+        (w && (stride < w * 4 || (h && stride > slot / h)))) {
+        g_snprintf(why, whylen, "the record's scanout frame %" PRIu64 "x%" PRIu64 " stride %" PRIu64 " is not inside a "
+                   "%" PRIu64 "-byte slot", w, h, stride, slot);
+        return -EPROTO;
+    }
+    /* VRAM: a record map */
+    uvg_f_init(&f, &tv[UVGT_VRAM]);
+    mapi = uvg_f_req_u64(&f);
+    {
+        uvg_fields fc;
+        uint64_t vram_mb;
+
+        uvg_f_init(&fc, &tv[UVGT_CONFIG]);
+        vram_mb = uvg_f_req_u64(&fc);
+        if (mapi < rec->nmaps && (vram_mb > (SIZE_MAX >> 20) || rec->maps[mapi].len != (size_t)(vram_mb << 20))) {
+            g_snprintf(why, whylen, "the record's VRAM map holds %zu bytes, its CONFIG names %" PRIu64 " MiB",
+                       rec->maps[mapi].len, vram_mb);
+            return -EPROTO;
+        }
+    }
+    if (mapi >= rec->nmaps || !rec->maps[mapi].addr || !rec->maps[mapi].len) {
+        g_snprintf(why, whylen, "the record's VRAM map %" PRIu64 " is not a record map", mapi);
+        return -EPROTO;
+    }
+    /* IRQ: the gate, the boolean flags, -1 (none seen) or one of the device's IRQ indexes */
+    uvg_f_init(&f, &tv[UVGT_IRQ]);
+    {
+        uint64_t gate = uvg_f_req_u64(&f), pending = uvg_f_req_u64(&f);
+        int64_t idx = (int64_t)uvg_f_req_u64(&f);
+        uint64_t masked = uvg_f_req_u64(&f), asserted = uvg_f_req_u64(&f), b[2];
+
+        for (int i = 0; i < 4; i++) {
+            (void)uvg_f_req_u64(&f);          /* raise / signalled / ack sequences: u64 */
+        }
+        b[0] = uvg_f_req_u64(&f);
+        b[1] = uvg_f_req_u64(&f);
+        if (idx < -1 || idx >= VFU_DEV_NUM_IRQS) {
+            g_snprintf(why, whylen, "the record's IRQ trigger index %" PRId64 " is not an IRQ index", idx);
+            return -EPROTO;
+        }
+        if (gate > PVG_IRQ_DROP || !PVG_BOOL_DOMAIN(pending) || !PVG_BOOL_DOMAIN(masked) ||
+            !PVG_BOOL_DOMAIN(asserted) || !PVG_BOOL_DOMAIN(b[0]) || !PVG_BOOL_DOMAIN(b[1])) {
+            g_snprintf(why, whylen, "the record's IRQ gate %" PRIu64 " / flags (%" PRIu64 " %" PRIu64 " %" PRIu64 " %"
+                       PRIu64 " %" PRIu64 ") are outside the v1 domain", gate, pending, masked, asserted, b[0], b[1]);
+            return -EPROTO;
+        }
+    }
+    /* PCI_ID: a flag */
+    uvg_f_init(&f, &tv[UVGT_PCI_ID]);
+    if (!PVG_BOOL_DOMAIN(uvg_f_req_u64(&f))) {
+        g_snprintf(why, whylen, "the record's PCI_ID armed flag is not a v1 boolean");
+        return -EPROTO;
+    }
+    /* CURSOR: flags, an int32 position, u32 hot spot, a glyph of at most 4096 x 4096, a u32 display, a show flag */
+    uvg_f_init(&f, &tv[UVGT_CURSOR]);
+    {
+        uint64_t defined = uvg_f_req_u64(&f), visible = uvg_f_req_u64(&f);
+        int64_t x = (int64_t)uvg_f_req_u64(&f), y = (int64_t)uvg_f_req_u64(&f);
+        uint64_t hx = uvg_f_req_u64(&f), hy = uvg_f_req_u64(&f), cw = uvg_f_req_u64(&f), ch = uvg_f_req_u64(&f);
+        uint32_t n;
+        uint64_t did, show;
+
+        (void)uvg_f_req_bytes(&f, &n);
+        did = uvg_f_req_u64(&f);
+        show = uvg_f_req_u64(&f);
+        if (!PVG_BOOL_DOMAIN(defined) || !PVG_BOOL_DOMAIN(visible) || x < INT32_MIN || x > INT32_MAX ||
+            y < INT32_MIN || y > INT32_MAX || hx > UINT32_MAX || hy > UINT32_MAX || cw > 4096 || ch > 4096 ||
+            did > UINT32_MAX || !PVG_BOOL_DOMAIN(show)) {
+            g_snprintf(why, whylen, "the record's cursor (position %" PRId64 ",%" PRId64 " hot %" PRIu64 ",%" PRIu64
+                       " glyph %" PRIu64 "x%" PRIu64 " display %" PRIu64 ") is outside the v1 domain", x, y, hx, hy,
+                       cw, ch, did);
+            return -EPROTO;
+        }
+    }
+    /* DISPLAY: the client's geometry and the accepted ui_info, as the creator would re-install them */
+    uvg_f_init(&f, &tv[UVGT_DISPLAY]);
+    {
+        uint64_t fbw = uvg_f_req_u64(&f), fbh = uvg_f_req_u64(&f), fbs = uvg_f_req_u64(&f);
+        uint64_t rw = uvg_f_req_u64(&f), rh = uvg_f_req_u64(&f), fmt = uvg_f_req_u64(&f);
+        uint64_t acc, uw, uh, umw, umh, ur, ufl;
+        qdp_ui_info ui = { .size = sizeof(ui) };
+        const char *reason;
+
+        (void)uvg_f_req_u64(&f);              /* protection requirements: u64 */
+        acc = uvg_f_req_u64(&f);
+        uw = uvg_f_req_u64(&f);
+        uh = uvg_f_req_u64(&f);
+        umw = uvg_f_req_u64(&f);
+        umh = uvg_f_req_u64(&f);
+        ur = uvg_f_req_u64(&f);
+        ufl = uvg_f_req_u64(&f);
+        if (fbw > 16384 || fbh > 16384 || rw > 16384 || rh > 16384 || fbs > UINT32_MAX || fmt > UINT32_MAX ||
+            (fbw && fbs < fbw * 4)) {
+            g_snprintf(why, whylen, "the record's display client %" PRIu64 "x%" PRIu64 " stride %" PRIu64 " format %"
+                       PRIu64 " is not a display geometry", fbw, fbh, fbs, fmt);
+            return -EPROTO;
+        }
+        if (!PVG_BOOL_DOMAIN(acc) || uw > UINT32_MAX || uh > UINT32_MAX || umw > UINT16_MAX || umh > UINT16_MAX ||
+            ur > UINT32_MAX || ufl > UINT32_MAX) {
+            g_snprintf(why, whylen, "the record's ui_info (accepted %" PRIu64 ", %" PRIu64 "x%" PRIu64 ", %" PRIu64 "x%"
+                       PRIu64 " mm, %" PRIu64 " mHz, flags %" PRIu64 ") is outside its fields", acc, uw, uh, umw, umh,
+                       ur, ufl);
+            return -EPROTO;
+        }
+        ui.width = (uint32_t)uw;
+        ui.height = (uint32_t)uh;
+        ui.width_mm = (uint16_t)umw;
+        ui.height_mm = (uint16_t)umh;
+        ui.refresh_mhz = (uint32_t)ur;
+        ui.flags = (uint32_t)ufl;
+        if (acc && (reason = pvg_ui_info_refusal(&ui)) != NULL) {
+            g_snprintf(why, whylen, "the record's accepted ui_info %ux%u is not acceptable: %s", ui.width, ui.height,
+                       reason);
+            return -EPROTO;
+        }
+    }
+    /* STRINGS (optional): each fits the creator's buffer */
+    if (tv[UVGT_STRINGS].payload) {
+        uvg_f_init(&f, &tv[UVGT_STRINGS]);
+        if (!pvg_f_str_fits(&f, PVG_FIELD_SIZE(backend_banner), false) ||
+            !pvg_f_str_fits(&f, PVG_FIELD_SIZE(backing_tag), false) ||
+            !pvg_f_str_fits(&f, PVG_FIELD_SIZE(backend_version), false) ||
+            !pvg_f_str_fits(&f, PVG_FIELD_SIZE(last_reload_error), false)) {
+            g_snprintf(why, whylen, "the record's STRINGS do not fit their v1 fields");
+            return -EPROTO;
+        }
+    }
+    /* QMU_INSTANCE: the absolute library a rollback (no probe) loads, exactly as recorded */
+    {
+        uvg_fields fq;
+        char lib[PATH_MAX] = "";
+
+        uvg_f_init(&f, &tv[UVGT_QMU_INSTANCE]);
+        fq = f;
+        if (!pvg_f_str_fits(&fq, sizeof(lib), true) || !uvg_f_req_str(&f, lib, sizeof(lib)) || lib[0] != '/') {
+            g_snprintf(why, whylen, "the record's QMU_INSTANCE library '%.300s' is not an absolute path", lib);
+            return -EPROTO;
+        }
+    }
+    return 0;
+}
+
+/* Every required tag present with every v1 field; optional tags well framed; the cursor image exactly its size. */
+static int pvg_record_qualify(const uvg_tag_view *tv, const bool *have, char *why, size_t whylen)
+{
+    for (size_t i = 0; i < G_N_ELEMENTS(pvg_record_schema); i++) {
+        uint32_t id = pvg_record_schema[i].id;
+        const char *k = pvg_record_schema[i].v1;
+        uvg_fields f;
+        int n = 0;
+
+        if (!have[id]) {
+            if (pvg_record_schema[i].required) {
+                g_snprintf(why, whylen, "the record has no tag %s (%u)", pvg_record_schema[i].name, id);
+                return -EPROTO;
+            }
+            continue;
+        }
+        if (!k) {
+            continue;
+        }
+        uvg_f_init(&f, &tv[id]);
+        for (; *k; k++, n++) {
+            uint32_t bl;
+
+            if (*k == 'u') {
+                (void)(pvg_record_schema[i].required ? uvg_f_req_u64(&f) : uvg_f_u64(&f, 0));
+            } else {
+                (void)(pvg_record_schema[i].required ? uvg_f_req_bytes(&f, &bl) : uvg_f_bytes(&f, &bl));
+            }
+        }
+        if (!uvg_f_ok(&f)) {
+            g_snprintf(why, whylen, "the record's %s payload %s (%zu bytes; v1 has %d fields)", pvg_record_schema[i].name,
+                       f.missing ? "lacks a v1 field" : "is malformed", (size_t)tv[id].len, n);
+            return -EPROTO;
+        }
+    }
+    {
+        uvg_fields f;
+        uint64_t w, h;
+        uint32_t n;
+
+        uvg_f_init(&f, &tv[UVGT_CURSOR]);
+        for (int i = 0; i < 6; i++) {
+            (void)uvg_f_req_u64(&f);
+        }
+        w = uvg_f_req_u64(&f);
+        h = uvg_f_req_u64(&f);
+        if (uvg_f_req_bytes(&f, &n) && n && (w > 4096 || h > 4096 || n != w * h * 4u)) {
+            g_snprintf(why, whylen, "the record's cursor image holds %u bytes for %" PRIu64 "x%" PRIu64, n, w, h);
+            return -EPROTO;
+        }
+    }
+    return 0;
+}
+
+#define PVG_REFUSE(err, ...) do { g_snprintf(why, whylen, __VA_ARGS__); r = (err); goto fail; } while (0)
+
+static int pvg_core_create_from(const uvg_shim_services *svc, const uvg_record *rec, void **priv, char *why,
+                                size_t whylen)
+{
+    uvg_tag_view tv[UVGT_VRAM + 1] = { { 0 } }, qs = { 0 };
+    bool have[UVGT_VRAM + 1] = { false };
+    char skipped[256] = "", lib[PATH_MAX] = "", build[PVG_REC_BUILD_MAX] = "", envelope[PVG_REC_ENV_MAX] = "";
+    uint64_t export_flags = 0, fdi, dmi, mapi, qfi = UINT64_MAX;
+    size_t body, off = 0;
+    uvg_tag_view t;
+    uvg_fields f;
+    PvgState *s = NULL;
+    int r;
+
+    r = uvg_r_check(rec->bytes, rec->len, &body, why, whylen);
+    if (r) {
+        return r;
+    }
+    r = uvg_r_unique(rec->bytes, body, why, whylen);    /* two entries of one tag: ambiguous, never adopted */
+    if (r) {
+        return r;
+    }
+    while (uvg_r_next(rec->bytes, body, &off, &t)) {
+        uint32_t id = UVG_TAG_ID(t.tag);
+
+        if (!pvg_core_knows(t.tag)) {
+            size_t l = strlen(skipped);
+
+            if (t.tag & UVG_TAG_MUST_UNDERSTAND) {
+                g_snprintf(why, whylen, "the record carries must-understand tag 0x%x unknown to %s", t.tag,
+                           PVG_CORE_BUILD_ID);
+                return -EPROTO;
+            }
+            g_snprintf(skipped + l, sizeof(skipped) - l, "%s0x%x", l ? "," : "", t.tag);
+            continue;
+        }
+        if (id <= UVGT_VRAM && !have[id]) {
+            have[id] = true;
+            tv[id] = t;
+        }
+    }
+    r = pvg_record_qualify(tv, have, why, whylen);
+    if (!r) {
+        r = pvg_record_identities(rec, tv, why, whylen);
+    }
+    if (r) {
+        return r;
+    }
+    if (have[UVGT_QMU_STATE]) {
+        qs = tv[UVGT_QMU_STATE];
+    }
+    uvg_f_init(&f, &tv[UVGT_IDENT]);
+    uvg_f_req_str(&f, build, sizeof(build));
+    uvg_f_req_str(&f, envelope, sizeof(envelope));
+    export_flags = uvg_f_req_u64(&f);
+    if (strcmp(envelope, PVG_ENVELOPE_VERSION)) {
+        g_snprintf(why, whylen, "the record's envelope %s is not %s", envelope, PVG_ENVELOPE_VERSION);
+        return -EPROTO;
+    }
+    if (export_flags & ~(UVGH_EXPORT_FLAG_RESET | UVGH_EXPORT_FLAG_LOST)) {
+        g_snprintf(why, whylen, "the record's export flags 0x%" PRIx64 " are unknown", export_flags);
+        return -EPROTO;
+    }
+    if (!qs.payload == !(export_flags & (UVGH_EXPORT_FLAG_RESET | UVGH_EXPORT_FLAG_LOST))) {
+        /* the Session state is there exactly when no reset or loss is declared: anything else is ambiguous */
+        g_snprintf(why, whylen, "the record %s the Session state with export flags 0x%" PRIx64,
+                   qs.payload ? "carries" : "lacks", export_flags);
+        return -EPROTO;
+    }
+
+    s = pvg_state_new(svc, "state_alloc", why, whylen);
+    if (!s) {
+        return -EINVAL;
+    }
+    g = s;
+    pvg_atomic_set(&s->host_open, 1);   /* the host serves: its services and log are open during the creation */
+    pvg_state_init_locks(s);
+    pthread_mutex_init(&s->scan.lock, NULL);
+    s->scan.fd = -1;
+    s->scan.dmabuf_fd = -1;
+    /* the configuration fixed in the running device must be the one these args give */
+    {
+        uint64_t v[11];
+        const char *name[11] = { "vram_size_mb", "xres", "yres", "vendor-id", "device-id", "fw-vendor-id",
+                                 "fw-device-id", "fw identity", "guest-page-shift", "irq", "display-ppi" };
+        uint64_t mine[11] = { s->vram_size_mb, s->display_width, s->display_height, s->pci_vendor_id,
+                              s->pci_device_id, s->fw_vendor_id, s->fw_device_id, s->fw_identity,
+                              s->guest_page_shift, (uint64_t)s->irq_mode, s->display_ppi };
+
+        uvg_f_init(&f, &tv[UVGT_CONFIG]);
+        for (int i = 0; i < 11; i++) {
+            v[i] = uvg_f_req_u64(&f);        /* qualified: every v1 field is there */
+            if (v[i] != mine[i]) {
+                PVG_REFUSE(-EPROTO, "the running device has %s %" PRIu64 ", these args give %" PRIu64 " (cold restart)",
+                           name[i], v[i], mine[i]);
+            }
+        }
+    }
+    pvg_log_init(s);
+    pvg_log(s, "[uniq-vgpu-ml][core] %s: creating the device from a %zu-byte record of %s\n", PVG_CORE_BUILD_ID,
+            rec->len, build);
+    if (skipped[0]) {
+        pvg_log(s, "[uniq-vgpu-ml][core] optional record tag %s unknown to this core: skipped\n", skipped);
+    }
+    s->irq_gate = PVG_IRQ_HELD;      /* the Session's resume may raise: latched until the host's resume */
+
+    /* VRAM */
+    uvg_f_init(&f, &tv[UVGT_VRAM]);
+    mapi = uvg_f_u64(&f, UINT64_MAX);
+    if (mapi >= rec->nmaps || rec->maps[mapi].len != s->vram_size || uvg_f_u64(&f, 0) != s->vram_size) {
+        PVG_REFUSE(-EPROTO, "the record's VRAM map %" PRIu64 " does not hold %" PRIu64 " bytes", mapi, s->vram_size);
+    }
+    /* scanout: the same memfd, mapped again here */
+    uvg_f_init(&f, &tv[UVGT_SCANOUT]);
+    fdi = uvg_f_u64(&f, UINT64_MAX);
+    dmi = uvg_f_u64(&f, UINT64_MAX);
+    s->scan.slot_size = (size_t)uvg_f_u64(&f, 0);
+    s->scan.nslots = (unsigned)uvg_f_u64(&f, 0);
+    s->scan.width = (uint32_t)uvg_f_u64(&f, 0);
+    s->scan.height = (uint32_t)uvg_f_u64(&f, 0);
+    s->scan.stride = (uint32_t)uvg_f_u64(&f, 0);
+    s->scan.front = (int)(int64_t)uvg_f_u64(&f, (uint64_t)-1);
+    s->scan.held = (int)(int64_t)uvg_f_u64(&f, (uint64_t)-1);
+    if (fdi >= rec->nfds || (dmi != UINT64_MAX && dmi >= rec->nfds) || !s->scan.slot_size || !s->scan.nslots ||
+        s->scan.nslots > 32) {
+        PVG_REFUSE(-EPROTO, "the record's scanout (fd %" PRIu64 ", %u x %zu bytes) is not usable", fdi, s->scan.nslots,
+                   s->scan.slot_size);
+    }
+    s->scan.map = mmap(NULL, s->scan.slot_size * s->scan.nslots, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       rec->fds[fdi], 0);
+    if (s->scan.map == MAP_FAILED) {
+        s->scan.map = NULL;
+        PVG_REFUSE(-errno, "mmap of the scanout memfd: %s", strerror(errno));
+    }
+    /* used from here on (QMetal's read_vram, a scanout grow); they become the device's only on success: the refusal
+     * path below forgets them, never closes or unmaps them */
+    s->scan.fd = rec->fds[fdi];
+    s->scan.dmabuf_fd = dmi != UINT64_MAX ? rec->fds[dmi] : -1;
+    s->vram = rec->maps[mapi].addr;
+    /* IRQ line: the context's IRQ resources stay; the state continues */
+    pvg_irq_line_init(&s->irq_line, s->irq_mode, s->vfu, s->host_ops->irq_trigger, s->host_ops->host);
+    uvg_f_init(&f, &tv[UVGT_IRQ]);
+    (void)uvg_f_u64(&f, PVG_IRQ_HELD);                         /* the predecessor's gate (held: quiesced) */
+    s->irq_pending = uvg_f_u64(&f, 0) != 0;
+    s->irq_line.index = (int)(int64_t)uvg_f_u64(&f, (uint64_t)-1);
+    s->irq_line.intx.masked = uvg_f_u64(&f, 0) != 0;
+    s->irq_line.intx.asserted = uvg_f_u64(&f, 0) != 0;
+    s->irq_line.intx.raise_seq = uvg_f_u64(&f, 0);
+    s->irq_line.intx.signalled_seq = uvg_f_u64(&f, 0);
+    s->irq_line.intx.ack_seq[PVG_INTX_ACK_GPU] = uvg_f_u64(&f, 0);
+    s->irq_line.intx.ack_seq[PVG_INTX_ACK_MAPPER] = uvg_f_u64(&f, 0);
+    s->irq_line.intx.acked[PVG_INTX_ACK_GPU] = uvg_f_u64(&f, 0) != 0;
+    s->irq_line.intx.acked[PVG_INTX_ACK_MAPPER] = uvg_f_u64(&f, 0) != 0;
+    uvg_f_init(&f, &tv[UVGT_PCI_ID]);
+    s->fw_identity_armed = uvg_f_u64(&f, 0) != 0;
+    /* cursor */
+    uvg_f_init(&f, &tv[UVGT_CURSOR]);
+    s->cursor.defined = uvg_f_u64(&f, 0) != 0;
+    s->cursor.visible = uvg_f_u64(&f, 0) != 0;
+    s->cursor.x = (int32_t)(int64_t)uvg_f_u64(&f, 0);
+    s->cursor.y = (int32_t)(int64_t)uvg_f_u64(&f, 0);
+    s->cursor.hot_x = (uint32_t)uvg_f_u64(&f, 0);
+    s->cursor.hot_y = (uint32_t)uvg_f_u64(&f, 0);
+    s->cursor.width = (uint32_t)uvg_f_u64(&f, 0);
+    s->cursor.height = (uint32_t)uvg_f_u64(&f, 0);
+    {
+        uint32_t n;
+        const uint8_t *px = uvg_f_bytes(&f, &n);
+
+        if (px && n && n == s->cursor.width * s->cursor.height * 4u) {
+            /* item 8: a checked copy, a refusal on exhaustion (the record keeps everything it owns) */
+            s->cursor.data = malloc(PVG_TEST_ALLOC("cursor_alloc", n));
+            if (!s->cursor.data) {
+                PVG_REFUSE(-ENOMEM, "no memory for the %ux%u cursor image of the record", s->cursor.width,
+                           s->cursor.height);
+            }
+            memcpy(s->cursor.data, px, n);
+        }
+    }
+    s->cursor_display_id = (uint32_t)uvg_f_u64(&f, 0);
+    pvg_atomic_set(&s->cursor_show, (int)uvg_f_u64(&f, 0));
+    /* display client */
+    uvg_f_init(&f, &tv[UVGT_DISPLAY]);
+    s->fb_width = (uint32_t)uvg_f_u64(&f, 0);
+    s->fb_height = (uint32_t)uvg_f_u64(&f, 0);
+    s->fb_stride = (uint32_t)uvg_f_u64(&f, 0);
+    s->rendering_frame_width = (uint32_t)uvg_f_u64(&f, 0);
+    s->rendering_frame_height = (uint32_t)uvg_f_u64(&f, 0);
+    s->fb_iosurface_pixel_format = (uint32_t)uvg_f_u64(&f, 0);
+    s->fb_protection_requirements = uvg_f_u64(&f, 0);
+    s->ui_info_accepted = uvg_f_u64(&f, 0) != 0;
+    s->ui_info_last.size = sizeof(s->ui_info_last);
+    s->ui_info_last.width = (uint32_t)uvg_f_u64(&f, 0);
+    s->ui_info_last.height = (uint32_t)uvg_f_u64(&f, 0);
+    s->ui_info_last.width_mm = (uint16_t)uvg_f_u64(&f, 0);
+    s->ui_info_last.height_mm = (uint16_t)uvg_f_u64(&f, 0);
+    s->ui_info_last.refresh_mhz = (uint32_t)uvg_f_u64(&f, 0);
+    s->ui_info_last.flags = (uint32_t)uvg_f_u64(&f, 0);
+    /* counters (required: cursor serial, scanout sequence, handshake and core generation) and strings (optional) */
+    {
+        uvg_f_init(&f, &tv[UVGT_COUNTERS]);
+        s->reload_count = uvg_f_u64(&f, 0);
+        s->handshake_generation = uvg_f_u64(&f, 0);
+        s->qmu_error_count = uvg_f_u64(&f, 0);
+        s->qmu_gpu_restart_count = uvg_f_u64(&f, 0);
+        s->frame_count = uvg_f_u64(&f, 0);
+        s->present_count = uvg_f_u64(&f, 0);
+        s->irq_count = uvg_f_u64(&f, 0);
+        s->irq_dropped = uvg_f_u64(&f, 0);
+        s->scan.seq = uvg_f_u64(&f, 0);
+        s->cursor.serial = uvg_f_u64(&f, 0);
+        s->fw_identity_switches = uvg_f_u64(&f, 0);
+        s->irq_line.intx.asserts = uvg_f_u64(&f, 0);
+        s->irq_line.intx.reasserts = uvg_f_u64(&f, 0);
+        s->irq_line.intx.suppressed = uvg_f_u64(&f, 0);
+        s->irq_line.intx.held = uvg_f_u64(&f, 0);
+        s->core_generation = uvg_f_u64(&f, 0);
+    }
+    if (have[UVGT_STRINGS]) {
+        uvg_f_init(&f, &tv[UVGT_STRINGS]);
+        uvg_f_str(&f, s->backend_banner, sizeof(s->backend_banner));
+        uvg_f_str(&f, s->backing_tag, sizeof(s->backing_tag));
+        uvg_f_str(&f, s->backend_version, sizeof(s->backend_version));
+        uvg_f_str(&f, s->last_reload_error, sizeof(s->last_reload_error));
+    } else {
+        pvg_apply_backing(s, &pvg_builtin_A);
+    }
+    uvg_f_init(&f, &tv[UVGT_QMU_INSTANCE]);
+    uvg_f_req_str(&f, lib, sizeof(lib));
+    qfi = uvg_f_req_u64(&f);
+    /* guest RAM: the host's regions, replayed by the shim's registry (no client DMA_MAP) */
+    {
+        PvgReplay rp = { .s = s };
+
+        svc->region_foreach(pvg_core_replay_region, &rp);
+        if (rp.failed) {
+            PVG_REFUSE(-EIO, "the replay of the guest RAM regions failed for %u of %u (first iova 0x%" PRIx64 ")",
+                       rp.failed, rp.regions, rp.first_failed_iova);
+        }
+    }
+    r = pvg_start_thread(&s->loop_thread, pvg_loop_thread, s, "agfx-main");
+    if (r) {
+        PVG_REFUSE(r, "device loop thread: %s", strerror(-r));
+    }
+    s->loop_started = true;
+    /* libmlapi: the copy probe() loaded, or (a rollback, no probe) a fresh copy of the record's */
+    if (!pvg_probed.ready) {
+        struct pvg_qmu_vt nvt;
+        void *ns = NULL;
+        long lmid = -1;
+
+        int img = -1;
+
+        /* the predecessor's exact image travels in the record: a rollback never rereads the path */
+        if (qfi == UINT64_MAX) {
+            PVG_REFUSE(-ENOENT, "the record carries no image of its libmlapi %s: a rollback cannot load the same bytes",
+                       lib);
+        }
+        r = pvg_reload_preload(s, lib, rec->fds[qfi], &ns, &nvt, &lmid, &img, pvg_probed.path,
+                               sizeof(pvg_probed.path));
+        if (r) {
+            PVG_REFUSE(r, "libmlapi %s: %s", lib, s->last_reload_error);
+        }
+        pvg_probed.img_fd = img;
+        pvg_probed.ns = ns;
+        pvg_probed.vt = nvt;
+        pvg_probed.lmid = lmid;
+        pvg_probed.ready = true;
+    }
+    /* item 8: the path is copied while the probed instance is still pvg_probed's (a refusal here leaves it to
+     * retire(NULL), never to this state) */
+    s->qmu_path = malloc(PVG_TEST_ALLOC("path_alloc", strlen(pvg_probed.path) + 1));
+    if (!s->qmu_path) {
+        PVG_REFUSE(-ENOMEM, "no memory for the libmlapi path %s", pvg_probed.path);
+    }
+    memcpy(s->qmu_path, pvg_probed.path, strlen(pvg_probed.path) + 1);
+    s->qvt_storage = pvg_probed.vt;
+    pvg_qvt = &s->qvt_storage;
+    s->qmu_ns = pvg_probed.ns;
+    s->qmu_lmid = pvg_probed.lmid;
+    s->qmu_image_fd = pvg_probed.img_fd;
+    pvg_probed.img_fd = -1;
+    pvg_probed.ready = false;          /* the device owns the instance now */
+    qmu_log_set_callback(pvg_qmu_log_callback, s);
+    /* item 6: the display client's list.  A resume whose state continues it (a QMXT tag 7 that this instance
+     * consumes) gets no list before it, neither the configured construction default nor the single accepted mode;
+     * otherwise (a fresh Session, a legacy state, an older instance) the accepted mode is re-installed first */
+    {
+        bool continues = pvg_resume_continues_display_list(pvg_qvt, qs.payload, qs.len);
+
+        s->create_restores_list = continues;
+        r = pvg_create_session(s);
+        s->create_restores_list = false;
+        if (r) {
+            PVG_REFUSE(r, "Session on %s: %s", s->qmu_path, strerror(-r));
+        }
+        if (continues) {
+            pvg_log(s, "[uniq-vgpu-ml][core] the resumed state continues the display client's list (QMXT tag 7): no "
+                    "list installed before the resume\n");
+        }
+        r = continues ? 0 : pvg_reinstall_ui_info_mode_list(s, "core reload");
+    }
+    if (r) {
+        PVG_REFUSE(r, "re-install of the accepted ui_info mode list %ux%u on %s failed (%s)", s->ui_info_last.width,
+                   s->ui_info_last.height, s->qmu_path, strerror(-r));
+    }
+    if (qs.payload) {
+        if (PVG_TEST_FAULT("resume_refuse")) {
+            PVG_REFUSE(-EPROTO, "TEST fault resume_refuse: this core refuses the Session state");
+        }
+        r = pvg_resume_from_blob(s, qs.payload, qs.len, s->qmu_path);   /* starts the workers itself */
+        if (r) {
+            PVG_REFUSE(r, "the Session on %s refused the suspend state (%s)", s->qmu_path, strerror(-r));
+        }
+    } else {
+        /* --reset, or a predecessor that lost the state: the guest protocol starts fresh */
+        r = pvg_restart_workers(s);
+        if (r) {
+            PVG_REFUSE(r, "restart workers: %s", strerror(-r));
+        }
+        pvg_fw_identity_rearm(s, export_flags & UVGH_EXPORT_FLAG_LOST ? "core reload, state lost" : "core reload --reset");
+        s->handshake_generation++;
+        if (export_flags & UVGH_EXPORT_FLAG_LOST) {
+            pvg_log(s, "[uniq-vgpu-ml][core][ERROR] the predecessor lost the Session state: a fresh Session, the guest "
+                    "GPU protocol restarts (handshake generation %" PRIu64 ")\n", s->handshake_generation);
+        }
+    }
+    /* adopted: the memfd, its dmabuf and the VRAM mapping are this device's now (the shim marks the record); the
+     * predecessor's libmlapi image is closed: this device runs on its own image */
+    if (qfi != UINT64_MAX) {
+        close(rec->fds[qfi]);
+    }
+    s->core_generation++;
+    s->realized = true;
+    if (svc->quiesced()) {
+        pvg_memory_quiesce(s);       /* the host's resume() follows the reload */
+    } else {
+        pvg_irq_release(s);
+    }
+    pvg_log(s, "[uniq-vgpu-ml][core] device created from the record (core generation %" PRIu64 ", Session %s, "
+            "%u regions, scanout %ux%u front %d)\n", s->core_generation, qs.payload ? "resumed" : "re-created",
+            s->mem.ntab, s->scan.width, s->scan.height, s->scan.front);
+    *priv = s;
+    return 0;
+fail:
+    pvg_log(s, "[uniq-vgpu-ml][core][ERROR] creation from the record refused: %s\n", why);
+    /* item 1: the record's VRAM and scanout stay this state's view until its Session's producers reach the barrier
+     * (pvg_core_unwind forgets them after an OK barrier, never closes or unmaps them) */
+    {
+        bool stuck;
+
+        (void)pvg_core_unwind(s, &stuck);
+        if (stuck) {
+            /* uvg-core.h create: -ENOTRECOVERABLE = the record's backing stays pinned by this failed creation */
+            size_t l = strlen(why);
+
+            g_snprintf(why + l, whylen - l, "; the new Session's callback producers did not reach their terminal "
+                       "barrier: the record's backing stays pinned by it (no rollback)");
+            return -ENOTRECOVERABLE;
+        }
+    }
+    return r;
+}
+
+static int pvg_core_create(const uvg_shim_services *svc, const uvg_record *rec, void **priv, char *why, size_t whylen)
+{
+    if (!svc || svc->size < sizeof(uvg_shim_services) || svc->abi_major != UVG_SHIM_ABI_MAJOR) {
+        g_snprintf(why, whylen, "shim services ABI %u (size %u) not supported", svc ? svc->abi_major : 0,
+                   svc ? svc->size : 0);
+        return -EPROTO;
+    }
+    return rec ? pvg_core_create_from(svc, rec, priv, why, whylen) : pvg_core_boot(svc, priv, why, whylen);
+}
+
+/* ------------------------------------------------------------------------------------------------ retire */
+static int pvg_core_retire(void *priv)
+{
+    PvgState *s = priv;
+    bool clean;
+    unsigned pinned;
+
+    if (!s) {
+        pvg_probed_release();
+        return pvg_module_residue ? 1 : 0;
+    }
+    if (!s->exported) {
+        fprintf(stderr, "[uniq-vgpu-ml][core][ERROR] retire of a device that was not exported\n");
+        return 1;
+    }
+    if (s->producers_stuck) {
+        /* its Session's callback producers never confirmed they stopped: keep the code and the state they name */
+        fprintf(stderr, "[uniq-vgpu-ml][core] retired: callback producers did not quiesce: this core and its state "
+                "stay\n");
+        pvg_module_residue = true;
+        return 1;
+    }
+    /* Its libmlapi instance: a copy whose Session was destroyed and that retired cleanly is unloaded now, and then
+     * nothing of that instance can reach this core.  The boot instance (pinned) or a copy that did not retire may
+     * still hold the leak-reset owners' callbacks (pvg_reload_teardown): this core stays mapped (FIX_CANDIDATE 2.4,
+     * the T-HA-RESIDUE fallback). */
+    if (s->qmu_retired_ns) {
+        clean = dlclose(s->qmu_retired_ns) == 0;
+        s->qmu_retired_ns = NULL;
+    } else {
+        clean = false;
+    }
+    pinned = pvg_memory_release_all(s);
+    if (s->scan.map) {
+        munmap(s->scan.map, s->scan.slot_size * s->scan.nslots);
+        s->scan.map = NULL;
+    }
+    pthread_mutex_lock(&s->cursor.lock);
+    g_free(s->cursor.data);
+    g_free(s->cursor.host_copy);
+    s->cursor.data = s->cursor.host_copy = NULL;
+    pthread_mutex_unlock(&s->cursor.lock);
+    fprintf(stderr, "[uniq-vgpu-ml][core] retired: libmlapi %s %s, %u guest RAM mapping%s still pinned%s\n",
+            s->qmu_path ? s->qmu_path : "?", clean ? "unloaded" : "stays mapped", pinned, pinned == 1 ? "" : "s",
+            clean ? "" : ": this core stays mapped");
+    if (!clean) {
+        pvg_module_residue = true;
+        return 1;                    /* s stays allocated: what the instance's owners may name */
+    }
+    if (s->backing_h) {
+        dlclose(s->backing_h);       /* the descriptor a swap installed: nothing of this device names it any more */
+        s->backing_h = NULL;
+    }
+    pvg_memory_free_live(s);
+    if (s->qmu_image_fd >= 0) close(s->qmu_image_fd);
+    if (s->qmu_prev_image_fd >= 0) close(s->qmu_prev_image_fd);
+    g_free(s->qmu_path);
+    g_free(s->spirv_cache_dir);
+    g_free(s);
+    if (!g && g_pvg_bridge) {
+        munmap(g_pvg_bridge, pvg_mapper_bridge_bytes());
+        g_pvg_bridge = NULL;
+    }
+    return pvg_module_residue ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ control */
+static int pvg_core_control(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply)
+{
+    PvgState *s = priv;
+    char text[1024];
+
+    if (s->producers_stuck) {
+        reply->fn(reply->host, -ENODEV, "device is down after a failed producer barrier");
+        return 0;
+    }
+    if (!strcmp(line, "info")) {
+        struct stat st_scan, st_dmabuf;
+        unsigned long scan_ino = s->scan.fd >= 0 && fstat(s->scan.fd, &st_scan) == 0 ? (unsigned long)st_scan.st_ino : 0;
+        unsigned long dmabuf_ino = s->scan.dmabuf_fd >= 0 && fstat(s->scan.dmabuf_fd, &st_dmabuf) == 0 ?
+                                   (unsigned long)st_dmabuf.st_ino : 0;
+
+        g_snprintf(text, sizeof(text), "build=%s generation=%" PRIu64 " reloads=%" PRIu64 " qmu=%s irqs=%" PRIu64
+                   " irqs_dropped=%" PRIu64 " regions=%u scanout=%ux%u seq=%" PRIu64 " scan_ino=%lu dmabuf_ino=%lu"
+                   " vram=%p handshake_gen=%" PRIu64 " ui=%ux%u ui_mm=%ux%u ui_accepted=%d cursor_serial=%" PRIu64,
+                   PVG_CORE_BUILD_ID, s->core_generation, s->reload_count, s->qmu_path ? s->qmu_path : "?",
+                   (uint64_t)pvg_atomic_read(&s->irq_count), s->irq_dropped, s->mem.ntab, s->scan.width,
+                   s->scan.height, s->scan.seq, scan_ino, dmabuf_ino, (void *)s->vram, s->handshake_generation,
+                   s->ui_info_last.width, s->ui_info_last.height, s->ui_info_last.width_mm, s->ui_info_last.height_mm,
+                   (int)s->ui_info_accepted, s->cursor.serial);
+        reply->fn(reply->host, 0, text);
+        return 0;
+    }
+    g_snprintf(text, sizeof(text), "unknown core command '%.200s' (core: info; shim: status, abi, reload)", line);
+    reply->fn(reply->host, -EINVAL, text);
+    return 0;
+}
+
+static const uvg_core_ops pvg_core_ops = {
+    .size = sizeof(uvg_core_ops),
+    .abi_major = UVG_CORE_ABI_MAJOR,
+    .abi_minor = UVG_CORE_ABI_MINOR,
+    .name = "uniq-vgpu-core",
+    .build_id = PVG_CORE_BUILD_ID,
+    .envelope = PVG_ENVELOPE_VERSION,
+    .describe = pvg_core_describe,
+    .probe = pvg_core_probe,
+    .create = pvg_core_create,
+    .export_state = pvg_core_export,
+    .free_record = pvg_core_free_record,
+    .retire = pvg_core_retire,
     .teardown = pvg_teardown,
+    .bar0_access = pvg_core_bar0,
+    .intx_state = pvg_core_intx_state,
     .reset = pvg_reset,
-    .get_scanout = pvg_get_scanout,
-    .flags = QDP_F_PLUGIN_DAMAGE,
     .quiesce = pvg_quiesce,
     .resume = pvg_resume,
     .dma_register = pvg_dma_register,
     .dma_unregister = pvg_dma_unregister,
+    .get_scanout = pvg_get_scanout,
     .get_cursor = pvg_get_cursor,
     .ui_info = pvg_ui_info,
-    .abi_tag = pvg_abi_tag,
     .swap = pvg_swap,
-    .reload = pvg_reload_op,
+    .reload_backend = pvg_reload_op,
     .backend_report = pvg_backend_report,
+    .control = pvg_core_control,
 };
 
 __attribute__((visibility("default")))
-const qdp_device_ops *qdp_plugin_v1(void) { return &ops; }
+const uvg_core_ops *uvg_core_v1(void) { return &pvg_core_ops; }

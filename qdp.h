@@ -1,5 +1,5 @@
 /*
- * qdp.h - qdev-host plugin ABI, versions 1, 2 and 3
+ * qdp.h - qdev-host plugin ABI, versions 1 to 5
  *
  * A plugin implements one PCI device for a stock QEMU through vfio-user.
  * The host owns the libvfio-user context, the socket, the main loop and the
@@ -10,7 +10,7 @@
  * ABI rules: this header only; the plugin links against libvfio-user and
  * nothing of the host. New fields are appended; abi_version bumps on
  * incompatible changes. The host loads plugins of every version it knows
- * (1 to 3) and touches only the fields of the plugin's version.
+ * (1 to 5) and touches only the fields of the plugin's version.
  *
  * Version 2 (GPU plugins) adds:
  *  - guest RAM regions with their backing fd and file offset (dma_register /
@@ -25,6 +25,13 @@
  * for (window resized, fullscreen entered or left), from Display1 SetUIInfo
  * or the control socket. A v2 plugin is loaded and served as before.
  *
+ * Version 4 adds reload() and backend_report() (in-process backend reload).
+ *
+ * Version 5 adds control(): a generic command line for the plugin with an
+ * asynchronous reply (UD-1 L9c), from the control socket verb
+ * "core [--vm-stopped|--vm-paused] [--quiesced] LINE". The host parses no
+ * verb of LINE.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef QDP_H
@@ -34,11 +41,19 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-#define QDP_ABI_VERSION 4
+#define QDP_ABI_VERSION 5
 #define QDP_ABI_VERSION_MIN 1
 
 /* v4 reload() flags */
 #define QDP_RELOAD_RESET 1u    /* trigger the in-place device-reset re-handshake */
+
+/* v5 control() flags: the host state the command runs in */
+#define QDP_CONTROL_QUIESCED   1u  /* the host quiesced the device around the call (core --quiesced) */
+#define QDP_CONTROL_VM_STOPPED 2u  /* the guest's vCPUs are stopped (core --vm-stopped/--vm-paused), or no
+                                      vfio-user client is attached */
+#define QDP_CONTROL_ATTACHED   4u  /* a vfio-user client (guest) is attached */
+/* the longest reply text the host passes on (bytes, without the "ok "/"err " prefix, NUL included) */
+#define QDP_CONTROL_REPLY_MAX  4096u
 
 /* Current scanout of a display plugin. fd is a memfd/shm fd the host may dup
  * and pass to display listeners (ScanoutMap); the plugin keeps it open. */
@@ -172,6 +187,18 @@ typedef struct qdp_host_env {
     const qdp_host_ops *host_ops;  /* never NULL for a v2 plugin */
 } qdp_host_env;
 
+/* ---------------------------------------------------------------- ABI v5 */
+
+/* The reply channel of one control() call.  fn(host, status, text): status 0
+ * is success ("ok <text>"), < 0 a failure (-errno; "err <text>", or the errno
+ * text when text is empty or NULL).  text is one line; the host turns
+ * newlines into spaces and cuts it at QDP_CONTROL_REPLY_MAX - 1 bytes. */
+typedef struct qdp_control_reply {
+    uint32_t size;               /* sizeof(qdp_control_reply) of the host */
+    void    *host;               /* first argument of fn */
+    void   (*fn)(void *host, int status, const char *text);
+} qdp_control_reply;
+
 typedef struct qdp_device_ops {
     uint32_t    abi_version;     /* QDP_ABI_VERSION the plugin was built for */
     const char *name;            /* "tb-vga" */
@@ -297,6 +324,20 @@ typedef struct qdp_device_ops {
      * the build banner, reload count, handshake generation, and error / GPU-
      * restart counters.  Returns buf, or NULL if unsupported. */
     const char *(*backend_report)(void *priv, char *buf, size_t len);
+
+    /* ------------------------------------------------------------ v5
+     * A command line for the plugin (host main loop; the host reads it only
+     * when abi_version >= 5).  Returns 0 when the plugin took the request:
+     * reply->fn is then called exactly once, from any thread, before or
+     * after control() returns, and *reply stays valid until then.  Returns
+     * -errno to refuse it (reply->fn is never called).  flags: QDP_CONTROL_*.
+     * With QDP_CONTROL_QUIESCED the host's quiesce bracket covers this call
+     * only (quiesce before, resume right after it returns, as for reload),
+     * so a command that needs the device quiesced does that work before it
+     * returns; its reply may still come later.  With --vm-stopped the guest's
+     * vCPUs stay stopped until the reply has arrived.  One request per
+     * control-socket client is in flight at a time. */
+    int (*control)(void *priv, const char *line, uint32_t flags, const qdp_control_reply *reply);
 } qdp_device_ops;
 
 /* The single exported symbol of a plugin shared object. */

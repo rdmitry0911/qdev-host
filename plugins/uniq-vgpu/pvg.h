@@ -30,6 +30,7 @@
 #include <glib.h>
 
 #include "qdp.h"
+#include "uvg-core.h"
 #include "qmu/qmetal_unified.h"
 #include "qmu/qmu_owned_display_frame.h"
 #include "qmu-private/qmu_guest_ram_region_v1.h"
@@ -217,9 +218,10 @@ typedef struct PvgRegion {
 typedef struct PvgMemory {
     pthread_rwlock_t tab_lock;   /* lookup table; writers: host thread only */
     PvgRegion **tab;             /* sorted by iova */
-    unsigned ntab;
+    unsigned ntab, tab_cap;      /* entries, allocated entries */
     pthread_mutex_t live_lock;   /* refcounts and the live list */
-    GPtrArray *live;             /* every region with refs > 0 */
+    PvgRegion **live;            /* every region with refs > 0 (unordered; checked growth, r4 item 8) */
+    unsigned nlive, live_cap;
     uint64_t next_serial;
     /* Topology publication seqlock (fork: AgfxTopologySeq): odd while the
      * host is changing the map (quiesce .. resume, or one register). */
@@ -306,9 +308,18 @@ typedef struct PvgState {
     /* last accepted UI size request (host main loop only) */
     bool ui_info_accepted;
     qdp_ui_info ui_info_last;
+    int qmu_image_fd;              /* UD1-W6: the exact image of the libmlapi this Session runs on (-1: unknown) */
+    int qmu_prev_image_fd;         /* the previous instance's image, kept until the next switch (rollback) */
+    bool producers_stuck;          /* UD1-W6: a Session whose callback producers did not quiesce */
+    void *stuck_next;              /* UD1-W6: this core copy's list of states whose producers did not quiesce */
 
     vfu_ctx_t *vfu;
     const qdp_host_ops *host_ops;
+    /* UD-1 H-A: the shim this core runs under (its libvfio-user trampolines, region registry, quiesce state) */
+    const uvg_shim_services *svc;
+    bool exported;                /* export_state() handed the device to a successor: only retire() follows */
+    uint64_t core_generation;     /* core reloads this device has been through */
+    bool create_restores_list;    /* the Session being created resumes a state with the client's list (item 6) */
     /* qdp v2: host services only between setup() returning and teardown() */
     int host_open;                /* atomic */
 
@@ -359,6 +370,7 @@ typedef struct PvgState {
     PvgRenderJob *render_head, *render_tail;
     bool render_stop;
     bool render_started;
+    int render_nstarted;           /* render threads actually started (joined exactly) */
 
     /* bootstrap present queue (fork: agfx-present, PGEFIPresentQueue) */
     pthread_t present_thread;
@@ -462,6 +474,13 @@ void pvg_memory_dma_unregister(PvgState *s, const qdp_dma_region *r);
 void pvg_memory_quiesce(PvgState *s);
 void pvg_memory_resume(PvgState *s);
 void pvg_memory_reopen_after_lost_conn(PvgState *s);
+/* UD-1 H-A: drop every table entry of a device handed to a successor core (whose own table is replayed by the shim);
+ * returns the regions still pinned (a mapping QMetal did not unmap) */
+unsigned pvg_memory_release_all(PvgState *s);
+void pvg_memory_free_live(PvgState *s);
+int pvg_memory_dma_register_checked(PvgState *s, const qdp_dma_region *r);
+/* the core's test build: a one-shot fault point under UVG_TEST_FAULT_DIR (false in a shipped core) */
+bool pvg_test_fault_point(const char *point);
 
 /* table read section (the fork's RCU read section); nests per thread */
 void pvg_memory_read_enter(PvgState *s);
