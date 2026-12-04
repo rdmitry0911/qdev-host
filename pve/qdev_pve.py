@@ -9,8 +9,10 @@ processes, and the standard guest hookscript mechanism for VM start/stop.
 from __future__ import annotations
 import json, os, re, shlex, shutil, socket, subprocess, sys, tempfile, time
 import fcntl
+import select
+import struct
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import wraps
 from pathlib import Path
 
@@ -671,6 +673,172 @@ class KmsUnknown(QdevError):
 class KmsInconsistent(KmsUnknown):
     """A complete mutation reply names a different output than the one the caller qualified."""
 
+class KmsNotApplied(QdevError):
+    """The host confirmed that a reserved mutation was cancelled before it ran."""
+
+_SO_PEERPIDFD = 77                 # Linux UAPI asm-generic/socket.h; Python may not name it yet
+
+def _peer_pid(sock: socket.socket) -> int:
+    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[0]
+
+def _peer_alive(pidfd: int) -> bool:
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN | select.POLLERR | select.POLLHUP)
+    return not poller.poll(0)
+
+class _KmsPeer:
+    def __init__(self, pid: int, pidfd: int):
+        self.pid = pid
+        self.pidfd = pidfd
+
+    def matches(self, sock: socket.socket) -> bool:
+        return _peer_pid(sock) == self.pid and _peer_alive(self.pidfd)
+
+def _socket_line(sock: socket.socket, line: str) -> str:
+    sock.sendall((line.rstrip("\n") + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise OSError("reply ended before newline")
+        buf += chunk
+    return buf.decode(errors="replace").split("\n", 1)[0].strip()
+
+@contextmanager
+def _admit_status(control_path, prefix: str):
+    """Keep the kernel reference to the exact peer that supplied the admitted status."""
+    pidfd = -1
+    try:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5.0)
+                sock.connect(str(control_path))
+                pid = _peer_pid(sock)
+                pidfd = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD)
+                os.set_inheritable(pidfd, False)
+                peer = _KmsPeer(pid, pidfd)
+                if not peer.matches(sock):
+                    raise OSError("control peer exited during admission")
+                reply = _socket_line(sock, f"{prefix} status")
+                if not peer.matches(sock):
+                    raise OSError("control peer exited during admission")
+            st = parse_kms_status(reply)
+            st["via"] = prefix
+        except OSError as e:
+            raise QdevError(f"cannot qualify the control peer for {control_path}: {e}") from e
+        yield st, peer
+    finally:
+        if pidfd >= 0:
+            os.close(pidfd)
+
+def _status_on_peer(control_path, prefix: str, peer: _KmsPeer) -> dict:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(5.0)
+            sock.connect(str(control_path))
+            if not peer.matches(sock):
+                raise OSError("the admitted control peer changed")
+            reply = _socket_line(sock, f"{prefix} status")
+            if not peer.matches(sock):
+                raise OSError("the admitted control peer exited")
+        st = parse_kms_status(reply)
+        st["via"] = prefix
+        return st
+    except OSError as e:
+        raise QdevError(f"cannot read status from the admitted control peer: {e}") from e
+
+def _legacy_on_peer(control_path, line: str, timeout: float, peer: _KmsPeer) -> str:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(control_path))
+            if not peer.matches(sock):
+                raise KmsNotApplied(f"{line}: the admitted control peer changed before the mutation was sent")
+            reply = _socket_line(sock, line)
+            if not peer.matches(sock):
+                raise KmsUnknown(f"{line}: the control peer exited after sending its reply; live state is UNKNOWN")
+            return reply
+    except OSError as e:
+        raise KmsUnknown(f"{line}: no reply ({e})") from e
+
+def _tagged_control(control_path, prefix: str, line: str, timeout: float, expected_peer: _KmsPeer | None = None,
+                    ok_re=None) -> str:
+    """Send a pinned mutation and settle an unusable reply on the same live peer when supported."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    pidfd = -1
+    try:
+        try:
+            sock.connect(str(control_path))
+        except OSError as e:
+            raise KmsUnknown(f"{line}: no reply ({e})") from e
+        if expected_peer is not None:
+            try:
+                if not expected_peer.matches(sock):
+                    raise KmsNotApplied(f"{line}: the admitted control peer changed before the mutation was sent")
+                peer = expected_peer.pid
+                pidfd = os.dup(expected_peer.pidfd)
+            except OSError as e:
+                raise KmsNotApplied(f"{line}: cannot qualify the admitted peer before the mutation ({e})") from e
+        else:
+            try:
+                peer = _peer_pid(sock)
+                pidfd = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD)
+                os.set_inheritable(pidfd, False)
+                if not _peer_alive(pidfd):
+                    raise OSError("control peer already exited")
+            except OSError:
+                if pidfd >= 0:
+                    os.close(pidfd); pidfd = -1
+                sock.close()
+                return control_cmd(control_path, line, timeout=timeout)
+        try:
+            reserved = _socket_line(sock, f"{prefix} op reserve")
+        except OSError as e:
+            raise KmsNotApplied(f"{line}: reservation failed before the mutation was sent ({e})") from e
+        if reserved.startswith("err usage:") or reserved.startswith("err unknown command"):
+            sock.close()
+            return (_legacy_on_peer(control_path, line, timeout, expected_peer) if expected_peer is not None
+                    else control_cmd(control_path, line, timeout=timeout))
+        match = re.fullmatch(r"ok op ([1-9][0-9]{0,19})", reserved)
+        if not match or int(match.group(1)) > (1 << 64) - 1:
+            raise KmsNotApplied(f"{line}: reservation refused or malformed ({reserved}); nothing was sent")
+        ticket = match.group(1)
+        if not _peer_alive(pidfd):
+            raise KmsNotApplied(f"{line}: control peer exited before the mutation was sent")
+        try:
+            reply = _socket_line(sock, f"{line} op={ticket}")
+            if not _peer_alive(pidfd):
+                raise KmsUnknown(f"{line}: the control peer exited after sending its reply; live state is UNKNOWN")
+            if ok_re is None or reply.startswith("err ") or ok_re.fullmatch(reply):
+                return reply
+            original = f"unexpected reply {reply!r}"
+        except OSError as e:
+            original = str(e)
+        sock.close()
+        if not _peer_alive(pidfd):
+            raise KmsUnknown(f"{line}: unusable reply ({original}); the original control peer exited")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as settle:
+                settle.settimeout(timeout)
+                settle.connect(str(control_path))
+                if _peer_pid(settle) != peer or not _peer_alive(pidfd):
+                    raise KmsUnknown(f"{line}: unusable reply ({original}); the control peer changed")
+                result = _socket_line(settle, f"{prefix} op cancel {ticket}")
+                if not _peer_alive(pidfd):
+                    raise KmsUnknown(f"{line}: unusable reply ({original}); the original control peer exited")
+        except OSError as e:
+            raise KmsUnknown(f"{line}: unusable reply ({original}); settlement failed ({e})") from e
+        if result == "ok op cancelled":
+            raise KmsNotApplied(f"{line}: cancelled before execution")
+        if result.startswith("ok op result "):
+            return result[len("ok op result "):]
+        raise KmsUnknown(f"{line}: unusable reply ({original}); settlement is unknown ({result})")
+    finally:
+        sock.close()
+        if pidfd >= 0:
+            os.close(pidfd)
+
 _KV_RE = re.compile(r"^[a-z_]+=\S+$")
 _KMS_PICTURE = (r"(?:[0-9]+x[0-9]+@[0-9]+ (?:exact|centered) (?:zero-copy|copy)|"
                 r"no-scanout \(mode set with the first frame\))")
@@ -736,10 +904,14 @@ def _attach_line(prefix: str, spec: str, copy: bool, follow: bool, take_console:
     return " ".join([prefix, "attach", spec] + (["copy"] if copy else []) + (["follow"] if follow else ["no-follow"]) +
                     (["take-console"] if take_console else []) + ([f"gen={gen}"] if gen is not None else []))
 
-def _mutate(control_path, line: str, ok_re, timeout: float) -> str:
+def _mutate(control_path, line: str, ok_re, timeout: float, prefix: str | None = None, gen: int | None = None,
+            peer: _KmsPeer | None = None) -> str:
     """One mutation: its 'ok ...' reply; QdevError for a delivered refusal; KmsUnknown for a lost/malformed reply."""
     try:
-        r = control_cmd(control_path, line, timeout=timeout)
+        r = (_tagged_control(control_path, prefix, line, timeout, peer, ok_re) if prefix is not None and gen is not None
+             else control_cmd(control_path, line, timeout=timeout))
+    except (KmsUnknown, KmsNotApplied):
+        raise
     except QdevError as e:
         raise KmsUnknown(f"{line}: no reply ({e})")
     if r.startswith("err "):
@@ -749,7 +921,8 @@ def _mutate(control_path, line: str, ok_re, timeout: float) -> str:
     return r
 
 def display_attach(control_path, spec: str, copy: bool = False, follow: bool = False, take_console: bool = False,
-                   timeout: float = 15.0, prefix: str | None = None, gen: int | None = None) -> str:
+                   timeout: float = 15.0, prefix: str | None = None, gen: int | None = None,
+                   _peer: _KmsPeer | None = None) -> str:
     """Bind the monitor SPEC to the running device; returns the device's reply ('ok attached ...')."""
     if not KMS_RE.match(spec or ""):
         raise QdevError("KMS output must look like /dev/dri/cardN:CONNECTOR")
@@ -757,14 +930,14 @@ def display_attach(control_path, spec: str, copy: bool = False, follow: bool = F
     follow_terminal = _KMS_FOLLOW if follow else ""
     ok_re = re.compile(rf"ok attached {re.escape(_short(spec))} {_KMS_PICTURE}{follow_terminal}")
     try:
-        return _mutate(control_path, _attach_line(p, spec, copy, follow, take_console, gen), ok_re, timeout)
+        return _mutate(control_path, _attach_line(p, spec, copy, follow, take_console, gen), ok_re, timeout, p, gen, _peer)
     except KmsUnknown:
         raise
     except QdevError as e:
         raise QdevError(f"attach {spec}: {e}")
 
 def display_detach(control_path, timeout: float = 15.0, prefix: str | None = None, gen: int | None = None,
-                   expected_spec: str | None = None) -> str:
+                   expected_spec: str | None = None, _peer: _KmsPeer | None = None) -> str:
     """Unbind the device's monitor (master dropped); 'ok detached ...' or 'ok detached-degraded ...' (released, a
     restore step refused: the reply names it)."""
     p = prefix or kms_prefix(control_path)
@@ -772,7 +945,7 @@ def display_detach(control_path, timeout: float = 15.0, prefix: str | None = Non
                        rf"cursor={_KMS_ERR} crtc={_KMS_ERR} dpms={_KMS_ERR} "
                        rf"\(master dropped, the card is free\)){_KMS_FLIPS}")
     try:
-        reply = _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout)
+        reply = _mutate(control_path, f"{p} detach" + (f" gen={gen}" if gen is not None else ""), ok_re, timeout, p, gen, _peer)
         # The producer's error fields are nonnegative C int values on the supported Linux hosts.
         if any(int(v) > 0x7fffffff for v in re.findall(r"(?:cursor|crtc|dpms)=([0-9]+)", reply)):
             raise KmsUnknown(f"{p} detach: error number out of range in reply {reply!r}")
@@ -843,11 +1016,14 @@ def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> li
     conf, dev = display_device(vmid, dev_id)
     cp = device_control(vmid, dev["id"])
     p = kms_prefix(cp)
-    st = display_status(cp, p)
+    with _admit_status(cp, p) as (st, peer):
+        return _display_detach_qualified(vmid, dev, cp, p, st, peer, persist)
+
+def _display_detach_qualified(vmid: int, dev: dict, cp, p: str, st: dict, peer: _KmsPeer, persist: bool) -> list[str]:
     if not st["attached"]:
         raise QdevError(f"VM {vmid} {dev['id']}: not attached")
     try:
-        r = display_detach(cp, prefix=p, gen=st["gen"], expected_spec=st["spec"])
+        r = display_detach(cp, prefix=p, gen=st["gen"], expected_spec=st["spec"], _peer=peer)
     except KmsInconsistent as e:
         raise QdevError(f"VM {vmid}: {e}; check display-status before retrying")
     out = [f"VM {vmid} {dev['id']}: {r}"]
@@ -860,9 +1036,9 @@ def display_detach_vm(vmid: int, dev_id: str | None, persist: bool = True) -> li
         out.append(f"VM {vmid} {dev['id']}: kms cleared")
     return out
 
-def _reconcile(cp, prefix: str, who: str) -> dict:
+def _reconcile(cp, prefix: str, who: str, peer: _KmsPeer | None = None) -> dict:
     try:
-        return display_status(cp, prefix)
+        return _status_on_peer(cp, prefix, peer) if peer is not None else display_status(cp, prefix)
     except QdevError as e:
         raise QdevError(f"{who}: the reply was lost and its status cannot be read ({e}): the state is UNKNOWN; "
                         f"check qdevctl display-status before anything else")
@@ -885,13 +1061,18 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
     from the device's status.  Neither guest is touched.  The saved kms= follows only a completed move: B's config
     is written before A's is cleared.  An unsaved source or a concurrent config writer can leave saved ownership
     unconfirmed if persistence fails."""
+    with ExitStack() as peers:
+        return _display_move_qualified(src_vmid, dst_vmid, src_id, dst_id, follow, take_console, persist, peers)
+
+def _display_move_qualified(src_vmid, dst_vmid, src_id, dst_id, follow, take_console, persist, peers):
     conf_a, dev_a = display_device(src_vmid, src_id)
     conf_b, dev_b = display_device(dst_vmid, dst_id)
     if src_vmid == dst_vmid and dev_a["id"] == dev_b["id"]:
         raise QdevError(f"VM {src_vmid} {dev_a['id']} is both the source and the destination")
     cp_a, cp_b = device_control(src_vmid, dev_a["id"]), device_control(dst_vmid, dev_b["id"])
     pa, pb = kms_prefix(cp_a), kms_prefix(cp_b)
-    st_a, st_b = display_status(cp_a, pa), display_status(cp_b, pb)
+    st_a, peer_a = peers.enter_context(_admit_status(cp_a, pa))
+    st_b, peer_b = peers.enter_context(_admit_status(cp_b, pb))
     if not st_a["attached"]:
         raise QdevError(f"VM {src_vmid} {dev_a['id']} drives no monitor")
     if st_b["attached"]:
@@ -911,32 +1092,28 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
     out = [f"move {spec}: VM {src_vmid} {dev_a['id']} -> VM {dst_vmid} {dev_b['id']}"]
     # 1. A lets go of the card
     try:
-        out.append(f"VM {src_vmid}: {display_detach(cp_a, prefix=pa, gen=st_a['gen'], expected_spec=spec)}")
+        out.append(f"VM {src_vmid}: {display_detach(cp_a, prefix=pa, gen=st_a['gen'], expected_spec=spec, _peer=peer_a)}")
     except KmsInconsistent as e:
         raise QdevError(f"move {spec}: VM {src_vmid}'s detach reply is inconsistent ({e}); "
                         f"check both device statuses before retrying")
     except KmsUnknown as e:
-        now = _reconcile(cp_a, pa, f"VM {src_vmid}")
-        if now["attached"]:
-            raise QdevError(f"move {spec}: VM {src_vmid}'s detach reply was lost ({e}) and it still drives "
-                            f"{now['spec']} (gen {now['gen']}): nothing was moved")
-        out.append(f"VM {src_vmid}: detach reply lost ({e}); its status says detached (gen {now['gen']})")
+        now = _reconcile(cp_a, pa, f"VM {src_vmid}", peer_a)
+        observed = f"drives {now['spec']}" if now["attached"] else "reports detached"
+        raise QdevError(f"move {spec}: VM {src_vmid}'s detach outcome is UNKNOWN ({e}); its status {observed} "
+                        f"(gen {now['gen']}), but the earlier request may still execute; check both device statuses")
     except QdevError as e:
         raise QdevError(f"move {spec}: VM {src_vmid} refused to detach: {e}; nothing was changed")
     # 2. B takes it; a refusal gives it back to A
     def rollback(why: str) -> None:
-        now = _reconcile(cp_a, pa, f"VM {src_vmid}")
+        now = _reconcile(cp_a, pa, f"VM {src_vmid}", peer_a)
         try:
-            back = display_attach(cp_a, spec, copy_a, follow_a, take_a, prefix=pa, gen=now["gen"])
+            back = display_attach(cp_a, spec, copy_a, follow_a, take_a, prefix=pa, gen=now["gen"], _peer=peer_a)
         except KmsUnknown as e2:
-            back_st = _reconcile(cp_a, pa, f"VM {src_vmid}")
-            if _matches_attach(back_st, spec, copy_a, follow_a, take_a):
-                raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back (VM {src_vmid}'s reply was "
-                                f"lost, its status says attached)")
+            back_st = _reconcile(cp_a, pa, f"VM {src_vmid}", peer_a)
             observed = (f"VM {src_vmid} now drives {_observed_attach(back_st)}" if back_st["attached"]
                         else f"VM {src_vmid} reports detached")
             raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid}: {e2}; {observed}; "
-                            f"ownership of {spec} is UNKNOWN; check both device statuses before retrying "
+                            f"ownership of {spec} is UNKNOWN and the earlier request may still execute; check both device statuses before retrying "
                             f"(this move did not update VM {src_vmid}'s saved kms=)")
         except QdevError as e2:
             raise QdevError(f"move {spec} failed: VM {dst_vmid}: {why}; rollback to VM {src_vmid} failed too: {e2}; "
@@ -944,17 +1121,13 @@ def display_move(src_vmid: int, dst_vmid: int, src_id: str | None = None, dst_id
                             f"(this move did not update VM {src_vmid}'s saved kms=)")
         raise QdevError(f"move {spec} refused by VM {dst_vmid}: {why}; rolled back, VM {src_vmid}: {back}")
     try:
-        r = display_attach(cp_b, spec, copy_a, follow_b, take_b, prefix=pb, gen=st_b["gen"])
+        r = display_attach(cp_b, spec, copy_a, follow_b, take_b, prefix=pb, gen=st_b["gen"], _peer=peer_b)
         out.append(f"VM {dst_vmid}: {r}")
     except KmsUnknown as e:
-        now = _reconcile(cp_b, pb, f"VM {dst_vmid}")
-        if _matches_attach(now, spec, copy_a, follow_b, take_b):
-            out.append(f"VM {dst_vmid}: attach reply lost ({e}); its status says attached {spec} (gen {now['gen']})")
-        elif now["attached"]:
-            raise QdevError(f"move {spec}: VM {dst_vmid}'s attach reply was lost and it drives {_observed_attach(now)}: "
-                            f"the state is UNKNOWN; VM {src_vmid} was detached")
-        else:
-            rollback(f"attach reply lost ({e}) and not attached")
+        now = _reconcile(cp_b, pb, f"VM {dst_vmid}", peer_b)
+        observed = f"drives {_observed_attach(now)}" if now["attached"] else "reports detached"
+        raise QdevError(f"move {spec}: VM {dst_vmid}'s attach reply was lost and it {observed}: "
+                        f"the state is UNKNOWN and the earlier request may still execute; VM {src_vmid} was detached")
     except QdevError as e:
         rollback(str(e))
     # 3. The saved owner: B first, then A. An unsaved source and concurrent writers need separate qualification.

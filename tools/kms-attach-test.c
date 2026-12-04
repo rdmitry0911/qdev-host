@@ -1127,6 +1127,122 @@ static void qh09_zc_refusal_errno(void)
         kmsb_free(b);
     }
 }
+
+/* A host-owned ticket must identify one executed command or prevent a delayed cancelled command from running. */
+static unsigned long long qh_op_reserve(kmsb_t *b, char *reply, size_t n)
+{
+    unsigned long long id = 0;
+    char tail;
+    kmsb_control(b, "op reserve", reply, n);
+    return sscanf(reply, "ok op %llu%c", &id, &tail) == 1 ? id : 0;
+}
+static void qh_operation_identity(void)
+{
+    char r[1024], line[256], terminal[1024], expected[1050];
+    reset(&P_AMDGPU_DGPU);
+    kmsb_t *b = mkb();
+    unsigned long long first = qh_op_reserve(b, r, sizeof(r));
+    unsigned long long second = qh_op_reserve(b, r, sizeof(r));
+    CHECK(first && second && first != second, "QH-KMS-17a reservations get distinct process-lifetime tickets (%s)", r);
+    if (!first) first = 1;
+    if (!second) second = 2;
+    snprintf(line, sizeof(line), "attach /dev/dri/card7:DP-1 gen=0 op=%llu", first);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strncmp(r, "err op stale", 12) && D.opens == 0, "QH-KMS-17b an overwritten ticket cannot mutate (%s)", r);
+    snprintf(line, sizeof(line), "op cancel %llu", second);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strcmp(r, "ok op cancelled"), "QH-KMS-17c an unexecuted reservation is cancelled (%s)", r);
+    snprintf(line, sizeof(line), "attach /dev/dri/card7:DP-1 gen=0 op=%llu", second);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strncmp(r, "err op stale", 12) && D.opens == 0, "QH-KMS-17d a delayed cancelled command cannot mutate (%s)", r);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    unsigned long long own = qh_op_reserve(b, r, sizeof(r));
+    if (!own) own = 3;
+    snprintf(line, sizeof(line), "attach /dev/dri/card7:DP-1 gen=0 op=%llu", own);
+    kmsb_control(b, line, terminal, sizeof(terminal));
+    snprintf(line, sizeof(line), "op cancel %llu", own);
+    kmsb_control(b, line, r, sizeof(r));
+    snprintf(expected, sizeof(expected), "ok op result %s", terminal);
+    CHECK(!strncmp(terminal, "ok attached ", 12) && !strcmp(r, expected) && kmsb_kms(b),
+          "QH-KMS-17e a completed ticket retains its exact attach terminal (%s)", r);
+    snprintf(line, sizeof(line), "attach /dev/dri/card7:DP-1 gen=0 op=%llu", own);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strncmp(r, "err op stale", 12) && D.opens == 1,
+          "QH-KMS-17f a completed ticket cannot execute a second time (%s)", r);
+    unsigned long long detach_id = qh_op_reserve(b, r, sizeof(r));
+    if (!detach_id) detach_id = 4;
+    D.fail_dpms_set = 1;
+    kmsb_status st; kmsb_get_status(b, &st);
+    snprintf(line, sizeof(line), "detach gen=%llu op=%llu", (unsigned long long)st.generation, detach_id);
+    kmsb_control(b, line, terminal, sizeof(terminal));
+    snprintf(line, sizeof(line), "op cancel %llu", detach_id);
+    kmsb_control(b, line, r, sizeof(r));
+    snprintf(expected, sizeof(expected), "ok op result %s", terminal);
+    CHECK(strstr(terminal, "detached-degraded") && strstr(terminal, "dpms=EIO") && !strcmp(r, expected) && nothing_held(),
+          "QH-KMS-17g a completed ticket retains the exact degraded detach terminal (%s)", r);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    unsigned long long stale = qh_op_reserve(b, r, sizeof(r));
+    if (!stale) stale = 5;
+    attach(b, "", terminal, sizeof(terminal)); /* an independent untagged actor advances the generation */
+    snprintf(line, sizeof(line), "detach gen=0 op=%llu", stale);
+    kmsb_control(b, line, terminal, sizeof(terminal));
+    snprintf(line, sizeof(line), "op cancel %llu", stale);
+    kmsb_control(b, line, r, sizeof(r));
+    snprintf(expected, sizeof(expected), "ok op result %s", terminal);
+    CHECK(!strncmp(terminal, "err stale:", 10) && !strcmp(r, expected) && kmsb_kms(b),
+          "QH-KMS-17h a competing generation yields its own retained refusal and keeps the owner (%s)", r);
+    unsigned long long old_instance = qh_op_reserve(b, r, sizeof(r));
+    if (!old_instance) old_instance = 6;
+    kmsb_free(b);
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    unsigned long long new_instance = qh_op_reserve(b, r, sizeof(r));
+    snprintf(line, sizeof(line), "op cancel %llu", old_instance);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(new_instance && new_instance != old_instance && !strncmp(r, "err op unknown", 14),
+          "QH-KMS-17i replacement bindings do not reuse tickets or claim old outcomes (%s)", r);
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    uint64_t saved_issuer = next_operation;
+    next_operation = UINT64_MAX - 1;
+    unsigned long long last = qh_op_reserve(b, r, sizeof(r));
+    kmsb_control(b, "op reserve", r, sizeof(r));
+    CHECK(last == UINT64_MAX && !strcmp(r, "err op exhausted"),
+          "QH-KMS-17j ticket issuer refuses wrap (%s)", r);
+    snprintf(line, sizeof(line), "op cancel %llu", last);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strcmp(r, "ok op cancelled"), "QH-KMS-17k exhaustion preserves the last reservation (%s)", r);
+    next_operation = saved_issuer;
+    struct { char before; char out[1]; char after; } tiny = { 'A', { 'X' }, 'Z' };
+    kmsb_control(b, "op reserve", tiny.out, sizeof(tiny.out));
+    CHECK(tiny.before == 'A' && tiny.out[0] == 0 && tiny.after == 'Z',
+          "QH-KMS-17l a short reservation reply is terminated without overwriting adjacent bytes");
+    kmsb_free(b);
+
+    reset(&P_AMDGPU_DGPU);
+    b = mkb();
+    b->generation = UINT64_MAX - 1;
+    kmsb_control(b, "attach /dev/dri/card7:DP-1 gen=18446744073709551614", r, sizeof(r));
+    unsigned long long at_limit = qh_op_reserve(b, r, sizeof(r));
+    snprintf(line, sizeof(line), "detach gen=18446744073709551615 op=%llu", at_limit);
+    kmsb_control(b, line, r, sizeof(r));
+    CHECK(!strncmp(r, "err gen exhausted", 17) && kmsb_kms(b),
+          "QH-KMS-17m a generation-pinned mutation refuses at exhaustion (%s)", r);
+    kmsb_control(b, "detach", r, sizeof(r));
+    kmsb_status exhausted; kmsb_get_status(b, &exhausted);
+    CHECK(!kmsb_kms(b) && exhausted.generation == UINT64_MAX,
+          "QH-KMS-17n untagged cleanup releases the card without wrapping its generation (%llu)",
+          (unsigned long long)exhausted.generation);
+    kmsb_free(b);
+}
 static void qh10(void)
 {
     reset(&P_AMDGPU_DGPU);
@@ -2180,7 +2296,7 @@ int main(int argc, char **argv)
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh09_zc_refusal_errno(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
     qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh_dpms_after_modeset(); qh06_follow_outcomes(); qh08_unknown_console(); qh08_enumeration_errors(); qh10_refresh_failure(); qh10_edid_identity();
-    qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
+    qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route(); qh_operation_identity();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

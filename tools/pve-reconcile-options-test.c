@@ -47,7 +47,8 @@ static void test(const char *scenario, bool valid, const char *observation)
 }
 int main(void)
 {
-    test("dest_match", true, NULL);
+    test("dest_match", false, "ACTOR requested");
+    test("dest_competitor_same", false, "ACTOR competitor");
     test("dest_copy", false, "copy=1");
     test("dest_follow", false, "follow=1");
     test("dest_take_console", false, "take_console=1");

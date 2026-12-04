@@ -19,7 +19,7 @@ replies reconciled, a malformed reply, pinned generations, the B-first config tr
 private temporary file.
 """
 import importlib.machinery, importlib.util, json, os, shutil, socket, sys, tempfile, threading, unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 from pathlib import Path
 
@@ -39,6 +39,7 @@ class FakeDevice:
         self.lose = {}                       # verb -> "done" (act, then close without a reply) | "notdone" | "bare-ok"
         self.degraded = False                # detach answers "ok detached-degraded ..."
         self.legacy = False                  # the live binding's admission policy
+        self.next_op, self.op, self.op_state, self.op_result = 0, 0, "empty", ""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.path); self.srv.listen(8); self.srv.settimeout(0.2)
@@ -56,14 +57,17 @@ class FakeDevice:
                 continue
             with c:
                 buf = b""
-                while b"\n" not in buf:
+                while True:
                     d = c.recv(4096)
                     if not d:
                         break
                     buf += d
-                line = buf.decode().strip()
-                r = self.reply(line)
-                if r is not None:
+                    if b"\n" not in buf:
+                        continue
+                    raw, buf = buf.split(b"\n", 1)
+                    r = self.reply(raw.decode().strip())
+                    if r is None:
+                        break
                     c.sendall((r + "\n").encode())
 
     def reply(self, line):
@@ -84,23 +88,42 @@ class FakeDevice:
                 return (f"ok attached {self.attached} status=connected mode=64x48@60 exact=1 path=copy zc=addfb2:EINVAL "
                         f"setup=none follow={int('follow' in o)} size_owner={int('follow' in o)} copy={int('copy' in o)} "
                         f"take_console={int('take-console' in o)} legacy={int(self.legacy)} flips=0 gen={self.gen} attaches=1 detaches=0")
+            if w == ["op", "reserve"]:
+                self.next_op += 1
+                self.op, self.op_state, self.op_result = self.next_op, "reserved", ""
+                return f"ok op {self.op}"
+            if len(w) == 3 and w[:2] == ["op", "cancel"]:
+                if w[2] != str(self.op) or self.op_state == "empty":
+                    return "err op unknown"
+                if self.op_state == "done":
+                    return "ok op result " + self.op_result
+                self.op_state = "cancelled"
+                return "ok op cancelled"
             verb = w[0] if w else ""
             pins = [x for x in w[1:] if x.startswith("gen=")]
+            ops = [x for x in w[1:] if x.startswith("op=")]
+            tagged = bool(ops)
+            if tagged and (ops != [f"op={self.op}"] or self.op_state != "reserved"):
+                return "err op stale"
+            def finish(result):
+                if tagged:
+                    self.op_state, self.op_result = "done", result
+                return result
             if pins and int(pins[0][4:]) != self.gen:
-                return f"err stale: the binding is at gen={self.gen}, not {pins[0][4:]} (read kms status again)"
-            args = [x for x in w if not x.startswith("gen=")]
+                return finish(f"err stale: the binding is at gen={self.gen}, not {pins[0][4:]} (read kms status again)")
+            args = [x for x in w if not x.startswith(("gen=", "op="))]
             mode = self.lose.pop(verb, None)
             if mode == "notdone":
                 return None
             if verb == "attach" and len(args) >= 2:
                 if self.attached:
-                    return f"err already attached to {self.attached} (detach first)"
+                    return finish(f"err already attached to {self.attached} (detach first)")
                 if self.refuse_attach:
-                    return self.refuse_attach
+                    return finish(self.refuse_attach)
                 card = args[1].split(":")[0]
                 holder = MASTERS.get(card)
                 if holder is not None and holder is not self:
-                    return f"err drmSetMaster {card}: Device or resource busy (another DRM master holds the device?)"
+                    return finish(f"err drmSetMaster {card}: Device or resource busy (another DRM master holds the device?)")
                 MASTERS[card] = self
                 self.attached, self.opts = args[1], " ".join(args[2:])
                 self.gen += 1
@@ -109,7 +132,7 @@ class FakeDevice:
                     r += " follow 64x48@60.000 queued"
             elif args == ["detach"]:
                 if not self.attached:
-                    return "err not attached"
+                    return finish("err not attached")
                 MASTERS.pop(self.attached.split(":")[0], None)
                 spec, self.attached, self.opts = self.attached, None, ""
                 self.gen += 1
@@ -117,7 +140,8 @@ class FakeDevice:
                      "(master dropped, the card is free)"
                      if self.degraded else f"ok detached {spec.split('/')[-1]}")
             else:
-                return "err usage"
+                return finish("err usage")
+            finish(r)
             if mode == "done":
                 return None
             if mode == "bare-ok":
@@ -184,7 +208,9 @@ class Node:
 
 
 def kms_calls():
-    return [(v, l) for v, l in CALLS if "status" not in l]
+    # These assertions concern mutation ordering; reserve/cancel are tested separately.
+    return [(v, " ".join(w for w in l.split() if not w.startswith("op="))) for v, l in CALLS
+            if " attach " in " " + l + " " or " detach " in " " + l + " "]
 
 
 class DisplayMove(unittest.TestCase):
@@ -340,7 +366,7 @@ class DisplayMoveR3(unittest.TestCase):
         n.dev[145].lose["detach"] = "done"
         CALLS.clear()
         rc, out = n.cli("display-move", 145, 103)
-        self.assertEqual(rc, 0, out); self.assertIn("detach reply lost", out)
+        self.assertEqual(rc, 0, out); self.assertTrue(any("kms op cancel " in line for _, line in CALLS))
         self.assertIsNone(n.dev[145].attached); self.assertEqual(n.dev[103].attached, SPEC)
         self.assertEqual(n.conf_kms(103)[0], SPEC); self.assertIsNone(n.conf_kms(145)[0])
 
@@ -350,7 +376,7 @@ class DisplayMoveR3(unittest.TestCase):
         n.dev[145].lose["detach"] = "notdone"
         CALLS.clear()
         rc, _, err = n.cli_err("display-move", 145, 103)
-        self.assertEqual(rc, 1); self.assertIn("nothing was moved", err)
+        self.assertEqual(rc, 1); self.assertIn("cancelled before execution", err)
         self.assertEqual(n.dev[145].attached, SPEC); self.assertIsNone(n.dev[103].attached)
         self.assertNotIn((103, f"kms attach {SPEC} no-follow gen=0"), CALLS)
         self.assertEqual(n.conf_kms(145)[0], SPEC)
@@ -359,8 +385,9 @@ class DisplayMoveR3(unittest.TestCase):
         n = Node(self)
         n.cli("display-attach", 145, SPEC)
         n.dev[103].lose["attach"] = "done"
+        CALLS.clear()
         rc, out = n.cli("display-move", 145, 103)
-        self.assertEqual(rc, 0, out); self.assertIn("attach reply lost", out)
+        self.assertEqual(rc, 0, out); self.assertTrue(any(v == 103 and "kms op cancel " in line for v, line in CALLS))
         self.assertEqual(n.dev[103].attached, SPEC); self.assertIsNone(n.dev[145].attached)
         self.assertEqual(n.conf_kms(103)[0], SPEC); self.assertIsNone(n.conf_kms(145)[0])
 
@@ -377,8 +404,9 @@ class DisplayMoveR3(unittest.TestCase):
         n = Node(self)
         n.cli("display-attach", 145, SPEC)
         n.dev[103].lose["attach"] = "bare-ok"            # acted, but the reply does not say what
+        CALLS.clear()
         rc, out = n.cli("display-move", 145, 103)
-        self.assertEqual(rc, 0, out); self.assertIn("unexpected reply 'ok'", out)   # reconciled from the status
+        self.assertEqual(rc, 0, out); self.assertTrue(any(v == 103 and "kms op cancel " in line for v, line in CALLS))
         self.assertEqual(n.dev[103].attached, SPEC)
         n2 = Node(self)
         n2.dev[145].lose["attach"] = "bare-ok"
@@ -390,13 +418,14 @@ class DisplayMoveR3(unittest.TestCase):
         n = Node(self)
         n.cli("display-attach", 145, SPEC)
         n.dev[145].gen = 7                               # another caller changed the binding after our status read
-        orig = n.Q.display_status
-        def racing(cp, prefix=None):
-            st = orig(cp, prefix)
-            if str(cp).find("145") >= 0 and st["attached"]:
-                n.dev[145].gen += 1
-            return st
-        n.Q.display_status = racing
+        orig = n.Q._admit_status
+        @contextmanager
+        def racing(cp, prefix):
+            with orig(cp, prefix) as (st, peer):
+                if str(cp).find("145") >= 0 and st["attached"]:
+                    n.dev[145].gen += 1
+                yield st, peer
+        n.Q._admit_status = racing
         rc, _, err = n.cli_err("display-move", 145, 103)
         self.assertEqual(rc, 1); self.assertIn("stale", err); self.assertIn("nothing was changed", err)
         self.assertEqual(n.dev[145].attached, SPEC); self.assertIsNone(n.dev[103].attached)

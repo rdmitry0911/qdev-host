@@ -186,6 +186,20 @@ tools/pve-control-terminal-test: tools/pve-control-terminal-test.c tests/pve/con
 pve-control-terminal-test: tools/pve-control-terminal-test
 	tools/pve-control-terminal-test
 
+# Native assertions for operation-correlated PVE control with a scoped Unix peer.
+tools/pve-op-control-test: tools/pve-op-control-test.c tests/pve/op_control_driver.py pve/qdev_pve.py
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: pve-op-control-test
+pve-op-control-test: tools/pve-op-control-test
+	tools/pve-op-control-test
+
+# Production PVE control plus production KMS binding, with DRM/sysfs doubles.
+tools/pve-kms-op-integration-test: tools/pve-kms-op-integration-test.c tools/kms-attach-test.c tests/pve/op_integration_driver.py kms-bind.c kms-sink.c pve/qdev_pve.py
+	$(CC) $(CFLAGS) -Wno-unused-function -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< $(GLIB_LIBS) $(DRM_LIBS) -lm
+.PHONY: pve-kms-op-integration-test
+pve-kms-op-integration-test: tools/pve-kms-op-integration-test
+	tools/pve-kms-op-integration-test
+
 # Native assertions for truthful move-rollback outcome reporting.
 tools/pve-rollback-outcome-test: tools/pve-rollback-outcome-test.c tests/pve/rollback_outcome_driver.py pve/qdev_pve.py
 	$(CC) $(CFLAGS) -o $@ $<

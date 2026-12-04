@@ -4,11 +4,13 @@ import os
 import sys
 import tempfile
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
 import config_lock_trace as lock_trace
+q._admit_status = lambda cp, prefix: nullcontext((q.display_status(cp, prefix), None))
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"

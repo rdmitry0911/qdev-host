@@ -40,6 +40,9 @@
 #define DRM_CHAR_MAJOR 226          /* include/uapi/drm/drm.h DRM_MAJOR */
 #define FB_MAX_SCAN 8               /* fbdev nodes of one card considered (more: the console state is unknown) */
 
+enum { OP_EMPTY, OP_RESERVED, OP_CANCELLED, OP_DONE };
+/* Host-owned bindings are called on the host main loop.  This issuer remains live across binding replacements. */
+static uint64_t next_operation;
 struct kmsb {
     kmsb_feed feed;
     char sysroot[256];
@@ -51,8 +54,18 @@ struct kmsb {
     guint poll_id;
     char status[32];                /* the connector's last published sysfs status */
     uint64_t generation, attaches, detaches;
+    uint64_t operation;
+    int operation_state;
+    char operation_terminal[704];
     kmsb_monitor_info mon;          /* the last provider snapshot */
 };
+
+/* A saturated generation cannot identify later mutations.  Keep it saturated
+ * so a wrapped value is never mistaken for a previously admitted state. */
+static void advance_generation(kmsb_t *b)
+{
+    if (b->generation != UINT64_MAX) b->generation++;
+}
 
 /* bounded append: *w never passes n - 1, whatever vsnprintf would have written */
 static void app(char *buf, size_t n, size_t *w, const char *fmt, ...)
@@ -351,7 +364,7 @@ void kmsb_poll(kmsb_t *b)
     BLOG("%s:%s: %s -> %s", b->card, b->conn, b->status[0] ? b->status : "?", st);
     snprintf(b->status, sizeof(b->status), "%s", st);
     if (b->feed.connector_status) b->feed.connector_status(b->feed.ctx, st);
-    b->generation++;
+    advance_generation(b);
     announce(b);
 }
 
@@ -490,7 +503,7 @@ int kmsb_attach(kmsb_t *b, const char *spec, const kmsb_attach_opts *o, char *ms
     snprintf(b->status, sizeof(b->status), "%s", kms_observed_status(k));
     b->refresh_failed = false;
     b->attaches++;
-    b->generation++;
+    advance_generation(b);
     b->poll_id = g_timeout_add(1000, poll_cb, b);
     announce(b);
     /* the reply: the mode and path the CRTC acknowledged, or no-scanout (the mode is set with the first frame) */
@@ -531,7 +544,7 @@ int kmsb_detach(kmsb_t *b, char *msg, size_t n)
     b->follow_active = false;
     b->refresh_failed = false;
     b->detaches++;
-    b->generation++;
+    advance_generation(b);
     b->status[0] = 0;
     bool degraded = rep.cursor_err || rep.crtc_err || rep.dpms_err;
     app(msg, n, &w, "%s %s", degraded ? "detached-degraded" : "detached", reply_spec(b));
@@ -632,10 +645,29 @@ static bool parse_gen(const char *a, uint64_t *g)
     return true;
 }
 
+static bool parse_operation(const char *a, uint64_t *op)
+{
+    if (strncmp(a, "op=", 3) || a[3] < '1' || a[3] > '9') return false;
+    char *end; errno = 0;
+    unsigned long long v = strtoull(a + 3, &end, 10);
+    if (errno || *end) return false;
+    *op = v;
+    return true;
+}
+
+static void operation_finish(kmsb_t *b, bool tagged, const char *terminal, char *reply, size_t n)
+{
+    if (tagged) {
+        snprintf(b->operation_terminal, sizeof(b->operation_terminal), "%s", terminal);
+        b->operation_state = OP_DONE;
+    }
+    snprintf(reply, n, "%s", terminal);
+}
+
 /* the attach options of the control line and of --kms-policy: 0, or -EINVAL for an unknown, repeated or conflicting
  * word; gen (if not NULL) takes gen=N */
 static int parse_opts(const char *const *a, int na, kmsb_attach_opts *o, bool allow_strict, bool *strict,
-                      uint64_t *gen, bool *have_gen)
+                      uint64_t *gen, bool *have_gen, uint64_t *op, bool *have_op)
 {
     bool seen_follow = false, seen_copy = false, seen_take = false, seen_verbose = false, seen_strict = false;
     for (int i = 0; i < na; i++) {
@@ -647,6 +679,7 @@ static int parse_opts(const char *const *a, int na, kmsb_attach_opts *o, bool al
         else if (!strcmp(a[i], "verbose")) { seen = &seen_verbose; o->verbose = true; }
         else if (allow_strict && !strcmp(a[i], "strict")) { seen = &seen_strict; *strict = true; }
         else if (gen && parse_gen(a[i], gen)) { if (*have_gen) return -EINVAL; *have_gen = true; continue; }
+        else if (op && parse_operation(a[i], op)) { if (*have_op) return -EINVAL; *have_op = true; continue; }
         else return -EINVAL;
         if (*seen) return -EINVAL;
         *seen = true;
@@ -662,7 +695,7 @@ int kmsb_policy_parse(const char *csv, kmsb_attach_opts *o)
     for (int i = 0; i < na; i++) if (!tok[i][0]) return -EINVAL;
     kmsb_attach_opts t = { 0 };
     bool strict = false;
-    if (parse_opts((const char *const *)tok, na, &t, true, &strict, NULL, NULL) < 0 || !strict || t.copy) return -EINVAL;
+    if (parse_opts((const char *const *)tok, na, &t, true, &strict, NULL, NULL, NULL, NULL) < 0 || !strict || t.copy) return -EINVAL;
     o->legacy = false; o->follow = t.follow; o->take_console = t.take_console;
     if (t.verbose) o->verbose = true;
     return 0;
@@ -677,29 +710,65 @@ void kmsb_control(kmsb_t *b, const char *line, char *reply, size_t n)
         if (argc == KMSB_MAX_ARGS) { snprintf(reply, n, "err too many arguments; " KMSB_USAGE); return; }
         argv[argc++] = tok[i];
     }
-    char msg[640] = "";
-    uint64_t gen = 0; bool have_gen = false;
+    char msg[640] = "", terminal[704];
+    uint64_t gen = 0, op = 0; bool have_gen = false, have_op = false;
+    if (argc == 2 && !strcmp(argv[0], "op") && !strcmp(argv[1], "reserve")) {
+        if (next_operation == UINT64_MAX) { snprintf(reply, n, "err op exhausted"); return; }
+        b->operation = ++next_operation;
+        b->operation_state = OP_RESERVED;
+        b->operation_terminal[0] = 0;
+        snprintf(reply, n, "ok op %llu", (unsigned long long)b->operation);
+        return;
+    }
+    if (argc == 3 && !strcmp(argv[0], "op") && !strcmp(argv[1], "cancel")) {
+        char arg[40];
+        snprintf(arg, sizeof(arg), "op=%s", argv[2]);
+        if (!parse_operation(arg, &op) || op != b->operation || b->operation_state == OP_EMPTY) {
+            snprintf(reply, n, "err op unknown"); return;
+        }
+        if (b->operation_state == OP_DONE) snprintf(reply, n, "ok op result %s", b->operation_terminal);
+        else { b->operation_state = OP_CANCELLED; snprintf(reply, n, "ok op cancelled"); }
+        return;
+    }
     if (argc >= 1 && !strcmp(argv[0], "attach")) {
         if (argc < 2) { snprintf(reply, n, "err " KMSB_USAGE); return; }
         kmsb_attach_opts o = { 0 };
-        if (parse_opts(argv + 2, argc - 2, &o, false, NULL, &gen, &have_gen) < 0) { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        if (parse_opts(argv + 2, argc - 2, &o, false, NULL, &gen, &have_gen, &op, &have_op) < 0) { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        if (have_op && (op != b->operation || b->operation_state != OP_RESERVED)) { snprintf(reply, n, "err op stale"); return; }
+        if (have_op && !have_gen) { operation_finish(b, true, "err op requires gen", reply, n); return; }
+        if (have_gen && b->generation == UINT64_MAX) {
+            operation_finish(b, have_op, "err gen exhausted", reply, n); return;
+        }
         if (have_gen && gen != b->generation) {
-            snprintf(reply, n, "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
+            snprintf(terminal, sizeof(terminal), "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
                      (unsigned long long)b->generation, (unsigned long long)gen);
+            operation_finish(b, have_op, terminal, reply, n);
             return;
         }
         int r = kmsb_attach(b, argv[1], &o, msg, sizeof(msg));
-        snprintf(reply, n, "%s %s", r ? "err" : "ok", msg);
+        snprintf(terminal, sizeof(terminal), "%s %s", r ? "err" : "ok", msg);
+        operation_finish(b, have_op, terminal, reply, n);
     } else if (argc >= 1 && !strcmp(argv[0], "detach")) {
-        if (argc > 2 || (argc == 2 && !parse_gen(argv[1], &gen))) { snprintf(reply, n, "err " KMSB_USAGE); return; }
-        have_gen = argc == 2;
+        if (argc > 3) { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        for (int i = 1; i < argc; i++) {
+            if (parse_gen(argv[i], &gen)) { if (have_gen) { snprintf(reply, n, "err " KMSB_USAGE); return; } have_gen = true; }
+            else if (parse_operation(argv[i], &op)) { if (have_op) { snprintf(reply, n, "err " KMSB_USAGE); return; } have_op = true; }
+            else { snprintf(reply, n, "err " KMSB_USAGE); return; }
+        }
+        if (have_op && (op != b->operation || b->operation_state != OP_RESERVED)) { snprintf(reply, n, "err op stale"); return; }
+        if (have_op && !have_gen) { operation_finish(b, true, "err op requires gen", reply, n); return; }
+        if (have_gen && b->generation == UINT64_MAX) {
+            operation_finish(b, have_op, "err gen exhausted", reply, n); return;
+        }
         if (have_gen && gen != b->generation) {
-            snprintf(reply, n, "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
+            snprintf(terminal, sizeof(terminal), "err stale: the binding is at gen=%llu, not %llu (read kms status again)",
                      (unsigned long long)b->generation, (unsigned long long)gen);
+            operation_finish(b, have_op, terminal, reply, n);
             return;
         }
         int r = kmsb_detach(b, msg, sizeof(msg));
-        snprintf(reply, n, "%s %s", r < 0 ? "err" : "ok", msg);
+        snprintf(terminal, sizeof(terminal), "%s %s", r < 0 ? "err" : "ok", msg);
+        operation_finish(b, have_op, terminal, reply, n);
     } else if (argc == 1 && !strcmp(argv[0], "status")) {
         kmsb_status st; kmsb_get_status(b, &st);
         if (!st.attached) {

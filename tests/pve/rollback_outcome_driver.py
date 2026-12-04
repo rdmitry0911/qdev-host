@@ -6,7 +6,9 @@ import sys
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
 from config_sandbox import isolate
+from contextlib import nullcontext
 _sandbox = isolate(q)
+q._admit_status = lambda cp, prefix: nullcontext((q.display_status(cp, prefix), None))
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"

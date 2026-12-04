@@ -6,7 +6,9 @@ import sys
 sys.path.insert(0, os.path.abspath("pve"))
 import qdev_pve as q
 from config_sandbox import isolate
+from contextlib import nullcontext
 _sandbox = isolate(q)
+q._admit_status = lambda cp, prefix: nullcontext((q.display_status(cp, prefix), None))
 
 scenario = sys.argv[1]
 spec = "/dev/dri/card7:DP-1"
@@ -29,6 +31,7 @@ def control(cp, line, timeout=5.0):
     calls.append("control:" + line)
     return reply
 q.control_cmd = control
+q._tagged_control = lambda cp, prefix, line, timeout, expected_peer=None, ok_re=None: control(cp, line, timeout)
 
 def attach(cp, output, *args, **kwargs):
     calls.append("attach:" + cp)
