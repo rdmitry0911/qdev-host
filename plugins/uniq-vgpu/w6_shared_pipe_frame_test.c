@@ -16,9 +16,13 @@ static void *pipe_reader(void *unused)
     ssize_t n;
     (void)unused;
     FILE *f = fdopen(pipe_read, "r");
+    const char *path = getenv("W6_PIPE_CAPTURE");
+    FILE *capture = path ? fopen(path, "w") : NULL;
     if (!f) return NULL;
+    if (!capture) ++bad_lines;
     __atomic_store_n(&reader_ready, 1, __ATOMIC_RELEASE);
     while ((n = getline(&line, &cap, f)) >= 0) {
+        if (capture && fwrite(line, 1, (size_t)n, capture) != (size_t)n) ++bad_lines;
         if (n == 1 && line[0] == '\n') continue;
         ++observed_lines;
         if ((size_t)n + 1 > largest_line) largest_line = (unsigned)n + 1;
@@ -31,6 +35,7 @@ static void *pipe_reader(void *unused)
     }
     free(line);
     fclose(f);
+    if (capture) fclose(capture);
     return NULL;
 }
 static ssize_t real_pipe_write(void *unused, int fd, const void *bytes, size_t length)
