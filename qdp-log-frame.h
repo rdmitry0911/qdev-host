@@ -26,15 +26,16 @@ typedef struct qdp_log_frame_result {
 
 /* identity is a bounded, internally generated writer/core/severity label.
  * bytes/len are caller-owned only for this call. Each successful sink call
- * starts and ends with newline, carries seq/part/continuation markers and is
- * at most bound bytes. Escaping makes payload '[' / backslash / controls
- * unable to masquerade as a header, completion marker, or line boundary. */
+ * starts and ends with newline and is at most bound bytes. Payload bytes other
+ * than newline remain literal; explicit byte length and newline count allow a
+ * reader to distinguish payload marker text and reconstruct embedded NULs
+ * and newlines without interpreting a C string. */
 static inline qdp_log_frame_result qdp_log_frame_emit_controlled(qdp_log_frame_write_fn write_once, void *opaque,
                                                                  qdp_log_frame_continue_fn can_start,
                                                                  size_t bound, const char *identity, uint64_t seq,
                                                                  const void *bytes, size_t len)
 {
-    static const char digits[] = "0123456789ABCDEF";
+    static const char metadata[] = " more=0 len=00000 nl=00000] ";
     static const char suffix[] = " [W6-END]\n";
     const unsigned char *src = bytes;
     qdp_log_frame_result result = { 0 };
@@ -51,40 +52,45 @@ static inline qdp_log_frame_result qdp_log_frame_emit_controlled(qdp_log_frame_w
     }
     do {
         char line[QDP_LOG_FRAME_MAX];
-        size_t used, begin = pos;
-        char *more;
+        size_t used, begin = pos, payload_len = 0, newlines = 0;
+        char *more, *length_field, *newline_field;
         /* Pre-worker shutdown must not build the next body after expiry. */
         if (can_start && !can_start(opaque)) {
             result.dropped++;
             result.error = EAGAIN;
             return result;
         }
-        int n = snprintf(line, bound, "\n[W6 %s seq=%" PRIu64 " part=%u more=0] ",
+        int n = snprintf(line, bound, "\n[W6 %s seq=%" PRIu64 " part=%u",
                          identity, seq, ++part);
-        if (n < 0 || (size_t)n + sizeof(suffix) - 1 > bound || !(more = strstr(line, "more=0"))) {
+        if (n < 0 || (size_t)n + sizeof(metadata) - 1 + sizeof(suffix) - 1 > bound) {
             result.dropped++;
             result.error = EMSGSIZE;
             return result;
         }
-        more += 5;
         used = (size_t)n;
-        while (pos < len) {
-            unsigned char c = src[pos];
-            bool escape = c == '[' || c == '\\' || c < 0x20 || c == 0x7f;
-            size_t need = escape ? 4 : 1;
-            if (used + need + sizeof(suffix) - 1 > bound) break;
-            if (escape) {
-                line[used++] = '\\'; line[used++] = 'x';
-                line[used++] = digits[c >> 4]; line[used++] = digits[c & 15];
-            } else line[used++] = (char)c;
+        memcpy(line + used, metadata, sizeof(metadata) - 1);
+        more = line + used + sizeof(" more=") - 1;
+        length_field = line + used + sizeof(" more=0 len=") - 1;
+        newline_field = line + used + sizeof(" more=0 len=00000 nl=") - 1;
+        used += sizeof(metadata) - 1;
+        while (pos < len && src[pos] != '\n' && used + sizeof(suffix) - 1 < bound) {
+            line[used++] = (char)src[pos];
             pos++;
+            payload_len++;
         }
+        while (pos < len && src[pos] == '\n') { pos++; newlines++; }
         if (pos == begin && pos < len) {
             result.dropped++;
             result.error = EMSGSIZE;
             return result;
         }
         *more = pos < len ? '1' : '0';
+        for (int i = 4; i >= 0; --i) {
+            length_field[i] = (char)('0' + payload_len % 10);
+            newline_field[i] = (char)('0' + newlines % 10);
+            payload_len /= 10;
+            newlines /= 10;
+        }
         memcpy(line + used, suffix, sizeof(suffix) - 1);
         used += sizeof(suffix) - 1;
         if (!discard) {
