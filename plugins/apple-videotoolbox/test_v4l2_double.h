@@ -23,6 +23,7 @@ typedef struct v4d_cfg {
     int      cap_after_out;      /* ENUM_FMT CAPTURE lists NV12 only once H.264 is set on OUTPUT (else nothing)         */
     int      out_lag;            /* an OUTPUT buffer is dequeueable only that many poll()s after its unit was consumed
                                     (independent queue order: a drain's LAST can come before the OUTPUT buffers)       */
+    int      src_after_stop;     /* delay a resolution-change event until the explicit STOP is already in progress       */
     uint64_t snap_seq;           /* snapshot the OUTPUT buffer queued with that timestamp (v4d_stats.snap)              */
     int      no_drain;           /* VIDIOC_(TRY_)DECODER_CMD refused                                                    */
     int      defer;              /* a picture is released only by the next picture unit or a drain                      */
@@ -42,6 +43,7 @@ typedef struct v4d_stats {
     int      out_qbufs;                  /* OUTPUT buffers queued (units that reached the decoder)                     */
     int      start_ebusy, stop_ebusy;    /* DEC_CMD START/STOP refused EBUSY while a drain was incomplete             */
     int      drains_completed;           /* LAST and every pre-STOP OUTPUT buffer dequeued                            */
+    int      drains_aborted;             /* an in-progress explicit drain aborted by STREAMOFF                        */
     uint8_t  snap[4096];                 /* the OUTPUT buffer with timestamp cfg.snap_seq                             */
     size_t   snap_len;
     uint8_t  first_out[4096];            /* the first OUTPUT buffer queued on the latest fd                            */

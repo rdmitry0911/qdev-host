@@ -360,6 +360,17 @@ static void t_src(void)
           "VT-V4L2-SRC-01: 640x360 -> in-band 1280x720 at unit 5: %d/10 pictures exact at their own size; old sequence drained "
           "to LAST before CAPTURE stopped (LAST dequeued %d, violations %d), reallocations %u", count_exact(&r, 0, 10),
           d->lasts_dequeued, d->src_streamoff_before_last, r.st.src_changes);
+
+    /* Linux dev-decoder.rst Drain: queued OUTPUT may trigger a resolution change while STOP is in progress;
+     * CAPTURE STREAMOFF aborts that drain. The client must continue and still return this unit's own picture. */
+    memset(&c, 0, sizeof c); c.src_after_stop = 1;
+    run_be(&c, &s, 500, 5, &r);
+    check(count_exact(&r, 0, 10) == 10 && r.st.src_changes == 1 && d->drains_aborted == 1 &&
+          d->stops == 2 && d->starts == 1 && d->drains_completed == 1 && !d->stop_ebusy &&
+          !d->start_ebusy && !r.st.reopens,
+          "VT-V4L2-SRC-DRAIN-01: source change interrupts explicit drain: %d/10 exact, abort %d, STOP %d, "
+          "START %d, completed %d, reopens %u", count_exact(&r, 0, 10), d->drains_aborted, d->stops, d->starts,
+          d->drains_completed, r.st.reopens);
     ts_free(&s);
 }
 

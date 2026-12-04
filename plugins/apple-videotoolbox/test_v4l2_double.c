@@ -211,6 +211,7 @@ static void process(dfd *f)
                 return;
             }
             if (memcmp(&u.g, &f->g, sizeof u.g)) {           /* resolution change: the old sequence ends */
+                if (C.src_after_stop && !f->drain_on) return; /* valid independent OUTPUT processing delay */
                 if (f->pend.have) { if (!emit(f, &f->pend)) return; f->pend.have = 0; }
                 if (!emit_last(f)) return;
                 set_geom(f, u.g); o->geom_done = 1;
@@ -486,7 +487,11 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     }
     case VIDIOC_STREAMON: case VIDIOC_STREAMOFF: {
         int t = *(int *)arg, on = req == VIDIOC_STREAMON;
-        if (!on) { f->drain_on = 0; memset(f->prestop, 0, sizeof f->prestop); }   /* STREAMOFF aborts a drain */
+        if (!on) {                                        /* STREAMOFF aborts a drain, not just its bookkeeping */
+            if (f->drain_on) ST.drains_aborted++;
+            f->drain_on = 0; f->stop_req = 0; f->stopped = 0;
+            memset(f->prestop, 0, sizeof f->prestop);
+        }
         if (t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
             f->out_on = on;
             if (!on) { fclear(&f->oq); fclear(&f->odone); fclear(&f->ol); memset(f->queued, 0, sizeof f->queued); }
