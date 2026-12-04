@@ -810,19 +810,14 @@ static int shim_service_pause(const struct timespec *deadline)
     return r ? -r : 0;
 }
 
-/* Flush the shutdown snapshot, but keep the process-owned logger alive for
- * retained producers that may still log until the host exits. */
+/* Request a best-effort shutdown snapshot. The process-owned logger remains
+ * alive for retained producers; a blocked sink must not stall host teardown. */
 static void shim_logger_flush_shutdown(void)
 {
-    struct timespec deadline;
-    uint64_t target;
     if (!__atomic_load_n(&shim_logger.started, __ATOMIC_ACQUIRE)) return;
     SHIM_TEST_LOG_SHUTDOWN();
-    target = __atomic_add_fetch(&shim_logger.flush_requested, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&shim_logger.flush_requested, 1, __ATOMIC_ACQ_REL);
     shim_logger_wake();
-    if (shim_service_deadline(&deadline) != 0) return;
-    while (__atomic_load_n(&shim_logger.flush_completed, __ATOMIC_ACQUIRE) < target)
-        if (shim_service_pause(&deadline) != 0) break;
 }
 
 static int shim_service_lock_until(const struct timespec *deadline)
