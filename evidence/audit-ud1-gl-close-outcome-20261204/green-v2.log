@@ -1,0 +1,11 @@
+PASS normal rc=0
+PASS lock-after-rename rc=2
+PASS directory-after-rename rc=2
+PASS both-after-rename rc=2
+PASS lock-after-refusal rc=1
+PASS directory-after-refusal rc=1
+PASS both-after-refusal rc=1
+PASS lock-after-sync-failure rc=2
+PASS directory-after-sync-failure rc=2
+PASS both-after-sync-failure rc=2
+RESULT 10 passed, 0 failed

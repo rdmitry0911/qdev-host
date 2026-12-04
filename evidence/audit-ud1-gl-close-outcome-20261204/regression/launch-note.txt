@@ -1,0 +1,1 @@
+The first regression launch did not start gk: shell redirection failed because the log directory had not yet been created. The directory was created before this invocation.
