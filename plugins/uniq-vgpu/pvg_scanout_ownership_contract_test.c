@@ -130,6 +130,10 @@ static void test_growth(void)
     unsigned char byte = 0;
     check(pread(oldfd, &byte, 1, old.offset) == 1 && byte == 0x5a,
           "G-04 new-generation write cannot alter old scanned backing");
+    uint8_t *late = mmap(NULL, 4096, PROT_READ, MAP_SHARED, old.fd, old.offset);
+    check(late != MAP_FAILED && late[0] == 0x5a,
+          "G-05 delayed host mapping sees the fetched backing after growth and new write");
+    if (late != MAP_FAILED) munmap(late, 4096);
     close(oldfd);
     destroy_state(s);
 }
@@ -149,6 +153,40 @@ static void test_reserved_growth(void)
     check(next >= 0 && next != reserved, "R-04 new reservation cannot alias an in-flight owner");
     if (reserved >= 0) pvg_scanout_unreserve(s, reserved);
     if (next >= 0) pvg_scanout_unreserve(s, next);
+    destroy_state(s);
+}
+static void test_no_free_producers(void)
+{
+    PvgState *s = create_state();
+    s->scan.front = 0; s->scan.held = 1;
+    s->scan.reserved = (1u << s->scan.nslots) - 1;
+    memset(s->scan.map, 0x5a, 4096);
+    s->display_published = true; s->fb_width = 32; s->fb_height = 32; s->fb_stride = 128;
+    s->rendering_frame_width = 32; s->rendering_frame_height = 32;
+    s->qmu_dev = (qmu_session *)(uintptr_t)1; /* compatibility payload does not call QMetal */
+    uint8_t pixels[4096]; memset(pixels, 0x11, sizeof(pixels));
+    PvgFrameJob job = { .state=s, .pixels=pixels, .width=32, .height=32, .stride=128 };
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) {
+        (void)pvg_apply_staged_frame(s, &job);
+        _exit(s->scan.map[0] == 0x5a && s->scan.front == 0 ? 0 : 3);
+    }
+    int status; if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "N-01 compatibility producer handles exhaustion without abort or overwriting front");
+    pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) {
+        s->display_published = false;
+        pvg_publish_display_mode(s, 32, 32, 0, 0);
+        _exit(s->scan.map[0] == 0x5a && s->scan.front == 0 ? 0 : 3);
+    }
+    if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "N-02 mode publication handles exhaustion without abort or overwriting front");
+    /* This only tests safe refusal. Eventual latest-frame/mode publication is
+     * a separate host/producer liveness contract and is not proved here. */
     destroy_state(s);
 }
 static unsigned attached, valid_attach;
@@ -206,7 +244,7 @@ int main(void)
 {
     test_d1_limit();
     unsetenv("UVG_DISP_D1_DEST");
-    test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth();
+    test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth(); test_no_free_producers();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
