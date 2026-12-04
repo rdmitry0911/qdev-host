@@ -664,8 +664,20 @@ int main(int argc, char **argv)
     }
     /* --a64v-reload GOLDEN : the ARM64-G2 successor guard on the real library (H-QMETAL-API, see step A64V) */
     const char *a64v_golden = NULL;
-    for (int i = 1; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--a64v-reload")) a64v_golden = argv[i + 1];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--a64v-reload")) {
+            continue;
+        }
+        if (i + 1 == argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)) {
+            fprintf(stderr, "selftest: --a64v-reload requires a GOLDEN library path\n");
+            return 2;
+        }
+#if SELFTEST_HAVE_A64V
+        a64v_golden = argv[++i];
+#else
+        fprintf(stderr, "selftest: --a64v-reload requires the QMetal ARM64-G2 verdict headers\n");
+        return 1;
+#endif
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -980,16 +992,7 @@ int main(int argc, char **argv)
      *      (STATUS unchanged, no generation bump: D-G2-RELOAD-CARRY pt 1); the next PAGE_HI is generation 2;
      *   d. a --reset reload to an abi copy is accepted and is guest-visible: the new Session starts unregistered
      *      (STATUS 0).  This path is outside the transparent-retention claim (ruling 193533Z). */
-#if !SELFTEST_HAVE_A64V
-    if (a64v_golden) {
-        CHECK(0, "A64V: --a64v-reload requested, but this selftest was built without avgl/avgl_a64_verdict.h "
-                 "(QMetal headers before the ARM64-G2 verdict ABI)");
-        printf("SUMMARY a64v-reload: %d checks, %d failures; now teardown\n", checks, failures);
-        fflush(stdout);
-        ops->teardown(priv);
-        _exit(1);
-    }
-#else
+#if SELFTEST_HAVE_A64V
     if (a64v_golden) {
         char root[256], sib[512], rep[2048], path0[512] = "", path1[512] = "", m[64];
         const char *slash = strrchr(a64v_golden, '/');
