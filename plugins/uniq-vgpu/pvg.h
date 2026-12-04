@@ -130,7 +130,7 @@ struct pvg_qmu_vt {
      * (QMXT tag 8), >= PVG_A64_VERDICT_ABI_MIN.  Plain pointer types (the plugin builds against an older QMetal
      * include); NULL on an instance that does not export them: a predecessor without the query has nothing armed,
      * a successor without the abi cannot keep an armed page. */
-    int (*a64_verdict_query)(qmu_session *s, uint32_t *armed, uint64_t *gpa, uint32_t *slots);
+    qmu_status (*a64_verdict_query)(qmu_session *s, uint32_t *armed, uint64_t *gpa, uint32_t *slots);
     uint32_t (*a64_verdict_abi)(void);
     /* identity of the instance this vtable was bound from */
     void       *handle;        /* dlopen/dlmopen handle (base = the LM_ID_BASE copy) */

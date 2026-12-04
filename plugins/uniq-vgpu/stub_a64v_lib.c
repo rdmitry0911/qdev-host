@@ -59,28 +59,6 @@ STUB_NOOP(qmu_vk_prepare_owned_display_frame)
 unsigned stub_a64v_query_calls;
 unsigned stub_will_suspend_calls;
 
-#if defined(STUB_A64V_QUERY) && STUB_A64V_QUERY != 0
-int qmu_a64_verdict_query(void *s, uint32_t *armed, uint64_t *gpa, uint32_t *slots)
-{
-    stub_a64v_query_calls++;
-    if (!s || !armed) {
-        return 1; /* QMU_ERROR */
-    }
-#if STUB_A64V_QUERY == 3
-    return 1; /* QMU_ERROR */
-#else
-    *armed = STUB_A64V_QUERY == 1 ? 1u : 0u;
-    if (gpa) {
-        *gpa = STUB_A64V_QUERY == 1 ? 0x144914000ull : 0;
-    }
-    if (slots) {
-        *slots = STUB_A64V_QUERY == 1 ? 256u : 0u;
-    }
-    return 0; /* QMU_OK */
-#endif
-}
-#endif
-
 #ifdef STUB_A64V_ABI
 uint32_t qmu_a64_verdict_abi(void)
 {

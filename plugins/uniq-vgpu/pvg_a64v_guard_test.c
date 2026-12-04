@@ -31,6 +31,11 @@
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
 
+_Static_assert(__builtin_types_compatible_p(
+                   __typeof__(((struct pvg_qmu_vt *)0)->a64_verdict_query),
+                   qmu_status (*)(qmu_session *, uint32_t *, uint64_t *, uint32_t *)),
+               "DEC-3 requires the exact qmu_a64_verdict_query function type");
+
 #include <sys/wait.h>
 
 static const char *fixture;

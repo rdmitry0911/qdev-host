@@ -8,7 +8,8 @@ output_dir=${OUTPUT_DIR:-/tmp/pvg-a64v-guard-receipt}
 mkdir -p "$output_dir/fixture"
 stub() {   # stub NAME -D...
   local name=$1; shift
-  cc -std=gnu11 -O1 -g -Wall -fPIC -shared -Wl,-soname,libmlapi.so "$@" plugins/uniq-vgpu/stub_a64v_lib.c \
+  cc -std=gnu11 -O1 -g -Wall -fPIC -shared -Wl,-soname,libmlapi.so -I"$qmetal_src/include" "$@" \
+    plugins/uniq-vgpu/stub_a64v_lib.c plugins/uniq-vgpu/stub_a64v_query.c \
     -o "$output_dir/fixture/$name.so"
 }
 stub pred_armed   -DSTUB_SUSPEND=1 -DSTUB_A64V_QUERY=1
