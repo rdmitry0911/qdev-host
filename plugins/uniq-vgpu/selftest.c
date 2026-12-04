@@ -35,10 +35,15 @@
  * With --fw-identity, the firmware-phase identity (fw-vendor-id/fw-device-id)
  * is checked the same way: 106b:eeee from setup and after every device/FLR
  * reset, 1b36:eee1 from the first BAR0 access on; then the LOST_CONN exit.
+ * With --a64v-reload GOLDEN (ARM64-G2 successor guard, H-QMETAL-API), the stock personality boots with 16 KiB
+ * guest pages (the arm64 stock route) on the real library GOLDEN (the one the plugin is built against, with
+ * qmu_a64_verdict_query/abi), arms the verdict page through BAR0 and reloads to real-library successors with and
+ * without the qmu_a64_verdict_abi export; then it ends with teardown.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #define _GNU_SOURCE
+#include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -56,6 +61,8 @@
 #include <unistd.h>
 #include "qdp.h"
 #include "qmu/pvg_regs.h"
+#include "avgl/avgl_host_profile.h"   /* QMetal's vendored copy of the apple-virgl shared ABI (TRANSPORT_CAPS bit 6) */
+#include "avgl/avgl_a64_verdict.h"    /* the verdict window: PAGE_LO/PAGE_HI/SLOTS/STATUS */
 
 static int failures, checks;
 
@@ -643,6 +650,11 @@ int main(int argc, char **argv)
     for (int i = 2; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--reload-mapper")) reload_mapper = argv[i + 1];
     }
+    /* --a64v-reload GOLDEN : the ARM64-G2 successor guard on the real library (H-QMETAL-API, see step A64V) */
+    const char *a64v_golden = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--a64v-reload")) a64v_golden = argv[i + 1];
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     /* 1. plugin ABI */
@@ -694,6 +706,10 @@ int main(int argc, char **argv)
         }
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
                  "log=host,device-id=0x%x,display-ppi=%u,spirv_cache_dir=%s", personality, display_ppi, cache);
+    } else if (a64v_golden) {
+        /* the arm64 stock route: device id 0xeeee with 16 KiB guest pages (ARM64-PVG-CHANNEL-01) */
+        snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,device-id=0xeeee,"
+                 "guest-page-shift=14,exit-on-disconnect=off,spirv_cache_dir=%s", cache);
     } else if (personality) {
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
                  "log=host,device-id=0x%x,spirv_cache_dir=%s", personality, cache);
@@ -937,6 +953,146 @@ int main(int argc, char **argv)
         CHECK(got == base, "8-byte mapper DESC_BASE above 4 GiB round-trips: 0x%016" PRIx64, got);
         bar0_cb(NULL, (char *)&zero, 8, 0x1240, true);   /* restore the reset state for the later sections */
         bar0_cb(NULL, (char *)&zero, 8, 0x1260, true);
+    }
+
+    /* A64V. ARM64-G2 successor guard on the real library (H-QMETAL-API; apple-virgl
+     * docs/ARM64_G2_SUCCESSOR_GUARD_20261204.md, rulings 193533Z/194146Z).  The Session runs the arm64 stock route
+     * (0xeeee, 16 KiB pages); the guest arms its verdict page through BAR0 (PAGE_LO, SLOTS, PAGE_HI) and reads STATUS
+     * (D-G2-REG-ACK: result 1 = armed, generation +1 per PAGE_HI).  Successors are minted from GOLDEN (the library the
+     * plugin is built and booted against); the "no-abi" copies have the qmu_a64_verdict_abi export hidden in .dynstr
+     * (as a pre-G2 library: dlsym finds no such export; everything else binds).
+     *   a. unarmed: a transparent reload to a no-abi copy is accepted (an unarmed Session reloads as before);
+     *   b. armed: a transparent reload to a no-abi copy is refused with -ENOSYS before any suspend or teardown: the
+     *      served library, the reload count and STATUS stay, and the report names the armed page;
+     *   c. armed: a transparent reload to an abi copy is accepted and the new Session serves the carried registration
+     *      (STATUS unchanged, no generation bump: D-G2-RELOAD-CARRY pt 1); the next PAGE_HI is generation 2;
+     *   d. a --reset reload to an abi copy is accepted and is guest-visible: the new Session starts unregistered
+     *      (STATUS 0).  This path is outside the transparent-retention claim (ruling 193533Z). */
+    if (a64v_golden) {
+        char root[256], sib[512], rep[2048], path0[512] = "", path1[512] = "", m[64];
+        const char *slash = strrchr(a64v_golden, '/');
+        const uint64_t page = A_IOVA + 0x200000;   /* 16 KiB aligned, inside region A */
+        const uint32_t slots = 4;
+        long rl0 = -1, rl1 = -2;
+        int rn;
+
+        snprintf(root, sizeof(root), "/tmp/uniq-vgpu-a64v-%d", getpid());
+        mkdir(root, 0700);
+        snprintf(sib, sizeof(sib), "%.*s", slash ? (int)(slash - a64v_golden) : 1, slash ? a64v_golden : ".");
+#define A64V_REPORT(path, reloads) do { \
+            ops->backend_report(priv, rep, sizeof(rep)); \
+            { char *p_ = strstr(rep, "path="); if (p_) sscanf(p_, "%511s", (path)); } \
+            { char *p_ = strstr(rep, "reloads="); if (p_) (reloads) = atol(p_ + 8); } \
+        } while (0)
+#define A64V_ARM() do { \
+            wr(AVGL_HP_REG_A64V_PAGE_LO, (uint32_t)page); \
+            wr(AVGL_HP_REG_A64V_SLOTS, slots); \
+            wr(AVGL_HP_REG_A64V_PAGE_HI, (uint32_t)(page >> 32)); \
+        } while (0)
+        CHECK(ops->abi_version >= 4 && ops->reload && ops->backend_report,
+              "A64V: plugin exposes qdp v4 reload + backend_report (abi %u)", ops->abi_version);
+        CHECK(rd(AVGL_HP_REG_TRANSPORT_CAPS) & AVGL_HP_TRANSPORT_A64_VERDICT,
+              "A64V: TRANSPORT_CAPS 0x%x carries bit 6 (the arm64 stock route is active)",
+              rd(AVGL_HP_REG_TRANSPORT_CAPS));
+        CHECK(rd(AVGL_HP_REG_A64V_STATUS) == 0, "A64V: STATUS 0x%x before any registration",
+              rd(AVGL_HP_REG_A64V_STATUS));
+
+        /* a. unarmed -> no-abi successor: accepted */
+        char *nx1 = mint_instance(a64v_golden, sib, 81, root, m, sizeof(m));
+        int h1 = nx1 ? hide_dynstr_export(nx1, "qmu_a64_verdict_abi") : -1;
+        CHECK(nx1 && h1 == 0, "A64V a: no-abi successor %s minted without the qmu_a64_verdict_abi export (%d)",
+              nx1 ? nx1 : "(mint failed)", h1);
+        A64V_REPORT(path0, rl0);
+        r = ops->quiesce(priv);
+        rn = (nx1 && h1 == 0) ? ops->reload(priv, nx1, 0) : -1;
+        ops->resume(priv);
+        A64V_REPORT(path1, rl1);
+        CHECK(rn == 0 && rl1 == rl0 + 1 && strcmp(path0, path1),
+              "A64V a: unarmed Session -> no-abi successor: accepted (rc=%d, reloads %ld -> %ld, %s)", rn, rl0, rl1,
+              path1);
+        CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6, "A64V a: the new Session kept the handshake (protocol %u)",
+              rd(PVG_REG_PROTOCOL_VERSION));
+
+        /* back on an abi library (the guard reads the predecessor's query and the successor's abi; both are real) */
+        char *ab0 = mint_instance(a64v_golden, sib, 82, root, m, sizeof(m));
+        A64V_REPORT(path0, rl0);
+        r = ops->quiesce(priv);
+        rn = ab0 ? ops->reload(priv, ab0, 0) : -1;
+        ops->resume(priv);
+        A64V_REPORT(path1, rl1);
+        CHECK(rn == 0 && rl1 == rl0 + 1, "A64V: unarmed reload back to an abi copy accepted (rc=%d, %s)", rn, path1);
+
+        /* arm */
+        A64V_ARM();
+        const uint32_t st1 = rd(AVGL_HP_REG_A64V_STATUS);
+        CHECK(AVGL_A64V_STATUS_RESULT(st1) == AVGL_A64V_RESULT_ARMED && AVGL_A64V_STATUS_GEN(st1) == 1,
+              "A64V: PAGE_LO 0x%x, SLOTS %u, PAGE_HI 0x%x arms: STATUS 0x%x (result 1, generation 1)",
+              (uint32_t)page, slots, (uint32_t)(page >> 32), st1);
+
+        /* b. armed -> no-abi successor: refused before any suspend or teardown */
+        char *nx2 = mint_instance(a64v_golden, sib, 83, root, m, sizeof(m));
+        int h2 = nx2 ? hide_dynstr_export(nx2, "qmu_a64_verdict_abi") : -1;
+        CHECK(nx2 && h2 == 0, "A64V b: no-abi successor %s minted (%d)", nx2 ? nx2 : "(mint failed)", h2);
+        A64V_REPORT(path0, rl0);
+        r = ops->quiesce(priv);
+        rn = (nx2 && h2 == 0) ? ops->reload(priv, nx2, 0) : -1;
+        ops->resume(priv);
+        A64V_REPORT(path1, rl1);
+        CHECK(rn == -ENOSYS, "A64V b: armed Session -> no-abi successor: refused (rc=%d %s)", rn,
+              strerror(rn < 0 ? -rn : 0));
+        CHECK(!strcmp(path0, path1) && rl1 == rl0,
+              "A64V b: the served library and reload count are unchanged (%s, reloads %ld -> %ld)", path1, rl0, rl1);
+        {
+            const char *e = strstr(rep, "last_reload_error='");
+            CHECK(e && strstr(e, "verdict page is armed") && strstr(e, "qmu_a64_verdict_abi"),
+                  "A64V b: the backend report names the armed page and the missing export (%.240s)",
+                  e ? e : "no last_reload_error");
+        }
+        CHECK(rd(AVGL_HP_REG_A64V_STATUS) == st1 && rd(PVG_REG_PROTOCOL_VERSION) == 6,
+              "A64V b: the live Session keeps the registration (STATUS 0x%x, protocol %u)",
+              rd(AVGL_HP_REG_A64V_STATUS), rd(PVG_REG_PROTOCOL_VERSION));
+
+        /* c. armed -> abi successor: accepted, the registration is carried */
+        char *ab1 = mint_instance(a64v_golden, sib, 84, root, m, sizeof(m));
+        A64V_REPORT(path0, rl0);
+        r = ops->quiesce(priv);
+        rn = ab1 ? ops->reload(priv, ab1, 0) : -1;
+        ops->resume(priv);
+        A64V_REPORT(path1, rl1);
+        CHECK(rn == 0 && rl1 == rl0 + 1 && strcmp(path0, path1),
+              "A64V c: armed Session -> abi successor: accepted (rc=%d, reloads %ld -> %ld, %s)", rn, rl0, rl1, path1);
+        CHECK(rd(AVGL_HP_REG_A64V_STATUS) == st1,
+              "A64V c: the new Session serves the carried registration: STATUS 0x%x (was 0x%x, no generation bump)",
+              rd(AVGL_HP_REG_A64V_STATUS), st1);
+        A64V_ARM();
+        {
+            const uint32_t st2 = rd(AVGL_HP_REG_A64V_STATUS);
+            CHECK(AVGL_A64V_STATUS_RESULT(st2) == AVGL_A64V_RESULT_ARMED && AVGL_A64V_STATUS_GEN(st2) == 2,
+                  "A64V c: the next PAGE_HI on the new Session: STATUS 0x%x (result 1, generation 2)", st2);
+        }
+
+        /* d. --reset reload to an abi successor: guest-visible, the registration is not carried */
+        char *ab2 = mint_instance(a64v_golden, sib, 85, root, m, sizeof(m));
+        A64V_REPORT(path0, rl0);
+        r = ops->quiesce(priv);
+        rn = ab2 ? ops->reload(priv, ab2, QDP_RELOAD_RESET) : -1;
+        ops->resume(priv);
+        A64V_REPORT(path1, rl1);
+        CHECK(rn == 0 && rl1 == rl0 + 1,
+              "A64V d: --reset reload to an abi successor: accepted (rc=%d, reloads %ld -> %ld)", rn, rl0, rl1);
+        CHECK(rd(AVGL_HP_REG_A64V_STATUS) == 0,
+              "A64V d: the --reset Session starts unregistered: STATUS 0x%x (guest-visible; outside the transparent "
+              "retention)", rd(AVGL_HP_REG_A64V_STATUS));
+#undef A64V_ARM
+#undef A64V_REPORT
+        free(nx1); free(nx2); free(ab0); free(ab1); free(ab2);
+
+        printf("SUMMARY a64v-reload: %d checks, %d failures; now teardown\n", checks, failures);
+        fflush(stdout);
+        ops->teardown(priv);
+        printf("PASS teardown done\n");
+        fflush(stdout);
+        _exit(failures ? 1 : 0);
     }
 
     /* 6. FIFO in region B (file offset != IOVA): stamps page, then ring */
