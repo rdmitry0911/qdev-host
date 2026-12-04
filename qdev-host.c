@@ -1572,7 +1572,7 @@ static gboolean core_reply_main(gpointer data)
     core_req_t *q = data;
     if (q->bad_outcome) {
         reload_protocol_error(&q->outcome, q->reply.request_id);
-        q->status = -EPROTO;
+        core_req_set(q, -EPROTO, "reload protocol error; device is down");
     }
     if (q->outcome_seen) reload_log_outcome(&q->outcome);
     if (q->job) {                    /* --vm-stopped: continue the vCPUs first */
