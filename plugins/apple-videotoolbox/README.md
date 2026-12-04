@@ -101,13 +101,21 @@ stateful mem2mem decoder (`vtpv_v4l2.c`), e.g. the Qualcomm iris VPU of the arm6
 only, and it is never a fallback: an unusable node leaves the device without codecs, and `force_h264=1` is ignored
 with it. A non-empty `v4l2_dev=` is accepted with `backend=v4l2` only.
 
-**Served domain and terminal outcomes (B1 r2, the QMAC ruling 20261204T144715Z).** `vtpv_v4l2.h` is the contract:
-the device's enumerated H.264 frame-size range capped at 4096 (a device without a range is refused); the CAPTURE
-compose rectangle at its origin and the plane `data_offset`, with the payload checked per picture; the old sequence
-drained to its LAST buffer on a resolution change; a picture the decoder holds is drained
-(`V4L2_DEC_CMD_STOP/START`) within the unit's bound; a fatal condition (POLLERR, a failing dequeue on either queue)
-reopens the instance, which first receives every held parameter set (avcC and later in-band, latest per id), and
-recovery waits for an IDR; carried non-picture units are bounded at 64 KiB.
+**Served domain and terminal outcomes (B1 r2/r3, the QMAC rulings 20261204T144715Z and T153354Z).** `vtpv_v4l2.h` is
+the contract:
+- the device's enumerated CODED H.264 frame-size range with its step (H.264 selected on OUTPUT before NV12 is
+  looked for on CAPTURE), capped at 4096 and published 16-aligned; a device without a range, or with a step that
+  leaves 16-aligned coded sizes off the grid, is refused; descriptions are checked by their coded size;
+- the CAPTURE compose rectangle at its origin and the plane `data_offset`, with the payload checked per picture;
+- the old sequence drained to its LAST buffer on a resolution change;
+- a picture the decoder holds is drained (`V4L2_DEC_CMD_STOP`, then START only once the LAST buffer and every
+  OUTPUT buffer queued before the STOP are dequeued) within the unit's bound;
+- a fatal condition (POLLERR, a failing dequeue on either queue) reopens the instance, which first receives every
+  held parameter set (avcC and later in-band, latest per id), and recovery waits for an IDR;
+- carried non-picture units are bounded at 64 KiB; nothing of a refused unit is stored, and after a discarded
+  carry the next picture unit gets the whole store;
+- a refused parameter change (SPS outside the admission, a parameter set over 1 KiB) fails its unit and every
+  following unit until an admitted SPS, then decoding resumes at an IDR (VT-V4L2-RESYNC-01).
 
 **Admission (V4L2-ADMIT-01).** The Apple contract wants each unit's picture before the next unit, in decode order. A
 stateful V4L2 decoder outputs display order, and the shipped iris has no decode-order control (apple-virgl

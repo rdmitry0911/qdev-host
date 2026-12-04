@@ -1,7 +1,7 @@
 /*
  * vtpv_v4l2.h - the AppleGVA host device's decoder over a V4L2 stateful (mem2mem) hardware decoder, e.g. the
  * Qualcomm iris VPU of the arm64 laptop (/dev/video0). Plan: apple-virgl analysis/20261204-L22-LAPTOP-HW-VIDEO-PLAN.md
- * (blocks B1, B1 r2); probe receipts evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md.
+ * (blocks B1, B1 r2, B1 r3); probe receipts evidence/runs/l22-laptop-hwvideo-20261204/b0/RESULT.md.
  *
  * Contract (Apple's host decoder, as recorded in vtpv_lavc.h): one picture per access unit, emitted in DECODE order
  * right after that unit; a unit without a coded picture is dropped without a buffer; a unit that does not decode gets
@@ -13,10 +13,15 @@
  *   V4L2-ADMIT-01  H.264 whose every SPS has pic_order_cnt_type == 2 (ITU-T H.264 8.2.1.3: output order equals
  *     decoding order), 4:2:0, 8-bit, frame_mbs_only. Any other SPS: VTPV_ERR_UNSUPPORTED at open (the guest keeps its
  *     own decoder; the same refusal contract as hevc10=0), or that unit fails if the SPS arrives in-band.
- *   V4L2-DOMAIN-01  The device must enumerate a stepwise/continuous H.264 frame-size range (VIDIOC_ENUM_FRAMESIZES);
- *     a device without one, or with a discrete list, is refused at open (the caps record can express only a range).
- *     Published: [device min .. min(device max, 4096)] (4096 = the H.264 domain of the other stream backends); a
- *     description outside it is refused at open_decoder.
+ *   V4L2-DOMAIN-01  The device must enumerate a stepwise/continuous H.264 frame-size range (VIDIOC_ENUM_FRAMESIZES on
+ *     the coded format: CODED sizes); a device without one, or with a discrete list, is refused at open (the caps
+ *     record can express only a range). The step must put every 16-aligned coded size (H.264, frame_mbs_only) of the
+ *     range on the grid (step 1/2/4/8/16 dividing the minimum; CONTINUOUS = step 1), else the device is refused.
+ *     NV12 is looked for on CAPTURE after H.264 is selected on OUTPUT (dev-decoder.rst "Querying capabilities": the
+ *     raw formats depend on the coded format). Published maximum: min(device max, 4096) rounded down to 16 (4096 =
+ *     the H.264 domain of the other stream backends), so a visible size within it has a coded size within it; a
+ *     description whose coded size (16-aligned) is outside [device min .. that maximum] is refused at open_decoder.
+ *     The OUTPUT format carries the coded size.
  *   V4L2-GEOM-01  NV12 single-plane CAPTURE. The visible picture is the CAPTURE compose rectangle (VIDIOC_G_SELECTION
  *     V4L2_SEL_TGT_COMPOSE, required), at its origin; luma at data_offset + top*bpl + left, CbCr at data_offset +
  *     bpl*scanlines + (top/2)*bpl + left (scanlines = the CAPTURE format height). Refused (the unit fails): no compose
@@ -33,8 +38,11 @@
  *   VT-V4L2-DEFER-01  A decoder may hold a picture until later input for reasons other than reordering (the V4L2
  *     stateful contract does not promise immediate CAPTURE). If this unit's picture has not come drain_ms after it
  *     was queued, the backend drains (V4L2_DEC_CMD_STOP: every pending picture, then the LAST buffer) and resumes
- *     (V4L2_DEC_CMD_START): the picture is returned, or the unit fails if the drain ends without it. A device that
- *     refuses VIDIOC_TRY_DECODER_CMD STOP/START cannot drain: a deferred unit then fails at the bound.
+ *     with V4L2_DEC_CMD_START only once the drain is complete on both queues (dev-decoder.rst "Drain": the LAST
+ *     CAPTURE buffer and every OUTPUT buffer queued before the STOP dequeued, in either order; START before that is
+ *     EBUSY): the picture is returned, or the unit fails if the drain ends without it; a drain that does not complete
+ *     within the bound, or a refused START, is VT-V4L2-FATAL-01. A device that refuses VIDIOC_TRY_DECODER_CMD
+ *     STOP/START cannot drain: a deferred unit then fails at the bound.
  *   VT-V4L2-SRC-01  SOURCE_CHANGE mid-stream: the old sequence is drained to its LAST buffer (dev-decoder.rst
  *     "Dynamic resolution change"), then CAPTURE is reallocated for the new format and decoding continues.
  *   VT-V4L2-FATAL-01  POLLERR, a failing DQBUF on either queue, an OUTPUT buffer returned with ERROR, an unsolicited
@@ -42,8 +50,15 @@
  *     IDR unit (units before it fail without touching the device). The reopened instance first receives every
  *     parameter set currently held (avcC and later admitted in-band SPS/PPS, latest per id).
  *   VT-V4L2-CARRY-01  Non-picture units (parameter sets, SEI) are carried into the next picture unit up to 64 KiB;
- *     a unit that would exceed it fails with VTPV_ERR_TOO_LARGE and the carry is emptied (parameter sets stay in the
- *     per-id store). A parameter-set NAL over 1 KiB fails its unit with VTPV_ERR_TOO_LARGE.
+ *     a unit that would exceed it fails with VTPV_ERR_TOO_LARGE before anything of it is stored, the carry is
+ *     emptied, and the next picture unit is preceded by every held parameter set (so the decoder gets exactly the
+ *     store, including the sets of the discarded carry). A picture unit that cannot be queued (TOO_LARGE) is handled
+ *     the same way, and if it held a reference picture (nal_ref_idc != 0) recovery waits for an IDR.
+ *   VT-V4L2-RESYNC-01  A unit whose parameter set is refused (an SPS outside V4L2-ADMIT-01, a parameter-set NAL over
+ *     1 KiB -> VTPV_ERR_TOO_LARGE, a malformed one) fails without anything of it stored or sent; the store and the
+ *     decoder keep the last coherent sets. Because the stream's next units were coded against the refused sets, every
+ *     unit then fails (VTPV_ERR_BACKEND, no device work, nothing stored) until a unit carrying an admitted SPS; from
+ *     there decoding resumes at the next IDR (this unit or a later one).
  * Written from the V4L2 stateful decoder interface documentation and ITU-T H.264; CLEAN-ROOM.
  */
 #ifndef VTPV_V4L2_H
@@ -77,7 +92,7 @@ typedef struct vtpv_v4l2_frame {
 int  vtpv_v4l2_open(const char *dev, vtpv_v4l2 **out, char *errbuf, size_t errlen);
 void vtpv_v4l2_close(vtpv_v4l2 *v);
 const char *vtpv_v4l2_dev(const vtpv_v4l2 *v);
-/* "frame sizes WxH..WxH (device max WxH), drain yes|no" for the device's up-line */
+/* "coded frame sizes WxH..WxH (device max WxH, step WxH), drain yes|no" for the device's up-line */
 void vtpv_v4l2_describe(const vtpv_v4l2 *v, char *buf, size_t n);
 
 /* The unit wait bound (ms) for decoders opened afterwards; the first unit of a session gets twice that (capture
