@@ -38,6 +38,7 @@ typedef struct Sink {
     int regular_file;
     int fail_first;
     int calls;
+    int observed_fd;
 } Sink;
 static Sink sink = { .lock = PTHREAD_MUTEX_INITIALIZER,
                      .cond = PTHREAD_COND_INITIALIZER };
@@ -74,6 +75,7 @@ static ssize_t sink_write(void *opaque, int fd, const void *bytes, size_t len)
     Sink *s = opaque;
     struct stat st;
     int first = __atomic_fetch_add(&s->calls, 1, __ATOMIC_RELAXED) == 0;
+    __atomic_store_n(&s->observed_fd, fd, __ATOMIC_RELEASE);
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
         __atomic_store_n(&s->regular_file, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&s->lock);

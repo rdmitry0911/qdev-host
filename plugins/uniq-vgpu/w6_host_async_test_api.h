@@ -41,6 +41,8 @@ typedef struct qdp_host_sink_status_v1 {
     uint64_t admission_dropped[4];
     uint64_t sink_dropped[4];
     uint64_t oversize[4];
+    /* Failed/unwritten frame chunks, separate from original-record loss. */
+    uint64_t sink_fragments_dropped[4];
 } qdp_host_sink_status_v1;
 
 typedef struct qdp_host_async_record_v1 {
