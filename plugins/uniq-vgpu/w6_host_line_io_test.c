@@ -96,6 +96,7 @@ int main(int argc, char **argv)
     pthread_t writer;
     size_t used = 0;
     int capfd, pipefd[2] = { -1, -1 }, flags, n_expected;
+    long pipe_buf = -1;
     bool first_seen = false, summary_seen = false;
 
     if (argc != 2) return 2;
@@ -109,6 +110,9 @@ int main(int argc, char **argv)
     if (capfd < 0) return 2;
     if (mode == MODE_PIPE) {
         if (pipe(pipefd) || fcntl(pipefd[1], F_SETPIPE_SZ, 4096) < 0) return 2;
+        pipe_buf = fpathconf(pipefd[1], _PC_PIPE_BUF);
+        printf("INFO pipe_buf=%ld record_bytes=%d\n", pipe_buf, n_expected);
+        check(pipe_buf > 0 && n_expected > pipe_buf, "the tested host record exceeds this pipe's PIPE_BUF");
         flags = fcntl(pipefd[1], F_GETFL);
         if (flags < 0 || fcntl(pipefd[1], F_SETFL, flags | O_NONBLOCK) < 0 || dup2(pipefd[1], 2) < 0) return 2;
         close(pipefd[1]);
