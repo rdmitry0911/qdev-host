@@ -2,12 +2,25 @@
  * host-callback boundary double. No guest, GPU, reload, or actual retained
  * module is involved. */
 #define _GNU_SOURCE
+static void test_log_gap(void);
+#define QDP_STDERR_LOG_TEST_HOOK() test_log_gap()
 #include "uvg-shim.c"
 
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t test_cond = PTHREAD_COND_INITIALIZER;
 static bool test_block;
 static int test_entered, host_calls, checks, failures;
+static bool gap_enabled, gap_released;
+static int gap_entered;
+
+static void test_log_gap(void)
+{
+    if (!__atomic_load_n(&gap_enabled, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&test_lock);
+    __atomic_store_n(&gap_entered, 1, __ATOMIC_RELEASE);
+    while (!gap_released) pthread_cond_wait(&test_cond, &test_lock);
+    pthread_mutex_unlock(&test_lock);
+}
 
 static void check(bool ok, const char *what)
 {
@@ -68,6 +81,53 @@ static struct Stats stats(const char *path)
     return s;
 }
 
+static bool line_begins(const char *path, const char *prefix, const char *needle)
+{
+    char line[4096];
+    FILE *f = fopen(path, "r");
+    bool found = false;
+    if (!f) return false;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, prefix, strlen(prefix)) && strstr(line, needle)) { found = true; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static void *ordinary_host_line(void *unused)
+{
+    (void)unused;
+    qdp_stderr_log_line("qdev-host: concurrent-host-line");
+    return NULL;
+}
+
+static void check_line_integrity(ShimLogOwner *owner, const char *path)
+{
+    pthread_t writer;
+    struct Stats s = { 0 };
+    struct timespec begin, end;
+    bool entered;
+    __atomic_store_n(&gap_enabled, true, __ATOMIC_RELEASE);
+    if (pthread_create(&writer, NULL, ordinary_host_line, NULL)) return;
+    entered = wait_flag(&gap_entered, 1, 2000);
+    pthread_mutex_lock(&shim_logger.lock);
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+    shim_core_log_enqueue(owner, UVG_LOG_STDERR, 0, "force-drop");
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    pthread_mutex_unlock(&shim_logger.lock);
+    check(entered && (end.tv_sec - begin.tv_sec) * 1000000000LL + end.tv_nsec - begin.tv_nsec < 2000000000LL,
+          "a producer does not wait while an ordinary host line is unfinished");
+    for (unsigned i = 0; i < 250 && !(s = stats(path)).summaries; i++) usleep(1000);
+    pthread_mutex_lock(&test_lock); gap_released = true; pthread_cond_broadcast(&test_cond); pthread_mutex_unlock(&test_lock);
+    pthread_join(writer, NULL);
+    __atomic_store_n(&gap_enabled, false, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 2000 && !(s = stats(path)).summaries; i++) usleep(1000);
+    check(s.summaries == 1, "the dropped record produces one summary");
+    check(line_begins(path, "qdev-host: concurrent-host-line", "concurrent-host-line\n") &&
+          line_begins(path, "[uniq-vgpu][shim] core #7 ", "dropped=1"),
+          "the host notice and drop summary are separately terminated lines");
+}
+
 struct CloseCall { int done, rc; };
 static void *close_thread(void *arg)
 {
@@ -113,6 +173,14 @@ int main(void)
     owner = shim_logger_new_owner(&core);
     if (!owner) return 2;
     core.log_owner = owner;
+
+    if (getenv("UVG_W6_LINE_INTEGRITY_ONLY")) {
+        check_line_integrity(owner, path);
+        shim_logger_flush_shutdown();
+        shim_logger_abort_start();
+        printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
+        return failures ? 1 : 0;
+    }
 
     shim_core_log_enqueue(owner, UVG_LOG_STDERR, 2, "selected-stderr");
     for (unsigned i = 0; i < 2000 && !(s = stats(path)).selected_stderr; i++) usleep(1000);

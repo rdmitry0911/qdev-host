@@ -7,12 +7,29 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef QDP_STDERR_LOG_TEST_HOOK
+#define QDP_STDERR_LOG_TEST_HOOK() ((void)0)
+#endif
+
+/* Ordinary qdev-host LOG lines (distinct from best-effort watchdog notices). */
+static inline void qdp_stderr_log_line(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    QDP_STDERR_LOG_TEST_HOOK();
+    fputc('\n', stderr);
+}
 
 static inline bool qdp_stderr_write(const char *text)
 {

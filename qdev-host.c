@@ -65,7 +65,7 @@ static kms_t *kms;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-#define LOG(...) do { fprintf(stderr, "qdev-host: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+#define LOG(...) do { qdp_stderr_log_line("qdev-host: " __VA_ARGS__); } while (0)
 #define DBG(...) do { if (opt.verbose) LOG(__VA_ARGS__); } while (0)
 
 /* ------------------------------------------------------- plugin + vfio-user */
