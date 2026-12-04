@@ -15,20 +15,38 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <stdarg.h>
 static int scanout_test_open(const char *, int, ...);
 static int scanout_test_ioctl(int, unsigned long, ...);
+static int scanout_test_ftruncate(int, off_t);
+static void *scanout_test_mmap(void *, size_t, int, int, int, off_t);
 #define open scanout_test_open
 #define ioctl scanout_test_ioctl
+#define ftruncate scanout_test_ftruncate
+#define mmap scanout_test_mmap
 #include "uniq-vgpu.c"
 #undef open
 #undef ioctl
+#undef ftruncate
+#undef mmap
 
 /* A size-limited udmabuf boundary double: it validates each requested range,
  * models the documented 64 MiB per-buffer limit, and creates a size-bearing
  * ordinary memfd in place of a dma-buf. It does NOT model shared pages, Vulkan
  * imports, GPU execution, device-specific limits, or real udmabuf behavior. */
 static size_t test_udmabuf_calls, test_udmabuf_rejected;
+static bool test_fail_truncate, test_fail_map;
+static int scanout_test_ftruncate(int fd, off_t length)
+{
+    if (test_fail_truncate) { test_fail_truncate = false; errno = ENOSPC; return -1; }
+    return ftruncate(fd, length);
+}
+static void *scanout_test_mmap(void *address, size_t length, int prot, int flags, int fd, off_t offset)
+{
+    if (test_fail_map) { test_fail_map = false; errno = ENOMEM; return MAP_FAILED; }
+    return mmap(address, length, prot, flags, fd, offset);
+}
 static int scanout_test_open(const char *path, int flags, ...)
 {
     if (!strcmp(path, "/dev/udmabuf")) return open("/dev/null", flags);
@@ -155,6 +173,27 @@ static void test_reserved_growth(void)
     if (next >= 0) pvg_scanout_unreserve(s, next);
     destroy_state(s);
 }
+static void test_growth_failures(void)
+{
+    PvgState *s = create_state(); struct stat before, after;
+    s->scan.front = 0; s->scan.held = 0;
+    memset(s->scan.map, 0x5a, 4096);
+    size_t old_slot = s->scan.slot_size; uint8_t *old_map = s->scan.map;
+    if (fstat(s->scan.fd, &before)) { perror("fstat"); exit(2); }
+    test_fail_truncate = true;
+    bool grown = pvg_scanout_ensure(s, 8192);
+    check(!grown && !fstat(s->scan.fd, &after) && before.st_ino == after.st_ino &&
+          before.st_dev == after.st_dev && s->scan.slot_size == old_slot &&
+          s->scan.map == old_map && s->scan.front == 0 && s->scan.held == 0 && old_map[0] == 0x5a,
+          "F-01 failed backing growth preserves the fetched generation and front bytes");
+    test_fail_map = true;
+    grown = pvg_scanout_ensure(s, 8192);
+    check(!grown && !fstat(s->scan.fd, &after) && before.st_ino == after.st_ino &&
+          before.st_dev == after.st_dev && s->scan.slot_size == old_slot &&
+          s->scan.map == old_map && s->scan.front == 0 && s->scan.held == 0 && old_map[0] == 0x5a,
+          "F-02 failed mapping leaves the prior fetched generation usable");
+    destroy_state(s);
+}
 static void test_no_free_producers(void)
 {
     PvgState *s = create_state();
@@ -244,7 +283,8 @@ int main(void)
 {
     test_d1_limit();
     unsetenv("UVG_DISP_D1_DEST");
-    test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth(); test_no_free_producers();
+    test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth(); test_growth_failures();
+    test_no_free_producers();
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
