@@ -145,6 +145,25 @@ static void check_host_progress(ShimLogOwner *owner)
     __atomic_store_n(&sink_enabled, false, __ATOMIC_RELEASE);
 }
 
+static void check_host_long(const char *path)
+{
+    char text[8193], observed[8256];
+    const char prefix[] = "qdev-host: ";
+    ssize_t n;
+    int fd;
+    memset(text, 'z', sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    qdp_stderr_log_line("%s%s", prefix, text);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { check(false, "long host log opens"); return; }
+    n = read(fd, observed, sizeof(observed));
+    close(fd);
+    check(n == (ssize_t)(sizeof(prefix) - 1 + sizeof(text)) &&
+          !memcmp(observed, prefix, sizeof(prefix) - 1) &&
+          !memcmp(observed + sizeof(prefix) - 1, text, sizeof(text) - 1) &&
+          observed[n - 1] == '\n', "ordinary host LOG keeps the complete 8192-byte message and newline");
+}
+
 static void check_line_integrity(ShimLogOwner *owner, const char *path)
 {
     pthread_t writer;
@@ -218,6 +237,12 @@ int main(void)
     if (!owner) return 2;
     core.log_owner = owner;
 
+    if (getenv("UVG_W6_HOST_LONG_ONLY")) {
+        check_host_long(path);
+        shim_logger_abort_start();
+        printf("RESULT %d checks, %d failures (stderr in %s)\n", checks, failures, path);
+        return failures ? 1 : 0;
+    }
     if (getenv("UVG_W6_HOST_PROGRESS_ONLY")) {
         check_host_progress(owner);
         shim_logger_flush_shutdown();

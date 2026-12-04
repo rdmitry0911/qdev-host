@@ -244,7 +244,7 @@ static void host_log(void *h, int level, const char *fmt, ...)
     char buf[1024]; va_list ap;
     va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     size_t n = strlen(buf); while (n && buf[n - 1] == '\n') buf[--n] = 0;
-    fprintf(stderr, "qdev-host: %s: %s%s\n", ops->name, pfx[level < 0 ? 0 : level > 3 ? 3 : level], buf);   /* one call: one line */
+    qdp_stderr_log_line("qdev-host: %s: %s%s", ops->name, pfx[level < 0 ? 0 : level > 3 ? 3 : level], buf);
 }
 
 static int host_token;

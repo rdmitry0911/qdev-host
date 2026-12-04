@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,12 +27,50 @@
 /* Ordinary qdev-host LOG lines (distinct from best-effort watchdog notices). */
 static inline void qdp_stderr_log_line(const char *fmt, ...)
 {
-    va_list ap;
+    char local[2048], *line = local;
+    struct iovec pieces[2], *part = pieces;
+    int remaining = 2, n;
+    va_list ap, copy;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    va_copy(copy, ap);
+    n = vsnprintf(local, sizeof(local), fmt, copy);
+    va_end(copy);
+    if (n < 0) { va_end(ap); return; }
+    if ((size_t)n >= sizeof(local)) {
+        line = malloc((size_t)n + 1);
+        if (!line) {
+            /* Preserve the ordinary stdio fallback on allocation failure. */
+            vfprintf(stderr, fmt, ap);
+            va_end(ap);
+            QDP_STDERR_LOG_TEST_HOOK();
+            fputc('\n', stderr);
+            return;
+        }
+        if (vsnprintf(line, (size_t)n + 1, fmt, ap) < 0) {
+            va_end(ap);
+            free(line);
+            return;
+        }
+    }
     va_end(ap);
+    pieces[0] = (struct iovec){ .iov_base = line, .iov_len = (size_t)n };
+    pieces[1] = (struct iovec){ .iov_base = "\n", .iov_len = 1 };
     QDP_STDERR_LOG_TEST_HOOK();
-    fputc('\n', stderr);
+    while (remaining) {
+        ssize_t written = writev(STDERR_FILENO, part, remaining);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) break;
+        while (remaining && (size_t)written >= part->iov_len) {
+            written -= (ssize_t)part->iov_len;
+            part++;
+            remaining--;
+        }
+        if (remaining && written) {
+            part->iov_base = (char *)part->iov_base + written;
+            part->iov_len -= (size_t)written;
+        }
+    }
+    if (line != local) free(line);
 }
 
 static inline bool qdp_stderr_write(const char *text)
