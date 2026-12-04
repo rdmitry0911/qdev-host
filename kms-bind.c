@@ -151,7 +151,11 @@ static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t 
     }
     struct dirent *e;
     bool over = false;
-    while ((e = readdir(d))) {
+    int read_error = 0;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) { read_error = errno; break; }
         int idx; char tail;
         if (sscanf(e->d_name, "fb%d%c", &idx, &tail) != 1) continue;
         if (nfb == FB_MAX_SCAN) { over = true; break; }
@@ -159,13 +163,18 @@ static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t 
     }
     closedir(d);
     if (over) { snprintf(why, n, "%s has more than %d fbdev nodes", card, FB_MAX_SCAN); return -1; }
+    if (read_error) { snprintf(why, n, "the fbdev nodes of %s cannot be listed (%s)", card, strerror(read_error)); return -1; }
     if (!nfb) return 0;                                       /* no fbdev on this card: no console can be on it */
     bool bound = false;
     g_autofree char *vdir = g_strdup_printf("%s/sys/class/vtconsole", b->sysroot);
     d = opendir(vdir);
     if (!d) { snprintf(why, n, "the vtconsoles cannot be listed (%s)", strerror(errno)); return -1; }
     int unknown = 0;
-    while ((e = readdir(d))) {
+    read_error = 0;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) { read_error = errno; break; }
         if (strncmp(e->d_name, "vtcon", 5)) continue;
         char name[128] = "", bind[8] = "";
         g_autofree char *rn = g_strdup_printf("/sys/class/vtconsole/%s/name", e->d_name);
@@ -177,6 +186,10 @@ static int console_on_card(const kmsb_t *b, const char *card, char *why, size_t 
         bound |= strstr(name, "frame buffer") && !strcmp(bind, "1");
     }
     closedir(d);
+    if (read_error && !bound) {
+        snprintf(why, n, "the vtconsoles cannot be listed (%s)", strerror(read_error));
+        return -1;
+    }
     if (unknown && !bound) {
         char tmp[96]; snprintf(tmp, sizeof(tmp), "%s", why);
         snprintf(why, n, "whether fbcon is bound is unknown (%s)", tmp);

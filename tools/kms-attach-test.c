@@ -63,6 +63,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -127,9 +128,20 @@ static void t_binding_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t
     if (enabled && !pix) { null_scanout_calls++; return; }
     kms_scanout(k, pix, w, h, stride, enabled, fd, offset);
 }
+enum { ENUM_NONE, ENUM_GRAPHICS, ENUM_VTCONSOLE };
+static struct { DIR *dir; int target, fail_after, seen, failures, reads; bool poison_success; } enum_probe;
+static DIR *t_opendir(const char *path);
+static struct dirent *t_readdir(DIR *dir);
+static int t_closedir(DIR *dir);
+#define opendir t_opendir
+#define readdir t_readdir
+#define closedir t_closedir
 #define kms_scanout t_binding_scanout
 #include "kms-bind.c"
 #undef kms_scanout
+#undef opendir
+#undef readdir
+#undef closedir
 #undef mmap
 #undef open
 #undef close
@@ -141,6 +153,34 @@ static void t_binding_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t
 static int checks, failures;
 #define CHECK(c, ...) do { checks++; if (c) { printf("PASS "); } else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
                            printf(__VA_ARGS__); printf("\n"); } while (0)
+
+/* Scoped directory boundary: other directories retain the real libc behavior. */
+static DIR *t_opendir(const char *path)
+{
+    DIR *d = opendir(path);
+    if (d && ((enum_probe.target == ENUM_GRAPHICS && strstr(path, "/device/graphics")) ||
+              (enum_probe.target == ENUM_VTCONSOLE && strstr(path, "/sys/class/vtconsole")))) enum_probe.dir = d;
+    return d;
+}
+static struct dirent *t_readdir(DIR *dir)
+{
+    if (dir == enum_probe.dir && enum_probe.fail_after >= 0 && enum_probe.seen >= enum_probe.fail_after) {
+        enum_probe.failures++; errno = EIO; return NULL;
+    }
+    struct dirent *e = readdir(dir);
+    if (dir == enum_probe.dir && e) {
+        enum_probe.reads++;
+        if ((enum_probe.target == ENUM_GRAPHICS && !strncmp(e->d_name, "fb", 2)) ||
+            (enum_probe.target == ENUM_VTCONSOLE && !strncmp(e->d_name, "vtcon", 5))) enum_probe.seen++;
+        if (enum_probe.poison_success) errno = EACCES;
+    }
+    return e;
+}
+static int t_closedir(DIR *dir)
+{
+    if (dir == enum_probe.dir) enum_probe.dir = NULL;
+    return closedir(dir);
+}
 
 /* ------------------------------------------------------------------ the call trace */
 static char trace[512][64];
@@ -635,6 +675,7 @@ static void edid_make(void)
  * connected and lit by the console on CRTC0, HDMI-A-1 disconnected; no console mapped to card7; free master */
 static void reset(const profile_t *prof)
 {
+    memset(&enum_probe, 0, sizeof(enum_probe)); enum_probe.fail_after = -1;
     for (int i = 0; i < D.ncard_fds; i++) close(D.card_fds[i]);
     int memfd = D.memfd; uint8_t *mem = D.mem;
     memset(&D, 0, sizeof(D));
@@ -1616,6 +1657,57 @@ static void qh08_unknown_console(void)
     }
 }
 
+/* A partial directory listing cannot establish absence of the relevant console. */
+static void qh08_enumeration_errors(void)
+{
+    char r[512];
+    for (int target = ENUM_GRAPHICS; target <= ENUM_VTCONSOLE; target++) {
+        for (int after = 0; after <= 1; after++) {
+            for (int consent = 0; consent <= 1; consent++) {
+                reset(&P_AMDGPU_APU);
+                if (target == ENUM_VTCONSOLE) put("sys/class/vtconsole/vtcon1/bind", "0\n");
+                enum_probe.target = target; enum_probe.fail_after = after;
+                kmsb_t *b = mkb();
+                int rc = attach(b, consent ? "take-console" : "", r, sizeof(r));
+                if (consent) {
+                    CHECK(enum_probe.failures == 1 && rc == 0 && D.opens == 1,
+                          "QH-KMS-08m %s read error after %d entry: explicit consent attaches (%s)",
+                          target == ENUM_GRAPHICS ? "graphics" : "vtconsole", after, r);
+                } else {
+                    CHECK(enum_probe.failures == 1 && rc < 0 && strstr(r, "unknown") && D.opens == 0 &&
+                          D.path_opens == D.path_closes,
+                          "QH-KMS-08m %s read error after %d entry: unknown, no DRM open or pin leak (%s)",
+                          target == ENUM_GRAPHICS ? "graphics" : "vtconsole", after, r);
+                }
+                kmsb_free(b);
+            }
+        }
+        reset(&P_AMDGPU_APU);
+        if (target == ENUM_GRAPHICS) {
+            char path[512]; snprintf(path, sizeof(path), "%s/sys/class/drm/card7/device/graphics/fb1", sysroot);
+            unlink(path);
+        } else {
+            put("sys/class/vtconsole/vtcon1/bind", "0\n");
+        }
+        enum_probe.target = target; enum_probe.poison_success = true;
+        kmsb_t *b = mkb();
+        int rc = attach(b, "", r, sizeof(r));
+        CHECK(enum_probe.reads > 0 && !enum_probe.failures && rc == 0,
+              "QH-KMS-08m %s normal EOF after stale errno attaches (%s)",
+              target == ENUM_GRAPHICS ? "graphics" : "vtconsole", r);
+        kmsb_free(b);
+    }
+    reset(&P_AMDGPU_APU);
+    put("sys/class/vtconsole/vtcon0/name", "(M) frame buffer device\n");
+    put("sys/class/vtconsole/vtcon0/bind", "1\n");
+    enum_probe.target = ENUM_VTCONSOLE; enum_probe.fail_after = 1;
+    kmsb_t *b = mkb();
+    int rc = attach(b, "", r, sizeof(r));
+    CHECK(enum_probe.failures == 1 && rc == 0 && D.fb_opens > 0,
+          "QH-KMS-08m a known bound fbcon still qualifies its map after a later read error (%s)", r);
+    kmsb_free(b);
+}
+
 /* item 6: a status change is published only with a coherent connector read */
 static void qh10_refresh_failure(void)
 {
@@ -2087,7 +2179,7 @@ int main(int argc, char **argv)
     const char *t = getenv("TMPDIR");
     if (t && *t) snprintf(sysroot, sizeof(sysroot), "%s/kms-attach-test-%d", t, getpid());
     qh01(); qh02(); qh03(); qh04(); qh05(); qh06(); qh07(); qh07_visible_result(); qh08(); qh09(); qh09_zc_refusal_errno(); qh10(); qh11(); qh12(); qh12_export_outcomes(); qh13();
-    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh_dpms_after_modeset(); qh06_follow_outcomes(); qh08_unknown_console(); qh10_refresh_failure(); qh10_edid_identity();
+    qh01_setup_failures(); qh03_degraded(); qh_strict_dpms_admission(); qh_dpms_after_modeset(); qh06_follow_outcomes(); qh08_unknown_console(); qh08_enumeration_errors(); qh10_refresh_failure(); qh10_edid_identity();
     qh11_bounds(); qh12_records(); qh14_card_identity(); qh14_alias_reply(); qh14_procfd_identity(); qh15_crtc_route();
     rm_rf(sysroot);
     printf("%d checks, %d failures\n", checks, failures);

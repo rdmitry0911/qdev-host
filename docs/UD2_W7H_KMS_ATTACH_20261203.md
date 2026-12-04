@@ -117,6 +117,21 @@ then the copy path. A linear scan-out pitch must be a multiple of 256 bytes.
 | 7 bounds | bounded append, 8-word limit, conflicting options, exact KMSB record checks | QH-KMS-11b-f, 12b-d |
 | 8 evidence identity | this section and the header name `w7h-r3/`; the request names the committed files | - |
 
+### Auditor follow-up: incomplete console enumeration
+
+Strict admission now distinguishes a completed directory listing from a `readdir` failure when inspecting the card's
+fbdev nodes and vtconsoles. An incomplete fbdev listing, or an incomplete vtconsole listing without an already-known
+bound framebuffer console, yields unknown and refuses before the DRM open unless the caller gave `take-console`.
+If a bound framebuffer console is already established, the existing fbcon mapping check still applies. The probe
+clears errno before each directory read so that a normal end-of-directory is not confused with an earlier error.
+
+QH-KMS-08m uses a scoped directory seam with the production probe and the existing DRM/sysfs double. The identical
+native fixture SHA-256 `41ae588675c45b6060e5bd19dbcfcb17fa90915d6ba6b6245d1381f08a67a3c1` returned 216/220 on
+`a2e6105` and 220/220 after repair. It covers errors before and after an entry in each directory, pre-open refusal,
+explicit consent, stale errno on normal EOF, and a known-bound console. The production qdev-host build passed.
+AppleVirgl `evidence/runs/audit-ud2-w7h-r4-20261203/console-enum-audit-20261204/{red,green}/` retains inputs and
+bounded receipts. This is native component-double evidence, not a real DRM, GPU, guest, or E2E run.
+
 ### Auditor follow-up: degraded-detach operation errors
 
 Each refused cursor, CRTC or DPMS restoration now retains the errno at that operation's return. The route still
