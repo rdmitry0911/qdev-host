@@ -144,6 +144,23 @@ int main(int argc, char** argv) {
                   (kind != "exchange_error" || next.fault_seen), next);
         }
     }
+    // The existing CLI accepts "." as its output.  Keep the calling process
+    // in that directory across a replacement: changing the named directory's
+    // inode would otherwise leave its working directory behind.
+    const std::string dot_out = root + "/out-dot";
+    std::filesystem::create_directories(dot_out);
+    const int original_cwd = open(".", O_RDONLY | O_DIRECTORY);
+    if (original_cwd < 0 || chdir(dot_out.c_str()) != 0) return 2;
+    const Result dot_initial = pack(".", 0, trust_a);
+    const Result dot_replace = pack(".", 1, trust_both);
+    const Result dot_sums = execute({"sha256sum", "-c", "SHA256SUMS"}, ".");
+    struct stat dot_stat{}, named_stat{};
+    const bool dot_same = stat(".", &dot_stat) == 0 && stat(dot_out.c_str(), &named_stat) == 0 &&
+                          dot_stat.st_dev == named_stat.st_dev && dot_stat.st_ino == named_stat.st_ino;
+    check("current-directory update keeps output reachable", dot_initial.rc == 0 && dot_replace.rc == 0 &&
+          dot_sums.rc == 0 && dot_same &&
+          read_file("uniq-vgpu-bundle.json").find(std::string(40, 'b')) != std::string::npos, dot_replace);
+    if (fchdir(original_cwd) != 0 || close(original_cwd) != 0) return 2;
     const std::string fresh = root + "/out-fresh-error";
     const Result fresh_error = pack(fresh, 0, trust_a, false, true);
     check("fresh publication error leaves no output", fresh_error.rc != 0 && fresh_error.fault_seen &&
