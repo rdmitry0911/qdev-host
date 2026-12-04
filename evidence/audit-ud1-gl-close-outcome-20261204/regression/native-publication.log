@@ -1,0 +1,4 @@
+PASS directory sync uncertainty reports published successor rc=2
+PASS file sync refusal retains predecessor rc=1
+PASS aliased writers serialize and preserve both rows rc=0
+RESULT 3 passed, 0 failed

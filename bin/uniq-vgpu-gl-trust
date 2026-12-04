@@ -29,7 +29,8 @@ row; at most 8 distinct cdhashes. Written form (canonical, a subset): a header c
 Publication: OUT is replaced by rename(2) from a uniquely named file in OUT's directory, under an exclusive lock
 (.<OUT>.lock beside it) held from reading the --keep files to the rename, so concurrent writers of one OUT serialize
 read -> merge -> publish; a reader sees the old or the new complete file. A refusal before rename leaves OUT as it was.
-If the directory sync fails after rename, exit 2 reports that the successor is visible but its durability is unknown.
+If the directory sync or a publication-descriptor close fails after rename, exit 2 reports the visible successor and the
+uncertain outcome. A cleanup error does not hide an earlier refusal or directory-sync error.
 """
 import argparse, errno, fcntl, os, posixpath, re, secrets, shutil, stat, struct, subprocess, sys, tarfile, tempfile
 
@@ -52,7 +53,7 @@ class TrustError(Exception):
 
 
 class PublicationUncertainError(TrustError):
-    """the successor is visible, but its directory sync did not succeed"""
+    """the successor is visible, but publication did not complete cleanly"""
 
 
 # ------------------------------------------------------------------ the grammar (QMetal parse_trust_text, byte exact)
@@ -328,11 +329,33 @@ def publish(out, compute):
     """Serialize and publish relative to one opened parent directory.
 
     Before rename, errors leave OUT unchanged. After rename, a directory-sync
-    error reports the visible but durability-uncertain successor separately.
+    or descriptor-close error reports the visible successor separately.
     """
     d, leaf = os.path.dirname(out) or ".", os.path.basename(out)
     if leaf in ("", ".", ".."):
         raise TrustError(f"invalid publication file name: {out}")
+    published = False
+
+    def close_owned(fd, label):
+        # A failed Linux close may already have released fd: never retry it.
+        # Preserve any in-flight error, including a post-rename sync failure.
+        primary = sys.exc_info()[1]
+        try:
+            os.close(fd)
+        except OSError as e:
+            detail = f"closing publication {label} failed: {e}"
+            if isinstance(primary, TrustError):
+                primary.args = (f"{primary}; {detail}",)
+            elif primary is not None:
+                if hasattr(primary, "add_note"):
+                    primary.add_note(detail)
+                else:
+                    print(detail, file=sys.stderr)
+            elif published:
+                raise PublicationUncertainError(f"published {out}, but {detail}; durability is unknown") from e
+            else:
+                raise TrustError(detail) from e
+
     try:
         dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as e:
@@ -364,6 +387,7 @@ def publish(out, compute):
                 os.fchmod(f.fileno(), 0o644)
                 os.fsync(f.fileno())
             os.replace(tmp, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+            published = True
             tmp = None
             try:
                 os.fsync(dfd)
@@ -378,9 +402,9 @@ def publish(out, compute):
                     os.unlink(tmp, dir_fd=dfd)
                 except OSError:
                     pass
-            os.close(lfd)              # releases the lock
+            close_owned(lfd, "lock")  # releases the lock
     finally:
-        os.close(dfd)
+        close_owned(dfd, "directory")
 
 
 def main():
