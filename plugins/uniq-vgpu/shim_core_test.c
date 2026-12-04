@@ -1837,6 +1837,75 @@ static void test_qmp_nested_rollback_disposition(void)
     }
 }
 
+/* D-W6-LEGACY-NESTED: a production core compiled before outcome v1 must
+ * continue serving, but neither control route may start a nested handover.
+ * The old core and libmlapi are binaries captured before the fix. */
+static void test_legacy_nested_refusal(void)
+{
+    char faults[160], lib[700], fault_path[256];
+
+    printf("== S5g legacy nested reload refused before handover\n");
+    snprintf(faults, sizeof(faults), "UVG_TEST_FAULT_DIR=%s/faults", rundir);
+    snprintf(fault_path, sizeof(fault_path), "%s/faults/will_resume", rundir);
+    snprintf(lib, sizeof(lib), "%s/libmlapi.so", mlapi_dir);
+    for (int control = 0; control != 2; control++) {
+        Host h = { 0 };
+        char qpath[96], args[1200], name[64], before[2048], saved[2048];
+        bool unchanged, logged;
+
+        snprintf(qpath, sizeof(qpath), "%s/legacy-%d.qmp", rundir, control);
+        snprintf(name, sizeof(name), "legacy-%d", control);
+        snprintf(args, sizeof(args), "core=%s,log=host", real_core);
+        qmp.stopped = qmp.stops = qmp.conts = qmp.drop = qmp.accepts = 0;
+        qmp_start(qpath);
+        host_extra[0] = "--vm-qmp"; host_extra[1] = qpath;
+        host_env[0] = faults;
+        host_start(&h, name, args, mlapi_dir);
+        host_extra[0] = host_extra[1] = host_env[0] = NULL;
+        if (!host_alive(&h)) {
+            check(false, "S5g.%d legacy production core boots", control ? 4 : 1);
+        } else {
+            client_connect(&h);
+            snprintf(before, sizeof(before), "%s", ctl(&h, "core info"));
+            arm_fault("will_resume");
+            if (control)
+                ctl(&h, "core --vm-stopped --quiesced reload %s", lib);
+            else
+                ctl(&h, "reload %s", lib);
+            snprintf(saved, sizeof(saved), "%s", reply);
+            logged = log_wait(&h, "legacy core cannot report nested reload outcome", 2000);
+            ctl(&h, "core info");
+            unchanged = starts(before, "ok ") && starts(reply, "ok ") &&
+                        kv_u64(before, "generation") != UINT64_MAX &&
+                        kv_u64(before, "scan_ino") != UINT64_MAX &&
+                        kv_u64(before, "handshake_gen") != UINT64_MAX &&
+                        kv_u64(reply, "generation") == kv_u64(before, "generation") &&
+                        kv_u64(reply, "scan_ino") == kv_u64(before, "scan_ino") &&
+                        kv_u64(reply, "handshake_gen") == kv_u64(before, "handshake_gen") &&
+                        bar0(0) == 0xD0B1E000u;
+            check(starts(saved, "err ") && strstr(saved, "legacy core cannot report nested reload outcome") &&
+                  !fault_consumed("will_resume") && log_count(&h, "double: willSuspend") == 0 && unchanged,
+                  "S5g.%d legacy nested reload refused before handover with identity unchanged: %.180s",
+                  control ? 4 : 1, saved);
+            check(logged && log_count(&h, "legacy core cannot report nested reload outcome") == 1 &&
+                  qmp.stops == 1 && qmp.conts == 1 && !qmp.stopped,
+                  "S5g.%d refusal logged once; host-owned stop continued (stop=%d cont=%d)",
+                  control ? 5 : 2, (int)qmp.stops, (int)qmp.conts);
+            unlink(fault_path);
+            check(starts(ctl(&h, "reload core:%s --vm-paused", real_core), "ok reloaded core:") &&
+                  bar0(0) == 0xD0B1E000u,
+                  "S5g.%d old core supports normal non-nested core reload and run: %.180s",
+                  control ? 6 : 3, reply);
+            client_close();
+            host_stop(&h);
+        }
+        unlink(fault_path);
+        shutdown(qmp.lfd, SHUT_RDWR);
+        close(qmp.lfd);
+        pthread_join(qmp.thread, NULL);
+    }
+}
+
 /* r4 item 2 (ruling 20261203T131554Z): the QMP bracket's address, its uncertain stop/cont outcomes and the v4 job's
  * ownership when the same client's queued lines run. */
 static void test_control_qmp_outcomes(void)
@@ -3518,6 +3587,11 @@ int main(int argc, char **argv)
     if (getenv("UVG_SHIM_TEST_ROLLBACK_QMP_ONLY")) {
         test_qmp_rollback_disposition();
         if (real_core) test_qmp_nested_rollback_disposition();
+        goto report;
+    }
+    if (getenv("UVG_SHIM_TEST_LEGACY_NESTED_ONLY")) {
+        if (real_core) test_legacy_nested_refusal();
+        else check(false, "legacy nested gate requires a preserved production core");
         goto report;
     }
     if (getenv("UVG_SHIM_TEST_DISCONNECT_ONLY")) {
