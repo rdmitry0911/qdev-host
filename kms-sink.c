@@ -399,10 +399,18 @@ void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     k->enabled = true;
     /* pick the connector mode: exact size match if available, else keep the preferred one and center */
     drmModeConnector *conn = drmModeGetConnector(k->fd, k->conn_id);
-    drmModeModeInfo best = k->mode; bool exact = false;
+    drmModeModeInfo best = k->mode; bool exact = false, preferred = false;
     if (conn) {
         for (int i = 0; i < conn->count_modes; i++) {
             drmModeModeInfo *m = &conn->modes[i];
+            /* k->mode is the last acknowledged mode, which can be a previous
+             * exact guest match. Refresh the fallback from this connected
+             * connector's preferred mode before choosing an exact match. */
+            if (!exact && !preferred && conn->connection == DRM_MODE_CONNECTED &&
+                (m->type & DRM_MODE_TYPE_PREFERRED)) {
+                best = *m;
+                preferred = true;
+            }
             if (m->hdisplay == w && m->vdisplay == h && (!exact || m->vrefresh > best.vrefresh || (m->type & DRM_MODE_TYPE_PREFERRED))) { best = *m; exact = true; }
         }
         drmModeFreeConnector(conn);

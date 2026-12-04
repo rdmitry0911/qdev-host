@@ -120,9 +120,14 @@ scanout-flip-test: tools/scanout-flip-test
 tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test
+tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
+kms-preferred-fallback-test: tools/kms-preferred-fallback-test
+	tools/kms-preferred-fallback-test
 kms-dump-test: tools/kms-cursor-test
 	tools/kms-cursor-test --dump
 
