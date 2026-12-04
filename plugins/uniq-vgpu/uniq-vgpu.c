@@ -167,6 +167,8 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_suspend_state_free",                           (void **)&vt->suspend_state_free },
         { "qmu_suspend_state_capabilities",                   (void **)&vt->suspend_state_capabilities },
         { "qmu_library_retire",                               (void **)&vt->library_retire },
+        { "qmu_a64_verdict_query",                            (void **)&vt->a64_verdict_query },
+        { "qmu_a64_verdict_abi",                              (void **)&vt->a64_verdict_abi },
     };
 
     (void)dlerror();
@@ -4474,6 +4476,59 @@ out:
     return rc;
 }
 
+/* ARM64-G2 successor guard (D-W6-G2-SCOPE, coordinator 2026-12-04 00:11Z; D-G2-HANDOVER-REFUSE 2026-12-03 23:11Z;
+ * DEC-3 2026-12-04).  The arm64 accelerator kext arms a verdict page (BAR0 0x2600..0x260F) and from then on sends
+ * ADMIT 0x7E21; a host that does not serve the page answers ADMIT as an unknown command, i.e. a stamp fault on the
+ * Object child, which the stock arm64e ISR turns into a global GPU restart.  So a live armed guest must never meet a
+ * successor that cannot keep the page: with the current Session armed and a successor that does not export
+ * qmu_a64_verdict_abi (or reports less than PVG_A64_VERDICT_ABI_MIN), the reload is refused here, before any suspend
+ * or teardown, like an unloadable successor (778b7278b): the current Session keeps serving.  Fail closed: a Session
+ * whose armed state cannot be read counts as armed in front of such a successor.  A predecessor without
+ * qmu_a64_verdict_query has no verdict page (pre-G2), and an unarmed Session reloads exactly as before.  This applies
+ * to a --reset reload too: the re-created Session starts unarmed while the guest still holds its page.
+ *
+ * Ordering: the state read here cannot change before the teardown.  The only writers of the page state are BAR0
+ * writes (PAGE_HI arms, the version handshake disarms) and the device reset; libvfio-user delivers both from
+ * vfu_run_ctx on qdev-host's main loop (vfu_io_cb), and qdev-host runs this reload on that same loop (reload_run:
+ * quiesce_cb -> v2.reload -> resume, from the control socket or the --vm-qmp reload job's main-loop callback).  No
+ * BAR0 access is served until the reload returns (qdev-host.c, the --vm-qmp note above reload_job_t).  With no live
+ * Session (a re-entry after a failed reload, or the rollback re-creation) there is nothing to check. */
+#define PVG_A64_VERDICT_ABI_MIN 1u
+static int pvg_reload_a64v_guard(PvgState *s, const struct pvg_qmu_vt *nvt, const char *new_path)
+{
+    uint32_t abi, armed = 0, slots = 0;
+    uint64_t gpa = 0;
+    int q;
+
+    if (!s->qmu_dev || !pvg_qvt || !pvg_qvt->a64_verdict_query) {
+        return 0;
+    }
+    abi = nvt->a64_verdict_abi ? nvt->a64_verdict_abi() : 0;
+    if (abi >= PVG_A64_VERDICT_ABI_MIN) {
+        return 0;
+    }
+    q = pvg_qvt->a64_verdict_query(s->qmu_dev, &armed, &gpa, &slots);
+    if (q == 0 && !armed) {
+        return 0;
+    }
+    /* The reason first: last_reload_error is 512 bytes, so a long path is what gets cut (ruling 20261202T110258Z). */
+    if (q != 0) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "the current Session's arm64 verdict page state cannot be read (qmu_a64_verdict_query status %d) "
+                   "and the successor %s (needs qmu_a64_verdict_abi >= %u): refused, in %s", q,
+                   nvt->a64_verdict_abi ? "reports a lower qmu_a64_verdict_abi" : "has no qmu_a64_verdict_abi",
+                   PVG_A64_VERDICT_ABI_MIN, new_path);
+    } else {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "the guest's arm64 verdict page is armed (gpa=0x%" PRIx64 ", %u slots) and the successor cannot "
+                   "keep it (%s%u, needs >= %u), in %s", gpa, slots,
+                   nvt->a64_verdict_abi ? "qmu_a64_verdict_abi()=" : "no qmu_a64_verdict_abi export, abi ", abi,
+                   PVG_A64_VERDICT_ABI_MIN, new_path);
+    }
+    pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s\n", s->last_reload_error);
+    return -ENOSYS;
+}
+
 /* D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK: load `new_path` as a fresh co-resident libmlapi
  * instance (unique-SONAME copy, RTLD_NOW: every symbol resolved) and bind its
  * vtable WITHOUT touching the live Session, so a successor that cannot be loaded is
@@ -4536,6 +4591,10 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_display_set_mode_list, which display-ppi=%u needs, in %s\n",
                 s->display_ppi, new_path);
         return -ENOSYS;
+    }
+    r = pvg_reload_a64v_guard(s, nvt, new_path);
+    if (r) {
+        return r;
     }
     *ns_out = ns;
     *lmid_out = lmid;

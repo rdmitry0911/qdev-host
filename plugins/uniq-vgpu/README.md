@@ -64,6 +64,16 @@ in order; `agfx-render` x2 encode owned display frames; `agfx-present` is the
 100 ms EFI present timer; `agfx-log` writes the device log. quiesce() holds IRQs
 and lookups until resume(); a held IRQ is delivered by resume().
 
+Reload successor guard (ARM64-G2, D-W6-G2-SCOPE): when the current Session
+reports the arm64 accelerator's verdict page armed (`qmu_a64_verdict_query`), a
+reload (also `--reset`) to a libmlapi without `qmu_a64_verdict_abi` (or below 1)
+is refused before any suspend or teardown, with the reason in the backend
+report's `last_reload_error`; the live Session keeps serving. A Session whose
+state cannot be read counts as armed. An unarmed Session, or a libmlapi without
+`qmu_a64_verdict_query`, reloads as before. The state cannot change during the
+check: BAR0 writes and the reload both run on qdev-host's main loop. Test:
+`plugins/uniq-vgpu/run_a64v_guard_test.sh` (stand-in libraries, no GPU).
+
 Display: QMetal reads each presented frame into one of three buffers of a memfd
 (`x8r8g8b8`, stride = 4 x width); `frame_ready()` announces it
 (`QDP_F_PLUGIN_DAMAGE`, whole-frame damage). A buffer is not rewritten while it

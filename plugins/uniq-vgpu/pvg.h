@@ -124,6 +124,14 @@ struct pvg_qmu_vt {
      * last Session was destroyed.  Absent on an older build -> the retired
      * instance stays resident (RTLD_NODELETE semantics, as before). */
     int (*library_retire)(void);
+    /* Optional (QMetal ARM64-G2 r2; D-W6-G2-SCOPE / DEC-3 2026-12-04): side-effect-free queries for the reload's
+     * successor guard.  a64_verdict_query reads the Session's armed arm64 verdict page (QMU_OK = 0, armed 0/1);
+     * a64_verdict_abi reports that the instance serves ADMIT 0x7E21 and carries an armed page across a hand-over
+     * (QMXT tag 8), >= PVG_A64_VERDICT_ABI_MIN.  Plain pointer types (the plugin builds against an older QMetal
+     * include); NULL on an instance that does not export them: a predecessor without the query has nothing armed,
+     * a successor without the abi cannot keep an armed page. */
+    int (*a64_verdict_query)(qmu_session *s, uint32_t *armed, uint64_t *gpa, uint32_t *slots);
+    uint32_t (*a64_verdict_abi)(void);
     /* identity of the instance this vtable was bound from */
     void       *handle;        /* dlopen/dlmopen handle (base = the LM_ID_BASE copy) */
     long        lmid;          /* link-map namespace id (LM_ID_BASE for the base)    */
