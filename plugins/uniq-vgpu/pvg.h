@@ -315,6 +315,7 @@ typedef struct PvgScanout {
      * stays reserved, so neither the bytes nor its generation can be reused before that settle. */
     struct PvgDestRecord { struct PvgState *state; int idx; } dest[8];
     uint32_t final_bits;
+    uint64_t final_posted, final_handed;   /* notifications posted / handed to the loop (atomic receipts) */
     bool final_stop;
     bool final_started;
     sem_t final_sem;

@@ -24,6 +24,7 @@
  *   F-05 a final release made by the device loop itself (native reference already gone) returns the slot.
  */
 #include "uniq-vgpu.c"
+#include <time.h>
 #ifndef PVG_D1_FINAL_RELEASE   /* a producer without the final-release return (the RED build): same double, no notify */
 typedef struct PvgDestRelease { uint32_t size, flags; void (*released)(void *); void *context; } PvgDestRelease;
 #endif
@@ -131,16 +132,36 @@ static bool on_loop(PvgState *s, LoopPred pred, const void *arg)
     pvg_loop_run_sync(s, loop_eval, &e);
     return e.result;
 }
+/* every final-release notification posted so far has been handed to the device loop (its settle job queued); the
+ * final-release thread is the one asynchronous hop, bounded here at 2 s */
+static bool final_handed(PvgState *s)
+{
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&s->scan.final_handed, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&s->scan.final_posted, __ATOMIC_ACQUIRE)) return true;
+        struct timespec ms = { 0, 1000000 }; nanosleep(&ms, NULL);
+    }
+    return false;
+#else
+    (void)s; return true;
+#endif
+}
+/* on_loop until pred holds, at most 16 rounds; each round first waits for the final-release hand-over, then runs
+ * every job queued before it */
 static bool settle_until(PvgState *s, LoopPred pred, const void *arg)
 {
-    for (int i = 0; i < 16; i++) if (on_loop(s, pred, arg)) return true;
+    for (int i = 0; i < 16; i++) {
+        if (!final_handed(s)) return false;
+        if (on_loop(s, pred, arg)) return true;
+    }
     return false;
 }
 /* pred holds on the device loop in each of 4 rounds: every job a round's jobs queue (completion -> settle -> owed)
  * runs before the next round, so a premature return would be seen */
 static bool holds(PvgState *s, LoopPred pred, const void *arg)
 {
-    for (int i = 0; i < 4; i++) if (!on_loop(s, pred, arg)) return false;
+    for (int i = 0; i < 4; i++) if (!final_handed(s) || !on_loop(s, pred, arg)) return false;
     return true;
 }
 typedef struct { PvgState *s; unsigned char v; uint32_t w; } FrameArg;

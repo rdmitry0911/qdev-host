@@ -48,6 +48,7 @@ static int owed_test_ftruncate(int fd, off_t length)
 }
 #define ftruncate owed_test_ftruncate
 #include "uniq-vgpu.c"
+#include <time.h>
 #undef ftruncate
 
 static unsigned checks, failures;
@@ -126,10 +127,27 @@ static bool on_loop(PvgState *s, LoopPred pred, const void *arg)
     pvg_loop_run_sync(s, loop_eval, &e);
     return e.result;
 }
-/* on_loop until pred holds, at most 16 rounds; each round runs every job queued before it */
+/* every final-release notification posted so far has been handed to the device loop (its settle job queued); the
+ * final-release thread is the one asynchronous hop, bounded here at 2 s */
+static bool final_handed(PvgState *s)
+{
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&s->scan.final_handed, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&s->scan.final_posted, __ATOMIC_ACQUIRE)) return true;
+        struct timespec ms = { 0, 1000000 }; nanosleep(&ms, NULL);
+    }
+    return false;
+#else
+    (void)s; return true;
+#endif
+}
+/* on_loop until pred holds, at most 16 rounds; each round first waits for the final-release hand-over, then runs
+ * every job queued before it */
 static bool settle_until(PvgState *s, LoopPred pred, const void *arg)
 {
     for (int i = 0; i < 16; i++) {
+        if (!final_handed(s)) return false;
         if (on_loop(s, pred, arg)) return true;
     }
     return false;
