@@ -13,7 +13,43 @@
  */
 #define _GNU_SOURCE
 #include <sys/wait.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <stdarg.h>
+static int scanout_test_open(const char *, int, ...);
+static int scanout_test_ioctl(int, unsigned long, ...);
+#define open scanout_test_open
+#define ioctl scanout_test_ioctl
 #include "uniq-vgpu.c"
+#undef open
+#undef ioctl
+
+/* A size-limited udmabuf boundary double: it validates each requested range,
+ * models the documented 64 MiB per-buffer limit, and creates a size-bearing
+ * ordinary memfd in place of a dma-buf. It does NOT model shared pages, Vulkan
+ * imports, GPU execution, device-specific limits, or real udmabuf behavior. */
+static size_t test_udmabuf_calls, test_udmabuf_rejected;
+static int scanout_test_open(const char *path, int flags, ...)
+{
+    if (!strcmp(path, "/dev/udmabuf")) return open("/dev/null", flags);
+    errno = ENOENT; return -1;
+}
+static int scanout_test_ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap; va_start(ap, request);
+    struct udmabuf_create *c = va_arg(ap, struct udmabuf_create *);
+    va_end(ap); (void)fd;
+    struct stat st;
+    if (request != UDMABUF_CREATE || !c || fstat((int)c->memfd, &st) ||
+        c->offset > (uint64_t)st.st_size || c->size > (uint64_t)st.st_size - c->offset ||
+        c->size > 64u * 1024u * 1024u) {
+        test_udmabuf_rejected++; errno = EINVAL; return -1;
+    }
+    test_udmabuf_calls++;
+    int out = memfd_create("udmabuf-size-double", MFD_CLOEXEC);
+    if (out < 0 || ftruncate(out, (off_t)c->size)) { if (out >= 0) close(out); return -1; }
+    return out;
+}
 
 /* The grow path reaches QMetal only in the independently enabled DISP-D1
  * path; these tests keep that knob off and never create a QMetal Session. */
@@ -112,8 +148,60 @@ static void test_reserved_growth(void)
     if (next >= 0) pvg_scanout_unreserve(s, next);
     destroy_state(s);
 }
+static unsigned attached, valid_attach;
+static int test_attach_destination_fd(qmu_owned_display_frame *frame, void *bytes,
+                                      size_t length, uint32_t stride, int fd, uint64_t offset)
+{
+    (void)frame; (void)bytes; (void)stride;
+    off_t size = fd >= 0 ? lseek(fd, 0, SEEK_END) : -1;
+    attached++;
+    if (size > 0 && (uint64_t)size <= 64u * 1024u * 1024u && offset <= (uint64_t)size &&
+        length <= (uint64_t)size - offset) valid_attach++;
+    return size > 0 && offset <= (uint64_t)size && length <= (uint64_t)size - offset;
+}
+static void test_d1_limit_child(void)
+{
+    setenv("UVG_DISP_D1_DEST", "1", 1);
+    PvgState *s = calloc(1, sizeof(*s));
+    size_t bytes = (size_t)2880 * 1800 * 4;
+    size_t slot = (bytes + 4095) & ~(size_t)4095;
+    int whole = memfd_create("four-slot-limit-control", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (whole < 0 || ftruncate(whole, (off_t)(4 * slot))) { perror("limit control"); _exit(2); }
+    int too_large = pvg_scanout_dmabuf(whole, 4 * slot);
+    check(too_large < 0 && test_udmabuf_rejected > 0,
+          "D-00 size-limited double refuses one four-slot udmabuf");
+    if (too_large >= 0) close(too_large);
+    close(whole);
+    if (!s || pvg_scanout_init(s, bytes)) { perror("pvg_scanout_init large mode"); _exit(2); }
+    s->fb_width = 2880; s->fb_height = 1800; s->fb_stride = 2880 * 4;
+    struct pvg_qmu_vt vt = { 0 };
+    vt.display_frame_attach_destination_fd = test_attach_destination_fd;
+    pvg_qvt = &vt;
+    PvgFrameJob jobs[4] = { 0 };
+    for (unsigned i = 0; i < 4; ++i)
+        pvg_attach_scanout_destination(s, (qmu_owned_display_frame *)(uintptr_t)1, &jobs[i]);
+    check(attached >= 3 && attached == valid_attach,
+          "D-00b three existing destinations remain within the modeled limit");
+    check(s->scan.nslots >= 4, "D-01 large direct-destination mode retains four producer slots");
+    check(attached == 4 && valid_attach == 4,
+          "D-02 all four destinations fit the modeled 64 MiB per-udmabuf limit");
+    for (unsigned i = 0; i < 4; ++i)
+        if (jobs[i].dest_slot1) pvg_scanout_unreserve(s, jobs[i].dest_slot1 - 1);
+    destroy_state(s);
+    _exit(failures ? 1 : 0);
+}
+static void test_d1_limit(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) test_d1_limit_child();
+    int status; if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "D-03 large-mode four-slot direct destinations remain available");
+}
 int main(void)
 {
+    test_d1_limit();
     unsetenv("UVG_DISP_D1_DEST");
     test_recent_slots(); test_exhaustion(); test_growth(); test_reserved_growth();
     printf("%u checks, %u failed\n", checks, failures);
