@@ -2159,6 +2159,7 @@ static void test_bad_plugin_outcomes(void)
                        strstr(saved, "outcome=DOWN") && strstr(saved, "reason=protocol-error") &&
                        strstr(saved, "kept stopped") && !strstr(saved, "could not be continued") &&
                        qmp.stops == 1 && qmp.conts == 0 && qmp.stopped;
+            contract = contract && !starts(saved, "err reloaded") && strcasestr(saved, "protocol error");
             logged = fault_consumed(point) && log_wait(&h, "outcome-v1 entered", 1000) &&
                      log_count_all(&h, "protocol-error", "plugin", idstr) == 1;
             owner = old && old->reload_backend == 1 && old->create == 1 && old->export_calls == 0 &&
