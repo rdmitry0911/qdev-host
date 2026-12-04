@@ -379,7 +379,7 @@ static void ts_inband_seq(tstream *s, int poc)
 
 static void t_order(void)
 {
-    v4d_cfg c; rres r; tstream s0, s2, sx;
+    v4d_cfg c; rres r; tstream s0, s2, sx, rejected;
     vtpv_v4l2 *v = NULL; char err[200] = "", d[200] = "";
     const v4d_stats *ds = v4d_get_stats();
     ts_poc(&s0, 640, 360, 0, 10, -1);                      /* POC type 0: a stream that may reorder */
@@ -387,6 +387,8 @@ static void t_order(void)
     ts_simple(&sx, 640, 360, 4, 0);                         /* POC type 2, then an in-band POC type 0 sequence */
     ts_inband_seq(&sx, 0);
     for (int i = 0; i < 3; i++) ts_slice(&sx, 0);
+    ts_simple(&rejected, 640, 360, 4, 0);
+    ts_inband_seq(&rejected, 0);                            /* stop at the rejected parameter transition */
 
     /* the shipped module: no controls */
     memset(&c, 0, sizeof c);
@@ -404,10 +406,10 @@ static void t_order(void)
     check(count_exact(&r, 0, 8) == 8 && !ds->ctrl_sets && !ds->order_streamons && !r.st.decode_order && !r.st.drains,
           "V4L2-ADMIT-02 (no controls): a POC type 2 stream unchanged: %d/8 exact, no control set, no drain",
           count_exact(&r, 0, 8));
-    run_be(&c, &sx, 300, 50, &r);
-    check(count_exact(&r, 0, 4) == 4 && r.rc[4] == VTPV_ERR_UNSUPPORTED && !r.st.reorder && r.rc[5] == VTPV_OK,
-          "V4L2-ADMIT-02 (no controls): an in-band POC type 0 SPS fails its unit (rc %d); the session goes on (unit 5 rc %d)",
-          r.rc[4], r.rc[5]);
+    run_be(&c, &rejected, 300, 50, &r);
+    check(count_exact(&r, 0, 4) == 4 && r.rc[4] == VTPV_ERR_UNSUPPORTED && !r.st.reorder,
+          "V4L2-ADMIT-02 (no controls): an in-band POC type 0 SPS fails its unit (rc %d); later pictures are unqualified",
+          r.rc[4]);
 
     /* the decode-order module: accepted before streaming */
     c.dec_order = 1;
@@ -450,7 +452,7 @@ static void t_order(void)
     ts_free(&sf);
 
     /* half-accepted / adjusted: not decode order */
-    for (int m = 2; m <= 3; m++) {
+    for (int m = 2; m <= 5; m++) {
         memset(&c, 0, sizeof c); c.dec_order = m;
         v4d_install(&c);
         rc = vtpv_v4l2_open("/dev/v4l2-double", &v, err, sizeof err);
@@ -460,9 +462,27 @@ static void t_order(void)
         run_be(&c, &s0, 300, 50, &r);
         check(rc == VTPV_OK && !dor && strstr(d, "decode order no") && r.open_rc == VTPV_ERR_UNSUPPORTED,
               "V4L2-ADMIT-02: %s -> decode order no, a POC type 0 stream refused at open (rc %d)",
-              m == 2 ? "ENABLE accepted, DELAY refused" : "DELAY=0 adjusted to 1", r.open_rc);
+              m == 2 ? "ENABLE accepted, DELAY refused" : m == 3 ? "DELAY=0 adjusted to 1" :
+              m == 4 ? "ENABLE=1 adjusted to 0" : "DELAY write clears ENABLE", r.open_rc);
     }
-    ts_free(&s0); ts_free(&s2); ts_free(&sx);
+    /* Probe succeeds, but a POC2 session instance partly applies controls. An unverified withdrawal must never stream. */
+    memset(&c, 0, sizeof c); c.dec_order = 1; c.dec_order_instance = 2; c.disable_fails_instance = 1;
+    run_be(&c, &s2, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_BACKEND && ds->ctrl_withdraw_fails && ds->opens == ds->closes && !ds->out_streamons,
+          "V4L2-ADMIT-02: failed withdrawal after partial instance setup refuses POC2 before STREAMON (rc %d)", r.open_rc);
+    c.disable_fails_instance = 2;
+    run_be(&c, &s2, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_BACKEND && ds->ctrl_withdraw_fails && ds->opens == ds->closes && !ds->out_streamons,
+          "V4L2-ADMIT-02: successful withdrawal with ENABLE still set refuses before STREAMON (rc %d)", r.open_rc);
+    c.disable_fails_instance = 0;
+    run_be(&c, &s2, 300, 50, &r);
+    check(r.open_rc == VTPV_OK && count_exact(&r, 0, 8) == 8 && ds->ctrl_withdraws && ds->ctrl_reads && !r.st.decode_order,
+          "V4L2-ADMIT-02: confirmed disabled control permits the non-reordering session");
+    memset(&c, 0, sizeof c); c.dec_order = 1; c.ctrl_reads_fail_instance = 1;
+    run_be(&c, &s2, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_BACKEND && ds->opens == ds->closes && !ds->out_streamons,
+          "V4L2-ADMIT-02: unavailable instance readback refuses before STREAMON (rc %d)", r.open_rc);
+    ts_free(&s0); ts_free(&s2); ts_free(&sx); ts_free(&rejected);
 }
 
 /* ---- the engine (+ worker) ---- */

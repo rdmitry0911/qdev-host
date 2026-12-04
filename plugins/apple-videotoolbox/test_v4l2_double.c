@@ -38,7 +38,7 @@ typedef struct dfd {
     int      out_on, cap_on, geom_known, reconf, src_last_out, last_dequeued, epipe, stopped, stop_req, fatal;
     int      first_out_done;
     int      ctl_en, ctl_delay, order_on, seq_poc;   /* display-delay controls; decode order latched at STREAMON */
-    int      ctl_exist;
+    int      ctl_exist, ctl_mode, ordinal;
     geom     g;
     uint32_t fmt_w, scan, bpl, sizeimage;
     pic      pend;
@@ -246,7 +246,9 @@ static int d_open(const char *path, int flags)
             memset(&F[i], 0, sizeof F[i]);
             F[i].used = 1;
             ST.opens++;
-            F[i].ctl_exist = C.dec_order && (!C.dec_order_fds || ST.opens <= C.dec_order_fds);
+            F[i].ordinal = ST.opens;
+            F[i].ctl_mode = ST.opens > 1 && C.dec_order_instance ? C.dec_order_instance : C.dec_order;
+            F[i].ctl_exist = F[i].ctl_mode && (!C.dec_order_fds || ST.opens <= C.dec_order_fds);
             return FDBASE + i;
         }
     errno = EMFILE;
@@ -351,19 +353,35 @@ static int d_ioctl(int fd, unsigned long req, void *arg)
     }
     case VIDIOC_G_CTRL: {
         struct v4l2_control *c = arg;
-        if (c->id != V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) return fail(EINVAL);
-        c->value = 4;
+        if (c->id == V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) { c->value = 4; return 0; }
+        int en = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
+        int dl = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
+        if ((!en && !dl) || !f->ctl_exist || (C.ctrl_reads_fail_instance && f->ordinal > 1)) return fail(EINVAL);
+        ST.ctrl_reads++;
+        c->value = en ? f->ctl_en : f->ctl_delay;
         return 0;
     }
     case VIDIOC_S_CTRL: {
         struct v4l2_control *c = arg;
         int en = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, dl = c->id == V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
         if ((!en && !dl) || !f->ctl_exist) return fail(EINVAL);
-        if (C.dec_order == 2 && dl) return fail(EINVAL);
+        if (f->ctl_mode == 2 && dl) return fail(EINVAL);
         if (f->out_on) { ST.ctrl_while_streaming++; return fail(EBUSY); }   /* not dynamic */
         if (c->value < 0 || c->value > 1) return fail(ERANGE);
-        if (en) f->ctl_en = c->value;
-        else f->ctl_delay = c->value = C.dec_order == 3 ? 1 : c->value;
+        if (en && c->value == 0) {
+            if (C.disable_fails_instance && f->ordinal > 1) {
+                ST.ctrl_withdraw_fails++;
+                if (C.disable_fails_instance == 1) return fail(EIO);
+                ST.ctrl_sets++;
+                return 0; /* successful write, but effective ENABLE remains set */
+            }
+            ST.ctrl_withdraws++;
+        }
+        if (en) f->ctl_en = f->ctl_mode == 4 && c->value == 1 ? 0 : c->value;
+        else {
+            f->ctl_delay = f->ctl_mode == 3 ? 1 : c->value;
+            if (f->ctl_mode == 5) f->ctl_en = 0;
+        }
         ST.ctrl_sets++;
         return 0;
     }

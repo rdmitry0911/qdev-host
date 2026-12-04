@@ -27,11 +27,15 @@ typedef struct v4d_cfg {
     uint64_t outerr_seq;         /* that unit's OUTPUT buffer: its DQBUF fails EIO (one-shot; no other error state)    */
     /* V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE) (V4L2-ADMIT-02): 0 absent (S_CTRL EINVAL, the shipped iris),
      * 1 accepted while OUTPUT is not streaming (EBUSY after; the decode-order iris module), 2 ENABLE accepted but DELAY
-     * refused, 3 both accepted but DELAY adjusted to 1. A sequence whose SPS has pic_order_cnt_type != 2 is output in
+     * refused, 3 DELAY internally adjusted to 1, 4 ENABLE internally adjusted to 0, 5 setting DELAY clears ENABLE.
+     * S_CTRL never changes its input structure. A sequence whose SPS has pic_order_cnt_type != 2 is output in
      * display order - modelled as every picture held until later input or a drain - unless ENABLE = 1 and DELAY = 0 held
      * at the OUTPUT STREAMON. */
     int      dec_order;
     int      dec_order_fds;      /* nonzero: the controls exist only on the first that many opened fds               */
+    int      dec_order_instance; /* nonzero: use this behaviour on fds opened after the device probe                 */
+    int      disable_fails_instance; /* 1: refuse ENABLE=0 on instance; 2: accept but leave ENABLE unchanged         */
+    int      ctrl_reads_fail_instance; /* G_CTRL fails on instance fds, including withdrawal verification          */
 } v4d_cfg;
 
 typedef struct v4d_stats {
@@ -40,6 +44,7 @@ typedef struct v4d_stats {
     int      src_streamoff_before_last;  /* violations of the resolution-change drain                                  */
     int      pictures, max_out_queued;
     int      ctrl_sets;                  /* accepted S_CTRL of the display-delay controls                              */
+    int      ctrl_reads, ctrl_withdraws, ctrl_withdraw_fails;
     int      ctrl_while_streaming;       /* S_CTRL of them while OUTPUT streams (refused EBUSY)                        */
     int      out_streamons, order_streamons; /* OUTPUT STREAMONs; of those with decode-order output in effect        */
     int      display_order_pics;         /* pictures of a POC type != 2 sequence held in display order                 */

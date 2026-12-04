@@ -135,6 +135,14 @@ int main(void)
     f = base; expect("Constrained Baseline, POC type 2", &f, 1, NULL);
     f = base; f.poc = 0; expect("Baseline, POC type 0", &f, 0, "pic_order_cnt_type");
     f = base; f.poc = 1; f.poc1_cycle = 3; expect("Baseline, POC type 1 (3 cycle offsets)", &f, 0, "pic_order_cnt_type");
+    {
+        uint8_t nal[300];
+        const char *why = NULL;
+        size_t n = make_sps(&f, nal);
+        int result = vtpv_v4l2_h264_admit_order(nal, n, 1, &why);
+        check(result == 0 && why && strstr(why, "pic_order_cnt_type"),
+              "well-formed POC type 1 remains held even when decode-order capability is reported");
+    }
     f = base; f.profile = 77; f.poc = 0; expect("Main, POC type 0 (a B-frame stream's SPS)", &f, 0, "pic_order_cnt_type");
     f = base; f.profile = 77; expect("Main, POC type 2", &f, 1, NULL);
     /* the High prelude: a parser that skipped it (or the scaling lists) would read the POC type from the wrong bits;
