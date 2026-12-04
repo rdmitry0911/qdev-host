@@ -40,15 +40,17 @@ static void check_bad_arg_route(const char *core, const char *label,
     char args[1200], name[64];
     const char *source = legacy ? "[uniq-vgpu-ml] [ERROR]" : "[uniq-vgpu][shim] core #1 ";
     const char *message = "unknown arg 'w6-route-invalid'";
+    bool alive;
 
     snprintf(name, sizeof(name), "%s-arg-%s", legacy ? "legacy" : "new", label);
     snprintf(args, sizeof(args), "core=%s%s,w6-route-invalid=1", core, argument);
     host_start(&h, name, args, mlapi_dir);
     check(log_wait(&h, message, 3000), "%s reports the refused argument", name);
-    check(!host_alive(&h), "%s does not start the device", name);
+    alive = host_alive(&h);
+    check(!alive, "%s does not start the device", name);
     check(log_count_source(&h, source, message) == 1,
           "%s routes the early error once with the expected provenance", name);
-    if (h.pid > 0) host_stop(&h);
+    if (alive) host_stop(&h);
 }
 
 int main(int argc, char **argv)
