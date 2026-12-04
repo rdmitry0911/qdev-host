@@ -1,0 +1,6 @@
+7c3ba43cf402f0c446e1940b9612329091ece0ebff32e7597e8a8f72c3059304  plugins/apple-videotoolbox/build/test-v4l2-engine
+780f49d1e1b0ca83c42d2c96b61473a981a912cf5a5f04ae70a4a7ed533d507a  plugins/apple-videotoolbox/build/test-v4l2-admit
+3e31f89d0026bf985416da55fa8da14f492312e93d43619db311b5a3bc39a0d7  plugins/apple-videotoolbox/build/test-v4l2-engine-asan
+6d513c99682eb98fe45882c63b13014560f8c80c00734896473dbca43fd1c4d6  plugins/apple-videotoolbox/build/test-vt-identity
+b347d5f4321caa94915cf3b2c3316dc402f108fa664432cf2fe261d531e47cf4  plugins/apple-videotoolbox/build/apple-videotoolbox.so
+0c2b07c8bdbca28090a046d5e53a8a8f72092b9ae0e4cc4a521f39144de7cf46  build/vfu/lib/libvfio-user.so.0.0.1

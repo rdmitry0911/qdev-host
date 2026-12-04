@@ -1,0 +1,38 @@
+PASS: default: 1b36:eee2 (x86 guest kext IOPCIPrimaryMatch 0xEEE21B36), MSI-X capability, INTA#
+PASS: default: MSI-X eventfd accepted
+PASS: default: ISR status reads 0 (MSI-X in use)
+PASS: vendor-id=0x106b,device-id=0x1a03: config 106b:1a03 (stock arm64e IOPCIPrimaryMatch 0x1a03106b), subsystem the same
+PASS: irq=auto: MSI-X capability and INTA#
+PASS: irq=auto: INTx eventfd accepted (guest without MSI-X)
+PASS: irq=auto: INTx UNMASK (DATA_NONE) accepted; the plugin registered the IRQ-state callback
+PASS: irq=auto: ISR status 0 with nothing raised
+PASS: irq=intx: no MSI-X capability, the virtio vendor capabilities, INTA#
+PASS: irq=intx: the client cannot set MSI-X eventfds
+PASS: backend=sw without libavcodec (VT_LAVC=0): no codecs, no other backend tried
+PASS: backend=vaapi without a render node: no backend, no software fallback
+PASS: threads=2 with backend=vaapi: setup refused (sw only)
+PASS: backend=sw,threads=65: setup refused (0..64)
+PASS: backend=sw,threads=x: setup refused
+PASS: render_node=/nonexistent/backend=sw,backend=vaapi: VA-API selected, no backend, not the software core
+PASS: backend=sw,threads=0000000000000000junk: setup refused
+PASS: backend=sw,threads=+4: setup refused (decimal digits only)
+PASS: backend=swswswswswswswswsw (over-long): setup refused
+PASS: backend=v4l2 with a missing node: no codecs, no other backend tried, no software fallback
+PASS: backend=v4l2: the arm64 identity 106b:1a03 is unchanged
+PASS: backend=v4l2,v4l2_dev=/dev/null: not a decoder, no codecs, no fallback
+PASS: v4l2_dev= with backend=vaapi: setup refused (backend=v4l2 only)
+PASS: v4l2_dev= with backend=sw: setup refused
+PASS: threads=2 with backend=v4l2: setup refused (sw only)
+PASS: backend=v4l2,v4l2_dev=video0 (not a /dev/ path): setup refused
+PASS: backend=v4l2 with a 105-byte v4l2_dev (over-long): setup refused
+PASS: backend=v4l2x (not v4l2): the V4L2 backend is not selected
+PASS: v4l2_dev= (empty) with backend=vaapi: accepted as unset, V4L2 not selected
+PASS: backend=v4l2 with force_h264=1 and no usable node: no codecs, the selection stub not advertised
+PASS: backend=v4l2 with an empty v4l2_dev= (double): /dev/video0, the decoder's enumerated domain and drain in the up-line, one device handle
+PASS: backend=v4l2 (double): teardown closes the backend (handles 0, fds 1/1)
+PASS: backend=v4l2,threads=2 (double; the decoder probe succeeds first): setup refused and the backend owner closed (handles 0)
+PASS: backend=v4l2 (double with the display-delay controls): the up-line reports the qualification hold
+PASS: backend=v4l2 (double without the controls): non-reordering streams only
+PASS: irq=msi-x (unknown): setup refused
+PASS: vendor-id=0xffff: setup refused
+test_vt_identity: 37 checks, 0 failures

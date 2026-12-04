@@ -1,0 +1,72 @@
+PASS: MD5 self-test (RFC 1321 A.5 "abc")
+PASS: fixture SPS (1920x1080, POC type 2) admitted by V4L2-ADMIT-01
+PASS: fixture SPS with POC type 0 refused (pic_order_cnt_type != 2 (the stream may reorder pictures))
+PASS: fixture SPS with POC type 0 admitted with decode order only (V4L2-ADMIT-02)
+PASS: V4L2-DOMAIN-01: stepwise 96..8192 -> caps max 4096x4096 (the H.264 domain cap 4096); frame sizes 96x96..4096x4096 (device max 8192x8192), drain yes, delay controls no
+PASS: V4L2-DOMAIN-01: a description below the device minimum or above the published maximum refused at open; 640x360 opens
+PASS: V4L2-DOMAIN-01: a discrete frame-size list refused at open (/dev/v4l2-double: H.264 frame sizes are a discrete list (only a range is served))
+PASS: V4L2-DOMAIN-01: no frame-size enumeration refused at open (/dev/v4l2-double: no H.264 frame-size enumeration (the supported sizes are unknown))
+PASS: V4L2-DOMAIN-01: continuous 16..1920x1088 -> caps max 1920x1088; frame sizes 16x16..1920x1088 (device max 1920x1088), drain no, delay controls no
+PASS: V4L2-DOMAIN-01: 1920x1200 above that device's 1088 refused
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-GEOM-01: 1920x1080 at origin 0,0 (scanlines 1088): 8/8 pictures exact
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-GEOM-01: compose origin 64,32 and data_offset 4096: 8/8 landed pictures are exactly the rectangle
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-GEOM-01: a picture payload one byte short of the rectangle fails that unit only (rc -6, bad payload 1, reopens 0, the other 7 exact)
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: V4L2-GEOM-01: an odd compose origin: all 8 units fail (8), nothing lands, bounded (1 ms; reopens 1)
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: V4L2-GEOM-01: no compose rectangle: all 8 units fail (8)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: VT-V4L2-SRC-01: 640x360 -> in-band 1280x720 at unit 5: 10/10 pictures exact at their own size; old sequence drained to LAST before CAPTURE stopped (LAST dequeued 1, violations 0), reallocations 1
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: VT-V4L2-FATAL-01: POLLERR at unit 5 -> rc -6, one reopen (1), unit 6 (P) rc -6 without device work, IDR unit 7 recovers (3/3 exact after it)
+PASS: VT-V4L2-FATAL-01: the reopened instance's first bitstream buffer holds the SPS and the in-band PPS B, not the avcC PPS A
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: VT-V4L2-FATAL-01: an OUTPUT dequeue error (unit 2) -> rc -6, the fatal-reset path (reopens 1), recovery at IDR unit 7
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: VT-V4L2-DEFER-01: a decoder holding every picture: 10/10 units return their own picture in decode order (drains 10, STOP 10 / START 10, foreign 0)
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: VT-V4L2-DEFER-01: without drain support the held unit fails at the bound (121 ms <= 2x60 ms + slack), the instance is reset, the next non-IDR unit fails at once (0.0 ms)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: VT-V4L2-CARRY-01: 7 SEI units of 8 KiB carried, the 8th would pass 64 KiB -> rc -3, the carry emptied, the next picture unit decodes exact
+PASS: VT-V4L2-CARRY-01: a parameter set over 1 KiB fails its unit (rc -3); decoding continues
+PASS: V4L2-ADMIT-02 (no display-delay controls): the probe reports frame sizes 96x96..4096x4096 (device max 8192x8192), drain yes, delay controls no
+PASS: V4L2-ADMIT-02 (no controls): a POC type 0 stream refused at open (rc -2) without a session instance (fds 1/1, OUTPUT STREAMONs 0)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02 (no controls): a POC type 2 stream unchanged: 8/8 exact, no control set, no drain
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02 (no controls): an in-band POC type 0 SPS fails its unit (rc -2); later pictures are unqualified
+PASS: V4L2-ADMIT-02 (controls accepted): the probe reports frame sizes 96x96..4096x4096 (device max 8192x8192), drain yes, delay controls yes and confirms withdrawal before close
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02 (controls accepted): a POC type 0 stream admitted, decode order set before OUTPUT STREAMON (1/1), 10/10 units return their own picture at once (drains 0, held in display order 0)
+PASS: V4L2-ADMIT-02: type 1 avcC remains held even when controls read back (rc -2)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02: an in-band type 1 SPS is held before it reaches the device (rc -2)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02 (controls accepted): a POC type 2 stream 8/8 exact (decode order on every instance)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02 (controls accepted): an in-band POC type 0 sequence at unit 4 admitted: 8/8 exact
+PASS:   (double: every fd closed: 3 opens, 3 closes)
+PASS: V4L2-ADMIT-02 + VT-V4L2-FATAL-01: POC type 0, fatal at unit 3: the reopened instance gets decode order before streaming too (2/2 STREAMONs), recovery at IDR unit 6 (4/4 exact)
+PASS:   (double: every fd closed: 9 opens, 9 closes)
+PASS: V4L2-ADMIT-02: a reordering session whose reopened instance refuses the controls fails its units (7/7) and never decodes in display order (OUTPUT STREAMONs 1)
+PASS: V4L2-ADMIT-02: ENABLE accepted, DELAY refused -> decode order no, a POC type 0 stream refused at open (rc -2)
+PASS: V4L2-ADMIT-02: DELAY=0 adjusted to 1 -> decode order no, a POC type 0 stream refused at open (rc -2)
+PASS: V4L2-ADMIT-02: ENABLE=1 adjusted to 0 -> decode order no, a POC type 0 stream refused at open (rc -2)
+PASS: V4L2-ADMIT-02: DELAY write clears ENABLE -> decode order no, a POC type 0 stream refused at open (rc -2)
+PASS: V4L2-ADMIT-02: failed withdrawal after partial instance setup refuses POC2 before STREAMON (rc -6)
+PASS: V4L2-ADMIT-02: successful withdrawal with ENABLE still set refuses before STREAMON (rc -6)
+PASS:   (double: every fd closed: 2 opens, 2 closes)
+PASS: V4L2-ADMIT-02: confirmed disabled control permits the non-reordering session
+PASS: V4L2-ADMIT-02: unavailable instance readback refuses before STREAMON (rc -6)
+PASS: V4L2-ADMIT-02: unverified probe withdrawal refuses device before any session (rc -2)
+PASS: V4L2-ADMIT-02: unreadable probe controls are not written (rc 0, sets 0)
+PASS: VT-V4L2-ENGINE-01 (sync): two sessions (640x360, 1280x720) interleaved through the engine: Demt 12/12, decode order, landed exact 12/12 and 12/12
+PASS: VT-V4L2-ENGINE-02 (sync): deferred pictures drained (STOP 5), fatal at unit 4: Demt for every dfrm (10/10), error Demt at 4-7 (4), dropped Demt for the PPS unit, the other 5 landed exact (5)
+PASS:   (double: every fd closed: 3/3)
+PASS: VT-V4L2-ENGINE-01 (worker): two sessions (640x360, 1280x720) interleaved through the engine: Demt 12/12, decode order, landed exact 12/12 and 12/12
+PASS: VT-V4L2-ENGINE-02 (worker): deferred pictures drained (STOP 5), fatal at unit 4: Demt for every dfrm (10/10), error Demt at 4-7 (4), dropped Demt for the PPS unit, the other 5 landed exact (5)
+PASS:   (double: every fd closed: 3/3)
+PASS: 71/71 checks, 782 ms wall
