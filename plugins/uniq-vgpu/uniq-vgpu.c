@@ -1032,13 +1032,16 @@ static void pvg_scanout_deliver_owed(PvgState *s)
     if (!sc->owed_frame && !sc->owed_mode) {
         return;
     }
-    /* r4: an owed mode whose backing could not be made yet (pvg_publish_display_mode) is retried here, on every
-     * release path; a failure keeps it owed and waiting */
-    if (sc->owed_mode && !pvg_scanout_ensure(s, (size_t)s->fb_height * s->fb_stride)) {
+    /* r4/r5: an owed mode may need a larger backing first.  r5: the wait is armed under sc->lock BEFORE the
+     * allocation (pvg_scanout_ensure drops the lock around it), so a release that races a failed allocation (a host
+     * fetch) queues the retry; a failure leaves it armed for the next release path; success re-decides it below. */
+    if (sc->owed_mode && (size_t)s->fb_height * s->fb_stride > sc->slot_size) {
         pthread_mutex_lock(&sc->lock);
         sc->owed_wait = true;
         pthread_mutex_unlock(&sc->lock);
-        return;
+        if (!pvg_scanout_ensure(s, (size_t)s->fb_height * s->fb_stride)) {
+            return;
+        }
     }
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < (int)sc->nslots && idx < 0; i++) {
@@ -1127,31 +1130,15 @@ static void pvg_publish_display_mode(PvgState *s, uint32_t width, uint32_t heigh
     s->fb_protection_requirements = protection_requirements;
     s->display_published = true;
     if (replace || s->scan.owed_mode) {   /* r4: an owed mode is retried even by a same-size callback */
-        int idx;
-
+        /* r5: the new surface is owed from the start (published below if its backing and a buffer are there; the
+         * delivery arms the retry before any allocation, see pvg_scanout_deliver_owed) */
+        pthread_mutex_lock(&s->scan.lock);
         if (replace) {
             s->scan.owed_frame = false;   /* a frame of the old geometry is superseded by this surface */
         }
-        if (!pvg_scanout_ensure(s, (size_t)height * stride)) {
-            /* r4: no backing for this mode yet: owed, retried by pvg_scanout_deliver_owed on every release path
-             * (a reservation's return, a freed generation, a host fetch) without a later guest frame */
-            s->scan.owed_frame = false;
-            s->scan.owed_mode = true;
-            pthread_mutex_lock(&s->scan.lock);
-            s->scan.owed_wait = true;
-            pthread_mutex_unlock(&s->scan.lock);
-            return;
-        }
-        idx = pvg_scanout_back(s);
-
-        if (idx < 0) {           /* every buffer is shown, fetched or in flight: owed until one is free */
-            s->scan.owed_frame = false;   /* a frame of the old geometry is superseded by this surface */
-            s->scan.owed_mode = true;
-            pvg_scanout_deliver_owed(s);
-            return;
-        }
-        memset(pvg_scanout_buffer(s, idx), 0, (size_t)height * stride);
-        pvg_scanout_publish(s, idx);
+        s->scan.owed_mode = true;
+        pthread_mutex_unlock(&s->scan.lock);
+        pvg_scanout_deliver_owed(s);      /* black surface into a free buffer, or owed until one is free */
     }
 }
 
