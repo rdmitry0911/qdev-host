@@ -164,9 +164,9 @@ static void check_health_limit(const char *core)
           "health-limit finds the kept restart marker and excludes the marker beyond the cap");
     check(kv_u64(report, "log_oversize_messages") == 2,
           "health-limit counts both oversize QMU bodies");
-    check(log_wait(&h, "[oversize total=16400]", 3000) &&
-          log_count(&h, "[oversize total=16400]") == 2,
-          "health-limit reports the exact supplied total for each finite fixture body");
+    check(log_wait(&h, "[oversize total>=16385]", 3000) &&
+          log_count(&h, "[oversize total>=16385]") == 2,
+          "health-limit reports the owner-approved lower bound for untrusted formatted bodies");
     check(host_stop(&h) != -1, "health-limit stops its owned host");
 }
 
