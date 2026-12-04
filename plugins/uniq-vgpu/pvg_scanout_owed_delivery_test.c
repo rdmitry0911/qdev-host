@@ -25,6 +25,8 @@
  *   survive to its terminal release, and its generation is freed after it; a mode whose backing could not be made
  *   is owed and retried by a same-size callback (W-20) and by a release path (W-21), with no later guest frame.
  *   Backing-creation failure is injected at ftruncate (the scope of this double: the call fails with ENOSPC).
+ * - D-DISPD1-FINAL-RELEASE (1254Z ruling): a destination returns only through QMetal's final-release notification;
+ *   where these fixtures hold a destination, the double's terminal release is the final one and makes it.
  * - KMS-ZC-FLIP-01 1237Z ruling (revision 5): a host fetch (a release) made while the producer's allocation runs
  *   outside sc->lock and then fails must still lead to the owed mode's publication with no later event (W-22; the
  *   fetch runs from the ftruncate double, i.e. exactly in that window).  Every readiness predicate and every
@@ -60,6 +62,10 @@ static uint64_t ready_seq;
 static void test_frame_ready(void *host, const qdp_frame_info *f) { (void)host; ready_calls++; ready_seq = f->seq; }
 static const uint8_t *release_watch;   /* the destination's bytes as its owner sees them at its release */
 static unsigned ready_at_release; static bool watch_untouched_at_release;
+/* D-DISPD1-FINAL-RELEASE: in these fixtures the device loop's terminal release is the frame's final one (no native
+ * reference outlives it; pvg_scanout_final_release_test.c covers that case), so the double makes QMetal's
+ * final-release notification for the destination slot here, after the watch. */
+static PvgDestReturn *release_notify;
 static void test_release(qmu_owned_display_frame *frame)
 {
     (void)frame; release_calls++;
@@ -70,6 +76,17 @@ static void test_release(qmu_owned_display_frame *frame)
             watch_untouched_at_release &= release_watch[k] == 0x5c;
         }
     }
+    if (release_notify) {
+        PvgDestReturn *r = release_notify;
+        release_notify = NULL;
+        pvg_scanout_destination_released(r);
+    }
+}
+static PvgDestReturn *dest_return(PvgState *s, int slot)
+{
+    PvgDestReturn *r = g_new0(PvgDestReturn, 1);
+    r->state = s; r->idx = slot;
+    return r;
 }
 static unsigned char terminal_value;
 static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target, void *pixels,
@@ -311,6 +328,7 @@ static void test_reservation_release(void)
     job->terminal_frame = envelope->terminal_frame;
     terminal_value = 0x7e;
     release_watch = pvg_scanout_buffer(s, c);
+    release_notify = dest_return(s, c);
     pvg_loop_enqueue(s, envelope);         /* no guest frame and no host fetch from here on */
     bool settled = settle_until(s, p_w13, &k);
     check(on_loop(s, p_w12, &k),
@@ -403,6 +421,7 @@ static void test_growths_with_held_destination(void)
     envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
     job->terminal_frame = envelope->terminal_frame;
     release_watch = cbuf;
+    release_notify = dest_return(s, c);
     GCtx last = { 128, before + G_N_ELEMENTS(sizes), gen1_fd };
     pvg_loop_enqueue(s, envelope);        /* no guest frame from here on */
     bool settled = settle_until(s, p_w19, &last);
