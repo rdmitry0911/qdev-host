@@ -28,6 +28,12 @@ extern void intx_shadow_publish_stamp(void *, uint32_t);
 extern void intx_shadow_publish_display(void *, uint32_t);
 extern uint32_t intx_shadow_take_stamp(void *);
 extern uint32_t intx_shadow_take_display(void *);
+extern int intx_shadow_serve_page(void *);
+extern int intx_shadow_guest_take_stamp(void *, uint32_t *);
+extern uint32_t intx_shadow_page_stamp(void *);
+extern int intx_shadow_page_served(void *);
+extern int intx_shadow_stop_live(void *, uint32_t *);
+extern int intx_shadow_unmap_was_once_dirty_same_page(void *);
 
 /* Capture what the unmodified production PCI setup registers, while
  * forwarding registration to the real libvfio-user. */
@@ -204,6 +210,87 @@ int main(void)
     check_contract(rd(0, PVG_REG_EVENT_STAMPS, 4) == 0,
                    "paired case: no stamp was left unread");
 
+    /* The guest-served page is one authority for the same status words.
+     * The guest helper uses the actual ABI atomic exchange; the map and
+     * unmap callbacks and client eventfd scheduling remain test doubles. */
+    check_contract(intx_shadow_serve_page(shadow) == 1 && intx_shadow_page_served(shadow),
+                   "served-page case: Shadow serves the registered guest page");
+    publish_stamp(&state, shadow, 32);
+    n = await_irq(efd); pending = n != 0;
+    check_contract(n == 1 && pending && intx_shadow_page_stamp(shadow) == 32,
+                   "served-page case: stamp is on the page before the delivered interrupt");
+    check_contract(rd(0, PVG_REG_DISPLAY_IRQ, 4) == 0,
+                   "served-page case: unrelated DISPLAY BAR read returns zero");
+    bool delivered_first = pending;
+    n = eoi_after_read(efd, &pending);
+    check_contract(delivered_first && n == 1,
+                   "served-page case: post-DISPLAY EOI reasserts unread page stamp");
+    check_contract(intx_shadow_page_stamp(shadow) == 32,
+                   "served-page case: pending stamp survives the DISPLAY read and EOI");
+    uint32_t guest_stamp = 0;
+    int guest_served = intx_shadow_guest_take_stamp(shadow, &guest_stamp);
+    check_contract(guest_served == 1 && guest_stamp == 32 && intx_shadow_page_stamp(shadow) == 0,
+                   "served-page case: guest ABI exchange consumes that exact stamp once");
+    bool page_was_reasserted = pending;
+    if (page_was_reasserted) {
+        (void)rd(0, PVG_REG_DISPLAY_IRQ, 4); /* BAR access causes QEMU's EOI */
+    }
+    n = eoi_after_read(efd, &pending);
+    check_contract(page_was_reasserted && n == 0,
+                   "served-page case: an actually reasserted interrupt quiets after guest exchange");
+
+    /* This control is non-vacuous: confirm the event was delivered, then
+     * consume the page stamp before the pending client's DISPLAY/EOI. */
+    publish_stamp(&state, shadow, 64);
+    n = await_irq(efd); pending = n != 0;
+    bool consumed_control_pending = pending && n == 1;
+    guest_stamp = 0;
+    guest_served = intx_shadow_guest_take_stamp(shadow, &guest_stamp);
+    check_contract(consumed_control_pending && guest_served == 1 && guest_stamp == 64,
+                   "served-page control: guest exchange consumes an asserted stamp");
+    check_contract(rd(0, PVG_REG_DISPLAY_IRQ, 4) == 0,
+                   "served-page control: subsequent DISPLAY read is independent");
+    n = eoi_after_read(efd, &pending);
+    check_contract(consumed_control_pending && n == 0,
+                   "served-page control: EOI after the guest exchange does not reassert");
+    r = UNMASK(); r |= UNMASK();
+    check_contract(r == 0 && take(efd) == 0,
+                   "served-page control: repeated UNMASKs after exchange do not storm");
+
+    /* In the real QMetal caller stop_live raises once after moving pending
+     * bits. This fixture explicitly invokes that producer boundary. */
+    publish_stamp(&state, shadow, 128);
+    n = await_irq(efd); pending = n != 0;
+    bool stop_pending = pending && n == 1 && intx_shadow_page_stamp(shadow) == 128;
+    uint32_t moved = 0;
+    int stop_raised = intx_shadow_stop_live(shadow, &moved);
+    check_contract(stop_pending && stop_raised == 1 && moved == 128,
+                   "live-stop case: served pending stamp is reported as moved");
+    check_contract(!intx_shadow_page_served(shadow) && intx_shadow_page_stamp(shadow) == 0 &&
+                   intx_shadow_unmap_was_once_dirty_same_page(shadow),
+                   "live-stop case: page unserved, cleared and unmapped once dirty");
+    guest_stamp = 0xfeedfaceu;
+    guest_served = intx_shadow_guest_take_stamp(shadow, &guest_stamp);
+    check_contract(guest_served == 0 && guest_stamp == 0xfeedfaceu,
+                   "live-stop case: guest helper refuses the unserved page without changing output");
+    if (stop_raised) pvg_raise_irq(&state, 0); /* QMetal stop-live caller's extra raise */
+    check_contract(rd(0, PVG_REG_EVENT_STAMPS, 4) == 128,
+                   "live-stop case: moved stamp is delivered through actual EVENT_STAMPS BAR read");
+    n = eoi_after_read(efd, &pending);
+    check_contract(stop_pending && n == 0,
+                   "live-stop case: moved and consumed stamp does not reassert");
+    moved = 0xffffffffu;
+    check_contract(intx_shadow_stop_live(shadow, &moved) == 0 && moved == 0,
+                   "live-stop case: a second stop moves nothing");
+    publish_stamp(&state, shadow, 256);
+    n = await_irq(efd); pending = n != 0;
+    check_contract(n == 1 && intx_shadow_page_stamp(shadow) == 0 &&
+                   rd(0, PVG_REG_EVENT_STAMPS, 4) == 256,
+                   "live-stop case: later stamp goes to MMIO, never to the old page");
+    bool after_stop_pending = pending;
+    check_contract(after_stop_pending && eoi_after_read(efd, &pending) == 0,
+                   "live-stop case: later stamp is consumed without another assertion");
+
     /* A stale mapper acknowledgment must not provoke a recurring storm on
      * later GPU-only service; this is the unchanged baseline's control. */
     (void)rd(0, PVG_INTX_ACK_RING_RD, 4);
@@ -216,6 +303,73 @@ int main(void)
     r = UNMASK(); r |= UNMASK(); r |= UNMASK(); r |= UNMASK();
     check_contract(r == 0 && take(efd) == 0,
                    "mapper-control case: four cycles without raises do not storm");
+
+    /* Real plugin IRQ-gate transitions, with the same real vfio/eventfd.
+     * Two held raises collapse into one deferred delivery on release. */
+    pvg_irq_hold(&state);
+    publish_stamp(&state, shadow, 512);
+    publish_stamp(&state, shadow, 1024);
+    pthread_mutex_lock(&state.irq_lock);
+    bool latched = state.irq_gate == PVG_IRQ_HELD && state.irq_pending;
+    pthread_mutex_unlock(&state.irq_lock);
+    check_contract(latched && take(efd) == 0,
+                   "IRQ hold: two publications are latched without an eventfd signal");
+    pvg_irq_release(&state);
+    n = await_irq(efd); pending = n != 0;
+    bool released_pending = pending && n == 1;
+    pthread_mutex_lock(&state.irq_lock);
+    bool opened = state.irq_gate == PVG_IRQ_OPEN && !state.irq_pending;
+    pthread_mutex_unlock(&state.irq_lock);
+    check_contract(released_pending && opened && take(efd) == 0,
+                   "IRQ release: one event is delivered and the held latch clears");
+    check_contract(rd(0, PVG_REG_EVENT_STAMPS, 4) == (512u | 1024u),
+                   "IRQ release: the one delivery retains both held stamp bits");
+    check_contract(released_pending && eoi_after_read(efd, &pending) == 0,
+                   "IRQ release: consuming held stamps leaves the line down");
+    pvg_irq_release(&state);
+    check_contract(take(efd) == 0, "IRQ release: a repeated release delivers nothing");
+
+    /* An already delivered interrupt may be unmasked while the gate is
+     * held; a new held publication still receives one release delivery. */
+    publish_stamp(&state, shadow, 2048);
+    n = await_irq(efd); pending = n != 0;
+    bool before_hold_pending = pending && n == 1;
+    check_contract(before_hold_pending && rd(0, PVG_REG_EVENT_STAMPS, 4) == 2048,
+                   "IRQ held-EOI: first asserted stamp is consumed before hold");
+    pvg_irq_hold(&state);
+    publish_stamp(&state, shadow, 4096);
+    check_contract(take(efd) == 0,
+                   "IRQ held-EOI: second publication produces no event while held");
+    check_contract(before_hold_pending && eoi_after_read(efd, &pending) == 0,
+                   "IRQ held-EOI: actual UNMASK does not signal while held");
+    pvg_irq_release(&state);
+    n = await_irq(efd); pending = n != 0;
+    bool held_eoi_pending = pending && n == 1;
+    check_contract(held_eoi_pending && rd(0, PVG_REG_EVENT_STAMPS, 4) == 4096,
+                   "IRQ held-EOI: release delivers the still-pending second stamp");
+    check_contract(held_eoi_pending && eoi_after_read(efd, &pending) == 0,
+                   "IRQ held-EOI: consumption after release remains down");
+
+    /* Drop is terminal for this gate: it clears an existing held latch and
+     * a subsequent dropped publication cannot be revived by release. This
+     * tests notification policy, not whether status storage is cleared. */
+    pvg_irq_hold(&state);
+    publish_stamp(&state, shadow, 8192);
+    pthread_mutex_lock(&state.irq_lock);
+    bool pending_before_drop = state.irq_pending && state.irq_gate == PVG_IRQ_HELD;
+    uint64_t dropped_before = state.irq_dropped;
+    pthread_mutex_unlock(&state.irq_lock);
+    check_contract(pending_before_drop && take(efd) == 0,
+                   "IRQ drop: a real held publication exists before drop");
+    pvg_irq_drop(&state);
+    publish_stamp(&state, shadow, 16384);
+    pvg_irq_release(&state);
+    pthread_mutex_lock(&state.irq_lock);
+    bool dropped = state.irq_gate == PVG_IRQ_DROP && !state.irq_pending &&
+                   state.irq_dropped == dropped_before + 1;
+    pthread_mutex_unlock(&state.irq_lock);
+    check_contract(dropped && take(efd) == 0,
+                   "IRQ drop: held latch clears and dropped publication is not resurrected");
 
     close(sock); sock = -1; pthread_join(thread, NULL);
     vfu_destroy_ctx(ctx); close(efd); unlink(path);
