@@ -58,10 +58,11 @@ static size_t nal_out(bw *w, uint8_t hdr, uint8_t *out)
     }
     return o;
 }
-static size_t mk_sps(uint8_t *out, uint32_t W, uint32_t H, int poc)
+/* H.264 7.3.2.1.1: coded dimensions are macroblock counts, distinct from the cropped visible rectangle. */
+static size_t mk_sps_coded(uint8_t *out, uint32_t W, uint32_t H, uint32_t coded_w, uint32_t coded_h, int poc)
 {
     bw w; memset(&w, 0, sizeof w);
-    uint32_t cw = (W + 15) / 16, ch = (H + 15) / 16;
+    uint32_t cw = coded_w / 16, ch = coded_h / 16;
     wb(&w, 66, 8); wb(&w, 0xC0, 8); wb(&w, 40, 8); wue(&w, 0);
     wue(&w, 0); wue(&w, (uint32_t)poc); if (poc == 0) wue(&w, 2);
     wue(&w, 1); wb(&w, 0, 1); wue(&w, cw - 1); wue(&w, ch - 1);
@@ -70,6 +71,10 @@ static size_t mk_sps(uint8_t *out, uint32_t W, uint32_t H, int poc)
     else wb(&w, 0, 1);
     wb(&w, 0, 1);                                          /* vui_parameters_present_flag */
     return nal_out(&w, 0x67, out);
+}
+static size_t mk_sps(uint8_t *out, uint32_t W, uint32_t H, int poc)
+{
+    return mk_sps_coded(out, W, H, (W + 15) / 16 * 16, (H + 15) / 16 * 16, poc);
 }
 static size_t mk_pps(uint8_t *out, int variant, size_t pad)
 {
@@ -90,10 +95,10 @@ static size_t mk_sei(uint8_t *out, size_t n) { out[0] = 0x06; for (size_t i = 1;
 typedef struct tunit { uint8_t *p; size_t n; int pic; uint32_t hash, w, h; } tunit;
 typedef struct tstream { uint8_t rec[2048]; size_t rl; int n; tunit u[64]; uint32_t W, H, cw, ch; } tstream;
 
-static void ts_init(tstream *s, uint32_t W, uint32_t H, int poc)
+static void ts_init_coded(tstream *s, uint32_t W, uint32_t H, uint32_t coded_w, uint32_t coded_h, int poc)
 {
     uint8_t sps[64], pps[64];
-    size_t sl = mk_sps(sps, W, H, poc), pl = mk_pps(pps, 0xA1, 0);
+    size_t sl = mk_sps_coded(sps, W, H, coded_w, coded_h, poc), pl = mk_pps(pps, 0xA1, 0);
     memset(s, 0, sizeof *s);
     s->W = s->cw = W; s->H = s->ch = H;
     uint8_t *r = s->rec;
@@ -102,6 +107,10 @@ static void ts_init(tstream *s, uint32_t W, uint32_t H, int poc)
     size_t q = 8 + sl;
     r[q++] = 1; r[q++] = (uint8_t)(pl >> 8); r[q++] = (uint8_t)pl; memcpy(r + q, pps, pl);
     s->rl = q + pl;
+}
+static void ts_init(tstream *s, uint32_t W, uint32_t H, int poc)
+{
+    ts_init_coded(s, W, H, (W + 15) / 16 * 16, (H + 15) / 16 * 16, poc);
 }
 /* a unit from up to 4 NALs (pointer, length); returns its index */
 static int ts_add(tstream *s, const uint8_t *const *nal, const size_t *len, int k)
@@ -269,6 +278,40 @@ static void t_domain(void)
     v4d_uninstall();
 }
 
+/* DOMAIN-SPS-01: H.264 coded size comes from the SPS macroblock counts, not the visible description.
+ * Linux V4L2 ENUM_FRAMESIZES for H.264 supplies the supported coded range; no real decoder is opened here. */
+static void t_domain_sps(void)
+{
+    v4d_cfg c; rres r; tstream s;
+    uint8_t sps[64], idr[96];
+    const v4d_stats *d = v4d_get_stats();
+    memset(&c, 0, sizeof c); c.frmsize = 3; /* continuous 16..1920 x 16..1088 */
+
+    ts_init_coded(&s, 1904, 1080, 1920, 1088, 2);
+    run_be(&c, &s, 300, 50, &r);
+    check(r.open_rc == VTPV_OK, "DOMAIN-SPS-01: cropped 1904x1080 with coded 1920x1088 is admitted");
+    ts_free(&s);
+
+    ts_init_coded(&s, 1904, 1080, 1936, 1088, 2);
+    run_be(&c, &s, 300, 50, &r);
+    check(r.open_rc == VTPV_ERR_UNSUPPORTED && d->opens == 1 && d->out_qbufs == 0,
+          "DOMAIN-SPS-01: avcC visible 1904x1080 but coded 1936x1088 exceeds 1920; refused before opening a decoder (rc %d, opens %d)",
+          r.open_rc, d->opens);
+    ts_free(&s);
+
+    ts_simple(&s, 640, 360, 1, 0);
+    { const uint8_t *p[1] = { sps }; size_t l[1] = { mk_sps_coded(sps, 640, 360, 1936, 368, 2) }; ts_add(&s, p, l, 1); }
+    { const uint8_t *p[2] = { sps, idr };
+      size_t l[2] = { mk_sps(sps, 640, 360, 2), mk_slice(idr, 1, 47, sizeof idr) }; ts_add(&s, p, l, 2); }
+    ts_slice(&s, 0);
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_UNSUPPORTED && r.rc[2] == VTPV_ERR_BACKEND &&
+          r.rc[3] == VTPV_ERR_BACKEND && d->out_qbufs == 1,
+          "DOMAIN-SPS-01: out-of-range in-band coded size refused; later SPS/IDR cannot prove identity, so no more OUTPUT buffers "
+          "(rc %d %d %d, queued %d)", r.rc[1], r.rc[2], r.rc[3], d->out_qbufs);
+    ts_free(&s);
+}
+
 static void t_geom(void)
 {
     v4d_cfg c; rres r; tstream s;
@@ -401,7 +444,7 @@ static void t_carry(void)
     ts_slice(&s, 1);                                                                      /* 0: IDR (seq 1) */
     { const uint8_t *p[2] = { ppsb, sei }; size_t l[2] = { lb, ls }; ts_add(&s, p, l, 2); }  /* 1: PPS B + SEI, carried */
     for (int i = 0; i < 6; i++) { const uint8_t *p[1] = { sei }; size_t l[1] = { ls }; ts_add(&s, p, l, 1); } /* 2-7 */
-    { const uint8_t *p[2] = { ppsc, sei }; size_t l[2] = { lc, ls }; ts_add(&s, p, l, 2); }  /* 8: PPS C: overflow */
+    { const uint8_t *p[1] = { sei }; size_t l[1] = { ls }; ts_add(&s, p, l, 1); }         /* 8: SEI-only overflow */
     ts_slice(&s, 0); ts_slice(&s, 0);                                                     /* 9-10: P (seq 2, 3) */
     memset(&c, 0, sizeof c); c.snap_seq = 2;
     run_be(&c, &s, 300, 50, &r);
@@ -413,9 +456,24 @@ static void t_carry(void)
     check(d->snap_len && contains(d->snap, d->snap_len, ppsb, lb) && !contains(d->snap, d->snap_len, ppsc, lc) &&
           !contains(d->snap, d->snap_len, sei, 64),
           "VT-V4L2-CARRY-01: the next picture unit is preceded by the store (PPS B of the discarded carry), not by the "
-          "overflowing unit's PPS C (never stored) nor the discarded SEI");
+          "a PPS C that was not submitted nor the discarded SEI");
     ts_free(&s);
     (void)la;
+
+    /* A rejected PPS could have changed the meaning of the next slice. An arbitrary SPS/IDR cannot prove which PPS
+     * that slice refers to; this deliberately conservative admission contract requires a new decoder. */
+    ts_init(&s, 640, 360, 2);
+    ts_slice(&s, 1);
+    for (int i = 0; i < 7; i++) { const uint8_t *p[1] = { sei }; size_t l[1] = { ls }; ts_add(&s, p, l, 1); }
+    { const uint8_t *p[2] = { ppsc, sei }; size_t l[2] = { lc, ls }; ts_add(&s, p, l, 2); }
+    ts_slice(&s, 0); ts_slice(&s, 1);
+    memset(&c, 0, sizeof c);
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[8] == VTPV_ERR_TOO_LARGE && r.st.carry_overflows == 1 &&
+          r.rc[9] == VTPV_ERR_BACKEND && r.rc[10] == VTPV_ERR_BACKEND && d->out_qbufs == 1,
+          "VT-V4L2-CARRY-PS-01: an overflow containing a new PPS makes this session refuse later P and IDR without "
+          "device work (rc %d %d, queued %d)", r.rc[9], r.rc[10], d->out_qbufs);
+    ts_free(&s);
 
     /* a picture unit larger than the OUTPUT buffer: a non-reference one is just lost, a reference one makes the
      * following inter units wait for an IDR (they would predict from a picture the decoder never had) */
@@ -439,7 +497,8 @@ static void t_carry(void)
     ts_free(&s);
 }
 
-/* VT-V4L2-RESYNC-01: a refused parameter change, the inter units after it, and the permitted recovery */
+/* RESYNC-02 is an explicit narrow contract: after losing an unknown parameter update, fail this session until
+ * the caller opens a new decoder. The double does not infer a slice's PPS or a PPS's SPS from random payloads. */
 static void t_resync(void)
 {
     v4d_cfg c; rres r; tstream s;
@@ -447,32 +506,47 @@ static void t_resync(void)
     const v4d_stats *d = v4d_get_stats();
     size_t l0 = mk_sps(sps0, 640, 360, 0), l2 = mk_sps(sps2, 640, 360, 2), lp = mk_pps(pps, 0xA1, 0);
     size_t lbig = mk_pps(big, 0xC3, 1100);
-    ts_simple(&s, 640, 360, 3, 0);                                          /* 0-2: IDR P P (seq 1-3) */
+    ts_simple(&s, 640, 360, 3, 0);
     { size_t li = mk_slice(idr, 1, 31, sizeof idr); const uint8_t *p[3] = { sps0, pps, idr }; size_t l[3] = { l0, lp, li };
-      ts_add(&s, p, l, 3); }                                                /* 3: refused SPS (POC 0) + IDR */
-    ts_slice(&s, 0); ts_slice(&s, 1);                                       /* 4: P, 5: IDR without an SPS */
-    { const uint8_t *p[1] = { pps }; size_t l[1] = { lp }; ts_add(&s, p, l, 1); }   /* 6: PPS only */
+      ts_add(&s, p, l, 3); }
+    ts_slice(&s, 0); ts_slice(&s, 1);
+    { const uint8_t *p[1] = { pps }; size_t l[1] = { lp }; ts_add(&s, p, l, 1); }
     { size_t li = mk_slice(idr, 1, 47, sizeof idr); const uint8_t *p[3] = { sps2, pps, idr }; size_t l[3] = { l2, lp, li };
-      ts_add(&s, p, l, 3); }                                                /* 7: admitted SPS + IDR: recovery (seq 4) */
-    ts_slice(&s, 0);                                                        /* 8: P (seq 5) */
-    { const uint8_t *p[1] = { big }; size_t l[1] = { lbig }; ts_add(&s, p, l, 1); } /* 9: PPS over 1 KiB */
-    ts_slice(&s, 0);                                                        /* 10: P */
-    { const uint8_t *p[1] = { sps2 }; size_t l[1] = { l2 }; ts_add(&s, p, l, 1); }  /* 11: admitted SPS only: carried */
-    ts_slice(&s, 0); ts_slice(&s, 1); ts_slice(&s, 0);                      /* 12: P fails, 13: IDR (seq 6), 14 (seq 7) */
-    memset(&c, 0, sizeof c); c.snap_seq = 4;
+      ts_add(&s, p, l, 3); }
+    ts_slice(&s, 0);
+    memset(&c, 0, sizeof c);
     run_be(&c, &s, 300, 50, &r);
     check(count_exact(&r, 0, 3) == 3 && r.rc[3] == VTPV_ERR_UNSUPPORTED && r.rc[4] == VTPV_ERR_BACKEND &&
-          r.rc[5] == VTPV_ERR_BACKEND && r.rc[6] == VTPV_ERR_BACKEND && count_exact(&r, 7, 9) == 2,
-          "VT-V4L2-RESYNC-01: a refused in-band SPS (rc %d); the inter unit, an IDR without an SPS and a PPS-only unit "
-          "after it fail without device work (%d %d %d); an admitted SPS + IDR recovers, the next P exact (%d/2)",
-          r.rc[3], r.rc[4], r.rc[5], r.rc[6], count_exact(&r, 7, 9));
-    check(d->snap_len && contains(d->snap, d->snap_len, sps2, l2) && !contains(d->snap, d->snap_len, sps0, l0),
-          "VT-V4L2-RESYNC-01: the refused SPS never reached the decoder (the recovery unit's bitstream has only the admitted one)");
-    check(r.rc[9] == VTPV_ERR_TOO_LARGE && r.rc[10] == VTPV_ERR_BACKEND && r.rc[11] == VTPV_DROPPED &&
-          r.rc[12] == VTPV_ERR_BACKEND && count_exact(&r, 13, 15) == 2 && d->out_qbufs == 7 && !r.st.reopens,
-          "VT-V4L2-RESYNC-01: a parameter set over 1 KiB (rc %d), the P after it fails (%d); an admitted SPS-only unit "
-          "is carried (%d), the P before the IDR fails (%d), the IDR and its P exact (%d/2); %d units reached the decoder",
-          r.rc[9], r.rc[10], r.rc[11], r.rc[12], count_exact(&r, 13, 15), d->out_qbufs);
+          r.rc[5] == VTPV_ERR_BACKEND && r.rc[6] == VTPV_ERR_BACKEND && r.rc[7] == VTPV_ERR_BACKEND &&
+          r.rc[8] == VTPV_ERR_BACKEND && d->out_qbufs == 3,
+          "VT-V4L2-RESYNC-02: a refused SPS poisons only this session; subsequent P, IDR, PPS and SPS+IDR fail "
+          "without queuing (rc %d %d %d %d %d; queued %d)", r.rc[4], r.rc[5], r.rc[6], r.rc[7], r.rc[8], d->out_qbufs);
+    ts_free(&s);
+
+    ts_simple(&s, 640, 360, 1, 0);
+    { const uint8_t *p[1] = { big }; size_t l[1] = { lbig }; ts_add(&s, p, l, 1); }
+    ts_slice(&s, 0);
+    { size_t li = mk_slice(idr, 1, 53, sizeof idr); const uint8_t *p[2] = { sps2, idr }; size_t l[2] = { l2, li };
+      ts_add(&s, p, l, 2); }
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_TOO_LARGE && r.rc[2] == VTPV_ERR_BACKEND &&
+          r.rc[3] == VTPV_ERR_BACKEND && d->out_qbufs == 1,
+          "VT-V4L2-RESYNC-02: refused oversized PPS then an unrelated admitted SPS+IDR cannot re-enable decoding "
+          "(rc %d %d %d, queued %d)", r.rc[1], r.rc[2], r.rc[3], d->out_qbufs);
+    ts_free(&s);
+
+    ts_simple(&s, 640, 360, 1, 0);
+    { const uint8_t *p[1] = { pps }; size_t l[1] = { lp }; int n = ts_add(&s, p, l, 1); s.u[n].p[3] = 255; }
+    ts_slice(&s, 1);
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 1) == 1 && r.rc[1] == VTPV_ERR_MALFORMED && r.rc[2] == VTPV_ERR_BACKEND && d->out_qbufs == 1,
+          "VT-V4L2-RESYNC-02: unparseable framing may hide a parameter update; a subsequent IDR is refused (rc %d, queued %d)",
+          r.rc[2], d->out_qbufs);
+    ts_free(&s);
+
+    ts_simple(&s, 640, 360, 2, 0);
+    run_be(&c, &s, 300, 50, &r);
+    check(count_exact(&r, 0, 2) == 2, "VT-V4L2-RESYNC-02: a newly opened decoder with admitted avcC decodes normally");
     ts_free(&s);
 }
 
@@ -815,6 +889,7 @@ int main(int argc, char **argv)
         check(a == 0, "fixture SPS with POC type 0 refused (%s)", why ? why : "");
     }
     t_domain();
+    t_domain_sps();
     t_geom();
     t_src();
     t_fatal();
