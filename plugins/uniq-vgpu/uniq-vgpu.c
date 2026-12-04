@@ -277,7 +277,8 @@ static void pvg_log_bind(const uvg_shim_services *svc)
 {
     const uvg_log_queue_v1 *q = NULL;
     if (pvg_log_context.bound) return;
-    if (svc->size >= offsetof(uvg_shim_services, log_queue) + sizeof(svc->log_queue))
+    if (svc->abi_minor >= UVG_SHIM_ABI_MINOR_LOG_QUEUE &&
+        svc->size >= offsetof(uvg_shim_services, log_queue) + sizeof(svc->log_queue))
         q = svc->log_queue;
     if (q && q->size >= sizeof(*q) && q->version == UVG_LOG_QUEUE_V1 && q->cookie && q->enqueue) {
         pvg_log_context.cookie = q->cookie;

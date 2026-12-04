@@ -39,7 +39,8 @@
 #define UVG_CORE_ABI_MINOR  0
 #define UVG_CORE_ABI_MINOR_LOG_QUEUE 1 /* core uses the optional queue service below */
 #define UVG_SHIM_ABI_MAJOR  1
-#define UVG_SHIM_ABI_MINOR  0
+#define UVG_SHIM_ABI_MINOR  1
+#define UVG_SHIM_ABI_MINOR_LOG_QUEUE 1
 
 /* ------------------------------------------------------------------------------------------------ record
  * The state a core hands to its successor.  bytes: a UVGH v1 container (uvg-record.h).  fds and maps are process
