@@ -743,7 +743,9 @@ static bool shim_get_scanout(void *priv, qdp_scanout *out)
 
 static int shim_quiesce(void *priv)
 {
-    int r = sh.active ? sh.active->ops->quiesce(sh.priv) : 0;
+    /* A resident core may still own producers. With no active core there is
+     * no operation that can establish the qdp guest-memory quiesce promise. */
+    int r = sh.active ? sh.active->ops->quiesce(sh.priv) : (sh.residents ? -EBUSY : 0);
 
     if (r == 0) {
         sh.quiesced = true;

@@ -310,7 +310,7 @@ typedef struct PvgState {
     qdp_ui_info ui_info_last;
     int qmu_image_fd;              /* UD1-W6: the exact image of the libmlapi this Session runs on (-1: unknown) */
     int qmu_prev_image_fd;         /* the previous instance's image, kept until the next switch (rollback) */
-    bool producers_stuck;          /* UD1-W6: an export whose Session callback producers did not quiesce */
+    bool producers_stuck;          /* UD1-W6: a Session whose callback producers did not quiesce */
     void *stuck_next;              /* UD1-W6: this core copy's list of states whose producers did not quiesce */
 
     vfu_ctx_t *vfu;
