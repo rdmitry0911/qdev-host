@@ -194,6 +194,17 @@ static void test_growth_failures(void)
           "F-02 failed mapping leaves the prior fetched generation usable");
     destroy_state(s);
 }
+static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target,
+                                     void *pixels, uint32_t width, uint32_t height, uint32_t stride,
+                                     qmu_render_frame_completion *out)
+{
+    (void)frame; (void)target;
+    memset(pixels, 0x33, (size_t)height * stride);
+    memset(out, 0, sizeof(*out));
+    out->pixels = pixels; out->width = width; out->height = height; out->stride = stride;
+    out->frame_expected = 1;
+    return QMU_OK;
+}
 static void test_no_free_producers(void)
 {
     PvgState *s = create_state();
@@ -224,6 +235,29 @@ static void test_no_free_producers(void)
     if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "N-02 mode publication handles exhaustion without abort or overwriting front");
+    struct pvg_qmu_vt vt = { 0 };
+    vt.display_copy_selected_current_target = test_terminal_copy; pvg_qvt = &vt;
+    pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) {
+        job.terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1; job.pixels = NULL;
+        (void)pvg_apply_staged_frame(s, &job);
+        _exit(s->scan.map[0] == 0x5a && s->scan.front == 0 ? 0 : 3);
+    }
+    if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "N-03 terminal-frame producer handles exhaustion without abort or overwriting front");
+    /* A job which owns a reserved slot may complete even when no other slot is
+     * available. QMetal is a synchronous boundary double here; final frame
+     * release and native/GPU destination lifetime need a separate test. */
+    s->scan.reserved = 1u << 2;
+    PvgFrameJob owned = { .state=s, .terminal_frame=(qmu_owned_display_frame *)(uintptr_t)1,
+                          .dest_slot1=3 };
+    bool applied = pvg_apply_staged_frame(s, &owned);
+    check(applied && s->scan.front == 2 && s->scan.map[0] == 0x5a &&
+          s->scan.map[2 * s->scan.slot_size] == 0x33 && !(s->scan.reserved & (1u << 2)),
+          "N-04 reserved terminal destination completes without touching the old front");
+    pvg_qvt = NULL;
     /* This only tests safe refusal. Eventual latest-frame/mode publication is
      * a separate host/producer liveness contract and is not proved here. */
     destroy_state(s);
