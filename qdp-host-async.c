@@ -82,6 +82,7 @@ static void arena_copy_in(HostLogger *logger, const void *input, size_t length)
     logger->byte_tail = (logger->byte_tail + length) % logger->max_bytes;
 }
 
+/* A NULL body removes only bounded metadata, used after the exit deadline. */
 static bool queue_pop(HostLogger *logger, HostRecord *record, unsigned char *body)
 {
     size_t first;
@@ -90,8 +91,8 @@ static bool queue_pop(HostLogger *logger, HostRecord *record, unsigned char *bod
     *record = logger->records[logger->head];
     first = logger->max_bytes - record->offset;
     if (first > record->length) first = record->length;
-    if (first) memcpy(body, logger->arena + record->offset, first);
-    if (record->length > first) memcpy(body + first, logger->arena, record->length - first);
+    if (body && first) memcpy(body, logger->arena + record->offset, first);
+    if (body && record->length > first) memcpy(body + first, logger->arena, record->length - first);
     logger->head = (logger->head + 1) % logger->max_records;
     logger->count--;
     logger->bytes -= record->length;
@@ -192,17 +193,24 @@ typedef struct PreworkerSink {
 
 /* A nonblocking syscall per chunk. The frame helper may retry EINTR, but this
  * check applies the same deadline to each retry and never retries short/EAGAIN. */
-static ssize_t preworker_write(void *opaque, const void *bytes, size_t len)
+static bool preworker_can_start(void *opaque)
 {
     PreworkerSink *sink = opaque;
     struct timespec now;
-    ssize_t result;
     if (!sink->usable || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
         now.tv_sec > sink->deadline.tv_sec ||
         (now.tv_sec == sink->deadline.tv_sec && now.tv_nsec >= sink->deadline.tv_nsec)) {
         errno = EAGAIN;
-        return -1;
+        return false;
     }
+    return true;
+}
+
+static ssize_t preworker_write(void *opaque, const void *bytes, size_t len)
+{
+    PreworkerSink *sink = opaque;
+    ssize_t result;
+    if (!preworker_can_start(opaque)) return -1;
     result = sink->socket ? send(sink->fd, bytes, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
                             write(sink->fd, bytes, len);
     if (result < 0 && errno == EPIPE) sink->saw_epipe = true;
@@ -248,21 +256,24 @@ int qdp_host_async_preworker_flush_v1(void *opaque, int sink_fd)
             }
         }
     }
-    while (queue_pop(logger, &record, body)) {
-        if (!sink.usable) {
+    for (;;) {
+        bool within_deadline = preworker_can_start(&sink);
+        if (!queue_pop(logger, &record, within_deadline ? body : NULL)) break;
+        if (!within_deadline || !preworker_can_start(&sink)) {
             count_inc(&record.status->sink_dropped[record.level]);
-            continue; /* regular file and unqualified sink: skip and count */
+            continue; /* deadline or unqualified sink: metadata only */
         }
         char identity[96];
         if (record.status->owner_id)
             snprintf(identity, sizeof(identity), "core #%llu level=%d",
                      (unsigned long long)record.status->owner_id, record.level);
         else snprintf(identity, sizeof(identity), "host level=%d", record.level);
-        qdp_log_frame_result result = qdp_log_frame_emit(preworker_write, &sink, bound, identity,
-                                                          record.sequence, body, record.length);
+        qdp_log_frame_result result = qdp_log_frame_emit_controlled(preworker_write, &sink,
+                                                                     preworker_can_start, bound, identity,
+                                                                     record.sequence, body, record.length);
         if (result.dropped) {
             __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
-                               result.dropped, __ATOMIC_RELAXED);
+                               result.positive_short, __ATOMIC_RELAXED);
             count_inc(&record.status->sink_dropped[record.level]);
         } else count_inc(&record.status->delivered[record.level]);
     }
