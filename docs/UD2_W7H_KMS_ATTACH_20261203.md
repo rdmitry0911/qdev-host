@@ -310,6 +310,16 @@ native fixture passed 172/0 and qdev-host compiled. Test and PVE driver SHA-256 
 `evidence/runs/audit-ud2-w7h-r4-20261203/alias-red/` and `alias-green/` contain inputs and bounded logs. The
 unchanged PVE framing/terminal/display receipts retain their original identities. No real DRM or guest was exercised.
 
+The alias persistence observation was later moved into the compiled assertion: the Python boundary driver prints each
+recorded call, and C compares the entire VM, device and output tuple and requires exactly one call. The same historical
+native fixture and raw-output driver on pre-fix `fc10ff1` returned 169 pass / 3 fail, then 172/0 on `1051e5d`;
+`kms-bind.h` differs between those inputs by a comment only. Their test and driver SHA-256 values were
+`a829dd6a8e564ca3144daac680c4277f79f259332e727994afe9ea325fbe8427` and
+`ac7f0f2008c48a4f695b92663100e9101e324409dd9fdef411300f2b66e7b62a`. The later full fixture, which also includes
+subsequent W7H cases, returned 196/0 on the `e573d89` production sources with the same driver. AppleVirgl
+`evidence/runs/audit-ud2-w7h-r4-20261203/alias-native-red/`, `alias-native-green/` and `alias-native-head/` retain
+the distinct source and run identities. These are native assertions over scoped DRM and configuration doubles.
+
 ### Auditor follow-up: compare a detach reply with the qualified output
 
 Move passes its qualified source spec into the detach reply check. Standalone detach now reads status, pins its

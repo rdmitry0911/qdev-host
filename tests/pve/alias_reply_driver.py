@@ -14,9 +14,7 @@ q.control_cmd = lambda *a, **kw: sys.argv[1]
 q._persist_kms = lambda vmid, dev_id, spec, **kw: saved.append((vmid, dev_id, spec))
 try:
     q.display_attach_vm(145, None, "/dev/dri/card7:DP-1")
-    if saved == [(145, "pvg0", "/dev/dri/card7:DP-1")]:
-        print("SAVED /dev/dri/card7:DP-1")
-    else:
-        print("WRONG SAVE", saved)
 except q.QdevError as exc:
-    print("ERROR", exc, "SAVED", saved)
+    print("ERROR", exc)
+for vmid, dev_id, spec in saved:
+    print("SAVED", vmid, dev_id, spec)
