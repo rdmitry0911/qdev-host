@@ -67,7 +67,8 @@ struct kms {
      * rectangle; the rest of the CRTC is background, black bars).  geo is the acknowledged placement: scaled only after
      * the kernel accepted the commit.  A refused commit leaves today's copy path (guest centered 1:1), logged once per
      * refused geometry (scale_refused). */
-    uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (its primary plane) */
+    uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (possible_crtcs bit) */
+    uint32_t primary_id;                           /* the primary plane last seen bound to this CRTC (0: never seen) */
     struct { bool scaled; uint32_t sw, sh; int dx, dy; uint32_t dw, dh; uint32_t plane; } geo;
     struct { uint32_t w, h, mw, mh; } scale_refused;
     guint ev_watch;
@@ -96,7 +97,9 @@ struct kms {
              /* KMS-ZC-SCALE: the glyph as the guest defined it (for the plane; NULL for the software owner) and the
               * scale it is rendered at in bo[cur] (rk: dw, sw, dh, sh of the scanout geometry, 1/1 when 1:1); hot_x,
               * hot_y above are the rendered (scaled) hotspot, ohx, ohy the guest's */
-             uint32_t *orig, ow, oh, ohx, ohy, rk[4]; } cursor;
+             uint32_t *orig, ow, oh, ohx, ohy, rk[4];
+             bool rescale_failed;                /* the last re-render for a new scale found no buffer (logged once) */
+             uint32_t fit_w, fit_h, fit_key[4];  /* the last image/scale logged as drawn smaller to fit the plane */ } cursor;
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
 };
@@ -211,24 +214,32 @@ static uint32_t obj_prop(kms_t *k, uint32_t obj, uint32_t type, const char *name
     return id;
 }
 
-/* The CRTC's primary plane - the one a legacy page flip of the slots uses (drm_mode_page_flip_ioctl takes crtc->primary):
- * the primary plane bound to this CRTC now, else the crtc_index-th primary plane that can drive it (the kernel creates
- * one primary plane per CRTC, in CRTC order; drm_crtc_init_with_planes).  0: none found. */
+/* The CRTC's primary plane - the one a legacy page flip of the slots uses (drm_mode_page_flip_ioctl takes crtc->primary;
+ * a legacy SETCRTC binds exactly that plane).  Only an association the kernel shows is admitted (QMAC R1 item 1):
+ *   - the one primary plane bound to this CRTC now (remembered: k->primary_id);
+ *   - this CRTC unbound: the remembered plane if it is still unbound and can drive it, else the one compatible unbound
+ *     primary plane if there is exactly one.
+ * A primary plane bound to another CRTC is never taken.  0: not identifiable (the caller keeps the centered copy). */
 static uint32_t primary_plane(kms_t *k)
 {
     drmModePlaneRes *pr = drmModeGetPlaneResources(k->fd);
-    uint32_t bound = 0, nth = 0, n = 0;
-    for (uint32_t i = 0; pr && i < pr->count_planes && !bound; i++) {
+    uint32_t bound = 0, nbound = 0, unbound = 0, nunbound = 0, remembered = 0;
+    for (uint32_t i = 0; pr && i < pr->count_planes; i++) {
         uint64_t type = 0;
         if (!obj_prop(k, pr->planes[i], DRM_MODE_OBJECT_PLANE, "type", &type) || type != DRM_PLANE_TYPE_PRIMARY) continue;
         drmModePlane *p = drmModeGetPlane(k->fd, pr->planes[i]);
         if (!p) continue;
-        if (p->crtc_id == k->crtc_id) bound = p->plane_id;
-        else if ((p->possible_crtcs & (1u << k->crtc_index)) && n++ == k->crtc_index) nth = p->plane_id;
+        if (p->crtc_id == k->crtc_id) { bound = p->plane_id; nbound++; }
+        else if (!p->crtc_id && (p->possible_crtcs & (1u << k->crtc_index))) {
+            unbound = p->plane_id; nunbound++;
+            if (p->plane_id == k->primary_id) remembered = p->plane_id;
+        }
         drmModeFreePlane(p);
     }
     if (pr) drmModeFreePlaneResources(pr);
-    return bound ? bound : nth;
+    if (nbound) { if (nbound == 1) k->primary_id = bound; return nbound == 1 ? bound : 0; }
+    if (remembered) return remembered;
+    return nunbound == 1 ? unbound : 0;
 }
 
 /* One atomic commit: the mode on the CRTC, the connector on it, and the primary plane scanning fb (sw x sh) scaled into f.
@@ -240,7 +251,7 @@ static int scaled_commit(kms_t *k, uint32_t fb, const drmModeModeInfo *mode, uin
     int r = drmSetClientCap(k->fd, DRM_CLIENT_CAP_ATOMIC, 1);
     if (r < 0) { *why = "no atomic modesetting (DRM_CLIENT_CAP_ATOMIC)"; return drm_err(r); }
     uint32_t plane = primary_plane(k);
-    if (!plane) { *why = "no primary plane for the CRTC"; return ENOENT; }
+    if (!plane) { *why = "the CRTC's primary plane is not identifiable"; return ENOENT; }
     static const char *const pn[] = { "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H" };
     const uint64_t pv[] = { fb, k->crtc_id, 0, 0, (uint64_t)sw << 16, (uint64_t)sh << 16, (uint64_t)(int64_t)f->x,
                             (uint64_t)(int64_t)f->y, f->w, f->h };
@@ -321,6 +332,28 @@ static void zc_ready(kms_t *k, bool now)
 }
 
 static gboolean zc_retry_cb(gpointer data);
+static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                        int memfd, uint32_t offset);
+#define ZC_SCALED_RETRIES 64                       /* refused flips of a scaled scanout before the copy path (~1 s) */
+
+/* KMS-ZC-SCALE (QMAC R1 item 2): a scaled scanout whose slot flips stay refused, and whose scaled re-commit is refused
+ * too, ends here - not in a retry timer that keeps the host's fetch gate shut.  The wanted frame (the last scanout's
+ * pixels, held by the plugin while the gate is shut) goes the copy path, guest centered 1:1; that mode set replaces the
+ * scanned import first and the imports go only after its acknowledgement (scanout_set).  If the copied mode set is
+ * refused as well, the old import stays on screen and nothing of ours is in flight: the gate opens, and the next frame
+ * or mode tries again.  One line per geometry. */
+static void zc_scaled_to_copy(kms_t *k, const char *why, int err)
+{
+    if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
+    if (!(k->scale_refused.w == k->sw && k->scale_refused.h == k->sh && k->scale_refused.mw == k->mode.hdisplay &&
+          k->scale_refused.mh == k->mode.vdisplay))
+        LOG("zero-copy: the scaled scanout %ux%u -> %ux%u on %s cannot be presented (%s: %s): copy path, guest centered 1:1",
+            k->sw, k->sh, k->geo.dw, k->geo.dh, k->conn_name, why, strerror(err));
+    k->scale_refused.w = k->sw; k->scale_refused.h = k->sh; k->scale_refused.mw = k->mode.hdisplay; k->scale_refused.mh = k->mode.vdisplay;
+    scanout_set(k, k->spix, k->sw, k->sh, k->sstride, true, -1, 0);
+    if (k->zero_copy) { k->zc_want = 0; k->zc_refusals = 0; }
+}
+
 /* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
  * after 3 refusals by a SETCRTC to it - still no dark frame, the old fb is removed only after the switch) */
 static void zc_try_flip(kms_t *k)
@@ -339,7 +372,12 @@ static void zc_try_flip(kms_t *k)
     if (++k->zc_refusals >= 3 && e != EBUSY) {
         /* the acknowledged placement: a scaled scanout is re-committed scaled (SETCRTC cannot scan a smaller fb) */
         fit_t f = { k->geo.dx, k->geo.dy, k->geo.dw, k->geo.dh };
-        if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, NULL, NULL)) { k->flip_failed = false; return; }
+        const char *why = "page flip"; int err = e;
+        if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
+        if (k->geo.scaled) { zc_scaled_to_copy(k, why, err); return; }
+    } else if (k->geo.scaled && k->zc_refusals >= ZC_SCALED_RETRIES) {
+        zc_scaled_to_copy(k, "page flip", e);    /* a transient refusal is retried, but not without end */
+        return;
     }
     if (!k->zc_retry) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
 }
@@ -654,7 +692,9 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
              * event, a slot published while one is in flight is latched and flipped on that event */
             k->zc_want = i + 1;
             zc_try_flip(k);
-            k->off_failed = false; k->setup_failed = false;
+            /* (a scaled scanout that ended in the copy path set its own state there; a refused copied mode set keeps
+             * its setup_failed latch) */
+            if (k->mode_set) { k->off_failed = false; k->setup_failed = false; }
             cursor_sync(k);
             return;
         }
@@ -739,19 +779,19 @@ void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
 
 /* the cursor buffer in the driver's cursor size (DRM_CAP_CURSOR_WIDTH/HEIGHT;
  * the legacy cursor ioctls want the whole buffer, the image in its top-left) */
-static bool cursor_bo(kms_t *k, dumb_t *b)
+static bool cursor_bo(kms_t *k, dumb_t *b, bool quiet)
 {
     if (b->map) return true;
     uint64_t off;
     if (drmModeCreateDumbBuffer(k->fd, k->cursor.cw, k->cursor.ch, 32, 0, &b->handle, &b->pitch, &b->size) < 0) {
-        LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno));
+        if (!quiet) LOG("cursor: create %ux%u: %s", k->cursor.cw, k->cursor.ch, strerror(errno));
         memset(b, 0, sizeof(*b));
         return false;
     }
     /* all or nothing: a handle that cannot be mapped is destroyed, so a later attempt never orphans it */
-    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { LOG("cursor: map: %s", strerror(errno)); goto undo; }
+    if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { if (!quiet) LOG("cursor: map: %s", strerror(errno)); goto undo; }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
-    if (b->map == MAP_FAILED) { LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; goto undo; }
+    if (b->map == MAP_FAILED) { if (!quiet) LOG("cursor: mmap: %s", strerror(errno)); b->map = NULL; goto undo; }
     return true;
 undo:
     drmModeDestroyDumbBuffer(k->fd, b->handle);
@@ -852,8 +892,9 @@ static void cursor_fill(kms_t *k, dumb_t *b, const uint32_t *argb, uint32_t w, u
     *gw = ow; *gh = oh;
 }
 
-/* the glyph into the plane buffer the plane does not hold, at the acknowledged scanout's scale; have on success */
-static void cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y)
+/* the glyph into the plane buffer the plane does not hold, at the acknowledged scanout's scale; have on success (false:
+ * no buffer, nothing changed; quiet: the buffer's failure is not logged again) */
+static bool cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y, bool quiet)
 {
     if (!k->cursor.cw) {
         uint64_t cw = 64, ch = 64;
@@ -864,26 +905,44 @@ static void cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
     /* never the buffer the plane holds (it stays untouched until the kernel switched away from it) */
     int next = k->cursor.on ? 1 - k->cursor.bound : 1 - k->cursor.cur;
     dumb_t *b = &k->cursor.bo[next];
-    if (!cursor_bo(k, b)) return;
-    uint32_t key[4], gw, gh;
+    if (!cursor_bo(k, b, quiet)) return false;
+    uint32_t key[4], rkey[4], gw, gh;
     cursor_key(k, key);
-    cursor_fill(k, b, argb, w, h, key, &gw, &gh);
+    memcpy(rkey, key, sizeof(key));
+    if (key[0] != key[1] || key[2] != key[3]) {
+        /* QMAC R1 item 3: a scaled glyph larger than the cursor plane would be clipped and could lose its hotspot.  The
+         * explicit fallback: the largest uniform scale at which the whole glyph (and so its hotspot) fits the plane */
+        int64_t sx = scale_round(w, key[0], key[1]), sy = scale_round(h, key[2], key[3]);
+        if (sx > k->cursor.cw || sy > k->cursor.ch) {
+            if ((uint64_t)k->cursor.cw * h <= (uint64_t)k->cursor.ch * w) { rkey[0] = rkey[2] = k->cursor.cw; rkey[1] = rkey[3] = w; }
+            else { rkey[0] = rkey[2] = k->cursor.ch; rkey[1] = rkey[3] = h; }
+            if (!(k->cursor.fit_w == w && k->cursor.fit_h == h && !memcmp(k->cursor.fit_key, key, sizeof(key))))
+                LOG("cursor: the %ux%u image at the scanout's scale would be %lldx%lld, more than the %ux%u plane: drawn "
+                    "at the largest scale that fits", w, h, (long long)sx, (long long)sy, k->cursor.cw, k->cursor.ch);
+            k->cursor.fit_w = w; k->cursor.fit_h = h; memcpy(k->cursor.fit_key, key, sizeof(key));
+        }
+    }
+    cursor_fill(k, b, argb, w, h, rkey, &gw, &gh);
     k->cursor.cur = next; k->cursor.w = gw; k->cursor.h = gh;
-    k->cursor.hot_x = (uint32_t)scale_round(hot_x, key[0], key[1]); k->cursor.hot_y = (uint32_t)scale_round(hot_y, key[2], key[3]);
+    k->cursor.hot_x = (uint32_t)scale_round(hot_x, rkey[0], rkey[1]); k->cursor.hot_y = (uint32_t)scale_round(hot_y, rkey[2], rkey[3]);
     k->cursor.ohx = hot_x; k->cursor.ohy = hot_y;
-    memcpy(k->cursor.rk, key, sizeof(key));
+    memcpy(k->cursor.rk, key, sizeof(key));        /* the scanout scale it was rendered for */
     k->cursor.have = true;
+    return true;
 }
 
 /* KMS-ZC-SCALE: the scanout's scale changed under a rendered glyph (a scaled zero-copy scanout started, was re-placed or
- * ended): the guest's glyph again, at the new scale, into the other buffer (the bound one stays untouched) */
+ * ended): the guest's glyph again, at the new scale, into the other buffer (the bound one stays untouched).  If that
+ * buffer cannot be had, the last glyph stays (with its own hotspot, so the pointer still lands right) and the new scale
+ * is tried again at the next cursor or scanout event - no new image needed; the failure is logged once (QMAC R1 item 3). */
 static void cursor_rescale(kms_t *k)
 {
     uint32_t key[4];
     cursor_key(k, key);
     if (k->cursor.owner == CUR_SW || !k->cursor.have || !k->cursor.orig || !memcmp(key, k->cursor.rk, sizeof(key))) return;
-    k->cursor.have = false;
-    cursor_render(k, k->cursor.orig, k->cursor.ow, k->cursor.oh, k->cursor.ohx, k->cursor.ohy);
+    bool ok = cursor_render(k, k->cursor.orig, k->cursor.ow, k->cursor.oh, k->cursor.ohx, k->cursor.ohy, k->cursor.rescale_failed);
+    if (!ok && !k->cursor.rescale_failed) LOG("cursor: no buffer for the image at the new scale: the last image stays, retried");
+    k->cursor.rescale_failed = !ok;
 }
 
 /* The one cursor commit: compare the desired cursor with what the plane holds and issue checked calls.  Clears are
@@ -1005,7 +1064,8 @@ static void cursor_define(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
         k->cursor.orig = malloc((size_t)w * h * 4);
         if (k->cursor.orig) { memcpy(k->cursor.orig, argb, (size_t)w * h * 4); k->cursor.ow = w; k->cursor.oh = h; }
         else LOG("cursor: no memory to keep a %ux%u image: it is not re-rendered when the scanout's scale changes", w, h);
-        cursor_render(k, argb, w, h, hot_x, hot_y);
+        k->cursor.rescale_failed = false;
+        cursor_render(k, argb, w, h, hot_x, hot_y, false);
     }
     if (k->cursor.owner != CUR_PLANE) {
         uint32_t *n = realloc(k->cursor.img, (size_t)w * h * 4);
