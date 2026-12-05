@@ -528,6 +528,8 @@ static bool disp_damage(int *rx, int *ry, int *rw, int *rh)
     return true;
 }
 
+static void cursor_refresh_after_scanout(void);
+
 static void disp_notify_scanout(void)
 {
     for (guint i = 0; i < disp.sinks->len; i++) {
@@ -559,6 +561,9 @@ static bool disp_set_mode(const qdp_scanout *now)
     LOG("scanout %s %ux%u stride %u fmt 0x%x", disp.cur.enabled ? "on" : "off",
         now->width, now->height, now->stride, now->pixman_format);
     disp_notify_scanout();
+    /* A plugin may express its cursor in the new scanout's coordinates.
+     * Refresh after the mode reaches the sinks, including a deferred fetch. */
+    cursor_refresh_after_scanout();
     return true;
 }
 
@@ -1430,6 +1435,11 @@ static void cursor_update(void)
                    define, cur.visible, cur.x, cur.y);
     for (guint i = 0; i < listeners->len; i++) listener_send_cursor(g_ptr_array_index(listeners, i), define);
     hstat.cursor_sent++;
+}
+
+static void cursor_refresh_after_scanout(void)
+{
+    if (cur.have) cursor_update();
 }
 
 /* the batched frame_ready() calls; KMS-ZC-FLIP-01: while a zero-copy flip is in flight they stay batched in hs (latest
