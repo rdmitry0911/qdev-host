@@ -510,6 +510,14 @@ vfu_irq_trigger_index(vfu_ctx_t *vfu_ctx)
 }
 
 EXPORT int
+vfu_setup_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx)
+{
+    assert(vfu_ctx != NULL);
+    vfu_ctx->intx_unmask_fd_ok = true;
+    return 0;
+}
+
+EXPORT int
 vfu_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx, uint64_t *gen)
 {
     int fd = -1;

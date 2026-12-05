@@ -188,6 +188,7 @@ struct vfu_ctx {
     uint32_t                irq_count[VFU_DEV_NUM_IRQS];
     vfu_dev_irq_state_cb_t  *irq_state_cbs[VFU_DEV_NUM_IRQS];
     vfu_irqs_t              *irqs;
+    bool                    intx_unmask_fd_ok; /* (qdev-host) vfu_setup_irq_intx_unmask_fd() */
     bool                    realized;
     vfu_dev_type_t          dev_type;
 

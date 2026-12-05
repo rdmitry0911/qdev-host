@@ -85,7 +85,7 @@ int main(void)
     const char *host = getenv("QMAC_TEST_HOST") ? getenv("QMAC_TEST_HOST") : "./qdev-host";
     const char *plugin = getenv("QMAC_TEST_PLUGIN") ? getenv("QMAC_TEST_PLUGIN") : "plugins/test-v2/test-v2.so";
     char host_abs[PATH_MAX], plugin_abs[PATH_MAX], dir[] = "/tmp/qmac-intx.XXXXXX", dev[108], log[108];
-    int rfd[4], status = 0;
+    int rfd[4], status = 0, trig = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     pid_t pid;
 
     if (!realpath(host, host_abs) || !realpath(plugin, plugin_abs) || !mkdtemp(dir)) {
@@ -115,34 +115,51 @@ int main(void)
     }
     connect_dev(dev);
 
+    /* QEMU enables INTx (vfio_intx_enable: the trigger eventfd) before vfio_intx_enable_kvm */
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, trig) == 0, "H0 INTx trigger eventfd set (vfio_intx_enable)");
     check(MASK() == 0 && UNMASK_FD(rfd[0]) == 0 && UNMASK() == 0,
           "H1 QEMU KVM order MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD), UNMASK: accepted by qdev-host");
     check(eoi_consumed(rfd[0], 2000), "H2 EOI signal on the resamplefd: the host's main loop consumes it");
     check(eoi_consumed(rfd[0], 2000) && eoi_consumed(rfd[0], 2000), "H3 later EOIs: still watched");
 
-    check(UNMASK_FD(rfd[1]) == 0, "H4 a new resamplefd");
-    check(!eoi_consumed(rfd[0], 300) && eoi_consumed(rfd[1], 2000), "H5 the replaced fd is no longer watched, the new one is");
+    errno = 0;
+    check(UNMASK_FD(rfd[1]) < 0 && errno == EBUSY && eoi_consumed(rfd[0], 2000),
+          "H4 a second resamplefd while one is registered: EBUSY, the first still watched");
+    /* route change (vfio_intx_update: vfio_intx_disable_kvm, then vfio_intx_enable_kvm on the new route) */
+    check(MASK() == 0 && !eoi_consumed(rfd[0], 300) && UNMASK() == 0,
+          "H5 route change: the MASK retires the old route's fd, no longer watched");
     drain(rfd[0]);
+    check(MASK() == 0 && UNMASK_FD(rfd[1]) == 0 && UNMASK() == 0 && eoi_consumed(rfd[1], 2000),
+          "H6 new route: its resamplefd is watched");
 
-    check(UNMASK_FD(-1) == 0 && !eoi_consumed(rfd[1], 300), "H6 SET_IRQS without an fd clears it: no longer watched");
+    check(UNMASK_FD(-1) == 0 && !eoi_consumed(rfd[1], 300), "H7 SET_IRQS without an fd deassigns it: no longer watched");
     drain(rfd[1]);
 
-    check(UNMASK_FD(rfd[2]) == 0 && eoi_consumed(rfd[2], 2000), "H7 set again: watched");
+    check(UNMASK_FD(rfd[2]) == 0 && eoi_consumed(rfd[2], 2000), "H8 set again: watched");
     check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, -1) == 0 && !eoi_consumed(rfd[2], 300),
-          "H8 INTx disabled (vfio_intx_disable): the host closed it, no longer watched");
+          "H9 full INTx disable (TRIGGER, DATA_NONE, count 0 = vfio_intx_disable): the host closed it");
+    drain(rfd[2]);
+    errno = 0;
+    check(UNMASK_FD(rfd[2]) < 0 && errno == EINVAL, "H10 INTx disabled: a resamplefd is refused (EINVAL)");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, trig) == 0 && UNMASK_FD(rfd[2]) == 0 && eoi_consumed(rfd[2], 2000) &&
+              set_irqs(VFIO_PCI_INTX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, -1) == 0 &&
+              !eoi_consumed(rfd[2], 300),
+          "H11 trigger-fd removal (TRIGGER, DATA_EVENTFD, no fd): the host closed it too");
     drain(rfd[2]);
 
-    check(UNMASK_FD(rfd[3]) == 0 && eoi_consumed(rfd[3], 2000), "H9 set before the client goes");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, trig) == 0 && UNMASK_FD(rfd[3]) == 0 && eoi_consumed(rfd[3], 2000),
+          "H12 set before the client goes");
     close(sock);
     sock = -1;
     usleep(200000);
-    check(!eoi_consumed(rfd[3], 300), "H10 lost client: the host closed its resamplefd, no longer watched");
+    check(!eoi_consumed(rfd[3], 300), "H13 lost client: the host closed its resamplefd, no longer watched");
     drain(rfd[3]);
     connect_dev(dev);
-    check(UNMASK_FD(rfd[0]) == 0 && eoi_consumed(rfd[0], 2000), "H11 the next client's resamplefd is watched");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, trig) == 0 && UNMASK_FD(rfd[0]) == 0 && eoi_consumed(rfd[0], 2000),
+          "H14 the next client's resamplefd is watched");
     errno = 0;
     check(set_irqs(VFIO_PCI_INTX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_MASK, VFIO_IRQ_SET_DATA_EVENTFD, rfd[1]) < 0 && errno == EINVAL,
-          "H12 MASK with DATA_EVENTFD refused (EINVAL)");
+          "H15 MASK with DATA_EVENTFD refused (EINVAL)");
 
     close(sock);
     sock = -1;
@@ -162,7 +179,7 @@ int main(void)
         if (f) {
             fclose(f);
         }
-        check(!bad, "H13 no INTx resamplefd error in the host log");
+        check(!bad, "H16 no INTx resamplefd error in the host log");
     }
     unlink(log);
     unlink(dev);
@@ -170,6 +187,7 @@ int main(void)
     for (int i = 0; i < 4; i++) {
         close(rfd[i]);
     }
+    close(trig);
     printf("intx-resamplefd-test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

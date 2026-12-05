@@ -120,8 +120,11 @@ typedef struct {
     pthread_cond_t rcond;
     int resamples;                      /* resamplefd wakeups handled (vfu_irq_intx_unmask_signalled), under rlock */
     int unmask_fd_at_detach;            /* vfu_irq_intx_unmask_fd() once the client is gone */
+    bool hold;                          /* test control: the loop does not poll the resamplefd, under rlock */
+    bool no_unmask_fd;                  /* do not call vfu_setup_irq_intx_unmask_fd() (an asynchronous-quiesce host) */
 } Dev;
 static Dev *cur;
+static bool next_no_unmask_fd;          /* the next start_dev() host does not offer the resamplefd */
 
 static int dev_trigger(void *host, uint32_t subindex)   /* qdev-host host_irq_trigger */
 {
@@ -164,6 +167,7 @@ static void *dev_main(void *arg)
     vfu_pci_set_id(d->ctx, 0x106b, 0xeeee, 0, 0);
     pvg_irq_line_init(&d->line, d->mode, d->ctx, dev_trigger, d);
     if (pvg_irq_line_setup(&d->line, dev_state_cb) < 0 ||
+        (!d->no_unmask_fd && vfu_setup_irq_intx_unmask_fd(d->ctx) < 0) ||   /* this loop is the only request thread */
         vfu_setup_region(d->ctx, VFU_PCI_DEV_BAR0_REGION_IDX, 0x4000, dev_bar0, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
                          NULL, 0, -1, 0) < 0 ||
         vfu_realize_ctx(d->ctx) < 0) {
@@ -190,7 +194,14 @@ static void *dev_main(void *arg)
      * resamplefd (re-read after every request: only requests change it) */
     for (;;) {
         struct pollfd p[2] = { { vfu_get_poll_fd(d->ctx), POLLIN, 0 }, { vfu_irq_intx_unmask_fd(d->ctx, NULL), POLLIN, 0 } };
+        bool hold;
 
+        pthread_mutex_lock(&d->rlock);
+        hold = d->hold;
+        pthread_mutex_unlock(&d->rlock);
+        if (hold) {
+            p[1].fd = -1;
+        }
         if (poll(p, p[1].fd >= 0 ? 2 : 1, -1) < 0) {
             if (errno == EINTR) {
                 continue;
@@ -231,6 +242,8 @@ static Dev *start_dev(int mode, const char *dir, const char *name)
     Dev *d = calloc(1, sizeof(*d));
 
     d->mode = mode;
+    d->no_unmask_fd = next_no_unmask_fd;
+    next_no_unmask_fd = false;
     snprintf(d->path, sizeof(d->path), "%s/%s", dir, name);
     unlink(d->path);
     pthread_mutex_init(&d->lock, NULL);
@@ -286,6 +299,19 @@ static bool eoi_resample(Dev *d, int rfd)
     done = d->resamples != before;
     pthread_mutex_unlock(&d->rlock);
     return done;
+}
+/* Test control: the server's loop stops (on) or resumes (off) polling the resamplefd.  On takes effect from the
+ * loop iteration after one request (a config read), so a signal written afterwards stays queued. */
+static void hold_resample(Dev *d, bool on)
+{
+    uint8_t cfg[256];
+
+    pthread_mutex_lock(&d->rlock);
+    d->hold = on;
+    pthread_mutex_unlock(&d->rlock);
+    if (on) {
+        rd_cfg(cfg);
+    }
 }
 #define UNMASK_FD(fd) set_irqs(VFIO_PCI_INTX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_IRQ_SET_DATA_EVENTFD, fd)
 
@@ -379,35 +405,85 @@ static void part_b_auto(const char *dir)
         check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
               "R5 repeated EOIs without a raise: nothing (no storm)");
 
-        check(UNMASK_FD(rfd2) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g2) >= 0 && g2 != g1,
-              "R6 a new resamplefd replaces the previous one");
+        /* R2 admission (audit 12:07:40Z item 2): a second live registration is EBUSY and keeps the first; an fd that
+         * is not a non-blocking eventfd is EINVAL and keeps it */
+        {
+            int pfd[2] = { -1, -1 }, blk = eventfd(0, EFD_CLOEXEC);
+
+            if (pipe(pfd) != 0) {
+                pfd[0] = pfd[1] = -1;
+            }
+            e = UNMASK_FD(rfd2) < 0 ? errno : 0;
+            check(e == EBUSY && vfu_irq_intx_unmask_fd(d->ctx, &g2) >= 0 && g2 == g1,
+                  "R6 a second resamplefd while one is registered: EBUSY (vfio_virqfd_enable), the first kept");
+            n = (MASK() == 0 && UNMASK_FD(-1) == 0 && UNMASK() == 0) ? 0 : 1;   /* deassigned: none registered */
+            e = UNMASK_FD(pfd[0]) < 0 ? errno : 0;
+            n += UNMASK_FD(blk) < 0 && errno == EINVAL ? 0 : 1;
+            check(n == 0 && e == EINVAL && vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1,
+                  "R7 a pipe or a blocking eventfd is refused (EINVAL): nothing registered");
+            check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && UNMASK_FD(pfd[0]) < 0 && errno == EINVAL &&
+                      vfu_irq_intx_unmask_fd(d->ctx, &g2) >= 0 && g2 == g1 && eoi_resample(d, rfd),
+                  "R8 an invalid fd while one is registered: EINVAL, the registration kept and still served");
+            close(pfd[0]);
+            close(pfd[1]);
+            close(blk);
+        }
+
+        /* R2 route-only retirement (audit item 1): QEMU vfio_intx_update -> vfio_intx_disable_kvm = MASK, remove the
+         * irqfd, close its own copy, userspace delivery, UNMASK; then vfio_intx_enable_kvm on the new route */
         dev_raise(d, &intx);
         dev_raise(d, &intx);
+        (void)take(ei);
+        hold_resample(d, true);                            /* the server does not read the resamplefd ... */
+        (void)eventfd_write(rfd, 1);                       /* ... so this old-route EOI is still queued at the MASK */
+        check(MASK() == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g2) == -1 && g2 != g1,
+              "R9 route change: the client's MASK retires the old route's resamplefd");
         n = resamples(d);
-        (void)eventfd_write(rfd, 1);
+        hold_resample(d, false);
+        check(UNMASK() == 0 && take(ei) == 1, "R10 userspace delivery resumes: the client's UNMASK re-ASSERTs the held raise");
         usleep(100000);
-        check(take(ei) == 1 && resamples(d) == n && take(ei) == 0, "R7 the replaced fd is no longer read (no re-ASSERT from it)");
-        check(eoi_resample(d, rfd2) && take(ei) == 1, "R8 EOI on the new fd: the held raise re-ASSERTs");
+        {
+            struct pollfd q = { rfd, POLLIN, 0 };
+
+            check(resamples(d) == n && take(ei) == 0 && poll(&q, 1, 0) == 1,
+                  "R11 the EOI queued on the old route is never read after the MASK (no UNMASK from it, still pending)");
+            (void)take(rfd);
+        }
+        (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1250, 4);
+        (void)UNMASK();
+        check(MASK() == 0 && UNMASK_FD(rfd2) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && g1 != g2 && UNMASK() == 0,
+              "R12 new route (vfio_intx_enable_kvm: MASK, new resamplefd, UNMASK): registered");
+        dev_raise(d, &intx);
+        dev_raise(d, &intx);
+        check(take(ei) == 1 && eoi_resample(d, rfd2) && take(ei) == 1, "R13 new route rearmed: EOI on the new fd re-ASSERTs");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1250, 4);
         (void)eoi_resample(d, rfd2);
 
-        check(UNMASK_FD(-1) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) == -1 && g1 != g2,
-              "R9 SET_IRQS(INTx, UNMASK, DATA_EVENTFD) without an fd clears it (vfio-pci fd -1)");
+        check(UNMASK_FD(-1) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g2) == -1 && g2 != g1,
+              "R14 SET_IRQS(INTx, UNMASK, DATA_EVENTFD) without an fd deassigns it");
         dev_raise(d, &intx);
         dev_raise(d, &intx);
-        check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "R10 cleared: the userspace UNMASK message path still re-ASSERTs");
+        check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "R15 deassigned: the userspace UNMASK message path still re-ASSERTs");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1250, 4);
         (void)UNMASK();
 
         check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g2) >= 0 &&
               xfer(VFIO_USER_DEVICE_RESET, NULL, 0, NULL, 0, NULL, 0) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && g1 == g2,
-              "R11 a device reset keeps the resamplefd (vfio-pci; QEMU disables INTx before a reset)");
+              "R16 a device reset keeps the resamplefd (vfio-pci; QEMU disables INTx before a reset)");
         check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, -1) == 0 && vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1,
-              "R12 disabling INTx closes the resamplefd (vfio_intx_disable)");
+              "R17 full INTx disable (TRIGGER, DATA_NONE, count 0 = vfio_intx_disable) closes it");
+        e = UNMASK_FD(rfd) < 0 ? errno : 0;
+        check(e == EINVAL && vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1,
+              "R18 INTx not the trigger index: the resamplefd is refused (EINVAL, vfio-pci !is_intx)");
+        check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && UNMASK_FD(rfd) == 0 &&
+                  set_irqs(VFIO_PCI_INTX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, -1) == 0 &&
+                  vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1 && vfu_irq_trigger_index(d->ctx) == -1,
+              "R19 trigger-fd removal (TRIGGER, DATA_EVENTFD, no fd) clears the trigger index and closes it too");
         check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
-              "R13 INTx enabled again");
+              "R20 INTx enabled again");
         close(rfd);
         close(rfd2);
     }
@@ -427,10 +503,10 @@ static void part_b_auto(const char *dir)
     {
         int rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 
-        check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, NULL) >= 0, "R14 resamplefd set before the client goes");
+        check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, NULL) >= 0, "R22 resamplefd set before the client goes");
         close(ei);
         close(em);
-        check(stop_dev(d) == -1, "R15 the lost client's resamplefd is closed (irqs_reset)");
+        check(stop_dev(d) == -1, "R23 the lost client's resamplefd is closed (irqs_reset, synchronous reset)");
         close(rfd);
     }
 }
@@ -450,6 +526,18 @@ static void part_b_modes(const char *dir)
     check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, efd) == 0, "B25 irq=intx: INTx eventfd");
     dev_raise(d, &intx);
     check(intx && take(efd) == 1, "B26 irq=intx: ASSERT");
+    stop_dev(d);
+
+    next_no_unmask_fd = true;           /* audit item 3: a host whose plugin quiesce may complete asynchronously */
+    d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-nofd.sock");
+    {
+        int rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), e;
+
+        e = TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, efd) == 0 && UNMASK_FD(rfd) < 0 ? errno : 0;
+        check(e == EINVAL && vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1 && UNMASK() == 0,
+              "R21 resamplefd not offered (no vfu_setup_irq_intx_unmask_fd): EINVAL, the UNMASK message path stays");
+        close(rfd);
+    }
     stop_dev(d);
 
     d = start_dev(PVG_IRQ_MODE_MSI, dir, "intx-msi.sock");

@@ -704,30 +704,48 @@ vfu_irq_trigger_index(vfu_ctx_t *vfu_ctx);
 #define VFU_IRQ_TRIGGER_INDEX 1
 
 /**
- * (qdev-host patch, D-VFU-INTX-RESAMPLEFD) The INTx unmask (resample) eventfd.  A KVM client (QEMU
- * hw/vfio/pci.c vfio_intx_enable_kvm) gives it with SET_IRQS(INTx, UNMASK, DATA_EVENTFD, start 0, count 1): KVM
- * signals it at the guest's EOI of the INTx line, where the userspace path sends SET_IRQS(INTx, UNMASK,
- * DATA_NONE).  As in Linux vfio-pci (vfio_pci_set_intx_unmask): a new fd replaces the previous one, an invalid fd
- * (count 1, no fd passed) clears it, and disabling INTx (TRIGGER with DATA_NONE count 0, or DATA_EVENTFD without
- * an fd) or losing the client closes it.  A device reset keeps it, as vfio-pci does (QEMU disables INTx before a
- * reset, vfio_pci_pre_reset).
+ * (qdev-host patch, D-VFU-INTX-RESAMPLEFD) The INTx unmask (resample) eventfd of a KVM client.  QEMU
+ * (hw/vfio/pci.c vfio_intx_enable_kvm) sends MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD, start 0, count 1, fd),
+ * UNMASK; KVM then signals the fd at the guest's EOI of the INTx line, where the userspace path sends
+ * SET_IRQS(INTx, UNMASK, DATA_NONE).
  *
- * vfu_irq_intx_unmask_fd() returns the fd to poll for readability, or -1 when none is set; *gen (optional)
- * changes whenever the fd is set, replaced or cleared (an fd number can be reused).  Re-read it after every
- * vfu_run_ctx(): only request handling changes it.
+ * Off by default (the request is refused with EINVAL, so the client keeps its userspace INTx path).
+ * vfu_setup_irq_intx_unmask_fd() turns it on; the caller then guarantees that every request, reset and quiesce
+ * completion of this context runs on the thread that polls the fd (no asynchronous quiesce: a late
+ * vfu_device_quiesced() could close the fd behind that thread's poll).
  *
- * vfu_irq_intx_unmask_signalled(): call when that fd is readable.  It consumes the eventfd count and, if it was
- * signalled, runs the INTx IRQ state callback with mask = false, exactly as SET_IRQS(INTx, UNMASK, DATA_NONE)
- * does (several EOIs since the last call are one UNMASK).  Returns 1 when the callback ran, 0 when nothing was
- * pending or no fd is set, -1 with errno on a read error.
+ * Registration, as Linux vfio-pci vfio_pci_set_intx_unmask + vfio_virqfd_enable (v6.8) where it can be:
+ *   - accepted only while INTx is the trigger index (the client set the INTx trigger eventfd; vfio-pci: EINVAL
+ *     unless INTx is enabled), for one fd that is a non-blocking eventfd (vfio-pci: eventfd_ctx_fdget, EINVAL);
+ *   - a second fd while one is registered: EBUSY (vfio_virqfd_enable); a refused request keeps the registration;
+ *   - DATA_EVENTFD with no fd (the client's fd -1) deassigns it.
+ * VFIO-user policy where Linux relies on the fd's lifetime (vfio-pci drops the virqfd when the client closes the
+ * eventfd's last reference; the server's SCM_RIGHTS copy keeps it open here):
+ *   - the client's INTx MASK (any data type) retires it.  QEMU masks INTx exactly at the two KVM route edges:
+ *     vfio_intx_disable_kvm masks before it removes the irqfd, closes its copy and resumes userspace delivery, and
+ *     vfio_intx_enable_kvm masks before it registers a new fd.  So the old route's fd ends before userspace
+ *     delivery resumes, and a queued EOI on it never UNMASKs after the handoff or across the MASK;
+ *   - removing the INTx trigger (TRIGGER with DATA_NONE count 0 = vfio_intx_disable, or TRIGGER with DATA_EVENTFD
+ *     and no fd, which in libvfio-user also clears the trigger index) and losing the client close it;
+ *   - a device reset keeps it (vfio-pci; QEMU disables INTx before a reset, vfio_pci_pre_reset).
  *
- * Both are called on the thread that runs vfu_run_ctx() (the request thread), never inside a callback.
+ * vfu_irq_intx_unmask_fd() returns the fd to poll for readability, or -1; *gen (optional) changes whenever it is
+ * registered or retired (an fd number can be reused).  Re-read it after every vfu_run_ctx().
+ *
+ * vfu_irq_intx_unmask_signalled(): call when that fd is readable.  One non-blocking read of the eventfd count
+ * (bounded: the fd is checked O_NONBLOCK first); if it was signalled, the INTx IRQ state callback runs with
+ * mask = false, exactly as SET_IRQS(INTx, UNMASK, DATA_NONE) does (several EOIs since the last call are one
+ * UNMASK).  Returns 1 when the callback ran, 0 when nothing was pending or no fd is registered, -1 with errno.
+ *
+ * All three run on the request thread (the one that runs vfu_run_ctx()), never inside a callback.
  */
+int
+vfu_setup_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx);
 int
 vfu_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx, uint64_t *gen);
 int
 vfu_irq_intx_unmask_signalled(vfu_ctx_t *vfu_ctx);
-#define VFU_IRQ_INTX_UNMASK_FD 1
+#define VFU_IRQ_INTX_UNMASK_FD 2
 
 /**
  * Takes a guest physical address range and populates an array of scatter/gather
