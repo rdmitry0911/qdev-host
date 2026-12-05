@@ -660,8 +660,23 @@ static gboolean on_sigusr2(gpointer data) { print_stats(true); return G_SOURCE_C
 static gboolean on_stats_timer(gpointer data) { print_stats(true); return G_SOURCE_CONTINUE; }
 
 /* ---------------------------------------------------------------- KMS sink */
+static void disp_take_frame(void);
+/* The next slot is on screen or the old import has been replaced by copy or off. */
+static void disp_fetch_ready(void *ctx)
+{
+    (void)ctx;
+    disp.zc_wait = false;
+    disp_take_frame();
+}
+
 static void kms_sink_scanout(sink_t *s)
 {
+    /* A mode notification can leave the old import on screen, even if the latest slot has a new fd or geometry.
+     * The producer retains the old and latest buffers only until the next distinct fetch. */
+    if (kms_zero_copy(kms)) {
+        kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
+        disp.zc_wait = true;
+    }
     kms_scanout(kms, disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
                 disp.cur.fd, disp.cur.offset);
 }
@@ -669,22 +684,11 @@ static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
     kms_update(kms, disp.pix, disp.cur.stride, x, y, w, h);
 }
-static void disp_take_frame(void);
-/* KMS-ZC-FLIP-01: the slot handed to zero-copy KMS is on screen (or zero-copy ended): fetch the frames that waited */
-static void disp_fetch_ready(void *ctx)
-{
-    (void)ctx;
-    disp.zc_wait = false;
-    disp_take_frame();
-}
 /* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset); copy mode reads disp.pix.  KMS-ZC-FLIP-01: the slot
  * change is a page flip at vblank; no other slot is fetched until it completed (disp.zc_wait, disp_fetch_ready) */
 static void kms_sink_flip(sink_t *s)
 {
-    if (!kms_zero_copy(kms)) return;
-    kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
-    disp.zc_wait = true;
-    kms_sink_scanout(s);
+    if (kms_zero_copy(kms)) kms_sink_scanout(s);
 }
 /* physical connector hot-plug -> run the hooks (e.g. tbctl.py plug/unplug) */
 static gboolean kms_hotplug_poll(gpointer data)
