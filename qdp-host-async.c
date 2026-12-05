@@ -1,0 +1,487 @@
+/* Candidate byte-counted qdev-host log service. Host-only production wiring
+ * is under review; core/shim routing and integration gates remain separate. */
+#define _GNU_SOURCE
+#include "qdp-host-async.h"
+#include "qdp-log-frame.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define QDP_HOST_ASYNC_MAX_RECORDS 4096u
+#define QDP_HOST_ASYNC_MAX_BYTES (1024u * 1024u)
+#define QDP_HOST_BOOTSTRAP_RECORDS 64u
+
+typedef struct HostRecord {
+    qdp_host_sink_status_v1 *status; /* caller keeps this alive to process exit */
+    size_t offset, length;
+    uint64_t sequence;
+    int level;
+} HostRecord;
+
+typedef struct HostLogger {
+    pthread_mutex_t lock;
+    int wake_fd, drain_fd, sink_fd;
+    size_t max_records, max_bytes, count, head, tail, bytes, byte_head, byte_tail;
+    size_t frame_bound;
+    uint64_t sequence;
+    uint64_t completed_sequence, drain_target;
+    HostRecord *records;
+    unsigned char *arena;
+    qdp_host_sink_status_v1 *global_status;
+    uint64_t reported_host_drops; /* consumer only */
+    qdp_host_async_sink_write_v1 sink_write;
+    void *sink_cookie;
+} HostLogger;
+
+/* No allocation, fd or thread is needed before affinity setup. */
+static HostRecord bootstrap_records[QDP_HOST_BOOTSTRAP_RECORDS];
+static unsigned char bootstrap_arena[QDP_HOST_ASYNC_MAX_BYTES];
+static HostLogger bootstrap_logger = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .wake_fd = -1, .drain_fd = -1,
+    .max_records = QDP_HOST_BOOTSTRAP_RECORDS, .max_bytes = QDP_HOST_ASYNC_MAX_BYTES,
+    .records = bootstrap_records, .arena = bootstrap_arena,
+};
+static int bootstrap_claimed, bootstrap_activated;
+
+static bool status_valid(const qdp_host_sink_status_v1 *status)
+{
+    return status && status->version == QDP_HOST_ASYNC_V1 &&
+           status->size >= sizeof(*status);
+}
+
+static void count_inc(uint64_t *value)
+{
+    __atomic_fetch_add(value, 1, __ATOMIC_RELAXED);
+}
+
+static void wake_consumer(HostLogger *logger)
+{
+    uint64_t one = 1;
+    int fd = __atomic_load_n(&logger->wake_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0) return; /* queued before the post-affinity worker exists */
+    /* eventfd is nonblocking. EAGAIN means the consumer is already signaled;
+     * even if interrupted, the consumer's bounded poll retries the queue. */
+    (void)write(fd, &one, sizeof(one));
+}
+
+static void arena_copy_in(HostLogger *logger, const void *input, size_t length)
+{
+    size_t first = logger->max_bytes - logger->byte_tail;
+    if (first > length) first = length;
+    if (first) memcpy(logger->arena + logger->byte_tail, input, first);
+    if (length > first) memcpy(logger->arena, (const unsigned char *)input + first, length - first);
+    logger->byte_tail = (logger->byte_tail + length) % logger->max_bytes;
+}
+
+/* A NULL body removes only bounded metadata, used after the exit deadline. */
+static bool queue_pop(HostLogger *logger, HostRecord *record, unsigned char *body)
+{
+    size_t first;
+    pthread_mutex_lock(&logger->lock);
+    if (!logger->count) { pthread_mutex_unlock(&logger->lock); return false; }
+    *record = logger->records[logger->head];
+    first = logger->max_bytes - record->offset;
+    if (first > record->length) first = record->length;
+    if (body && first) memcpy(body, logger->arena + record->offset, first);
+    if (body && record->length > first) memcpy(body + first, logger->arena, record->length - first);
+    logger->head = (logger->head + 1) % logger->max_records;
+    logger->count--;
+    logger->bytes -= record->length;
+    logger->byte_head = (logger->byte_head + record->length) % logger->max_bytes;
+    pthread_mutex_unlock(&logger->lock);
+    return true;
+}
+
+static ssize_t write_frame(void *opaque, const void *bytes, size_t len)
+{
+    HostLogger *logger = opaque;
+    return logger->sink_write(logger->sink_cookie, logger->sink_fd, bytes, len);
+}
+
+static void report_host_drops(HostLogger *logger, uint64_t sequence)
+{
+    qdp_host_sink_status_v1 *status = logger->global_status;
+    uint64_t dropped = 0;
+    for (size_t level = 0; level < sizeof(status->sink_dropped) / sizeof(status->sink_dropped[0]); ++level) {
+        dropped += __atomic_load_n(&status->admission_dropped[level], __ATOMIC_RELAXED);
+        dropped += __atomic_load_n(&status->sink_dropped[level], __ATOMIC_RELAXED);
+    }
+    uint64_t pending = dropped - logger->reported_host_drops;
+    if (!pending) return;
+
+    char body[64];
+    int len = snprintf(body, sizeof(body), "host-drop-summary dropped=%" PRIu64, pending);
+    if (len < 0 || (size_t)len >= sizeof(body)) return;
+    /* A separate writer label keeps the summary out of the accepted queue's
+     * sequence space, even though it refers to the record that saw recovery. */
+    qdp_log_frame_result result = qdp_log_frame_emit(write_frame, logger, logger->frame_bound,
+                                                      "host-summary level=2", sequence, body, (size_t)len);
+    if (result.positive_short) {
+        __atomic_fetch_add(&status->sink_fragments_dropped[2], result.positive_short, __ATOMIC_RELAXED);
+    }
+    if (!result.dropped) logger->reported_host_drops = dropped;
+}
+
+static void *consumer_main(void *opaque)
+{
+    HostLogger *logger = opaque;
+    struct pollfd wake = { .fd = logger->wake_fd, .events = POLLIN };
+    unsigned char body[QDP_LOG_RECORD_MAX];
+    HostRecord record;
+    for (;;) {
+        if (queue_pop(logger, &record, body)) {
+            char identity[96];
+            if (record.status->owner_id)
+                snprintf(identity, sizeof(identity), "core #%llu level=%d",
+                         (unsigned long long)record.status->owner_id, record.level);
+            else snprintf(identity, sizeof(identity), "host level=%d", record.level);
+            qdp_log_frame_result result = qdp_log_frame_emit(write_frame, logger, logger->frame_bound,
+                                                              identity, record.sequence, body, record.length);
+            if (result.dropped) {
+                __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
+                                   result.positive_short, __ATOMIC_RELAXED);
+                count_inc(&record.status->sink_dropped[record.level]);
+            } else count_inc(&record.status->delivered[record.level]);
+            __atomic_store_n(&logger->completed_sequence, record.sequence, __ATOMIC_RELEASE);
+            uint64_t target = __atomic_load_n(&logger->drain_target, __ATOMIC_ACQUIRE);
+            if (target && record.sequence >= target && logger->drain_fd >= 0) {
+                uint64_t one = 1;
+                (void)write(logger->drain_fd, &one, sizeof(one));
+            }
+            /* Recovery reporting is best effort. A summary is never part of
+             * the original-record completion frontier that an exit waits on. */
+            if (!result.dropped) report_host_drops(logger, record.sequence);
+            continue;
+        }
+        if (poll(&wake, 1, 250) > 0) {
+            uint64_t ignored;
+            (void)read(logger->wake_fd, &ignored, sizeof(ignored));
+        }
+    }
+    return NULL;
+}
+
+int qdp_host_async_bootstrap_v1(qdp_host_sink_status_v1 *global_status, void **out)
+{
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!status_valid(global_status) || global_status->owner_id) return -EINVAL;
+    if (__atomic_exchange_n(&bootstrap_claimed, 1, __ATOMIC_ACQ_REL)) return -EALREADY;
+    bootstrap_logger.global_status = global_status;
+    *out = &bootstrap_logger;
+    return 0;
+}
+
+int qdp_host_async_activate_v1(void *opaque, int sink_fd,
+                               qdp_host_async_sink_write_v1 sink_write, void *sink_cookie)
+{
+    HostLogger *logger = opaque;
+    struct stat st;
+    pthread_t thread;
+    size_t bound = QDP_LOG_FRAME_MAX;
+    int fd, drain_fd, error;
+    if (logger != &bootstrap_logger || !sink_write || sink_fd < 0 ||
+        !__atomic_load_n(&bootstrap_claimed, __ATOMIC_ACQUIRE)) return -EINVAL;
+    if (fstat(sink_fd, &st) < 0) return -errno;
+    if (S_ISFIFO(st.st_mode)) {
+        long pipe_bound = fpathconf(sink_fd, _PC_PIPE_BUF);
+        if (pipe_bound < 128) return -EINVAL;
+        if ((size_t)pipe_bound < bound) bound = (size_t)pipe_bound;
+    }
+    if (__atomic_exchange_n(&bootstrap_activated, 1, __ATOMIC_ACQ_REL)) return -EALREADY;
+    fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) { error = errno; goto fail_claim; }
+    drain_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (drain_fd < 0) { error = errno; close(fd); goto fail_claim; }
+    logger->sink_fd = sink_fd;
+    logger->sink_write = sink_write;
+    logger->sink_cookie = sink_cookie;
+    logger->frame_bound = bound;
+    logger->drain_fd = drain_fd;
+    __atomic_store_n(&logger->wake_fd, fd, __ATOMIC_RELEASE);
+    error = pthread_create(&thread, NULL, consumer_main, logger);
+    if (error) {
+        __atomic_store_n(&logger->wake_fd, -1, __ATOMIC_RELEASE);
+        close(fd);
+        close(drain_fd);
+        logger->drain_fd = -1;
+        goto fail_claim;
+    }
+    pthread_detach(thread);
+    wake_consumer(logger); /* initial records predate eventfd */
+    return 0;
+fail_claim:
+    __atomic_store_n(&bootstrap_activated, 0, __ATOMIC_RELEASE);
+    return -error;
+}
+
+int qdp_host_async_drain_v1(void *opaque, unsigned timeout_ms)
+{
+    HostLogger *logger = opaque;
+    struct pollfd completion;
+    uint64_t target;
+    int result;
+    if (!logger || logger->drain_fd < 0) return -EINVAL;
+    if (timeout_ms > 200) timeout_ms = 200;
+    target = __atomic_load_n(&logger->sequence, __ATOMIC_ACQUIRE);
+    if (!target) return 0;
+    __atomic_store_n(&logger->drain_target, target, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&logger->completed_sequence, __ATOMIC_ACQUIRE) >= target) return 0;
+    completion = (struct pollfd){ .fd = logger->drain_fd, .events = POLLIN };
+    result = poll(&completion, 1, (int)timeout_ms); /* exactly one bounded wait */
+    if (__atomic_load_n(&logger->completed_sequence, __ATOMIC_ACQUIRE) >= target) return 0;
+    return result < 0 ? -errno : -ETIMEDOUT;
+}
+
+typedef struct PreworkerSink {
+    int fd;
+    bool socket, usable, saw_epipe;
+    struct timespec deadline;
+} PreworkerSink;
+
+/* A nonblocking syscall per chunk. The frame helper may retry EINTR, but this
+ * check applies the same deadline to each retry and never retries short/EAGAIN. */
+static bool preworker_can_start(void *opaque)
+{
+    PreworkerSink *sink = opaque;
+    struct timespec now;
+    if (!sink->usable || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec > sink->deadline.tv_sec ||
+        (now.tv_sec == sink->deadline.tv_sec && now.tv_nsec >= sink->deadline.tv_nsec)) {
+        errno = EAGAIN;
+        return false;
+    }
+    return true;
+}
+
+static ssize_t preworker_write(void *opaque, const void *bytes, size_t len)
+{
+    PreworkerSink *sink = opaque;
+    ssize_t result;
+    if (!preworker_can_start(opaque)) return -1;
+    result = sink->socket ? send(sink->fd, bytes, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
+                            write(sink->fd, bytes, len);
+    if (result < 0 && errno == EPIPE) sink->saw_epipe = true;
+    return result;
+}
+
+int qdp_host_async_preworker_flush_v1(void *opaque, int sink_fd)
+{
+    HostLogger *logger = opaque;
+    PreworkerSink sink = { .fd = -1 };
+    struct stat st;
+    struct timespec now;
+    HostRecord record;
+    unsigned char body[QDP_LOG_RECORD_MAX];
+    size_t bound = QDP_LOG_FRAME_MAX;
+    sigset_t set, old, pending;
+    bool masked = false, had_sigpipe = false;
+    if (logger != &bootstrap_logger || sink_fd < 0 ||
+        !__atomic_load_n(&bootstrap_claimed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&bootstrap_activated, __ATOMIC_ACQUIRE)) return -EINVAL;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        sink.deadline = now;
+        sink.deadline.tv_nsec += 200000000L;
+        if (sink.deadline.tv_nsec >= 1000000000L) { sink.deadline.tv_sec++; sink.deadline.tv_nsec -= 1000000000L; }
+        if (fstat(sink_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            sink.fd = sink_fd;
+            sink.socket = sink.usable = true;
+        } else if (fstat(sink_fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+            char path[64];
+            long pipe_bound = fpathconf(sink_fd, _PC_PIPE_BUF);
+            if (pipe_bound >= 128) {
+                if ((size_t)pipe_bound < bound) bound = (size_t)pipe_bound;
+                snprintf(path, sizeof(path), "/proc/self/fd/%d", sink_fd);
+                sink.fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                if (sink.fd >= 0) {
+                    sigemptyset(&set); sigaddset(&set, SIGPIPE);
+                    if (pthread_sigmask(SIG_BLOCK, &set, &old) == 0) {
+                        masked = true;
+                        if (sigpending(&pending) == 0) had_sigpipe = sigismember(&pending, SIGPIPE) == 1;
+                        sink.usable = true;
+                    }
+                }
+            }
+        }
+    }
+    for (;;) {
+        bool within_deadline = preworker_can_start(&sink);
+        if (!queue_pop(logger, &record, within_deadline ? body : NULL)) break;
+        if (!within_deadline || !preworker_can_start(&sink)) {
+            count_inc(&record.status->sink_dropped[record.level]);
+            continue; /* deadline or unqualified sink: metadata only */
+        }
+        char identity[96];
+        if (record.status->owner_id)
+            snprintf(identity, sizeof(identity), "core #%llu level=%d",
+                     (unsigned long long)record.status->owner_id, record.level);
+        else snprintf(identity, sizeof(identity), "host level=%d", record.level);
+        qdp_log_frame_result result = qdp_log_frame_emit_controlled(preworker_write, &sink,
+                                                                     preworker_can_start, bound, identity,
+                                                                     record.sequence, body, record.length);
+        if (result.dropped) {
+            __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
+                               result.positive_short, __ATOMIC_RELAXED);
+            count_inc(&record.status->sink_dropped[record.level]);
+        } else count_inc(&record.status->delivered[record.level]);
+    }
+    if (masked) {
+        if (sink.saw_epipe && !had_sigpipe) {
+            struct timespec zero = { 0, 0 };
+            (void)sigtimedwait(&set, NULL, &zero);
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    if (!sink.socket && sink.fd >= 0) close(sink.fd);
+    return 0;
+}
+
+int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
+{
+    HostLogger *logger;
+    pthread_t thread;
+    struct stat st;
+    int error;
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!config || config->size < sizeof(*config) || config->version != QDP_HOST_ASYNC_V1 ||
+        !config->max_records || config->max_records > QDP_HOST_ASYNC_MAX_RECORDS ||
+        !config->max_bytes || config->max_bytes > QDP_HOST_ASYNC_MAX_BYTES ||
+        !status_valid(config->global_status) || !config->sink_write) return -EINVAL;
+    logger = calloc(1, sizeof(*logger));
+    if (!logger) return -ENOMEM;
+    logger->wake_fd = -1;
+    logger->drain_fd = -1;
+    logger->records = calloc(config->max_records, sizeof(*logger->records));
+    logger->arena = malloc(config->max_bytes);
+    if (!logger->records || !logger->arena) { error = ENOMEM; goto fail_memory; }
+    error = pthread_mutex_init(&logger->lock, NULL);
+    if (error) goto fail_memory;
+    logger->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (logger->wake_fd < 0) { error = errno; goto fail_mutex; }
+    logger->drain_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (logger->drain_fd < 0) { error = errno; goto fail_fd; }
+    logger->sink_fd = config->sink_fd;
+    logger->max_records = config->max_records;
+    logger->max_bytes = config->max_bytes;
+    logger->global_status = config->global_status;
+    logger->sink_write = config->sink_write;
+    logger->sink_cookie = config->sink_cookie;
+    logger->frame_bound = QDP_LOG_FRAME_MAX;
+    if (!fstat(config->sink_fd, &st) && S_ISFIFO(st.st_mode)) {
+        long pipe_bound = fpathconf(config->sink_fd, _PC_PIPE_BUF);
+        if (pipe_bound < 128) { error = EINVAL; goto fail_drain_fd; }
+        if ((size_t)pipe_bound < logger->frame_bound) logger->frame_bound = (size_t)pipe_bound;
+    }
+    error = pthread_create(&thread, NULL, consumer_main, logger);
+    if (error) goto fail_drain_fd;
+    pthread_detach(thread);
+    *out = logger;
+    return 0;
+fail_drain_fd:
+    close(logger->drain_fd);
+fail_fd:
+    close(logger->wake_fd);
+fail_mutex:
+    pthread_mutex_destroy(&logger->lock);
+fail_memory:
+    free(logger->records);
+    free(logger->arena);
+    free(logger);
+    return -error;
+}
+
+int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *record)
+{
+    HostLogger *logger = opaque;
+    qdp_host_sink_status_v1 *status;
+    size_t kept, marker_len = 0, stored;
+    char marker[80];
+    bool oversize, upstream_counted = false, invalid = false;
+    int level, n;
+    if (!logger || !record || record->size < sizeof(*record) ||
+        !(status = record->status) || !status_valid(status) || record->level < 0 || record->level > 3 ||
+        (!record->body && record->body_len)) return QDP_HOST_LOG_DROPPED;
+    level = record->level;
+    kept = record->body_len > QDP_LOG_INPUT_MAX ? QDP_LOG_INPUT_MAX : record->body_len;
+    oversize = false;
+    if (record->flags) invalid = true;
+    else if (record->version == QDP_HOST_ASYNC_V1) {
+        invalid = record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN &&
+                  (record->total_len < record->body_len ||
+                   (record->total_len > record->body_len && record->body_len < QDP_LOG_INPUT_MAX));
+        oversize = record->body_len > QDP_LOG_INPUT_MAX ||
+                   (record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len > QDP_LOG_INPUT_MAX);
+    } else if (record->version == QDP_HOST_ASYNC_RECORD_V2 &&
+               record->size >= sizeof(qdp_host_async_record_v2)) {
+        const qdp_host_async_record_v2 *v2 = (const qdp_host_async_record_v2 *)record;
+        invalid = (v2->accounting_flags & ~QDP_HOST_LOG_UPSTREAM_COUNTED) != 0;
+        upstream_counted = (v2->accounting_flags & QDP_HOST_LOG_UPSTREAM_COUNTED) != 0;
+        if (v2->provenance == QDP_HOST_LOG_COMPLETE) {
+            invalid |= record->body_len > QDP_LOG_INPUT_MAX || upstream_counted ||
+                       (record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN && record->total_len != record->body_len);
+        } else if (v2->provenance == QDP_HOST_LOG_OVERSIZE_UNKNOWN) {
+            oversize = true;
+            invalid |= record->body_len != QDP_LOG_INPUT_MAX || record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN;
+        } else if (v2->provenance == QDP_HOST_LOG_OVERSIZE_EXACT) {
+            oversize = true;
+            invalid |= record->body_len != QDP_LOG_INPUT_MAX || record->total_len == QDP_HOST_LOG_TOTAL_UNKNOWN ||
+                       record->total_len <= QDP_LOG_INPUT_MAX;
+        } else invalid = true;
+        if (upstream_counted && !status->owner_id) invalid = true;
+    } else invalid = true;
+    if (invalid || (oversize && kept != QDP_LOG_INPUT_MAX)) {
+        count_inc(&status->admission_dropped[level]);
+        return QDP_HOST_LOG_DROPPED;
+    }
+    if (oversize) {
+        if (!upstream_counted) count_inc(&status->oversize[level]);
+        if (record->total_len == QDP_HOST_LOG_TOTAL_UNKNOWN)
+            n = snprintf(marker, sizeof(marker), " [oversize total>=16385]");
+        else n = snprintf(marker, sizeof(marker), " [oversize total=%llu]", (unsigned long long)record->total_len);
+        if (n < 0 || (size_t)n >= sizeof(marker)) { count_inc(&status->admission_dropped[level]); return QDP_HOST_LOG_DROPPED; }
+        marker_len = (size_t)n;
+    }
+    stored = kept + marker_len;
+    if (stored > logger->max_bytes ||
+        pthread_mutex_trylock(&logger->lock) != 0) {
+        count_inc(&status->admission_dropped[level]);
+        return QDP_HOST_LOG_DROPPED;
+    }
+    if (logger->count == logger->max_records || stored > logger->max_bytes - logger->bytes) {
+        pthread_mutex_unlock(&logger->lock);
+        count_inc(&status->admission_dropped[level]);
+        return QDP_HOST_LOG_DROPPED;
+    }
+    HostRecord *slot = &logger->records[logger->tail];
+    *slot = (HostRecord){ .status = status, .offset = logger->byte_tail, .length = stored,
+                          .sequence = __atomic_add_fetch(&logger->sequence, 1, __ATOMIC_RELAXED), .level = level };
+    arena_copy_in(logger, record->body, kept);
+    arena_copy_in(logger, marker, marker_len);
+    logger->tail = (logger->tail + 1) % logger->max_records;
+    logger->count++;
+    logger->bytes += stored;
+    count_inc(&status->accepted[level]);
+    pthread_mutex_unlock(&logger->lock);
+    wake_consumer(logger);
+    return QDP_HOST_LOG_QUEUED;
+}
+
+void qdp_host_async_shutdown_hint_v1(void *opaque)
+{
+    HostLogger *logger = opaque;
+    if (logger) wake_consumer(logger);
+}
