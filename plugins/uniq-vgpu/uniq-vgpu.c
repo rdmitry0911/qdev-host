@@ -3828,15 +3828,42 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     return true;
 }
 
+/* D-CURSOR-1X-EDGE (apple-virgl L61, UVG-CURSOR-SPACE-01), host main loop: the display mode the PG cursor position is
+ * in, when this plugin installed the guest's only mode - an accepted ui_info list (written on this loop), else
+ * display-ppi's VZ single timing (D-ARM64-DISPLAY-SINGLE-TIMING, fixed at argument parsing).  Without either the guest
+ * chooses among QMetal's configured list: false, and the reference's semantics stand (apple-gfx.m hands
+ * cursorPosition to dpy_mouse_set as console pixels). */
+static bool pvg_cursor_mode(const PvgState *s, uint32_t *w, uint32_t *h)
+{
+    if (s->ui_info_accepted) {
+        *w = s->ui_info_last.width;
+        *h = s->ui_info_last.height;
+        return true;
+    }
+    if (s->display_ppi) {
+        *w = s->display_width;
+        *h = s->display_height;
+        return true;
+    }
+    return false;
+}
+
 static bool pvg_get_cursor(void *priv, qdp_cursor *out)
 {
     PvgState *s = priv;
     PvgCursor *c = &s->cursor;
+    uint32_t mode_w = 0, mode_h = 0, scan_w, scan_h;
 
     memset(out, 0, sizeof(*out));
+    (void)pvg_cursor_mode(s, &mode_w, &mode_h);
+    pthread_mutex_lock(&s->scan.lock);   /* the scanout get_scanout() hands the host */
+    scan_w = s->scan.width;
+    scan_h = s->scan.height;
+    pthread_mutex_unlock(&s->scan.lock);
     pthread_mutex_lock(&c->lock);
     if (c->defined && c->data) {
         size_t n = (size_t)c->width * c->height;
+        int32_t px = c->x, py = c->y;
 
         if (c->host_copy_len < n) {
             g_free(c->host_copy);
@@ -3851,9 +3878,11 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
         out->hot_y = c->hot_y;
         out->pixels = c->host_copy;
         out->serial = c->serial;
-        /* PVG reports the pointer (hot spot) position */
-        out->x = c->x - (int32_t)c->hot_x;
-        out->y = c->y - (int32_t)c->hot_y;
+        /* PVG reports the pointer (hot spot) position, in the pixels of the guest's display mode; a qdp cursor is in
+         * scanout pixels, as are the guest's glyph and its hotspot (a 1x scaled mode: a 1x glyph) */
+        pvg_display_mode_point_to_scanout(mode_w, mode_h, scan_w, scan_h, &px, &py);
+        out->x = px - (int32_t)c->hot_x;
+        out->y = py - (int32_t)c->hot_y;
     }
     pthread_mutex_unlock(&c->lock);
     return true;

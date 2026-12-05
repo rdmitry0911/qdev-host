@@ -147,3 +147,36 @@ bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mod
     settings->size_mm_height = mm_given ? (float)req->height_mm : (float)req->height / 4.8f;
     return true;
 }
+
+/* num / den to the nearest integer, halves up (as qdev-host kms-sink.c scale_round) */
+static int32_t pvg_div_round(int64_t num, uint32_t den)
+{
+    int64_t n = 2 * num + den, d = 2 * (int64_t)den;
+
+    return (int32_t)(n >= 0 ? n / d : -((-n + d - 1) / d));
+}
+
+void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_t scan_w, uint32_t scan_h,
+                                       int32_t *x, int32_t *y)
+{
+    uint32_t fit_w, fit_h;
+    int64_t x0, y0;
+
+    if (!mode_w || !mode_h || !scan_w || !scan_h || (mode_w == scan_w && mode_h == scan_h)) {
+        return;
+    }
+    /* the scanout's aspect-fit, centred rectangle in the mode (qdev-host kms-sink.c aspect_fit) */
+    if ((uint64_t)scan_w * mode_h <= (uint64_t)scan_h * mode_w) {   /* as tall or taller: full height */
+        fit_h = mode_h;
+        fit_w = (uint32_t)(((uint64_t)scan_w * mode_h * 2 + scan_h) / (2 * (uint64_t)scan_h));
+    } else {                                                        /* wider: full width */
+        fit_w = mode_w;
+        fit_h = (uint32_t)(((uint64_t)scan_h * mode_w * 2 + scan_w) / (2 * (uint64_t)scan_w));
+    }
+    fit_w = fit_w < 1 ? 1 : fit_w > mode_w ? mode_w : fit_w;
+    fit_h = fit_h < 1 ? 1 : fit_h > mode_h ? mode_h : fit_h;
+    x0 = (int64_t)(mode_w - fit_w) / 2;
+    y0 = (int64_t)(mode_h - fit_h) / 2;
+    *x = pvg_div_round(((int64_t)*x - x0) * scan_w, fit_w);
+    *y = pvg_div_round(((int64_t)*y - y0) * scan_h, fit_h);
+}

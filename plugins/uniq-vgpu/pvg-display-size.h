@@ -78,4 +78,16 @@ int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
 bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mode *mode,
                            qmu_display_settings *settings);
 
+/* D-CURSOR-1X-EDGE (apple-virgl L61, UVG-CURSOR-SPACE-01): a point (*x, *y) in the pixels of the guest's display
+ * mode, mode_w x mode_h, into the pixels of a scan_w x scan_h scanout that the mode shows aspect-fit and centred,
+ * to the nearest scanout pixel (halves up); a point outside the scanout's rectangle maps outside the scanout,
+ * unclamped.  Unchanged when a size is 0 or scanout and mode are the same size.
+ * The PG cursor position is the display page's +0xe00 word (-[_PGDisplayNub cursorPosition], arm64e 25G83
+ * @0x22c75f474), which the stock arm64 guest writes in its mode's pixels (AppleParavirtDisplay::
+ * program_hardware_cursor_position_gated @0xfffffe00084e4374); a qdp cursor is in scanout pixels (qdp.h).  VM 102 on
+ * VZ's single timing 2880x1800 (qdev 78e4f12, 2026-12-05): scanout 1344x1008 at +240+0 in 2400x1800, rounded to the
+ * nearest mode pixel (doorbells (2538,1698) and (1429,890)). */
+void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_t scan_w, uint32_t scan_h,
+                                       int32_t *x, int32_t *y);
+
 #endif

@@ -11,6 +11,10 @@ cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sect
   -I. -Iplugins/uniq-vgpu -I"$qmetal_include" -I"$vfu_include" \
   $(pkg-config --cflags glib-2.0) -c plugins/uniq-vgpu/pvg_cursor_space_test.c \
   -o "$output_dir/test.o"
-cc -pthread -Wl,--gc-sections -o "$output_dir/cursor-space-test" "$output_dir/test.o" \
+# the plugin's own display-size unit, as the plugin links it (Makefile UNIQ_VGPU_SRC)
+cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections \
+  -I. -Iplugins/uniq-vgpu -I"$qmetal_include" -I"$vfu_include" \
+  -c plugins/uniq-vgpu/pvg-display-size.c -o "$output_dir/display-size.o"
+cc -pthread -Wl,--gc-sections -o "$output_dir/cursor-space-test" "$output_dir/test.o" "$output_dir/display-size.o" \
   $(pkg-config --libs glib-2.0) -ldl -lm
 /usr/bin/time -p timeout --signal=TERM --kill-after=3s 30s "$output_dir/cursor-space-test"
