@@ -86,7 +86,7 @@ static struct {
     int cap_errno, atomic;         /* DRM_CLIENT_CAP_ATOMIC refused (a non-atomic driver) / granted */
     int no_scaler;                 /* the plane has no scaler (DPU DMA SSPP): any src != dst is ERANGE */
     int commit_errno;              /* refuse the commit (after the checks) */
-    int n_commit, n_commit_ok, n_setcrtc_fb, wrong_plane, no_modeset_flag, bad_flip, outside, blobs_live;
+    int n_commit, n_commit_ok, n_setcrtc_fb, wrong_plane, stolen, no_modeset_flag, bad_flip, outside, blobs_live;
     uint32_t mw, mh;               /* the CRTC's mode */
     /* the primary plane of CRTC 37 as the kernel holds it (its fb is T.scan_fb) */
     uint32_t sx, sy, sw, sh;       /* src, whole pixels */
@@ -95,7 +95,8 @@ static struct {
     uint32_t fbw[1024], fbh[1024]; /* fb id - 2000 -> its size */
 } S;
 static bool s_scaled(void) { return S.sw != S.cw || S.sh != S.ch; }
-static void s_reset(void) { memset(&S, 0, sizeof(S)); S.mw = MW; S.mh = MH; S.sw = S.cw = MW; S.sh = S.ch = MH; }
+static void pl_default(void);
+static void s_reset(void) { memset(&S, 0, sizeof(S)); S.mw = MW; S.mh = MH; S.sw = S.cw = MW; S.sh = S.ch = MH; pl_default(); }
 
 static void s_setcrtc(uint32_t fb, const void *mv)    /* legacy SETCRTC: the primary plane covers the whole mode */
 {
@@ -121,28 +122,52 @@ int t_drmSetClientCap(int fd, uint64_t cap, uint64_t v)
     S.atomic = (int)v;
     return 0;
 }
+/* The planes (QMAC R1 item 1: configurable).  Each CRTC's crtc->primary is fixed (drm_crtc_init_with_planes); a legacy
+ * SETCRTC/PAGE_FLIP drives exactly that plane, so the target CRTC's primary is bound to it while the CRTC scans (T.scan_fb).
+ * Default (DPU virtual planes): primaries 50 (CRTC 37) and 56 (CRTC 39, bound there), every plane can drive every CRTC. */
+static struct { uint32_t id; uint64_t type; uint32_t possible; uint32_t bound; } PL[6];
+static int NPL;
+static uint32_t prim_of(uint32_t crtc) { return crtc == CRTC ? P_PRIMARY : crtc == CRTC2 ? P_PRIMARY2 : 0; }
+static void pl_default(void)
+{
+    NPL = 4;
+    PL[0].id = P_PRIMARY;  PL[0].type = DRM_PLANE_TYPE_PRIMARY; PL[0].possible = 3; PL[0].bound = 0;
+    PL[1].id = P_PRIMARY2; PL[1].type = DRM_PLANE_TYPE_PRIMARY; PL[1].possible = 3; PL[1].bound = CRTC2;
+    PL[2].id = P_OVERLAY;  PL[2].type = DRM_PLANE_TYPE_OVERLAY; PL[2].possible = 3; PL[2].bound = 0;
+    PL[3].id = P_CURSOR;   PL[3].type = DRM_PLANE_TYPE_CURSOR;  PL[3].possible = 3; PL[3].bound = 0;
+}
+static uint32_t target_crtc(void) { return T.k ? T.k->crtc_id : CRTC; }
+static uint32_t pl_crtc(int i)                         /* the CRTC a plane is bound to as the kernel holds it */
+{
+    if (PL[i].id == prim_of(target_crtc())) return T.scan_fb ? target_crtc() : 0;
+    return PL[i].bound;
+}
 drmModePlaneResPtr t_drmModeGetPlaneResources(int fd)
 {
     drmModePlaneResPtr r = calloc(1, sizeof(*r));
-    r->count_planes = 4; r->planes = calloc(4, sizeof(uint32_t));
-    r->planes[0] = P_PRIMARY; r->planes[1] = P_PRIMARY2; r->planes[2] = P_OVERLAY; r->planes[3] = P_CURSOR;
+    r->count_planes = (uint32_t)NPL; r->planes = calloc(6, sizeof(uint32_t));
+    for (int i = 0; i < NPL; i++) r->planes[i] = PL[i].id;
     return r;
 }
 drmModePlanePtr t_drmModeGetPlane(int fd, uint32_t id)
 {
-    drmModePlanePtr p = calloc(1, sizeof(*p));
-    p->plane_id = id; p->possible_crtcs = 3;            /* DPU virtual planes: every plane can drive every CRTC */
-    if (id == P_PRIMARY) { p->crtc_id = T.scan_fb ? CRTC : 0; p->fb_id = T.scan_fb; }
-    if (id == P_PRIMARY2) { p->crtc_id = CRTC2; p->fb_id = 4321; }
-    return p;
+    for (int i = 0; i < NPL; i++)
+        if (PL[i].id == id) {
+            drmModePlanePtr p = calloc(1, sizeof(*p));
+            p->plane_id = id; p->possible_crtcs = PL[i].possible; p->crtc_id = pl_crtc(i);
+            p->fb_id = p->crtc_id ? (p->crtc_id == target_crtc() ? T.scan_fb : 4321) : 0;
+            return p;
+        }
+    return NULL;
 }
+static uint64_t pl_type(uint32_t id) { for (int i = 0; i < NPL; i++) if (PL[i].id == id) return PL[i].type; return DRM_PLANE_TYPE_OVERLAY; }
 drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uint32_t type)
 {
     drmModeObjectPropertiesPtr r = calloc(1, sizeof(*r));
     r->props = calloc(16, sizeof(uint32_t)); r->prop_values = calloc(16, sizeof(uint64_t));
     if (type == DRM_MODE_OBJECT_PLANE) {
         for (uint32_t p = PR_TYPE; p <= PR_CRTC_H; p++) r->props[r->count_props++] = p;
-        r->prop_values[0] = id == P_CURSOR ? DRM_PLANE_TYPE_CURSOR : id == P_OVERLAY ? DRM_PLANE_TYPE_OVERLAY : DRM_PLANE_TYPE_PRIMARY;
+        r->prop_values[0] = pl_type(id);
     } else if (type == DRM_MODE_OBJECT_CRTC) {
         r->props[r->count_props++] = PR_ACTIVE; r->props[r->count_props++] = PR_MODE_ID;
     } else if (type == DRM_MODE_OBJECT_CONNECTOR) {
@@ -200,18 +225,21 @@ int t_drmModeAtomicCommit(int fd, drmModeAtomicReqPtr rq, uint32_t flags, void *
     for (int i = 0; i < r->n; i++) if (r->p[i].prop == PR_FB_ID) plane = r->p[i].obj;
     uint64_t v, fb = 0, pc = 0, blob = 0, act = 0, cc = 0;
     L.plane = plane;
-    if (!plane || !rq_get(r, plane, PR_FB_ID, &fb) || !rq_get(r, plane, PR_CRTC_ID, &pc) || pc != CRTC) return -EINVAL;
+    uint32_t tc = target_crtc();
+    if (!plane || !rq_get(r, plane, PR_FB_ID, &fb) || !rq_get(r, plane, PR_CRTC_ID, &pc) || pc != tc) return -EINVAL;
     if (!rq_get(r, plane, PR_SRC_X, &L.sx) || !rq_get(r, plane, PR_SRC_Y, &L.sy) || !rq_get(r, plane, PR_SRC_W, &L.sw) ||
         !rq_get(r, plane, PR_SRC_H, &L.sh) || !rq_get(r, plane, PR_CRTC_X, &v)) return -EINVAL;
     L.cx = (int64_t)v;
     if (!rq_get(r, plane, PR_CRTC_Y, &v)) return -EINVAL;
     L.cy = (int64_t)v;
     if (!rq_get(r, plane, PR_CRTC_W, &L.cw) || !rq_get(r, plane, PR_CRTC_H, &L.ch)) return -EINVAL;
-    if (!rq_get(r, CRTC, PR_MODE_ID, &blob) || blob < 500 || blob >= 516 || !S.blob_used[blob - 500]) return -EINVAL;
-    if (!rq_get(r, CRTC, PR_ACTIVE, &act) || act != 1 || !rq_get(r, 1, PR_CRTC_ID, &cc) || cc != CRTC) return -EINVAL;
+    if (!rq_get(r, tc, PR_MODE_ID, &blob) || blob < 500 || blob >= 516 || !S.blob_used[blob - 500]) return -EINVAL;
+    if (!rq_get(r, tc, PR_ACTIVE, &act) || act != 1 || !rq_get(r, 1, PR_CRTC_ID, &cc) || cc != tc) return -EINVAL;
     const drmModeModeInfo *m = &S.blob[blob - 500];
     L.fb = (uint32_t)fb; L.mw = m->hdisplay; L.mh = m->vdisplay;
-    if (plane != P_PRIMARY) { S.wrong_plane++; return -EINVAL; }   /* the legacy flips would go to crtc->primary */
+    /* the legacy flips go to crtc->primary; a plane bound to another CRTC would be taken away from it */
+    for (int i = 0; i < NPL; i++) if (PL[i].id == plane && pl_crtc(i) && pl_crtc(i) != tc) S.stolen++;
+    if (plane != prim_of(tc)) { S.wrong_plane++; return -EINVAL; }
     if ((m->hdisplay != S.mw || m->vdisplay != S.mh || !T.scan_fb) && !(flags & DRM_MODE_ATOMIC_ALLOW_MODESET)) {
         S.no_modeset_flag++; return -EINVAL;
     }
@@ -466,6 +494,199 @@ static void sc_cursor(void)
     done(k);
 }
 
+/* ------------------------------------------------------------------ R2 (QMAC ruling 20261205T133721Z) */
+/* item 1: only the target CRTC's own primary association is admitted.  The CRTC is made unbound by an exact zero-copy
+ * scanout turned off (SETCRTC 0), so no association was ever seen bound by the sink. */
+static kms_t *mk_unbound(uint32_t crtc, uint32_t index)
+{
+    kms_t *k = mkp(MW, MH);
+    t_modes[1] = mode_of(48, 32, false); t_nmodes = 2;
+    k->crtc_id = crtc; k->crtc_index = index;
+    scan(k, 48, 32, true, gmem, 0); settle(k);           /* exact: SETCRTC */
+    scan(k, 48, 32, false, -1, 0);                       /* off: SETCRTC 0, the CRTC's primary unbound */
+    return k;
+}
+static void sc_primary(void)
+{
+    /* SC-16: a second CRTC with its own dedicated primary (possible_crtcs = its bit only), the first CRTC lit */
+    s_reset();
+    kms_t *k = mk_unbound(CRTC2, 1);
+    PL[0].possible = 1; PL[0].bound = CRTC; PL[1].possible = 2; PL[1].bound = 0;
+    log_begin();
+    scan(k, 64, 48, true, gmem, 0); settle(k);
+    const char *lg = log_end();
+    CHECK(kms_zero_copy(k) && zc_scanned() && L.plane == P_PRIMARY2 && rect_is(5, 0, 85, 64) && !S.wrong_plane && !S.stolen &&
+          !strstr(lg, "refused"), "SC-16 CRTC 39 (index 1), unbound, with its dedicated primary 56: scaled on plane %u (wrong %d, "
+          "taken from another CRTC %d)", L.plane, S.wrong_plane, S.stolen);
+    done(k);
+    /* SC-17: a compatible primary bound to another CRTC listed first: never taken; the one compatible unbound primary is */
+    s_reset();
+    k = mk_unbound(CRTC, 0);
+    PL[0].id = P_PRIMARY2; PL[0].bound = CRTC2; PL[1].id = P_PRIMARY; PL[1].bound = 0;   /* order 56 (bound to 39), 50 */
+    scan(k, 64, 48, true, gmem, 0); settle(k);
+    CHECK(kms_zero_copy(k) && L.plane == P_PRIMARY && !S.stolen && !S.wrong_plane && rect_is(5, 0, 85, 64),
+          "SC-17 plane 56 bound to CRTC 39 is listed first: not taken (taken %d); the unbound primary 50 scans scaled", S.stolen);
+    done(k);
+    /* SC-18: two compatible unbound primaries and no association ever seen: not identifiable, the centered copy */
+    s_reset();
+    k = mk_unbound(CRTC, 0);
+    NPL = 5; PL[4].id = 58; PL[4].type = DRM_PLANE_TYPE_PRIMARY; PL[4].possible = 3; PL[4].bound = 0;
+    log_begin();
+    scan(k, 64, 48, true, gmem, 0); settle(k);
+    lg = log_end();
+    CHECK(!kms_zero_copy(k) && S.n_commit == 0 && k->ox == 16 && k->oy == 8 && frame_diff(k, NULL, 0, 0, 0, 0) == 0 &&
+          count_of(lg, "not identifiable") == 1, "SC-18 primaries 50 and 58 both unbound, none seen bound: no commit (%d), the "
+          "centered copy, one line", S.n_commit);
+    done(k);
+    /* SC-19: the same ambiguity after the association was seen (bound while the CRTC scanned): the remembered plane */
+    s_reset();
+    k = mkp(MW, MH);                                     /* the copied scanout: 50 bound to CRTC 37 */
+    NPL = 5; PL[4].id = 58; PL[4].type = DRM_PLANE_TYPE_PRIMARY; PL[4].possible = 3; PL[4].bound = 0;
+    scan(k, 64, 48, true, gmem, 0); settle(k);
+    scan(k, 64, 48, false, -1, 0);                       /* zero-copy off: SETCRTC 0, 50 unbound */
+    scan(k, 64, 48, true, gmem, 0); settle(k);
+    CHECK(kms_zero_copy(k) && S.n_commit_ok == 2 && L.plane == P_PRIMARY && rect_is(5, 0, 85, 64),
+          "SC-19 50 seen bound to CRTC 37 before: after off it is taken again although 58 is unbound too (plane %u)", L.plane);
+    done(k);
+}
+
+/* item 2: a refused scaled transition ends in the copy path, never in an endless retry with the fetch gate shut */
+static int ready_calls;
+static void count_ready(void *ctx) { ready_calls++; }
+static void fire_retry(kms_t *k)                         /* the 16 ms retry timer firing (no main loop: no DRM fd polling) */
+{
+    if (!k->zc_retry) return;
+    g_source_remove(k->zc_retry);
+    zc_retry_cb(k);
+}
+static void fire_idle(kms_t *k) { if (k->zc_ready_idle) { g_source_remove(k->zc_ready_idle); zc_ready_cb(k); } }
+static kms_t *mk_scaled(void)
+{
+    kms_t *k = mkp(MW, MH);
+    kms_set_fetch_ready(k, count_ready, NULL);
+    scan(k, 64, 48, true, gmem, 0); settle(k); fire_idle(k);
+    return k;
+}
+static void sc_terminal(int copy_refused)
+{
+    kms_t *k = mk_scaled();
+    uint32_t old = T.scan_fb, oldh = old >= 2000 && old - 2000 < 1024 ? old - 2000 : 0;
+    CHECK(kms_zero_copy(k) && rect_is(5, 0, 85, 64), "SC-2%d precondition: scaled zero-copy", copy_refused);
+    T.flip_errno = EINVAL; S.commit_errno = EINVAL;      /* every flip and every scaled re-commit refused */
+    if (copy_refused) T.crtc_errno = EINVAL;
+    fill_src(0x5a5a5a);                                  /* the wanted frame */
+    int ready0 = ready_calls;
+    log_begin();
+    scan(k, 64, 48, true, gmem, GSLOT);                  /* slot 1: refused flip 1 */
+    int fires = 0;
+    while (k->zc_retry && fires < 200) { fire_retry(k); fires++; }
+    fire_idle(k);
+    const char *lg = log_end();
+    T.flip_errno = 0; S.commit_errno = 0; T.crtc_errno = 0;
+    CHECK(k->zc_retry == 0 && k->zc_want == 0 && fires <= 3 && ready_calls > ready0,
+          "SC-2%d the refused scaled scanout ends after %d retries: no timer, nothing wanted, the host's fetch gate opened (%d)",
+          copy_refused, fires, ready_calls - ready0);
+    CHECK(count_of(lg, "cannot be presented") == 1, "SC-2%d one line names the transition", copy_refused);
+    if (!copy_refused) {
+        settle(k);
+        CHECK(!kms_zero_copy(k) && kmw() == MW && k->ox == 16 && k->oy == 8 && frame_diff(k, NULL, 0, 0, 0, 0) == 0 && T.zc_live == 0,
+              "SC-20 the copy path shows the wanted frame centered 1:1 (%d differ); the imports released after its SETCRTC (%d)",
+              frame_diff(k, NULL, 0, 0, 0, 0), T.zc_live);
+        scan(k, 64, 48, false, -1, 0);
+        scan(k, 64, 48, true, gmem, 0); settle(k);       /* the next mode change */
+        CHECK(kms_zero_copy(k) && zc_scanned() && rect_is(5, 0, 85, 64), "SC-20 the next scanout is scaled zero-copy again");
+    } else {
+        CHECK(T.scan_fb == old && oldh && T.zc_handle[oldh] && kms_zero_copy(k),
+              "SC-21 the copied mode set refused too: the old import stays scanned and imported (fb %u)", T.scan_fb);
+        fill_src(0x3c3c3c);
+        scan(k, 64, 48, true, gmem, 2 * GSLOT); settle(k);   /* the host's next frame */
+        CHECK(kms_zero_copy(k) && zc_scanned() && T.scan_fb != old && rect_is(5, 0, 85, 64) && k->zc_want == 0,
+              "SC-21 the next frame advances: scaled zero-copy of the new slot (fb %u)", T.scan_fb);
+    }
+    done(k);
+}
+static void sc_transient(void)
+{
+    kms_t *k = mk_scaled();
+    T.flip_errno = EBUSY;
+    scan(k, 64, 48, true, gmem, GSLOT);
+    uint32_t old = T.scan_fb;
+    T.flip_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(kms_zero_copy(k) && T.scan_fb != old && zc_scanned() && rect_is(5, 0, 85, 64) && k->zc_retry == 0,
+          "SC-22 a transient refusal (EBUSY once) is retried and the slot flips in, still scaled");
+    /* EBUSY for ever: the retry is finite */
+    T.flip_errno = EBUSY;
+    int pf = T.n_flip, fires = 0;
+    scan(k, 64, 48, true, gmem, 2 * GSLOT);
+    while (k->zc_retry && fires < 200) { fire_retry(k); fires++; }
+    T.flip_errno = 0;
+    settle(k);
+    CHECK(!kms_zero_copy(k) && k->zc_retry == 0 && fires < 100 && frame_diff(k, NULL, 0, 0, 0, 0) == 0,
+          "SC-22 EBUSY without end: after %d refused flips the copy path (centered frame), no timer left", T.n_flip - pf);
+    done(k);
+}
+
+/* item 3: the scaled glyph always fits the cursor plane whole, with its hotspot */
+static uint32_t H17[17 * 17], W168[16 * 8];
+static void sc_cursor_fit(void)
+{
+    make_G();
+    for (int i = 0; i < 17 * 17; i++) H17[i] = 0xff000000u | (uint32_t)(i * 2654435761u >> 8 & 0xffffff);
+    for (int i = 0; i < 16 * 8; i++) W168[i] = 0xff000000u | (uint32_t)(i * 40503u & 0xffffff);
+    /* SC-23: x4 (720x450 -> 2880x1800): a 16x16 glyph is 64x64, exactly the plane: drawn whole at x4, hotspot 12,16 */
+    kms_t *k = mkp(PW, PH);
+    gscan(k, 720, 450, 0); settle(k);
+    log_begin();
+    kms_cursor(k, G, 16, 16, 3, 4, true, true, 100, 200);
+    const char *lg = log_end();
+    int bad = glyph_bad(T.s2_bo, G, 16, 16, 64, 64);
+    CHECK(rect_is(0, 0, PW, PH) && bad == 0 && T.s2_hx == 12 && T.s2_hy == 16 && T.mx == 412 - 12 && T.my == 816 - 16 &&
+          !strstr(lg, "fits") && !strstr(lg, "clipped"), "SC-23 x4: 16x16 -> 64x64 = the plane (%d off), hotspot 12,16, pointer "
+          "103,204 -> 412,816 (top-left %d,%d)", bad, T.mx, T.my);
+    /* SC-24: x4, a 17x17 glyph would be 68x68: drawn at 64/17, whole, hotspot inside */
+    log_begin();
+    kms_cursor(k, H17, 17, 17, 3, 4, true, true, 100, 200);
+    lg = log_end();
+    bad = glyph_bad(T.s2_bo, H17, 17, 17, 64, 64);
+    CHECK(bad == 0 && T.s2_hx == 11 && T.s2_hy == 15 && T.mx == 412 - 11 && T.my == 816 - 15 && count_of(lg, "largest scale") == 1 &&
+          !strstr(lg, "clipped"), "SC-24 x4: 17x17 would be 68x68 > 64: drawn 64x64 (%d off), hotspot 3,4 -> 11,15 (%d,%d), the "
+          "pointer still at 412,816 (top-left %d,%d), one line", bad, T.s2_hx, T.s2_hy, T.mx, T.my);
+    kms_cursor(k, H17, 17, 17, 3, 4, true, true, 100, 200);   /* the same image again: no second line */
+    done(k);
+    /* SC-25: x9 (320x200): 16x16 would be 144x144: x4 (64x64), hotspot 12,16; 16x8 -> 64x32 */
+    k = mkp(PW, PH);
+    gscan(k, 320, 200, 0); settle(k);
+    kms_cursor(k, G, 16, 16, 3, 4, true, true, 100, 100);
+    bad = glyph_bad(T.s2_bo, G, 16, 16, 64, 64);
+    CHECK(bad == 0 && T.s2_hx == 12 && T.s2_hy == 16 && T.mx == 927 - 12 && T.my == 936 - 16,
+          "SC-25 x9: 16x16 drawn 64x64 (%d off), hotspot 12,16, pointer 103,104 -> 927,936 (top-left %d,%d)", bad, T.mx, T.my);
+    kms_cursor(k, W168, 16, 8, 3, 4, true, true, 100, 100);
+    bad = glyph_bad(T.s2_bo, W168, 16, 8, 64, 32);
+    CHECK(bad == 0 && T.s2_hx == 12 && T.s2_hy == 16, "SC-25 x9: 16x8 would be 144x72: drawn 64x32 (%d off), hotspot 12,16", bad);
+    done(k);
+    /* SC-26: the alternate buffer cannot be had at a scale change: the last glyph stays and is re-armed with its own
+     * hotspot; the new scale follows at the next event without a new image */
+    k = mkp(PW, PH);
+    kms_cursor(k, G, 16, 16, 3, 4, true, true, 100, 200);      /* 1:1 on the copied scanout */
+    uint32_t bo0 = T.s2_bo;
+    T.cursor_create_errno = ENOMEM;
+    log_begin();
+    gscan(k, 1440, 1080, 0); settle(k);
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 100, 200);  /* a move while it still fails */
+    lg = log_end();
+    CHECK(T.bound == bo0 && T.s2_bo == bo0 && T.s2_hx == 3 && T.s2_hy == 4 && T.mx == 412 - 3 && T.my == 340 - 4 &&
+          T.bound_sum == bo_sum(T.bound) && count_of(lg, "the last image stays") == 1 && count_of(lg, "cursor: create") == 1,
+          "SC-26 no buffer for the x5/3 glyph: the 1:1 glyph stays bound (%u), hotspot 3,4, its pointer at 412,340 (top-left "
+          "%d,%d); one line each", T.bound, T.mx, T.my);
+    T.cursor_create_errno = 0;
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 100, 200);  /* the next event, no DEFINE */
+    bad = glyph_bad(T.s2_bo, G, 16, 16, 27, 27);
+    CHECK(T.s2_bo != bo0 && is_cursor_bo(T.s2_bo) && bad == 0 && T.s2_hx == 5 && T.s2_hy == 7 && T.mx == 407 && T.my == 333,
+          "SC-26 the next move re-renders at x5/3: 27x27 (%d off), hotspot 5,7, top-left 407,333 (%d,%d)", bad, T.mx, T.my);
+    done(k);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -475,6 +696,10 @@ int main(void)
     sc_refusal(0); sc_refusal(1); sc_refusal(2);
     sc_limits();
     sc_cursor();
+    sc_primary();
+    sc_terminal(0); sc_terminal(1);
+    sc_transient();
+    sc_cursor_fit();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
