@@ -73,7 +73,16 @@ static bool p_get_scanout(void *c, qdp_scanout *out)
                           .stride = p_width * 4, .pixman_format = 0x20020888u };
     return true;
 }
-static bool p_get_cursor(void *c, qdp_cursor *out) { (void)c; (void)out; return false; }
+static bool p_cursor_available;
+static unsigned p_cursor_reads;
+static bool p_get_cursor(void *c, qdp_cursor *out)
+{
+    (void)c;
+    if (!p_cursor_available) return false;
+    p_cursor_reads++;
+    *out = (qdp_cursor){ .visible = true, .x = (int32_t)p_width, .y = 7, .serial = 1 };
+    return true;
+}
 static const qdp_device_ops p_plugin = {
     .abi_version = 4, .name = "retain2-producer", .version = "test",
     .get_scanout = p_get_scanout, .get_cursor = p_get_cursor,
@@ -103,6 +112,7 @@ static void fixture_init(void)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat)); memset(&v2, 0, sizeof(v2));
     front = 0; held = prev = -1; fetches = fetch_violations = write_violations = 0; pseq = 0;
+    p_cursor_available = false; p_cursor_reads = 0;
     p_width = GW;
     pfd = memfd_create("kms-zc-scale-host-producer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (pfd < 0 || ftruncate(pfd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
@@ -246,6 +256,38 @@ static void sh_mode_off_refused(void)
     fixture_finish();
 }
 
+/* A stationary cursor may map to a different position in each scanout geometry.
+ * The host must refresh it when the frame is fetched, including after a deferred fetch. */
+static void sh_cursor_geometry(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    memset(&cur, 0, sizeof(cur));
+    p_cursor_available = true;
+    host_cursor_changed(NULL);
+    wake_cb(wake_fd, G_IO_IN, NULL);
+    check(cur.have && cur.x == 64 && p_cursor_reads == 1,
+          "SH-07 initial cursor fetched in the first geometry (x %d, reads %u)", cur.x, p_cursor_reads);
+
+    p_width = 48;
+    produce();
+    check(cur.x == 48 && p_cursor_reads == 2,
+          "SH-07 geometry change refreshes a stationary cursor (x %d, reads %u)", cur.x, p_cursor_reads);
+
+    disp.zc_wait = true;
+    p_width = 40;
+    produce();
+    check(cur.x == 48 && p_cursor_reads == 2,
+          "SH-07 a deferred geometry does not refresh before its scanout is fetched (x %d, reads %u)",
+          cur.x, p_cursor_reads);
+    disp_fetch_ready(NULL);
+    check(cur.x == 40 && p_cursor_reads == 3,
+          "SH-07 the deferred fetch refreshes the stationary cursor (x %d, reads %u)", cur.x, p_cursor_reads);
+
+    p_cursor_available = false;
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -254,6 +296,7 @@ int main(void)
     sh_stale_ready();
     sh_mode_exit();
     sh_mode_off_refused();
+    sh_cursor_geometry();
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
