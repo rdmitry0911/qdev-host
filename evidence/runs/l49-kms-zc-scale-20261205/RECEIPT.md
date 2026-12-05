@@ -26,7 +26,7 @@ stand has not been done and is scheduled by the coordinator.
 | `make qdev-host` (x86_64) | 281298a | builds |
 | arm64 `kms-sink.o` object compile (clang `--target=aarch64-linux-gnu`, sysroot `_sysroot-trixie-arm64-20261128`) | 281298a | no warnings. This is not the arm64 package build, which remains a deployment gate. |
 
-The R1 rows below keep their original scope. The R2 GREEN run includes the 47 R1 checks unchanged.
+The R1 rows above keep their original scope. The R2 GREEN run includes the 47 R1 checks unchanged.
 
 ## How the RED was built
 
