@@ -38,10 +38,33 @@
  *   any mode but 2, where Linux ignores MAP_NORESERVE: reported SKIP), its pages read zero and
  *   take writes, a fixed overwrite inside it is zero and uncharged as well, and it deallocates.
  *
+ * Contract PVM-CAPTURE-SIZE-01 (D-L33-HOST-UDMABUF-SIZE; GravityMark on warm-4080, apple-virgl
+ * evidence/runs/l23-gm-rerun3-20261205: 7x "udmabuf export failed stage=8 errno=22 ... resource=569
+ * length=0x10009000", each a TERMINAL-FAULT "Shared buffer ref(569) ... the host cannot wrap the task pages").
+ *   Reference: dyld ParavirtualizedGraphics (pvg-reference-truth 20260622-x86_64,
+ *   pvg_dyld_pgfifo_full_20260921) -[PGSharedBufferResource ensurePhysical] (0x7ffb17298fd3) asks
+ *   -[PGLocalTask newMemoryMapBufferForVirtualPage:length:] (0x7ffb1727d20c) for ONE buffer over the
+ *   whole _bufferLength: the task maps the virtual range, then -[MTLDevice
+ *   newBufferWithBytesNoCopy:length:options:deallocator:] wraps it.  There is no host-side length cap,
+ *   chunking or retry; nil (NSGenericException, completion 2) only when Metal refuses the wrap, whose
+ *   bound is the device maxBufferLength.  The guest's own bound is maxBufferLength = 1 GiB
+ *   (IOGraphicsAccelerator2::getMaxResourceSize, apple-virgl analysis/20261126-FIX-CANDIDATE-OBJCAP.md).
+ *   Expected (oracle independent of the implementation): a capture of any Shared buffer up to 1 GiB,
+ *   in one or several guest-RAM pieces, describes as ONE export whose dma-buf is exactly the
+ *   allocation length, and the span's bytes at every piece boundary are the guest pages.
+ *   Cases: 64 MiB (1 piece), 0x10009000 = GravityMark ref 569 (3 discontiguous pieces), 1 GiB (1 piece).
+ *   Host precondition, reported, never assumed: the capture export is one UDMABUF_CREATE_LIST, so the
+ *   kernel's udmabuf size_limit_mb (default 64) and list_limit bound it; both are printed.  On a host
+ *   with the default size_limit_mb 64 the 0x10009000 and 1 GiB cases fail (stage CREATE_LIST, EINVAL).
+ *   Run only with the argument "capture-size" (make uniq-vgpu-capture-size-test): it is the host
+ *   qualification for guest Shared buffers, it needs ~1.3 GiB of shmem while the 1 GiB export pins it,
+ *   and it must not change the default run's result on a builder.
+ *
  * Boundary double: pvg_log/pvg_log_direct (the plugin's log sink in uniq-vgpu.c) print to
  * stderr. Everything else is production code.
  *
  * Build + run: make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-pvm-test
+ *              make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-capture-size-test
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -51,6 +74,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #define RAM_NAME "pvm-test-ram"
 #define RAM_PAGES 1024u
@@ -457,6 +481,129 @@ static void test_capture_pieces(unsigned k)
     g_free(s);
 }
 
+/* ------------------------------------------------------- capture size (PVM-CAPTURE-SIZE-01) */
+#define BIG_NAME "pvm-test-big-ram"
+#define BIG_IOVA 0x100000000ull
+
+static long read_param(const char *name)
+{
+    char path[128], text[32] = { 0 };
+    FILE *f;
+    long value = -1;
+
+    snprintf(path, sizeof(path), "/sys/module/udmabuf/parameters/%s", name);
+    f = fopen(path, "r");
+    if (f) {
+        if (fgets(text, sizeof(text), f)) {
+            value = strtol(text, NULL, 10);
+        }
+        fclose(f);
+    }
+    return value;
+}
+
+static const qdp_dma_region *big_region_desc(int fd, uint64_t length)
+{
+    static qdp_dma_region desc;
+
+    desc = (qdp_dma_region) {
+        .iova = BIG_IOVA, .len = length, .vaddr = NULL,
+        .fd = fd, .fd_offset = 0, .prot = PROT_READ | PROT_WRITE,
+    };
+    return &desc;
+}
+
+/* One guest Shared buffer of `length` bytes captured from `n` discontiguous pieces of one sealed guest-RAM region
+ * (piece i starts one 16 MiB gap after the end of piece i-1). */
+static void test_capture_size(uint64_t length, unsigned n)
+{
+    const uint64_t page = pvg_page_size(), gap = 16ull << 20;
+    PvgState *s = g_new0(PvgState, 1);
+    AgfxOrdinaryPhysicalContext *context;
+    struct qmu_ordinary_physical_handoff_v2 h = { 0 };
+    struct qmu_ordinary_physical_view_v2 view = { 0 };
+    struct qmu_ordinary_physical_piece_v2 *pieces = g_new0(struct qmu_ordinary_physical_piece_v2, n);
+    uint64_t region_length, base = length / n / page * page, file_offset[8] = { 0 };
+    const int fds0 = count_fds(NULL);
+    void *span = NULL;
+    PvgRegion *r;
+    int fd;
+
+    g_assert(n >= 1 && n <= G_N_ELEMENTS(file_offset) && length % page == 0 && base);
+    region_length = length + (uint64_t)(n - 1) * gap;
+    fprintf(stderr, "== capture size length=0x%" PRIx64 " (%" PRIu64 " MiB + %" PRIu64 " KiB) pieces=%u "
+            "(udmabuf size_limit_mb=%ld list_limit=%ld)\n", length, length >> 20, (length & ((1u << 20) - 1)) >> 10,
+            n, read_param("size_limit_mb"), read_param("list_limit"));
+    pvg_memory_init(&s->mem);
+    fd = memfd_create(BIG_NAME, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || ftruncate(fd, (off_t)region_length) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        perror("big memfd fixture");
+        abort();
+    }
+    pvg_memory_dma_register(s, big_region_desc(fd, region_length));
+    close(fd);
+    pvg_memory_read_enter(s);
+    r = pvg_memory_lookup_locked(s, BIG_IOVA);
+    pvg_memory_read_leave(s);
+    CHECK(r && r->map);
+    context = agfx_ordinary_physical_context_create(s);
+    CHECK(context && agfx_ordinary_physical_context_acquire(context, &h));
+    for (unsigned i = 0; r && i < n; i++) {
+        const uint64_t piece_length = i + 1 < n ? base : length - base * (n - 1);   /* the last piece: the rest */
+
+        file_offset[i] = i ? file_offset[i - 1] + pieces[i - 1].length + gap : 0;
+        pieces[i] = (struct qmu_ordinary_physical_piece_v2) {
+            .gpa = BIG_IOVA + file_offset[i], .logical_offset = base * i,
+            .length = piece_length, .mapped_pointer = r->map + file_offset[i],
+        };
+        /* a marker at the first and the last byte of every piece, in the guest pages */
+        r->map[file_offset[i]] = (uint8_t)(0x51 + i);
+        r->map[file_offset[i] + piece_length - 1] = (uint8_t)(0x61 + i);
+    }
+    if (r) {
+        struct qmu_ordinary_physical_request_v2 request = {
+            .version = QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION,
+            .struct_size = sizeof(request),
+            .task_id = 3, .resource_id = 569,
+            .allocation_length = length, .visible_offset = 0, .literal_length = length,
+            .allocation_alignment = page, .piece_count = n, .pieces = pieces,
+        };
+        bool described;
+
+        h.capture(h.acquired_context, &request, &span);
+        CHECK(span != NULL);
+        described = span && h.describe(span, &view);
+        fprintf(stderr, "   describe=%d dma_buf_fd=%d allocation_length=0x%" PRIx64 "\n", described,
+                described ? view.dma_buf_fd : -1, described ? view.allocation_length : 0);
+        CHECK(described);
+        if (described) {
+            const off_t exported = lseek(view.dma_buf_fd, 0, SEEK_END);
+            const uint8_t *bytes = view.visible_pointer;
+
+            CHECK(view.dma_buf_fd >= 0);
+            CHECK(view.allocation_length == length && view.visible_length == length);
+            CHECK(exported >= 0 && (uint64_t)exported == length);   /* ONE export of the whole buffer */
+            for (unsigned i = 0; i < n; i++) {
+                CHECK(bytes[pieces[i].logical_offset] == (uint8_t)(0x51 + i));
+                CHECK(bytes[pieces[i].logical_offset + pieces[i].length - 1] == (uint8_t)(0x61 + i));
+            }
+        }
+        if (span) {
+            h.release_span(span);
+        }
+    }
+    h.release_context(h.acquired_context);
+    agfx_ordinary_physical_context_retire(context);
+    pvg_memory_dma_unregister(s, big_region_desc(-1, region_length));
+    CHECK(count_fds(BIG_NAME) == 0);
+    CHECK(count_fds(NULL) == fds0);
+    g_ptr_array_free(s->mem.live, true);
+    g_free(s->mem.tab);
+    g_free(s);
+    g_free(pieces);
+}
+
 /* ------------------------------------------------------------- task VA lazy (PVM-TASK-VA-LAZY-01) */
 static uint64_t meminfo_bytes(const char *key)
 {
@@ -647,9 +794,22 @@ static void test_guest_ram_region(void)
     g_free(s);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     const unsigned ks[] = { 1, 16, 256 };
+
+    if (argc == 2 && strcmp(argv[1], "capture-size") == 0) {   /* PVM-CAPTURE-SIZE-01 only (host qualification) */
+        test_capture_size(64ull << 20, 1);
+        test_capture_size(0x10009000ull, 3);   /* GravityMark ref 569 */
+        test_capture_size(1ull << 30, 1);      /* the guest maxBufferLength */
+        fprintf(stderr, "pvg_process_vm_test capture-size: %d checks passed, %d failed\n", passes, failures);
+        printf("%s\n", failures ? "FAIL" : "PASS");
+        return failures ? 1 : 0;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [capture-size]\n", argv[0]);
+        return 2;
+    }
 
     for (unsigned i = 0; i < G_N_ELEMENTS(ks); i++) {
         test_remap_aliases(ks[i]);

@@ -217,6 +217,11 @@ plugins/uniq-vgpu/pvg_process_vm_test: $(PVM_TEST_SRC) $(UNIQ_VGPU_HDR) qdp.h $(
 uniq-vgpu-pvm-test: plugins/uniq-vgpu/pvg_process_vm_test
 	plugins/uniq-vgpu/pvg_process_vm_test
 
+# PVM-CAPTURE-SIZE-01 (D-L33-HOST-UDMABUF-SIZE): host qualification for guest Shared buffers up to the guest
+# maxBufferLength (1 GiB) through the production capture export; prints the host's udmabuf limits.
+uniq-vgpu-capture-size-test: plugins/uniq-vgpu/pvg_process_vm_test
+	plugins/uniq-vgpu/pvg_process_vm_test capture-size
+
 # Native test of the uniq-vgpu interrupt line (D-ARM64-INTX): production pvg-intx.c (level INTx state, irq=
 # msi|intx|auto dispatch) over the vendored libvfio-user, driven by a vfio-user client in the same process
 # (config space, SET_IRQS, assert/deassert by eventfd counts).  No VM, GPU or libmlapi.
@@ -267,4 +272,4 @@ distclean: clean
 
 PREFIX ?= /usr/local
 comma := ,
-.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-intx-test uniq-vgpu-display-size-test ui-info-reply-test qemu-audio-p2p-test
+.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test ui-info-reply-test qemu-audio-p2p-test
