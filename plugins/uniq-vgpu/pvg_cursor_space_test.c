@@ -1,0 +1,227 @@
+/* UVG-CURSOR-SPACE-01 (apple-virgl L61, D-CURSOR-1X-EDGE): the space of the cursor position uniq-vgpu hands the host.
+ *
+ * The production uniq-vgpu.c is compiled in (as pvg_scanout_owed_delivery_test.c does).  The one boundary double,
+ * explicit in scope: QMetal's qmu_get_display_cursor_position (it returns the display page's +0xe00 word the test
+ * sets).  The scanout is the production producer (pvg_scanout_init / pvg_publish_display_mode), the glyph the
+ * production pvg_cursor_glyph_bh, the read the production get_cursor op.  No GPU, guest, Session, DRM device or host
+ * process is used; this is not E2E evidence.
+ *
+ * Oracle (independent of this implementation):
+ * - qdp.h qdp_cursor: x, y are the image's top-left corner in SCANOUT pixels; x + hot_x, y + hot_y is the pointer.
+ * - The PG cursor position is the display page's +0xe00 word unchanged (-[_PGDisplayNub cursorPosition],
+ *   ParavirtualizedGraphics arm64e 25G83 @0x22c75f474: return *(sharedState + 0xe00)).  The stock arm64 guest writes
+ *   it as (u16)(layer position + surface hotspot) (AppleParavirtDisplay::program_hardware_cursor_gated
+ *   @0xfffffe00084e3a10 -> program_hardware_cursor_position_gated @0xfffffe00084e4374, AppleParavirtGPUIOGPUFamily
+ *   arm64e 25G83), in the pixels of the display MODE (the timing), not of the scanout surface.  Runtime, VM 102,
+ *   package qdev 78e4f12, single VZ timing 2880x1800 (apple-virgl evidence/runs/l46-u9b-20261206/stand/cursor-003358
+ *   and the qdev-host journal of 2026-12-05 22:34Z): HiDPI scanout 2880x1800 reaches pos (2878,1798); 1x scanout
+ *   1440x900 reaches pos x 2751 > 1440; 1x scanout 1344x1008 has its left edge at pos x 240 = (2880 - 2400) / 2.
+ * - The guest places a scaled scanout into its mode aspect-fit and centred (1344x1008 -> 2400x1800 at +240+0, the
+ *   same as qdev-host's own presentation in the KMS journal) and rounds to the nearest mode pixel: the measured
+ *   1344x1008 doorbells (2538,1698) and (1429,890) are 240 + round(1216 * 2400/1344) + 127 = 2538,
+ *   round(880 * 1800/1008) + 127 = 1698, 240 + round(659 * 2400/1344) + 12 = 1429, round(492 * 1800/1008) + 11 = 890
+ *   (truncation gives 1428 and 889).  So a mode pixel t shows scanout pixel p with t = x0 + round(p * fit / scan).
+ * - Where the plugin itself installed the guest's only mode it knows the mode: display-ppi (VZ's single timing,
+ *   D-ARM64-DISPLAY-SINGLE-TIMING, xres x yres) and an accepted ui_info list (one mode, the request's size; the later
+ *   list wins).  Otherwise the guest chooses among QMetal's configured list and the reference QEMU semantics stand:
+ *   apple-gfx.m passes cursorPosition to dpy_mouse_set in console (= scanout) coordinates, unchanged.
+ * - Not the host's to repair: the stock guest adds the surface hotspot unscaled to a scaled layer position, so in a
+ *   scaled mode the word is short of the pointer by (scale - 1) x hotspot (D-CURSOR-1X-EDGE residual).  The host maps
+ *   the word it is given and invents no correction (CS-06).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#define _GNU_SOURCE
+#include "uniq-vgpu.c"
+#include <stdarg.h>
+
+static unsigned checks, failures;
+static void check(bool ok, const char *fmt, ...)
+{
+    va_list ap;
+
+    checks++;
+    failures += !ok;
+    printf("%s ", ok ? "PASS" : "FAIL");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+}
+
+/* the boundary double: the display page's +0xe00 word */
+static uint32_t page_pos;
+static qmu_status test_cursor_position(qmu_session *session, uint32_t display_id, uint32_t *packed)
+{
+    (void)session; (void)display_id;
+    *packed = page_pos;
+    return QMU_OK;
+}
+static struct pvg_qmu_vt vt;
+
+#define MODE_PF 0x42475241u   /* 'BGRA', the guest's IOSurface format in the 2026-12-05 journal */
+
+static PvgState *create_state(void)
+{
+    PvgState *s = calloc(1, sizeof(*s));
+
+    if (!s || pvg_scanout_init(s, (size_t)2880 * 1800 * 4)) {
+        perror("pvg_scanout_init");
+        exit(2);
+    }
+    pthread_mutex_init(&s->cursor.lock, NULL);
+    s->qmu_dev = (qmu_session *)(uintptr_t)1;   /* only the cursor-position double is called */
+    vt.get_display_cursor_position = test_cursor_position;
+    pvg_qvt = &vt;
+    return s;
+}
+
+static void destroy_state(PvgState *s)
+{
+    munmap(s->scan.map, s->scan.slot_size * s->scan.nslots);
+    close(s->scan.fd);
+    g_free(s->cursor.data);
+    g_free(s->cursor.host_copy);
+    g_free(s->scan.owed);
+    pvg_qvt = NULL;
+    free(s);
+}
+
+/* the guest's glyph through the production device-loop job (which also reads the position once) */
+static void define_glyph(PvgState *s, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy)
+{
+    PvgCursorGlyphJob *job = g_new0(PvgCursorGlyphJob, 1);
+
+    job->state = s;
+    job->pixels = g_malloc0((size_t)w * h * 4);
+    job->mapped_length = (uint64_t)w * h * 4;
+    job->stride = (uint64_t)w * 4;
+    job->width = w;
+    job->height = h;
+    job->hot_x = hx;
+    job->hot_y = hy;
+    pvg_cursor_glyph_bh(job);
+}
+
+/* the pointer get_cursor reports for page word (tx, ty): x + hot_x, y + hot_y */
+static bool pointer_at(PvgState *s, uint32_t tx, uint32_t ty, int32_t *px, int32_t *py, qdp_cursor *out)
+{
+    qdp_cursor c;
+
+    page_pos = (ty << 16) | (tx & 0xffffu);
+    pvg_update_cursor(s, 0);
+    if (!ops.get_cursor(s, &c) || !c.pixels) {
+        return false;
+    }
+    *px = c.x + (int32_t)c.hot_x;
+    *py = c.y + (int32_t)c.hot_y;
+    if (out) {
+        *out = c;
+    }
+    return true;
+}
+
+static uint32_t round_div(uint64_t num, uint64_t den) { return (uint32_t)((2 * num + den) / (2 * den)); }
+
+/* every scanout pixel p of a scanout sw x sh shown at (x0, y0) fit_w x fit_h in the mode: the guest's mode pixel
+ * x0 + round(p * fit_w / sw) must come back as p (columns, then rows) */
+static void every_pixel(PvgState *s, const char *id, uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                        uint32_t fit_w, uint32_t fit_h)
+{
+    unsigned bad_x = 0, bad_y = 0;
+    int32_t first_px = 0, first_py = 0, px, py;
+    uint32_t first_p = 0, first_q = 0;
+
+    for (uint32_t p = 0; p < sw; p++) {
+        uint32_t t = x0 + round_div((uint64_t)p * fit_w, sw);
+        if (!pointer_at(s, t, y0, &px, &py, NULL) || px != (int32_t)p || py != 0) {
+            if (!bad_x++) { first_p = p; first_px = px; first_py = py; }
+        }
+    }
+    check(!bad_x, "%s columns: all %u scanout columns from their mode pixels (first miss: column %u -> %d,%d)", id, sw,
+          first_p, first_px, first_py);
+    for (uint32_t q = 0; q < sh; q++) {
+        uint32_t t = y0 + round_div((uint64_t)q * fit_h, sh);
+        if (!pointer_at(s, x0, t, &px, &py, NULL) || px != 0 || py != (int32_t)q) {
+            if (!bad_y++) { first_q = q; first_px = px; first_py = py; }
+        }
+    }
+    check(!bad_y, "%s rows: all %u scanout rows from their mode pixels (first miss: row %u -> %d,%d)", id, sh, first_q,
+          first_px, first_py);
+}
+
+int main(void)
+{
+    PvgState *s;
+    int32_t px = 0, py = 0, qx = 0, qy = 0;
+    qdp_cursor c = { 0 };
+    bool ok;
+
+    /* display-ppi=212 xres=2880,yres=1800: VM 102's launch (VZ's single timing) */
+    s = create_state();
+    s->display_width = 2880; s->display_height = 1800; s->display_ppi = 212;
+    pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    define_glyph(s, 6, 6, 5, 5);
+    check(s->scan.width == 1440 && s->scan.height == 900, "CS-00 fixture: the producer publishes the 1440x900 scanout");
+    every_pixel(s, "CS-01 single timing 2880x1800, 1x scanout 1440x900", 1440, 900, 0, 0, 2880, 1800);
+    ok = pointer_at(s, 2878, 1798, &px, &py, &c);
+    check(ok && px == 1439 && py == 899, "CS-01b mode pixel (2878,1798) is scanout pixel (1439,899) (got %d,%d)", px,
+          py);
+    check(c.hot_x == 5 && c.hot_y == 5 && c.width == 6 && c.height == 6 && c.x == px - 5 && c.y == py - 5,
+          "CS-01c the glyph, its hotspot and the top-left = pointer - hotspot stay in scanout pixels "
+          "(%ux%u hot %u,%u at %d,%d)", c.width, c.height, c.hot_x, c.hot_y, c.x, c.y);
+
+    pvg_publish_display_mode(s, 1344, 1008, MODE_PF, 0);   /* no cursor event after the mode change */
+    check(s->scan.width == 1344 && s->scan.height == 1008, "CS-02 fixture: the producer publishes the 1344x1008 scanout");
+    {
+        /* the last word, (2878,1798), read against the scanout published now: 2400x1800 at +240+0 */
+        qdp_cursor d;
+        bool ok = ops.get_cursor(s, &d) && d.pixels;
+        check(ok && d.x + (int32_t)d.hot_x == 1477 && d.y + (int32_t)d.hot_y == 1007,
+              "CS-02a a mode change without a cursor event: (2878,1798) is read against the new 1344x1008 scanout as "
+              "(1477,1007) (got %d,%d)", d.x + (int32_t)d.hot_x, d.y + (int32_t)d.hot_y);
+    }
+    every_pixel(s, "CS-02 single timing 2880x1800, 1x scanout 1344x1008", 1344, 1008, 240, 0, 2400, 1800);
+    ok = pointer_at(s, 100, 900, &px, &py, NULL);
+    check(ok && px == -78 && py == 504,
+          "CS-02b a mode pixel in the left bar maps outside the scanout, unclamped (100,900 -> %d,%d; want -78,504)",
+          px, py);
+
+    pvg_publish_display_mode(s, 2880, 1800, MODE_PF, 0);
+    ok = pointer_at(s, 2878, 1798, &px, &py, NULL) && pointer_at(s, 1438, 898, &qx, &qy, NULL);
+    check(ok && px == 2878 && py == 1798 && qx == 1438 && qy == 898,
+          "CS-03 HiDPI scanout 2880x1800 = the mode: identity (L54 pos (2878,1798) -> %d,%d, (1438,898) -> %d,%d)",
+          px, py, qx, qy);
+
+    /* CS-06: the stand's 1x corner as the guest reports it: the stock guest's word stays short of the edge by
+     * (2 - 1) x 127; the host maps what it is given (round(2751/2), round(1671/2)) and adds no guess */
+    pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    ok = pointer_at(s, 2751, 1671, &px, &py, NULL);
+    check(ok && px == 1376 && py == 836,
+          "CS-06 L54's 1440x900 doorbell max (2751,1671) maps to (1376,836), no invented (s-1) x hotspot correction "
+          "(got %d,%d)", px, py);
+    destroy_state(s);
+
+    /* no display-ppi, no ui_info: QMetal's configured list, the guest's timing is not the plugin's: unchanged */
+    s = create_state();
+    s->display_width = 1920; s->display_height = 1080;
+    pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    define_glyph(s, 6, 6, 5, 5);
+    ok = pointer_at(s, 2751, 1671, &px, &py, NULL) && pointer_at(s, 100, 200, &qx, &qy, NULL);
+    check(ok && px == 2751 && py == 1671 && qx == 100 && qy == 200,
+          "CS-04 without a plugin-installed single mode the word is passed through (apple-gfx.m dpy_mouse_set) "
+          "(2751,1671 -> %d,%d; 100,200 -> %d,%d)", px, py, qx, qy);
+
+    /* an accepted ui_info list (one mode, the request's size) replaces display-ppi's */
+    s->display_width = 2880; s->display_height = 1800; s->display_ppi = 212;
+    s->ui_info_accepted = true;
+    s->ui_info_last.size = sizeof(s->ui_info_last);
+    s->ui_info_last.width = 1920; s->ui_info_last.height = 1200; s->ui_info_last.refresh_mhz = 60000;
+    pvg_publish_display_mode(s, 960, 600, MODE_PF, 0);
+    every_pixel(s, "CS-05 ui_info single mode 1920x1200, scanout 960x600", 960, 600, 0, 0, 1920, 1200);
+    destroy_state(s);
+
+    printf("%u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
