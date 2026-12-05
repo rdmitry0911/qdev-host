@@ -23,6 +23,7 @@
 #include "vfio-user.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -122,6 +123,7 @@ typedef struct {
     int unmask_fd_at_detach;            /* vfu_irq_intx_unmask_fd() once the client is gone */
     bool hold;                          /* test control: the loop does not poll the resamplefd, under rlock */
     bool no_unmask_fd;                  /* do not call vfu_setup_irq_intx_unmask_fd() (an asynchronous-quiesce host) */
+    int unmask_cbs;                     /* INTx state callbacks with mask = false, under lock */
 } Dev;
 static Dev *cur;
 static bool next_no_unmask_fd;          /* the next start_dev() host does not offer the resamplefd */
@@ -140,7 +142,17 @@ static void dev_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool ma
     (void)ctx; (void)start; (void)count;
     pthread_mutex_lock(&cur->lock);
     (void)pvg_irq_line_mask(&cur->line, mask, true, NULL);
+    cur->unmask_cbs += !mask;
     pthread_mutex_unlock(&cur->lock);
+}
+static int unmask_cbs(Dev *d)
+{
+    int n;
+
+    pthread_mutex_lock(&d->lock);
+    n = d->unmask_cbs;
+    pthread_mutex_unlock(&d->lock);
+    return n;
 }
 static ssize_t dev_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, bool is_write)
 {
@@ -410,7 +422,8 @@ static void part_b_auto(const char *dir)
         {
             int pfd[2] = { -1, -1 }, blk = eventfd(0, EFD_CLOEXEC);
 
-            if (pipe(pfd) != 0) {
+            /* non-blocking (R3, audit item 2): the pipe must fail the eventfd-type check, not the O_NONBLOCK one */
+            if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0) {
                 pfd[0] = pfd[1] = -1;
             }
             e = UNMASK_FD(rfd2) < 0 ? errno : 0;
@@ -420,13 +433,24 @@ static void part_b_auto(const char *dir)
             e = UNMASK_FD(pfd[0]) < 0 ? errno : 0;
             n += UNMASK_FD(blk) < 0 && errno == EINVAL ? 0 : 1;
             check(n == 0 && e == EINVAL && vfu_irq_intx_unmask_fd(d->ctx, NULL) == -1,
-                  "R7 a pipe or a blocking eventfd is refused (EINVAL): nothing registered");
+                  "R7 a non-blocking pipe or a blocking eventfd is refused (EINVAL): nothing registered");
             check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && UNMASK_FD(pfd[0]) < 0 && errno == EINVAL &&
                       vfu_irq_intx_unmask_fd(d->ctx, &g2) >= 0 && g2 == g1 && eoi_resample(d, rfd),
                   "R8 an invalid fd while one is registered: EINVAL, the registration kept and still served");
             close(pfd[0]);
             close(pfd[1]);
             close(blk);
+        }
+
+        /* R3 (audit item 2): R9-R11 must not depend on R6-R8 (a build that let the pipe replace rfd would pass R11
+         * with rfd unowned).  Establish the old route on rfd on its own and verify that the server serves it. */
+        {
+            int cbs;
+
+            n = (MASK() == 0 && UNMASK_FD(-1) == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0) ? 0 : 1;
+            cbs = unmask_cbs(d);
+            check(n == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && eoi_resample(d, rfd) && unmask_cbs(d) == cbs + 1,
+                  "R24 old route established on its own before the route change: rfd registered, its EOI served (UNMASK)");
         }
 
         /* R2 route-only retirement (audit item 1): QEMU vfio_intx_update -> vfio_intx_disable_kvm = MASK, remove the
@@ -501,7 +525,33 @@ static void part_b_auto(const char *dir)
     dev_raise(d, &intx);
     check(intx && take(ei) == 1, "B22 INTx state started again (line down, unmasked): ASSERT");
     {
-        int rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), cbs, r;
+        uint64_t g0 = 0, g1 = 0;
+        struct pollfd q = { rfd, POLLIN, 0 };
+
+        /* R3 (audit item 1): an accepted MSI/MSI-X trigger moves ownership away from INTx while the resamplefd is
+         * live (the library accepts it; stock QEMU disables INTx first).  The fd ends with the transfer, so a
+         * watch still on the old fd that drains afterwards makes no INTx callback. */
+        (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1250, 4);
+        cbs = unmask_cbs(d);
+        check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g0) >= 0 && eoi_resample(d, rfd) && unmask_cbs(d) == cbs + 1,
+              "R25 resamplefd registered under INTx and served (its EOI = UNMASK callback)");
+        (void)take(ei);
+        hold_resample(d, true);                            /* the old watch has not run yet ... */
+        (void)eventfd_write(rfd, 1);                       /* ... and an EOI is queued on it */
+        check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_MSI_IRQ &&
+                  vfu_irq_intx_unmask_fd(d->ctx, &g1) == -1 && g1 != g0,
+              "R26 MSI trigger accepted while INTx owned the resamplefd: the fd is retired with the transfer");
+        cbs = unmask_cbs(d);
+        r = vfu_irq_intx_unmask_signalled(d->ctx);         /* the old watch fires now */
+        check(r == 0 && unmask_cbs(d) == cbs && poll(&q, 1, 0) == 1 && take(ei) == 0,
+              "R27 the old watch's drain after the transfer: nothing read, no INTx callback (EOI still pending on the client's fd)");
+        hold_resample(d, false);
+        (void)take(rfd);
+        (void)take(em);
+        (void)TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, -1);
+        (void)TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei);
 
         check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, NULL) >= 0, "R22 resamplefd set before the client goes");
         close(ei);

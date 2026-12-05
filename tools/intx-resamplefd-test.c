@@ -85,7 +85,7 @@ int main(void)
     const char *host = getenv("QMAC_TEST_HOST") ? getenv("QMAC_TEST_HOST") : "./qdev-host";
     const char *plugin = getenv("QMAC_TEST_PLUGIN") ? getenv("QMAC_TEST_PLUGIN") : "plugins/test-v2/test-v2.so";
     char host_abs[PATH_MAX], plugin_abs[PATH_MAX], dir[] = "/tmp/qmac-intx.XXXXXX", dev[108], log[108];
-    int rfd[4], status = 0, trig = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int rfd[4], status = 0, trig = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), msi = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     pid_t pid;
 
     if (!realpath(host, host_abs) || !realpath(plugin, plugin_abs) || !mkdtemp(dir)) {
@@ -125,6 +125,10 @@ int main(void)
     errno = 0;
     check(UNMASK_FD(rfd[1]) < 0 && errno == EBUSY && eoi_consumed(rfd[0], 2000),
           "H4 a second resamplefd while one is registered: EBUSY, the first still watched");
+    /* R3 (audit item 2): H5 must not depend on H4's outcome (a build that let rfd[1] replace rfd[0] would pass H5
+     * trivially).  Establish the old route on rfd[0] on its own and verify it positively before the MASK. */
+    check(MASK() == 0 && UNMASK_FD(-1) == 0 && UNMASK_FD(rfd[0]) == 0 && UNMASK() == 0 && eoi_consumed(rfd[0], 2000),
+          "H17 old route established on its own before the route change: rfd[0] registered and watched");
     /* route change (vfio_intx_update: vfio_intx_disable_kvm, then vfio_intx_enable_kvm on the new route) */
     check(MASK() == 0 && !eoi_consumed(rfd[0], 300) && UNMASK() == 0,
           "H5 route change: the MASK retires the old route's fd, no longer watched");
@@ -157,6 +161,10 @@ int main(void)
     connect_dev(dev);
     check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, trig) == 0 && UNMASK_FD(rfd[0]) == 0 && eoi_consumed(rfd[0], 2000),
           "H14 the next client's resamplefd is watched");
+    /* R3 (audit item 1): an accepted MSI trigger moves ownership away from INTx; the host drops the resamplefd */
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, msi) == 0 && !eoi_consumed(rfd[0], 300),
+          "H18 MSI trigger accepted while INTx owned the resamplefd: the host dropped it, no longer watched");
+    drain(rfd[0]);
     errno = 0;
     check(set_irqs(VFIO_PCI_INTX_IRQ_INDEX, VFIO_IRQ_SET_ACTION_MASK, VFIO_IRQ_SET_DATA_EVENTFD, rfd[1]) < 0 && errno == EINVAL,
           "H15 MASK with DATA_EVENTFD refused (EINVAL)");
@@ -188,6 +196,7 @@ int main(void)
         close(rfd[i]);
     }
     close(trig);
+    close(msi);
     printf("intx-resamplefd-test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
