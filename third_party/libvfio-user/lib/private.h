@@ -97,6 +97,8 @@ typedef struct {
     uint32_t    max_ivs;    /* maximum number of ivs supported */
     pthread_mutex_t lock;   /* efds[] changes vs. vfu_irq_trigger() (qdev-host) */
     int         trigger_index; /* (qdev-host) INTx/MSI/MSI-X index that owns efds[], -1: none; under lock */
+    int         intx_unmask_efd; /* (qdev-host, D-VFU-INTX-RESAMPLEFD) INTx resamplefd, -1: none; under lock */
+    uint64_t    intx_unmask_gen; /* (qdev-host) changes when intx_unmask_efd is set, replaced or cleared */
     int         efds[0];    /* must be last */
 } vfu_irqs_t;
 

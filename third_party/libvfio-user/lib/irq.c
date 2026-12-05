@@ -33,6 +33,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 
@@ -90,6 +91,21 @@ handle_device_get_irq_info(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
     return 0;
 }
 
+/*
+ * (qdev-host, D-VFU-INTX-RESAMPLEFD) Install fd (-1: none) as the INTx resamplefd, closing the previous one.
+ * Caller holds irqs->lock.  The generation changes only when the fd changes.
+ */
+static void
+irqs_set_intx_unmask_locked(vfu_ctx_t *vfu_ctx, int fd)
+{
+    if (vfu_ctx->irqs->intx_unmask_efd == -1 && fd == -1) {
+        return;
+    }
+    close_safely(&vfu_ctx->irqs->intx_unmask_efd);
+    vfu_ctx->irqs->intx_unmask_efd = fd;
+    vfu_ctx->irqs->intx_unmask_gen++;
+}
+
 static void
 irqs_disable(vfu_ctx_t *vfu_ctx, uint32_t index, uint32_t start, uint32_t count)
 {
@@ -128,6 +144,9 @@ irqs_disable(vfu_ctx_t *vfu_ctx, uint32_t index, uint32_t start, uint32_t count)
     if (efds == vfu_ctx->irqs->efds && vfu_ctx->irqs->trigger_index == (int)index) {
         vfu_ctx->irqs->trigger_index = -1;      /* (qdev-host) see vfu_irq_trigger_index() */
     }
+    if (index == VFIO_PCI_INTX_IRQ_INDEX) {
+        irqs_set_intx_unmask_locked(vfu_ctx, -1);   /* (qdev-host) as vfio_intx_disable */
+    }
     pthread_mutex_unlock(&vfu_ctx->irqs->lock);
 }
 
@@ -145,6 +164,7 @@ irqs_reset(vfu_ctx_t *vfu_ctx)
         close_safely(&efds[i]);
     }
     vfu_ctx->irqs->trigger_index = -1;
+    irqs_set_intx_unmask_locked(vfu_ctx, -1);       /* (qdev-host) the lost client's resamplefd */
     pthread_mutex_unlock(&vfu_ctx->irqs->lock);
 }
 
@@ -366,15 +386,15 @@ device_set_irqs_validate(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
         goto invalid;
     }
     /*
-     * (qdev-host) MASK/UNMASK with an eventfd (the INTx resample fd a KVM client sends) is not implemented: the
-     * fd would never be read, so the device would not see the guest's later unmasks and level INTx would stall
-     * after its first assertion.  Refuse it: the QEMU client then keeps its userspace INTx path (EOI on BAR
-     * access followed by an UNMASK message with DATA_NONE, which reaches the IRQ state callback).  Debt
-     * D-VFU-INTX-RESAMPLEFD: real resamplefd support (keep and poll the fd, run the state callback on each
-     * signal), so a KVM client keeps its in-kernel INTx fast path.
+     * (qdev-host, D-VFU-INTX-RESAMPLEFD) MASK/UNMASK with an eventfd, as Linux vfio-pci: UNMASK with DATA_EVENTFD is
+     * the INTx resamplefd of a KVM client (vfio_pci_set_intx_unmask; one vector, start 0); MASK with DATA_EVENTFD
+     * and an unmask eventfd for any other index are not supported.  The fd is kept and polled by the caller of
+     * vfu_run_ctx() (vfu_irq_intx_unmask_fd / vfu_irq_intx_unmask_signalled).
      */
-    if ((a_type == VFIO_IRQ_SET_ACTION_MASK || a_type == VFIO_IRQ_SET_ACTION_UNMASK) &&
-        d_type == VFIO_IRQ_SET_DATA_EVENTFD) {
+    if (d_type == VFIO_IRQ_SET_DATA_EVENTFD &&
+        (a_type == VFIO_IRQ_SET_ACTION_MASK ||
+         (a_type == VFIO_IRQ_SET_ACTION_UNMASK &&
+          (irq_set->index != VFIO_PCI_INTX_IRQ_INDEX || irq_set->start != 0 || irq_set->count != 1)))) {
         line = __LINE__;
         goto invalid;
     }
@@ -416,6 +436,20 @@ handle_device_set_irqs(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
     switch (irq_set->flags & VFIO_IRQ_SET_ACTION_TYPE_MASK) {
     case VFIO_IRQ_SET_ACTION_MASK:
     case VFIO_IRQ_SET_ACTION_UNMASK:
+        if ((irq_set->flags & VFIO_IRQ_SET_DATA_TYPE_MASK) == VFIO_IRQ_SET_DATA_EVENTFD) {
+            /*
+             * (qdev-host, D-VFU-INTX-RESAMPLEFD) the INTx resamplefd (validated: UNMASK, INTx, start 0, count 1):
+             * an fd replaces the previous one, none (the client's fd -1) clears it.  As vfio-pci, setting it does
+             * not unmask by itself; the client's following UNMASK does.
+             */
+            int fd = msg->in.nr_fds == 1 ? consume_fd(msg->in.fds, msg->in.nr_fds, 0) : -1;
+
+            pthread_mutex_lock(&vfu_ctx->irqs->lock);
+            irqs_set_intx_unmask_locked(vfu_ctx, fd);
+            pthread_mutex_unlock(&vfu_ctx->irqs->lock);
+            vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd=%d", fd);
+            return 0;
+        }
         irqs_set_state(vfu_ctx, irq_set);
         return 0;
     case VFIO_IRQ_SET_ACTION_TRIGGER:
@@ -478,18 +512,60 @@ vfu_irq_trigger_index(vfu_ctx_t *vfu_ctx)
 EXPORT int
 vfu_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx, uint64_t *gen)
 {
+    int fd = -1;
+
     assert(vfu_ctx != NULL);
     if (gen != NULL) {
         *gen = 0;
     }
-    return -1;
+    if (vfu_ctx->irqs == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&vfu_ctx->irqs->lock);
+    fd = vfu_ctx->irqs->intx_unmask_efd;
+    if (gen != NULL) {
+        *gen = vfu_ctx->irqs->intx_unmask_gen;
+    }
+    pthread_mutex_unlock(&vfu_ctx->irqs->lock);
+    return fd;
 }
 
 EXPORT int
 vfu_irq_intx_unmask_signalled(vfu_ctx_t *vfu_ctx)
 {
+    struct vfio_irq_set unmask = {
+        .argsz = sizeof(unmask),
+        .flags = VFIO_IRQ_SET_ACTION_UNMASK | VFIO_IRQ_SET_DATA_NONE,
+        .index = VFIO_PCI_INTX_IRQ_INDEX, .start = 0, .count = 1,
+    };
+    struct pollfd p = { .fd = -1, .events = POLLIN };
+    eventfd_t val;
+
     assert(vfu_ctx != NULL);
-    return 0;
+    if (vfu_ctx->irqs == NULL) {
+        return 0;
+    }
+    /* only the request thread changes the fd (vfu_run_ctx), and it is the caller: no close can race the read */
+    pthread_mutex_lock(&vfu_ctx->irqs->lock);
+    p.fd = vfu_ctx->irqs->intx_unmask_efd;
+    pthread_mutex_unlock(&vfu_ctx->irqs->lock);
+    if (p.fd < 0 || vfu_ctx->irq_count[VFIO_PCI_INTX_IRQ_INDEX] == 0) {
+        return 0;
+    }
+    /* the fd is the client's eventfd: do not rely on its O_NONBLOCK */
+    if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) {
+        return 0;
+    }
+    if (eventfd_read(p.fd, &val) < 0) {
+        if (errno == EAGAIN) {
+            return 0;
+        }
+        vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd %d read: %m", p.fd);
+        return -1;
+    }
+    /* the guest's EOI: what SET_IRQS(INTx, UNMASK, DATA_NONE) does */
+    irqs_set_state(vfu_ctx, &unmask);
+    return 1;
 }
 
 EXPORT int

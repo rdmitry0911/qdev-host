@@ -319,6 +319,31 @@ static const qdp_host_ops host_ops = {
     .frame_ready = host_frame_ready, .cursor_changed = host_cursor_changed, .log = host_log,
 };
 
+/* D-VFU-INTX-RESAMPLEFD: the KVM client's INTx resamplefd (libvfio-user vfu_irq_intx_unmask_fd).  KVM signals it at
+ * the guest's EOI; each wakeup is the UNMASK the userspace INTx path sends as a message (the plugin's IRQ state
+ * callback with mask = false).  Only requests change the fd, so the watch is re-synced after every vfu_run_ctx(),
+ * before the main loop polls again (a closed fd is never polled). */
+static guint intx_unmask_watch;
+static uint64_t intx_unmask_gen;
+
+static gboolean intx_unmask_cb(gint fd, GIOCondition cond, gpointer data)
+{
+    (void)fd; (void)cond; (void)data;
+    if (vfu_irq_intx_unmask_signalled(vfu) < 0) LOG("INTx resamplefd: %s", strerror(errno));
+    return G_SOURCE_CONTINUE;
+}
+
+static void intx_unmask_sync(void)
+{
+    uint64_t gen;
+    int fd = vfu_irq_intx_unmask_fd(vfu, &gen);
+
+    if (gen == intx_unmask_gen && (fd >= 0) == (intx_unmask_watch != 0)) return;
+    intx_unmask_gen = gen;
+    if (intx_unmask_watch) { g_source_remove(intx_unmask_watch); intx_unmask_watch = 0; }
+    if (fd >= 0) intx_unmask_watch = g_unix_fd_add(fd, G_IO_IN, intx_unmask_cb, NULL);
+}
+
 static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
 {
     if (!attached) {
@@ -330,6 +355,7 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
         LOG("client attached");
     } else {
         int r = vfu_run_ctx(vfu), e = errno;
+        intx_unmask_sync();               /* D-VFU-INTX-RESAMPLEFD: set, replaced, cleared or closed by this request */
         if (plugin_exit) {                /* lost client, and the plugin cannot serve another one */
             LOG("client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting");
             host_exit(0);
