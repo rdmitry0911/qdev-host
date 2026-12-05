@@ -163,6 +163,29 @@ Pinned by:
   goes on fetching.
 - This is outside the scaled flip path ruled on here and is recorded as debt.
 
+## QMAC audit fix for R3 mode-change custody
+
+The R3 residual also applies to the new scaled path. An in-generation shrink can keep the producer's memfd and three
+slots. If the replacement atomic commit and copied mode set for slot B are refused, the old scaled slot A still scans.
+Fetching C would remove A from the last two distinct fetches and free A for a producer write. A mode notification with
+the same KMS geometry can also start an asynchronous flip when the scanout fd changes.
+
+- Arm the existing host wait for every scanout notification received while an import is scanning. Keep the wait through
+  vblank, acknowledged replacement, or acknowledged CRTC off. Both idle and immediate ready paths check for a pending
+  flip, a latched slot, or a parked transition.
+- After a refused replacement and copied mode set, try CRTC off. If off also fails, keep the old import and the host wait,
+  even when the new frame has no import. The existing 1 s retry uses the retained new frame's pixels. During a refused
+  explicit guest off, the same retry calls only the off path. A successful off releases imports before fetching resumes.
+- The descriptor-fd test exercises mode dispatch and vblank without changing the producer's slot identities. The legacy
+  flip suite separately checks that a new backing is presented and the old backing stays live until replacement.
+
+The host failure was reproduced on R3 `b92ef0a5e42e` with test-only `873f298e4ad3` and passed at `13dd1361c2f1`.
+The receipt records SH-05 through SH-08 and the unaffected legacy and scale controls.
+
+After an acknowledged fallback CRTC off, copied mode recovery still depends on another frame. Retrying copied mode
+while the guest is idle remains open. The next deployment gate is a main-built arm64 package and the bounded VM 102
+run with retain-two and `DISP-D1 dest=0`, including primary and cursor geometry and the expected log controls.
+
 ## Not changed: the guest's "Default" mode
 
 The guest showed "1440 x 1080 (Default)". The plugin does not mark it.

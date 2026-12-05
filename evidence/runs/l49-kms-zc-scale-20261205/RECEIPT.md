@@ -91,3 +91,42 @@ Build plus native test took 1.553 s for RED and 1.578 s for GREEN. The runners, 
 
 This verifies the cursor change against the native DRM software model. Producer custody after a refused replacement,
 the arm64 package and VM 102 deployment verification remain open.
+
+## QMAC audit fix for R3 mode-change custody
+
+Base candidate `b92ef0a5e42eb613bb721248301c20e96364bb7e`, tree `02af095b17fb4765c8a801f36871e0d544725910`,
+on qdev-host main `6bd89490ff7cee35b6fd35184b905c8374fc7764`. Worktree branch
+`audit-fix/l49-mode-fetch-custody-20261205`.
+
+| Source | Tree | Native result |
+|---|---|---|
+| RED `873f298e4ad3656905ed5027d12b1a8a87ad7ca1`, test-only on R3 | `32fa512069ae466c63c98556b4d30f90fe325bb8` | Host 20 checks, **8 failed**, exit 1. SH-05 and SH-08 each report one fetch and one write violation with slot 0 on screen. SH-06 and SH-07 each fail the off and recovery checks. |
+| GREEN `13dd1361c2f198d822cc201c177f483420ee3f59` | `d5b25cb35c6dec5dfd0f098367c3448ec781eb43` | Host 20/0, scale 79/0, legacy zero-copy flip 16/0. ASan+UBSan host 20/0 with no report. The x86_64 qdev-host build succeeds. |
+
+| Case | Qualification |
+|---|---|
+| SH-05 | Shrink from 64x48 to 56x48 within the same memfd. After refusal of the replacement, copy, and off, slot 0 stays scanned and in the retain-two pair across two watchdog retries. Copy acknowledgement releases imports before the queued fetch. |
+| SH-06 | The smaller mode's copy is refused and the CRTC off is acknowledged. The old import is released before deferred fetch. The next frame recovers in copied mode. |
+| SH-07 | An explicit guest off is refused. The watchdog retries off while the old slot remains protected. An acknowledged off releases the import, and only an explicit on restarts scanout. |
+| SH-08 | A second fd for the same memfd takes the host's mode classification while the sink uses an asynchronous flip. Slot 0 stays protected until vblank, which then releases the queued fetch. |
+
+SH-04 still tests an idle callback racing a later flip. When off holds the gate until its deferred acknowledgement
+callback, the harness first delivers that callback and leaves the subsequent on callback queued for the race. The
+legacy Z-10 through Z-12 checks separately cover a distinct backing identity.
+
+The RED and GREEN host test blob is `cd35f1152d0dbe03cb016d104705ce32acb43fed`. Both runs use Linux x86_64,
+Debian cc 14.2.0-19, glib 2.84.4 and libdrm 2.4.124. The host runner uses the local native VFU build from vendored
+tree `04dfee741a94d869ad91cfba8c9051731ad8a084` and the generated Display1 files from the same XML input.
+Build and test commands use deadlines. The host uses `tools/run-kms-zc-scale-host-test.sh`, the scale uses
+`make kms-zc-scale-test`, and the legacy test uses `tools/run-kms-zc-flip-test.sh`. The sanitized host adds
+`-fsanitize=address,undefined -fno-omit-frame-pointer`.
+
+Raw logs and binary digests are retained at `/srv/project/_audit_l49_mode_fetch_custody_evidence_20261205`.
+The RED and GREEN host runner SHA-256 values are
+`c823e137976da835654c8d277613de7dbed3f7cc1b5bb803d8cefc4e47a43d58` and
+`a29378cb9c666e6d27e6f328754f62cdbd26595a1c9aa5c080e3110e5f822b82`.
+The host test execution took under 0.01 s at the runner's timing resolution, and 0.03 s with sanitizers.
+
+The tests use the production host dispatch and KMS sink with producer and kernel doubles. The physical output,
+guest logs, and main-built arm64 package remain deployment gates. Idle recovery after an acknowledged fallback off
+remains open.
