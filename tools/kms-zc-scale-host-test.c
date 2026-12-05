@@ -55,6 +55,7 @@ static void check(bool ok, const char *what, ...)
 #define GH 48
 static int pfd = -1;
 static int front, held = -1, prev = -1;        /* the slot of the next fetch; the last two fetched */
+static uint32_t p_width;
 static int fetches, fetch_violations, write_violations;
 static uint64_t pseq;
 /* the producer slot on screen; -1 dark; -2 a dumb buffer of the sink (the copy path) */
@@ -68,8 +69,8 @@ static bool p_get_scanout(void *c, qdp_scanout *out)
     prev = held; held = front;
     int s = on_screen();
     if (s >= 0 && s != held && s != prev) fetch_violations++;   /* the slot on screen left the producer's pair */
-    *out = (qdp_scanout){ .enabled = true, .fd = pfd, .offset = (uint32_t)front * PSLOT, .width = GW, .height = GH,
-                          .stride = GW * 4, .pixman_format = 0x20020888u };
+    *out = (qdp_scanout){ .enabled = true, .fd = pfd, .offset = (uint32_t)front * PSLOT, .width = p_width, .height = GH,
+                          .stride = p_width * 4, .pixman_format = 0x20020888u };
     return true;
 }
 static bool p_get_cursor(void *c, qdp_cursor *out) { (void)c; (void)out; return false; }
@@ -85,11 +86,12 @@ static int produce(void)
     for (int i = 0; i < 3 && s < 0; i++) if (i != held && i != prev) s = i;
     if (s == on_screen()) write_violations++;
     uint8_t px[GW * 4];
+    size_t row_bytes = p_width * 4;
     memset(px, (int)(0x10 + ++pseq), sizeof(px));
     for (int y = 0; y < GH; y++)
-        if (pwrite(pfd, px, sizeof(px), (off_t)s * PSLOT + (off_t)y * GW * 4) != (ssize_t)sizeof(px)) { perror("pwrite"); exit(2); }
+        if (pwrite(pfd, px, row_bytes, (off_t)s * PSLOT + (off_t)y * row_bytes) != (ssize_t)row_bytes) { perror("pwrite"); exit(2); }
     front = s;
-    qdp_frame_info f = { .seq = pseq, .x = 0, .y = 0, .w = GW, .h = GH };
+    qdp_frame_info f = { .seq = pseq, .x = 0, .y = 0, .w = p_width, .h = GH };
     host_frame_ready(NULL, &f);
     wake_cb(wake_fd, G_IO_IN, NULL);               /* the main loop's wake */
     return s;
@@ -101,6 +103,7 @@ static void fixture_init(void)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat)); memset(&v2, 0, sizeof(v2));
     front = 0; held = prev = -1; fetches = fetch_violations = write_violations = 0; pseq = 0;
+    p_width = GW;
     pfd = memfd_create("kms-zc-scale-host-producer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (pfd < 0 || ftruncate(pfd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -197,12 +200,60 @@ static void sh_stale_ready(void)
     fixture_finish();
 }
 
+static void sh_mode_exit(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    check(on_screen() == 0 && kzs_scaled_at(5, 0, 85, 64) && fetches == 1,
+          "SH-05 the old geometry is still a scaled scanout when the mode changes");
+    /* A smaller frame fits the same producer allocation so the old slot can be reused. */
+    p_width = 48;
+    kzs_refuse(0, EINVAL, EINVAL, EINVAL);
+    produce();
+    kzs_fire_idle();
+    produce();
+    produce();
+    check(on_screen() == 0 && fetches == 2 && disp.zc_wait && kzs_parked() &&
+          fetch_violations == 0 && write_violations == 0,
+          "SH-05 refused new geometry: slot 0 stays protected (fetches %d, violations %d/%d)",
+          fetches, fetch_violations, write_violations);
+    kzs_refuse(0, EINVAL, 0, EINVAL);
+    fire_timers(1);
+    kzs_events();
+    check(on_screen() == -2 && fetches == 3 && !disp.zc_wait && !kzs_parked() && kzs_imports_live() == 0 &&
+          fetch_violations == 0 && write_violations == 0 && disp.seq == pseq,
+          "SH-05 acknowledged copy of new geometry releases the import then fetches the queued frame (fetches %d)",
+          fetches);
+    fixture_finish();
+}
+
+static void sh_mode_off_refused(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    kzs_refuse(0, 0, 0, EINVAL);
+    p_off_once = true;
+    produce();
+    kzs_fire_idle();
+    check(on_screen() == 0 && fetches == 2 && held == 0 && !disp.zc_wait && !kzs_parked(),
+          "SH-06 a disabled result advanced no producer buffer, so after a refused OFF the ON fetch remains admissible");
+    produce();
+    kzs_events();
+    check(on_screen() == front && fetches == 3 && !disp.zc_wait && !kzs_parked() &&
+          fetch_violations == 0 && write_violations == 0 && disp.seq == pseq,
+          "SH-06 a new ON restores scaled scanout after a refused OFF without exposing the old slot (fetches %d)", fetches);
+    kzs_refuse(0, 0, 0, 0);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     sh_exits(true);
     sh_exits(false);
     sh_stale_ready();
+    sh_mode_exit();
+    sh_mode_off_refused();
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
