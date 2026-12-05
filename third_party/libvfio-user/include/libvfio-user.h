@@ -726,16 +726,19 @@ vfu_irq_trigger_index(vfu_ctx_t *vfu_ctx);
  *     vfio_intx_enable_kvm masks before it registers a new fd.  So the old route's fd ends before userspace
  *     delivery resumes, and a queued EOI on it never UNMASKs after the handoff or across the MASK;
  *   - removing the INTx trigger (TRIGGER with DATA_NONE count 0 = vfio_intx_disable, or TRIGGER with DATA_EVENTFD
- *     and no fd, which in libvfio-user also clears the trigger index) and losing the client close it;
+ *     and no fd, which in libvfio-user also clears the trigger index), an accepted MSI or MSI-X trigger eventfd
+ *     (the trigger index moves away from INTx; retired under the same lock) and losing the client close it;
  *   - a device reset keeps it (vfio-pci; QEMU disables INTx before a reset, vfio_pci_pre_reset).
  *
  * vfu_irq_intx_unmask_fd() returns the fd to poll for readability, or -1; *gen (optional) changes whenever it is
  * registered or retired (an fd number can be reused).  Re-read it after every vfu_run_ctx().
  *
  * vfu_irq_intx_unmask_signalled(): call when that fd is readable.  One non-blocking read of the eventfd count
- * (bounded: the fd is checked O_NONBLOCK first); if it was signalled, the INTx IRQ state callback runs with
- * mask = false, exactly as SET_IRQS(INTx, UNMASK, DATA_NONE) does (several EOIs since the last call are one
- * UNMASK).  Returns 1 when the callback ran, 0 when nothing was pending or no fd is registered, -1 with errno.
+ * (bounded: the fd is checked O_NONBLOCK first); if it was signalled, the signal is consumed and applied as
+ * SET_IRQS(INTx, UNMASK, DATA_NONE): the INTx IRQ state callback, when one is registered, runs with mask = false
+ * (several EOIs since the last call are one UNMASK).  Returns 1 when a signal was consumed (callback optional: a
+ * context without an INTx state callback consumes it with no callback, as that message does), 0 when nothing
+ * was pending or no fd is registered, -1 with errno.
  *
  * All three run on the request thread (the one that runs vfu_run_ctx()), never inside a callback.
  */

@@ -285,6 +285,14 @@ irqs_set_data_eventfd(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set,
         if (irq_set->index == VFIO_PCI_INTX_IRQ_INDEX || irq_set->index == VFIO_PCI_MSI_IRQ_INDEX ||
             irq_set->index == VFIO_PCI_MSIX_IRQ_INDEX) {
             vfu_ctx->irqs->trigger_index = (int)irq_set->index;    /* (qdev-host) */
+            if (irq_set->index != VFIO_PCI_INTX_IRQ_INDEX) {
+                /*
+                 * (qdev-host, D-VFU-INTX-RESAMPLEFD) INTx no longer owns the trigger: the resamplefd ends with
+                 * this owner transfer, under the same lock, so no later drain UNMASKs INTx (registration needs
+                 * INTx as the trigger index; vfio-pci refuses an MSI/MSI-X trigger while INTx is enabled).
+                 */
+                irqs_set_intx_unmask_locked(vfu_ctx, -1);
+            }
         }
         pthread_mutex_unlock(&vfu_ctx->irqs->lock);
         switch (irq_set->index) {
