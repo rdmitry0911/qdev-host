@@ -57,6 +57,8 @@ struct kms {
     struct zc_slot { bool used; dev_t dev; ino_t ino; uint32_t offset, w, h, stride; int dmabuf; uint32_t handle, fb; } zc[4];
     int zc_scan, zc_pend, zc_want;                 /* zc[] index + 1; 0: none (a zeroed sink holds no slot) */
     guint zc_retry, zc_ready_idle;                 /* refused-flip retry timer; deferred fetch_ready */
+    guint zc_park;                                 /* KMS-ZC-SCALE: both display exits refused, retried (zc_scaled_exit) */
+    bool resume_copy;                              /* the CRTC was turned off by zc_scaled_exit: kms_update sets it again */
     unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
     void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
@@ -127,6 +129,7 @@ static void zc_slot_free(kms_t *k, int i)
 static void zc_release(kms_t *k)
 {
     if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
+    if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
     if (k->zc_pend) flip_abandon(k);              /* the commit that replaced it completed it; its event is swallowed */
     for (int i = 0; i < ZC_N; i++) zc_slot_free(k, i);
     k->zc_scan = k->zc_pend = k->zc_want = 0;
@@ -319,7 +322,9 @@ static gboolean zc_ready_cb(gpointer data)
 {
     kms_t *k = data;
     k->zc_ready_idle = 0;
-    if (k->fetch_ready) k->fetch_ready(k->fetch_ready_ctx);
+    /* the live state, not the one when it was queued (QMAC R2 item 1): a flip requested since then is in flight, or a
+     * wanted slot is latched - the host's wait for it is released by its own completion, not by this older one */
+    if (k->fetch_ready && !k->zc_pend && !k->zc_want) k->fetch_ready(k->fetch_ready_ctx);
     return G_SOURCE_REMOVE;
 }
 /* the last requested slot is on screen (or zero-copy ended): the host may fetch again.  From the DRM event handler the
@@ -335,23 +340,57 @@ static gboolean zc_retry_cb(gpointer data);
 static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                         int memfd, uint32_t offset);
 #define ZC_SCALED_RETRIES 64                       /* refused flips of a scaled scanout before the copy path (~1 s) */
+#define ZC_PARK_RETRY_MS 1000                      /* both display exits refused: how often they are tried again */
 
-/* KMS-ZC-SCALE (QMAC R1 item 2): a scaled scanout whose slot flips stay refused, and whose scaled re-commit is refused
- * too, ends here - not in a retry timer that keeps the host's fetch gate shut.  The wanted frame (the last scanout's
- * pixels, held by the plugin while the gate is shut) goes the copy path, guest centered 1:1; that mode set replaces the
- * scanned import first and the imports go only after its acknowledgement (scanout_set).  If the copied mode set is
- * refused as well, the old import stays on screen and nothing of ours is in flight: the gate opens, and the next frame
- * or mode tries again.  One line per geometry. */
-static void zc_scaled_to_copy(kms_t *k, const char *why, int err)
+static void zc_unpark(kms_t *k) { if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; } }
+static gboolean zc_park_cb(gpointer data);
+
+/* KMS-ZC-SCALE (QMAC R1 item 2, R2 item 1): a scaled scanout whose slot flips stay refused, and whose scaled re-commit is
+ * refused too, ends here - not in the 16 ms flip retry.  The host's fetch gate opens only once nothing of ours that the
+ * producer may write is on screen; until then the scanned slot and the wanted one are the two last fetched slots, which
+ * the producer keeps unwritten (QDP_F_SCANOUT_RETAIN2), so the wanted slot stays latched (zc_want: the gate stays shut).
+ * The display exits, in order:
+ *   1. the copied mode set: the wanted frame (the last scanout's pixels) centered 1:1 replaces the scanned import; the
+ *      imports go only after SETCRTC acknowledged it (scanout_set);
+ *   2. the CRTC off (SETCRTC 0): acknowledged, the imports go and the screen is dark; the next frame from the host
+ *      (kms_update) sets the copied mode again (resume_copy).
+ * Both refused (parked, the terminal state): the import stays scanned and imported, the wanted slot stays latched, so
+ * the gate stays shut and the producer keeps both slots; the exits are tried again every ZC_PARK_RETRY_MS until one is
+ * acknowledged.  One line for the transition (per geometry), one when parked. */
+static void zc_scaled_exit(kms_t *k, const char *why, int err)
 {
     if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
-    if (!(k->scale_refused.w == k->sw && k->scale_refused.h == k->sh && k->scale_refused.mw == k->mode.hdisplay &&
-          k->scale_refused.mh == k->mode.vdisplay))
-        LOG("zero-copy: the scaled scanout %ux%u -> %ux%u on %s cannot be presented (%s: %s): copy path, guest centered 1:1",
-            k->sw, k->sh, k->geo.dw, k->geo.dh, k->conn_name, why, strerror(err));
-    k->scale_refused.w = k->sw; k->scale_refused.h = k->sh; k->scale_refused.mw = k->mode.hdisplay; k->scale_refused.mh = k->mode.vdisplay;
-    scanout_set(k, k->spix, k->sw, k->sh, k->sstride, true, -1, 0);
-    if (k->zero_copy) { k->zc_want = 0; k->zc_refusals = 0; }
+    zc_unpark(k);
+    if (why) {
+        if (!(k->scale_refused.w == k->sw && k->scale_refused.h == k->sh && k->scale_refused.mw == k->mode.hdisplay &&
+              k->scale_refused.mh == k->mode.vdisplay))
+            LOG("zero-copy: the scaled scanout %ux%u -> %ux%u on %s cannot be presented (%s: %s): copy path, guest centered 1:1",
+                k->sw, k->sh, k->geo.dw, k->geo.dh, k->conn_name, why, strerror(err));
+        k->scale_refused.w = k->sw; k->scale_refused.h = k->sh; k->scale_refused.mw = k->mode.hdisplay; k->scale_refused.mh = k->mode.vdisplay;
+    }
+    scanout_set(k, k->spix, k->sw, k->sh, k->sstride, true, -1, 0);         /* exit 1 */
+    if (!k->zero_copy) return;                                              /* acknowledged; imports released */
+    int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);       /* exit 2 */
+    if (r == 0) {
+        zc_release(k);                             /* nothing of ours on screen: zc_want 0, the gate may open */
+        k->mode_set = false;
+        k->crtc_epoch++; k->scan_epoch++;
+        k->resume_copy = true;
+        LOG("zero-copy: the copied mode set was refused: CRTC off, screen blanked; the next frame sets the copied mode again");
+        return;
+    }
+    if (why) LOG("zero-copy: the copied mode set and CRTC off both refused (%s): the device memfd stays on screen, no new "
+                 "frame is fetched; retried every %d ms", strerror(drm_err(r)), ZC_PARK_RETRY_MS);
+    k->zc_refusals = 0;
+    k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
+}
+static gboolean zc_park_cb(gpointer data)
+{
+    kms_t *k = data;
+    k->zc_park = 0;
+    if (k->zero_copy && k->zc_want && !k->zc_pend) zc_scaled_exit(k, NULL, 0);
+    zc_ready(k, true);
+    return G_SOURCE_REMOVE;
 }
 
 /* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
@@ -374,9 +413,9 @@ static void zc_try_flip(kms_t *k)
         fit_t f = { k->geo.dx, k->geo.dy, k->geo.dw, k->geo.dh };
         const char *why = "page flip"; int err = e;
         if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
-        if (k->geo.scaled) { zc_scaled_to_copy(k, why, err); return; }
+        if (k->geo.scaled) { zc_scaled_exit(k, why, err); return; }
     } else if (k->geo.scaled && k->zc_refusals >= ZC_SCALED_RETRIES) {
-        zc_scaled_to_copy(k, "page flip", e);    /* a transient refusal is retried, but not without end */
+        zc_scaled_exit(k, "page flip", e);       /* a transient refusal is retried, but not without end */
         return;
     }
     if (!k->zc_retry) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
@@ -654,6 +693,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
                         int memfd, uint32_t offset)
 {
     k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride;
+    k->resume_copy = false;                        /* an explicit scanout supersedes it */
     if (!enabled) { scanout_off(k); return; }
     bool was_on = k->enabled && !k->off_failed;
     k->enabled = true;
@@ -1095,6 +1135,12 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
 {
+    if (k->resume_copy && !k->mode_set && k->enabled && !k->zero_copy) {
+        /* KMS-ZC-SCALE: zc_scaled_exit turned the CRTC off; this frame sets the copied mode (tried again per frame) */
+        scanout_set(k, pix, k->sw, k->sh, stride, true, -1, 0);
+        k->resume_copy = !k->mode_set;
+        return;
+    }
     if (!k->mode_set || !k->enabled || k->zero_copy) return;   /* zero-copy: the panel reads the memfd itself */
     k->spix = pix; k->sstride = stride;
     rect_add(&k->buf[0].dirty, x, y, w, h);
@@ -1139,6 +1185,7 @@ void kms_close(kms_t *k)
     if (!k) return;
     if (k->ev_watch) g_source_remove(k->ev_watch);
     if (k->zc_ready_idle) g_source_remove(k->zc_ready_idle);
+    if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
     /* the plane first, so the restored console never shows the guest's glyph */
     int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
     int rr = 0;
