@@ -73,6 +73,7 @@
 #include "qmu/pvg_regs.h"
 #include "pvg_backing.h"
 #include "pvg-display-size.h"
+#include "pvg-protocol.h"
 #include "pci_caps/msi.h"
 
 static char *pvg_handle_path(void *h, const char *sym);
@@ -3272,7 +3273,10 @@ static int pvg_create_session(PvgState *s)
         .struct_size = sizeof(qmu_extended_config),
         .ram_base = 0,
         .ram_size = 0,
-        .max_protocol_version = 10,  /* PVG-V10-UPLIFT: binary version 10 ceiling (mapper_io_surfaces era) */
+        /* PVG-V10-UPLIFT: binary version 10 ceiling (mapper_io_surfaces era); the arm64e stock driver (0xeeee,
+         * 16 KiB pages) 31 (apple-virgl L50, ARM64-PVG-CEILING-01; pvg-protocol.h). */
+        .max_protocol_version = pvg_max_protocol_version(s->pci_device_id, UNIQ_VGPU_ML_DEVICE_ID,
+                                                         s->guest_page_shift),
         .iosfc_caps = 0x03,
         .display_port_count = 1,
         .vram_size = s->vram_size,

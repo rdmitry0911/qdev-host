@@ -38,7 +38,7 @@ QMETAL_RPATH ?= $(QMETAL_LIBDIR)
 UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c \
                  pvg-display-size.c)
 UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plugins/uniq-vgpu/pvg-intx.h \
-                 plugins/uniq-vgpu/pvg-display-size.h \
+                 plugins/uniq-vgpu/pvg-display-size.h plugins/uniq-vgpu/pvg-protocol.h \
                  plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h \
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
@@ -251,6 +251,14 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
 
+# Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
+# pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
+plugins/uniq-vgpu/pvg_protocol_test: plugins/uniq-vgpu/pvg_protocol_test.c plugins/uniq-vgpu/pvg-protocol.h
+	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu -o $@ plugins/uniq-vgpu/pvg_protocol_test.c
+
+uniq-vgpu-protocol-test: plugins/uniq-vgpu/pvg_protocol_test
+	plugins/uniq-vgpu/pvg_protocol_test
+
 # apple-videotoolbox: the multi-source codec device + libva backend. Explicit
 # rule (overrides the generic plugins/%.so single-source rule).
 $(VT_DIR)/apple-videotoolbox.so: $(VT_SRC) $(VT_HDR) qdp.h $(VFU_DEP)
@@ -271,7 +279,7 @@ install: all
 	install -D -m 644 plugins/tb-vga/edid-1280x800.bin $(DESTDIR)$(PREFIX)/share/qdev-host/edid-1280x800.bin
 
 clean:
-	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
+	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so
 	rm -rf $(VT_DIR)/build
 
@@ -280,4 +288,4 @@ distclean: clean
 
 PREFIX ?= /usr/local
 comma := ,
-.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test ui-info-reply-test qemu-audio-p2p-test
+.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test uniq-vgpu-protocol-test ui-info-reply-test qemu-audio-p2p-test
