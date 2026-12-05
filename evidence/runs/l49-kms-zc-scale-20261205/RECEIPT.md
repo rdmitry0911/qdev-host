@@ -90,4 +90,24 @@ Build plus native test took 1.553 s for RED and 1.578 s for GREEN. The runners, 
 `/srv/project/_audit_l49_edge_hotspot_evidence_20261205T1419Z`.
 
 This verifies the cursor change against the native DRM software model. Producer custody after a refused replacement,
-the arm64 package and VM 102 deployment verification remain open.
+the arm64 package and VM 102 deployment verification remain open at the donor revision.
+
+## Final candidate audit on 2026-12-05
+
+Base for the audit repairs: filed R3 `605d3d4e84edfc888e362ce46a98e70865e75ca7`. Measured GREEN code and tests: `b339b22e0676323c2f169f8518f53c7ae5997035` (tree `dfa09516d42ba8ea5abeace25056f36c4eb22e68`). The subsequent documentation commit changes no build or test input.
+
+| Row | RED | GREEN |
+|---|---|---|
+| SC-30 (test `fb200cd`, code `e835b48`) | Native suite at `4dcaa81`, 81/82. The retained glyph points at (105,207) when the 1:1 pointer is (103,204). The test source is unchanged in the final GREEN. | 82/82. The retained tip stays at (103,204), and the next move restores the 1:1 glyph. |
+| SH-05 and SH-06 (tests `59981cf`, code `e26f636`) | Native production-dispatch suite at `59981cf`, 14/16. SH-05 observed one retirement of a scanned slot and one producer write to it. SH-06 passed on both trees. | 16/16. SH-05 waits at two fetches with no custody violations, acknowledges the copy, then fetches the queued frame. |
+| Make activation (fix `b339b22`) | Clean generated-output state at `59981cf`, make exit 2 before assertions because the generated header is missing. | Same clean-output precondition. Make regenerates both bindings and the 16 checks pass. |
+| Updated native cursor, dump and preferred-mode controls | Inherited filed baselines. | 103/103, 7/7 and 11/11. Cursor count includes the filed R3 mode-transition addendum. |
+| AddressSanitizer and UndefinedBehaviorSanitizer | No new RED requirement. | Focused scale 82/82 and host 16/16. Neither sanitizer reported a failure. |
+| Legacy host-fetch contract boundary double | Existing script lacked logger objects. | 15/15 by linking with the already built `qdp-host-async.o` and `qdp-log-format.o` components (runner object names `async.o` and `fmt.o`). The script is unchanged. |
+| x86_64 qdev-host build and arm64 object compiles | Inherited R3 build scope. | Normal `make qdev-host` linked. Clang compiled both `kms-sink.c` and `qdev-host.c` for AArch64 against the preserved trixie sysroot. |
+
+Build host CT119, Debian GCC 14.2.0, libdrm 2.4.124, GLib 2.84.4, and Clang 19.1.7 for cross-compile. Vendored libvfio-user tree `04dfee741a94d869ad91cfba8c9051731ad8a084`. Scale RED took 1.83 s. Host functional RED took 3.75 s. Combined native scale, cursor, dump and preferred GREEN took 3.88 s. Clean host GREEN took 3.22 s. Normal qdev-host link took 3.51 s. The independent gates ran in parallel where their files were independent.
+
+The E-01 receipt stays at `66521ae`. It uses copied scanout or exact 48×32 zero-copy. The new parked mode-change state is confined to an already scaled scanout, and 1:1 cursor buffers have equal original and rendered hotspots throughout that fixture. The original retain-two companion receipt also uses exact cases. These are native tests with boundary doubles. The package link, real msm atomic and cursor ioctls, physical geometry and VM 102 rollback remain in the deployment scope.
+
+Unedited audit logs are in `/srv/project/_commit_auditor_20261205_TA5yVF/kms_zc/`. The paired log SHA-256 values are recorded in the corresponding auditor report.

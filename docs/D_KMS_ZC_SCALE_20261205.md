@@ -192,3 +192,23 @@ The guest showed "1440 x 1080 (Default)". The plugin does not mark it.
   pixels and PPI.
 - The remedy already exists on main as the uniq-vgpu `display-ppi=` argument (with `xres=2880,yres=1800` for the
   panel's own geometry). It is a launch-configuration item for the coordinator, not part of this unit.
+
+## R3 audit repairs
+
+- **Refused replacement of an already scaled mode.** A smaller guest mode can use the same producer memfd and
+  the same three slots as the old mode. SH-05 reaches production mode dispatch, refuses the new atomic and copied
+  commits, and sees the next fetch retire the slot that the old scaled CRTC still scans. The import lives in DRM,
+  while producer custody follows the retain-two pair. The sink now tries the existing CRTC-off exit after a refused
+  copy setup. An acknowledged disable retires the import. When disable also refuses, the live parked state keeps the
+  host fetch gate shut and retries the copy or disable against the same fetched frame. The gate opens only after
+  replacement or disable. SH-05 checks the DRM slot, writable set and deferred fetch recovery. A disabled producer
+  result carries no slot, so a failed explicit OFF still permits a subsequent ON as before (SH-06).
+- **Retained cursor glyph.** If the alternate cursor buffer cannot be created when scaling ends, the last glyph keeps
+  its scaled hotspot. Map the guest pointer through the current presentation geometry and subtract the hotspot of
+  the glyph that is still bound. This applies to 1:1 placement too. SC-30 checks the old glyph's pointer during the
+  allocation refusal and the 1:1 glyph at the same pointer after the next cursor event.
+- **Clean host test.** The scaled host test target declares the generated Display1 header. Its existing generator supplies both host test inputs from the committed XML.
+
+The original exact-only mode-change refusal remains debt. The disabled-result control covers a producer result
+without a new buffer. An enabled buffer whose userspace mapping and subsequent CRTC disable both refuse remains a
+separate failure combination. The arm64 package and the real-panel acceptance run remain deployment gates.
