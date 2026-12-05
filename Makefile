@@ -136,7 +136,7 @@ kms-preferred-fallback-test: tools/kms-preferred-fallback-test
 kms-zc-scale-test: tools/kms-zc-scale-test
 	tools/kms-zc-scale-test
 # the production qdev-host.c display dispatch in front of kms-sink.c and the model above, a retain-two producer double
-kms-zc-scale-host-test: $(VFU_DEP)
+kms-zc-scale-host-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-kms-zc-scale-host-test.sh
 kms-dump-test: tools/kms-cursor-test
 	tools/kms-cursor-test --dump
