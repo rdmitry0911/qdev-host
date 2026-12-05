@@ -92,10 +92,14 @@ static void test_configured(uint32_t ppi, double want_w, double want_h, unsigned
     int r;
 
     memset(&st, 0, sizeof(st));
+    memset(modes, 0x5a, sizeof(modes));
     r = pvg_display_configured_install(1920, 1080, ppi, modes, &count, &st);
-    check(r == 1 && count == 3 && modes[0].width == 1920 && modes[0].height == 1080 &&
-          modes[1].width == 1440 && modes[2].height == 1024,
-          "display-ppi=%u: the configured list is installed (%d, %u modes)", ppi, r, count);
+    /* D-ARM64-DISPLAY-SINGLE-TIMING: VZ's one mode, the configured pixels at 60 Hz (VM service 25C56
+     * arm64e 0x100162cbc-0x100162d2c: one PGDisplayMode initWithSizeInPixels:(w | h << 16)
+     * refreshRateInHz:60.0, arrayWithObjects:count:1, setModeList:) */
+    check(r == 1 && count == 1 && modes[0].width == 1920 && modes[0].height == 1080 &&
+          modes[0].refresh_hz == 60.0 && modes[0].flags == 0,
+          "display-ppi=%u: VZ's single timing 1920x1080 @ 60 Hz is installed (%d, %u modes)", ppi, r, count);
     check(fabs(st.size_mm_width - want_w) < 1e-4 && fabs(st.size_mm_height - want_h) < 1e-4,
           "display-ppi=%u: 1920x1080 is %.5f x %.5f mm, unrounded (want %.5f x %.5f)", ppi,
           (double)st.size_mm_width, (double)st.size_mm_height, want_w, want_h);
@@ -111,6 +115,43 @@ static void test_configured(uint32_t ppi, double want_w, double want_h, unsigned
     check(r == 1 && nearest_aspect(modes, count, (double)guest_cm(st.size_mm_width) / guest_cm(st.size_mm_height)) == 0,
           "display-ppi=%u: the guest's %u x %u cm is nearest mode 0 (1920x1080), not 1440x1080", ppi,
           guest_cm(st.size_mm_width), guest_cm(st.size_mm_height));
+}
+
+/* D-ARM64-DISPLAY-SINGLE-TIMING (owner report VM 102 2026-12-05): with the three-timing list the guest boots in
+ * the 1440x1080 timing (DPTimingModeId 1001) and, after a switch to the 2880x1800 timing (1000), WindowServer
+ * keeps placing the cursor only inside the boot timing's 1440x1080 px. VZ gives one timing, so every guest
+ * resolution is a scaled mode of it. The Session's list at realize and the installed one are that single mode
+ * whenever display-ppi is given; without it the apple-gfx.m list stays (x86 reference stack). */
+static void test_single_timing(void)
+{
+    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_settings st;
+    uint32_t count = 0, n;
+    int r;
+
+    memset(modes, 0x5a, sizeof(modes));
+    memset(&st, 0, sizeof(st));
+    r = pvg_display_configured_install(2880, 1800, 212, modes, &count, &st);
+    /* not in the receipt: the receipt's float32 sequence gives 345.87170 x 216.16982 mm */
+    check(r == 1 && count == 1 && modes[0].width == 2880 && modes[0].height == 1800 &&
+          modes[0].refresh_hz == 60.0 && modes[0].flags == 0 && fabs(st.size_mm_width - 345.87170) < 1e-4 &&
+          fabs(st.size_mm_height - 216.16982) < 1e-4,
+          "VM 102 tuple xres=2880,yres=1800,display-ppi=212: one timing 2880x1800 @ 60 Hz, %.5f x %.5f mm "
+          "(%d, %u modes)", (double)st.size_mm_width, (double)st.size_mm_height, r, count);
+    check(guest_cm(st.size_mm_width) == 35 && guest_cm(st.size_mm_height) == 22,
+          "display-ppi=212: the guest's %u x %u cm (want 35 x 22, 16:10)", guest_cm(st.size_mm_width),
+          guest_cm(st.size_mm_height));
+
+    memset(modes, 0x5a, sizeof(modes));
+    n = pvg_display_session_modes(2880, 1800, 212, modes);
+    check(n == 1 && modes[0].width == 2880 && modes[0].height == 1800 && modes[0].refresh_hz == 60.0 &&
+          modes[0].flags == 0,
+          "realize with display-ppi=212: the Session is created with the one timing too (%u modes)", n);
+    memset(modes, 0x5a, sizeof(modes));
+    n = pvg_display_session_modes(2880, 1800, 0, modes);
+    check(n == 3 && modes[0].width == 2880 && modes[0].height == 1800 && modes[1].width == 1440 &&
+          modes[1].height == 1080 && modes[2].width == 1280 && modes[2].height == 1024,
+          "realize without display-ppi: the apple-gfx.m list 2880x1800, 1440x1080, 1280x1024 (%u modes)", n);
 }
 
 static void test_reference_default_is_4_3(void)
@@ -209,6 +250,7 @@ int main(void)
     test_configured(72, 678.93329, 381.89999, 679, 382, 68, 39);
     test_configured(80, 611.03998, 343.70999, 611, 344, 62, 35);
     test_configured(144, 339.46664, 190.95000, 339, 191, 34, 20);
+    test_single_timing();
     test_ui();
     test_mm_bounds();
     test_parse();
