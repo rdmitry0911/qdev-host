@@ -1,0 +1,42 @@
+PASS: H0 INTx trigger eventfd set (vfio_intx_enable)
+PASS: H1 QEMU KVM order MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD), UNMASK: accepted by qdev-host
+PASS: H2 EOI signal on the resamplefd: the host's main loop consumes it
+PASS: H3 later EOIs: still watched
+FAIL: H4 a second resamplefd while one is registered: EBUSY, the first still watched
+PASS: H17 old route established on its own before the route change: rfd[0] registered and watched
+FAIL: H5 route change: the MASK retires the old route's fd, no longer watched
+PASS: H6 new route: its resamplefd is watched
+PASS: H7 SET_IRQS without an fd deassigns it: no longer watched
+PASS: H8 set again: watched
+PASS: H9 full INTx disable (TRIGGER, DATA_NONE, count 0 = vfio_intx_disable): the host closed it
+FAIL: H10 INTx disabled: a resamplefd is refused (EINVAL)
+PASS: H11 trigger-fd removal (TRIGGER, DATA_EVENTFD, no fd): the host closed it too
+PASS: H12 set before the client goes
+PASS: H13 lost client: the host closed its resamplefd, no longer watched
+PASS: H14 the next client's resamplefd is watched
+FAIL: H18 MSI trigger accepted while INTx owned the resamplefd: the host dropped it, no longer watched
+PASS: H15 MASK with DATA_EVENTFD refused (EINVAL)
+
+[W6 host level=2 seq=1 part=1 more=0] qdev-host: plugin test-v2 0.1 (ABI 2, plugin damage) [W6-END]
+qdev-host: test-v2: test-v2 640x480, irq_hz 0, fps 30
+
+[W6 host level=2 seq=2 part=1 more=0] qdev-host: vfio-user socket /tmp/qmac-intx.IrMGcj/dev.sock [W6-END]
+
+[W6 host level=2 seq=3 part=1 more=0] qdev-host: scanout on 640x480 stride 2560 fmt 0x20020888 [W6-END]
+
+[W6 host level=2 seq=4 part=1 more=0] qdev-host: client attached [W6-END]
+qdev-host: test-v2: reset type 1 (quiesced)
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0)
+
+[W6 host level=2 seq=5 part=1 more=0] qdev-host: client detached, device state kept, waiting for the next client [W6-END]
+
+[W6 host level=2 seq=6 part=1 more=0] qdev-host: client attached [W6-END]
+qdev-host: test-v2: reset type 1 (quiesced)
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0)
+
+[W6 host level=2 seq=7 part=1 more=0] qdev-host: client detached, device state kept, waiting for the next client [W6-END]
+
+[W6 host level=2 seq=8 part=1 more=0] qdev-host: terminating [W6-END]
+qdev-host: test-v2: teardown: irqs ok 0 dropped 0 (trigger avg 0 ns max 0 ns), frames 45, quiesces 2, compares 0, regions at lost connection 0, violations 0
+PASS: H16 no INTx resamplefd error in the host log
+intx-resamplefd-test: 19 checks, 4 failures

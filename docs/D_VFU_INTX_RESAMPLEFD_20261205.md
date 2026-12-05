@@ -78,6 +78,22 @@ only sends the request after that succeeds (osx-over-proxmox analysis). Nothing 
    ones without v2 quiesce keep the UNMASK message path (and QEMU's warning). The synchronous lost-client reset
    receipt is kept (R23, H13).
 
+## R3 (audit 2026-12-05T12:29:09Z CHANGES_REQUESTED)
+1. Owner transfer: an accepted MSI/MSI-X trigger eventfd (`irqs_set_data_eventfd`, which moves the trigger index)
+   now retires the INTx resamplefd under the same lock. Registration needs INTx as the trigger index, so the fd
+   must not outlive INTx ownership. vfio-pci refuses an MSI/MSI-X trigger while INTx is enabled, and stock QEMU
+   disables INTx first; the library accepts the transfer. A watch still on the old fd drains nothing and makes no
+   INTx callback. Tests: R25-R27 (native: queued EOI on the old watch, then the drain makes no callback) and H18
+   (real qdev-host: watch dropped).
+2. Test independence: R24/H17 establish the old route on its own (MASK, deassign, register, UNMASK) and verify it
+   positively (EOI served; native also counts the UNMASK callback) before R9/H5 test the MASK. Against the R1
+   implementation, R9/R11 and H5 now fail even though R6-R8/H4 fail first. R7 uses a non-blocking pipe, so it is
+   refused by the eventfd-type check, not the O_NONBLOCK one.
+3. Return semantics: `vfu_irq_intx_unmask_signalled` returns 1 when a signal was consumed; the INTx state callback
+   is optional (no callback when none is registered, as for SET_IRQS(INTx, UNMASK, DATA_NONE)). Documented in
+   libvfio-user.h; behaviour unchanged. This was chosen over requiring the callback at admission: the message path
+   has the same optional callback, and the test-v2 real-binary fixture has none.
+
 ## Verification plan
 - Native: `plugins/uniq-vgpu/pvg_intx_test.c` on the real libvfio-user context with the production pvg-intx.c, the
   server looping like qdev-host (non-blocking context; poll socket + resamplefd). B17/B18 change from "refused" to the
