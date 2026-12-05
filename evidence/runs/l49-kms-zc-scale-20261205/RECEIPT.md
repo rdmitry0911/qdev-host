@@ -48,3 +48,21 @@ DMA4. That shows virtual planes are on.
 have no scaler.
 
 **CRTC.** crtc-0 mode is `"2880x1800": 120 709633`, and `background_color` is ffff000000000000 (opaque black).
+
+## Auditor-owned edge-hotspot repair
+
+SC-27 fits the 128x64 source glyph to 64x32 on the software-model cursor plane. It checks every glyph pixel and
+the screen position (618,272) after mapping the last source pixel (127,63) to the visible hotspot (63,31).
+
+| Source | Result | Runner SHA-256 |
+|---|---|---|
+| RED `a3fb864cfdfa84baf30e081ba0fad86282019551`, test-only on R2 `ec5440d644aa59469e6061d1be795985519f71fb` | 70 checks, 1 failure, exit 1. SC-27 found a correct glyph and hotspot (64,32), outside its visible extent. | `210d68396fec7c7090d49975a5fb633448d9a3259186143447ab262aee0dab5b` |
+| GREEN `54877576cfde213db3a5cd84bccd13bcce6c27f2` | 70 checks, 0 failures, exit 0. SC-27 found zero different glyph pixels, hotspot (63,31), and top-left (555,241). | `fd68ec72ac61f1dfa5269402d32967f95167e2fa4ba856022e97c6cf15b7e15d` |
+
+Both runs used the identical test source, SHA-256 `be2509a7a353e738a0df6c96d9c6bb7b706ac424c1227ae688caf12df9cf2b93`,
+on x86_64 with cc 14.2.0, libdrm 2.4.124 and glib 2.84.4. The bounded builds used `make tools/kms-zc-scale-test`.
+Build plus native test took 1.553 s for RED and 1.578 s for GREEN. The runners, source hashes and logs are retained at
+`/srv/project/_audit_l49_edge_hotspot_evidence_20261205T1419Z`.
+
+This verifies the cursor change against the native DRM software model. Producer custody after a refused replacement,
+the arm64 package and VM 102 deployment verification remain open.
