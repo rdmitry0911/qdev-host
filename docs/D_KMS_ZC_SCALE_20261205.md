@@ -100,7 +100,8 @@
 
    Exact modes keep their retry behaviour, covered by the existing Z and E-01 tests.
 3. **Cursor at large scale.** A scaled glyph larger than the cursor plane is drawn at the largest uniform scale that
-   fits, so the whole glyph and its hotspot stay on the plane; this is logged once per image and scale. A rescale
+   fits, logged once per image and scale. A valid source hotspot is rounded at that scale and bounded by the drawn
+   glyph dimensions. The cursor move subtracts this actual rendered hotspot from the mapped guest pointer. A rescale
    that finds no free buffer keeps the last glyph with its own hotspot, so the pointer still lands right. The new
    scale is retried at the next event without a new DEFINE.
 
@@ -108,7 +109,12 @@
    - SC-23: the boundary, a 64x64 glyph exactly at the plane size;
    - SC-24: 17x17 at x4;
    - SC-25: 16x16 and 16x8 at x9;
-   - SC-26: the failed rescale.
+   - SC-26 checks a failed rescale.
+   - SC-27 checks a 128x64 glyph fitted to 64x32, with source hotspot (127,63) mapped to the visible pixel (63,31).
+
+   The R2 audit observed that rounding the last source pixel at half scale placed the hotspot at (64,32), beyond
+   the fitted raster. `cursor_render` uses the dimensions returned by `cursor_fill` to bound the rounded hotspot.
+   SC-27 checks the full raster and the screen pointer position (618,272) through the native software model.
 
 ## Not changed: the guest's "Default" mode
 

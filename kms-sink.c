@@ -909,7 +909,8 @@ static bool cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
     uint32_t key[4], rkey[4], gw, gh;
     cursor_key(k, key);
     memcpy(rkey, key, sizeof(key));
-    if (key[0] != key[1] || key[2] != key[3]) {
+    const bool scaled = key[0] != key[1] || key[2] != key[3];
+    if (scaled) {
         /* QMAC R1 item 3: a scaled glyph larger than the cursor plane would be clipped and could lose its hotspot.  The
          * explicit fallback: the largest uniform scale at which the whole glyph (and so its hotspot) fits the plane */
         int64_t sx = scale_round(w, key[0], key[1]), sy = scale_round(h, key[2], key[3]);
@@ -925,6 +926,11 @@ static bool cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
     cursor_fill(k, b, argb, w, h, rkey, &gw, &gh);
     k->cursor.cur = next; k->cursor.w = gw; k->cursor.h = gh;
     k->cursor.hot_x = (uint32_t)scale_round(hot_x, rkey[0], rkey[1]); k->cursor.hot_y = (uint32_t)scale_round(hot_y, rkey[2], rkey[3]);
+    if (scaled && hot_x < w && hot_y < h) {
+        /* Rounding a valid edge hotspot can land one pixel beyond the fitted glyph. */
+        k->cursor.hot_x = MIN(k->cursor.hot_x, gw - 1);
+        k->cursor.hot_y = MIN(k->cursor.hot_y, gh - 1);
+    }
     k->cursor.ohx = hot_x; k->cursor.ohy = hot_y;
     memcpy(k->cursor.rk, key, sizeof(key));        /* the scanout scale it was rendered for */
     k->cursor.have = true;
