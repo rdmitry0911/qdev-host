@@ -476,6 +476,23 @@ vfu_irq_trigger_index(vfu_ctx_t *vfu_ctx)
 }
 
 EXPORT int
+vfu_irq_intx_unmask_fd(vfu_ctx_t *vfu_ctx, uint64_t *gen)
+{
+    assert(vfu_ctx != NULL);
+    if (gen != NULL) {
+        *gen = 0;
+    }
+    return -1;
+}
+
+EXPORT int
+vfu_irq_intx_unmask_signalled(vfu_ctx_t *vfu_ctx)
+{
+    assert(vfu_ctx != NULL);
+    return 0;
+}
+
+EXPORT int
 vfu_irq_trigger(vfu_ctx_t *vfu_ctx, uint32_t subindex)
 {
     eventfd_t val = 1;
