@@ -24,3 +24,4 @@ tools/vfu-test-client
 tools/display1-uiinfo-test
 tools/kms-cursor-test
 tools/kms-preferred-fallback-test
+tools/kms-zc-scale-test

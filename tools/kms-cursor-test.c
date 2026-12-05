@@ -276,12 +276,18 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
     else if (fb && m) { T.ack_w = m->hdisplay; T.ack_h = m->vdisplay; }
     for (int i = 0; i < T.nq; i++) T.q[i].stale = true;   /* the modeset completes the flips in flight; events follow */
     T.scan_fb = fb == 777 ? 0 : fb;
+#ifdef KCT_SETCRTC_HOOK
+    KCT_SETCRTC_HOOK(fb, m);       /* a including test's kernel model (kms-zc-scale-test.c: the primary plane state) */
+#endif
     return 0;                      /* the cursor plane's binding is carried over */
 }
 int t_drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *ud)
 {
     T.n_flip++;
     if (T.flip_errno) { errno = T.flip_errno; return -T.flip_errno; }
+#ifdef KCT_FLIP_HOOK
+    { int e = KCT_FLIP_HOOK(fb); if (e) { errno = e; return -e; } }
+#endif
     if (!T.scan_fb) { errno = EINVAL; return -EINVAL; }   /* no fb on the CRTC */
     for (int i = 0; i < T.nq; i++) if (!T.q[i].stale) { errno = EBUSY; return -EBUSY; }
     if (T.nq < 16) { T.q[T.nq].fb = fb; T.q[T.nq].stale = false; T.nq++; }
@@ -303,6 +309,9 @@ int t_drmModeAddFB2(int fd, uint32_t w, uint32_t h, uint32_t fmt, const uint32_t
     *id = 0;
     if (T.addfb2_errno) { errno = T.addfb2_errno; return -T.addfb2_errno; }
     *id = 2000 + bo[0];
+#ifdef KCT_ADDFB2_HOOK
+    KCT_ADDFB2_HOOK(*id, w, h);
+#endif
     return 0;
 }
 int t_drmIoctl(int fd, unsigned long req, void *arg)

@@ -123,11 +123,18 @@ tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump
 tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
+# KMS-ZC-SCALE: a guest mode the connector has no mode for, zero-copy and scaled to fit by the primary plane (atomic);
+# the production kms-sink.c against the cursor test's doubles plus a model of the kernel's atomic/plane side.
+tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread -Wl,--wrap=fopen
+
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
 	tools/kms-preferred-fallback-test
+kms-zc-scale-test: tools/kms-zc-scale-test
+	tools/kms-zc-scale-test
 kms-dump-test: tools/kms-cursor-test
 	tools/kms-cursor-test --dump
 
