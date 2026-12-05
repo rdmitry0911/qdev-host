@@ -61,12 +61,22 @@
 static void s_setcrtc(uint32_t fb, const void *m);
 static int s_flip(uint32_t fb);
 static void s_addfb2(uint32_t id, uint32_t w, uint32_t h);
+#include <linux/udmabuf.h>
+static void s_udmabuf(int fd, const struct udmabuf_create *c);
+static void s_prime(int prime, uint32_t handle);
 #define KCT_SETCRTC_HOOK(fb, m) s_setcrtc(fb, m)
 #define KCT_FLIP_HOOK(fb) s_flip(fb)
 #define KCT_ADDFB2_HOOK(id, w, h) s_addfb2(id, w, h)
+#define KCT_UDMABUF_HOOK(fd, c) s_udmabuf(fd, c)
+#define KCT_PRIME_HOOK(prime, h) s_prime(prime, h)
 #define main kms_cursor_test_main_unused
 #include "kms-cursor-test.c"
 #undef main
+/* which memfd range each import holds, as the kernel was told (UDMABUF_CREATE offset -> dma-buf fd -> PRIME handle ->
+ * AddFB2 fb 2000 + handle): the oracle for "which producer slot is on screen" (kms-zc-scale-host-test.c) */
+static int64_t fd_off[1024], h_off[NSLOT];
+static void s_udmabuf(int fd, const struct udmabuf_create *c) { if (fd >= 0 && fd < 1024) fd_off[fd] = (int64_t)c->offset; }
+static void s_prime(int prime, uint32_t handle) { if (handle < NSLOT) h_off[handle] = prime >= 0 && prime < 1024 ? fd_off[prime] : -1; }
 /* the libdrm free functions stay real: the doubles allocate with calloc as libdrm does (drmFree = free) */
 
 /* ------------------------------------------------------------------ the kernel model */
@@ -552,7 +562,20 @@ static void sc_primary(void)
 
 /* item 2: a refused scaled transition ends in the copy path, never in an endless retry with the fetch gate shut */
 static int ready_calls;
-static void count_ready(void *ctx) { ready_calls++; }
+static uint32_t ready_scan_fb;                           /* the kernel's scanned fb when the host's gate was opened */
+static void count_ready(void *ctx) { ready_calls++; ready_scan_fb = T.scan_fb; }
+#ifdef ZC_PARK_RETRY_MS                                  /* a sink with the parked state (R3); older ones have none */
+#define SINK_PARK(k) ((k)->zc_park)
+static void fire_park(kms_t *k)                          /* the parked exits' retry timer firing */
+{
+    if (!k->zc_park) return;
+    g_source_remove(k->zc_park);
+    zc_park_cb(k);
+}
+#else
+#define SINK_PARK(k) 0u
+static void fire_park(kms_t *k) { (void)k; }
+#endif
 static void fire_retry(kms_t *k)                         /* the 16 ms retry timer firing (no main loop: no DRM fd polling) */
 {
     if (!k->zc_retry) return;
@@ -567,27 +590,34 @@ static kms_t *mk_scaled(void)
     scan(k, 64, 48, true, gmem, 0); settle(k); fire_idle(k);
     return k;
 }
-static void sc_terminal(int copy_refused)
+/* exits: 0 the copied mode set acknowledged (SC-20); 1 it is refused, the CRTC off acknowledged (SC-21); 2 both refused:
+ * parked (SC-28, QMAC R2 item 1).  The host's fetch gate may open only once no import is on screen (ready_scan_fb). */
+static void sc_terminal(int exits)
 {
+    static const char *const id[] = { "SC-20", "SC-21", "SC-28" };
     kms_t *k = mk_scaled();
     uint32_t old = T.scan_fb, oldh = old >= 2000 && old - 2000 < 1024 ? old - 2000 : 0;
-    CHECK(kms_zero_copy(k) && rect_is(5, 0, 85, 64), "SC-2%d precondition: scaled zero-copy", copy_refused);
+    CHECK(kms_zero_copy(k) && rect_is(5, 0, 85, 64), "%s precondition: scaled zero-copy", id[exits]);
     T.flip_errno = EINVAL; S.commit_errno = EINVAL;      /* every flip and every scaled re-commit refused */
-    if (copy_refused) T.crtc_errno = EINVAL;
+    if (exits >= 1) T.crtc_errno = EINVAL;               /* the copied mode set refused */
+    if (exits >= 2) T.crtc_off_errno = EINVAL;           /* the CRTC off refused */
     fill_src(0x5a5a5a);                                  /* the wanted frame */
     int ready0 = ready_calls;
+    ready_scan_fb = 0xffffffffu;
     log_begin();
     scan(k, 64, 48, true, gmem, GSLOT);                  /* slot 1: refused flip 1 */
     int fires = 0;
     while (k->zc_retry && fires < 200) { fire_retry(k); fires++; }
     fire_idle(k);
     const char *lg = log_end();
-    T.flip_errno = 0; S.commit_errno = 0; T.crtc_errno = 0;
-    CHECK(k->zc_retry == 0 && k->zc_want == 0 && fires <= 3 && ready_calls > ready0,
-          "SC-2%d the refused scaled scanout ends after %d retries: no timer, nothing wanted, the host's fetch gate opened (%d)",
-          copy_refused, fires, ready_calls - ready0);
-    CHECK(count_of(lg, "cannot be presented") == 1, "SC-2%d one line names the transition", copy_refused);
-    if (!copy_refused) {
+    CHECK(count_of(lg, "cannot be presented") == 1, "%s one line names the transition", id[exits]);
+    if (exits < 2) {
+        T.flip_errno = 0; S.commit_errno = 0;
+        CHECK(k->zc_retry == 0 && SINK_PARK(k) == 0 && k->zc_want == 0 && fires <= 3 && ready_calls > ready0 && ready_scan_fb < 2000,
+              "%s the refused scaled scanout ends after %d retries: no timer, nothing wanted, the host's fetch gate opened (%d) "
+              "with no import on screen (fb %u)", id[exits], fires, ready_calls - ready0, ready_scan_fb);
+    }
+    if (exits == 0) {
         settle(k);
         CHECK(!kms_zero_copy(k) && kmw() == MW && k->ox == 16 && k->oy == 8 && frame_diff(k, NULL, 0, 0, 0, 0) == 0 && T.zc_live == 0,
               "SC-20 the copy path shows the wanted frame centered 1:1 (%d differ); the imports released after its SETCRTC (%d)",
@@ -595,14 +625,57 @@ static void sc_terminal(int copy_refused)
         scan(k, 64, 48, false, -1, 0);
         scan(k, 64, 48, true, gmem, 0); settle(k);       /* the next mode change */
         CHECK(kms_zero_copy(k) && zc_scanned() && rect_is(5, 0, 85, 64), "SC-20 the next scanout is scaled zero-copy again");
-    } else {
-        CHECK(T.scan_fb == old && oldh && T.zc_handle[oldh] && kms_zero_copy(k),
-              "SC-21 the copied mode set refused too: the old import stays scanned and imported (fb %u)", T.scan_fb);
+    } else if (exits == 1) {
+        CHECK(T.scan_fb == 0 && T.zc_live == 0 && !kms_zero_copy(k) && count_of(lg, "CRTC off, screen blanked") == 1,
+              "SC-21 the copied mode set refused: the CRTC off acknowledged first (fb %u), then the imports released (%d), one line",
+              T.scan_fb, T.zc_live);
         fill_src(0x3c3c3c);
-        scan(k, 64, 48, true, gmem, 2 * GSLOT); settle(k);   /* the host's next frame */
-        CHECK(kms_zero_copy(k) && zc_scanned() && T.scan_fb != old && rect_is(5, 0, 85, 64) && k->zc_want == 0,
-              "SC-21 the next frame advances: scaled zero-copy of the new slot (fb %u)", T.scan_fb);
+        kms_update(k, (const uint8_t *)src, 64 * 4, 0, 0, 64, 48);   /* the host's next frame, still refused */
+        CHECK(T.scan_fb == 0 && !kms_zero_copy(k), "SC-21 the next frame while the copied mode set is still refused: dark");
+        T.crtc_errno = 0;
+        kms_update(k, (const uint8_t *)src, 64 * 4, 0, 0, 64, 48);   /* the next one */
+        settle(k);
+        CHECK(kmw() == MW && k->ox == 16 && k->oy == 8 && frame_diff(k, NULL, 0, 0, 0, 0) == 0,
+              "SC-21 the next frame sets the copied mode: shown centered 1:1 (%d differ)", frame_diff(k, NULL, 0, 0, 0, 0));
+    } else {
+        CHECK(k->zc_retry == 0 && SINK_PARK(k) != 0 && k->zc_want == 2 && ready_calls == ready0 && fires <= 3,
+              "SC-28 both display exits refused: no flip retry, the exits' retry armed, the wanted slot latched, the host's "
+              "fetch gate shut (%d opens)", ready_calls - ready0);
+        CHECK(T.scan_fb == old && oldh && T.zc_handle[oldh] && kms_zero_copy(k) && count_of(lg, "both refused") == 1,
+              "SC-28 the scanned import stays on screen and imported (fb %u), one line", T.scan_fb);
+        log_begin();
+        fire_park(k);                                    /* still refused */
+        lg = log_end();
+        CHECK(SINK_PARK(k) != 0 && ready_calls == ready0 && T.scan_fb == old && !strstr(lg, "both refused") &&
+              !strstr(lg, "cannot be presented"), "SC-28 a retry still refused: parked, gate shut, no new line");
+        T.flip_errno = 0; S.commit_errno = 0; T.crtc_errno = 0; T.crtc_off_errno = 0;
+        fire_park(k);                                    /* the copied mode set is acknowledged now */
+        settle(k);
+        CHECK(!kms_zero_copy(k) && T.zc_live == 0 && SINK_PARK(k) == 0 && ready_calls == ready0 + 1 && ready_scan_fb < 2000 &&
+              kmw() == MW && frame_diff(k, NULL, 0, 0, 0, 0) == 0,
+              "SC-28 the next retry is acknowledged: the wanted frame centered 1:1 (%d differ), the imports released, then the "
+              "gate opened once (fb %u)", frame_diff(k, NULL, 0, 0, 0, 0), ready_scan_fb);
     }
+    T.crtc_errno = 0; T.crtc_off_errno = 0;
+    done(k);
+}
+
+/* SC-29 (QMAC R2 item 1): an idle fetch_ready queued by a scanout that ended with nothing in flight must not release a
+ * newer flip's wait: the callback looks at the live state */
+static void sc_stale_ready(void)
+{
+    kms_t *k = mkp(MW, MH);
+    kms_set_fetch_ready(k, count_ready, NULL);
+    scan(k, 64, 48, true, gmem, 0); settle(k);           /* the scaled mode set: nothing in flight, the idle is queued */
+    bool queued = k->zc_ready_idle != 0;
+    int ready0 = ready_calls;
+    scan(k, 64, 48, true, gmem, GSLOT);                  /* the host's newer flip, before the idle ran */
+    fire_idle(k);
+    CHECK(queued && k->zc_pend && ready_calls == ready0,
+          "SC-29 the queued callback with a newer flip in flight: the host's wait is not released (%d)", ready_calls - ready0);
+    settle(k);
+    CHECK(ready_calls == ready0 + 1 && !k->zc_pend && zc_scanned(),
+          "SC-29 the newer flip's completion releases it (%d)", ready_calls - ready0);
     done(k);
 }
 static void sc_transient(void)
@@ -697,6 +770,38 @@ static void sc_cursor_fit(void)
     done(k);
 }
 
+#ifdef KZS_LIB
+/* Linked into kms-zc-scale-host-test (the production qdev-host.c display dispatch in front of this production kms-sink.c
+ * and kernel model): this file's own cases are not run there; the functions below are its view of the model. */
+#define main kzs_scale_main_unused
+kms_t *kzs_sink(void) { return mkp(MW, MH); }      /* the copied 96x64 scanout of the fixture; zero-copy allowed */
+void kzs_refuse(int flip, int commit, int crtc, int off) { T.flip_errno = flip; S.commit_errno = commit; T.crtc_errno = crtc; T.crtc_off_errno = off; }
+/* the CRTC as the kernel holds it: the memfd offset of the scanned import; -1 dark; -2 a dumb buffer (the copy path) */
+int64_t kzs_scanned_offset(void)
+{
+    if (T.scan_fb >= 2000 && T.scan_fb - 2000 < NSLOT) return h_off[T.scan_fb - 2000];
+    return T.scan_fb ? -2 : -1;
+}
+void kzs_events(void) { if (T.k) settle(T.k); }                /* the queued page-flip events, delivered */
+int kzs_fire_timers(void)                                       /* the sink's retry timers firing once; how many fired */
+{
+    int n = 0;
+    if (T.k && T.k->zc_retry) { fire_retry(T.k); n++; }
+    if (T.k && SINK_PARK(T.k)) { fire_park(T.k); n++; }
+    return n;
+}
+bool kzs_idle_queued(void) { return T.k && T.k->zc_ready_idle; }
+/* the queued idle callback running (by hand: no main loop, whose DRM-fd watch would read the memfd double) */
+void kzs_fire_idle(void) { if (T.k) fire_idle(T.k); }
+bool kzs_parked(void) { return T.k && SINK_PARK(T.k); }
+bool kzs_flip_pending(void) { return T.k && T.k->zc_pend; }
+bool kzs_scaled_at(int x, int y, uint32_t w, uint32_t h) { return rect_is(x, y, w, h); }
+int kzs_imports_live(void) { return T.zc_live; }
+void kzs_log_begin(void) { log_begin(); }
+const char *kzs_log_end(void) { return log_end(); }
+int kzs_count(const char *s, const char *what) { return count_of(s, what); }
+void kzs_done(void) { if (T.k) done(T.k); }
+#endif
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -710,6 +815,8 @@ int main(void)
     sc_terminal(0); sc_terminal(1);
     sc_transient();
     sc_cursor_fit();
+    sc_terminal(2);
+    sc_stale_ready();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

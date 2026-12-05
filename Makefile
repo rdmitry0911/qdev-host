@@ -128,13 +128,16 @@ tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms
 tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
 	tools/kms-preferred-fallback-test
 kms-zc-scale-test: tools/kms-zc-scale-test
 	tools/kms-zc-scale-test
+# the production qdev-host.c display dispatch in front of kms-sink.c and the model above, a retain-two producer double
+kms-zc-scale-host-test: $(VFU_DEP)
+	VFU_PREFIX=$(VFU_PREFIX) tools/run-kms-zc-scale-host-test.sh
 kms-dump-test: tools/kms-cursor-test
 	tools/kms-cursor-test --dump
 

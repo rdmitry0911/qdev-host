@@ -91,6 +91,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -300,6 +301,9 @@ int t_drmPrimeFDToHandle(int fd, int prime, uint32_t *handle)
     uint32_t h = ++T.next_handle;
     if (h < NSLOT) T.zc_handle[h] = 1;
     T.zc_live++;
+#ifdef KCT_PRIME_HOOK
+    KCT_PRIME_HOOK(prime, h);      /* a including test's kernel model (kms-zc-scale-test.c: which memfd range it holds) */
+#endif
     *handle = h;
     return 0;
 }
@@ -376,7 +380,11 @@ int t_ioctl(int fd, unsigned long req, ...)
 {
     if (req == UDMABUF_CREATE) {
         if (T.udmabuf_errno > 0) { errno = T.udmabuf_errno; return -1; }
-        return dup(T.fd);          /* the dma-buf fd (closed by zc_release) */
+        int d = dup(T.fd);         /* the dma-buf fd (closed by zc_release) */
+#ifdef KCT_UDMABUF_HOOK
+        { va_list ap; va_start(ap, req); KCT_UDMABUF_HOOK(d, va_arg(ap, const struct udmabuf_create *)); va_end(ap); }
+#endif
+        return d;
     }
     errno = ENOTTY; return -1;
 }
