@@ -15,9 +15,10 @@ void   kms_close(kms_t *k);
 const uint8_t *kms_edid(kms_t *k, uint32_t *len);
 const char *kms_connector_name(kms_t *k);
 /* new scanout (enabled with pixels/size) or blank (enabled == false).
- * memfd/offset describe the same pixels as a file; with them (and a mode of the
- * exact size) the sink scans the memfd out directly (udmabuf, zero-copy). */
-void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+ * memfd/offset describe the same pixels as a file. The sink may use udmabuf to
+ * scan the memfd out directly. Return true when the host must wait for
+ * fetch_ready before taking another producer slot. */
+bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset);
 bool kms_zero_copy(kms_t *k);
 /* KMS-ZC-FLIP-01: zero-copy scans the slot the host fetched only from the vblank of its page flip; until then the

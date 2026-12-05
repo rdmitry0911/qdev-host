@@ -318,20 +318,25 @@ static bool zc_modeset(kms_t *k, int i, const drmModeModeInfo *mode, const fit_t
     return true;
 }
 
+static bool zc_fetch_blocked(const kms_t *k)
+{
+    return k->zc_pend || k->zc_want || k->zc_park;
+}
+
 static gboolean zc_ready_cb(gpointer data)
 {
     kms_t *k = data;
     k->zc_ready_idle = 0;
     /* the live state, not the one when it was queued (QMAC R2 item 1): a flip requested since then is in flight, or a
      * wanted slot is latched - the host's wait for it is released by its own completion, not by this older one */
-    if (k->fetch_ready && !k->zc_pend && !k->zc_want) k->fetch_ready(k->fetch_ready_ctx);
+    if (k->fetch_ready && !zc_fetch_blocked(k)) k->fetch_ready(k->fetch_ready_ctx);
     return G_SOURCE_REMOVE;
 }
 /* the last requested slot is on screen (or zero-copy ended): the host may fetch again.  From the DRM event handler the
  * callback runs at once; from inside kms_scanout (the host's own call) it is deferred to the main loop. */
 static void zc_ready(kms_t *k, bool now)
 {
-    if (!k->fetch_ready || k->zc_pend || k->zc_want) return;
+    if (!k->fetch_ready || zc_fetch_blocked(k)) return;
     if (now) { if (k->zc_ready_idle) { g_source_remove(k->zc_ready_idle); k->zc_ready_idle = 0; } k->fetch_ready(k->fetch_ready_ctx); }
     else if (!k->zc_ready_idle) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
 }
@@ -344,6 +349,24 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
 
 static void zc_unpark(kms_t *k) { if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; } }
 static gboolean zc_park_cb(gpointer data);
+
+/* The copied setup refused and the previous import is still scanned. Disable it or hold both producer slots. */
+static void zc_off_or_park(kms_t *k, bool report)
+{
+    int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (r == 0) {
+        zc_release(k);
+        k->mode_set = false;
+        k->crtc_epoch++; k->scan_epoch++;
+        k->resume_copy = true;
+        LOG("zero-copy: the copied mode set was refused: CRTC off, screen blanked; the next frame sets the copied mode again");
+        return;
+    }
+    if (report) LOG("zero-copy: the copied mode set and CRTC off both refused (%s): the device memfd stays on screen, no new "
+                    "frame is fetched; retried every %d ms", strerror(drm_err(r)), ZC_PARK_RETRY_MS);
+    k->zc_refusals = 0;
+    k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
+}
 
 /* KMS-ZC-SCALE (QMAC R1 item 2, R2 item 1): a scaled scanout whose slot flips stay refused, and whose scaled re-commit is
  * refused too, ends here - not in the 16 ms flip retry.  The host's fetch gate opens only once nothing of ours that the
@@ -369,26 +392,13 @@ static void zc_scaled_exit(kms_t *k, const char *why, int err)
         k->scale_refused.w = k->sw; k->scale_refused.h = k->sh; k->scale_refused.mw = k->mode.hdisplay; k->scale_refused.mh = k->mode.vdisplay;
     }
     scanout_set(k, k->spix, k->sw, k->sh, k->sstride, true, -1, 0);         /* exit 1 */
-    if (!k->zero_copy) return;                                              /* acknowledged; imports released */
-    int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);       /* exit 2 */
-    if (r == 0) {
-        zc_release(k);                             /* nothing of ours on screen: zc_want 0, the gate may open */
-        k->mode_set = false;
-        k->crtc_epoch++; k->scan_epoch++;
-        k->resume_copy = true;
-        LOG("zero-copy: the copied mode set was refused: CRTC off, screen blanked; the next frame sets the copied mode again");
-        return;
-    }
-    if (why) LOG("zero-copy: the copied mode set and CRTC off both refused (%s): the device memfd stays on screen, no new "
-                 "frame is fetched; retried every %d ms", strerror(drm_err(r)), ZC_PARK_RETRY_MS);
-    k->zc_refusals = 0;
-    k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
+    if (k->zero_copy) zc_off_or_park(k, why != NULL);                      /* exit 2 */
 }
 static gboolean zc_park_cb(gpointer data)
 {
     kms_t *k = data;
     k->zc_park = 0;
-    if (k->zero_copy && k->zc_want && !k->zc_pend) zc_scaled_exit(k, NULL, 0);
+    if (k->zero_copy && !k->zc_pend) zc_scaled_exit(k, NULL, 0);
     zc_ready(k, true);
     return G_SOURCE_REMOVE;
 }
@@ -805,11 +815,16 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
     flip_sync(k);
 }
 
-void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset)
 {
+    bool was_scaled = k->zero_copy && k->geo.scaled;
     scanout_set(k, pix, w, h, stride, enabled, memfd, offset);
+    /* A refused replacement of a scaled mode can still scan the old slot without a pending flip. */
+    if (was_scaled && enabled && k->zero_copy && !k->mode_set && !k->zc_park)
+        zc_off_or_park(k, true);
     zc_ready(k, false);                            /* nothing in flight: the host may fetch again (deferred) */
+    return zc_fetch_blocked(k);
 }
 
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)

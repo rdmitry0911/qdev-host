@@ -73,17 +73,18 @@ static sink_t test_kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, 
  * A future sink/host integration may register the callback using this test
  * seam or adapt this fixture to its equivalent externally observable event. */
 bool kms_zero_copy(kms_t *k) { (void)k; return fake.zc; }
-void kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride,
+bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride,
                  bool enabled, int memfd, uint32_t offset)
 {
     (void)k; (void)pix; (void)w; (void)h; (void)stride; (void)memfd;
     fake.scanouts++;
-    if (!enabled) return;
-    if (fake.scanouts == 1) { fake.scanned = offset; return; }
-    if (!fake.zc) { fake.scanned = offset; return; }
-    if (fake.pending || fake.refused) { fake.flips_while_busy++; return; }
-    if (fake.refuse_next) { fake.refuse_next = false; fake.refused = true; return; }
+    if (!enabled) return false;
+    if (fake.scanouts == 1) { fake.scanned = offset; return false; }
+    if (!fake.zc) { fake.scanned = offset; return false; }
+    if (fake.pending || fake.refused) { fake.flips_while_busy++; return true; }
+    if (fake.refuse_next) { fake.refuse_next = false; fake.refused = true; return true; }
     fake.target = offset; fake.pending = true;
+    return true;
 }
 void kms_update(kms_t *k, const uint8_t *p, uint32_t st, int x, int y, int w, int h)
 { (void)k; (void)p; (void)st; (void)x; (void)y; (void)w; (void)h; }
