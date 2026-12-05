@@ -269,6 +269,13 @@ static void sh_cursor_geometry(void)
     check(cur.have && cur.x == 64 && p_cursor_reads == 1,
           "SH-07 initial cursor fetched in the first geometry (x %d, reads %u)", cur.x, p_cursor_reads);
 
+    const int before_same_mode = fetches;
+    produce();
+    kzs_events();
+    check(fetches > before_same_mode && cur.x == 64 && p_cursor_reads == 1,
+          "SH-07 a fetched same-geometry frame does not refresh the cursor (fetches %d, reads %u)",
+          fetches, p_cursor_reads);
+
     p_width = 48;
     produce();
     check(cur.x == 48 && p_cursor_reads == 2,
