@@ -88,6 +88,16 @@ static void destroy_state(PvgState *s)
     free(s);
 }
 
+/* qdev-host presents the last scanout it fetched, which may lag a published frame. */
+static void fetch_scanout(PvgState *s)
+{
+    qdp_scanout scan;
+    if (!ops.get_scanout(s, &scan) || !scan.enabled) {
+        fprintf(stderr, "test fixture: no published scanout to fetch\n");
+        exit(2);
+    }
+}
+
 /* the guest's glyph through the production device-loop job (which also reads the position once) */
 static void define_glyph(PvgState *s, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy)
 {
@@ -162,6 +172,7 @@ int main(void)
     s = create_state();
     s->display_width = 2880; s->display_height = 1800; s->display_ppi = 212;
     pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    fetch_scanout(s);
     define_glyph(s, 6, 6, 5, 5);
     check(s->scan.width == 1440 && s->scan.height == 900, "CS-00 fixture: the producer publishes the 1440x900 scanout");
     every_pixel(s, "CS-01 single timing 2880x1800, 1x scanout 1440x900", 1440, 900, 0, 0, 2880, 1800);
@@ -175,7 +186,15 @@ int main(void)
     pvg_publish_display_mode(s, 1344, 1008, MODE_PF, 0);   /* no cursor event after the mode change */
     check(s->scan.width == 1344 && s->scan.height == 1008, "CS-02 fixture: the producer publishes the 1344x1008 scanout");
     {
-        /* the last word, (2878,1798), read against the scanout published now: 2400x1800 at +240+0 */
+        qdp_cursor d;
+        bool ok = ops.get_cursor(s, &d) && d.pixels;
+        check(ok && d.x + (int32_t)d.hot_x == 1439 && d.y + (int32_t)d.hot_y == 899,
+              "CS-02 pending scanout: cursor uses the last fetched geometry (got %d,%d)",
+              d.x + (int32_t)d.hot_x, d.y + (int32_t)d.hot_y);
+    }
+    fetch_scanout(s);
+    {
+        /* the last word, (2878,1798), read against the newly fetched scanout: 2400x1800 at +240+0 */
         qdp_cursor d;
         bool ok = ops.get_cursor(s, &d) && d.pixels;
         check(ok && d.x + (int32_t)d.hot_x == 1477 && d.y + (int32_t)d.hot_y == 1007,
@@ -189,6 +208,7 @@ int main(void)
           px, py);
 
     pvg_publish_display_mode(s, 2880, 1800, MODE_PF, 0);
+    fetch_scanout(s);
     ok = pointer_at(s, 2878, 1798, &px, &py, NULL) && pointer_at(s, 1438, 898, &qx, &qy, NULL);
     check(ok && px == 2878 && py == 1798 && qx == 1438 && qy == 898,
           "CS-03 HiDPI scanout 2880x1800 = the mode: identity (L54 pos (2878,1798) -> %d,%d, (1438,898) -> %d,%d)",
@@ -197,6 +217,7 @@ int main(void)
     /* CS-06: the stand's 1x corner as the guest reports it: the stock guest's word stays short of the edge by
      * (2 - 1) x 127; the host maps what it is given (round(2751/2), round(1671/2)) and adds no guess */
     pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    fetch_scanout(s);
     ok = pointer_at(s, 2751, 1671, &px, &py, NULL);
     check(ok && px == 1376 && py == 836,
           "CS-06 L54's 1440x900 doorbell max (2751,1671) maps to (1376,836), no invented (s-1) x hotspot correction "
@@ -207,6 +228,7 @@ int main(void)
     s = create_state();
     s->display_width = 1920; s->display_height = 1080;
     pvg_publish_display_mode(s, 1440, 900, MODE_PF, 0);
+    fetch_scanout(s);
     define_glyph(s, 6, 6, 5, 5);
     ok = pointer_at(s, 2751, 1671, &px, &py, NULL) && pointer_at(s, 100, 200, &qx, &qy, NULL);
     check(ok && px == 2751 && py == 1671 && qx == 100 && qy == 200,
@@ -219,6 +241,7 @@ int main(void)
     s->ui_info_last.size = sizeof(s->ui_info_last);
     s->ui_info_last.width = 1920; s->ui_info_last.height = 1200; s->ui_info_last.refresh_mhz = 60000;
     pvg_publish_display_mode(s, 960, 600, MODE_PF, 0);
+    fetch_scanout(s);
     every_pixel(s, "CS-05 ui_info single mode 1920x1200, scanout 960x600", 960, 600, 0, 0, 1920, 1200);
     destroy_state(s);
 
