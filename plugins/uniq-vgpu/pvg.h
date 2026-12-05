@@ -261,6 +261,7 @@ typedef struct PvgScanout {
     size_t slot_size;            /* bytes per buffer, page aligned */
     unsigned nslots;
     uint32_t width, height, stride;
+    uint32_t fetched_width, fetched_height; /* last scanout returned to the host */
     int front;                   /* last published buffer */
     uint32_t reserved;           /* DISP-D1: buffers a frame in flight reads back into (bit per slot) */
     int dmabuf_fd;               /* DISP-D1: udmabuf over the whole memfd (RADV import path), -1 if none */

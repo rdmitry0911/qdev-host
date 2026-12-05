@@ -3823,6 +3823,8 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
         out->stride = sc->stride;
         out->pixman_format = PIXMAN_x8r8g8b8;
     }
+    sc->fetched_width = out->width;
+    sc->fetched_height = out->height;
     pthread_mutex_unlock(&sc->lock);
     pvg_scanout_log_freed(s, freed, last);
     return true;
@@ -3856,9 +3858,9 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
 
     memset(out, 0, sizeof(*out));
     (void)pvg_cursor_mode(s, &mode_w, &mode_h);
-    pthread_mutex_lock(&s->scan.lock);   /* the scanout get_scanout() hands the host */
-    scan_w = s->scan.width;
-    scan_h = s->scan.height;
+    pthread_mutex_lock(&s->scan.lock);   /* the last scanout get_scanout() handed the host */
+    scan_w = s->scan.fetched_width;
+    scan_h = s->scan.fetched_height;
     pthread_mutex_unlock(&s->scan.lock);
     pthread_mutex_lock(&c->lock);
     if (c->defined && c->data) {
