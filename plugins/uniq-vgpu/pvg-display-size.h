@@ -19,7 +19,8 @@
  *   (VZMacGraphicsDisplayConfiguration widthInPixels / heightInPixels /
  *   pixelsPerInch, an integer of at least 1: validateWithError:, x86_64 25C56
  *   @0x7ffb165b9eb0) and converts it in its VM service: (float)px /
- *   ((float)N / 25.46f) mm, unrounded (pvg_display_mm_at_ppi).
+ *   ((float)N / 25.46f) mm, unrounded (pvg_display_mm_at_ppi). The mode list
+ *   is VZ's too: that one mode (D-ARM64-DISPLAY-SINGLE-TIMING).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -48,9 +49,23 @@ bool pvg_display_mm_at_ppi(uint32_t px, uint32_t ppi, float *mm);
  * PVG_DISPLAY_CONFIGURED_MODES. */
 uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes);
 
+/* D-ARM64-DISPLAY-SINGLE-TIMING: VZ's list, the one mode xres x yres at
+ * 60 Hz, flags 0 (Virtualization VM service 25C56 arm64e 0x100162cbc-
+ * 0x100162d2c and 0x1001641bc-0x10016422c: one PGDisplayMode
+ * initWithSizeInPixels:(w | h << 16) refreshRateInHz:60.0, an NSArray of
+ * count 1, setModeList:). Every guest resolution is then a scaled mode of the
+ * one timing; with more timings, a guest that switched timing kept placing the
+ * cursor inside the boot timing's pixels (VM 102, 2026-12-05). Returns 1. */
+uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes);
+
+/* The Session's list at creation (qmu_extended_config): VZ's single mode with
+ * display-ppi (ppi != 0), else the configured apple-gfx.m list. Returns the
+ * count, at most PVG_DISPLAY_CONFIGURED_MODES. */
+uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, qmu_display_mode *modes);
+
 /* What a new Session gets beyond qmu_extended_config:
  * 0 - nothing (no display-ppi): QMetal's configured list and default size stand;
- * 1 - the configured list in modes[0..*count) with settings at ppi;
+ * 1 - VZ's single mode in modes[0..*count) (*count 1) with settings at ppi;
  * -ERANGE - display-ppi gives xres x yres a size the page cannot hold. */
 int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
                                    qmu_display_mode *modes, uint32_t *count,

@@ -861,7 +861,7 @@ int main(int argc, char **argv)
          * 678.93329 x 381.89999 mm (receipt :72), 2560x1440 is 905.24445 x 509.19998 mm (the same float32
          * sequence); the plugin logs %.1f */
         CHECK(display_ppi == 72, "display-ppi=%u has an oracle here (72 only)", display_ppi);
-        snprintf(want, sizeof(want), "display-ppi=72: configured list [1920x1080, 1440x1080, 1280x1024], "
+        snprintf(want, sizeof(want), "display-ppi=72: configured list [1920x1080] (VZ's single timing), "
                  "678.9x381.9 mm");
         CHECK(wait_display_ppi_line(0, line, sizeof(line)) && strstr(line, want),
               "realize installed '%s' [%s]", want, line);
@@ -869,9 +869,9 @@ int main(int argc, char **argv)
             wr(PVG_REG_IOSFC_CMD, i);
             m[i] = rd(PVG_REG_IOSFC_DATA);
         }
-        CHECK(m[0] == ((1080u << 16) | 1920u) && m[1] == ((1080u << 16) | 1440u) &&
-              m[2] == ((1024u << 16) | 1280u) && m[3] == 0,
-              "mode list 0x%08x 0x%08x 0x%08x 0x%08x (1920x1080, 1440x1080, 1280x1024)", m[0], m[1], m[2], m[3]);
+        /* D-ARM64-DISPLAY-SINGLE-TIMING: VZ's one mode, then 0 */
+        CHECK(m[0] == ((1080u << 16) | 1920u) && m[1] == 0 && m[2] == 0 && m[3] == 0,
+              "mode list 0x%08x 0x%08x 0x%08x 0x%08x (1920x1080 alone)", m[0], m[1], m[2], m[3]);
         n0 = get_int(&display_ppi_lines);
         r = ops->ui_info(priv, &ui);
         snprintf(want, sizeof(want), "ui_info: mode list [2560x1440 @ 60000 mHz], 905.2x509.2 mm (display-ppi)");

@@ -71,6 +71,25 @@ uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_
     return PVG_DISPLAY_CONFIGURED_MODES;
 }
 
+/* VM service 25C56 arm64e 0x100162cbc: objc_alloc(PGDisplayMode); x2 = (w & 0xffff) | (h << 16);
+ * d0 = 0x404e000000000000 (60.0); initWithSizeInPixels:refreshRateInHz:; arrayWithObjects:count: with
+ * w3 = 1; setModeList: (0x100162d2c). The same at 0x1001641bc-0x10016422c. setSupportsEDR:/
+ * setSupports10bpc: YES follow only for an HDR display (not described by display-ppi): flags 0. */
+uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes)
+{
+    memset(modes, 0, sizeof(*modes));
+    modes[0].width = xres;
+    modes[0].height = yres;
+    modes[0].refresh_hz = 60.0;
+    modes[0].flags = 0;
+    return 1;
+}
+
+uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, qmu_display_mode *modes)
+{
+    return ppi ? pvg_display_vz_modes(xres, yres, modes) : pvg_display_configured_modes(xres, yres, modes);
+}
+
 /* serial 1, no origin, scale 0: what QMetal's default and the UI path use */
 static void pvg_display_settings_base(qmu_display_settings *settings)
 {
@@ -106,7 +125,7 @@ int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
     if (!pvg_display_settings_at_ppi(xres, yres, ppi, settings)) {
         return -ERANGE;
     }
-    *count = pvg_display_configured_modes(xres, yres, modes);
+    *count = pvg_display_vz_modes(xres, yres, modes);
     return 1;
 }
 

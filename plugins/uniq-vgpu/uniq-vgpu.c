@@ -41,7 +41,8 @@
  *                                 Display1 SetUIInfo, control "uiinfo") makes
  *                                 the guest's mode list that one size; fixed:
  *                                 requests are refused. Without a request the
- *                                 list stays xres x yres, 1440x1080, 1280x1024.
+ *                                 list stays xres x yres, 1440x1080, 1280x1024
+ *                                 (xres x yres alone with display-ppi).
  *   display-ppi=N                 the display's density in pixels per inch, a
  *                                 whole number >= 1 (VZMacGraphicsDisplay-
  *                                 Configuration pixelsPerInch). Given, the
@@ -49,7 +50,11 @@
  *                                 mode's pixels at N, converted as VZ does
  *                                 (each side (float)px / ((float)N / 25.46f)
  *                                 mm, unrounded), on the configured list and
- *                                 on a UI request without mm. Not given (default): the
+ *                                 on a UI request without mm; the configured
+ *                                 list is then VZ's one mode xres x yres at
+ *                                 60 Hz, so every guest resolution is a scaled
+ *                                 mode of the one timing (D-ARM64-DISPLAY-
+ *                                 SINGLE-TIMING). Not given (default): the
  *                                 size stays QMetal's 400 x 300 mm (reference
  *                                 QEMU apple-gfx.m) and a UI request without
  *                                 mm gets 4.8 px/mm. An arm64 guest takes its
@@ -3325,8 +3330,9 @@ static int pvg_create_session(PvgState *s)
                    "(ARM64-PVG-CHANNEL-01): user tasks on the Memory child FIFO are not served\n");
 #endif
 
-    /* reference apple-gfx.m:45-49: three modes, mode 0 the primary one */
-    config.mode_count = pvg_display_configured_modes(s->display_width, s->display_height, modes);
+    /* reference apple-gfx.m:45-49: three modes, mode 0 the primary one; with display-ppi VZ's one
+     * mode (D-ARM64-DISPLAY-SINGLE-TIMING), the same list pvg_install_configured_mode_list installs */
+    config.mode_count = pvg_display_session_modes(s->display_width, s->display_height, s->display_ppi, modes);
     for (uint32_t i = 0; i < config.mode_count; i++) {
         config.mode_data[i] = (modes[i].height << 16) | modes[i].width;
     }
@@ -3974,6 +3980,7 @@ static void pvg_mode_list_call(void *opaque)
 
 /* D-ARM64-DISPLAY-PHYSICAL-SIZE: with display-ppi, a new Session (realize,
  * and every reload or rollback re-creation) gets the configured list again
+ * (VZ's one mode, D-ARM64-DISPLAY-SINGLE-TIMING)
  * with the display's physical size at that density, before the guest can see
  * the display: the list stays pending until the guest's SET_SHARED_STATE, whose
  * setupSharedState publishes the size (qmu_display_set_mode_list contract). An
@@ -3999,7 +4006,7 @@ static int pvg_install_configured_mode_list(PvgState *s)
                 s->display_ppi, s->display_width, s->display_height, (int)call.status);
         return -EIO;
     }
-    pvg_log(s, "[uniq-vgpu-ml][display] display-ppi=%u: configured list [%ux%u, 1440x1080, 1280x1024], "
+    pvg_log(s, "[uniq-vgpu-ml][display] display-ppi=%u: configured list [%ux%u] (VZ's single timing), "
             "%.1fx%.1f mm\n", s->display_ppi, s->display_width, s->display_height,
             (double)call.settings.size_mm_width, (double)call.settings.size_mm_height);
     return 0;
