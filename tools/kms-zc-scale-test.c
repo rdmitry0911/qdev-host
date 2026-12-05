@@ -770,6 +770,31 @@ static void sc_cursor_fit(void)
     done(k);
 }
 
+static void sc_cursor_reverse_rescale(void)
+{
+    kms_t *k = mkp(PW, PH);
+    gscan(k, 1440, 1080, 0); settle(k);
+    kms_cursor(k, G, 16, 16, 3, 4, true, true, 100, 200);
+    uint32_t scaled_bo = T.bound;
+    CHECK(scaled_bo && T.s2_hx == 5 && T.s2_hy == 7 &&
+          glyph_bad(scaled_bo, G, 16, 16, 27, 27) == 0,
+          "SC-30 before the change: the scaled glyph and its hotspot 5,7 are bound");
+
+    T.cursor_create_errno = ENOMEM;
+    gscan(k, PW, PH, 1); settle(k);
+    CHECK(kms_zero_copy(k) && !k->geo.scaled && T.bound == scaled_bo &&
+          T.s2_hx == 5 && T.s2_hy == 7 && T.mx + T.s2_hx == 103 && T.my + T.s2_hy == 204,
+          "SC-30 scaled to exact with no alternate buffer: the old hotspot still points to 103,204 (actual %d,%d)",
+          T.mx + T.s2_hx, T.my + T.s2_hy);
+
+    T.cursor_create_errno = 0;
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 100, 200);
+    CHECK(T.bound != scaled_bo && T.s2_hx == 3 && T.s2_hy == 4 && T.mx == 100 && T.my == 200 &&
+          glyph_bad(T.bound, G, 16, 16, 16, 16) == 0,
+          "SC-30 the next exact move restores the 1:1 glyph at the same pointer");
+    done(k);
+}
+
 #ifdef KZS_LIB
 /* Linked into kms-zc-scale-host-test (the production qdev-host.c display dispatch in front of this production kms-sink.c
  * and kernel model): this file's own cases are not run there; the functions below are its view of the model. */
@@ -817,6 +842,7 @@ int main(void)
     sc_cursor_fit();
     sc_terminal(2);
     sc_stale_ready();
+    sc_cursor_reverse_rescale();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
