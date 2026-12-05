@@ -1037,13 +1037,15 @@ static void cursor_sync(kms_t *k)
         k->cursor.on = true; k->cursor.bound = k->cursor.cur; k->cursor.epoch = k->crtc_epoch; k->cursor.sets++;
         k->cursor.clear_failed = false;
     }
-    /* the image's top-left on the CRTC: 1:1 the scanout's placement; scaled (KMS-ZC-SCALE) the guest's pointer
-     * (top-left + hotspot) mapped through the plane's scale, less the rendered glyph's (scaled) hotspot */
-    int32_t mx = k->cursor.x + k->ox, my = k->cursor.y + k->oy;
+    /* Place the bound glyph's hotspot at the mapped guest pointer, even if a failed rescale kept the old glyph. */
+    int64_t px = (int64_t)k->cursor.x + k->cursor.ohx;
+    int64_t py = (int64_t)k->cursor.y + k->cursor.ohy;
     if (k->zero_copy && k->geo.scaled) {
-        mx = k->geo.dx + (int32_t)scale_round((int64_t)k->cursor.x + k->cursor.ohx, k->geo.dw, k->geo.sw) - (int32_t)k->cursor.hot_x;
-        my = k->geo.dy + (int32_t)scale_round((int64_t)k->cursor.y + k->cursor.ohy, k->geo.dh, k->geo.sh) - (int32_t)k->cursor.hot_y;
+        px = scale_round(px, k->geo.dw, k->geo.sw);
+        py = scale_round(py, k->geo.dh, k->geo.sh);
     }
+    int32_t mx = (int32_t)(k->ox + px - k->cursor.hot_x);
+    int32_t my = (int32_t)(k->oy + py - k->cursor.hot_y);
     int r = drmModeMoveCursor(k->fd, k->crtc_id, mx, my);
     if (r < 0 && !k->cursor.move_failed)
         LOG("cursor: drmModeMoveCursor: %s: the plane stays where it was until a move is accepted", strerror(drm_err(r)));
