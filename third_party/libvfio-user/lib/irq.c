@@ -32,10 +32,13 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/eventfd.h>
+#include <unistd.h>
 
 #include "irq.h"
 
@@ -300,6 +303,54 @@ irqs_set_data_eventfd(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set,
     return 0;
 }
 
+/* (qdev-host, D-VFU-INTX-RESAMPLEFD) fd is an eventfd opened O_NONBLOCK (the shape whose drain is bounded). */
+static bool
+irqs_is_nonblocking_eventfd(int fd)
+{
+    char path[64], target[64];
+    ssize_t n;
+    int fl = fcntl(fd, F_GETFL);
+
+    if (fl < 0 || !(fl & O_NONBLOCK)) {
+        return false;
+    }
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    n = readlink(path, target, sizeof(target) - 1);
+    if (n < 0) {
+        return false;
+    }
+    target[n] = '\0';
+    return strcmp(target, "anon_inode:[eventfd]") == 0;
+}
+
+/*
+ * (qdev-host, D-VFU-INTX-RESAMPLEFD) SET_IRQS(INTx, UNMASK, DATA_EVENTFD), validated to start 0, count 1 and an
+ * opted-in context.  See vfu_setup_irq_intx_unmask_fd() in libvfio-user.h: no fd deassigns; an fd needs INTx as the
+ * trigger index (EINVAL), a non-blocking eventfd (EINVAL) and no live registration (EBUSY).  A refused fd is not
+ * consumed (the request cleanup closes it) and the registration is unchanged.  As vfio-pci, registering does not
+ * unmask; the client's following UNMASK does.
+ */
+static int
+irqs_set_intx_unmask_fd(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
+{
+    int err = 0;
+
+    pthread_mutex_lock(&vfu_ctx->irqs->lock);
+    if (msg->in.nr_fds == 0) {
+        irqs_set_intx_unmask_locked(vfu_ctx, -1);
+    } else if (vfu_ctx->irqs->trigger_index != VFIO_PCI_INTX_IRQ_INDEX ||
+               !irqs_is_nonblocking_eventfd(msg->in.fds[0])) {
+        err = EINVAL;
+    } else if (vfu_ctx->irqs->intx_unmask_efd != -1) {
+        err = EBUSY;
+    } else {
+        irqs_set_intx_unmask_locked(vfu_ctx, consume_fd(msg->in.fds, msg->in.nr_fds, 0));
+    }
+    pthread_mutex_unlock(&vfu_ctx->irqs->lock);
+    vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd: %s", err == 0 ? "set/cleared" : strerror(err));
+    return err == 0 ? 0 : ERROR_INT(err);
+}
+
 static int
 device_set_irqs_validate(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
 {
@@ -386,15 +437,16 @@ device_set_irqs_validate(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
         goto invalid;
     }
     /*
-     * (qdev-host, D-VFU-INTX-RESAMPLEFD) MASK/UNMASK with an eventfd, as Linux vfio-pci: UNMASK with DATA_EVENTFD is
-     * the INTx resamplefd of a KVM client (vfio_pci_set_intx_unmask; one vector, start 0); MASK with DATA_EVENTFD
-     * and an unmask eventfd for any other index are not supported.  The fd is kept and polled by the caller of
-     * vfu_run_ctx() (vfu_irq_intx_unmask_fd / vfu_irq_intx_unmask_signalled).
+     * (qdev-host, D-VFU-INTX-RESAMPLEFD) MASK/UNMASK with an eventfd: UNMASK with DATA_EVENTFD is the INTx
+     * resamplefd of a KVM client (as vfio-pci vfio_pci_set_intx_unmask: one vector, start 0), only on a context
+     * that opted in (vfu_setup_irq_intx_unmask_fd); MASK with DATA_EVENTFD and an unmask eventfd for any other
+     * index are not supported (EINVAL, as vfio-pci).  Admission: irqs_set_intx_unmask_fd().
      */
     if (d_type == VFIO_IRQ_SET_DATA_EVENTFD &&
         (a_type == VFIO_IRQ_SET_ACTION_MASK ||
          (a_type == VFIO_IRQ_SET_ACTION_UNMASK &&
-          (irq_set->index != VFIO_PCI_INTX_IRQ_INDEX || irq_set->start != 0 || irq_set->count != 1)))) {
+          (!vfu_ctx->intx_unmask_fd_ok || irq_set->index != VFIO_PCI_INTX_IRQ_INDEX || irq_set->start != 0 ||
+           irq_set->count != 1)))) {
         line = __LINE__;
         goto invalid;
     }
@@ -437,18 +489,19 @@ handle_device_set_irqs(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
     case VFIO_IRQ_SET_ACTION_MASK:
     case VFIO_IRQ_SET_ACTION_UNMASK:
         if ((irq_set->flags & VFIO_IRQ_SET_DATA_TYPE_MASK) == VFIO_IRQ_SET_DATA_EVENTFD) {
+            return irqs_set_intx_unmask_fd(vfu_ctx, msg);
+        }
+        if ((irq_set->flags & VFIO_IRQ_SET_ACTION_TYPE_MASK) == VFIO_IRQ_SET_ACTION_MASK &&
+            irq_set->index == VFIO_PCI_INTX_IRQ_INDEX) {
             /*
-             * (qdev-host, D-VFU-INTX-RESAMPLEFD) the INTx resamplefd (validated: UNMASK, INTx, start 0, count 1):
-             * an fd replaces the previous one, none (the client's fd -1) clears it.  As vfio-pci, setting it does
-             * not unmask by itself; the client's following UNMASK does.
+             * (qdev-host, D-VFU-INTX-RESAMPLEFD) VFIO-user policy: the client's INTx MASK ends the resample
+             * registration.  QEMU masks INTx exactly at the KVM route edges (vfio_intx_disable_kvm before it
+             * removes the irqfd and resumes userspace delivery, vfio_intx_enable_kvm before a new registration);
+             * Linux drops the virqfd when the client closes the eventfd, which the server cannot observe.
              */
-            int fd = msg->in.nr_fds == 1 ? consume_fd(msg->in.fds, msg->in.nr_fds, 0) : -1;
-
             pthread_mutex_lock(&vfu_ctx->irqs->lock);
-            irqs_set_intx_unmask_locked(vfu_ctx, fd);
+            irqs_set_intx_unmask_locked(vfu_ctx, -1);
             pthread_mutex_unlock(&vfu_ctx->irqs->lock);
-            vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd=%d", fd);
-            return 0;
         }
         irqs_set_state(vfu_ctx, irq_set);
         return 0;
@@ -546,30 +599,42 @@ vfu_irq_intx_unmask_signalled(vfu_ctx_t *vfu_ctx)
         .flags = VFIO_IRQ_SET_ACTION_UNMASK | VFIO_IRQ_SET_DATA_NONE,
         .index = VFIO_PCI_INTX_IRQ_INDEX, .start = 0, .count = 1,
     };
-    struct pollfd p = { .fd = -1, .events = POLLIN };
     eventfd_t val;
+    int fd, ret = 0, err = 0;
 
     assert(vfu_ctx != NULL);
     if (vfu_ctx->irqs == NULL) {
         return 0;
     }
-    /* only the request thread changes the fd (vfu_run_ctx), and it is the caller: no close can race the read */
+    /*
+     * One read, under the lock that every retirement takes, so the fd cannot be closed (or its number reused) during
+     * it.  Bounded: admission required O_NONBLOCK, and it is checked again here (the file status flags are shared
+     * with the client's copy); a fd that lost it is not read.
+     */
     pthread_mutex_lock(&vfu_ctx->irqs->lock);
-    p.fd = vfu_ctx->irqs->intx_unmask_efd;
-    pthread_mutex_unlock(&vfu_ctx->irqs->lock);
-    if (p.fd < 0 || vfu_ctx->irq_count[VFIO_PCI_INTX_IRQ_INDEX] == 0) {
-        return 0;
-    }
-    /* the fd is the client's eventfd: do not rely on its O_NONBLOCK */
-    if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) {
-        return 0;
-    }
-    if (eventfd_read(p.fd, &val) < 0) {
-        if (errno == EAGAIN) {
-            return 0;
+    fd = vfu_ctx->irqs->intx_unmask_efd;
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL);
+
+        if (fl < 0 || !(fl & O_NONBLOCK)) {
+            ret = -1;
+            err = EWOULDBLOCK;
+        } else if (eventfd_read(fd, &val) < 0) {
+            if (errno != EAGAIN) {
+                ret = -1;
+                err = errno;
+            }
+        } else {
+            ret = 1;
         }
-        vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd %d read: %m", p.fd);
-        return -1;
+    }
+    pthread_mutex_unlock(&vfu_ctx->irqs->lock);
+    if (ret < 0) {
+        vfu_log(vfu_ctx, LOG_DEBUG, "INTx unmask fd %d: %s", fd, strerror(err));
+        return ERROR_INT(err);
+    }
+    if (ret == 0) {
+        return 0;
     }
     /* the guest's EOI: what SET_IRQS(INTx, UNMASK, DATA_NONE) does */
     irqs_set_state(vfu_ctx, &unmask);

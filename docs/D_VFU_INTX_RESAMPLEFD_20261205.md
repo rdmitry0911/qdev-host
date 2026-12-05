@@ -42,14 +42,41 @@ The warning text is QEMU's error for exactly this request's failure, and the ref
 laptop's kernel (7.3.5-1-pve, arm64 vGICv3) passes `kvm_irqchip_add_irqfd_notifier_gsi` with a resamplefd: QEMU
 only sends the request after that succeeds (osx-over-proxmox analysis). Nothing else in the chain refuses.
 
-## Change
-- libvfio-user (qdev-host patch): accept UNMASK/DATA_EVENTFD for INTx (start 0, count 1); keep the fd (replace on a
-  new fd, close on fd -1, on INTx disable and on a lost client; a device reset keeps it); MASK/DATA_EVENTFD and
-  non-INTx UNMASK/DATA_EVENTFD stay EINVAL. New API `vfu_irq_intx_unmask_fd(ctx, &gen)` and
+## Change (R1; superseded in part by R2 below)
+- libvfio-user (qdev-host patch): accept UNMASK/DATA_EVENTFD for INTx (start 0, count 1); keep the fd (close on
+  fd -1, on INTx disable and on a lost client; a device reset keeps it); MASK/DATA_EVENTFD and non-INTx
+  UNMASK/DATA_EVENTFD stay EINVAL. R1 replaced a live registration with a new fd; that was a VFIO-user choice, not
+  Linux behaviour (Linux: EBUSY), and R2 drops it. New API `vfu_irq_intx_unmask_fd(ctx, &gen)` and
   `vfu_irq_intx_unmask_signalled(ctx)` (drain the eventfd, run the INTx state callback with mask = false).
 - qdev-host.c: after every `vfu_run_ctx()`, re-sync a GLib watch on that fd (generation-checked); on readability call
   `vfu_irq_intx_unmask_signalled()`. Plugin-agnostic: uniq-vgpu and apple-videotoolbox get the same callback as for
   the UNMASK message. MSI and `irq=msi` are unchanged (no INTx index, the request stays EINVAL).
+
+## R2 (audit 2026-12-05T12:07:40Z CHANGES_REQUESTED)
+1. Route-only retirement. QEMU's route notifier (`vfio_intx_update` -> `vfio_intx_disable_kvm`, hw/vfio/pci.c
+   :255-305) masks, removes the KVM irqfd, closes only its own copy, resumes userspace delivery and unmasks; Linux
+   drops the virqfd on the eventfd's last close, which the vfio-user server cannot see (its SCM_RIGHTS copy keeps it
+   open). Paired client checked (/srv/project/qemu ae7f3f939f): it sends nothing explicit on that path; its only
+   INTx MASK sends are :178 (`vfio_intx_enable_kvm`, before registering) and :266 (`vfio_intx_disable_kvm`, before
+   the irqfd removal). VFIO-user policy, server side: the client's INTx MASK retires the resample registration (closes
+   the fd, generation bump; the qdev-host watch is re-synced right after that request). So the old route's fd ends
+   before userspace delivery resumes, and an EOI still queued on it is never read. No QEMU change: the deployed
+   client is the stock pve-qemu-kvm vfio-user client (VM 102: pve-qemu-kvm 11.1.3-4 recorded, apple-virgl merge
+   4c63f1518a), which a server-side
+   policy covers as is; a QEMU deassign would also need a patched pve-qemu on every host.
+2. Admission, as Linux where it can be (vfio_pci_set_intx_unmask, vfio_virqfd_enable, v6.8): accepted only while
+   INTx is the trigger index (EINVAL otherwise), only a non-blocking eventfd (EINVAL; `/proc/self/fd` link
+   `anon_inode:[eventfd]` + O_NONBLOCK; QEMU's event notifiers are EFD_NONBLOCK, util/event_notifier-posix.c:43), a
+   second fd while one is live is EBUSY; a refused fd keeps the prior registration. The drain is one non-blocking
+   read under the lock every retirement takes (O_NONBLOCK re-checked), so it is bounded and cannot race a close.
+   Removal forms: TRIGGER/DATA_NONE count 0 (vfio_intx_disable) and TRIGGER/DATA_EVENTFD without an fd both clear
+   libvfio-user's trigger index and close the resamplefd (Linux keeps INTx mode on the second form; here INTx
+   delivery has no trigger left, documented in libvfio-user.h).
+3. Asynchronous plugin quiesce: the resamplefd is opt-in (`vfu_setup_irq_intx_unmask_fd`, default EINVAL).
+   qdev-host opts in only when it installed its own synchronous quiesce wrapper (`v2.quiesce`; it never returns
+   EBUSY), so every request, reset and quiesce completion runs on the main loop that owns the watch. ABI-1 plugins or
+   ones without v2 quiesce keep the UNMASK message path (and QEMU's warning). The synchronous lost-client reset
+   receipt is kept (R23, H13).
 
 ## Verification plan
 - Native: `plugins/uniq-vgpu/pvg_intx_test.c` on the real libvfio-user context with the production pvg-intx.c, the

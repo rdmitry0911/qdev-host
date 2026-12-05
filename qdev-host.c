@@ -433,6 +433,11 @@ static void setup_vfu(void)
         LOG("dma setup: %s", strerror(errno)); host_log_exit(1);
     }
     if (v2.quiesce) vfu_setup_device_quiesce_cb(vfu, quiesce_cb);
+    /* D-VFU-INTX-RESAMPLEFD: offer the KVM client's INTx resamplefd only when every request, reset and quiesce
+     * completes on this main loop: the host's own synchronous quiesce wrapper (it never returns EBUSY).  A plugin
+     * without it (ABI 1, or no v2 quiesce) may quiesce asynchronously (vfu_device_quiesced() from its thread could
+     * close the fd behind this loop's watch): its client keeps the userspace INTx path (UNMASK messages). */
+    if (v2.quiesce && vfu_setup_irq_intx_unmask_fd(vfu) < 0) { LOG("INTx resamplefd: %s", strerror(errno)); host_log_exit(1); }
     if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); host_log_exit(1); }
     __atomic_store_n(&vfu_realized, 1, __ATOMIC_RELEASE);
     vfu_watch = g_unix_fd_add(vfu_get_poll_fd(vfu), G_IO_IN, vfu_io_cb, NULL);
