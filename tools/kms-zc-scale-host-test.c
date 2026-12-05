@@ -53,7 +53,8 @@ static void check(bool ok, const char *what, ...)
 #define PSLOT 16384u
 #define GW 64
 #define GH 48
-static int pfd = -1;
+static int pfd = -1, p_scanout_fd = -1;
+static uint32_t p_width, p_height;             /* geometry may change while this memfd still has capacity */
 static int front, held = -1, prev = -1;        /* the slot of the next fetch; the last two fetched */
 static int fetches, fetch_violations, write_violations;
 static uint64_t pseq;
@@ -65,11 +66,11 @@ static bool p_get_scanout(void *c, qdp_scanout *out)
     (void)c;
     fetches++;
     if (p_off_once) { p_off_once = false; *out = (qdp_scanout){ .enabled = false }; return true; }
-    prev = held; held = front;
+    if (held != front) { prev = held; held = front; }
     int s = on_screen();
     if (s >= 0 && s != held && s != prev) fetch_violations++;   /* the slot on screen left the producer's pair */
-    *out = (qdp_scanout){ .enabled = true, .fd = pfd, .offset = (uint32_t)front * PSLOT, .width = GW, .height = GH,
-                          .stride = GW * 4, .pixman_format = 0x20020888u };
+    *out = (qdp_scanout){ .enabled = true, .fd = p_scanout_fd, .offset = (uint32_t)front * PSLOT,
+                          .width = p_width, .height = p_height, .stride = p_width * 4, .pixman_format = 0x20020888u };
     return true;
 }
 static bool p_get_cursor(void *c, qdp_cursor *out) { (void)c; (void)out; return false; }
@@ -86,10 +87,15 @@ static int produce(void)
     if (s == on_screen()) write_violations++;
     uint8_t px[GW * 4];
     memset(px, (int)(0x10 + ++pseq), sizeof(px));
-    for (int y = 0; y < GH; y++)
-        if (pwrite(pfd, px, sizeof(px), (off_t)s * PSLOT + (off_t)y * GW * 4) != (ssize_t)sizeof(px)) { perror("pwrite"); exit(2); }
+    size_t stride = p_width * 4;
+    for (uint32_t y = 0; y < p_height; y++) {
+        if (pwrite(pfd, px, stride, (off_t)s * PSLOT + (off_t)y * stride) != (ssize_t)stride) {
+            perror("pwrite");
+            exit(2);
+        }
+    }
     front = s;
-    qdp_frame_info f = { .seq = pseq, .x = 0, .y = 0, .w = GW, .h = GH };
+    qdp_frame_info f = { .seq = pseq, .x = 0, .y = 0, .w = p_width, .h = p_height };
     host_frame_ready(NULL, &f);
     wake_cb(wake_fd, G_IO_IN, NULL);               /* the main loop's wake */
     return s;
@@ -101,8 +107,10 @@ static void fixture_init(void)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat)); memset(&v2, 0, sizeof(v2));
     front = 0; held = prev = -1; fetches = fetch_violations = write_violations = 0; pseq = 0;
+    p_width = GW; p_height = GH; p_off_once = false;
     pfd = memfd_create("kms-zc-scale-host-producer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (pfd < 0 || ftruncate(pfd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
+    p_scanout_fd = pfd;
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd < 0) { perror("eventfd"); exit(2); }
     ops = &p_plugin; priv = NULL; abi = 4; v2.get_cursor = p_get_cursor; v2.flags = p_plugin.flags;
@@ -114,8 +122,10 @@ static void fixture_init(void)
 }
 static void fixture_finish(void)
 {
+    kzs_refuse(0, 0, 0, 0);
     kzs_done();
     disp_unmap(); g_ptr_array_free(disp.sinks, TRUE); g_ptr_array_free(listeners, TRUE);
+    if (p_scanout_fd != pfd) close(p_scanout_fd);
     close(wake_fd); close(pfd); wake_fd = pfd = -1; kms = NULL;
 }
 static int fire_timers(int max) { int n = 0; while (n < max && kzs_fire_timers()) n++; return n; }
@@ -177,7 +187,8 @@ static void sh_stale_ready(void)
     produce(); kzs_events();                       /* slot 1 flipped in: the host's wait callback registered */
     p_off_once = true;
     produce();                                     /* the scanout off: CRTC off, nothing in flight, the callback queued */
-    produce();                                     /* slot 2 (pair 1,2): on again, the scaled mode set */
+    produce();                                     /* slot 2 (pair 1,2): on again */
+    if (disp.zc_wait) kzs_fire_idle();              /* finish the acknowledged off, allowing on to queue its own idle */
     bool queued = kzs_idle_queued();
     int on = on_screen();
     produce();                                     /* slot 0 (pair 2,0): a flip, in flight; slot 2 on screen */
@@ -197,12 +208,113 @@ static void sh_stale_ready(void)
     fixture_finish();
 }
 
+/* The old scaled import remains on screen if both commits for a smaller geometry fail. The producer
+ * keeps using the same three memfd slots, so a third distinct fetch would let it write the old slot. */
+static void sh_mode_change(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    p_width = GW - 8;
+    kzs_refuse(0, EINVAL, EINVAL, EINVAL);
+    produce();
+    produce();                                     /* a frame waiting in the third slot */
+    int fired = fire_timers(2);
+    produce();                                     /* still parked, or a write to the old slot if it escaped */
+    check(on_screen() == 0 && kzs_imports_live() > 0 && disp.cur.width == p_width &&
+          disp.zc_wait && kzs_parked() && fired == 2 && fetches == 2 &&
+          fetch_violations == 0 && write_violations == 0,
+          "SH-05 remode refused: old slot 0 stays protected while the newer geometry waits "
+          "(screen %d, fetches %d, retries %d, violations %d/%d)",
+          on_screen(), fetches, fired, fetch_violations, write_violations);
+    kzs_refuse(0, EINVAL, 0, EINVAL);
+    fire_timers(1);
+    kzs_events();
+    check(on_screen() == -2 && kzs_imports_live() == 0 && !disp.zc_wait && !kzs_parked() &&
+          fetches == 3 && disp.seq == pseq && !fetch_violations && !write_violations,
+          "SH-05 remode retry: copied mode acknowledged and imports gone before the queued fetch "
+          "(screen %d, fetches %d, violations %d/%d)",
+          on_screen(), fetches, fetch_violations, write_violations);
+    fixture_finish();
+}
+
+static void sh_mode_change_off(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    p_width = GW - 8;
+    kzs_refuse(0, EINVAL, EINVAL, 0);
+    produce();
+    check(on_screen() == -1 && kzs_imports_live() == 0 && fetches == 2 && disp.zc_wait,
+          "SH-06 remode: acknowledged CRTC off clears the old import before deferred fetch "
+          "(screen %d, fetches %d, waiting %d)", on_screen(), fetches, disp.zc_wait);
+    kzs_fire_idle();
+    kzs_refuse(0, EINVAL, 0, 0);
+    produce();
+    kzs_events();
+    check(on_screen() == -2 && !disp.zc_wait && !kzs_parked() && fetches == 3 &&
+          disp.seq == pseq && !fetch_violations && !write_violations,
+          "SH-06 remode: next frame restores copied mode after acknowledged off (screen %d, fetches %d)",
+          on_screen(), fetches);
+    fixture_finish();
+}
+
+/* An explicit off is different from the temporary CRTC-off exit from an enabled mode. */
+static void sh_off_refused(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    kzs_refuse(0, 0, 0, EINVAL);                     /* copying would succeed, but the guest wants off */
+    p_off_once = true;
+    produce();
+    kzs_fire_idle();
+    int fired = fire_timers(2);
+    check(on_screen() == 0 && !disp.cur.enabled && disp.zc_wait && kzs_parked() && fired == 2,
+          "SH-07 guest off refused: only retry off, keeping the old import and gate (screen %d, retries %d)",
+          on_screen(), fired);
+    kzs_refuse(0, 0, 0, 0);
+    fire_timers(1);
+    check(on_screen() == -1 && kzs_imports_live() == 0 && !disp.cur.enabled && !disp.zc_wait && !kzs_parked(),
+          "SH-07 guest off acknowledged: release imports and wait for an explicit on (screen %d)", on_screen());
+    produce();
+    kzs_events();
+    check(kzs_scaled_at(5, 0, 85, 64) && on_screen() >= 0 && !fetch_violations && !write_violations,
+          "SH-07 explicit on restores scaled zero-copy");
+    fixture_finish();
+}
+
+/* The host sees a MODE when the descriptor fd changes. An alias of the same memfd keeps the
+ * producer's three-slot oracle unchanged, and the same KMS geometry still chooses a page flip. */
+static void sh_mode_classified_flip(void)
+{
+    fixture_init();
+    kzs_fire_idle();
+    p_scanout_fd = dup(pfd);
+    if (p_scanout_fd < 0) { perror("dup memfd"); exit(2); }
+    produce();
+    produce();
+    kzs_fire_idle();
+    produce();
+    check(kzs_flip_pending() && disp.zc_wait && on_screen() == 0 && fetches == 2 &&
+          !fetch_violations && !write_violations,
+          "SH-08 fd change still flips asynchronously: keep slot 0 protected until vblank "
+          "(screen %d, fetches %d, violations %d/%d)", on_screen(), fetches, fetch_violations, write_violations);
+    kzs_events();
+    check(on_screen() == 2 && !disp.zc_wait && fetches == 3 && disp.seq == pseq &&
+          !fetch_violations && !write_violations,
+          "SH-08 vblank releases the queued fetch once (screen %d, fetches %d)", on_screen(), fetches);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     sh_exits(true);
     sh_exits(false);
     sh_stale_ready();
+    sh_mode_change();
+    sh_mode_change_off();
+    sh_off_refused();
+    sh_mode_classified_flip();
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
