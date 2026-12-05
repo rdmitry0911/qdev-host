@@ -1,0 +1,34 @@
+[==========] tests: Running 15 test(s).
+[ RUN      ] test_dma_map_mappable_without_fd
+[       OK ] test_dma_map_mappable_without_fd
+[ RUN      ] test_dma_map_without_fd
+[       OK ] test_dma_map_without_fd
+[ RUN      ] test_dma_map_return_value
+[       OK ] test_dma_map_return_value
+[ RUN      ] test_handle_dma_unmap
+[       OK ] test_handle_dma_unmap
+[ RUN      ] test_dma_controller_add_region_no_fd
+[       OK ] test_dma_controller_add_region_no_fd
+[ RUN      ] test_dma_controller_add_region_fd_deduplication
+[       OK ] test_dma_controller_add_region_fd_deduplication
+[ RUN      ] test_dma_controller_add_region_twice
+[       OK ] test_dma_controller_add_region_twice
+[ RUN      ] test_dma_controller_remove_region_mapped
+[       OK ] test_dma_controller_remove_region_mapped
+[ RUN      ] test_dma_controller_remove_region_unmapped
+[       OK ] test_dma_controller_remove_region_unmapped
+[ RUN      ] test_dma_addr_to_sgl
+[       OK ] test_dma_addr_to_sgl
+[ RUN      ] test_dma_controller_add_region_unaligned_offset
+[       OK ] test_dma_controller_add_region_unaligned_offset
+[ RUN      ] test_vfu_setup_device_dma
+[       OK ] test_vfu_setup_device_dma
+[ RUN      ] test_device_is_stopped_and_copying
+[       OK ] test_device_is_stopped_and_copying
+[ RUN      ] test_cmd_allowed_when_stopped_and_copying
+[       OK ] test_cmd_allowed_when_stopped_and_copying
+[ RUN      ] test_should_exec_command
+[       OK ] test_should_exec_command
+[==========] tests: 15 test(s) run.
+[  PASSED  ] 15 test(s).
+rc=0

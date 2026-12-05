@@ -123,7 +123,7 @@ tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump
 tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
@@ -146,6 +146,14 @@ tools/control-dump-test: tools/control-dump-test.c tools/control-dump-hold.so
 control-dump-test: qdev-host plugins/test-v2/test-v2.so tools/control-dump-test
 	tools/control-dump-test control
 	tools/control-dump-test signal
+
+# D-VFU-INTX-RESAMPLEFD: the real qdev-host + test-v2 keep and watch a KVM client's INTx resamplefd (set, replace,
+# clear, INTx disable, lost client).  No VM, KVM or GPU.
+tools/intx-resamplefd-test: tools/intx-resamplefd-test.c plugins/uniq-vgpu/vfu_mini_client.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $<
+
+intx-resamplefd-test: qdev-host plugins/test-v2/test-v2.so tools/intx-resamplefd-test
+	tools/intx-resamplefd-test
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
 kms-cursor-e01: tools/kms-cursor-test

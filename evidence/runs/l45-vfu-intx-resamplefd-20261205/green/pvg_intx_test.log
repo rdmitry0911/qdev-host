@@ -1,0 +1,65 @@
+== A: level state
+PASS: A1 first raise asserts (line down, unmasked)
+PASS: A2 raise while asserted: no new edge (held)
+PASS: A3 UNMASK with a raise after the assertion and no source acknowledged: re-assert
+PASS: A4 UNMASK with no raise since the last assertion: line stays down
+PASS: A5 repeated UNMASK without a raise: still nothing (no storm)
+PASS: A6 UNMASK after the GPU handler read every raise: deasserted (suppressed 1)
+PASS: A7 raise after the handler's read: re-assert (no loss)
+PASS: A8 an acknowledging source (mapper) has not read since the raise: re-assert
+PASS: A9 both sources read after the raise: deasserted
+PASS: A10 client MASK
+PASS: A11 raise while masked: no edge
+PASS: A12 UNMASK: the masked raise asserts
+PASS: A13 re-assert requested ...
+PASS: A14 ... cancelled: the next raise asserts
+PASS: A15 ack registers: 0x1014/0x1018 GPU, 0x1250 mapper, nothing else (0x1254, KICK 0x1020, RING_BASE 0x1230)
+== B: irq=auto over libvfio-user
+PASS: B1 config: INTA# (pin 1) and the MSI capability
+PASS: B2 no trigger index before the client sets an eventfd
+PASS: B3 raise with nothing enabled: dropped, as on PCI
+PASS: B4 SET_IRQS INTx eventfd: trigger index INTx
+PASS: B5 raise: ASSERT (INTx eventfd signalled once)
+PASS: B6 raise while asserted: no second edge
+PASS: B7 client EOI + UNMASK, no handler read yet: re-ASSERT
+PASS: B8 handler read 0x1018, UNMASK, no raise since: line stays down
+PASS: B9 two raises, handler read 0x1014 after both, UNMASK: deasserted (no spurious re-assert)
+PASS: B10 raise after the handler's read: re-ASSERT after UNMASK (no loss)
+PASS: B11 read and UNMASK: down
+PASS: B12 mapper active, only the GPU read after the raises: re-ASSERT
+PASS: B13 both handlers read: down
+PASS: B14 client MASK
+PASS: B15 raise while masked: no edge; UNMASK: ASSERT
+PASS: B16 three UNMASKs without a raise: nothing (no storm)
+PASS: B17 KVM enable order MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD), UNMASK: the resamplefd is accepted and kept
+PASS: B18 MASK with DATA_EVENTFD and an MSI UNMASK eventfd refused (EINVAL); the INTx resamplefd unchanged
+PASS: R1 raise: ASSERT (the INTx eventfd, KVM raises the guest line)
+PASS: R2 second raise held; guest EOI (resamplefd), no handler read: re-ASSERT
+PASS: R3 both handlers read, EOI: line stays down
+PASS: R4 raise after the handlers' reads: re-ASSERT at EOI (no loss)
+PASS: R5 repeated EOIs without a raise: nothing (no storm)
+PASS: R6 a new resamplefd replaces the previous one
+PASS: R7 the replaced fd is no longer read (no re-ASSERT from it)
+PASS: R8 EOI on the new fd: the held raise re-ASSERTs
+PASS: R9 SET_IRQS(INTx, UNMASK, DATA_EVENTFD) without an fd clears it (vfio-pci fd -1)
+PASS: R10 cleared: the userspace UNMASK message path still re-ASSERTs
+PASS: R11 a device reset keeps the resamplefd (vfio-pci; QEMU disables INTx before a reset)
+PASS: R12 disabling INTx closes the resamplefd (vfio_intx_disable)
+PASS: R13 INTx enabled again
+PASS: B19 guest enables MSI (client disables INTx, sets the MSI eventfd): trigger index MSI
+PASS: B20 MSI preferred: three raises = three messages, no INTx
+PASS: B21 back to INTx
+PASS: B22 INTx state started again (line down, unmasked): ASSERT
+PASS: R14 resamplefd set before the client goes
+PASS: R15 the lost client's resamplefd is closed (irqs_reset)
+== B: irq=intx and irq=msi
+PASS: B23 irq=intx config: INTA#, no MSI capability (the guest must use INTx)
+PASS: B24 irq=intx: the client cannot set an MSI eventfd
+PASS: B25 irq=intx: INTx eventfd
+PASS: B26 irq=intx: ASSERT
+PASS: B27 irq=msi (default) config: unchanged, no INTx pin, MSI capability
+PASS: B28 irq=msi: no INTx eventfd
+PASS: B29 irq=msi: MSI eventfd
+PASS: B30 irq=msi: one message per raise, no INTx state
+pvg_intx_test: 60 checks, 0 failures
+rc=0

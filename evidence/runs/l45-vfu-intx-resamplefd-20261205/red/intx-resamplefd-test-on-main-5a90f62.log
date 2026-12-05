@@ -1,0 +1,36 @@
+FAIL: H1 QEMU KVM order MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD), UNMASK: accepted by qdev-host
+FAIL: H2 EOI signal on the resamplefd: the host's main loop consumes it
+FAIL: H3 later EOIs: still watched
+FAIL: H4 a new resamplefd
+FAIL: H5 the replaced fd is no longer watched, the new one is
+FAIL: H6 SET_IRQS without an fd clears it: no longer watched
+FAIL: H7 set again: watched
+PASS: H8 INTx disabled (vfio_intx_disable): the host closed it, no longer watched
+FAIL: H9 set before the client goes
+PASS: H10 lost client: the host closed its resamplefd, no longer watched
+FAIL: H11 the next client's resamplefd is watched
+PASS: H12 MASK with DATA_EVENTFD refused (EINVAL)
+
+[W6 host level=2 seq=1 part=1 more=0] qdev-host: plugin test-v2 0.1 (ABI 2, plugin damage) [W6-END]
+qdev-host: test-v2: test-v2 640x480, irq_hz 0, fps 30
+
+[W6 host level=2 seq=2 part=1 more=0] qdev-host: vfio-user socket /tmp/qmac-intx.DBRmzU/dev.sock [W6-END]
+
+[W6 host level=2 seq=3 part=1 more=0] qdev-host: scanout on 640x480 stride 2560 fmt 0x20020888 [W6-END]
+
+[W6 host level=2 seq=4 part=1 more=0] qdev-host: client attached [W6-END]
+qdev-host: test-v2: reset type 1 (quiesced)
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0)
+
+[W6 host level=2 seq=5 part=1 more=0] qdev-host: client detached, device state kept, waiting for the next client [W6-END]
+
+[W6 host level=2 seq=6 part=1 more=0] qdev-host: client attached [W6-END]
+qdev-host: test-v2: reset type 1 (quiesced)
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0)
+
+[W6 host level=2 seq=7 part=1 more=0] qdev-host: client detached, device state kept, waiting for the next client [W6-END]
+
+[W6 host level=2 seq=8 part=1 more=0] qdev-host: terminating [W6-END]
+qdev-host: test-v2: teardown: irqs ok 0 dropped 0 (trigger avg 0 ns max 0 ns), frames 214, quiesces 2, compares 0, regions at lost connection 0, violations 0
+PASS: H13 no INTx resamplefd error in the host log
+intx-resamplefd-test: 13 checks, 9 failures
