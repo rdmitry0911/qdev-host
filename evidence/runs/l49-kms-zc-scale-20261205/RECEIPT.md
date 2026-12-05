@@ -15,6 +15,19 @@ stand has not been done and is scheduled by the coordinator.
 | ASan+UBSan (`-O1 -fsanitize=address,undefined`): scale / cursor / preferred-fallback | 44c7f3e | 47/0, 98/0, 11/0; no sanitizer report |
 | `make qdev-host` (x86_64) | 44c7f3e | builds without warnings |
 
+## R2 (QMAC 20261205T133721Z items 1-3): tests af43a2f, fix 281298a
+
+| Gate | Source | Result |
+|---|---|---|
+| `make kms-zc-scale-test` (SC-01..26) | RED: R2 tests + R1 `kms-sink.c` 44c7f3e | 69 checks, **14 failed** (SC-16/17/18, SC-20/21 x2 each, SC-22, SC-24, SC-25 x2, SC-26 x2) |
+| `make kms-zc-scale-test` | GREEN: 281298a | 69 / 0 |
+| `tools/kms-cursor-test`; `--e01`; `--dump`; preferred-fallback; `run-kms-zc-flip-test.sh` | 281298a | 98/0; 171366 runs / 0 failed; 7/0; 11/0; 16/0 |
+| ASan+UBSan scale / cursor | 281298a | 69/0, 98/0; no sanitizer report |
+| `make qdev-host` (x86_64) | 281298a | builds |
+| arm64 `kms-sink.o` object compile (clang `--target=aarch64-linux-gnu`, sysroot `_sysroot-trixie-arm64-20261128`) | 281298a | no warnings. This is not the arm64 package build, which remains a deployment gate. |
+
+The R1 rows below keep their original scope. The R2 GREEN run includes the 47 R1 checks unchanged.
+
 ## How the RED was built
 
 The RED build uses `git archive origin/main kms-sink.c kms-sink.h screen-dump.[ch] ppm-format.h` together with the

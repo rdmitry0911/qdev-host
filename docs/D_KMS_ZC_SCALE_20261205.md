@@ -71,6 +71,45 @@
   - ASan+UBSan.
   - The stand run on VM 102 is scheduled by the coordinator; the steps are in the audit request.
 
+## R2 (QMAC ruling 20261205T133721Z, CHANGES_REQUESTED)
+
+1. **The primary plane** comes only from the target CRTC's own association, checked in this order:
+   - the one primary plane bound to the CRTC now, which is remembered;
+   - if the CRTC is unbound, the remembered plane, provided it is still unbound;
+   - otherwise the one compatible unbound primary, if there is exactly one.
+
+   A primary plane bound to another CRTC is never taken. If none of these applies, the plane is "not identifiable"
+   and the sink falls back to the centred copy.
+
+   Pinned by:
+   - SC-16: a dedicated primary of a second CRTC;
+   - SC-17: a plane bound to another CRTC that is listed first;
+   - SC-18/19: two unbound primaries, without and with a remembered association.
+2. **A refused scaled transition is terminal.** It starts when the scaled re-commit after 3 refused flips is refused
+   too, or after 64 refused flips including EBUSY. `zc_scaled_to_copy()` then takes the copy path with the wanted
+   frame:
+   - the imports go only after the copied SETCRTC is acknowledged;
+   - if that SETCRTC is refused as well, the old import stays on screen, nothing is wanted, and the host's fetch gate
+     opens;
+   - one log line per geometry.
+
+   Pinned by:
+   - SC-20: the copy path, then the next mode is scaled again;
+   - SC-21: the copy is refused too, then the next frame advances;
+   - SC-22: EBUSY once is retried; EBUSY without end is bounded.
+
+   Exact modes keep their retry behaviour, covered by the existing Z and E-01 tests.
+3. **Cursor at large scale.** A scaled glyph larger than the cursor plane is drawn at the largest uniform scale that
+   fits, so the whole glyph and its hotspot stay on the plane; this is logged once per image and scale. A rescale
+   that finds no free buffer keeps the last glyph with its own hotspot, so the pointer still lands right. The new
+   scale is retried at the next event without a new DEFINE.
+
+   Pinned by:
+   - SC-23: the boundary, a 64x64 glyph exactly at the plane size;
+   - SC-24: 17x17 at x4;
+   - SC-25: 16x16 and 16x8 at x9;
+   - SC-26: the failed rescale.
+
 ## Not changed: the guest's "Default" mode
 
 The guest showed "1440 x 1080 (Default)". The plugin does not mark it.
