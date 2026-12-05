@@ -116,6 +116,53 @@
    the fitted raster. `cursor_render` uses the dimensions returned by `cursor_fill` to bound the rounded hotspot.
    SC-27 checks the full raster and the screen pointer position (618,272) through the native software model.
 
+## R3 (QMAC ruling 20261205T141828Z, CHANGES_REQUESTED)
+
+**Item 2** is taken as is from the auditor's donor `audit-fix/l49-edge-hotspot-20261205T1419Z` @ 52c878f (RED
+a3fb864, GREEN 5487757; fast-forward).
+
+**Item 1: the scanned slot stays in the producer's pair.** The contract is `QDP_F_SCANOUT_RETAIN2`: the plugin keeps
+only the last two fetched slots unwritten. While a producer slot is on screen, the host's fetch gate must stay shut
+until an acknowledged commit takes it off. R2 broke this in one place: after the copied SETCRTC was refused it cleared
+the wanted slot, so the host could fetch a third slot while slot A was still scanned. That retired A, and the producer
+could write it.
+
+`zc_scaled_exit()` replaces `zc_scaled_to_copy()` and tries the display exits in order. The gate opens only after one
+is acknowledged.
+1. **The copied mode set.** It carries the wanted frame, centred 1:1. The imports are released after the SETCRTC is
+   acknowledged.
+2. **The CRTC off** (SETCRTC 0). The imports are released and the screen is dark. `resume_copy` then lets the host's
+   next frame, through `kms_update`, set the copied mode again; this is retried per frame.
+3. **Both refused: parked, the terminal state.**
+   - The scanned import stays on screen and imported.
+   - The wanted slot stays latched (`zc_want`), so the gate stays shut and the producer's pair is still {A, wanted}.
+   - The exits are retried every `ZC_PARK_RETRY_MS` (1 s) until one is acknowledged. One line is logged.
+
+`zc_ready_cb()`, the queued idle callback, now checks the live state: a flip in flight or a latched slot keeps the
+host waiting. Before, a callback queued by an earlier scanout that left nothing in flight could release the wait of a
+newer flip.
+
+Pinned by:
+- In `tools/kms-zc-scale-test.c`:
+  - SC-20/21 now also check that the gate opens only when no import is on screen.
+  - SC-21 is rewritten: the copy is refused and the CRTC off acknowledged, then the next frame resumes the copied mode.
+    The R2 expectation was an open gate with A still scanned, which the auditor rejected.
+  - SC-28: parked, a still-refused retry, then an acknowledged retry.
+  - SC-29: a queued callback with a newer flip in flight.
+- In the new `tools/kms-zc-scale-host-test.c` (`tools/run-kms-zc-scale-host-test.sh`): the production qdev-host.c
+  display dispatch in front of the production kms-sink.c, with a retain-two producer of three same-generation slots.
+  At every fetch and every producer write it checks that the slot on screen is one of the last two fetched.
+  - SH-01/02: parked, then acknowledged.
+  - SH-03: the CRTC off, then resume.
+  - SH-04: the guest's scanout goes off and on, the queued callback is still pending, and a newer flip starts before
+    it runs.
+
+**Residual, not changed: a pre-existing hazard in the mode-change path.** It is the same in exact modes on main 6bd8949.
+- The host does not wait after a mode change (`kms_sink_scanout`).
+- If both the new zero-copy commit and the copied SETCRTC are refused, the old import stays on screen while the host
+  goes on fetching.
+- This is outside the scaled flip path ruled on here and is recorded as debt.
+
 ## Not changed: the guest's "Default" mode
 
 The guest showed "1440 x 1080 (Default)". The plugin does not mark it.

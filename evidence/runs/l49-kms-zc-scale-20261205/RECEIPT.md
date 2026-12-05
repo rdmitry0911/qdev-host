@@ -28,6 +28,31 @@ stand has not been done and is scheduled by the coordinator.
 
 The R1 rows above keep their original scope. The R2 GREEN run includes the 47 R1 checks unchanged.
 
+## R3 (QMAC 20261205T141828Z item 1; item 2 = auditor donor 52c878f, see below): tests 8194ef6, fix 66521ae
+
+| Gate | Source | Result |
+|---|---|---|
+| `make kms-zc-scale-test` (SC-01..29) | RED: R3 tests + R2/donor `kms-sink.c` 52c878f | 79 checks, **10 failed**: SC-21 x4, SC-28 x4, SC-29 x2 |
+| `make kms-zc-scale-host-test` (SH-01..04) | RED: the same | 11 checks, **9 failed**. SH-01 had 1 fetch violation and 1 write violation: slot 0 on screen left the pair {1,2} and was written. SH-04 had 1 fetch violation. |
+| `make kms-zc-scale-test` | GREEN 66521ae | 79 / 0 |
+| `make kms-zc-scale-host-test` | GREEN 66521ae | 11 / 0 (test run 0.04 s) |
+| `tools/kms-cursor-test`; `--e01`; `--dump`; preferred-fallback; `run-kms-zc-flip-test.sh` | 66521ae | 98/0; 171366 runs / 0 failed; 7/0; 11/0; 16/0 |
+| ASan+UBSan: scale / cursor / host dispatch | 66521ae | 79/0, 98/0, 11/0; no sanitizer report |
+| `make qdev-host` (x86_64) | 66521ae | builds |
+| arm64 `kms-sink.o` object compile (as in R2) | 66521ae | no warnings. This is not the package build. |
+
+**Changed expectation.** The R2 SC-21 expectation was "copy refused: the old import stays, the gate opens". The
+auditor rejected it; SC-21 now pins "CRTC off, then resume", and SC-28 pins the both-refused state. The other R2
+expectations are unchanged, and the R2 and R1 rows above keep their scope.
+
+**E-01 wall time.** The run took 10 min 15 s, about 2 min normally, because it ran alongside the sanitizer and
+host-test builds.
+
+**Not run: two existing harness scripts.** `tools/run-kms-host-fetch-contract-test.sh` (no link of
+`qdp-host-async.c` / `qdp-log-format.c`) and `tools/run-kms-zc-negotiation-test.sh` (its default VFU path has old
+headers) do not build. The cause is in the scripts, which this unit does not change (neither are `qdev-host.c` or their
+test sources), so they were not run.
+
 ## How the RED was built
 
 The RED build uses `git archive origin/main kms-sink.c kms-sink.h screen-dump.[ch] ppm-format.h` together with the
