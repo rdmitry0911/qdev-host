@@ -684,6 +684,16 @@ static void sc_cursor_fit(void)
     bad = glyph_bad(T.s2_bo, G, 16, 16, 27, 27);
     CHECK(T.s2_bo != bo0 && is_cursor_bo(T.s2_bo) && bad == 0 && T.s2_hx == 5 && T.s2_hy == 7 && T.mx == 407 && T.my == 333,
           "SC-26 the next move re-renders at x5/3: 27x27 (%d off), hotspot 5,7, top-left 407,333 (%d,%d)", bad, T.mx, T.my);
+
+    /* SC-27: fitting a 128x64 glyph to 64x32 keeps its bottom-right pixel as the pointer anchor. */
+    static uint32_t edge_glyph[128 * 64];
+    for (size_t i = 0; i < G_N_ELEMENTS(edge_glyph); i++)
+        edge_glyph[i] = 0xff000000u | ((uint32_t)i * 40503u & 0x00ffffffu);
+    kms_cursor(k, edge_glyph, 128, 64, 127, 63, true, true, 100, 100);
+    bad = glyph_bad(T.s2_bo, edge_glyph, 128, 64, 64, 32);
+    CHECK(bad == 0 && T.s2_hx == 63 && T.s2_hy == 31 && T.mx + T.s2_hx == 618 && T.my + T.s2_hy == 272,
+          "SC-27 fitted edge hotspot at 63,31 anchors the pointer at 618,272 (glyph %d off, hotspot %d,%d, top-left %d,%d)",
+          bad, T.s2_hx, T.s2_hy, T.mx, T.my);
     done(k);
 }
 
