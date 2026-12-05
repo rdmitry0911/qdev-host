@@ -163,6 +163,25 @@ Pinned by:
   goes on fetching.
 - This is outside the scaled flip path ruled on here and is recorded as debt.
 
+## Owner report 2026-12-05 16:52Z (VM 102, main 6bd8949): cursor only inside the old centred rectangle
+
+**Report.** The guest went from 1440x1080, centred at +720+360, to 1440x900 HiDPI (2880x1800 px). It now scans out
+exact and zero-copy, but the cursor was seen only inside about 720..2160 x 360..1440.
+
+**Desk finding: `kms-sink.c` is not the cause**, neither on main 6bd8949 nor on this branch.
+- The plane cursor has no clip rectangle; `MoveCursor` is `cursor.x + ox`, `cursor.y + oy`.
+- Every acknowledged scanout sets `ox`/`oy` from `(mode - guest) / 2`: the exact zero-copy branch, the copied mode set
+  and the same-mode re-placement. For a 2880x1800 guest in a 2880x1800 mode that is 0,0 in every branch.
+- Each of those branches calls `cursor_sync`, which moves the plane at once.
+
+**Pinned by `tools/kms-cursor-test.c` M-01..04**, at the fixture's scale (64x48 centred in 96x64, then 96x64 exact
+zero-copy, then back). The cursor is re-placed at once and sits 1:1 anywhere in the mode, including outside the old
+rectangle. These cases pass with main 6bd8949 `kms-sink.c` and with this branch's.
+
+**Not tested here:** the full 2880x1800 copy path. Its dumb buffers exceed the model's 1 MiB per-buffer memory.
+
+The next discriminators, for the stand, are in the R3 request addendum.
+
 ## Not changed: the guest's "Default" mode
 
 The guest showed "1440 x 1080 (Default)". The plugin does not mark it.

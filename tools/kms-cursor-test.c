@@ -1726,6 +1726,43 @@ static void test_dump_nonblocking(void)
     unlink(path); rmdir(dir);
 }
 
+/* M: the guest's mode changes between a centered copy and an exact zero-copy scanout (owner report 2026-12-05, VM 102:
+ * 1440x1080 centered at +720+360 in 2880x1800 -> 1440x900 HiDPI = 2880x1800 exact; the cursor was seen only inside the
+ * old rectangle).  Here at the fixture's scale: the connector has one mode, 96x64 (preferred); 64x48 is centered at
+ * +16+8 (no exact mode), 96x64 is exact.  The plane cursor must sit 1:1 at the guest position plus the CURRENT
+ * placement, anywhere in the mode, after each change. */
+static uint32_t MG[16 * 16];
+static void test_mode_switch(void)
+{
+    for (int i = 0; i < 16 * 16; i++) MG[i] = 0xff000000u | (uint32_t)(i * 2654435761u >> 8 & 0xffffff);
+    kms_t *k = mk(0, 64);                          /* copied 64x48 centered in 96x64 */
+    exact_modes(k);
+    t_modes[0] = mode_of(MW, MH, true); t_nmodes = 1;
+    scan(k, 64, 48, true, -1, 0); settle(k);
+    kms_cursor(k, MG, 16, 16, 3, 4, true, true, 10, 10);
+    CHECK(T.bound && T.mx == 26 && T.my == 18, "M-01 centered 64x48 at +16+8: the cursor at guest 10,10 is at 26,18 (%d,%d)",
+          T.mx, T.my);
+    static uint32_t full[MW * MH];                 /* (src holds only 64x48; the zero-copy path does not read pix) */
+    kms_scanout(k, (const uint8_t *)full, MW, MH, MW * 4, true, zmem, 0);   /* the panel's own size: exact zero-copy */
+    settle(k);
+    CHECK(kms_zero_copy(k) && T.scan_fb >= 2000 && T.bound && T.mx == 10 && T.my == 10,
+          "M-02 exact 96x64 zero-copy: the cursor re-placed at once, 1:1 at 10,10 (%d,%d), plane holding it (%u)", T.mx, T.my,
+          T.bound);
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 2, 2);
+    bool tl = T.bound && T.mx == 2 && T.my == 2;
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 90, 60);
+    CHECK(tl && T.bound && T.mx == 90 && T.my == 60,
+          "M-03 exact: guest 2,2 and 90,60 (outside the old 16..80 x 8..56 rectangle) are at 2,2 and %d,%d, plane bound (%u)",
+          T.mx, T.my, T.bound);
+    scan(k, 64, 48, true, -1, 0); settle(k);       /* and back: centered copy */
+    CHECK(!kms_zero_copy(k) && T.bound && T.mx == 90 + 16 && T.my == 60 + 8,
+          "M-04 back to centered 64x48: the last pointer 90,60 re-placed at once with the new placement, 106,68 (%d,%d)",
+          T.mx, T.my);
+    kms_cursor(k, NULL, 16, 16, 3, 4, false, true, 60, 44);
+    CHECK(T.bound && T.mx == 76 && T.my == 52, "M-04 centered: guest 60,44 at 76,52 (%d,%d)", T.mx, T.my);
+    done(k);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--e01")) return e01(argc > 2 ? argv[2] : NULL);
@@ -1739,6 +1776,7 @@ int main(int argc, char **argv)
     test_owner();
     test_r7();
     test_consult();
+    test_mode_switch();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
