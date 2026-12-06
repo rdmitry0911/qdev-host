@@ -89,16 +89,25 @@ static int sidecar(const char *file, const char *suffix, char *path, size_t n)
 
 /* R2 (audit HOLD 20261206T094409Z finding 1): every writer of the record holds flock(LOCK_EX) on "<file>.lock";
  * the descriptor (>= 0) or -errno.  Closing it releases the lock (also when the process dies). */
-static int owner_lock(const char *file)
+/* R3 (audit HOLD 20261206T102321Z, the bound of the start's wait): the lock is never waited for without a bound -
+ * LOCK_EX | LOCK_NB, polled every 5 ms until timeout_ms has passed (at least one attempt), then -ETIMEDOUT */
+static double mono_ms(void);
+static int owner_lock(const char *file, int timeout_ms)
 {
     char path[4096];
     int r = sidecar(file, ".lock", path, sizeof(path));
     if (r < 0) return r;
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) return -errno;
-    while (flock(fd, LOCK_EX) < 0) {
-        if (errno == EINTR) continue;
+    double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
         int e = errno;
+        if (e == EINTR) continue;
+        if (e == EWOULDBLOCK) {
+            double left = deadline - mono_ms();
+            if (left > 0) { usleep((useconds_t)(left < 5 ? left : 5) * 1000 + 1); continue; }
+            e = ETIMEDOUT;
+        }
         close(fd);
         return -e;
     }
@@ -123,19 +132,24 @@ static int write_locked(const char *file, const char *id)
     return 0;
 }
 
-int panel_owner_write(const char *file, const char *id)
+int panel_owner_write_within(const char *file, const char *id, int lock_ms)
 {
     if (id && *id && !panel_id_valid(id)) return -EINVAL;
-    int lk = owner_lock(file);
+    int lk = owner_lock(file, lock_ms);
     if (lk < 0) return lk;
     int r = write_locked(file, id && *id ? id : NULL);
     close(lk);
     return r;
 }
+int panel_owner_write(const char *file, const char *id) { return panel_owner_write_within(file, id, PANEL_OWNER_LOCK_MS); }
 
 int panel_owner_clear_if(const char *file, const char *id)
 {
-    int lk = owner_lock(file);
+    return panel_owner_clear_if_within(file, id, PANEL_OWNER_LOCK_MS);
+}
+int panel_owner_clear_if_within(const char *file, const char *id, int lock_ms)
+{
+    int lk = owner_lock(file, lock_ms);
     if (lk < 0) return lk;
     char cur[PANEL_ID_MAX];
     int r = panel_owner_read(file, cur, sizeof(cur));
@@ -253,9 +267,12 @@ int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int ti
     if (gr == GLOB_NOMATCH) return -ENOENT;
     if (gr != 0) return gr == GLOB_NOSPACE ? -ENOMEM : -EIO;
     int found = 0, r = -ENOENT;
+    double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);   /* R3: one budget for the whole resolution */
     for (size_t i = 0; i < g.gl_pathc; i++) {
         char rep[PANEL_REPLY_MAX];
-        if (panel_request(g.gl_pathv[i], "panel status", rep, sizeof(rep), timeout_ms) != 0) continue;
+        int left = (int)(deadline - mono_ms());
+        if (left <= 0) break;                      /* spent: the sockets left are not probed */
+        if (panel_request(g.gl_pathv[i], "panel status", rep, sizeof(rep), left) != 0) continue;
         if (strcmp(rep, "owner") && strcmp(rep, "standby")) continue;   /* not a panel instance */
         if (found++ == 0) {
             if (strlen(g.gl_pathv[i]) >= n) { r = -ENAMETOOLONG; break; }

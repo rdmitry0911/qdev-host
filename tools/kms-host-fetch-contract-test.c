@@ -102,6 +102,7 @@ void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *context)
 bool kms_is_owner(kms_t *k) { (void)k; return true; }
 int kms_take(kms_t *k) { (void)k; return 0; }
 int kms_release(kms_t *k) { (void)k; return -ENOTSUP; }
+const char *kms_release_failed(const kms_t *k) { (void)k; return NULL; }
 bool kms_blank(kms_t *k) { (void)k; return false; }
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
 const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
