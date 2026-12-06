@@ -1,0 +1,68 @@
+/* PANEL-HANDOVER-01: one physical panel (a --kms connector) shared by several qdev-host instances.
+ *
+ * The holder of the panel (the instance that holds DRM master on the --kms card) records itself in the display-owner
+ * file, one line "<id>" or "none", written atomically (a temporary file in the same directory, then rename) when it
+ * takes the panel, when it releases it and when it exits cleanly.  Other host services (v-aux-seat) read that file;
+ * qdev-panelctl moves the panel with the control-socket verbs "panel release" / "panel take" / "panel status".
+ *
+ * The id is the Proxmox VMID of the instance's VM.  An instance finds the control socket of another id from a
+ * template: every "%v" becomes the id, "%%" a "%", and the result is a glob(3) pattern; of the sockets it matches, the
+ * one that answers "panel status" with "owner" or "standby" is that id's panel instance.  The default follows the
+ * qdev-host unit convention (pve/qdev_pve.py unit_run_dir/device_control): /run/qdev-host/<vmid>-<devid>/control.sock.
+ *
+ * Overrides (environment): QDEV_PANEL_OWNER_FILE (the display-owner path), QDEV_PANEL_SOCKETS (the template).
+ * This module has no GLib dependency (qdev-panelctl links it alone).
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef PANEL_OWNER_H
+#define PANEL_OWNER_H
+#include <stdbool.h>
+#include <stddef.h>
+
+#define PANEL_OWNER_FILE_DEFAULT "/run/qdev-host/display-owner"
+#define PANEL_SOCKETS_DEFAULT    "/run/qdev-host/%v-*/control.sock"
+#define PANEL_ID_MAX             32    /* an id is 1..31 characters of [0-9A-Za-z_.-], and never "none" */
+#define PANEL_REPLY_MAX          256
+
+/* the environment's override, else the default */
+const char *panel_owner_file(void);
+const char *panel_sockets_template(void);
+
+bool panel_id_valid(const char *id);
+
+/* The display-owner file: 0 with id[0] = 0 for "none" or a missing file, 0 with the id, -EINVAL for content that is not
+ * one valid id or "none" (an optional final newline), else -errno of the read. */
+int panel_owner_read(const char *file, char *id, size_t n);
+/* Atomic replacement: id (NULL or "" writes "none") into "<dir>/.<name>.<pid>.tmp", mode 0644, then rename over file.
+ * 0 or -errno (the temporary file is removed on failure). */
+int panel_owner_write(const char *file, const char *id);
+/* Write "none" only while the file names id (a release or exit must not erase a newer owner): 0 written, 1 the file
+ * names another owner or none (left alone), -errno. */
+int panel_owner_clear_if(const char *file, const char *id);
+
+/* One command line to a qdev-host control socket and its one reply line (without the newline), bounded by timeout_ms
+ * for the whole exchange.  0; -ENOENT / -ECONNREFUSED: no instance listens there (gone); -ETIMEDOUT; else -errno. */
+int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms);
+
+/* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
+ * answers "owner" or "standby" (no live panel instance of that id); -EEXIST: more than one does (path holds the
+ * first); -EINVAL: a bad id or template; -ENAMETOOLONG. */
+int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
+
+/* This instance's id: explicit (--panel-id) if given; else the leading digits of the control socket's directory
+ * ("/run/qdev-host/102-gpu0r/control.sock" -> "102"); else the digits after "VM" in the VM name ("VM102-gpu0r").
+ * 0 with the id, -ENOENT when none can be derived, -EINVAL for an invalid explicit id. */
+int panel_id_derive(const char *explicit_id, const char *control_path, const char *vm_name, char *id, size_t n);
+
+/* qdev-panelctl switch: move the panel to target.
+ *   1. The target's instance must answer (else nothing is touched).
+ *   2. Already the owner: done.
+ *   3. The recorded owner (display-owner) is asked to "panel release"; an owner with no live instance (stale record,
+ *      dead process) is skipped and the target takes the panel directly.
+ *   4. The target is asked to "panel take".  When that fails after a release, the previous owner is asked to
+ *      "panel take" again (rollback); a refused or failed release is rolled back the same way.
+ * Every request is bounded by timeout_ms.  msg receives one line for the operator.
+ * Returns PANEL_SWITCH_OK, PANEL_SWITCH_FAILED (refused; the panel is with its previous owner, or with nobody when
+ * there was none), PANEL_SWITCH_ROLLBACK_FAILED (the previous owner did not take the panel back: it may be dark). */
+enum { PANEL_SWITCH_OK = 0, PANEL_SWITCH_FAILED = 1, PANEL_SWITCH_ROLLBACK_FAILED = 2 };
+int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, char *msg, size_t n);
+#endif

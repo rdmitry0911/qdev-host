@@ -128,6 +128,23 @@ tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms
 tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread -Wl,--wrap=fopen
 
+# PANEL-HANDOVER-01: one --kms panel shared by several instances, moved by qdev-panelctl.  kms-panel-test: two sinks on one
+# device with a DRM-master model (production kms-sink.c, the cursor test's doubles); panel-owner-test: the display-owner
+# file and the control-socket primitives (panel-owner.c); panel-handover-test: production qdev-host.c instances in forked
+# processes with real control sockets, moved by the qdev-panelctl binary.  "make panel-tests" runs all three.
+tools/kms-panel-test: tools/kms-panel-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+tools/panel-owner-test: tools/panel-owner-test.c panel-owner.c panel-owner.h
+	$(CC) $(CFLAGS) -I. -o $@ $< panel-owner.c -pthread
+.PHONY: kms-panel-test panel-owner-test panel-handover-test panel-tests
+kms-panel-test: tools/kms-panel-test
+	tools/kms-panel-test
+panel-owner-test: tools/panel-owner-test
+	tools/panel-owner-test
+panel-handover-test: $(VFU_DEP) dbus/dbus-display1.h
+	VFU_PREFIX=$(VFU_PREFIX) tools/run-panel-handover-test.sh
+panel-tests: kms-panel-test panel-owner-test panel-handover-test
+
 .PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test

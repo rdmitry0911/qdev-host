@@ -1,0 +1,243 @@
+/* panel-owner-test - PANEL-HANDOVER-01: the display-owner file and the control-socket primitives (panel-owner.c).
+ *
+ * Production panel-owner.c is linked in; the peers are this test's own unix-socket servers (threads) in a temporary
+ * directory.  No qdev-host instance, DRM device or guest.
+ *
+ * Contract (the oracle): the owner interface (coordinator brief L84, v-aux #vaux-1796547242-3359829): display-owner is
+ * one line "<vmid>" or "none", written atomically (temporary file + rename); the vmid -> control socket mapping follows
+ * the unit convention (pve/qdev_pve.py: /run/qdev-host/<vmid>-<devid>/control.sock) and is overridable.  POSIX
+ * rename(2): the new name refers to the new file atomically; an open descriptor of the replaced file still reads it.
+ *
+ *   PO-01 write "102": content "102\n", mode 0644, no temporary file left; read gives "102"
+ *   PO-02 replacement is atomic: a reader holding the old file still reads "102\n", a new open reads "103\n", new inode
+ *   PO-03 "none" (NULL or ""): content "none\n", read gives ""
+ *   PO-04 a missing file reads as none; malformed content is -EINVAL
+ *   PO-05 clear_if: another owner is left alone (1); the named owner becomes "none" (0)
+ *   PO-06 a write into a missing directory fails (-ENOENT) and leaves nothing
+ *   PO-07 id validity
+ *   PO-08 id derivation: explicit, control-socket directory, VM name, none
+ *   PO-09 request: no socket file -ENOENT; a socket with no listener -ECONNREFUSED; a silent peer -ETIMEDOUT within the
+ *         bound; an answering peer's line
+ *   PO-10 resolve: of the sockets matching the template, the one answering "owner"/"standby"; none -ENOENT; two -EEXIST;
+ *         a bad id -EINVAL
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <dirent.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include "panel-owner.h"
+
+static int checks, failures;
+static void check(bool ok, const char *what, ...) __attribute__((format(printf, 2, 3)));
+static void check(bool ok, const char *what, ...)
+{
+    va_list ap; va_start(ap, what);
+    printf("%s ", ok ? "PASS" : "FAIL"); vprintf(what, ap); printf("\n");
+    va_end(ap);
+    checks++; failures += !ok;
+}
+static char dir[256];
+static const char *slurp(const char *path)
+{
+    static char buf[128];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "(missing)";
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    return buf;
+}
+static void put(const char *path, const char *s)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || write(fd, s, strlen(s)) != (ssize_t)strlen(s)) { perror(path); exit(2); }
+    close(fd);
+}
+static int tmp_files(const char *d)
+{
+    int n = 0;
+    DIR *dd = opendir(d);
+    for (struct dirent *e; dd && (e = readdir(dd));) n += strstr(e->d_name, ".tmp") != NULL;
+    if (dd) closedir(dd);
+    return n;
+}
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+
+/* ------------------------------------------------------------------ peers */
+typedef struct { int fd; const char *answer; } peer_t;   /* answer NULL: read the line, never reply */
+static void *peer_main(void *arg)
+{
+    peer_t *p = arg;
+    for (;;) {
+        int c = accept(p->fd, NULL, NULL);
+        if (c < 0) return NULL;
+        char buf[256]; size_t n = 0;
+        while (n < sizeof(buf) - 1) {
+            ssize_t r = read(c, buf + n, 1);
+            if (r <= 0 || buf[n] == '\n') break;
+            n++;
+        }
+        if (p->answer) { char line[300]; int len = snprintf(line, sizeof(line), "%s\n", p->answer); (void)!write(c, line, (size_t)len); }
+        else usleep(1500 * 1000);
+        close(c);
+    }
+}
+static void peer(const char *path, const char *answer)
+{
+    char d[300];
+    snprintf(d, sizeof(d), "%s", path);
+    *strrchr(d, '/') = 0;
+    mkdir(d, 0750);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    peer_t *p = calloc(1, sizeof(*p));
+    p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    unlink(path);
+    if (p->fd < 0 || bind(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(p->fd, 8) < 0) { perror(path); exit(2); }
+    p->answer = answer;
+    pthread_t t;
+    pthread_create(&t, NULL, peer_main, p);
+    pthread_detach(t);
+}
+static void dead_socket(const char *path)        /* a socket file nobody listens on (a killed instance's) */
+{
+    char d[300];
+    snprintf(d, sizeof(d), "%s", path);
+    *strrchr(d, '/') = 0;
+    mkdir(d, 0750);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { perror(path); exit(2); }
+    close(fd);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    snprintf(dir, sizeof(dir), "/tmp/panel-owner-test-XXXXXX");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
+    char f[300], id[PANEL_ID_MAX];
+    snprintf(f, sizeof(f), "%s/display-owner", dir);
+    struct stat st;
+
+    /* PO-01 */
+    int r = panel_owner_write(f, "102");
+    int rr = panel_owner_read(f, id, sizeof(id));
+    check(r == 0 && !strcmp(slurp(f), "102\n") && stat(f, &st) == 0 && (st.st_mode & 0777) == 0644 && tmp_files(dir) == 0 &&
+          rr == 0 && !strcmp(id, "102"), "PO-01 write 102: %d, content '%s', mode %o, read %d '%s'", r, slurp(f),
+          st.st_mode & 0777, rr, id);
+    /* PO-02 */
+    int old = open(f, O_RDONLY | O_CLOEXEC);
+    ino_t ino = st.st_ino;
+    r = panel_owner_write(f, "103");
+    char obuf[16] = { 0 };
+    ssize_t on = pread(old, obuf, sizeof(obuf) - 1, 0);
+    close(old);
+    stat(f, &st);
+    check(r == 0 && on == 4 && !strcmp(obuf, "102\n") && !strcmp(slurp(f), "103\n") && st.st_ino != ino && tmp_files(dir) == 0,
+          "PO-02 replacement by rename: the old reader sees '%s', a new open '%s', inode %s", obuf, slurp(f),
+          st.st_ino != ino ? "new" : "SAME");
+    /* PO-03 */
+    r = panel_owner_write(f, NULL);
+    rr = panel_owner_read(f, id, sizeof(id));
+    int r2 = panel_owner_write(f, "");
+    check(r == 0 && r2 == 0 && !strcmp(slurp(f), "none\n") && rr == 0 && id[0] == 0, "PO-03 none: content '%s', read '%s'",
+          slurp(f), id);
+    /* PO-04 */
+    char miss[300]; snprintf(miss, sizeof(miss), "%s/absent", dir);
+    rr = panel_owner_read(miss, id, sizeof(id));
+    check(rr == 0 && id[0] == 0, "PO-04 a missing file reads as none (%d)", rr);
+    const char *bad[] = { "1 02\n", "", "\n", "none2\n", "102\n103\n", "0123456789012345678901234567890123\n", "a/b\n" };
+    int nbad = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { put(miss, bad[i]); nbad += panel_owner_read(miss, id, sizeof(id)) == -EINVAL; }
+    put(miss, "104");
+    rr = panel_owner_read(miss, id, sizeof(id));
+    check(nbad == 7 && rr == 0 && !strcmp(id, "104"), "PO-04 malformed content is -EINVAL (%d of 7); no final newline is "
+          "accepted ('%s')", nbad, id);
+    unlink(miss);
+    /* PO-05 */
+    panel_owner_write(f, "103");
+    r = panel_owner_clear_if(f, "102");
+    const char *after = slurp(f);
+    check(r == 1 && !strcmp(after, "103\n"), "PO-05 clear_if 102 while 103 owns: %d, '%s'", r, after);
+    r = panel_owner_clear_if(f, "103");
+    check(r == 0 && !strcmp(slurp(f), "none\n"), "PO-05 clear_if 103: %d, '%s'", r, slurp(f));
+    /* PO-06 */
+    char nodir[300]; snprintf(nodir, sizeof(nodir), "%s/nodir/display-owner", dir);
+    r = panel_owner_write(nodir, "102");
+    check(r == -ENOENT && tmp_files(dir) == 0, "PO-06 a missing directory: %d", r);
+    /* PO-07 */
+    check(panel_id_valid("102") && panel_id_valid("vm-1_a.b") && !panel_id_valid("none") && !panel_id_valid("") &&
+          !panel_id_valid("a/b") && !panel_id_valid("1 2") && !panel_id_valid("0123456789012345678901234567890123") &&
+          panel_id_valid("0123456789012345678901234567890"), "PO-07 id validity");
+    /* PO-08 */
+    int d1 = panel_id_derive(NULL, "/run/qdev-host/102-gpu0r/control.sock", "VM999-gpu0r", id, sizeof(id));
+    char id1[PANEL_ID_MAX]; snprintf(id1, sizeof(id1), "%s", id);
+    int d2 = panel_id_derive(NULL, "/tmp/ctl.sock", "VM103-gpu0r", id, sizeof(id));
+    char id2[PANEL_ID_MAX]; snprintf(id2, sizeof(id2), "%s", id);
+    int d3 = panel_id_derive("201", "/run/qdev-host/102-gpu0r/control.sock", NULL, id, sizeof(id));
+    char id3[PANEL_ID_MAX]; snprintf(id3, sizeof(id3), "%s", id);
+    int d4 = panel_id_derive(NULL, NULL, "qdev-host", id, sizeof(id));
+    int d5 = panel_id_derive("none", NULL, NULL, id, sizeof(id));
+    check(d1 == 0 && !strcmp(id1, "102") && d2 == 0 && !strcmp(id2, "103") && d3 == 0 && !strcmp(id3, "201") &&
+          d4 == -ENOENT && d5 == -EINVAL, "PO-08 derive: control dir '%s', VM name '%s', explicit '%s', none %d, invalid %d",
+          id1, id2, id3, d4, d5);
+    /* PO-09 */
+    char s1[300], s2[300], s3[300], s4[300], s5[300], s6[300], s7[300], s8[300], rep[PANEL_REPLY_MAX];
+    snprintf(s1, sizeof(s1), "%s/300-gpu0r/control.sock", dir);
+    r = panel_request(s1, "panel status", rep, sizeof(rep), 500);
+    check(r == -ENOENT, "PO-09 no socket file: %d", r);
+    dead_socket(s1);
+    r = panel_request(s1, "panel status", rep, sizeof(rep), 500);
+    check(r == -ECONNREFUSED, "PO-09 a socket with no listener: %d", r);
+    snprintf(s2, sizeof(s2), "%s/301-gpu0r/control.sock", dir);
+    peer(s2, NULL);
+    double t0 = now_ms();
+    r = panel_request(s2, "panel status", rep, sizeof(rep), 300);
+    double dt = now_ms() - t0;
+    check(r == -ETIMEDOUT && dt >= 250 && dt < 900, "PO-09 a silent peer: %d after %.0f ms (bound 300 ms)", r, dt);
+    snprintf(s3, sizeof(s3), "%s/302-gpu0r/control.sock", dir);
+    peer(s3, "ok taken 2880x1800@60");
+    r = panel_request(s3, "panel take", rep, sizeof(rep), 500);
+    check(r == 0 && !strcmp(rep, "ok taken 2880x1800@60"), "PO-09 an answering peer: %d '%s'", r, rep);
+    /* PO-10 */
+    char tmpl[300], path[400];
+    snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+    snprintf(s4, sizeof(s4), "%s/310-kb0/control.sock", dir);
+    snprintf(s5, sizeof(s5), "%s/310-gpu0r/control.sock", dir);
+    snprintf(s6, sizeof(s6), "%s/3100-gpu0r/control.sock", dir);
+    peer(s4, "err unknown command (screendump FILE | frame | stats)");
+    peer(s5, "standby");
+    peer(s6, "owner");                             /* another VM whose id starts with 310 */
+    r = panel_resolve(tmpl, "310", path, sizeof(path), 500);
+    check(r == 0 && !strcmp(path, s5), "PO-10 resolve 310: %d '%s' (the panel instance, not kb0 or VM 3100)", r, path);
+    snprintf(s7, sizeof(s7), "%s/311-kb0/control.sock", dir);
+    peer(s7, "err no kms output");
+    r = panel_resolve(tmpl, "311", path, sizeof(path), 500);
+    int r9 = panel_resolve(tmpl, "312", path, sizeof(path), 500);
+    check(r == -ENOENT && r9 == -ENOENT, "PO-10 no panel instance: %d; no socket at all: %d", r, r9);
+    snprintf(s8, sizeof(s8), "%s/310-gpu1/control.sock", dir);
+    peer(s8, "owner");
+    r = panel_resolve(tmpl, "310", path, sizeof(path), 500);
+    check(r == -EEXIST, "PO-10 two panel instances of one VM: %d", r);
+    r = panel_resolve(tmpl, "../x", path, sizeof(path), 500);
+    check(r == -EINVAL, "PO-10 a bad id: %d", r);
+    snprintf(tmpl, sizeof(tmpl), "%s/%%v-gpu0r/control.sock", dir);
+    r = panel_resolve(tmpl, "310", path, sizeof(path), 500);
+    check(r == 0 && !strcmp(path, s5), "PO-10 an explicit template (%%v-gpu0r): %d '%s'", r, path);
+
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}
