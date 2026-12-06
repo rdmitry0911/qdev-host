@@ -558,23 +558,44 @@ static const char *pvg_irq_index_name(int idx)
            idx == VFU_DEV_MSIX_IRQ ? "MSI-X" : "nothing (disabled)";
 }
 
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): an INTx assertion whose trigger
+ * fails still leaves the line asserted and automasked (pvg_intx_assert ran first), so every later raise is held until
+ * an UNMASK the client has no reason to send.  Diagnostic only: logged (first 10, then every 60th), state unchanged. */
+static uint64_t pvg_intx_trigger_failures;
+
+static void pvg_intx_trigger_failed(PvgState *s, const char *path, int rc, const PvgIntx *x)
+{
+    uint64_t n = pvg_atomic_fetch_inc(&pvg_intx_trigger_failures) + 1;
+
+    if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {
+        pvg_log(s, "[uniq-vgpu-ml] intx: %s trigger failed: %s (failures=%" PRIu64 ", asserts=%" PRIu64
+                " held=%" PRIu64 "; the line stays asserted)\n", path, strerror(-rc), n, x->asserts, x->held);
+    }
+}
+
 /* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  An UNMASK is the
  * client's EOI: the line is down again and re-asserts while a raise is unacknowledged (pvg-intx.h). */
 static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
     PvgState *s = g;
     bool deferred;
+    int rc;
+    PvgIntx intx_state;
 
     (void)ctx; (void)start; (void)count;
     if (!s) {
         return;
     }
     pthread_mutex_lock(&s->irq_lock);
-    (void)pvg_irq_line_mask(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred);
+    rc = pvg_irq_line_mask(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred);
     if (deferred && s->irq_gate == PVG_IRQ_HELD) {
         s->irq_pending = true;     /* held over a guest memory map change: the release raises it again */
     }
+    intx_state = s->irq_line.intx;
     pthread_mutex_unlock(&s->irq_lock);
+    if (rc < 0) {
+        pvg_intx_trigger_failed(s, "UNMASK re-assert", rc, &intx_state);
+    }
 }
 
 static void pvg_raise_irq(void *ctx, uint32_t vector)
@@ -610,6 +631,9 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
 
     if (index_now != INT_MIN) {
         pvg_log(s, "[uniq-vgpu-ml] irq: the client now triggers %s\n", pvg_irq_index_name(index_now));
+    }
+    if (gate == PVG_IRQ_OPEN && intx && rc < 0) {
+        pvg_intx_trigger_failed(s, "raise assert", rc, &intx_state);
     }
     n = pvg_atomic_fetch_inc(&s->irq_count) + 1;
     if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {

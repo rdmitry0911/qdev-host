@@ -149,7 +149,7 @@ panel-handover-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-panel-handover-test.sh
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
@@ -185,6 +185,14 @@ tools/intx-resamplefd-test: tools/intx-resamplefd-test.c plugins/uniq-vgpu/vfu_m
 
 intx-resamplefd-test: qdev-host plugins/test-v2/test-v2.so tools/intx-resamplefd-test
 	tools/intx-resamplefd-test
+
+# L93 diagnostics (INTx stall candidate (c)): libvfio-user's errors routed into the qdev-host log, rate-limited, and
+# the stats printed at the exit-on-disconnect exit.  The real qdev-host + test-v2; no VM, KVM or GPU.
+tools/vfu-log-diag-test: tools/vfu-log-diag-test.c plugins/uniq-vgpu/vfu_mini_client.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $<
+
+vfu-log-diag-test: qdev-host plugins/test-v2/test-v2.so tools/vfu-log-diag-test
+	tools/vfu-log-diag-test
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
 kms-cursor-e01: tools/kms-cursor-test
@@ -312,7 +320,7 @@ install: all
 
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
-	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so
+	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test
 	rm -rf $(VT_DIR)/build
 

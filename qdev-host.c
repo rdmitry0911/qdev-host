@@ -419,11 +419,35 @@ static void kms_negotiate_zero_copy(void)
         LOG("kms: plugin %s does not retain its last two scanout buffers (no QDP_F_SCANOUT_RETAIN2): copy path", ops->name);
 }
 
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): libvfio-user's own warnings and
+ * errors reach our log; without a log callback it drops them (e.g. vfu_irq_trigger "no fd for interrupt").  Plugin
+ * threads can hit that one at raise rate, so: the first 20 messages, then at most one per 60 s with the number
+ * suppressed before it.  Diagnostic only. */
+static uint64_t vfu_log_count, vfu_log_suppressed;
+static int64_t vfu_log_next_us;
+
+static void vfu_log_cb(vfu_ctx_t *c, int level, const char *msg)
+{
+    (void)c;
+    if (__atomic_add_fetch(&vfu_log_count, 1, __ATOMIC_RELAXED) > 20) {
+        int64_t now = g_get_monotonic_time(), next = __atomic_load_n(&vfu_log_next_us, __ATOMIC_RELAXED);
+        if (now < next || !__atomic_compare_exchange_n(&vfu_log_next_us, &next, now + 60 * G_USEC_PER_SEC, false,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&vfu_log_suppressed, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    uint64_t sup = __atomic_exchange_n(&vfu_log_suppressed, 0, __ATOMIC_RELAXED);
+    if (sup) LOG("libvfio-user %s: %s (%" PRIu64 " earlier messages suppressed)", level <= LOG_ERR ? "error" : "warning", msg, sup);
+    else LOG("libvfio-user %s: %s", level <= LOG_ERR ? "error" : "warning", msg);
+}
+
 static void setup_vfu(void)
 {
     unlink(opt.socket);
     vfu = vfu_create_ctx(VFU_TRANS_SOCK, opt.socket, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); host_log_exit(1); }
+    if (vfu_setup_log(vfu, vfu_log_cb, LOG_WARNING) < 0) LOG("vfu_setup_log: %s", strerror(errno));
     qdp_host_env env = { .size = sizeof(env) };
     if (kms) env.edid = kms_edid(kms, &env.edid_len);
     if (abi >= 2) env.host_ops = &host_ops;
@@ -713,6 +737,7 @@ static gboolean kms_hotplug_poll(gpointer data)
 static int panel_publish(bool owner, int lock_ms);
 static void host_exit(int status)
 {
+    print_stats(false);    /* L93: irqs / irqs dropped of this instance reach the journal at every orderly exit */
     bool owned = kms && kms_is_owner(kms);        /* PANEL-HANDOVER-01: master goes with the close, then display-owner */
     if (kms) kms_close(kms);
     kms = NULL;
