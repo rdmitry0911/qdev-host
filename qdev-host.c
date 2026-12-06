@@ -671,6 +671,32 @@ static void disp_initial(void)
 /* v2: plugin tick at its own tick_ms */
 static gboolean plugin_tick(gpointer data) { ops->tick(priv); return G_SOURCE_CONTINUE; }
 
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): the plugin's intx_* backend
+ * report tokens (keys starting "intx_", outside '...' values), space-joined into out; "" without a v4 report.
+ * uniq-vgpu reports its INTx line and failed-trigger episodes there.  This is the durable, queryable receipt: the
+ * plugin's "intx: ... trigger failed" log line is best effort (pvg_enqueue_log_owned drops at its queue limit).
+ * Every backend_report caller runs on this main loop, as do the plugin's other backing_lock holders (reload, swap). */
+#define BACKEND_REPORT_MAX 4096
+static const char *plugin_intx_tokens(char *out, size_t outlen)
+{
+    char rep[BACKEND_REPORT_MAX];
+    size_t n = 0;
+
+    out[0] = 0;
+    if (abi < 4 || !v2.backend_report || !v2.backend_report(priv, rep, sizeof(rep))) return out;
+    for (const char *p = rep; *p;) {
+        while (*p == ' ') p++;
+        const char *t = p;
+        bool quoted = false;
+        while (*p && (quoted || *p != ' ')) { if (*p == '\'') quoted = !quoted; p++; }
+        size_t len = (size_t)(p - t);
+        if (len > 5 && !strncmp(t, "intx_", 5) && n + len + 2 <= outlen) {
+            n += (size_t)snprintf(out + n, outlen - n, "%s%.*s", n ? " " : "", (int)len, t);
+        }
+    }
+    return out;
+}
+
 static void print_stats(bool reset)
 {
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
@@ -683,6 +709,8 @@ static void print_stats(bool reset)
             hstat.frames, __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), disp.seq,
             __atomic_load_n(&hstat.irq_ok, __ATOMIC_RELAXED), __atomic_load_n(&hstat.irq_drop, __ATOMIC_RELAXED),
             g_hash_table_size(dma_map), dma_bytes >> 20, hstat.quiesce, hstat.cursor_sent, __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), disp.flips);
+    char intx[1024];
+    if (*plugin_intx_tokens(intx, sizeof(intx))) LOG("stats: plugin %s", intx);
     if (kms) kms_stats(kms, stderr, reset);
     if (reset) memset(&tstat, 0, sizeof(tstat));
 }
@@ -1287,7 +1315,7 @@ static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, cons
         /* D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK: the plugin's backend report names why a reload was
          * refused (e.g. the dlopen reason); the errno text alone ("No such file or directory")
          * hid it. */
-        char rep[2048], why[640] = "";
+        char rep[BACKEND_REPORT_MAX], why[640] = "";
         const char *e = (v2.backend_report && v2.backend_report(priv, rep, sizeof(rep)))
                         ? strstr(rep, "last_reload_error='") : NULL;
         if (e) {
@@ -1371,17 +1399,20 @@ static void ctl_command(ctl_t *c, char *line)
         else ctl_reply(c, "ok %" PRIu64 " off", disp.seq);
     } else if (!strcmp(line, "stats")) {
         struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        char intx[1024];
+        plugin_intx_tokens(intx, sizeof(intx));     /* L93: the plugin's intx_* report tokens, appended */
         ctl_reply(c, "ok seq=%" PRIu64 " mode=%ux%u frames=%" PRIu64 " frame_calls=%" PRIu64 " ticks=%" PRIu64 " damaged=%" PRIu64
                   " idle_s=%.1f irqs=%" PRIu64 " irqs_dropped=%" PRIu64 " dma_regions=%u dma_mib=%" PRIu64 " dma_maps=%" PRIu64
                   " dma_unmaps=%" PRIu64 " quiesce=%" PRIu64 " cursor_calls=%" PRIu64 " cursor_sent=%" PRIu64 " listeners=%u"
-                  " attached=%d cpu_s=%.2f",
+                  " attached=%d cpu_s=%.2f%s%s",
                   disp.seq, s->enabled ? s->width : 0, s->enabled ? s->height : 0, hstat.frames,
                   __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), tstat.ticks, tstat.damaged,
                   last_present_t ? now_s() - last_present_t : -1.0,
                   __atomic_load_n(&hstat.irq_ok, __ATOMIC_RELAXED), __atomic_load_n(&hstat.irq_drop, __ATOMIC_RELAXED),
                   dma_map ? g_hash_table_size(dma_map) : 0, dma_bytes >> 20, hstat.dma_maps, hstat.dma_unmaps, hstat.quiesce,
                   __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), hstat.cursor_sent, listeners->len, attached,
-                  ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6);
+                  ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6,
+                  *intx ? " " : "", intx);
     } else if (!strncmp(line, "uiinfo", 6) && (line[6] == ' ' || line[6] == 0)) {
         uint32_t v[4] = { 0, 0, 0, 0 };
         int n = 0;
@@ -1465,7 +1496,7 @@ static void ctl_command(ctl_t *c, char *line)
          * --allow-unflushed (or --allow-guest-gpu-loss, which accepts more). */
         bool handover = false, handover_flush = false;
         if (attached && !(flags & QDP_RELOAD_RESET) && abi >= 4 && v2.backend_report) {
-            char rep[512];
+            char rep[BACKEND_REPORT_MAX];
             if (v2.backend_report(priv, rep, sizeof(rep))) {
                 handover = strstr(rep, " state_handover=1 ") != NULL;
                 handover_flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
@@ -1509,8 +1540,9 @@ static void ctl_command(ctl_t *c, char *line)
         int r = reload_run(arg, flags);
         reload_reply(c, r, arg, flags, NULL);
     } else if (!strcmp(line, "backend")) {
-        /* Backend health/identity report for the reload health-gate (v4). */
-        char buf[512];
+        /* Backend health/identity report for the reload health-gate (v4).  L93: the whole report (uniq-vgpu's
+         * exceeds 512 bytes with a long path or reload error, and its intx_* tokens come last). */
+        char buf[BACKEND_REPORT_MAX];
         if (abi >= 4 && v2.backend_report && v2.backend_report(priv, buf, sizeof(buf)))
             ctl_reply(c, "ok %s", buf);
         else

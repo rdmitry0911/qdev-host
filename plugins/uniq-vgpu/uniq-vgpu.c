@@ -558,19 +558,17 @@ static const char *pvg_irq_index_name(int idx)
            idx == VFU_DEV_MSIX_IRQ ? "MSI-X" : "nothing (disabled)";
 }
 
-/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): an INTx assertion whose trigger
- * fails still leaves the line asserted and automasked (pvg_intx_assert ran first), so every later raise is held until
- * an UNMASK the client has no reason to send.  Diagnostic only: logged (first 10, then every 60th), state unchanged. */
-static uint64_t pvg_intx_trigger_failures;
-
-static void pvg_intx_trigger_failed(PvgState *s, const char *path, int rc, const PvgIntx *x)
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): a failed INTx trigger still
+ * leaves the line asserted and automasked, so every later raise is held until an UNMASK the client has no reason to
+ * send.  pvg-intx.c records every INTx trigger made through the line (raise, UNMASK re-assert, release) per failure
+ * episode; each entry takes the due log under irq_lock and logs it after unlocking.  Best effort: pvg_log enqueues
+ * and pvg_enqueue_log_owned drops at its queue limit.  The durable, queryable receipt is the intx_* state of the
+ * backend report (control "backend" and "stats", and the host's stats at exit). */
+static void pvg_intx_fail_log(PvgState *s, const PvgIntxFail *f)
 {
-    uint64_t n = pvg_atomic_fetch_inc(&pvg_intx_trigger_failures) + 1;
-
-    if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {
-        pvg_log(s, "[uniq-vgpu-ml] intx: %s trigger failed: %s (failures=%" PRIu64 ", asserts=%" PRIu64
-                " held=%" PRIu64 "; the line stays asserted)\n", path, strerror(-rc), n, x->asserts, x->held);
-    }
+    pvg_log(s, "[uniq-vgpu-ml] intx: %s trigger failed: %s (episode=%" PRIu64 " failure %" PRIu64 " of episode, total=%"
+            PRIu64 ", seq=%" PRIu64 " asserts=%" PRIu64 "; the line stays asserted)\n", pvg_intx_path_name(f->last_path),
+            strerror(f->last_err), f->episode, f->in_episode, f->total, f->last_seq, f->last_asserts);
 }
 
 /* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  An UNMASK is the
@@ -578,23 +576,22 @@ static void pvg_intx_trigger_failed(PvgState *s, const char *path, int rc, const
 static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
     PvgState *s = g;
-    bool deferred;
-    int rc;
-    PvgIntx intx_state;
+    bool deferred, fail_due;
+    PvgIntxFail fail;
 
     (void)ctx; (void)start; (void)count;
     if (!s) {
         return;
     }
     pthread_mutex_lock(&s->irq_lock);
-    rc = pvg_irq_line_mask(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred);
+    (void)pvg_irq_line_mask(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred);
     if (deferred && s->irq_gate == PVG_IRQ_HELD) {
         s->irq_pending = true;     /* held over a guest memory map change: the release raises it again */
     }
-    intx_state = s->irq_line.intx;
+    fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     pthread_mutex_unlock(&s->irq_lock);
-    if (rc < 0) {
-        pvg_intx_trigger_failed(s, "UNMASK re-assert", rc, &intx_state);
+    if (fail_due) {
+        pvg_intx_fail_log(s, &fail);
     }
 }
 
@@ -607,6 +604,8 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
     bool intx = false;
     int index_now = INT_MIN;
     PvgIntx intx_state = { 0 };
+    bool fail_due = false;
+    PvgIntxFail fail;
 
     if (!s) {
         return;
@@ -622,6 +621,7 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
         }
         rc = pvg_irq_line_raise(&s->irq_line, vector, &intx);
         intx_state = s->irq_line.intx;
+        fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     } else if (gate == PVG_IRQ_HELD) {
         s->irq_pending = true;
     } else {
@@ -632,8 +632,8 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
     if (index_now != INT_MIN) {
         pvg_log(s, "[uniq-vgpu-ml] irq: the client now triggers %s\n", pvg_irq_index_name(index_now));
     }
-    if (gate == PVG_IRQ_OPEN && intx && rc < 0) {
-        pvg_intx_trigger_failed(s, "raise assert", rc, &intx_state);
+    if (fail_due) {
+        pvg_intx_fail_log(s, &fail);
     }
     n = pvg_atomic_fetch_inc(&s->irq_count) + 1;
     if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {
@@ -663,17 +663,23 @@ static void pvg_irq_hold(PvgState *s)
 
 static void pvg_irq_release(PvgState *s)
 {
+    bool fail_due = false;
+    PvgIntxFail fail;
+
     pthread_mutex_lock(&s->irq_lock);
     if (s->irq_gate == PVG_IRQ_HELD) {
-        s->irq_gate = PVG_IRQ_OPEN;
-        if (s->irq_pending) {
-            bool intx;
+        bool intx, pending = s->irq_pending;
 
-            s->irq_pending = false;
-            (void)pvg_irq_line_raise(&s->irq_line, 0, &intx);
-        }
+        s->irq_gate = PVG_IRQ_OPEN;
+        s->irq_pending = false;
+        /* L93: the held raise goes through the line's release seam, which records a failed INTx trigger */
+        (void)pvg_irq_line_release_pending(&s->irq_line, pending, &intx);
+        fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     }
     pthread_mutex_unlock(&s->irq_lock);
+    if (fail_due) {
+        pvg_intx_fail_log(s, &fail);
+    }
 }
 
 static void pvg_irq_drop(PvgState *s)
@@ -5200,18 +5206,33 @@ static int pvg_reload_op(void *priv, const char *path, uint32_t flags)
 static const char *pvg_backend_report(void *priv, char *buf, size_t len)
 {
     PvgState *s = priv;
+    PvgIntxFail fail;
+    bool asserted, masked;
+
     if (!s || !buf || !len) return NULL;
+    /* L93: the durable INTx failure receipt (intx_* tokens; qdev-host's control "stats" and its stats at exit
+     * repeat them).  Snapshot under irq_lock, released before backing_lock: no new lock nesting. */
+    pthread_mutex_lock(&s->irq_lock);
+    fail = s->irq_line.fail;
+    asserted = s->irq_line.intx.asserted;
+    masked = s->irq_line.intx.masked;
+    pthread_mutex_unlock(&s->irq_lock);
     pthread_mutex_lock(&s->backing_lock);
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d path=%s banner='%s' last_reload_error='%s'",
+               " state_handover=%d handover_flush=%d path=%s banner='%s' last_reload_error='%s'"
+               " intx_fail_total=%" PRIu64 " intx_fail_episode=%" PRIu64 " intx_fail_open=%d intx_fail_in_episode=%" PRIu64
+               " intx_fail_last_errno=%d intx_fail_last_path=%s intx_fail_last_seq=%" PRIu64
+               " intx_fail_last_asserts=%" PRIu64 " intx_asserted=%d intx_masked=%d",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error);
+               s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error,
+               fail.total, fail.episode, fail.open, fail.in_episode, fail.last_err, pvg_intx_path_name(fail.last_path),
+               fail.last_seq, fail.last_asserts, asserted, masked);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }

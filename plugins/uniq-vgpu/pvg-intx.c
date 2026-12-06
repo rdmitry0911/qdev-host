@@ -155,16 +155,43 @@ bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed)
     return idx == VFU_DEV_INTX_IRQ;
 }
 
+/* L93: the result of an INTx trigger (the line state is never changed here).  A success, like a line reset, closes
+ * the failure episode; a failure opens one if none is open and is due for logging when it is the first of its
+ * episode, one of its first 10, or every 60th. */
+static int pvg_irq_line_note(PvgIrqLine *l, int rc, int path)
+{
+    PvgIntxFail *f = &l->fail;
+
+    if (rc >= 0) {
+        f->open = false;
+        return rc;
+    }
+    f->total++;
+    f->last_err = -rc;
+    f->last_path = path;
+    f->last_seq = l->intx.raise_seq;
+    f->last_asserts = l->intx.asserts;
+    if (!f->open) {
+        f->episode++;
+        f->in_episode = 0;
+        f->open = true;
+    }
+    f->in_episode++;
+    if (f->in_episode == 1 || f->in_episode <= 10 || f->in_episode % 60 == 0) {
+        f->log_pending = true;
+    }
+    return rc;
+}
+
 int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path)
 {
     bool is_intx = pvg_irq_line_is_intx(l, NULL);
 
-    (void)path;   /* RED: not recorded yet */
     if (intx) {
         *intx = is_intx;
     }
     if (is_intx) {
-        return pvg_intx_raise(&l->intx) ? l->trigger(l->host, 0) : 0;
+        return pvg_intx_raise(&l->intx) ? pvg_irq_line_note(l, l->trigger(l->host, 0), path) : 0;
     }
     return l->trigger(l->host, vector);
 }
@@ -182,16 +209,18 @@ int pvg_irq_line_release_pending(PvgIrqLine *l, bool pending, bool *intx)
     if (!pending) {
         return 0;
     }
-    (void)pvg_irq_line_raise_from(l, 0, intx, PVG_INTX_PATH_RELEASE);   /* RED: result discarded, as before */
-    return 0;
+    return pvg_irq_line_raise_from(l, 0, intx, PVG_INTX_PATH_RELEASE);
 }
 
 bool pvg_irq_line_take_fail_log(PvgIrqLine *l, PvgIntxFail *snap)
 {
+    bool due = l->fail.log_pending;
+
     if (snap) {
         *snap = l->fail;
     }
-    return false;   /* RED: nothing recorded */
+    l->fail.log_pending = false;
+    return due;
 }
 
 const char *pvg_intx_path_name(int path)
@@ -219,7 +248,7 @@ int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred)
         return 0;
     }
     if (can_signal) {
-        return l->trigger(l->host, 0);
+        return pvg_irq_line_note(l, l->trigger(l->host, 0), PVG_INTX_PATH_UNMASK);
     }
     pvg_intx_cancel_assert(&l->intx);
     if (deferred) {
@@ -232,4 +261,5 @@ void pvg_irq_line_reset(PvgIrqLine *l)
 {
     pvg_intx_reset(&l->intx);
     l->index = -1;
+    l->fail.open = false;   /* L93: the episode ends; its history is kept */
 }
