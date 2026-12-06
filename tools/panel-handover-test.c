@@ -34,6 +34,16 @@
  *   PH-13 two --kms starts on one connector: the later start asks the owner to release and takes the panel
  *   PH-14 clean exit (SIGTERM) of a standby instance leaves display-owner alone; of the owner writes "none" and drops
  *         master
+ *   R2 (audit HOLD 20261206T094409Z):
+ *   PH-15 overlapping start: a --kms start while the recorded owner holds the panel but does not answer yet (its main
+ *         loop busy 1.5 s) waits for it (alive: not stale; no take is tried against it) and then takes the panel: the
+ *         last started wins
+ *   PH-19 a --kms start refused with EBUSY by a holder with no record (yet) tries again within its bound and takes it
+ *   PH-20 over the whole run: no instance is granted master before its control socket exists (the start's take runs
+ *         from the main loop, so the holder can always be asked to release)
+ *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
+ *   PH-17 "panel release" whose display-owner clear fails: "err ..."; the record recoverable by the next switch
+ *   PH-18 "panel take" whose mode set is refused and whose release is then refused at DROP_MASTER: "err ... still held"
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -45,9 +55,11 @@
 struct kp_model {   /* tools/kms-panel-test.c */
     int holder, denied, last, scan, refuse_set, refuse_set_errno, refuse_setcrtc, nev;
     struct { char op; int id; } ev[128];
+    int refuse_drop, refuse_drop_errno;
 };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
+void kpt_ctl_probe(const char *path);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...) __attribute__((format(printf, 2, 3)));
@@ -63,6 +75,8 @@ static char dir[256], owner_file[300], panelctl[512];
 static struct kp_model *M;
 
 /* ------------------------------------------------------------------ an instance (child process) */
+static int stall_ms;                               /* PH-15: the instance's main loop is busy this long once it runs */
+static gboolean stall_once(gpointer data) { (void)data; usleep((useconds_t)stall_ms * 1000); return G_SOURCE_REMOVE; }
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -73,6 +87,7 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
     host_log_bootstrap();
     host_log_activate();
     opt.control = ctl; opt.vm_name = name;
+    kpt_ctl_probe(ctl);                            /* PH-20: a master granted before the socket exists is recorded */
     listeners = g_ptr_array_new(); exports = g_ptr_array_new(); disp.sinks = g_ptr_array_new();
     if (kms_mode_arg) {                            /* 1: --kms; 2: --kms --kms-standby */
         opt.kms = "/dev/dri/test-card:Test-1";
@@ -89,6 +104,9 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
     }
     setup_control();
     g_unix_signal_add(SIGTERM, on_term, NULL);
+    /* PH-15: after everything the start queued on the main loop (the panel's start included), the loop is busy: the
+     * instance holds the panel and its record but answers no request for stall_ms */
+    if (stall_ms) g_idle_add_full(G_PRIORITY_DEFAULT, stall_once, NULL, NULL);
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(loop);
     _exit(4);
@@ -288,8 +306,87 @@ int main(int argc, char **argv)
     reap(p105, false);
     check(!strcmp(owner(), "none\n") && M->holder == -1 && ev_find(0, 'D', p105) >= 0 && tmp_files() == 0,
           "PH-14 clean exit of the owner: display-owner '%s', master released, no temporary file left", owner());
-    check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
 
+    /* PH-15 (R2, audit finding 2): an overlapping start.  106 starts with --kms, takes the panel and publishes, but its
+     * main loop is then busy for 1.5 s (it answers nothing); 107 starts with --kms in that window.  107 must not take
+     * 106 for a stale record: 106 is alive.  The last started (107) ends with the panel. */
+    stall_ms = 1500;
+    pid_t p106 = spawn("106", "gpu0r", 1, true);
+    stall_ms = 0;
+    bool rec106 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 5000 && !(rec106 = !strcmp(owner(), "106\n")); usleep(5000)) {}
+    ev0 = M->nev;
+    t0 = now_ms();
+    pid_t p107 = spawn("107", "gpu0r", 1, true);
+    bool rec107 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && !(rec107 = !strcmp(owner(), "107\n")); usleep(20000)) {}
+    dt = now_ms() - t0;
+    wait_answer("107", "gpu0r");
+    int d106 = ev_find(ev0, 'D', p106), s107 = ev_find(ev0, 'S', p107), refused107 = ev_find(ev0, 's', p107);
+    check(rec106 && rec107 && M->holder == p107 && M->scan == p107 && !strcmp(status("106"), "standby") &&
+          !strcmp(status("107"), "owner") && d106 >= 0 && s107 > d106, "PH-15 overlapping start: 107 started while 106 "
+          "held the panel but did not answer yet; 106 released (event %d) before 107 took (event %d) after %.0f ms; "
+          "display-owner '%s'", d106, s107, dt, owner());
+    check(rec107 && refused107 < 0, "PH-15 the live owner was waited for, not taken as stale: no refused SET_MASTER by "
+          "107 (event %d)", refused107);
+
+    /* PH-16 / PH-17 (R2, audit finding 3): the record cannot be written (its path is a directory) */
+    char saved[320];
+    snprintf(saved, sizeof(saved), "%s.saved", owner_file);
+    rename(owner_file, saved);
+    mkdir(owner_file, 0750);
+    request("107", "gpu0r", "panel release", r, sizeof(r));
+    check(!strncmp(r, "err ", 4) && strstr(r, "display-owner") && !strcmp(status("107"), "standby") && M->holder == -1,
+          "PH-17 release whose record clear fails: '%s'; 107 %s, master free", r, status("107"));
+    request("106", "gpu0r", "panel take", r, sizeof(r));
+    check(!strncmp(r, "err ", 4) && strstr(r, "display-owner") && !strcmp(status("106"), "standby") && M->holder == -1,
+          "PH-16 take whose record write fails: '%s'; 106 released the panel again (%s, master %d)", r, status("106"),
+          M->holder);
+    rmdir(owner_file);
+    rc = panelctl_run(out, sizeof(out), "switch", "107");
+    check(rc == 0 && !strcmp(owner(), "107\n") && M->holder == p107 && M->scan == p107, "PH-17 recoverable: once the "
+          "record can be written, switch 107 exit %d '%s', display-owner '%s'", rc, out, owner());
+
+    /* PH-18 (R2, audit finding 6): a take whose mode set is refused, and whose release again is refused at DROP_MASTER:
+     * the reply says the panel is still held */
+    request("107", "gpu0r", "panel release", r, sizeof(r));
+    M->refuse_setcrtc = p106;
+    M->refuse_drop = p106; M->refuse_drop_errno = EACCES;
+    request("106", "gpu0r", "panel take", r, sizeof(r));
+    check(!strncmp(r, "err ", 4) && strstr(r, "still held") && !strcmp(status("106"), "owner") && M->holder == p106,
+          "PH-18 mode set refused, then DROP_MASTER refused: '%s'; 106 %s (master %d)", r, status("106"), M->holder);
+    M->refuse_setcrtc = -1; M->refuse_drop = -1;
+    request("106", "gpu0r", "panel release", r2, sizeof(r2));
+    rc = panelctl_run(out, sizeof(out), "switch", "107");
+    check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p107 && !strcmp(owner(), "107\n"), "PH-18 then: 106 "
+          "releases '%s', switch 107 exit %d '%s'", r2, rc, out);
+
+    /* PH-19 (R2, audit finding 2): a --kms start refused with EBUSY by a holder that has no record yet (here a foreign
+     * master that lets go after 0.8 s) tries again within its bound and takes the panel */
+    request("107", "gpu0r", "panel release", r, sizeof(r));
+    ev0 = M->nev;
+    M->holder = 99999;
+    pid_t p108 = spawn("108", "gpu0r", 1, true);
+    usleep(800 * 1000);
+    if (M->holder == 99999) M->holder = -1;
+    bool rec108 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 6000 && !(rec108 = !strcmp(owner(), "108\n")); usleep(20000)) {}
+    int refused108 = ev_find(ev0, 's', p108), s108 = ev_find(ev0, 'S', p108);
+    check(rec108 && M->holder == p108 && M->scan == p108 && refused108 >= 0 && s108 > refused108, "PH-19 a start refused "
+          "with EBUSY (event %d) tries again and takes the panel (event %d); display-owner '%s'", refused108, s108,
+          owner());
+
+    check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
+    /* PH-20 (R2, coordinator direction for finding 2): an instance holds the panel only once its control socket is
+     * there to be asked for it (the start's take runs from the main loop, after setup_control) */
+    int early = 0, early_at = -1;
+    for (int i = 0; i < M->nev; i++) if (M->ev[i].op == 'x') { early++; if (early_at < 0) early_at = i; }
+    check(M->nev < 128 && early == 0, "PH-20 every take of the run came after the taker's control socket existed: %d "
+          "before it (first at event %d of %d)", early, early_at, M->nev);
+
+    kill(p108, SIGTERM); reap(p108, false);
+    kill(p106, SIGTERM); reap(p106, false);
+    kill(p107, SIGTERM); reap(p107, false);
     kill(p104, SIGTERM); reap(p104, false);
     kill(p102kb, SIGTERM); reap(p102kb, false);
     printf("%u checks, %u failed\n", checks, failures);

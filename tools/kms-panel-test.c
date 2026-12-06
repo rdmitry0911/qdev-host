@@ -29,6 +29,16 @@
  *   KP-08 a take whose re-present is refused reports no mode; releasing again frees master so the previous owner can
  *         take the panel back (the rollback)
  *   KP-09 close: a standby sink issues no master-only ioctl and no DROP_MASTER; the owner's close drops master
+ *   R2 (audit HOLD 20261206T094409Z): the release's refusals, by the acknowledged-terminal rules already in kms-sink.c
+ *   (scanout_off / zc_off_or_park: a refused CRTC off keeps what is scanned and the producer's slots; cursor_clear: a
+ *   refused clear keeps the bound buffer owned; kms-cursor-test.c N-05/N-06, H-15):
+ *   KP-10 CRTC off refused (copy path; zero-copy with a flip in flight): the release fails, master, the scanned buffers
+ *         and the slot in flight are kept, the host waits for that flip as before; released once off is acknowledged
+ *   KP-11 cursor clear refused with the CRTC off acknowledged: released, but the bound cursor buffer stays owned - new
+ *         glyphs while standby never rewrite it, the take shows the latest glyph in the other buffer, a close while
+ *         standby does not destroy it
+ *   KP-12 DROP_MASTER refused after the CRTC went off with a flip in flight: the release fails (master kept) and the
+ *         host may fetch again (the zero-copy wait ended with the output)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -47,16 +57,19 @@ struct kp_model {
     int refuse_set, refuse_set_errno;     /* identity whose SET_MASTER is refused, and the errno */
     int refuse_setcrtc;         /* identity whose SETCRTC with an fb is refused (EIO) */
     int nev;
-    struct { char op; int id; } ev[128];  /* 'S' set, 's' set refused, 'D' drop, in order */
+    struct { char op; int id; } ev[128];  /* 'S' set, 's' set refused, 'D' drop, in order; 'x' (before an 'S'): the
+                                           * set came while the process's control socket did not exist yet */
+    int refuse_drop, refuse_drop_errno;   /* R2: identity whose DROP_MASTER is refused (it keeps master), and the errno */
 };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
 static void kp_ev(char op, int id) { if (M->nev < 128) { M->ev[M->nev].op = op; M->ev[M->nev].id = id; M->nev++; } }
+static const char *kp_ctl_probe;   /* panel-handover-test: this process's control socket (kpt_ctl_probe) */
 static void kp_reset(void)
 {
     memset(M, 0, sizeof(*M));
-    M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = -1;
+    M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = M->refuse_drop = -1;
 }
 static int kp_master_hook(int fd, const char *op)
 {
@@ -72,6 +85,7 @@ static int kp_set_master(int fd)
     if (M->refuse_set == id) { kp_ev('s', id); return M->refuse_set_errno; }
     if (M->holder != -1 && M->holder != id) { kp_ev('s', id); return EBUSY; }
     M->holder = id;
+    if (kp_ctl_probe && access(kp_ctl_probe, F_OK) != 0) kp_ev('x', id);   /* master before its control socket existed */
     kp_ev('S', id);
     return 0;
 }
@@ -79,6 +93,7 @@ static int kp_drop_master(int fd)
 {
     int id = kp_ident(fd);
     if (M->holder != id) return EINVAL;
+    if (M->refuse_drop == id) return M->refuse_drop_errno;   /* refused: the file still holds master */
     M->holder = -1;
     kp_ev('D', id);
     return 0;
@@ -290,12 +305,131 @@ static void test_asleep_and_rollback(void)
     CHECK(M->denied == 0, "KP-08 no master-only ioctl by a file without master in the whole sequence (%d)", M->denied);
 }
 
+/* R2 (audit HOLD 20261206T094409Z findings 4-6): the release's refusals keep the acknowledged-terminal rules of
+ * scanout_off / zc_off_or_park (a refused CRTC off keeps the scanned buffers, the slot in flight and master) and of
+ * cursor_clear (a refused clear keeps the bound cursor buffer owned until a clear is acknowledged), and a refused
+ * DROP_MASTER keeps the guest's frames flowing */
+static void zc_fixture(kms_t **pa, int *ppfd)
+{
+    kms_t *a = mk_owner();
+    a->allow_zc = true;
+    t_modes[0] = mode_of(64, 48, true); t_nmodes = 1;
+    int pfd = memfd_create("kms-panel-test-slots", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (pfd < 0 || ftruncate(pfd, 2 * 16384) < 0) { perror("memfd"); exit(2); }
+    kms_set_fetch_ready(a, kp_count_ready, NULL);
+    kms_scanout(a, NULL, 64, 48, 256, true, pfd, 0); settle(a); kp_fire_idle(a);
+    kms_scanout(a, NULL, 64, 48, 256, true, pfd, 16384);   /* a page flip to slot 1 in flight */
+    *pa = a; *ppfd = pfd;
+}
+static void test_release_refusals(void)
+{
+    /* KP-10 copy path */
+    kms_t *a = mk_owner();
+    present(a);
+    uint32_t fb0 = T.scan_fb;
+    T.crtc_off_errno = EIO;
+    int r = kms_release(a);
+    CHECK(r < 0 && kms_is_owner(a) && M->holder == a->fd, "KP-10 copy: CRTC off refused (EIO): the release fails (%d), "
+          "A still holds master", r);
+    CHECK(T.scan_fb == fb0 && scans(a) && a->mode_set && a->buf[0].fb && a->buf[1].fb, "KP-10 copy: its frame buffers "
+          "are kept and still scanned (fb %u)", T.scan_fb);
+    fill_src(0x333333);
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(a);
+    CHECK(scans(a) && frame_diff(a, NULL, 0, 0, 0, 0) == 0, "KP-10 copy: the guest's next frame is still shown");
+    T.crtc_off_errno = 0;
+    r = kms_release(a);
+    CHECK(r == 0 && !kms_is_owner(a) && T.scan_fb == 0 && M->holder == -1, "KP-10 copy: released once the CRTC off is "
+          "acknowledged (%d)", r);
+    done(a);
+
+    /* KP-10 zero-copy, a page flip in flight */
+    int pfd;
+    zc_fixture(&a, &pfd);
+    uint32_t fb = T.scan_fb;
+    int live = T.zc_live;
+    bool pend = a->zc_pend != 0;
+    kp_ready = 0;
+    T.crtc_off_errno = EIO;
+    r = kms_release(a);
+    kp_fire_idle(a);
+    CHECK(pend && r < 0 && kms_is_owner(a) && M->holder == a->fd && T.scan_fb == fb && T.zc_live == live && a->zc_pend &&
+          kp_ready == 0, "KP-10 zero-copy: CRTC off refused with a flip in flight: the release fails (%d), master kept, "
+          "the scanned import and the slot in flight kept (%d of %d live), the host still waits (fetch_ready %d)", r,
+          T.zc_live, live, kp_ready);
+    settle(a);                                     /* the flip in flight completes */
+    CHECK(kp_ready == 1 && !a->zc_pend && scans(a), "KP-10 zero-copy: the flip completes on screen and lets the host "
+          "fetch (fetch_ready %d)", kp_ready);
+    T.crtc_off_errno = 0;
+    r = kms_release(a);
+    CHECK(r == 0 && T.scan_fb == 0 && T.zc_live == 0 && M->holder == -1, "KP-10 zero-copy: released once the CRTC off is "
+          "acknowledged (%d, %d live)", r, T.zc_live);
+    t_nmodes = 0;
+    done(a);
+    close(pfd);
+
+    /* KP-11 cursor clear refused, CRTC off acknowledged; then the standby glyphs and the take */
+    uint32_t G2[64], G3[64];
+    for (int i = 0; i < 64; i++) { G[i] = 0xff00ff00u; G2[i] = 0xffff0000u; G3[i] = 0xff0000ffu; }
+    a = mk_owner();
+    present(a);
+    kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
+    uint32_t h1 = T.bound, sum1 = T.bound_sum;
+    T.clear_errno = ENOMEM;
+    r = kms_release(a);
+    CHECK(is_cursor_bo(h1) && r == 0 && !kms_is_owner(a) && M->holder == -1 && T.scan_fb == 0 && T.bound == h1 &&
+          T.destroyed[h1] == 0, "KP-11 cursor clear refused (ENOMEM), CRTC off acknowledged: released (%d); the plane "
+          "still binds buffer %u, not destroyed", r, T.bound);
+    kms_cursor(a, G2, 8, 8, 1, 1, true, true, 7, 7);
+    kms_cursor(a, G3, 8, 8, 1, 1, true, true, 8, 8);
+    CHECK(bo_sum(h1) == sum1 && M->denied == 0, "KP-11 standby: two new glyphs never rewrite the still-bound buffer %u "
+          "(%s), no master-only ioctl (denied %d)", h1, bo_sum(h1) == sum1 ? "intact" : "REWRITTEN", M->denied);
+    T.clear_errno = 0;
+    r = kms_take(a);
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(a);
+    CHECK(r == 0 && scans(a) && is_cursor_bo(T.bound) && T.bound != h1 && bo_px(T.bound, 0, 0) == 0xff0000ffu &&
+          M->denied == 0, "KP-11 take: the latest glyph is on the plane, in the other buffer (%u)", T.bound);
+    done(a);
+
+    /* KP-11 close while standby, the clear never acknowledged */
+    a = mk_owner();
+    present(a);
+    kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
+    h1 = T.bound;
+    T.clear_errno = ENOMEM;
+    kms_release(a);
+    int den = M->denied;
+    done(a);
+    CHECK(is_cursor_bo(h1) && T.destroyed[h1] == 0 && M->denied == den, "KP-11 close while standby, the clear "
+          "unacknowledged: the still-bound buffer %u is not destroyed (its handle goes with the file, as H-15), no "
+          "master-only ioctl", h1);
+
+    /* KP-12 DROP_MASTER refused after the output went off, a page flip in flight */
+    zc_fixture(&a, &pfd);
+    kp_ready = 0;
+    M->refuse_drop = a->fd; M->refuse_drop_errno = EACCES;
+    r = kms_release(a);
+    kp_fire_idle(a);
+    CHECK(r < 0 && kms_is_owner(a) && M->holder == a->fd && T.scan_fb == 0 && kp_ready == 1, "KP-12 DROP_MASTER refused "
+          "(EACCES): the release fails (%d), A still holds master, the CRTC is off and the host may fetch again "
+          "(fetch_ready %d)", r, kp_ready);
+    settle(a);
+    M->refuse_drop = -1;
+    r = kms_release(a);
+    CHECK(r == 0 && !kms_is_owner(a) && M->holder == -1, "KP-12 released once the drop is accepted (%d)", r);
+    t_nmodes = 0;
+    done(a);
+    close(pfd);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     test_two_sinks();
     test_zero_copy();
     test_asleep_and_rollback();
+    test_release_refusals();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -310,6 +444,8 @@ struct kp_model *kpt_shared_init(void)
     kp_reset();
     return M;
 }
+/* R2: the path of this process's control socket; a SET_MASTER granted while it does not exist records 'x' */
+void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }
 /* a sink opened standby, in this process: the device memory is a memfd of its own, the sink's file a pipe that never
  * polls readable (so a real main loop never reads the memfd as DRM events; no flip completion is ever delivered) */
 kms_t *kpt_sink(void)
