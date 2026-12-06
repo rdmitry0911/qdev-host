@@ -191,7 +191,7 @@ intx-resamplefd-test: qdev-host plugins/test-v2/test-v2.so tools/intx-resamplefd
 tools/vfu-log-diag-test: tools/vfu-log-diag-test.c plugins/uniq-vgpu/vfu_mini_client.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $<
 
-vfu-log-diag-test: qdev-host plugins/test-v2/test-v2.so tools/vfu-log-diag-test
+vfu-log-diag-test: qdev-host plugins/test-v2/test-v2.so plugins/test-v2/test-v2-reload.so tools/vfu-log-diag-test
 	tools/vfu-log-diag-test
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).

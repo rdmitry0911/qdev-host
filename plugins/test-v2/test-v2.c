@@ -544,7 +544,18 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
     /* T2_HANDOVER=1: report a state hand-over without the suspend-time flush;
      * T2_HANDOVER=2: with it (the uniq-vgpu backend's state_handover/handover_flush). */
     const char *h = getenv("T2_HANDOVER");
-    if (h && (*h == '1' || *h == '2'))
+    const char *ix = getenv("T2_INTX_REPORT");
+    if (ix && *ix == '1') {
+        /* L93 boundary double (tools/vfu-log-diag-test D5-D7), not the uniq-vgpu report: intx_* tokens of the
+         * uniq-vgpu INTx failure state among others, behind a 1000-byte token (a report longer than 512 bytes) and
+         * a quoted value that holds an intx_ word (not a token). */
+        char filler[1001];
+        memset(filler, 'f', sizeof(filler) - 1);
+        filler[sizeof(filler) - 1] = 0;
+        snprintf(buf, len, "reloads=%u filler=%s banner='quoted intx_inside_quote=1 text' intx_fail_total=3 "
+                 "intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1 tail_token=7",
+                 t2_reloads, filler);
+    } else if (h && (*h == '1' || *h == '2'))
         snprintf(buf, len, "reloads=%u state_handover=1 handover_flush=%d reload_begin_ns=%llu reload_end_ns=%llu",
                  t2_reloads, *h == '2', (unsigned long long)t2_reload_begin_ns, (unsigned long long)t2_reload_end_ns);
     else

@@ -155,10 +155,11 @@ bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed)
     return idx == VFU_DEV_INTX_IRQ;
 }
 
-int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx)
+int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path)
 {
     bool is_intx = pvg_irq_line_is_intx(l, NULL);
 
+    (void)path;   /* RED: not recorded yet */
     if (intx) {
         *intx = is_intx;
     }
@@ -166,6 +167,37 @@ int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx)
         return pvg_intx_raise(&l->intx) ? l->trigger(l->host, 0) : 0;
     }
     return l->trigger(l->host, vector);
+}
+
+int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx)
+{
+    return pvg_irq_line_raise_from(l, vector, intx, PVG_INTX_PATH_RAISE);
+}
+
+int pvg_irq_line_release_pending(PvgIrqLine *l, bool pending, bool *intx)
+{
+    if (intx) {
+        *intx = false;
+    }
+    if (!pending) {
+        return 0;
+    }
+    (void)pvg_irq_line_raise_from(l, 0, intx, PVG_INTX_PATH_RELEASE);   /* RED: result discarded, as before */
+    return 0;
+}
+
+bool pvg_irq_line_take_fail_log(PvgIrqLine *l, PvgIntxFail *snap)
+{
+    if (snap) {
+        *snap = l->fail;
+    }
+    return false;   /* RED: nothing recorded */
+}
+
+const char *pvg_intx_path_name(int path)
+{
+    return path == PVG_INTX_PATH_RAISE ? "raise" : path == PVG_INTX_PATH_UNMASK ? "unmask" :
+           path == PVG_INTX_PATH_RELEASE ? "release" : "none";
 }
 
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset)

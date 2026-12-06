@@ -124,6 +124,7 @@ typedef struct {
     bool hold;                          /* test control: the loop does not poll the resamplefd, under rlock */
     bool no_unmask_fd;                  /* do not call vfu_setup_irq_intx_unmask_fd() (an asynchronous-quiesce host) */
     int unmask_cbs;                     /* INTx state callbacks with mask = false, under lock */
+    int fail_rc;                        /* Part F boundary double: != 0 = dev_trigger returns this, under lock */
 } Dev;
 static Dev *cur;
 static bool next_no_unmask_fd;          /* the next start_dev() host does not offer the resamplefd */
@@ -132,6 +133,9 @@ static int dev_trigger(void *host, uint32_t subindex)   /* qdev-host host_irq_tr
 {
     Dev *d = host;
 
+    if (d->fail_rc) {
+        return d->fail_rc;              /* Part F: a failing host trigger (boundary double), the eventfd untouched */
+    }
     if (vfu_irq_trigger(d->ctx, subindex) < 0) {
         return errno == ENOENT ? -EINVAL : -errno;
     }
@@ -603,6 +607,187 @@ static void part_b_modes(const char *dir)
     close(efd);
 }
 
+/* ------------------------------------------------------------------------------------------------ Part F */
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c); audit HOLD 20261206T151626Z
+ * findings 1 and 2): every failed INTx trigger through the production PvgIrqLine is recorded per episode, including
+ * the release of an IRQ held over a guest memory map change, and the line's level semantics are unchanged (a failed
+ * ASSERT stays asserted and automasked).  Boundary double: Dev.fail_rc makes dev_trigger, the stand-in for
+ * qdev-host's host_irq_trigger, return a failure instead of signalling the INTx eventfd.  The line, its INTx state
+ * (pvg-intx.c) and the libvfio-user context with the client's INTx trigger index are production. */
+static void f_fail(Dev *d, int rc)
+{
+    pthread_mutex_lock(&d->lock);
+    d->fail_rc = rc;
+    pthread_mutex_unlock(&d->lock);
+}
+static int f_raise(Dev *d)
+{
+    int rc;
+
+    pthread_mutex_lock(&d->lock);
+    rc = pvg_irq_line_raise(&d->line, 0, NULL);
+    pthread_mutex_unlock(&d->lock);
+    return rc;
+}
+static int f_unmask(Dev *d)       /* the client's UNMASK, as the plugin's IRQ state callback makes it */
+{
+    int rc;
+
+    pthread_mutex_lock(&d->lock);
+    rc = pvg_irq_line_mask(&d->line, false, true, NULL);
+    pthread_mutex_unlock(&d->lock);
+    return rc;
+}
+static int f_release(Dev *d, bool pending, bool *intx)   /* uniq-vgpu pvg_irq_release's production seam */
+{
+    int rc;
+
+    pthread_mutex_lock(&d->lock);
+    rc = pvg_irq_line_release_pending(&d->line, pending, intx);
+    pthread_mutex_unlock(&d->lock);
+    return rc;
+}
+static bool f_take(Dev *d, PvgIntxFail *snap)
+{
+    bool due;
+
+    pthread_mutex_lock(&d->lock);
+    due = pvg_irq_line_take_fail_log(&d->line, snap);
+    pthread_mutex_unlock(&d->lock);
+    return due;
+}
+static PvgIntx f_intx(Dev *d)
+{
+    PvgIntx x;
+
+    pthread_mutex_lock(&d->lock);
+    x = d->line.intx;
+    pthread_mutex_unlock(&d->lock);
+    return x;
+}
+static void f_reset(Dev *d)
+{
+    pthread_mutex_lock(&d->lock);
+    pvg_irq_line_reset(&d->line);
+    pthread_mutex_unlock(&d->lock);
+}
+
+static void part_f_release(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-fail-release.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rc;
+    bool intx = true, due;
+    PvgIntxFail f;
+    PvgIntx x;
+
+    printf("== F: failed INTx triggers (L93), boundary double = failing host trigger\n");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
+          "F0 SET_IRQS INTx eventfd: trigger index INTx");
+    rc = f_release(d, false, &intx);
+    check(rc == 0 && !intx && !f_take(d, &f) && f.total == 0 && take(ei) == 0,
+          "F1a release with nothing held pending: no trigger, nothing recorded");
+    f_fail(d, -EBADF);
+    rc = f_release(d, true, &intx);
+    x = f_intx(d);
+    due = f_take(d, &f);
+    check(rc == -EBADF && intx && take(ei) == 0,
+          "F1b a raise held over a memory map change, released through the production seam; the trigger fails: "
+          "the result is returned (rc %d)", rc);
+    check(f.total == 1 && f.episode == 1 && f.in_episode == 1 && f.open && f.last_path == PVG_INTX_PATH_RELEASE &&
+              f.last_err == EBADF && due,
+          "F1c recorded: total %llu, episode %llu, open %d, path %s, errno %d, log due %d",
+          (unsigned long long)f.total, (unsigned long long)f.episode, f.open, pvg_intx_path_name(f.last_path),
+          f.last_err, due);
+    check(x.asserted && x.masked && x.asserts == 1 && f.last_seq == x.raise_seq && f.last_asserts == x.asserts,
+          "F1d line semantics as before: asserted and masked after the failed ASSERT; seq %llu asserts %llu recorded",
+          (unsigned long long)f.last_seq, (unsigned long long)f.last_asserts);
+    check(!f_take(d, NULL), "F1e the due log is taken once");
+    stop_dev(d);
+    close(ei);
+}
+
+static void part_f_episodes(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-fail-episodes.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rc, bad_rc = 0;
+    bool due_1_10 = true, due_11 = true, due;
+    uint64_t ep1_seq, ep1_asserts;
+    PvgIntxFail f;
+    PvgIntx x;
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0, "F2 SET_IRQS INTx eventfd");
+    f_fail(d, -EINVAL);
+    for (int k = 1; k <= 11; k++) {
+        if (k == 1) {
+            rc = f_raise(d);                              /* line down: the raise ASSERTs, the trigger fails */
+        } else {
+            bad_rc |= f_raise(d) != 0;                    /* asserted: held */
+            rc = f_unmask(d);                             /* UNMASK with that raise unacknowledged: re-ASSERT, fails */
+        }
+        bad_rc |= rc != -EINVAL;
+        if (k <= 10) {
+            due_1_10 &= f_take(d, &f);
+        } else {
+            due_11 = f_take(d, &f);
+        }
+    }
+    check(!bad_rc && due_1_10 && !due_11 && f.total == 11 && f.episode == 1 && f.in_episode == 11 && f.open &&
+              f.last_path == PVG_INTX_PATH_UNMASK,
+          "F2a1 11 failures in one episode (raise, then UNMASK re-asserts): logs due for 1-10, not for 11 "
+          "(total %llu, episode %llu, in episode %llu)", (unsigned long long)f.total, (unsigned long long)f.episode,
+          (unsigned long long)f.in_episode);
+    ep1_seq = f.last_seq;
+    ep1_asserts = f.last_asserts;
+    f_fail(d, 0);
+    bad_rc = f_raise(d) != 0;                             /* held */
+    rc = f_unmask(d);                                     /* re-ASSERT, the trigger succeeds */
+    check(!bad_rc && rc == 0 && take(ei) == 1 && !f_take(d, &f) && !f.open && f.total == 11 && f.episode == 1,
+          "F2a2 a successful INTx trigger closes the episode; history kept (total %llu)", (unsigned long long)f.total);
+    rc = f_unmask(d);                                     /* no raise since: the line goes down */
+    x = f_intx(d);
+    check(rc == 0 && !x.asserted && !x.masked && take(ei) == 0, "F2a3 UNMASK with no raise since: line down");
+    f_fail(d, -EINVAL);
+    rc = f_raise(d);
+    due = f_take(d, &f);
+    check(rc == -EINVAL && due && f.episode == 2 && f.in_episode == 1 && f.open && f.total == 12 &&
+              f.last_path == PVG_INTX_PATH_RAISE && f.last_err == EINVAL &&
+              f.last_seq != ep1_seq && f.last_asserts != ep1_asserts,
+          "F2a4 the next failure opens episode 2 (failure 1 of it, log due, path %s); seq/asserts %llu/%llu vs "
+          "episode 1 %llu/%llu", pvg_intx_path_name(f.last_path), (unsigned long long)f.last_seq,
+          (unsigned long long)f.last_asserts, (unsigned long long)ep1_seq, (unsigned long long)ep1_asserts);
+    stop_dev(d);
+    close(ei);
+}
+
+static void part_f_reset(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-fail-reset.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rc1, rc2, rc3;
+    bool due1, due2;
+    PvgIntxFail f;
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0, "F3 SET_IRQS INTx eventfd");
+    f_fail(d, -EBADF);
+    rc1 = f_raise(d);
+    due1 = f_take(d, NULL);
+    (void)f_raise(d);
+    rc2 = f_unmask(d);
+    due2 = f_take(d, &f);
+    check(rc1 == -EBADF && rc2 == -EBADF && due1 && due2 && f.episode == 1 && f.in_episode == 2 && f.open,
+          "F2b1 two failures in episode 1");
+    f_reset(d);
+    (void)f_take(d, &f);
+    check(!f.open && f.total == 2 && f.episode == 1, "F2b2 line reset (device reset / new client): the episode is "
+          "closed, history kept");
+    rc3 = f_raise(d);                                     /* the client's INTx index is re-read: line down, ASSERT */
+    due1 = f_take(d, &f);
+    check(rc3 == -EBADF && due1 && f.episode == 2 && f.in_episode == 1 && f.open && f.total == 3 &&
+              f_intx(d).asserted,
+          "F2b3 a failure after the reset opens episode 2 with its log due (total %llu)", (unsigned long long)f.total);
+    stop_dev(d);
+    close(ei);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -614,6 +799,9 @@ int main(int argc, char **argv)
     part_a();
     part_b_auto(argc > 1 ? argv[1] : dir);
     part_b_modes(argc > 1 ? argv[1] : dir);
+    part_f_release(argc > 1 ? argv[1] : dir);
+    part_f_episodes(argc > 1 ? argv[1] : dir);
+    part_f_reset(argc > 1 ? argv[1] : dir);
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
