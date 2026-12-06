@@ -292,9 +292,12 @@ typedef struct PvgScanout {
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
-    /* DISP-SLEEP-HANDLER-01: QMetal delivered the PGDisplay sleepHandler (display_sleep) and no frame was published
-     * since; get_scanout() reads as disabled meanwhile (the reference VZ client shows no surface). */
+    /* DISP-SLEEP-HANDLER-01: QMetal delivered the PGDisplay sleepHandler (display_sleep) and no frame completed after
+     * it was published since; get_scanout() reads as disabled meanwhile (the reference VZ client shows no surface).
+     * R2: sleep_gen counts the sleeps (device loop, under lock); owed_sleep_gen is sleep_gen when the owed frame was
+     * staged, so a frame owed since before the latest sleep does not end it.  A mode's black surface never does. */
     bool sleeping;
+    uint64_t sleep_gen, owed_sleep_gen;
 } PvgScanout;
 
 typedef struct PvgCursor {

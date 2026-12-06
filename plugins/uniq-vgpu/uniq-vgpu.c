@@ -889,13 +889,24 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     return true;
 }
 
+/* DISP-SLEEP-HANDLER-01 R2: while the display sleeps, get_scanout() hands no buffer out, so a front the host never
+ * fetched (host_frame_ready coalesces and can defer the fetch) is under no custody (QDP_F_SCANOUT_RETAIN2 covers the
+ * fetched held / prev_held only) and is free for the next frame.  Otherwise front + held + prev_held can fill all
+ * PVG_SCANOUT_SLOTS, and no disabled fetch frees one, so the wake's frame would never find a buffer. */
+static bool pvg_scanout_front_reusable_asleep(const PvgScanout *sc)
+{
+    return sc->sleeping && !(sc->front == sc->held && sc->held_gen == sc->gen) &&
+           !(sc->front == sc->prev_held && sc->prev_held_gen == sc->gen);
+}
+
 static bool pvg_scanout_slot_free(const PvgScanout *sc, int i)
 {
-    return i != sc->front && !(i == sc->held && sc->held_gen == sc->gen) &&
+    return (i != sc->front || pvg_scanout_front_reusable_asleep(sc)) && !(i == sc->held && sc->held_gen == sc->gen) &&
            !(i == sc->prev_held && sc->prev_held_gen == sc->gen) && !(sc->reserved & (1u << i));
 }
 
-/* a free buffer (not front, either of the last two fetched, or reserved), or -1 when none is */
+/* a free buffer (not front - unless asleep and never fetched -, either of the last two fetched, or reserved), or -1
+ * when none is */
 static int pvg_scanout_back(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
@@ -1001,12 +1012,14 @@ static uint8_t *pvg_scanout_buffer(PvgState *s, int idx)
     return s->scan.map + (size_t)idx * s->scan.slot_size;
 }
 
-/* Publish buffer idx (or, with idx < 0, the unchanged front) as a frame. */
-static void pvg_scanout_publish(PvgState *s, int idx)
+/* Publish buffer idx (or, with idx < 0, the unchanged front).  DISP-SLEEP-HANDLER-01 R2: ends_sleep is true only for
+ * a frame that completed after the latest sleep (the reference client's next frame); a mode's black surface or a frame
+ * owed since before the sleep is published, but an asleep display keeps showing no surface. */
+static void pvg_scanout_publish_as(PvgState *s, int idx, bool ends_sleep)
 {
     PvgScanout *sc = &s->scan;
     qdp_frame_info info = { 0 };
-    bool have, woke = false;
+    bool have, woke = false, kept_asleep = false;
 
     pthread_mutex_lock(&sc->lock);
     if (idx >= 0) {
@@ -1016,14 +1029,18 @@ static void pvg_scanout_publish(PvgState *s, int idx)
         sc->width = s->fb_width;
         sc->height = s->fb_height;
         sc->stride = s->fb_stride;
-        woke = sc->sleeping;                      /* DISP-SLEEP-HANDLER-01: a new frame installs a surface again */
-        sc->sleeping = false;
+        woke = sc->sleeping && ends_sleep;        /* DISP-SLEEP-HANDLER-01: a new frame installs a surface again */
+        kept_asleep = sc->sleeping && !ends_sleep;
+        sc->sleeping = sc->sleeping && !ends_sleep;
     }
     have = sc->front >= 0;
     info.seq = ++sc->seq;
     pthread_mutex_unlock(&sc->lock);
     if (woke) {
         pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 shows frames again (buffer %d)\n", idx);
+    } else if (kept_asleep) {
+        pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 stays asleep: buffer %d (a mode surface or a frame owed "
+                "since before the sleep) is published without a surface\n", idx);
     }
     /* the initial (setup-time) frame is fetched by the host's get_scanout() */
     if (have && pvg_host_open(s)) {
@@ -1031,14 +1048,28 @@ static void pvg_scanout_publish(PvgState *s, int idx)
     }
 }
 
+/* a surface, or the unchanged front, that does not end a sleep */
+static void pvg_scanout_publish(PvgState *s, int idx)
+{
+    pvg_scanout_publish_as(s, idx, false);
+}
+
+/* device loop: a frame that completed now (after any sleep the loop ran before it) */
+static void pvg_scanout_publish_frame(PvgState *s, int idx)
+{
+    pvg_scanout_publish_as(s, idx, true);
+}
+
 /* DISP-SLEEP-HANDLER-01, device loop (QMetal's client queue is pvg_schedule_display_completion): the PGDisplay
  * sleepHandler.  QMetal calls it for CmdDisplaySleepState state 1 (-[_PGDisplayNub _sleepState:] block 0x22c75e684,
  * arm64e 25G83).  The reference client, VZ (VirtualMachine 25C56: setSleepHandler: @0x1000fd6b6, block 0x1000fde90),
  * forwards an empty surface, so the display shows nothing until the next frame, which the wake's signalCurrentFrame
  * (new_frame_signal) or any later guest frame brings.  Here: the scanout reads as disabled (pvg_get_scanout) until
- * pvg_scanout_publish installs a new frame, and the unchanged front is announced so the host fetches now.  qdev-host
+ * pvg_scanout_publish_frame installs a frame that completed after the sleep (R2: not a mode's black surface, not a
+ * frame owed since before it; sleep_gen), and the unchanged front is announced so the host fetches now.  qdev-host
  * takes enabled -> disabled as a mode change: "scanout off", Display1 Disable, KMS disabled.  The fetched buffers'
- * custody (held / prev_held, QDP_F_SCANOUT_RETAIN2) is kept: a disabled fetch releases nothing. */
+ * custody (held / prev_held, QDP_F_SCANOUT_RETAIN2) is kept: a disabled fetch releases nothing; R2: a front never
+ * fetched is free meanwhile (pvg_scanout_front_reusable_asleep), so the wake's frame always finds a buffer. */
 static void pvg_display_sleep(void *ctx, uint32_t display_id) __attribute__((unused));
 static void pvg_display_sleep(void *ctx, uint32_t display_id)
 {
@@ -1059,6 +1090,7 @@ static void pvg_display_sleep(void *ctx, uint32_t display_id)
     pthread_mutex_lock(&sc->lock);
     already = sc->sleeping;
     sc->sleeping = true;
+    sc->sleep_gen++;                     /* R2: a frame owed before this sleep does not end it */
     front = sc->front;
     pthread_mutex_unlock(&sc->lock);
     pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 asleep (front %d%s): scanout disabled until the next frame\n",
@@ -1072,6 +1104,7 @@ static void pvg_scanout_deliver_owed(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
     int idx = -1;
+    bool ends_sleep;
 
     if (sc->owed_frame && (sc->owed_w != s->fb_width || sc->owed_h != s->fb_height ||
                            sc->owed_stride != s->fb_stride)) {
@@ -1098,6 +1131,8 @@ static void pvg_scanout_deliver_owed(PvgState *s)
         }
     }
     sc->owed_wait = idx < 0;
+    /* DISP-SLEEP-HANDLER-01 R2: only a frame staged after the latest sleep ends it; the mode's black surface never */
+    ends_sleep = sc->owed_frame && sc->owed_sleep_gen == sc->sleep_gen;
     pthread_mutex_unlock(&sc->lock);
     if (idx < 0) {
         return;
@@ -1107,7 +1142,7 @@ static void pvg_scanout_deliver_owed(PvgState *s)
     } else {
         memset(pvg_scanout_buffer(s, idx), 0, (size_t)s->fb_height * s->fb_stride);
     }
-    pvg_scanout_publish(s, idx);          /* clears owed_frame / owed_mode */
+    pvg_scanout_publish_as(s, idx, ends_sleep);   /* clears owed_frame / owed_mode */
 }
 
 static void pvg_scanout_owed_bh(void *opaque)
@@ -1151,6 +1186,9 @@ static void pvg_scanout_owe_frame(PvgState *s, uint32_t width, uint32_t height, 
 
     sc->owed_frame = true;
     sc->owed_mode = false;                /* the frame is of the current mode: it supersedes the black surface */
+    pthread_mutex_lock(&sc->lock);
+    sc->owed_sleep_gen = sc->sleep_gen;   /* DISP-SLEEP-HANDLER-01 R2: staged after this many sleeps */
+    pthread_mutex_unlock(&sc->lock);
     sc->owed_w = width;
     sc->owed_h = height;
     sc->owed_stride = stride;
@@ -1687,8 +1725,9 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
     if (idx < 0 && copy_pixels) {
         pvg_scanout_owe_frame(s, width, height, stride);   /* KMS-ZC-FLIP-01: published when a buffer is free */
     } else {
-        /* nil read: the displayed bytes stay as they are (fork: console bytes) */
-        pvg_scanout_publish(s, copy_pixels ? idx : -1);
+        /* nil read: the displayed bytes stay as they are (fork: console bytes).  A frame that completed now ends a
+         * sleep (DISP-SLEEP-HANDLER-01; the device loop ran any earlier sleep before it). */
+        pvg_scanout_publish_frame(s, copy_pixels ? idx : -1);
     }
     if (job->dest_slot1) {
         if (copy_pixels) {
