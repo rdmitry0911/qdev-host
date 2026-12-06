@@ -150,6 +150,8 @@ bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed)
             pvg_intx_reset(&l->intx);   /* the client enabled INTx: line deasserted, unmasked */
         }
         l->index = idx;
+        l->gen++;                       /* L93 R3: either direction is a new line generation ... */
+        l->fail.open = false;           /* ... and ends the failure episode (history kept) */
         if (changed) {
             *changed = true;
         }
@@ -157,8 +159,8 @@ bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed)
     return idx == VFU_DEV_INTX_IRQ;
 }
 
-/* L93: the result of an INTx trigger (the line state is never changed here).  A success, like a line reset, closes
- * the failure episode; a failure opens one if none is open and is due for logging when it is the first of its
+/* L93: the result of an INTx trigger (the line state is never changed here).  A success, like a new line generation
+ * (a line reset or an observed trigger-index change), closes the failure episode; a failure opens one if none is open and is due for logging when it is the first of its
  * episode, one of its first 10, or every 60th. */
 static int pvg_irq_line_note(PvgIrqLine *l, int rc, int path)
 {
@@ -173,6 +175,7 @@ static int pvg_irq_line_note(PvgIrqLine *l, int rc, int path)
     f->last_path = path;
     f->last_seq = l->intx.raise_seq;
     f->last_asserts = l->intx.asserts;
+    f->last_gen = l->gen;
     if (!f->open) {
         f->episode++;
         f->in_episode = 0;
@@ -283,5 +286,6 @@ void pvg_irq_line_reset(PvgIrqLine *l)
 {
     pvg_intx_reset(&l->intx);
     l->index = -1;
+    l->gen++;               /* L93 R3: a new line generation */
     l->fail.open = false;   /* L93: the episode ends; its history is kept */
 }

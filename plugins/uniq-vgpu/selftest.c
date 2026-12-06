@@ -1017,7 +1017,8 @@ int main(int argc, char **argv)
         snprintf(sib, sizeof(sib), "%.*s", slash ? (int)(slash - a64v_golden) : 1, slash ? a64v_golden : ".");
 #define A64V_REPORT(path, reloads) do { \
             ops->backend_report(priv, rep, sizeof(rep)); \
-            { char *p_ = strstr(rep, "path="); if (p_) sscanf(p_, "%511s", (path)); } \
+            /* " path=": the report's intx_fail_last_path= comes before it (L93 R3) */ \
+            { char *p_ = strstr(rep, " path="); if (p_) sscanf(p_ + 1, "%511s", (path)); } \
             { char *p_ = strstr(rep, "reloads="); if (p_) (reloads) = atol(p_ + 8); } \
         } while (0)
 #define A64V_ARM() do { \
@@ -1568,7 +1569,7 @@ int main(int argc, char **argv)
                 char marker[64], before_path[512] = "", after_path[512] = "";
                 char *noapi = mint_instance(reload_noapi, sib, 95, root, marker, sizeof(marker));
                 ops->backend_report(priv, rep, sizeof(rep));
-                { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", before_path); }
                 CHECK(strstr(rep, "reloads=0 ") != NULL && !strncmp(before_path, "path=/", 6),
                       "boot rollback: before the first reload the boot instance's path is an absolute file (%s)",
                       before_path);
@@ -1593,7 +1594,7 @@ int main(int argc, char **argv)
                 ops->resume(priv);
                 CHECK(noapi && rr != 0, "boot rollback: B without the resume API refuses the boot instance's state (rc=%d)", rr);
                 ops->backend_report(priv, rep, sizeof(rep));
-                { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", after_path); }
                 CHECK(!strcmp(before_path, after_path) && strstr(rep, "reloads=0 ") != NULL,
                       "boot rollback: the boot instance is live again (%s, %s)", after_path,
                       strstr(rep, "reloads=0 ") ? "reloads=0" : "reload count moved");
@@ -1930,7 +1931,7 @@ int main(int argc, char **argv)
                         char *noapi = mint_instance(reload_noapi, sib, 96, root, marker, sizeof(marker));
                         char before_path[512] = "";
                         ops->backend_report(priv, rep, sizeof(rep));
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", before_path); }
                         int errs_rb = get_int(&qmetal_errors);
                         r = ops->quiesce(priv);
                         rr = noapi ? ops->reload(priv, noapi, 0) : 0;
@@ -1938,7 +1939,7 @@ int main(int argc, char **argv)
                         CHECK(noapi && rr != 0, "hand-over rollback: B without the resume API refuses the state (rc=%d)", rr);
                         ops->backend_report(priv, rep, sizeof(rep));
                         char after_path[512] = "";
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", after_path); }
                         CHECK(!strcmp(before_path, after_path), "hand-over rollback: A is live again (%s)", after_path);
                         CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == full,
                               "hand-over rollback: A resumed from the same state (protocol %u, FIFO_READ %u)",
@@ -1964,7 +1965,7 @@ int main(int argc, char **argv)
                         char before_path[512] = "", after_path[512] = "", m93[64];
                         long reloads_before = -1, reloads_after = -2;
                         ops->backend_report(priv, rep, sizeof(rep));
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", before_path); }
                         { char *p = strstr(rep, "reloads="); if (p) reloads_before = atol(p + 8); }
                         const uint32_t pos = rd(PVG_REG_FIFO_READ);
                         r = ops->quiesce(priv);
@@ -1973,7 +1974,7 @@ int main(int argc, char **argv)
                         CHECK(ru == -ELIBACC, "unloadable successor: the reload is refused as a library load "
                               "failure (rc=%d %s)", ru, strerror(-ru));
                         ops->backend_report(priv, rep, sizeof(rep));
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", after_path); }
                         { char *p = strstr(rep, "reloads="); if (p) reloads_after = atol(p + 8); }
                         CHECK(!strcmp(before_path, after_path) && reloads_after == reloads_before,
                               "unloadable successor: the served library and reload count are unchanged (%s, reloads "
@@ -2018,7 +2019,7 @@ int main(int argc, char **argv)
                         CHECK(nox && hid == 0, "no-export successor: %s minted without the qmu_display_set_mode_list "
                               "export (%d)", nox ? nox : "(mint failed)", hid);
                         ops->backend_report(priv, rep, sizeof(rep));
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", before_path); }
                         { char *p = strstr(rep, "reloads="); if (p) reloads_before = atol(p + 8); }
                         const uint32_t pos = rd(PVG_REG_FIFO_READ);
                         r = ops->quiesce(priv);
@@ -2027,7 +2028,7 @@ int main(int argc, char **argv)
                         CHECK(rn == -ENOSYS, "no-export successor under display-ppi=%u: the reload is refused before "
                               "any teardown (rc=%d %s)", reload_ppi_noexport, rn, strerror(rn < 0 ? -rn : 0));
                         ops->backend_report(priv, rep, sizeof(rep));
-                        { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", after_path); }
                         { char *p = strstr(rep, "reloads="); if (p) reloads_after = atol(p + 8); }
                         CHECK(!strcmp(before_path, after_path) && reloads_after == reloads_before,
                               "no-export successor: the served library and reload count are unchanged (%s, reloads "
@@ -2179,7 +2180,7 @@ int main(int argc, char **argv)
                           MSTATUS(0), MGET32(mdesc1));
                     char before_path[512] = "";
                     ops->backend_report(priv, rep, sizeof(rep));
-                    { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", before_path); }
+                    { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", before_path); }
                     int errs_before = get_int(&qmetal_errors);
                     r = ops->quiesce(priv);
                     int rr = ops->reload(priv, inst, 0);
@@ -2187,7 +2188,7 @@ int main(int argc, char **argv)
                     usleep(50 * 1000);
                     char after_path[512] = "";
                     ops->backend_report(priv, rep, sizeof(rep));
-                    { char *p = strstr(rep, "path="); if (p) sscanf(p, "%511s", after_path); }
+                    { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", after_path); }
                     if (want_handover) {
                         char banner[256]; get_live_banner(banner, sizeof(banner));
                         CHECK(r == 0 && rr == 0, "mapper reload (handover): reload with a live mapping succeeds (rc=%d/%d)",

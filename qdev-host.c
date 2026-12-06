@@ -672,10 +672,15 @@ static void disp_initial(void)
 static gboolean plugin_tick(gpointer data) { ops->tick(priv); return G_SOURCE_CONTINUE; }
 
 /* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): the plugin's intx_* backend
- * report tokens (keys starting "intx_", outside '...' values), space-joined into out; "" without a v4 report.
- * uniq-vgpu reports its INTx line and failed-trigger episodes there.  This is the durable, queryable receipt: the
- * plugin's "intx: ... trigger failed" log line is best effort (pvg_enqueue_log_owned drops at its queue limit).
- * Every backend_report caller runs on this main loop, as do the plugin's other backing_lock holders (reload, swap). */
+ * report tokens, space-joined into out; "" without a v4 report.  uniq-vgpu reports its INTx line and failed-trigger
+ * episodes there.  This is the durable, queryable receipt: the plugin's "intx: ... trigger failed" log line is best
+ * effort (pvg_enqueue_log_owned drops at its queue limit).
+ * Report contract (R3, audit HOLD 20261206T153423Z finding 2): the plugin puts its structured key=value tokens
+ * before the first quoted free-text value, whose text is not escaped (uniq-vgpu's last_reload_error can read
+ * "the guest's ...").  So the scan runs from the start and STOPS at the first token holding a quote: no quote
+ * pairing, no reading of free text; an intx_ word after it is never taken.
+ * Every backend_report caller runs on this main loop, as do the plugin's other backing_lock holders (reload, swap).
+ * uniq-vgpu's report also takes its irq_lock briefly for the INTx snapshot (see the R3 evidence on that wait). */
 #define BACKEND_REPORT_MAX 4096
 static const char *plugin_intx_tokens(char *out, size_t outlen)
 {
@@ -687,9 +692,9 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
     for (const char *p = rep; *p;) {
         while (*p == ' ') p++;
         const char *t = p;
-        bool quoted = false;
-        while (*p && (quoted || *p != ' ')) { if (*p == '\'') quoted = !quoted; p++; }
+        while (*p && *p != ' ') p++;
         size_t len = (size_t)(p - t);
+        if (memchr(t, '\'', len)) break;            /* the first quoted free-text value: the structured part ends */
         if (len > 5 && !strncmp(t, "intx_", 5) && n + len + 2 <= outlen) {
             n += (size_t)snprintf(out + n, outlen - n, "%s%.*s", n ? " " : "", (int)len, t);
         }

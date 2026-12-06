@@ -5206,33 +5206,31 @@ static int pvg_reload_op(void *priv, const char *path, uint32_t flags)
 static const char *pvg_backend_report(void *priv, char *buf, size_t len)
 {
     PvgState *s = priv;
-    PvgIntxFail fail;
-    bool asserted, masked;
+    PvgIrqLine line;
+    char intx[512];
 
     if (!s || !buf || !len) return NULL;
-    /* L93: the durable INTx failure receipt (intx_* tokens; qdev-host's control "stats" and its stats at exit
-     * repeat them).  Snapshot under irq_lock, released before backing_lock: no new lock nesting. */
+    /* L93: the durable INTx failure receipt (intx_* tokens, pvg_irq_line_report; qdev-host's control "stats" and
+     * its stats at exit repeat them).  Snapshot under irq_lock, released before backing_lock: no new lock nesting.
+     * Report contract (R3): every structured key=value token, the intx_* tokens among them, comes BEFORE the first
+     * quoted free-text value (path=, banner='...', last_reload_error='...': unescaped, e.g. "the guest's ...").  A
+     * consumer may stop at the first token holding a quote (qdev-host plugin_intx_tokens).  Keys and value formats
+     * are unchanged; " path=" (with its leading space) is the served library's key. */
     pthread_mutex_lock(&s->irq_lock);
-    fail = s->irq_line.fail;
-    asserted = s->irq_line.intx.asserted;
-    masked = s->irq_line.intx.masked;
+    line = s->irq_line;
     pthread_mutex_unlock(&s->irq_lock);
+    pvg_irq_line_report(&line, intx, sizeof(intx));
     pthread_mutex_lock(&s->backing_lock);
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d path=%s banner='%s' last_reload_error='%s'"
-               " intx_fail_total=%" PRIu64 " intx_fail_episode=%" PRIu64 " intx_fail_open=%d intx_fail_in_episode=%" PRIu64
-               " intx_fail_last_errno=%d intx_fail_last_path=%s intx_fail_last_seq=%" PRIu64
-               " intx_fail_last_asserts=%" PRIu64 " intx_asserted=%d intx_masked=%d",
+               " state_handover=%d handover_flush=%d %s path=%s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error,
-               fail.total, fail.episode, fail.open, fail.in_episode, fail.last_err, pvg_intx_path_name(fail.last_path),
-               fail.last_seq, fail.last_asserts, asserted, masked);
+               intx, s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }
