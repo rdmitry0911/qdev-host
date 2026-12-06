@@ -97,6 +97,14 @@ bool kms_dump_front(kms_t *k, const char *path) { (void)k; (void)path; errno=ENO
 /* L19 adaptation: the seam carries the production name kms_set_fetch_ready (kms-sink.h); the double is unchanged */
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *context)
 { (void)k; fake.ready=ready; fake.ready_data=context; }
+/* PANEL-HANDOVER-01 (kms-sink.h): this fixture's sink is always the panel's owner; the panel verbs are not exercised here
+ * (tools/panel-handover-test.c is their host-level test) */
+bool kms_is_owner(kms_t *k) { (void)k; return true; }
+int kms_take(kms_t *k) { (void)k; return 0; }
+int kms_release(kms_t *k) { (void)k; return -ENOTSUP; }
+bool kms_blank(kms_t *k) { (void)k; return false; }
+bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
+const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
 static void test_complete_flip(void)
 {
     if (!fake.pending) { fprintf(stderr, "invalid test: no pending flip\n"); exit(2); }

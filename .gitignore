@@ -25,3 +25,6 @@ tools/display1-uiinfo-test
 tools/kms-cursor-test
 tools/kms-preferred-fallback-test
 tools/kms-zc-scale-test
+tools/qdev-panelctl
+tools/kms-panel-test
+tools/panel-owner-test

@@ -36,6 +36,9 @@ enum { CUR_PROBE, CUR_PLANE, CUR_SW };
 struct kms {
     int fd;
     bool verbose;
+    /* PANEL-HANDOVER-01: standby = this file does not hold DRM master (opened standby, or released): the entry points only
+     * record the scanout and the cursor.  took = a take has captured saved (the CRTC as found then, kms_close restores it). */
+    bool standby, took;
     char card[32], conn_name[32];
     uint32_t conn_id, crtc_id;
     drmModeModeInfo mode;
@@ -486,7 +489,20 @@ static void find_edid(kms_t *k, drmModeConnector *c)
             if (b && b->length >= 128) { k->edid = g_memdup2(b->data, b->length); k->edid_len = b->length; }
             if (b) drmModeFreePropertyBlob(b);
         }
-        if (!strcmp(p->name, "DPMS")) drmModeConnectorSetProperty(k->fd, c->connector_id, p->prop_id, DRM_MODE_DPMS_ON);
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+}
+
+/* DPMS on, as the master-holding open always did (a property set is a DRM_MASTER ioctl: done at the take) */
+static void connector_dpms_on(kms_t *k)
+{
+    drmModeObjectProperties *props = drmModeObjectGetProperties(k->fd, k->conn_id, DRM_MODE_OBJECT_CONNECTOR);
+    if (!props) return;
+    for (uint32_t i = 0; i < props->count_props; i++) {
+        drmModePropertyRes *p = drmModeGetProperty(k->fd, props->props[i]);
+        if (!p) continue;
+        if (!strcmp(p->name, "DPMS")) drmModeConnectorSetProperty(k->fd, k->conn_id, p->prop_id, DRM_MODE_DPMS_ON);
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
@@ -494,15 +510,32 @@ static void find_edid(kms_t *k, drmModeConnector *c)
 
 kms_t *kms_open(const char *spec, bool verbose)
 {
+    kms_t *k = kms_open_standby(spec, verbose);
+    if (!k) return NULL;
+    int r = kms_take(k);
+    if (r < 0) {
+        LOG("drmSetMaster %s: %s (another compositor/X server holds the device?)", spec, strerror(-r));
+        kms_close(k);
+        return NULL;
+    }
+    return k;
+}
+
+/* PANEL-HANDOVER-01: the connector without DRM master.  The first file opened on a primary node with no master
+ * becomes master (drm_auth.c drm_master_open); that role is dropped here, so only kms_take makes this sink the owner.
+ * Everything below is allowed without master (GETRESOURCES, GETCONNECTOR, GETENCODER, the EDID blob). */
+kms_t *kms_open_standby(const char *spec, bool verbose)
+{
     g_autofree char *path = g_strdup(spec);
     char *want = strchr(path, ':');
     if (want) *want++ = 0;
     kms_t *k = g_new0(kms_t, 1);
     k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;   /* zc_scan/pend/want 0: none */
+    k->standby = true;
     k->fd = open(path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { LOG("open %s: %s", path, strerror(errno)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
-    if (drmSetMaster(k->fd) < 0) { LOG("drmSetMaster %s: %s (another compositor/X server holds the device?)", path, strerror(errno)); goto fail; }
+    drmDropMaster(k->fd);                          /* EINVAL when the open did not make it master: nothing to drop */
     drmModeRes *res = drmModeGetResources(k->fd);
     if (!res) { LOG("%s: no mode resources (not a KMS device?)", path); goto fail; }
     drmModeConnector *conn = NULL;
@@ -532,8 +565,7 @@ kms_t *kms_open(const char *spec, bool verbose)
     if (enc) drmModeFreeEncoder(enc);
     if (!k->crtc_id) { LOG("no CRTC for %s", k->conn_name); drmModeFreeConnector(conn); drmModeFreeResources(res); goto fail; }
     for (int c = 0; c < res->count_crtcs; c++) if (res->crtcs[c] == k->crtc_id) k->crtc_index = (uint32_t)c;
-    k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
-    find_edid(k, conn);
+    find_edid(k, conn);                            /* saved (the CRTC kms_close restores) is captured by the first take */
     if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
     for (int i = 0; i < conn->count_modes; i++) if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { k->mode = conn->modes[i]; break; }
     LOG("%s %s: crtc %u, %d modes, preferred %ux%u@%u, EDID %u bytes", k->card, k->conn_name, k->crtc_id,
@@ -818,6 +850,10 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
 bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset)
 {
+    if (k->standby) {                              /* PANEL-HANDOVER-01: recorded only; the take presents the current one */
+        k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
+        return false;
+    }
     bool was_scaled = k->zero_copy && k->geo.scaled;
     scanout_set(k, pix, w, h, stride, enabled, memfd, offset);
     /* A refused replacement of a scaled mode can still scan the old slot without a pending flip. */
@@ -830,6 +866,69 @@ bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
 {
     k->fetch_ready = ready; k->fetch_ready_ctx = ctx;
+}
+
+/* ---------------------------------------------------------- PANEL-HANDOVER-01: take / release (kms-sink.h) */
+bool kms_is_owner(kms_t *k) { return k && !k->standby; }
+
+int kms_take(kms_t *k)
+{
+    if (!k->standby) return 0;
+    int r = drmSetMaster(k->fd);
+    if (r < 0) return -drm_err(r);
+    k->standby = false;
+    if (!k->took) {                                /* the CRTC as found at the first take: what kms_close restores */
+        k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
+        k->took = true;
+    }
+    connector_dpms_on(k);
+    LOG("%s %s: panel taken (DRM master)", k->card, k->conn_name);
+    return 0;
+}
+
+/* Nothing of ours stays on the CRTC: the cursor plane first (as kms_close), then the CRTC off (the zero-copy branch of
+ * scanout_off); the imports go with it (zc_release), a flip in flight is abandoned (its completion is swallowed), the frame
+ * buffers are released (scanout_drop's teardown).  The recorded scanout and cursor stay for the next take. */
+int kms_release(kms_t *k)
+{
+    if (k->standby) return 0;
+    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    int rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (cr < 0) LOG("panel release: clearing the cursor plane: %s (the CRTC goes off with it)", strerror(drm_err(cr)));
+    if (rr < 0) LOG("panel release: CRTC off: %s; the next owner's mode set replaces our frame", strerror(drm_err(rr)));
+    k->cursor.on = false; k->cursor.clear_failed = false; k->cursor.refused = false;
+    k->resume_copy = false;
+    zc_release(k);
+    flip_abandon(k);
+    for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
+    k->mode_set = false;
+    k->crtc_epoch++; k->scan_epoch++;
+    k->off_failed = false; k->setup_failed = false; k->flip_failed = false;
+    int dr = drmDropMaster(k->fd);
+    if (dr < 0) {
+        LOG("panel release: drmDropMaster: %s; %s off, master still held", strerror(drm_err(dr)), k->conn_name);
+        return -drm_err(dr);
+    }
+    k->standby = true;
+    zc_ready(k, false);                            /* a fetch that waited for a flip of ours goes on (deferred) */
+    LOG("%s %s: panel released (output off, DRM master dropped)", k->card, k->conn_name);
+    return 0;
+}
+
+bool kms_blank(kms_t *k)
+{
+    if (k->standby) return false;
+    if (k->mode_set) return true;
+    scanout_set(k, NULL, 0, 0, 0, true, -1, 0);    /* the copied mode set of an empty scanout: the mode, black */
+    if (k->mode_set) scanout_off(k);               /* ... and the sink's copied off state in it */
+    return k->mode_set;
+}
+
+bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz)
+{
+    if (!k->mode_set) return false;
+    *w = k->mode.hdisplay; *h = k->mode.vdisplay; *hz = k->mode.vrefresh;
+    return true;
 }
 
 /* the cursor buffer in the driver's cursor size (DRM_CAP_CURSOR_WIDTH/HEIGHT;
@@ -1203,10 +1302,12 @@ void kms_close(kms_t *k)
     if (k->ev_watch) g_source_remove(k->ev_watch);
     if (k->zc_ready_idle) g_source_remove(k->zc_ready_idle);
     if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
-    /* the plane first, so the restored console never shows the guest's glyph */
-    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    /* the plane first, so the restored console never shows the guest's glyph.  PANEL-HANDOVER-01: a standby sink holds
+     * nothing on the CRTC (released, or never taken) and may not touch it: the owner of the panel restores nothing of it */
+    int cr = !k->standby && k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
     int rr = 0;
-    if (k->saved && k->saved->mode_valid)
+    if (k->standby) rr = 0;
+    else if (k->saved && k->saved->mode_valid)
         rr = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
     else if (k->mode_set)
         rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
@@ -1228,7 +1329,7 @@ void kms_close(kms_t *k)
     free(k->cursor.orig);
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
-    drmDropMaster(k->fd);
+    if (!k->standby) drmDropMaster(k->fd);
     close(k->fd);
     g_free(k->edid);
     g_free(k);

@@ -100,7 +100,8 @@ static void peer(const char *path, const char *answer)
     *strrchr(d, '/') = 0;
     mkdir(d, 0750);
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    if (strlen(path) >= sizeof(a.sun_path)) { fprintf(stderr, "%s: too long\n", path); exit(2); }
+    memcpy(a.sun_path, path, strlen(path) + 1);
     peer_t *p = calloc(1, sizeof(*p));
     p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     unlink(path);
@@ -117,7 +118,8 @@ static void dead_socket(const char *path)        /* a socket file nobody listens
     *strrchr(d, '/') = 0;
     mkdir(d, 0750);
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    if (strlen(path) >= sizeof(a.sun_path)) { fprintf(stderr, "%s: too long\n", path); exit(2); }
+    memcpy(a.sun_path, path, strlen(path) + 1);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { perror(path); exit(2); }
     close(fd);
@@ -135,9 +137,11 @@ int main(void)
     /* PO-01 */
     int r = panel_owner_write(f, "102");
     int rr = panel_owner_read(f, id, sizeof(id));
-    check(r == 0 && !strcmp(slurp(f), "102\n") && stat(f, &st) == 0 && (st.st_mode & 0777) == 0644 && tmp_files(dir) == 0 &&
-          rr == 0 && !strcmp(id, "102"), "PO-01 write 102: %d, content '%s', mode %o, read %d '%s'", r, slurp(f),
-          st.st_mode & 0777, rr, id);
+    char content[64]; snprintf(content, sizeof(content), "%s", slurp(f));
+    int sr = stat(f, &st), tmps = tmp_files(dir);
+    check(r == 0 && !strcmp(content, "102\n") && sr == 0 && (st.st_mode & 0777) == 0644 && tmps == 0 && rr == 0 &&
+          !strcmp(id, "102"), "PO-01 write 102: %d, content '102\\n' %s, mode %o, %d temporary files, read %d '%s'", r,
+          !strcmp(content, "102\n") ? "yes" : "NO", st.st_mode & 0777, tmps, rr, id);
     /* PO-02 */
     int old = open(f, O_RDONLY | O_CLOEXEC);
     ino_t ino = st.st_ino;
@@ -146,20 +150,23 @@ int main(void)
     ssize_t on = pread(old, obuf, sizeof(obuf) - 1, 0);
     close(old);
     stat(f, &st);
-    check(r == 0 && on == 4 && !strcmp(obuf, "102\n") && !strcmp(slurp(f), "103\n") && st.st_ino != ino && tmp_files(dir) == 0,
-          "PO-02 replacement by rename: the old reader sees '%s', a new open '%s', inode %s", obuf, slurp(f),
-          st.st_ino != ino ? "new" : "SAME");
+    snprintf(content, sizeof(content), "%s", slurp(f));
+    tmps = tmp_files(dir);
+    check(r == 0 && on == 4 && !strcmp(obuf, "102\n") && !strcmp(content, "103\n") && st.st_ino != ino && tmps == 0,
+          "PO-02 replacement by rename: the old reader still sees 102 (%s), a new open 103 (%s), inode %s",
+          !strcmp(obuf, "102\n") ? "yes" : "NO", !strcmp(content, "103\n") ? "yes" : "NO", st.st_ino != ino ? "new" : "SAME");
     /* PO-03 */
     r = panel_owner_write(f, NULL);
     rr = panel_owner_read(f, id, sizeof(id));
     int r2 = panel_owner_write(f, "");
-    check(r == 0 && r2 == 0 && !strcmp(slurp(f), "none\n") && rr == 0 && id[0] == 0, "PO-03 none: content '%s', read '%s'",
-          slurp(f), id);
+    snprintf(content, sizeof(content), "%s", slurp(f));
+    check(r == 0 && r2 == 0 && !strcmp(content, "none\n") && rr == 0 && id[0] == 0, "PO-03 none: content 'none\\n' %s, "
+          "read '%s'", !strcmp(content, "none\n") ? "yes" : "NO", id);
     /* PO-04 */
     char miss[300]; snprintf(miss, sizeof(miss), "%s/absent", dir);
     rr = panel_owner_read(miss, id, sizeof(id));
     check(rr == 0 && id[0] == 0, "PO-04 a missing file reads as none (%d)", rr);
-    const char *bad[] = { "1 02\n", "", "\n", "none2\n", "102\n103\n", "0123456789012345678901234567890123\n", "a/b\n" };
+    const char *bad[] = { "1 02\n", "", "\n", "1*2\n", "102\n103\n", "0123456789012345678901234567890123\n", "a/b\n" };
     int nbad = 0;
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { put(miss, bad[i]); nbad += panel_owner_read(miss, id, sizeof(id)) == -EINVAL; }
     put(miss, "104");
@@ -170,10 +177,13 @@ int main(void)
     /* PO-05 */
     panel_owner_write(f, "103");
     r = panel_owner_clear_if(f, "102");
-    const char *after = slurp(f);
-    check(r == 1 && !strcmp(after, "103\n"), "PO-05 clear_if 102 while 103 owns: %d, '%s'", r, after);
+    snprintf(content, sizeof(content), "%s", slurp(f));
+    check(r == 1 && !strcmp(content, "103\n"), "PO-05 clear_if 102 while 103 owns: %d, 103 kept %s", r,
+          !strcmp(content, "103\n") ? "yes" : "NO");
     r = panel_owner_clear_if(f, "103");
-    check(r == 0 && !strcmp(slurp(f), "none\n"), "PO-05 clear_if 103: %d, '%s'", r, slurp(f));
+    snprintf(content, sizeof(content), "%s", slurp(f));
+    check(r == 0 && !strcmp(content, "none\n"), "PO-05 clear_if 103: %d, none written %s", r,
+          !strcmp(content, "none\n") ? "yes" : "NO");
     /* PO-06 */
     char nodir[300]; snprintf(nodir, sizeof(nodir), "%s/nodir/display-owner", dir);
     r = panel_owner_write(nodir, "102");

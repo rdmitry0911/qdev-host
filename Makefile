@@ -76,7 +76,7 @@ ifneq ($(VIDEOTOOLBOX),)
 PLUGINS += $(VT_DIR)/apple-videotoolbox.so
 endif
 
-all: qdev-host $(PLUGINS) tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client pve/libqdev-vugpu-guard.so
+all: qdev-host $(PLUGINS) tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client pve/libqdev-vugpu-guard.so tools/qdev-panelctl
 
 vfu: $(VFU_LOCAL)/lib/libvfio-user.so.0
 
@@ -93,8 +93,12 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
-qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
-	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c qdp-host-async.c qdp-log-format.c kms-sink.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
+qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c qdp-host-async.c qdp-log-format.c kms-sink.c panel-owner.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
+
+# PANEL-HANDOVER-01: move the --kms panel between instances (qdev-panelctl switch VMID | status); libc only
+tools/qdev-panelctl: tools/qdev-panelctl.c panel-owner.c panel-owner.h
+	$(CC) $(CFLAGS) -I. -o $@ tools/qdev-panelctl.c panel-owner.c
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -301,6 +305,7 @@ apple-videotoolbox-test:
 
 install: all
 	install -D -m 755 qdev-host $(DESTDIR)$(PREFIX)/bin/qdev-host
+	install -D -m 755 tools/qdev-panelctl $(DESTDIR)$(PREFIX)/bin/qdev-panelctl
 	install -D -m 644 qdp.h $(DESTDIR)$(PREFIX)/include/qdev-host/qdp.h
 	install -D -m 755 plugins/tb-vga/tb-vga.so $(DESTDIR)$(PREFIX)/lib/qdev-host/tb-vga.so
 	install -D -m 644 plugins/tb-vga/edid-1280x800.bin $(DESTDIR)$(PREFIX)/share/qdev-host/edid-1280x800.bin
@@ -308,6 +313,7 @@ install: all
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so
+	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test
 	rm -rf $(VT_DIR)/build
 
 distclean: clean

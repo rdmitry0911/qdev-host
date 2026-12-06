@@ -40,6 +40,7 @@
 #include "scanout-flip.h" /* IDLE-PATH-1a */
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
+#include "panel-owner.h"
 #include "ui-info-reply.h"
 #include "ppm-format.h"
 #include "qdp-host-async.h"
@@ -53,9 +54,9 @@
 static struct {
     const char *plugin, *socket, *plugin_args, *display_p2p, *display_bus,
                *display_name, *vm_name, *dump_dir, *kms, *on_connect, *on_disconnect,
-               *qemu_display, *qemu_display_dest, *head_origin, *desktop, *control, *qemu_qmp, *vm_qmp;
+               *qemu_display, *qemu_display_dest, *head_origin, *desktop, *control, *qemu_qmp, *vm_qmp, *panel_id;
     int fps, idle_fps, idle_after, qemu_console, stats_interval;
-    bool verbose, kms_copy;
+    bool verbose, kms_copy, kms_standby;
 } opt = { .display_name = "org.qemu", .vm_name = "qdev-host", .dump_dir = ".", .fps = 30,
           .idle_fps = 10, .idle_after = 2, .qemu_display_dest = "org.qemu" };
 static bool poll_idle; static double last_damage_t;
@@ -709,10 +710,13 @@ static gboolean kms_hotplug_poll(gpointer data)
 /* Teardown is the last call into the plugin; the plugin is never dlclose()d.
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
+static void panel_publish(bool owner);
 static void host_exit(int status)
 {
+    bool owned = kms && kms_is_owner(kms);        /* PANEL-HANDOVER-01: master goes with the close, then display-owner */
     if (kms) kms_close(kms);
     kms = NULL;
+    if (owned) panel_publish(false);
     screen_dump_finish();
     if (ops && ops->teardown) ops->teardown(priv);
     if (abi >= 2) { host_log_finish(); fflush(NULL); _exit(status); }
@@ -768,6 +772,97 @@ static gboolean on_sigusr1(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/* --------------------------------------------- PANEL-HANDOVER-01: one --kms panel, several instances (panel-owner.h)
+ * Owner interface (coordinator brief L84, v-aux #vaux-1796547242-3359829).  The instance holding DRM master on the --kms
+ * card shows its scanout and records its id in display-owner; the others keep their sink standby (kms-sink.h).  The
+ * control verbs "panel take" / "panel release" / "panel status" move it (qdev-panelctl).  At start, --kms takes the panel
+ * after asking the recorded owner to release it (the last one started wins); --kms-standby starts without it.
+ * DISP-SLEEP-HANDLER-01 composition: a release wins over the guest's display sleep (a standby sink only records), and
+ * a take presents what the instance has, without waiting for a guest frame: its scanout, or with no surface (the
+ * guest display asleep, or no frame yet) the mode lit black. */
+static struct { char id[PANEL_ID_MAX]; bool have_id; } panel;
+
+static void panel_publish(bool owner)
+{
+    if (!panel.have_id) return;
+    const char *file = panel_owner_file();
+    int r = owner ? panel_owner_write(file, panel.id) : panel_owner_clear_if(file, panel.id);
+    if (r < 0) LOG("kms: display-owner %s: %s", file, strerror(-r));
+    else if (owner || r == 0) LOG("kms: display-owner %s: %s", file, owner ? panel.id : "none");
+}
+
+/* drmSetMaster, then (present) the current scanout shown again; a refused mode set releases the panel again */
+static int panel_take(bool present, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
+{
+    bool was_owner = kms_is_owner(kms);
+    int r = kms_take(kms);
+    if (r == -EBUSY) { snprintf(why, n, "busy: another process holds the panel (DRM master)"); return r; }
+    if (r < 0) { snprintf(why, n, "drmSetMaster: %s", strerror(-r)); return r; }
+    if (present && !(was_owner && kms_mode(kms, w, h, hz))) {
+        kms_sink_scanout(NULL);                    /* zero-copy: its slot directly; copy: the whole current frame */
+        if (!disp.cur.enabled) kms_blank(kms);
+        if (!kms_mode(kms, w, h, hz)) {
+            kms_release(kms);
+            snprintf(why, n, "mode set refused on %s (see the kms log); the panel is released", kms_connector_name(kms));
+            return -EIO;
+        }
+    }
+    panel_publish(true);
+    return 0;
+}
+
+static int panel_release(char *why, size_t n)
+{
+    int r = kms_release(kms);
+    if (r < 0) { snprintf(why, n, "drmDropMaster: %s (the output is off, the panel still held)", strerror(-r)); return r; }
+    panel_publish(false);
+    return 0;
+}
+
+/* exit() paths other than host_exit (host_log_exit after a start-up failure): the kernel releases master with the file */
+static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(false); }
+
+static void panel_start(void)
+{
+    char why[200], cur[PANEL_ID_MAX];
+    uint32_t w, h, hz;
+    int r = panel_id_derive(opt.panel_id, opt.control, opt.vm_name, panel.id, sizeof(panel.id));
+    if (r == -EINVAL) { LOG("--panel-id %s: 1-31 characters of [0-9A-Za-z_.-], not \"none\"", opt.panel_id); host_log_exit(2); }
+    panel.have_id = r == 0;
+    if (!panel.have_id)
+        LOG("kms: no panel id (--panel-id, or --control .../<vmid>-<dev>/control.sock, or --vm-name VM<vmid>-...): "
+            "display-owner is not written");
+    atexit(panel_atexit);
+    if (opt.kms_standby) {
+        LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
+        return;
+    }
+    if (panel_owner_read(panel_owner_file(), cur, sizeof(cur)) == 0 && cur[0] && !(panel.have_id && !strcmp(cur, panel.id))) {
+        char sock[4096], rep[PANEL_REPLY_MAX];
+        int rr = panel_resolve(panel_sockets_template(), cur, sock, sizeof(sock), 1000);
+        if (rr == 0) {
+            rr = panel_request(sock, "panel release", rep, sizeof(rep), 5000);
+            LOG("kms: the panel's owner %s (%s): panel release: %s", cur, sock, rr ? strerror(-rr) : rep);
+        } else {
+            LOG("kms: the panel's recorded owner %s has no live instance (%s): taking the panel directly", cur,
+                rr == -ENOENT ? "none answers" : strerror(-rr));
+        }
+    }
+    if (panel_take(false, why, sizeof(why), &w, &h, &hz) < 0)
+        LOG("kms: panel take at start: %s; standby (\"panel take\" on the control socket takes it later)", why);
+}
+
+static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
+/* the opened (standby) sink joins the display: then the panel is taken, unless --kms-standby */
+static void kms_attach(void)
+{
+    kms_set_dump_done(kms, kms_dump_done, NULL);
+    kms_set_allow_zero_copy(kms, false);   /* until the plugin's capability is known (kms_negotiate_zero_copy) */
+    g_ptr_array_add(disp.sinks, &kms_sink);
+    g_timeout_add(1000, kms_hotplug_poll, NULL);
+    panel_start();
+}
+
 /* ------------------------------------------------------- UI size requests
  * A UI asks for a display size (Display1 SetUIInfo, control "uiinfo"): handed
  * to a v3 plugin's ui_info(). Returns its result, or -ENOTSUP when the plugin
@@ -796,6 +891,8 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  *                    size in mm) -> "ok queued WxH", "ok unchanged WxH" (same as
  *                    the last accepted request) or "err <reason>"; "frame"
  *                    shows the size once the guest presents at it
+ *   panel take|release|status  the --kms panel shared with other instances (PANEL-HANDOVER-01, above):
+ *                    "ok taken WxH@Hz" | "ok released" | "owner" / "standby"
  * Errors: "err <reason>". A client's commands are answered in order: while its
  * screendump waits, its later lines stay queued. */
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
@@ -1243,9 +1340,24 @@ static void ctl_command(ctl_t *c, char *line)
             ctl_reply(c, "ok %s", buf);
         else
             ctl_reply(c, "err backend report unsupported by plugin");
+    } else if (!strncmp(line, "panel", 5) && (line[5] == ' ' || line[5] == 0)) {
+        /* PANEL-HANDOVER-01: "panel take" -> "ok taken WxH@Hz" | "err REASON"; "panel release" -> "ok released";
+         * "panel status" -> "owner" | "standby" */
+        char *arg = g_strstrip(line + 5), why[200];
+        uint32_t w = 0, h = 0, hz = 0;
+        if (!kms) { ctl_reply(c, "err no kms output (no --kms)"); return; }
+        if (!strcmp(arg, "status")) ctl_reply(c, "%s", kms_is_owner(kms) ? "owner" : "standby");
+        else if (!strcmp(arg, "release")) {
+            if (panel_release(why, sizeof(why)) < 0) ctl_reply(c, "err %s", why);
+            else ctl_reply(c, "ok released");
+        } else if (!strcmp(arg, "take")) {
+            if (panel_take(true, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);
+            else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
+        } else ctl_reply(c, "err usage: panel take | panel release | panel status");
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
-                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend)");
+                  "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
+                  "panel take|release|status)");
     }
 }
 static void ctl_process(ctl_t *c)
@@ -2194,7 +2306,12 @@ static void usage(void)
         "  --fps N                  damage poll rate while the picture changes (default 30)\n"
         "  --idle-fps N             poll rate after --idle-after seconds without changes (default 10; 0 = off)\n"
         "  --idle-after S           seconds without changes before dropping to --idle-fps (default 2)\n"
-        "  --kms /dev/dri/cardN[:CONNECTOR]  scan the device out on a real monitor (DRM master needed)\n"
+        "  --kms /dev/dri/cardN[:CONNECTOR]  scan the device out on a real monitor (DRM master needed); several\n"
+        "                           instances may name one connector: the start takes the panel from the owner in\n"
+        "                           display-owner, qdev-panelctl moves it (control: panel take|release|status)\n"
+        "  --kms-standby            open the --kms connector without taking the panel\n"
+        "  --panel-id ID            this instance's id in display-owner (default: the VMID from the --control\n"
+        "                           directory /run/qdev-host/<vmid>-<dev>/, else from --vm-name VM<vmid>-...)\n"
         "  --on-connect CMD / --on-disconnect CMD  run when the KMS connector's status changes\n"
         "  --qemu-display ADDR      the VM's own Display1 (unix:path=...) to forward keyboard/mouse to\n"
         "  --qemu-display-dest NAME bus name there (default org.qemu; empty for p2p)\n"
@@ -2206,11 +2323,15 @@ static void usage(void)
         "                           under an attached guest stops its vCPUs (stop .. cont) around the reload\n"
         "                           (for VMs without a graphic console; --qemu-display wins if both are given)\n"
         "  --control PATH           control socket for automation: screendump FILE | frame | stats |\n"
-        "                           uiinfo W H [WMM HMM] | abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend\n"
+        "                           uiinfo W H [WMM HMM] | abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend |\n"
+        "                           panel take|release|status\n"
         "  --kms-copy               force the copy path (no udmabuf zero-copy)\n"
         "  --stats-interval S       print stats every S seconds (SIGUSR2 prints them once)\n"
         "  -v                       verbose\n"
-        "env QDEV_CPU_AFFINITY=off|CPULIST: hybrid Intel CPUs default to the P-cores (see README)\n");
+        "env QDEV_CPU_AFFINITY=off|CPULIST: hybrid Intel CPUs default to the P-cores (see README)\n"
+        "env QDEV_PANEL_OWNER_FILE (default %s), QDEV_PANEL_SOCKETS (default\n"
+        "    %s, %%v = a VMID): the --kms panel's owner record and the other instances' sockets\n",
+        PANEL_OWNER_FILE_DEFAULT, PANEL_SOCKETS_DEFAULT);
     host_log_exit(2);
 }
 
@@ -2378,7 +2499,8 @@ int main(int argc, char **argv)
         { "qemu-display", 1, 0, 'Q' }, { "qemu-display-dest", 1, 0, 3 }, { "qemu-console", 1, 0, 4 },
         { "stats-interval", 1, 0, 'S' }, { "idle-fps", 1, 0, 5 }, { "idle-after", 1, 0, 6 },
         { "head-origin", 1, 0, 7 }, { "desktop", 1, 0, 8 }, { "kms-copy", 0, 0, 9 }, { "control", 1, 0, 10 },
-        { "qemu-qmp", 1, 0, 11 }, { "vm-qmp", 1, 0, 12 }, { "help", 0, 0, 'h' }, { 0 }
+        { "qemu-qmp", 1, 0, 11 }, { "vm-qmp", 1, 0, 12 }, { "kms-standby", 0, 0, 13 }, { "panel-id", 1, 0, 14 },
+        { "help", 0, 0, 'h' }, { 0 }
     };
     setup_limits();
     setup_cpu_affinity();
@@ -2400,6 +2522,7 @@ int main(int argc, char **argv)
         case 9: opt.kms_copy = true; break;
         case 10: opt.control = optarg; break;      case 11: opt.qemu_qmp = optarg; break;
         case 12: opt.vm_qmp = optarg; break;
+        case 13: opt.kms_standby = true; break;    case 14: opt.panel_id = optarg; break;
         default: usage();
         }
     }
@@ -2413,14 +2536,10 @@ int main(int argc, char **argv)
     g_ptr_array_add(disp.sinks, &console_props_sink);
     g_ptr_array_add(disp.sinks, &display1_sink);
 
-    static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
     if (opt.kms) {
-        kms = kms_open(opt.kms, opt.verbose);
+        kms = kms_open_standby(opt.kms, opt.verbose);
         if (!kms) host_log_exit(1);
-        kms_set_dump_done(kms, kms_dump_done, NULL);
-        kms_set_allow_zero_copy(kms, false);   /* until the plugin's capability is known (kms_negotiate_zero_copy) */
-        g_ptr_array_add(disp.sinks, &kms_sink);
-        g_timeout_add(1000, kms_hotplug_poll, NULL);
+        kms_attach();                          /* PANEL-HANDOVER-01: takes the panel unless --kms-standby */
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
