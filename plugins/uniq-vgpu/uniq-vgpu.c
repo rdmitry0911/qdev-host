@@ -923,7 +923,10 @@ static int pvg_scanout_back(PvgState *s)
     return idx;
 }
 
-/* DISP-D1: a free buffer (not front, held or reserved) for a frame in flight, or -1. */
+/* DISP-D1: a free buffer (not front, held or reserved) for a frame in flight, or -1.  DISP-SLEEP-HANDLER-01 R4: never the
+ * front, not even the asleep, never-fetched one the staged path may reuse (pvg_scanout_front_reusable_asleep): the wake
+ * presents the front at once, while QMetal's read into a destination is outstanding until the frame completes.  With no
+ * other free buffer the frame stays on the staged path. */
 static int pvg_scanout_reserve(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
@@ -931,7 +934,7 @@ static int pvg_scanout_reserve(PvgState *s)
 
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < (int)sc->nslots; i++) {
-        if (pvg_scanout_slot_free(sc, i)) {
+        if (i != sc->front && pvg_scanout_slot_free(sc, i)) {
             sc->reserved |= 1u << i;
             sc->res_gen[i] = sc->gen;    /* r4: the reservation pins exactly this generation */
             idx = i;
