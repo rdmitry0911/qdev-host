@@ -889,13 +889,25 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     return true;
 }
 
+/* DISP-SLEEP-HANDLER-01 (R2 audit finding 2, kept in R3): while the display sleeps, get_scanout() hands no buffer out,
+ * so a front the host never fetched (host_frame_ready coalesces and can defer the fetch) is under no custody
+ * (QDP_F_SCANOUT_RETAIN2 covers the fetched held / prev_held only) and is free for the next frame.  Otherwise front +
+ * held + prev_held can fill all PVG_SCANOUT_SLOTS, and no disabled fetch frees one, so a frame during the sleep (kept
+ * as the latest front for the wake) would never find a buffer. */
+static bool pvg_scanout_front_reusable_asleep(const PvgScanout *sc)
+{
+    return sc->sleeping && !(sc->front == sc->held && sc->held_gen == sc->gen) &&
+           !(sc->front == sc->prev_held && sc->prev_held_gen == sc->gen);
+}
+
 static bool pvg_scanout_slot_free(const PvgScanout *sc, int i)
 {
-    return i != sc->front && !(i == sc->held && sc->held_gen == sc->gen) &&
+    return (i != sc->front || pvg_scanout_front_reusable_asleep(sc)) && !(i == sc->held && sc->held_gen == sc->gen) &&
            !(i == sc->prev_held && sc->prev_held_gen == sc->gen) && !(sc->reserved & (1u << i));
 }
 
-/* a free buffer (not front, either of the last two fetched, or reserved), or -1 when none is */
+/* a free buffer (not front - unless asleep and never fetched -, either of the last two fetched, or reserved), or -1
+ * when none is */
 static int pvg_scanout_back(PvgState *s)
 {
     PvgScanout *sc = &s->scan;
@@ -1023,6 +1035,71 @@ static void pvg_scanout_publish(PvgState *s, int idx)
     /* the initial (setup-time) frame is fetched by the host's get_scanout() */
     if (have && pvg_host_open(s)) {
         s->host_ops->frame_ready(s->host_ops->host, &info);
+    }
+}
+
+/* DISP-SLEEP-HANDLER-01 R3, device loop (QMetal's client queue is pvg_schedule_display_completion): the PGDisplay
+ * sleepHandler, which QMetal delivers as mode_change(0, 0, 0, 0) for CmdDisplaySleepState state 1
+ * (-[_PGDisplayNub _sleepState:] block 0x22c75e684, arm64e 25G83), with no qmu_extended ABI change.  The reference
+ * client, VZ (VirtualMachine 25C56: setSleepHandler: @0x1000fd6b6, block 0x1000fde90), forwards an empty surface, so
+ * the display shows nothing.  Here the scanout reads as disabled (pvg_get_scanout) until the wake (pvg_display_wake),
+ * and the unchanged front is announced so the host fetches now.  qdev-host takes enabled -> disabled as a mode change:
+ * "scanout off", Display1 Disable, KMS disabled.  Frames completing meanwhile (an in-flight render, a later frame, an
+ * owed delivery) are published as the front but stay dark (coordinator rule B: only the explicit wake ends a sleep).
+ * The fetched buffers' custody (held / prev_held, QDP_F_SCANOUT_RETAIN2) is kept: a disabled fetch releases nothing;
+ * a front never fetched is free meanwhile (pvg_scanout_front_reusable_asleep). */
+static void pvg_display_sleep(PvgState *s)
+{
+    PvgScanout *sc = &s->scan;
+    bool already;
+    int front;
+
+    pthread_mutex_lock(&sc->lock);
+    already = sc->sleeping;
+    sc->sleeping = true;
+    front = sc->front;
+    pthread_mutex_unlock(&sc->lock);
+    pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 asleep (front %d%s): scanout disabled until the wake\n",
+            front, already ? ", already asleep" : "");
+    pvg_scanout_publish(s, -1);
+}
+
+/* DISP-SLEEP-HANDLER-01 R3, device loop: a nonzero mode_change ends a sleep.  QMetal's wake (CmdDisplaySleepState
+ * state != 1) re-sends the mode it last delivered, then signals the current frame (signalCurrentFrame ->
+ * new_frame_signal).  Returns whether the display was asleep; the caller then applies the mode and announces the front,
+ * which presents the latest frame kept during the sleep.  A frame-coupled mode change during the sleep (a frame of a
+ * new size, format or protection) ends it too: debt D-L80-SLEEP-SIZECHANGE-WAKES (not observed: the guest stops
+ * presenting after display-off). */
+static bool pvg_display_wake(PvgState *s, uint32_t width, uint32_t height)
+{
+    PvgScanout *sc = &s->scan;
+    bool was;
+    int front;
+
+    pthread_mutex_lock(&sc->lock);
+    was = sc->sleeping;
+    sc->sleeping = false;
+    front = sc->front;
+    pthread_mutex_unlock(&sc->lock);
+    if (was) {
+        pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 awake (mode %ux%u, front %d): scanout enabled again\n",
+                width, height, front);
+    }
+    return was;
+}
+
+/* DISP-SLEEP-HANDLER-01 R3: a display torn down (device reset, reload, release) or given its initial mode starts awake,
+ * as a fresh session; the guest's next sleep edge puts it to sleep again. */
+static void pvg_scanout_clear_sleep(PvgState *s, const char *why)
+{
+    bool was;
+
+    pthread_mutex_lock(&s->scan.lock);
+    was = s->scan.sleeping;
+    s->scan.sleeping = false;
+    pthread_mutex_unlock(&s->scan.lock);
+    if (was) {
+        pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 awake (%s)\n", why);
     }
 }
 
@@ -1849,12 +1926,25 @@ static void pvg_mode_change(void *ctx, uint32_t width, uint32_t height,
                             uint64_t protection_requirements)
 {
     PvgState *s = ctx;
+    bool woke;
 
-    if (!s || width == 0 || height == 0) {
+    if (!s) {
         return;
     }
+    /* DISP-SLEEP-HANDLER-01 R3: the zero-size mode is QMetal's sleepHandler ("no surface") */
+    if (width == 0 && height == 0) {
+        pvg_display_sleep(s);
+        return;
+    }
+    if (width == 0 || height == 0) {
+        return;
+    }
+    woke = pvg_display_wake(s, width, height);   /* a nonzero mode: the surface again */
     pvg_apply_mode_change(s, width, height, iosurface_pixel_format,
                           protection_requirements);
+    if (woke) {
+        pvg_scanout_publish(s, -1);   /* present the latest front kept during the sleep */
+    }
 }
 
 /* =========================================================== bootstrap presents
@@ -3018,6 +3108,7 @@ static void pvg_initial_mode_call(void *opaque)
 {
     PvgState *s = ((PvgModeCall *)opaque)->state;
 
+    pvg_scanout_clear_sleep(s, "initial mode");   /* DISP-SLEEP-HANDLER-01 R3 */
     pvg_apply_mode_change(s, s->display_width, s->display_height,
                           s->fb_iosurface_pixel_format, s->fb_protection_requirements);
     s->rendering_frame_width = s->fb_width;
@@ -3644,6 +3735,7 @@ static void pvg_display_release_call(void *opaque)
     }
     s->display_published = false;
     s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
+    pvg_scanout_clear_sleep(s, "display released");    /* DISP-SLEEP-HANDLER-01 R3 */
     pvg_atomic_set(&s->pending_frames, 0);
     if (s->deferred_frame_owner.state) {
         PvgHostWork owner = s->deferred_frame_owner;
@@ -3806,7 +3898,8 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&sc->lock);
     out->fd = sc->fd;
-    if (sc->front >= 0 && sc->width && sc->height) {
+    /* DISP-SLEEP-HANDLER-01 R3: an asleep display has no surface (pvg_display_sleep); custody stays as fetched. */
+    if (sc->front >= 0 && sc->width && sc->height && !sc->sleeping) {
         if (sc->front != sc->held || sc->held_gen != sc->gen) {   /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
             sc->prev_held = sc->held;
             sc->prev_held_gen = sc->held_gen;
@@ -4233,6 +4326,7 @@ static void pvg_reload_teardown(PvgState *s)
     /* display target already released above; force a fresh one on re-publish */
     s->display_published = false;
     s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
+    pvg_scanout_clear_sleep(s, "reload");               /* DISP-SLEEP-HANDLER-01 R3: the new Session starts awake */
     pvg_atomic_set(&s->pending_frames, 0);
     memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
 }
