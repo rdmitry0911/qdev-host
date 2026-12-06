@@ -51,6 +51,14 @@
  *         the owner that released it (the take path of "panel take" and of a failed switch)
  *   PH-23 "panel take" with the mode set refused, then the CRTC off refused: the reply names crtc-off
  *   PH-24 "panel release" with the cursor clear refused: "err cursor-clear", master, output and record kept
+ *   R4 (audit HOLD 20261206T105349Z):
+ *   PH-25 a start whose release request is acted on but answered with an error (the owner's record clear timed out),
+ *         and whose take then fails: the panel is handed back to that owner anyway (any outcome but "ok released" may
+ *         follow a release that happened - as a failed switch treats a refused or lost release)
+ *   PH-26 a start whose present is refused and whose compensating release is refused (CRTC off): the instance holds
+ *         the panel, the record names it, its log says "panel held (degraded: crtc-off)", not standby; a switch recovers
+ *   PH-27 "panel take" whose record write fails and whose compensating release is refused (DROP_MASTER): the reply says
+ *         held and why the record cannot name it; recoverable once the record can be written
  *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
  *   PH-17 "panel release" whose display-owner clear fails: "err ..."; the record recoverable by the next switch
  *   PH-18 "panel take" whose mode set is refused and whose release is then refused at DROP_MASTER: "err ... still held"
@@ -60,6 +68,8 @@
 #include "qdev-host.c"
 #undef main
 #include <sys/wait.h>
+#include <sys/file.h>
+#include <fcntl.h>
 #include "panel-owner.h"
 
 struct kp_model {   /* tools/kms-panel-test.c */
@@ -91,9 +101,15 @@ static gboolean stall_once(gpointer data) { (void)data; usleep((useconds_t)stall
 static int init_ms;                                /* PH-21/22: a slow start (as plugin setup) before the main loop */
 static bool with_cursor;                           /* PH-24: the guest shows a cursor */
 static uint32_t glyph[8 * 8];
+static char log_to[320];                           /* PH-25/26: the instance's log (stderr) into this file */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
+    if (log_to[0]) {
+        int lfd = open(log_to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+        if (lfd < 0 || dup2(lfd, STDERR_FILENO) < 0) _exit(3);
+        close(lfd);
+    }
     snprintf(ctl, sizeof(ctl), "%s/%s-%s", dir, id, dev);
     mkdir(ctl, 0750);
     snprintf(ctl, sizeof(ctl), "%s/%s-%s/control.sock", dir, id, dev);
@@ -198,6 +214,19 @@ static int panelctl_run(char *out, size_t n, const char *a1, const char *a2)
     waitpid(c, &st, 0);
     if (got && out[got - 1] == '\n') out[got - 1] = 0;
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+/* PH-25/26: whether an instance's log (log_to) shows needle within wait_ms (the log is written by a worker thread) */
+static bool log_has(const char *path, const char *needle, int wait_ms)
+{
+    static char buf[65536];
+    for (double t0 = now_ms();; usleep(20000)) {
+        FILE *f = fopen(path, "r");
+        size_t n = f ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+        if (f) fclose(f);
+        buf[n] = 0;
+        if (strstr(buf, needle)) return true;
+        if (now_ms() - t0 >= wait_ms) return false;
+    }
 }
 /* the index of the last master event (op, id) at or after from; -1 none */
 static int ev_find(int from, char op, int id)
@@ -476,6 +505,94 @@ int main(int argc, char **argv)
     check(rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n") && !strcmp(status("112"), "standby"), "PH-24 then: "
           "switch 109 exit %d '%s'", rc, out);
 
+    /* PH-25 (R4, audit HOLD 20261206T105349Z finding 1): a release that happened but was not acknowledged.  113 starts
+     * with --kms while 109 holds the panel; the record's lock is held elsewhere, so 109 releases (drops master) and
+     * then answers "err display-owner ..." (its record clear timed out).  113's take then fails (its mode set refused):
+     * the panel is handed back to 109 anyway ("panel take" within the start's budget), as a failed switch does after a
+     * refused or lost release */
+    char log113[320], log114[320];
+    snprintf(log113, sizeof(log113), "%s/113.log", dir);
+    snprintf(log114, sizeof(log114), "%s/114.log", dir);
+    ev0 = M->nev;
+    init_ms = 600;
+    snprintf(log_to, sizeof(log_to), "%s", log113);
+    pid_t p113 = spawn("113", "gpu0r", 1, true);
+    init_ms = 0; log_to[0] = 0;
+    M->refuse_setcrtc = p113;
+    char lockf[320];
+    snprintf(lockf, sizeof(lockf), "%s.lock", owner_file);
+    int lk = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+    bool locked = lk >= 0 && flock(lk, LOCK_EX) == 0;
+    int d113 = -1;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && d113 < 0; usleep(5000)) {
+        int ss = ev_find(ev0, 'S', p113);
+        d113 = ss >= 0 ? ev_find(ss, 'D', p113) : -1;
+    }
+    if (lk >= 0) { flock(lk, LOCK_UN); close(lk); }  /* 113's take has failed: the record can be written again */
+    bool back = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 6000 && !back; usleep(20000))
+        back = d113 >= 0 && ev_find(d113, 'S', p109) > d113;
+    wait_answer("113", "gpu0r");
+    M->refuse_setcrtc = -1;
+    d109 = ev_find(ev0, 'D', p109);
+    int s113 = ev_find(ev0, 'S', p113);
+    s109 = ev_find(ev0, 'S', p109);
+    bool err_reply = log_has(log113, "the panel's owner 109", 2000) && log_has(log113, "panel release: err display-owner", 0);
+    check(locked && err_reply && d109 >= 0 && s113 > d109 && d113 > s113,
+          "PH-25 fixture: 109 released (event %d) but answered an error (its record clear timed out: %s); 113 took "
+          "(event %d) and, its mode set refused, released again (event %d)", d109, err_reply ? "in 113's log" : "not seen",
+          s113, d113);
+    check(back && s109 > d113 && M->holder == p109 && M->scan == p109 && !strcmp(owner(), "109\n") &&
+          !strcmp(status("113"), "standby") && log_has(log113, "the panel back to 109", 2000),
+          "PH-25 the hand-back is requested after an unacknowledged release: 109 took back (event %d) and shows its "
+          "frame; display-owner '%s', 113 %s", s109, owner(), status("113"));
+
+    /* PH-26 (R4, audit HOLD 20261206T105349Z finding 2): a start whose present is refused and whose compensating
+     * release is refused too (the CRTC off) still holds the panel: the record names it, its log says held (degraded),
+     * not standby; a later switch recovers */
+    ev0 = M->nev;
+    init_ms = 600;
+    snprintf(log_to, sizeof(log_to), "%s", log114);
+    pid_t p114 = spawn("114", "gpu0r", 1, true);
+    init_ms = 0; log_to[0] = 0;
+    M->refuse_setcrtc = p114; M->refuse_crtc_off = p114;
+    bool rec114 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && !(rec114 = !strcmp(owner(), "114\n")); usleep(20000)) {}
+    wait_answer("114", "gpu0r");
+    bool held_log = log_has(log114, "panel held (degraded: crtc-off", 3000);
+    bool standby_log = log_has(log114, "; standby (", 0);
+    check(rec114 && M->holder == p114 && !strcmp(status("114"), "owner") && !strcmp(status("109"), "standby") &&
+          ev_find(ev0, 'D', p109) >= 0 && ev_find(ev0, 'S', p114) > ev_find(ev0, 'D', p109),
+          "PH-26 start with the present refused and the compensating release refused (CRTC off): 114 holds the panel "
+          "(master %d, 114 is %d) and the record names it: display-owner '%s', 114 %s", M->holder, p114, owner(),
+          status("114"));
+    check(held_log && !standby_log, "PH-26 114's log says held (degraded: crtc-off) (%s), not standby (%s)",
+          held_log ? "yes" : "no", standby_log ? "said" : "not said");
+    M->refuse_setcrtc = -1; M->refuse_crtc_off = -1;
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(rc == 0 && M->holder == p109 && M->scan == p109 && !strcmp(owner(), "109\n") &&
+          !strcmp(status("114"), "standby"), "PH-26 then: recoverable, switch 109 exit %d '%s'", rc, out);
+
+    /* PH-27 (R4, finding 2's other path): a take whose record write fails and whose compensating release is refused
+     * (DROP_MASTER) still holds the panel: the reply says held and why the record cannot name it (its path is a
+     * directory); a release once the record can be written recovers it.  Independent of PH-26's outcome: 114 and 109
+     * release first (a no-op on a standby instance) */
+    request("114", "gpu0r", "panel release", r, sizeof(r));
+    request("109", "gpu0r", "panel release", r, sizeof(r));
+    rename(owner_file, saved);
+    mkdir(owner_file, 0750);
+    M->refuse_drop = p113; M->refuse_drop_errno = EACCES;
+    request("113", "gpu0r", "panel take", r, sizeof(r));
+    check(!strncmp(r, "err display-owner", 17) && strstr(r, "drop-master") &&
+          strstr(r, "held by this instance, display-owner") && M->holder == p113 && !strcmp(status("113"), "owner"),
+          "PH-27 record write failed, then DROP_MASTER refused: '%s'; 113 %s (master %d)", r, status("113"), M->holder);
+    M->refuse_drop = -1;
+    rmdir(owner_file);
+    request("113", "gpu0r", "panel release", r2, sizeof(r2));
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-27 then: 113 "
+          "releases '%s', switch 109 exit %d '%s'", r2, rc, out);
+
     check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
     /* PH-20 (R2, coordinator direction for finding 2): an instance holds the panel only once its control socket is
      * there to be asked for it (the start's take runs from the main loop, after setup_control) */
@@ -484,6 +601,8 @@ int main(int argc, char **argv)
     check(M->nev < 128 && early == 0, "PH-20 every take of the run came after the taker's control socket existed: %d "
           "before it (first at event %d of %d)", early, early_at, M->nev);
 
+    kill(p114, SIGTERM); reap(p114, false);
+    kill(p113, SIGTERM); reap(p113, false);
     kill(p112, SIGTERM); reap(p112, false);
     kill(p111, SIGTERM); reap(p111, false);
     kill(p110, SIGTERM); reap(p110, false);
