@@ -810,12 +810,24 @@ static void release_why(char *why, size_t n, int r)
     snprintf(why, n, "%s: %s (%s)", step ? step : "release", strerror(-r), state);
 }
 
+/* R5 (audit HOLD 20261206T113914Z finding 1): the bound of a record-lock wait, taken right before that wait: what is
+ * left of the start's absolute deadline (spent: one try, no wait), or with no deadline (0: the control verbs) the
+ * verbs' own PANEL_OWNER_LOCK_MS */
+static int left_ms(double deadline) { double l = (deadline - now_s()) * 1e3; return l > 0 ? (int)l : 0; }
+static int lock_bound(double deadline) { return deadline > 0 ? left_ms(deadline) : PANEL_OWNER_LOCK_MS; }
+
 /* R4 (audit HOLD 20261206T105349Z finding 2): a compensating release that was refused leaves this instance holding the
  * panel (DRM master; a refused release is not forced).  The record says so, written under its lock within lock_ms, so a
- * later "panel release" or switch finds the holder and recovers it; the reason says whether the record names it. */
+ * later "panel release" or switch finds the holder and recovers it; the reason says whether the record names it.
+ * R5 (finding 2): with no panel id there is no record to write - the reason says unrecorded, not a name. */
 static void panel_held(int lock_ms, char *why, size_t n)
 {
     size_t l = strlen(why);
+    if (!panel.have_id) {
+        snprintf(why + l, n > l ? n - l : 0, "; held by this instance, unrecorded (no panel id); display-owner is not "
+                 "written");
+        return;
+    }
     int pr = panel_publish(true, lock_ms);
     if (pr < 0) snprintf(why + l, n > l ? n - l : 0, "; held by this instance, display-owner %s: %s", panel_owner_file(),
                          strerror(-pr));
@@ -825,8 +837,10 @@ static void panel_held(int lock_ms, char *why, size_t n)
 /* drmSetMaster, then (present) the current scanout shown again, then the record.  A refused mode set, or a record that
  * cannot be written, releases the panel again; the reason says whether that release held.  R3: the start takes through
  * here too (present), as "panel take" does.  R4: if that release is refused, the panel stays held and recorded
- * (panel_held; after a failed record write, one more try that does not wait for the lock). */
-static int panel_take(bool present, int lock_ms, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
+ * (panel_held; after a failed record write, one more try that does not wait for the lock).
+ * R5: deadline is the start's absolute deadline (now_s() time), or 0 for the control verbs; each record-lock wait takes
+ * its bound right before it (lock_bound), so local work in between counts against the start's budget. */
+static int panel_take(bool present, double deadline, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
 {
     bool was_owner = kms_is_owner(kms);
     int r = kms_take(kms);
@@ -842,13 +856,13 @@ static int panel_take(bool present, int lock_ms, char *why, size_t n, uint32_t *
             if (rr < 0) {
                 snprintf(why, n, "mode set refused on %s (see the kms log); releasing it again failed: %s",
                          kms_connector_name(kms), rw);
-                panel_held(lock_ms, why, n);
+                panel_held(lock_bound(deadline), why, n);
             } else snprintf(why, n, "mode set refused on %s (see the kms log); the panel is released",
                             kms_connector_name(kms));
             return -EIO;
         }
     }
-    int pr = panel_publish(true, lock_ms);
+    int pr = panel_publish(true, lock_bound(deadline));
     if (pr < 0) {
         int rr = kms_release(kms);
         char rw[200] = "";
@@ -894,9 +908,11 @@ static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(fal
  * R4 (audit HOLD 20261206T105349Z):
  *   - the hand-back target is the owner asked to release, whatever it answered (finding 1);
  *   - a take whose compensating release was refused leaves this instance holding the panel: panel_take records it,
- *     and the start logs "panel held (degraded: <step>)", not standby, with no hand-back (finding 2). */
+ *     and the start logs "panel held (degraded: <step>)", not standby, with no hand-back (finding 2).
+ * R5 (audit HOLD 20261206T113914Z): the take gets the start's absolute deadline, so its record-lock waits (the record's
+ * write and the held record) take what is left right before each wait (finding 1); an instance with no panel id says
+ * held and unrecorded, recovered by "panel release" on its own control socket (finding 2). */
 #define PANEL_START_BUDGET_MS 5000
-static int left_ms(double deadline) { double l = (deadline - now_s()) * 1e3; return l > 0 ? (int)l : 0; }
 static gboolean panel_start_cb(gpointer data)
 {
     (void)data;
@@ -932,7 +948,7 @@ static gboolean panel_start_cb(gpointer data)
                     rr == -ENOENT ? "none answers" : strerror(-rr));
             }
         }
-        int r = panel_take(true, left_ms(deadline), why, sizeof(why), &w, &h, &hz);
+        int r = panel_take(true, deadline, why, sizeof(why), &w, &h, &hz);   /* R5: the absolute deadline */
         if (r == 0) {
             LOG("kms: panel taken at start (%ux%u@%u)", w, h, hz);
             return G_SOURCE_REMOVE;
@@ -948,8 +964,15 @@ static gboolean panel_start_cb(gpointer data)
         }
         if (kms_is_owner(kms)) {                   /* R4 finding 2: the compensating release refused (panel_take) */
             const char *step = kms_release_failed(kms);
-            LOG("kms: panel take at start: panel held (degraded: %s): %s; \"panel release\" or qdev-panelctl switch "
-                "recovers it", step ? step : "release", why);
+            if (panel.have_id)
+                LOG("kms: panel take at start: panel held (degraded: %s): %s; \"panel release\" or qdev-panelctl switch "
+                    "recovers it", step ? step : "release", why);
+            else if (opt.control)                  /* R5 finding 2: no record names it, so no switch can find it */
+                LOG("kms: panel take at start: panel held (degraded: %s): %s; recover with \"panel release\" on this "
+                    "instance's control socket %s", step ? step : "release", why, opt.control);
+            else
+                LOG("kms: panel take at start: panel held (degraded: %s): %s; no control socket (--control): released "
+                    "when this instance exits", step ? step : "release", why);
             return G_SOURCE_REMOVE;
         }
         LOG("kms: panel take at start: %s; standby (\"panel take\" on the control socket takes it later)", why);
@@ -1478,7 +1501,7 @@ static void ctl_command(ctl_t *c, char *line)
             if (panel_release(why, sizeof(why)) < 0) ctl_reply(c, "err %s", why);
             else ctl_reply(c, "ok released");
         } else if (!strcmp(arg, "take")) {
-            if (panel_take(true, PANEL_OWNER_LOCK_MS, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);
+            if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);   /* own bound */
             else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
         } else ctl_reply(c, "err usage: panel take | panel release | panel status");
     } else {
