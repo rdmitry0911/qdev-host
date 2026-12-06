@@ -20,6 +20,9 @@
  *         bound; an answering peer's line
  *   PO-10 resolve: of the sockets matching the template, the one answering "owner"/"standby"; none -ENOENT; two -EEXIST;
  *         a bad id -EINVAL
+ *   PO-11 (R2) a publication by the new holder inside the old holder's clear_if (between its read and its replacement)
+ *         survives: the record ends with the new holder (audit HOLD 20261206T094409Z finding 1: the compare-and-clear is
+ *         one step against every other writer, not only each file image atomic)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,6 +39,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include "panel-owner.h"
 
 static int checks, failures;
@@ -73,6 +77,40 @@ static int tmp_files(const char *d)
     return n;
 }
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+
+/* ------------------------------------------------------------------ PO-11: a publication inside a clear (rename wrap)
+ * The test links with -Wl,--wrap=rename.  When armed, the first rename onto race_file (the clear's replacement of the
+ * record) starts the competing publisher - another process, as the new holder is (its own pid, so its own temporary
+ * file) - and lets it run 300 ms before the replacement goes on. */
+static const char *race_file;
+static bool race_armed, race_ran, race_before;
+static int race_r = -1;
+static pid_t race_pid = -1;
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to)
+{
+    if (race_armed && race_file && !strcmp(to, race_file)) {
+        race_armed = false; race_ran = true;
+        fflush(NULL);
+        race_pid = fork();
+        if (race_pid == 0) {                       /* 103 took the panel: publishes */
+            closefrom(3);                          /* a separate process has none of this one's descriptors (the clear's
+                                                    * lock among them: flock belongs to the open file description) */
+            _exit(panel_owner_write(race_file, "103") == 0 ? 0 : 1);
+        }
+        usleep(300 * 1000);
+        int st;
+        race_before = race_pid > 0 && waitpid(race_pid, &st, WNOHANG) == race_pid;
+        if (race_before) { race_r = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1; race_pid = -1; }
+    }
+    return __real_rename(from, to);
+}
+static void race_join(void)
+{
+    int st;
+    if (race_pid > 0 && waitpid(race_pid, &st, 0) == race_pid) race_r = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+    race_pid = -1;
+}
 
 /* ------------------------------------------------------------------ peers */
 typedef struct { int fd; const char *answer; } peer_t;   /* answer NULL: read the line, never reply */
@@ -247,6 +285,20 @@ int main(void)
     snprintf(tmpl, sizeof(tmpl), "%s/%%v-gpu0r/control.sock", dir);
     r = panel_resolve(tmpl, "310", path, sizeof(path), 500);
     check(r == 0 && !strcmp(path, s5), "PO-10 an explicit template (%%v-gpu0r): %d '%s'", r, path);
+
+    /* PO-11 (R2, audit finding 1): the old holder's clear_if and the new holder's publication interleave.  The clear has
+     * read "102" and is about to replace the record with "none" (its rename, held 300 ms by the wrap below) while 103,
+     * which holds the panel now, publishes.  The record must end "103": a clear never erases a later owner. */
+    panel_owner_write(f, "102");
+    race_file = f; race_armed = true;
+    r = panel_owner_clear_if(f, "102");
+    race_join();
+    snprintf(content, sizeof(content), "%s", slurp(f));
+    rr = panel_owner_read(f, id, sizeof(id));
+    tmps = tmp_files(dir);
+    check(race_ran && race_r == 0 && rr == 0 && !strcmp(id, "103") && tmps == 0, "PO-11 clear_if(102) racing 103's "
+          "publication: the record ends '%s' (103 expected; publication %s the clear's replacement, its result %d), "
+          "clear_if %d, %d temporary files", id, race_before ? "finished before" : "waited for", race_r, r, tmps);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

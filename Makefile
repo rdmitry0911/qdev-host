@@ -139,7 +139,7 @@ tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-s
 tools/kms-panel-test: tools/kms-panel-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 tools/panel-owner-test: tools/panel-owner-test.c panel-owner.c panel-owner.h
-	$(CC) $(CFLAGS) -I. -o $@ $< panel-owner.c -pthread
+	$(CC) $(CFLAGS) -I. -o $@ $< panel-owner.c -pthread -Wl,--wrap=rename
 .PHONY: kms-panel-test panel-owner-test panel-handover-test panel-tests
 kms-panel-test: tools/kms-panel-test
 	tools/kms-panel-test
