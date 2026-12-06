@@ -1,0 +1,68 @@
+# L93 R2 GREEN eacd9168ad36b0264cf554205bbbaefe99ea04c0 (tree 79984ef4), lane worktree builds (make), x86_64,
+# Debian cc 14.2.0, 2026-12-06 ~15:48-15:55Z
+
+## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|== F|: F[0-9]|checks"   (Parts A/B unchanged, all PASS)
+== F: failed INTx triggers (L93), boundary double = failing host trigger
+PASS: F0 SET_IRQS INTx eventfd: trigger index INTx
+PASS: F1a release with nothing held pending: no trigger, nothing recorded
+PASS: F1b a raise held over a memory map change, released through the production seam; the trigger fails: the result is returned (rc -9)
+PASS: F1c recorded: total 1, episode 1, open 1, path release, errno 9, log due 1
+PASS: F1d line semantics as before: asserted and masked after the failed ASSERT; seq 1 asserts 1 recorded
+PASS: F1e the due log is taken once
+PASS: F2 SET_IRQS INTx eventfd
+PASS: F2a1 11 failures in one episode (raise, then UNMASK re-asserts): logs due for 1-10, not for 11 (total 11, episode 1, in episode 11)
+PASS: F2a2 a successful INTx trigger closes the episode; history kept (total 11)
+PASS: F2a3 UNMASK with no raise since: line down
+PASS: F2a4 the next failure opens episode 2 (failure 1 of it, log due, path raise); seq/asserts 13/13 vs episode 1 11/11
+PASS: F3 SET_IRQS INTx eventfd
+PASS: F2b1 two failures in episode 1
+PASS: F2b2 line reset (device reset / new client): the episode is closed, history kept
+PASS: F2b3 a failure after the reset opens episode 2 with its log due (total 3)
+pvg_intx_test: 87 checks, 0 failures
+
+## timeout 60 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks|stats: plugin"
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+PASS: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (21 lines)
+PASS: D3 rate limit: 21 routed libvfio-user lines (expected 21) for 504 failed triggers (expected >= 100)
+PASS: D4 stats at the exit-on-disconnect exit: line 59 after the exit line 55, irqs 0 dropped 504
+PASS: D5 control stats carries exactly the report's intx_* tokens: "...attached=1 cpu_s=0.00 intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1"
+PASS: D6 control backend carries the whole report (1173 bytes) to its last token
+[W6 host level=2 seq=9 part=1 more=0] qdev-host: stats: plugin intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1 [W6-END]
+PASS: D7 the stats at the exit-on-disconnect exit carry the intx_* tokens (line 21 after the exit line 15)
+vfu-log-diag-test: 7 checks, 0 failures
+
+## timeout 120 tools/intx-resamplefd-test 2>&1 | grep -E "^FAIL|checks"
+intx-resamplefd-test: 19 checks, 0 failures
+
+## timeout 300 make control-dump-test 2>&1 | grep -E "checks"
+control: 17 checks, 0 failed
+SIGUSR1: 7 checks, 0 failed
+
+## timeout 240 tools/test-reload-guard.sh <scratch dir> 2>&1 | tail   (rc=0)
+   detached: reload proceeds and reaches the plugin (reloads=1): PASS
+   attached: 2 refusals never reach the plugin; --allow-guest-gpu-loss proceeds (2); bad arguments rejected: PASS
+   host log names the refusal reason: PASS
+   after the client detached: reload proceeds (reloads=4): PASS
+   attached, unflushed hand-over: refused without the flag (never reaches the plugin), --allow-unflushed proceeds: PASS
+   host log names the unflushed refusal reason: PASS
+   attached, flushed hand-over: plain reload proceeds: PASS
+overall: PASS
+
+## compile check against QMetal 89f209e91 include/ (sparse detached worktree of /srv/project/qmetal)
+## cc -O2 -g -Wall -Wno-unused-parameter -fPIC -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu -I<qmetal 89f209e91>/include \
+##    -I<worktree>/build/vfu/include/vfio-user $(pkg-config --cflags glib-2.0) -fsyntax-only plugins/uniq-vgpu/{uniq-vgpu.c,pvg-intx.c}
+(no output for either: clean)
+## -Wextra -Wno-sign-compare -Wno-missing-field-initializers on uniq-vgpu.c, filtered to lines 550-699 and 5200-5299
+(no output)
+## cc -c uniq-vgpu.c; nm -u | grep -E "pvg_irq_line|pvg_intx"  (all defined in pvg-intx.c, which UNIQ_VGPU_SRC links)
+U pvg_intx_ack_source
+U pvg_intx_path_name
+U pvg_irq_line_bar0_read
+U pvg_irq_line_init
+U pvg_irq_line_is_intx
+U pvg_irq_line_mask
+U pvg_irq_line_raise
+U pvg_irq_line_release_pending
+U pvg_irq_line_reset
+U pvg_irq_line_setup
+U pvg_irq_line_take_fail_log

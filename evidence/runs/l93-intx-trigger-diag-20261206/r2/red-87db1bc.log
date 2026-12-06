@@ -1,0 +1,24 @@
+# L93 R2 RED 87db1bc25bc0857b1a7b6954be560543f4e27457 (tests + API stubs that record nothing), lane worktree builds,
+# 2026-12-06 ~15:47Z (production files stashed, RED commit checked out content)
+
+## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|checks"
+FAIL: F1b a raise held over a memory map change, released through the production seam; the trigger fails: the result is returned (rc 0)
+FAIL: F1c recorded: total 0, episode 0, open 0, path none, errno 0, log due 0
+FAIL: F1d line semantics as before: asserted and masked after the failed ASSERT; seq 0 asserts 0 recorded
+FAIL: F2a1 11 failures in one episode (raise, then UNMASK re-asserts): logs due for 1-10, not for 11 (total 0, episode 0, in episode 0)
+FAIL: F2a2 a successful INTx trigger closes the episode; history kept (total 0)
+FAIL: F2a4 the next failure opens episode 2 (failure 1 of it, log due, path none); seq/asserts 0/0 vs episode 1 0/0
+FAIL: F2b1 two failures in episode 1
+FAIL: F2b2 line reset (device reset / new client): the episode is closed, history kept
+FAIL: F2b3 a failure after the reset opens episode 2 with its log due (total 0)
+pvg_intx_test: 87 checks, 9 failures
+
+## timeout 60 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks"
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+PASS: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (21 lines)
+PASS: D3 rate limit: 21 routed libvfio-user lines (expected 21) for 501 failed triggers (expected >= 100)
+PASS: D4 stats at the exit-on-disconnect exit: line 59 after the exit line 55, irqs 0 dropped 501
+FAIL: D5 control stats carries exactly the report's intx_* tokens: "...dma_regions=0 dma_mib=0 dma_maps=0 dma_unmaps=0 quiesce=0 cursor_calls=0 cursor_sent=0 listeners=0 attached=1 cpu_s=0.00"
+FAIL: D6 control backend carries the whole report (514 bytes) to its last token
+FAIL: D7 the stats at the exit-on-disconnect exit carry the intx_* tokens (line 0 after the exit line 15)
+vfu-log-diag-test: 7 checks, 3 failures
