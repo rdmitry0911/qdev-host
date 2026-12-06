@@ -1,5 +1,5 @@
 # L93 R2 GREEN eacd9168ad36b0264cf554205bbbaefe99ea04c0 (tree 79984ef4), lane worktree builds (make), x86_64,
-# Debian cc 14.2.0, 2026-12-06 ~15:48-15:55Z
+# Debian cc 14.2.0, 2026-12-06, between 15:10Z and 15:27Z
 
 ## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|== F|: F[0-9]|checks"   (Parts A/B unchanged, all PASS)
 == F: failed INTx triggers (L93), boundary double = failing host trigger

@@ -1,5 +1,5 @@
 # L93 R2 RED 87db1bc25bc0857b1a7b6954be560543f4e27457 (tests + API stubs that record nothing), lane worktree builds,
-# 2026-12-06 ~15:47Z (production files stashed, RED commit checked out content)
+# 2026-12-06, between 15:10Z and 15:27Z (production files stashed, RED commit content)
 
 ## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|checks"
 FAIL: F1b a raise held over a memory map change, released through the production seam; the trigger fails: the result is returned (rc 0)
