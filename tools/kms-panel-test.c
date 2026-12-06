@@ -64,6 +64,7 @@ struct kp_model {
     int refuse_drop, refuse_drop_errno;   /* R2: identity whose DROP_MASTER is refused (it keeps master), and the errno */
     int refuse_crtc_off;        /* R3: identity whose SETCRTC with no fb (the CRTC off) is refused (EIO) */
     int refuse_cursor_clear;    /* R3: identity whose cursor plane clear (SetCursor with no buffer) is refused (ENOMEM) */
+    int slow_setcrtc, slow_setcrtc_ms;    /* R5: identity whose SETCRTC with an fb takes this long (local work) */
 };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
@@ -74,12 +75,13 @@ static void kp_reset(void)
 {
     memset(M, 0, sizeof(*M));
     M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = M->refuse_drop = -1;
-    M->refuse_crtc_off = M->refuse_cursor_clear = -1;
+    M->refuse_crtc_off = M->refuse_cursor_clear = M->slow_setcrtc = -1;
 }
 static int kp_master_hook(int fd, const char *op)
 {
     int id = kp_ident(fd);
     if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); return EACCES; }
+    if (!strcmp(op, "setcrtc") && M->slow_setcrtc == id) usleep((useconds_t)M->slow_setcrtc_ms * 1000);
     if (!strcmp(op, "setcrtc") && M->refuse_setcrtc == id) return EIO;
     if (!strcmp(op, "crtc-off") && M->refuse_crtc_off == id) return EIO;
     if (!strcmp(op, "cursor-clear") && M->refuse_cursor_clear == id) return ENOMEM;

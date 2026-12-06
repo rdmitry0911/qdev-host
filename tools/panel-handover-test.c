@@ -59,6 +59,12 @@
  *         the panel, the record names it, its log says "panel held (degraded: crtc-off)", not standby; a switch recovers
  *   PH-27 "panel take" whose record write fails and whose compensating release is refused (DROP_MASTER): the reply says
  *         held and why the record cannot name it; recoverable once the record can be written
+ *   R5 (audit HOLD 20261206T113914Z):
+ *   PH-28 local work in the start's take (a 5.3 s mode set) uses up the start's budget while the record's lock is
+ *         held elsewhere: the lock is not waited for past the start's deadline - a: the held path, b: the normal
+ *         publication
+ *   PH-29 an instance with no panel id, held after a refused compensating release: its log says held, unrecorded
+ *         (no panel id), recovered by "panel release" on its own control socket - no record name, no switch claim
  *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
  *   PH-17 "panel release" whose display-owner clear fails: "err ..."; the record recoverable by the next switch
  *   PH-18 "panel take" whose mode set is refused and whose release is then refused at DROP_MASTER: "err ... still held"
@@ -77,6 +83,7 @@ struct kp_model {   /* tools/kms-panel-test.c */
     struct { char op; int id; } ev[128];
     int refuse_drop, refuse_drop_errno;
     int refuse_crtc_off, refuse_cursor_clear;
+    int slow_setcrtc, slow_setcrtc_ms;
 };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
@@ -593,6 +600,93 @@ int main(int argc, char **argv)
     check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-27 then: 113 "
           "releases '%s', switch 109 exit %d '%s'", r2, rc, out);
 
+    /* PH-28 (R5, audit HOLD 20261206T113914Z finding 1): the record-lock waits of a start are bounded by the start's
+     * absolute deadline, taken right before each wait.  Local work inside the take (a mode set that takes 5.3 s, past
+     * the start's 5 s) uses up the budget while the record's lock is held elsewhere: the start's lock wait must not
+     * add to it (one try, no wait).  a: the held path (mode set refused, then the CRTC off refused: panel_held);
+     * b: the normal publication (mode set accepted, the record's write).  Measured: from the start's SET_MASTER to the
+     * instance answering again (its main loop runs the start).  The test holds no lock during the recoveries. */
+    const int slow = 5300;
+    char log115[320], log116[320], lognoid[320], path115[400], path116[400];
+    snprintf(log115, sizeof(log115), "%s/115.log", dir);
+    snprintf(log116, sizeof(log116), "%s/116.log", dir);
+    snprintf(lognoid, sizeof(lognoid), "%s/noid.log", dir);
+    snprintf(path115, sizeof(path115), "%s/115-gpu0r/control.sock", dir);
+    snprintf(path116, sizeof(path116), "%s/116-gpu0r/control.sock", dir);
+    /* a */
+    request("109", "gpu0r", "panel release", r, sizeof(r));
+    ev0 = M->nev;
+    init_ms = 600;
+    snprintf(log_to, sizeof(log_to), "%s", log115);
+    pid_t p115 = spawn("115", "gpu0r", 1, true);
+    init_ms = 0; log_to[0] = 0;
+    M->slow_setcrtc = p115; M->slow_setcrtc_ms = slow; M->refuse_setcrtc = p115; M->refuse_crtc_off = p115;
+    lk = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+    locked = lk >= 0 && flock(lk, LOCK_EX) == 0;
+    double ts = -1, ta = -1;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && ts < 0; usleep(2000)) if (ev_find(ev0, 'S', p115) >= 0) ts = now_ms();
+    if (ts >= 0 && panel_request(path115, "panel status", r, sizeof(r), 20000) == 0) ta = now_ms() - ts;
+    if (lk >= 0) { flock(lk, LOCK_UN); close(lk); }
+    M->slow_setcrtc = -1; M->refuse_setcrtc = -1; M->refuse_crtc_off = -1;
+    check(locked && ts >= 0 && ta >= slow - 100 && ta < slow + 1500 && !strcmp(r, "owner") &&
+          log_has(log115, "panel held (degraded: crtc-off", 2000) && log_has(log115, "Connection timed out", 0),
+          "PH-28a held path: the start answered %.0f ms after its SET_MASTER (the mode set alone %d ms, past the 5000 ms "
+          "start; a lock wait from a stale snapshot would add up to its budget); status '%s', held, the record's lock "
+          "not waited for (timed out)", ta, slow, r);
+    request("115", "gpu0r", "panel release", r2, sizeof(r2));
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"),
+          "PH-28a then: 115 releases '%s', switch 109 exit %d '%s'", r2, rc, out);
+    /* b */
+    request("109", "gpu0r", "panel release", r, sizeof(r));
+    ev0 = M->nev;
+    init_ms = 600;
+    snprintf(log_to, sizeof(log_to), "%s", log116);
+    pid_t p116 = spawn("116", "gpu0r", 1, true);
+    init_ms = 0; log_to[0] = 0;
+    M->slow_setcrtc = p116; M->slow_setcrtc_ms = slow;
+    lk = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+    locked = lk >= 0 && flock(lk, LOCK_EX) == 0;
+    ts = ta = -1;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && ts < 0; usleep(2000)) if (ev_find(ev0, 'S', p116) >= 0) ts = now_ms();
+    if (ts >= 0 && panel_request(path116, "panel status", r, sizeof(r), 20000) == 0) ta = now_ms() - ts;
+    if (lk >= 0) { flock(lk, LOCK_UN); close(lk); }
+    M->slow_setcrtc = -1;
+    int d116 = ev_find(ev0, 'D', p116);
+    check(locked && ts >= 0 && ta >= slow - 100 && ta < slow + 1500 && !strcmp(r, "standby") && d116 >= 0 &&
+          log_has(log116, "Connection timed out; the panel is released again", 2000),
+          "PH-28b normal publication: the start answered %.0f ms after its SET_MASTER (the mode set alone %d ms); the "
+          "record's lock not waited for past the start's deadline, the panel released again (event %d), status '%s'",
+          ta, slow, d116, r);
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-28b then: switch 109 exit %d '%s'", rc, out);
+
+    /* PH-29 (R5, audit HOLD 20261206T113914Z finding 2): an instance with no panel id (no --panel-id, a control path
+     * and VM name without a VMID) whose start is held after a refused compensating release: its log says held and
+     * unrecorded (no panel id), and recovery by "panel release" on its own control socket - not that the record names
+     * it, nor that a switch recovers it (a switch cannot find an unrecorded holder) */
+    ev0 = M->nev;
+    init_ms = 600;
+    snprintf(log_to, sizeof(log_to), "%s", lognoid);
+    pid_t pnoid = spawn("noid", "gpu0r", 1, true);
+    init_ms = 0; log_to[0] = 0;
+    M->refuse_setcrtc = pnoid; M->refuse_crtc_off = pnoid;
+    bool heldnoid = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && !heldnoid; usleep(20000)) heldnoid = M->holder == pnoid;
+    wait_answer("noid", "gpu0r");
+    bool unrec = log_has(lognoid, "unrecorded (no panel id)", 3000);
+    bool names = log_has(lognoid, "display-owner names", 0), sw = log_has(lognoid, "qdev-panelctl switch", 0);
+    bool own = log_has(lognoid, "\"panel release\" on this instance's control socket", 0);
+    check(heldnoid && !strcmp(status("noid"), "owner") && !strcmp(owner(), "none\n") && unrec && own && !names && !sw,
+          "PH-29 no panel id, held: master %d (noid is %d), display-owner '%s'; log: unrecorded %s, own-socket recovery "
+          "%s, 'display-owner names' %s, 'qdev-panelctl switch' %s", M->holder, pnoid, owner(), unrec ? "yes" : "no",
+          own ? "yes" : "no", names ? "said" : "not said", sw ? "said" : "not said");
+    M->refuse_setcrtc = -1; M->refuse_crtc_off = -1;
+    request("noid", "gpu0r", "panel release", r2, sizeof(r2));
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-29 then: "
+          "\"panel release\" on its socket '%s', switch 109 exit %d '%s'", r2, rc, out);
+
     check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
     /* PH-20 (R2, coordinator direction for finding 2): an instance holds the panel only once its control socket is
      * there to be asked for it (the start's take runs from the main loop, after setup_control) */
@@ -601,6 +695,9 @@ int main(int argc, char **argv)
     check(M->nev < 128 && early == 0, "PH-20 every take of the run came after the taker's control socket existed: %d "
           "before it (first at event %d of %d)", early, early_at, M->nev);
 
+    kill(pnoid, SIGTERM); reap(pnoid, false);
+    kill(p116, SIGTERM); reap(p116, false);
+    kill(p115, SIGTERM); reap(p115, false);
     kill(p114, SIGTERM); reap(p114, false);
     kill(p113, SIGTERM); reap(p113, false);
     kill(p112, SIGTERM); reap(p112, false);
