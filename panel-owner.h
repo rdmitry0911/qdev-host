@@ -33,11 +33,19 @@ bool panel_id_valid(const char *id);
  * one valid id or "none" (an optional final newline), else -errno of the read. */
 int panel_owner_read(const char *file, char *id, size_t n);
 /* Atomic replacement: id (NULL or "" writes "none") into "<dir>/.<name>.<pid>.tmp", mode 0644, then rename over file.
- * 0 or -errno (the temporary file is removed on failure). */
+ * 0 or -errno (the temporary file is removed on failure).
+ * R2: every writer serializes on flock(LOCK_EX) of the sidecar "<file>.lock" (created 0644), so a clear_if's
+ * read-compare-write is one step against any publication; readers (v-aux, panel_owner_read) take no lock.  With an id,
+ * the sidecar "<file>.pid" ("<id> <pid>\n", the writer's pid; replaced atomically before the record) tells a live
+ * holder that does not answer yet from a stale record (panel_owner_alive); "none" removes it.  The record's own format
+ * is unchanged: one line "<vmid>" or "none". */
 int panel_owner_write(const char *file, const char *id);
 /* Write "none" only while the file names id (a release or exit must not erase a newer owner): 0 written, 1 the file
- * names another owner or none (left alone), -errno. */
+ * names another owner or none (left alone), -errno.  Under the lock above. */
 int panel_owner_clear_if(const char *file, const char *id);
+/* True when "<file>.pid" names id and that process exists (kill 0: 0 or EPERM).  False: no sidecar, another id, or
+ * the process is gone (the record is stale). */
+bool panel_owner_alive(const char *file, const char *id);
 
 /* One command line to a qdev-host control socket and its one reply line (without the newline), bounded by timeout_ms
  * for the whole exchange.  0; -ENOENT / -ECONNREFUSED: no instance listens there (gone); -ETIMEDOUT; else -errno. */
