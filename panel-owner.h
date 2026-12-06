@@ -38,11 +38,16 @@ int panel_owner_read(const char *file, char *id, size_t n);
  * read-compare-write is one step against any publication; readers (v-aux, panel_owner_read) take no lock.  With an id,
  * the sidecar "<file>.pid" ("<id> <pid>\n", the writer's pid; replaced atomically before the record) tells a live
  * holder that does not answer yet from a stale record (panel_owner_alive); "none" removes it.  The record's own format
- * is unchanged: one line "<vmid>" or "none". */
+ * is unchanged: one line "<vmid>" or "none".
+ * R3: the lock is taken with LOCK_NB, polled until a bound (PANEL_OWNER_LOCK_MS, or lock_ms of the _within forms):
+ * then -ETIMEDOUT and the record is left alone - no writer waits for it without a bound. */
+#define PANEL_OWNER_LOCK_MS 1000
 int panel_owner_write(const char *file, const char *id);
+int panel_owner_write_within(const char *file, const char *id, int lock_ms);
 /* Write "none" only while the file names id (a release or exit must not erase a newer owner): 0 written, 1 the file
  * names another owner or none (left alone), -errno.  Under the lock above. */
 int panel_owner_clear_if(const char *file, const char *id);
+int panel_owner_clear_if_within(const char *file, const char *id, int lock_ms);
 /* True when "<file>.pid" names id and that process exists (kill 0: 0 or EPERM).  False: no sidecar, another id, or
  * the process is gone (the record is stale). */
 bool panel_owner_alive(const char *file, const char *id);
@@ -52,8 +57,9 @@ bool panel_owner_alive(const char *file, const char *id);
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms);
 
 /* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
- * answers "owner" or "standby" (no live panel instance of that id); -EEXIST: more than one does (path holds the
- * first); -EINVAL: a bad id or template; -ENAMETOOLONG. */
+ * answers "owner" or "standby" (no live panel instance of that id) within timeout_ms; -EEXIST: more than one does
+ * (path holds the first); -EINVAL: a bad id or template; -ENAMETOOLONG.  R3: timeout_ms bounds the whole resolution
+ * (each probe gets what is left; once it is spent the sockets left are not probed). */
 int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
 
 /* This instance's id: explicit (--panel-id) if given; else the leading digits of the control socket's directory

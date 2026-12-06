@@ -20,7 +20,9 @@ kms_t *kms_open_standby(const char *spec, bool verbose);
  *     kms_scanout (or kms_blank when it has none), then checks kms_mode.
  *   kms_release: the flips stop (one in flight is abandoned), the cursor plane and the CRTC go off, the imports and
  *     frame buffers are released, a fetch waiting for a flip may go on (fetch_ready, deferred), drmDropMaster.
- *     0, or -errno of drmDropMaster (the sink then still holds master; the output is off either way).
+ *     0, or -errno of the step that was refused, in order (R3); the sink then still holds master:
+ *     "cursor-clear" (nothing changed: the output, frame and cursor stay), "crtc-off" (the output and what it scans
+ *     stay), "drop-master" (the output is off).  kms_release_failed names that step (NULL after a release that held).
  *   While standby (opened standby, or released) kms_scanout / kms_update / kms_cursor only record the scanout and the
  *     cursor (no DRM mode, flip or cursor call; kms_scanout returns false), so a later take presents the current one.
  *   kms_blank: an owner with nothing on the CRTC lights its mode (the connector's preferred one) black: the take of an
@@ -28,6 +30,7 @@ kms_t *kms_open_standby(const char *spec, bool verbose);
  *   kms_mode: the acknowledged mode (false when none is set). */
 int  kms_take(kms_t *k);
 int  kms_release(kms_t *k);
+const char *kms_release_failed(const kms_t *k);
 bool kms_is_owner(kms_t *k);
 bool kms_blank(kms_t *k);
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz);

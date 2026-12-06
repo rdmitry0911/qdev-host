@@ -39,6 +39,8 @@ struct kms {
     /* PANEL-HANDOVER-01: standby = this file does not hold DRM master (opened standby, or released): the entry points only
      * record the scanout and the cursor.  took = a take has captured saved (the CRTC as found then, kms_close restores it). */
     bool standby, took;
+    const char *release_failed;    /* R3: the step the last kms_release was refused at ("cursor-clear", "crtc-off",
+                                    * "drop-master"), NULL after one that held */
     char card[32], conn_name[32];
     uint32_t conn_id, crtc_id;
     drmModeModeInfo mode;
@@ -94,6 +96,7 @@ struct kms {
              int bound;                  /* while on: the buffer the plane holds (kernel-acknowledged), never rewritten */
              uint64_t epoch;             /* crtc_epoch of the last acknowledged SetCursor2 */
              bool clear_failed;          /* the last clear was refused: the plane still holds bo[bound]; retried */
+             int clear_err;              /* R3: the errno of that refusal */
              bool move_failed;           /* the last MoveCursor was refused (logged once) */
              bool probed;                /* PROBE without a plane buffer: the no-plane probe was made for this image */
              bool copy_lost;             /* PROBE: the software copy of the current image could not be kept */
@@ -896,21 +899,32 @@ int kms_take(kms_t *k)
  * zero-copy branch of scanout_off); once off is acknowledged the imports go with it (zc_release), a flip in flight is
  * abandoned (its completion is swallowed), the frame buffers are released (scanout_drop's teardown).  The recorded
  * scanout and cursor stay for the next take.
- * R2 (audit HOLD 20261206T094409Z findings 4-6), the acknowledged-terminal rules already here:
- *   - cursor_clear: only an acknowledged clear ends the plane's ownership; a refused one keeps bo[bound] owned
- *     (cursor.on) - never rewritten, not destroyed by a standby close - and is retried once the panel is taken;
- *   - scanout_off / zc_off_or_park: a refused CRTC off leaves what is scanned on screen, so nothing is torn down: the
- *     frame buffers, the imports, the slot in flight (the host keeps waiting for its completion) and master stay; the
- *     release fails (-errno) and the cursor shows again;
- *   - the zero-copy wait ends with the output (zc_ready), also when DROP_MASTER is then refused: the release fails
- *     (-errno), master still held with the output off. */
+ * The acknowledged-terminal rules already here, step by step; a refused step fails the release (-errno, named by
+ * kms_release_failed) and the sink keeps master:
+ *   - cursor_clear (R3, audit HOLD 20261206T102321Z finding 3: the clear before success): only an acknowledged clear
+ *     ends the plane's ownership, and the panel is not handed over while the plane may still bind bo[bound]: a refused
+ *     clear fails the release before anything else, so the output, the frame and the cursor stay as they are;
+ *   - scanout_off / zc_off_or_park (R2): a refused CRTC off leaves what is scanned on screen, so nothing is torn down:
+ *     the frame buffers, the imports, the slot in flight (the host keeps waiting for its completion) and master stay;
+ *     the cursor shows again;
+ *   - the zero-copy wait ends with the output (zc_ready, R2), also when DROP_MASTER is then refused: master still held
+ *     with the output off. */
+const char *kms_release_failed(const kms_t *k) { return k ? k->release_failed : NULL; }
 int kms_release(kms_t *k)
 {
+    k->release_failed = NULL;
     if (k->standby) return 0;
-    cursor_clear(k);                               /* logs a refusal; cursor.on stays until a clear is acknowledged */
+    if (!cursor_clear(k)) {
+        int e = k->cursor.clear_err ? k->cursor.clear_err : EIO;
+        k->release_failed = "cursor-clear";
+        LOG("panel release: clearing the cursor plane refused: %s; %s keeps the panel, its output and its cursor",
+            strerror(e), k->conn_name);
+        return -e;
+    }
     int rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
     if (rr < 0) {
         int e = drm_err(rr);
+        k->release_failed = "crtc-off";
         LOG("panel release: CRTC off refused: %s; %s keeps its output and the panel", strerror(e), k->conn_name);
         cursor_sync(k);
         return -e;
@@ -925,12 +939,12 @@ int kms_release(kms_t *k)
     zc_ready(k, false);                            /* a fetch that waited for a flip of ours goes on (deferred) */
     int dr = drmDropMaster(k->fd);
     if (dr < 0) {
+        k->release_failed = "drop-master";
         LOG("panel release: drmDropMaster: %s; %s off, master still held", strerror(drm_err(dr)), k->conn_name);
         return -drm_err(dr);
     }
     k->standby = true;
-    LOG("%s %s: panel released (output off, DRM master dropped)%s", k->card, k->conn_name,
-        k->cursor.on ? "; the cursor plane's clear is not acknowledged: its buffer stays owned" : "");
+    LOG("%s %s: panel released (output off, DRM master dropped)", k->card, k->conn_name);
     return 0;
 }
 
@@ -988,6 +1002,7 @@ static bool cursor_clear(kms_t *k)
             LOG("cursor: clearing the plane: %s: it keeps cursor buffer %d, retried on the next event", strerror(drm_err(r)),
                 k->cursor.bound);
         k->cursor.clear_failed = true;
+        k->cursor.clear_err = drm_err(r);
         return false;
     }
     k->cursor.on = false; k->cursor.clear_failed = false;
