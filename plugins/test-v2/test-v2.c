@@ -546,15 +546,34 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
     const char *h = getenv("T2_HANDOVER");
     const char *ix = getenv("T2_INTX_REPORT");
     if (ix && *ix == '1') {
-        /* L93 boundary double (tools/vfu-log-diag-test D5-D7), not the uniq-vgpu report: intx_* tokens of the
-         * uniq-vgpu INTx failure state among others, behind a 1000-byte token (a report longer than 512 bytes) and
-         * a quoted value that holds an intx_ word (not a token). */
+        /* L93 boundary double (tools/vfu-log-diag-test D5-D7), not the uniq-vgpu report.  The report contract
+         * (R3): structured tokens before the first quoted free-text value.  intx_* tokens of the uniq-vgpu INTx
+         * failure state among others, a 1000-byte token (a report longer than 512 bytes), a quoted value that holds
+         * an intx_ word, and an intx_ token after that quoted text (neither is a receipt token). */
         char filler[1001];
         memset(filler, 'f', sizeof(filler) - 1);
         filler[sizeof(filler) - 1] = 0;
-        snprintf(buf, len, "reloads=%u filler=%s banner='quoted intx_inside_quote=1 text' intx_fail_total=3 "
-                 "intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1 tail_token=7",
-                 t2_reloads, filler);
+        snprintf(buf, len, "reloads=%u intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 "
+                 "intx_fail_last_path=release intx_asserted=1 filler=%s banner='quoted intx_inside_quote=1 text' "
+                 "intx_after_quote=9 tail_token=7", t2_reloads, filler);
+    } else if (ix && (*ix == '2' || *ix == '3')) {
+        /* L93 R3 boundary double (vfu-log-diag-test D8-D11): the uniq-vgpu report's layout and key order
+         * (pvg_backend_report: the intx_* tokens right after handover_flush, before path=, banner='...' and
+         * last_reload_error='...'), with the arm64 reload guard's production error texts (uniq-vgpu.c
+         * pvg_reload_a64v_guard), which hold an unescaped apostrophe: "guest's" (2) or "Session's" (3). */
+        snprintf(buf, len, "envelope=pvg-envelope-1 reloads=%u handshake_gen=3 qmu_errors=0 gpu_restarts=0 lmid=-1 "
+                 "instance=0x7f3a2c001000 state_handover=1 handover_flush=1 intx_fail_total=12 intx_fail_episode=3 "
+                 "intx_fail_open=1 intx_fail_in_episode=1 intx_fail_last_errno=22 intx_fail_last_path=raise "
+                 "intx_fail_last_seq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx "
+                 "intx_line_gen=6 intx_fail_last_gen=6 path=/opt/uvg/qmetal/libmlapi.so "
+                 "banner='[qmetal] libmlapi built 2026-12-06 git=89f209e91 marker=0' last_reload_error='%s'",
+                 t2_reloads,
+                 *ix == '2'
+                     ? "the guest's arm64 verdict page is armed (gpa=0x8f000000, 4 slots) and the successor cannot "
+                       "keep it (no qmu_a64_verdict_abi export, abi 0, needs >= 1), in /opt/uvg/next/libmlapi.so"
+                     : "the current Session's arm64 verdict page state cannot be read (qmu_a64_verdict_query status "
+                       "-5) and the successor has no qmu_a64_verdict_abi (needs qmu_a64_verdict_abi >= 1): refused, "
+                       "in /opt/uvg/next/libmlapi.so");
     } else if (h && (*h == '1' || *h == '2'))
         snprintf(buf, len, "reloads=%u state_handover=1 handover_flush=%d reload_begin_ns=%llu reload_end_ns=%llu",
                  t2_reloads, *h == '2', (unsigned long long)t2_reload_begin_ns, (unsigned long long)t2_reload_end_ns);

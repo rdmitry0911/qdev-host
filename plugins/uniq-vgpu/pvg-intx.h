@@ -27,6 +27,7 @@
 #define PVG_INTX_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "libvfio-user.h"
 
@@ -78,8 +79,12 @@ typedef int (*pvg_irq_trigger_fn)(void *host, uint32_t subindex);   /* qdp_host_
  * ASSERT still leaves the line asserted and automasked (unchanged semantics), so every later raise is held until an
  * UNMASK the client has no reason to send.  Every INTx trigger made through a PvgIrqLine is recorded here, by
  * construction: the raise, the UNMASK re-assert and the release of an IRQ held over a guest memory map change.
- * An episode is a run of failures with no successful INTx trigger (and no line reset) in between; the first
- * failure of every episode is due for logging.  History is kept across episodes and resets. */
+ * An episode is a run of failures with no successful INTx trigger and no new line generation in between; the first
+ * failure of every episode is due for logging.  History is kept across episodes and resets.
+ * Line generation (R3, audit HOLD 20261206T153423Z finding 1): +1 at every pvg_irq_line_reset() and at every
+ * trigger-index change pvg_irq_line_is_intx() observes, in either direction (INTx enabled again restarts the INTx
+ * state; INTx disabled or another route selected leaves it as it was).  A failure records the generation it
+ * happened in. */
 enum { PVG_INTX_PATH_NONE = 0, PVG_INTX_PATH_RAISE = 1, PVG_INTX_PATH_UNMASK = 2, PVG_INTX_PATH_RELEASE = 3 };
 
 typedef struct PvgIntxFail {
@@ -92,6 +97,7 @@ typedef struct PvgIntxFail {
     bool log_pending;          /* a failure is due for logging (pvg_irq_line_take_fail_log) */
     int last_err;              /* errno of the last failure (positive) */
     int last_path;             /* PVG_INTX_PATH_* of the last failure */
+    uint64_t last_gen;         /* the line generation of the last failure (R3) */
 } PvgIntxFail;
 
 typedef struct PvgIrqLine {
@@ -102,6 +108,7 @@ typedef struct PvgIrqLine {
     int index;                 /* the client's trigger index last seen (-1: none) */
     PvgIntx intx;              /* INTx level state while index == VFU_DEV_INTX_IRQ */
     PvgIntxFail fail;          /* failed INTx triggers (L93) */
+    uint64_t gen;              /* line generation (L93 R3): resets and observed trigger-index changes */
 } PvgIrqLine;
 
 /* mode, the context and the trigger; index -1, INTx state reset. */
@@ -111,7 +118,8 @@ void pvg_irq_line_init(PvgIrqLine *l, int mode, vfu_ctx_t *ctx, pvg_irq_trigger_
  * IRQ-state callback cb unless msi.  Returns 0 or -errno. */
 int pvg_irq_line_setup(PvgIrqLine *l, vfu_dev_irq_state_cb_t *cb);
 
-/* Re-read the client's trigger index; *changed (optional) = the index changed.  Returns true for INTx. */
+/* Re-read the client's trigger index; *changed (optional) = the index changed.  Returns true for INTx.  A change
+ * is a new line generation and ends a failure episode (history kept). */
 bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed);
 
 /* One device raise.  MSI/MSI-X: one trigger.  INTx: through the level state.  *intx = the INTx path was used.
@@ -132,6 +140,16 @@ bool pvg_irq_line_take_fail_log(PvgIrqLine *l, PvgIntxFail *snap);
 /* "raise", "unmask", "release" or "none". */
 const char *pvg_intx_path_name(int path);
 
+/* The route the line last observed (index): "intx", "msi", "msix", or "none" (no trigger index, or none observed
+ * since init/reset; libvfio-user's trigger index is INTx, MSI, MSI-X or -1). */
+const char *pvg_irq_line_route_name(const PvgIrqLine *l);
+
+/* The line's intx_* report tokens, space separated, no quotes (field names fixed for the stand's intx-watch):
+ * intx_fail_total intx_fail_episode intx_fail_open intx_fail_in_episode intx_fail_last_errno intx_fail_last_path
+ * intx_fail_last_seq intx_fail_last_asserts intx_asserted intx_masked intx_trigger_index intx_line_gen
+ * intx_fail_last_gen.  Call on a snapshot taken under the caller's lock.  Returns snprintf's result. */
+int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len);
+
 /* A guest BAR0 read at offset is about to be served (INTx acknowledgement). */
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset);
 
@@ -139,8 +157,8 @@ void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset);
  * *deferred and the caller raises it again later.  Returns the trigger's result or 0. */
 int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred);
 
-/* Device reset or a new client: INTx starts again from the client's enable.  Closes a failure episode (history
- * kept). */
+/* Device reset or a new client: INTx starts again from the client's enable.  A new line generation; closes a
+ * failure episode (history kept). */
 void pvg_irq_line_reset(PvgIrqLine *l);
 
 #endif

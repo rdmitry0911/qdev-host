@@ -244,9 +244,102 @@ static void case_g8(void)
     g_free(succ);
 }
 
+/* L93 R3 (qdev-host lane/l93-intx-trigger-diag-20261206, audit HOLD 20261206T153423Z finding 2): the production
+ * backend report (pvg_backend_report) after a production guard refusal whose last_reload_error holds an unescaped
+ * apostrophe ("the guest's ..." / "the current Session's ...").  Report contract: the structured tokens, every
+ * intx_* token among them, come before the first quoted free-text value (path=, banner='...', last_reload_error=
+ * '...'), so a consumer that takes tokens only up to the first one holding a quote (qdev-host plugin_intx_tokens)
+ * keeps all 13 intx_* tokens whatever the free text holds; the existing keys and value formats are unchanged and
+ * " path=" is still the served library's key.  The INTx line is the plugin's own (pvg_irq_line_init as setup makes
+ * it) with a failure history written into it as fixture state. */
+static const char *const intx_keys[] = {
+    "intx_fail_total=", "intx_fail_episode=", "intx_fail_open=", "intx_fail_in_episode=", "intx_fail_last_errno=",
+    "intx_fail_last_path=", "intx_fail_last_seq=", "intx_fail_last_asserts=", "intx_asserted=", "intx_masked=",
+    "intx_trigger_index=", "intx_line_gen=", "intx_fail_last_gen=", NULL,
+};
+
+static void expect_report(const char *id, GuardFixture *f, const char *err_head)
+{
+    char rep[4096] = "", tmp[4096], path[600] = "";
+    const char *q, *p, *r;
+    int before = 0, after = 0, missing = 0;
+    bool quote_seen = false;
+
+    r = pvg_backend_report(f->s, rep, sizeof(rep));
+    check(r == rep, "%s the production backend report (%zu bytes)", id, strlen(rep));
+    q = strchr(rep, '\'');
+    g_strlcpy(tmp, rep, sizeof(tmp));
+    for (char *save = NULL, *t = strtok_r(tmp, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+        quote_seen |= strchr(t, '\'') != NULL;
+        if (!strncmp(t, "intx_", 5)) {
+            quote_seen ? after++ : before++;
+        }
+    }
+    for (const char *const *k = intx_keys; *k; k++) {
+        p = strstr(rep, *k);
+        missing += !p || (q && p > q);
+    }
+    check(before == 13 && after == 0 && missing == 0 && q,
+          "%s all 13 intx_* tokens come before the first quoted value (%d before, %d after, %d keys missing there)",
+          id, before, after, missing);
+    p = strstr(rep, " path=");
+    if (p) {
+        sscanf(p + 1, "path=%599s", path);
+    }
+    check((strstr(rep, " handover_flush=0 intx_fail_total=7 ") || strstr(rep, " handover_flush=1 intx_fail_total=7 ")) &&
+              strstr(rep, " intx_trigger_index=intx intx_line_gen=4 intx_fail_last_gen=4 path=") &&
+              !strcmp(path, f->s->qmu_path),
+          "%s order: handover_flush, the intx_* tokens (the line's values), then path= (\" path=\" = %s)", id, path);
+    p = strstr(rep, " last_reload_error='");
+    check(p && !strncmp(p + strlen(" last_reload_error='"), err_head, strlen(err_head)) &&
+              rep[strlen(rep) - 1] == '\'' && strchr(p + strlen(" last_reload_error='"), '\'') < rep + strlen(rep) - 1,
+          "%s the error text with its apostrophe is reported whole, last: '%.60s...'", id,
+          p ? p + strlen(" last_reload_error='") : "missing");
+}
+
+static void report_line_state(GuardFixture *f)
+{
+    pthread_mutex_init(&f->s->irq_lock, NULL);
+    pvg_irq_line_init(&f->s->irq_line, PVG_IRQ_MODE_INTX, NULL, NULL, NULL);
+    f->s->irq_line.index = VFU_DEV_INTX_IRQ;
+    f->s->irq_line.gen = 4;
+    f->s->irq_line.intx.asserted = true;
+    f->s->irq_line.intx.masked = true;
+    f->s->irq_line.fail = (PvgIntxFail){ .total = 7, .episode = 2, .in_episode = 1, .last_seq = 1, .last_asserts = 1,
+                                         .open = true, .last_err = EINVAL, .last_path = PVG_INTX_PATH_RAISE,
+                                         .last_gen = 4 };
+}
+
+static void case_r3_guest(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    report_line_state(&f);
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("R3-1 armed page + unsupported successor:", &o, "the guest's arm64 verdict page is armed", NULL);
+    expect_report("R3-1 report after the \"guest's\" refusal:", &f, "the guest's arm64 verdict page is armed");
+    g_free(succ);
+}
+
+static void case_r3_session(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_error.so")) { failures++; return; }
+    report_line_state(&f);
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("R3-2 unreadable page state + unsupported successor:", &o,
+                   "the current Session's arm64 verdict page state cannot be read", NULL);
+    expect_report("R3-2 report after the \"Session's\" refusal:", &f,
+                  "the current Session's arm64 verdict page state cannot be read");
+    g_free(succ);
+}
+
 int main(int argc, char **argv)
 {
-    static void (*const cases[])(void) = { case_g1, case_g2, case_g3, case_g4, case_g5, case_g6, case_g7, case_g8 };
+    static void (*const cases[])(void) = { case_g1, case_g2, case_g3, case_g4, case_g5, case_g6, case_g7, case_g8,
+                                           case_r3_guest, case_r3_session };
     unsigned bad_children = 0;
 
     if (argc < 2) {

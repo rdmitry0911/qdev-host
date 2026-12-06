@@ -788,6 +788,136 @@ static void part_f_reset(const char *dir)
     close(ei);
 }
 
+/* L93 R3 (audit HOLD 20261206T153423Z finding 1): a trigger-index change observed by the line, in either direction,
+ * is a new line generation and ends the failure episode, as a line reset does.  The changes are made by the client
+ * over the real libvfio-user SET_IRQS seam (the B19-B22 / R19-R20 route changes); the line observes them the way
+ * uniq-vgpu's raise and IRQ-state entries do (pvg_irq_line_is_intx).  Boundary double: Dev.fail_rc as above. */
+static bool f_observe(Dev *d)
+{
+    bool changed;
+
+    pthread_mutex_lock(&d->lock);
+    (void)pvg_irq_line_is_intx(&d->line, &changed);
+    pthread_mutex_unlock(&d->lock);
+    return changed;
+}
+static PvgIrqLine f_line(Dev *d, char *rep, size_t len)   /* a snapshot and its production report tokens */
+{
+    PvgIrqLine l;
+
+    pthread_mutex_lock(&d->lock);
+    l = d->line;
+    pthread_mutex_unlock(&d->lock);
+    pvg_irq_line_report(&l, rep, len);
+    return l;
+}
+static bool f_has(const char *rep, const char *fmt, ...)   /* rep has the token " <fmt>" ending at a space or end */
+{
+    char want[128];
+    const char *p;
+    size_t n;
+    va_list ap;
+
+    want[0] = ' ';
+    va_start(ap, fmt);
+    vsnprintf(want + 1, sizeof(want) - 1, fmt, ap);
+    va_end(ap);
+    n = strlen(want);
+    for (p = rep; (p = strstr(p, want)) != NULL; p++) {
+        if (p[n] == ' ' || p[n] == 0) {
+            return true;
+        }
+    }
+    return !strncmp(rep, want + 1, n - 1) && (rep[n - 1] == ' ' || rep[n - 1] == 0);
+}
+
+static void part_f_route(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_AUTO, dir, "intx-fail-route.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), em = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rc, bad = 0, ntok = 0;
+    bool due_all = true, changed, due, intx_only = true;
+    unsigned long long g0;
+    char rep[512], tmp[512];
+    PvgIntxFail f;
+    PvgIrqLine l;
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
+          "F3a irq=auto, SET_IRQS INTx eventfd: trigger index INTx");
+    f_fail(d, -EINVAL);
+    for (int k = 1; k <= 10; k++) {
+        if (k > 1) {
+            bad |= f_raise(d) != 0;                       /* asserted: held */
+        }
+        rc = k == 1 ? f_raise(d) : f_unmask(d);           /* ASSERT / re-ASSERT, the trigger fails */
+        bad |= rc != -EINVAL;
+        due_all &= f_take(d, &f);
+    }
+    l = f_line(d, rep, sizeof(rep));
+    g0 = (unsigned long long)l.gen;
+    check(!bad && due_all && f.total == 10 && f.episode == 1 && f.in_episode == 10 && f.open && f.last_gen == l.gen,
+          "F3b 10 failures in one open episode, logs due for all (generation %llu)", g0);
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, -1) == 0 && vfu_irq_trigger_index(d->ctx) == -1, "F3c0 client disables INTx");
+    changed = f_observe(d);
+    l = f_line(d, rep, sizeof(rep));
+    check(changed && l.gen == g0 + 1 && !l.fail.open && l.fail.total == 10 && l.fail.episode == 1 &&
+              !strcmp(pvg_irq_line_route_name(&l), "none") && f_has(rep, "intx_trigger_index=none") &&
+              f_has(rep, "intx_fail_open=0") && f_has(rep, "intx_line_gen=%llu", g0 + 1),
+          "F3c INTx disabled, observed: route none, episode closed, history kept, generation +1; the retained INTx "
+          "state is qualified by the route: %s", rep);
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
+          "F3d0 client enables INTx again");
+    changed = f_observe(d);
+    l = f_line(d, rep, sizeof(rep));
+    check(changed && l.gen == g0 + 2 && !l.fail.open && !l.intx.asserted && !l.intx.masked && l.intx.raise_seq == 0 &&
+              f_has(rep, "intx_trigger_index=intx"),
+          "F3d INTx enabled again, observed: INTx state restarted (line down, unmasked, seq 0), generation +2 in all");
+
+    rc = f_raise(d);
+    due = f_take(d, &f);
+    l = f_line(d, rep, sizeof(rep));
+    check(rc == -EINVAL && due && f.episode == 2 && f.in_episode == 1 && f.open && f.total == 11 &&
+              f.last_gen == l.gen && l.gen >= g0 + 2 && f.last_seq == 1 && f.last_asserts == 1 && l.intx.asserted &&
+              f_has(rep, "intx_fail_episode=2") && f_has(rep, "intx_fail_in_episode=1") &&
+              f_has(rep, "intx_trigger_index=intx") && f_has(rep, "intx_line_gen=%llu", (unsigned long long)l.gen) &&
+              f_has(rep, "intx_fail_last_gen=%llu", (unsigned long long)l.gen),
+          "F3e the first assert after the re-enable fails: a new episode (2), failure 1 of it, log due, "
+          "last_gen == line gen %llu (failures 1-10 in %llu): %s", (unsigned long long)l.gen, g0, rep);
+
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, -1) == 0 && TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0 &&
+              vfu_irq_trigger_index(d->ctx) == VFU_DEV_MSI_IRQ,
+          "F3f0 client selects MSI (INTx disabled, MSI eventfd)");
+    changed = f_observe(d);
+    l = f_line(d, rep, sizeof(rep));
+    check(changed && l.gen == g0 + 3 && !l.fail.open && l.fail.episode == 2 && f_has(rep, "intx_trigger_index=msi") &&
+              f_has(rep, "intx_fail_open=0"),
+          "F3f MSI selected, observed: route msi, episode 2 closed, generation +1");
+
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, -1) == 0 && TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 &&
+              vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
+          "F3g0 client back to INTx");
+    rc = f_raise(d);                                      /* the raise itself observes the change, then ASSERTs */
+    due = f_take(d, &f);
+    l = f_line(d, rep, sizeof(rep));
+    check(rc == -EINVAL && due && f.episode == 3 && f.in_episode == 1 && f.open && f.total == 12 && l.gen == g0 + 4 &&
+              f.last_gen == l.gen && f_has(rep, "intx_trigger_index=intx"),
+          "F3g back to INTx, observed by the raise; its assert fails: episode 3, failure 1, log due, last_gen %llu",
+          (unsigned long long)f.last_gen);
+
+    snprintf(tmp, sizeof(tmp), "%s", rep);
+    for (char *save = NULL, *t = strtok_r(tmp, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+        ntok++;
+        intx_only &= !strncmp(t, "intx_", 5) && strchr(t, '=') != NULL;
+    }
+    check(ntok == 13 && intx_only && !strchr(rep, '\'') && f_has(rep, "intx_fail_last_errno=%d", EINVAL) &&
+              f_has(rep, "intx_fail_last_path=raise") && f_has(rep, "intx_asserted=1") && f_has(rep, "intx_masked=1"),
+          "F3h the report tokens: 13 intx_* key=value tokens, no quote (%d tokens)", ntok);
+    stop_dev(d);
+    close(ei);
+    close(em);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -802,6 +932,7 @@ int main(int argc, char **argv)
     part_f_release(argc > 1 ? argv[1] : dir);
     part_f_episodes(argc > 1 ? argv[1] : dir);
     part_f_reset(argc > 1 ? argv[1] : dir);
+    part_f_route(argc > 1 ? argv[1] : dir);
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -6,6 +6,8 @@
 #include "pvg-intx.h"
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include "pci_caps/msi.h"
 
@@ -227,6 +229,26 @@ const char *pvg_intx_path_name(int path)
 {
     return path == PVG_INTX_PATH_RAISE ? "raise" : path == PVG_INTX_PATH_UNMASK ? "unmask" :
            path == PVG_INTX_PATH_RELEASE ? "release" : "none";
+}
+
+const char *pvg_irq_line_route_name(const PvgIrqLine *l)
+{
+    return l->index == VFU_DEV_INTX_IRQ ? "intx" : l->index == VFU_DEV_MSI_IRQ ? "msi" :
+           l->index == VFU_DEV_MSIX_IRQ ? "msix" : "none";
+}
+
+int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len)
+{
+    const PvgIntxFail *f = &l->fail;
+
+    return snprintf(buf, len,
+                    "intx_fail_total=%" PRIu64 " intx_fail_episode=%" PRIu64 " intx_fail_open=%d intx_fail_in_episode=%"
+                    PRIu64 " intx_fail_last_errno=%d intx_fail_last_path=%s intx_fail_last_seq=%" PRIu64
+                    " intx_fail_last_asserts=%" PRIu64 " intx_asserted=%d intx_masked=%d intx_trigger_index=%s"
+                    " intx_line_gen=%" PRIu64 " intx_fail_last_gen=%" PRIu64,
+                    f->total, f->episode, f->open, f->in_episode, f->last_err, pvg_intx_path_name(f->last_path),
+                    f->last_seq, f->last_asserts, l->intx.asserted, l->intx.masked, pvg_irq_line_route_name(l),
+                    l->gen, f->last_gen);
 }
 
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset)
