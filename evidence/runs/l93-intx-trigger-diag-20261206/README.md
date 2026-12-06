@@ -1,5 +1,72 @@
 # L93: INTx trigger-failure diagnostics (candidate (c) made observable)
 
+## R3 (answers audit HOLD `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261206T153423Z_QDEV_L93_INTX_TRIGGER_DIAG_R2_HOLD.md`)
+
+The R2 HOLD credited the release entry. Commits on `66e3929`, with the base unchanged at `1c331b5`:
+- RED `fdf28f1ff585831319ffbfa8872fee4fd25eae53` (tree `e6535011`): the tests and the API, with no generation
+  recorded.
+- GREEN `195ba4e9f99e5db2d9dc5faf4b7a0cec610d7179` (tree `3fa1d8d5`).
+
+The R1 and R2 sections below stay as filed, with their test identities: R2 RED `87db1bc` 87/9 and 7/3, GREEN `eacd916`
+87/0 and 7/0.
+
+| R2 HOLD finding | Change (GREEN `195ba4e`) | Test (RED `fdf28f1` -> GREEN) |
+|---|---|---|
+| 1: an observed INTx trigger-index change resets the line (`pvg_irq_line_is_intx` -> `pvg_intx_reset`) but left the failure episode open; the report had no route qualification | Line generation `PvgIrqLine.gen`, +1 in `pvg_irq_line_reset` and at every trigger-index change `pvg_irq_line_is_intx` observes, in both directions (back to INTx, which restarts the INTx state, and away from INTx). Each such event sets `fail.open = false`, as the reset already did. A failure records `fail.last_gen`. IRQ behaviour is unchanged. New tokens `intx_trigger_index=intx\|msi\|msix\|none` (the route last observed, `l->index`; `none` also before the first observation), `intx_line_gen`, `intx_fail_last_gen`. All R2 tokens are kept. The 13 tokens come from the production formatter `pvg_irq_line_report` | `pvg_intx_test` F3a-F3h (irq=auto, real libvfio-user SET_IRQS disable / MSI / re-enable seam as in B19-B22 and R19-R20, failing-trigger double `Dev.fail_rc`): 10 failures in an open episode; INTx disabled and observed: route `none`, episode closed, history kept, gen +1, the retained `intx_asserted=1` shown together with `intx_trigger_index=none`; INTx re-enabled and observed: INTx state restarted, gen +2; first assert fails: episode 2, `in_episode=1`, log due, `last_gen == gen`; MSI selected: route `msi`, episode closed; back to INTx, observed by the raise itself: episode 3, failure 1, due; the token string is 13 `intx_*` key=value tokens with no quote. RED 99/5 (F3c-F3g) -> **99/0** |
+| 2: `intx_*` came after the unescaped `last_reload_error='...'`; the quote-toggling extractor lost them with the arm64 guard's `guest's` / `Session's` errors | `pvg_backend_report` puts the `intx_*` tokens right after `handover_flush=%d`, before `path=`. Every existing key and value format is unchanged; only the new tokens moved. `plugin_intx_tokens` scans from the start and **stops at the first token holding `'`**: no quote pairing, no reading of free text. The contract (structured tokens before quoted free text) is documented in both | `pvg_a64v_guard_test` R3-1 / R3-2 (the real `uniq-vgpu.c` compiled in; the production reload guard refuses with its own `the guest's ...` / `the current Session's ...` text; then the production `pvg_backend_report`): all 13 tokens before the first quote, ordered handover_flush -> intx_* -> path=, the error whole and last. RED 2 of 10 cases (0 before, 10 after) -> **10/10**. `vfu-log-diag-test` (real qdev-host, test-v2-reload double): D5/D7, the R2 fixture in the R3 order plus an `intx_` token after quoted text, which must not be taken: RED 11/2 -> **11/0**. D8-D11: the production-shaped report with the `guest's` / `Session's` text gives all 13 tokens and no free text in control `stats` and in the exit stats |
+
+**D8-D11 also pass on the R2 extractor**, because their double already follows the R3 order. The R2 loss needed the R2
+plugin order, and that order is shown RED by the production report in `pvg_a64v_guard_test` R3-1 and R3-2.
+
+**Report consumers, checked for positional parsing:**
+- `plugins/uniq-vgpu/selftest.c` took the served library with `strstr(rep, "path=")` at 11 sites (the `A64V_REPORT`
+  macro and 10 reload checks). `intx_fail_last_path=` would now match first, so all 11 sites now take `" path="`.
+  This is the only consumer change. It is build-checked only; the selftest needs the real libmlapi and Vulkan.
+- qdev-host `reload_reply` (`last_reload_error='` with `strrchr`) is correct again, with the error last.
+- The hand-over check `" handover_flush=1 "` still matches: a space follows it.
+- `pve/qdev_pve.py` `_parse_backend_report` gives the same non-`intx_*` keys and values as the pre-L93 layout
+  (read-only probe). In R2, the `intx_*` text had leaked into its `banner` value.
+- apple-virgl `scripts/warm/warmgate.py` (`reloads=`, `state_handover=1`, `handover_flush=1`) and
+  `tools/vfu-test-client.c` (`reload_*_ns`) are unaffected.
+
+**Report size.** Up to about 410 bytes of `intx_*` tokens now sit before the path. uniq-vgpu's report fits
+`BACKEND_REPORT_MAX` (4096) unless `qmu_path` exceeds about 2.5 KB. If the report is truncated, the cut falls on the
+error text at the end, so `stats` keeps its tokens.
+
+**irq_lock in `backend_report` (auditor's remark): the cost is unmeasured.** The report takes `irq_lock` only to
+copy the line. While it waits, it waits for one current holder's critical section. The heaviest holder is a raise
+or UNMASK with INTx selected: libvfio-user's IRQ lock plus one trigger eventfd write, or, on a failed trigger, one
+routed and rate-limited libvfio-user log record (R1). The caller of `stats` and of the exit stats is the host main
+loop. No delay or deadlock is observed or claimed, and none was measured.
+
+**Delivery limit (unchanged).** The plugin's log line is best effort (`pvg_enqueue_log_owned` drops at its queue
+limit). The durable receipt is the `intx_*` state in control `stats` / `backend` and in the exit stats, which are a
+pre-teardown snapshot.
+
+**Causal ledger.** Route edges are now included. A client SET_IRQS that disables INTx, selects MSI or MSI-X, or
+enables INTx again is observed by the line (raise, UNMASK, release). Each one is a new line generation, ends the
+failure episode, and is shown in `intx_trigger_index`. The release edge from R2 stays.
+
+| R3 gate (x86_64, Debian cc 14.2.0) | RED `fdf28f1` | GREEN `195ba4e` | Log |
+|---|---|---|---|
+| `pvg_intx_test` | 99/5 | **99/0** | `r3/red-fdf28f1.log`, `r3/green-195ba4e.log` |
+| `pvg_a64v_guard_test` (uniq-vgpu.c compiled in, QMetal `89f209e91` include) | 2 of 10 cases failed (6 of 48 checks) | **10/10 cases** (48 checks) | same |
+| `vfu-log-diag-test` | 11/2 (D5, D7) | **11/0** | same |
+| `intx-resamplefd-test` | | 19/0 | `r3/green-195ba4e.log` |
+| `control-dump-test` | | 17/0, 7/0 | same |
+| `tools/test-reload-guard.sh` | | overall PASS | same |
+| `uniq-vgpu.c`, `pvg-intx.c` compile check vs QMetal `89f209e91` | | `-Wall` clean; `-Wextra` nothing on the changed ranges | same |
+| `selftest` build (`QMETAL_INCLUDE` given) | | builds; one pre-existing `-Wformat-truncation` at line 453 | same |
+
+**Boundary doubles:**
+- `Dev.fail_rc`, a failing host trigger.
+- The stub libmlapi variants of `pvg_a64v_guard_test`, which already existed. Fixture INTx failure state is written
+  into the plugin's own line.
+- test-v2-reload's `backend_report` under `T2_INTX_REPORT=1/2/3`.
+
+**Not covered:** the uniq-vgpu entries end to end with a failing trigger, an arm64 build, the stand, and the
+`irq_lock` wait time.
+
 ## R2 (answers audit HOLD `AIR2SPIRV_REVIEW_DECISION_WRITTEN_20261206T151626Z_QDEV_L93_INTX_TRIGGER_DIAG_HOLD.md`)
 
 Commits on `bd0b3b0` (base unchanged, `1c331b5`):

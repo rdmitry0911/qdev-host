@@ -1,0 +1,65 @@
+# L93 R3 RED fdf28f1ff585831319ffbfa8872fee4fd25eae53 (tree e6535011): tests + API (PvgIrqLine.gen,
+# PvgIntxFail.last_gen, pvg_irq_line_route_name, pvg_irq_line_report) with no generation recorded; uniq-vgpu.c and
+# qdev-host.c as R2 (eacd916). Lane worktree builds, x86_64, Debian cc 14.2.0, 2026-12-06 between 15:36Z and 15:45Z.
+
+## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|: F3|checks"   (Parts A/B/F1/F2 all PASS)
+PASS: F3 SET_IRQS INTx eventfd
+PASS: F3a irq=auto, SET_IRQS INTx eventfd: trigger index INTx
+PASS: F3b 10 failures in one open episode, logs due for all (generation 0)
+PASS: F3c0 client disables INTx
+FAIL: F3c INTx disabled, observed: route none, episode closed, history kept, generation +1; the retained INTx state is qualified by the route: intx_fail_total=10 intx_fail_episode=1 intx_fail_open=1 intx_fail_in_episode=10 intx_fail_last_errno=22 intx_fail_las...
+PASS: F3d0 client enables INTx again
+FAIL: F3d INTx enabled again, observed: INTx state restarted (line down, unmasked, seq 0), generation +2 in all
+FAIL: F3e the first assert after the re-enable fails: a new episode (2), failure 1 of it, log due, last_gen == line gen 0 (failures 1-10 in 0): intx_fail_total=11 intx_fail_episode=1 intx_fail_open=1 intx_fail_in_episode=11 intx_fail_last_errno=22 intx_fail_la...
+PASS: F3f0 client selects MSI (INTx disabled, MSI eventfd)
+FAIL: F3f MSI selected, observed: route msi, episode 2 closed, generation +1
+PASS: F3g0 client back to INTx
+FAIL: F3g back to INTx, observed by the raise; its assert fails: episode 3, failure 1, log due, last_gen 0
+PASS: F3h the report tokens: 13 intx_* key=value tokens, no quote (13 tokens)
+pvg_intx_test: 99 checks, 5 failures
+
+## timeout 90 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks"   (the R2 quote-toggling extractor)
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+PASS: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (21 lines)
+PASS: D3 rate limit: 21 routed libvfio-user lines (expected 21) for 503 failed triggers (expected >= 100)
+PASS: D4 stats at the exit-on-disconnect exit: line 59 after the exit line 55, irqs 0 dropped 503
+FAIL: D5 control stats carries exactly the report's intx_* tokens, none after quoted text (intx_after_quote): "...00 intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1 intx_after_quote=9"
+PASS: D6 control backend carries the whole report (1192 bytes) to its last token
+FAIL: D7 the stats at the exit-on-disconnect exit carry exactly the intx_* tokens (line 21 after the exit line 15)
+PASS: D8 production-shaped report, reload error with "guest's" (backend keeps it whole): control stats carries all 13 intx_* tokens and no other report text (none found)
+PASS: D9 the same at the exit-on-disconnect exit: the stats' plugin line is exactly the 13 intx_* tokens (line 21 after the exit line 15)
+PASS: D10 production-shaped report, reload error with "Session's" (backend keeps it whole): control stats carries all 13 intx_* tokens and no other report text (none found)
+PASS: D11 the same at the exit-on-disconnect exit: the stats' plugin line is exactly the 13 intx_* tokens (line 21 after the exit line 15)
+vfu-log-diag-test: 11 checks, 2 failures
+# D8-D11 pass on the R2 extractor too: their double already follows the R3 order (tokens first). The R2 loss needed
+# the R2 plugin order (tokens after the error); that order is RED in pvg_a64v_guard_test R3-1/R3-2 below.
+
+## QMETAL_SOURCE=<qmetal 89f209e91 include worktree> VFU_PREFIX=<worktree>/build/vfu OUTPUT_DIR=<scratch>/a64v-red \
+##   timeout 300 bash plugins/uniq-vgpu/run_a64v_guard_test.sh   (rc=1)   uniq-vgpu.c (R2) compiled in
+CASE G-1 checks 5 failures 0
+CASE G-2 checks 4 failures 0
+CASE G-3 checks 3 failures 0
+CASE G-4 checks 3 failures 0
+CASE G-5 checks 3 failures 0
+CASE G-6 checks 4 failures 0
+CASE G-7 checks 4 failures 0
+CASE G-8 checks 6 failures 0
+PASS R3-1 armed page + unsupported successor: refused before any teardown with -ENOSYS (rc=-38 Function not implemented)
+PASS R3-1 armed page + unsupported successor: nothing suspended or torn down: willSuspend and the stop phase were not entered (0 / 0 calls)
+PASS R3-1 armed page + unsupported successor: the current Session and library keep serving (vtable, Session and path unchanged)
+PASS R3-1 armed page + unsupported successor: last_reload_error names the reason ('the guest's arm64 verdict page is armed'): 'the guest's arm64 verdict page is armed (gpa=0x144914000, 256 slots) and the successor cannot keep it (no qmu_a64_verdict_abi export,
+PASS R3-1 report after the "guest's" refusal: the production backend report (771 bytes)
+FAIL R3-1 report after the "guest's" refusal: all 13 intx_* tokens come before the first quoted value (0 before, 10 after, 13 keys missing there)
+FAIL R3-1 report after the "guest's" refusal: order: handover_flush, the intx_* tokens (the line's values), then path= (" path=" = <scratch>/a64v-red/fixture/pred_armed.so)
+FAIL R3-1 report after the "guest's" refusal: the error text with its apostrophe is reported whole, last: 'the guest's arm64 verdict page is armed (gpa=0x144914000, 25...'
+CASE G-9 checks 8 failures 3
+PASS R3-2 unreadable page state + unsupported successor: refused before any teardown with -ENOSYS (rc=-38 Function not implemented)
+PASS R3-2 unreadable page state + unsupported successor: nothing suspended or torn down: willSuspend and the stop phase were not entered (0 / 0 calls)
+PASS R3-2 unreadable page state + unsupported successor: the current Session and library keep serving (vtable, Session and path unchanged)
+PASS R3-2 unreadable page state + unsupported successor: last_reload_error names the reason ('the current Session's arm64 verdict page state cannot be read'): 'the current Session's arm64 verdict page state cannot be read (qmu_a64_verdict_query status 1) and t
+PASS R3-2 report after the "Session's" refusal: the production backend report (800 bytes)
+FAIL R3-2 report after the "Session's" refusal: all 13 intx_* tokens come before the first quoted value (0 before, 10 after, 13 keys missing there)
+FAIL R3-2 report after the "Session's" refusal: order: handover_flush, the intx_* tokens (the line's values), then path= (" path=" = <scratch>/a64v-red/fixture/pred_error.so)
+FAIL R3-2 report after the "Session's" refusal: the error text with its apostrophe is reported whole, last: 'the current Session's arm64 verdict page state cannot be rea...'
+CASE G-10 checks 8 failures 3
+RED/FAIL: 2 of 10 cases failed

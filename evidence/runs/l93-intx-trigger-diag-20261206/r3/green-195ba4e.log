@@ -1,0 +1,92 @@
+# L93 R3 GREEN 195ba4e9f99e5db2d9dc5faf4b7a0cec610d7179 (tree 3fa1d8d5), lane worktree builds (make), x86_64,
+# Debian cc 14.2.0, 2026-12-06 between 15:36Z and 15:45Z
+
+## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | grep -E "^FAIL|: F3|checks"   (Parts A/B/F1/F2 unchanged, all PASS)
+PASS: F3 SET_IRQS INTx eventfd
+PASS: F3a irq=auto, SET_IRQS INTx eventfd: trigger index INTx
+PASS: F3b 10 failures in one open episode, logs due for all (generation 1)
+PASS: F3c0 client disables INTx
+PASS: F3c INTx disabled, observed: route none, episode closed, history kept, generation +1; the retained INTx state is qualified by the route: intx_fail_total=10 intx_fail_episode=1 intx_fail_open=0 intx_fail_in_episode=10 intx_fail_last_errno=22 intx_fail_last_path=unmask intx_fail_last_seq=10 intx_fail_last_asserts=10 intx_asserted=1 intx_masked=1 intx_trigger_index=none intx_line_gen=2 intx_fail_last_gen=1
+PASS: F3d0 client enables INTx again
+PASS: F3d INTx enabled again, observed: INTx state restarted (line down, unmasked, seq 0), generation +2 in all
+PASS: F3e the first assert after the re-enable fails: a new episode (2), failure 1 of it, log due, last_gen == line gen 3 (failures 1-10 in 1): intx_fail_total=11 intx_fail_episode=2 intx_fail_open=1 intx_fail_in_episode=1 intx_fail_last_errno=22 intx_fail_last_path=raise intx_fail_last_seq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx intx_line_gen=3 intx_fail_last_gen=3
+PASS: F3f0 client selects MSI (INTx disabled, MSI eventfd)
+PASS: F3f MSI selected, observed: route msi, episode 2 closed, generation +1
+PASS: F3g0 client back to INTx
+PASS: F3g back to INTx, observed by the raise; its assert fails: episode 3, failure 1, log due, last_gen 5
+PASS: F3h the report tokens: 13 intx_* key=value tokens, no quote (13 tokens)
+pvg_intx_test: 99 checks, 0 failures
+
+## timeout 90 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks|stats: plugin"
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+PASS: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (21 lines)
+PASS: D3 rate limit: 21 routed libvfio-user lines (expected 21) for 503 failed triggers (expected >= 100)
+PASS: D4 stats at the exit-on-disconnect exit: line 59 after the exit line 55, irqs 0 dropped 503
+[W6 host level=2 seq=9 part=1 more=0] qdev-host: stats: plugin intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1 [W6-END]
+PASS: D5 control stats carries exactly the report's intx_* tokens, none after quoted text (no other token): "...attached=1 cpu_s=0.01 intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 intx_fail_last_path=release intx_asserted=1"
+PASS: D6 control backend carries the whole report (1192 bytes) to its last token
+PASS: D7 the stats at the exit-on-disconnect exit carry exactly the intx_* tokens (line 21 after the exit line 15)
+[W6 host level=2 seq=9 part=1 more=0] qdev-host: stats: plugin intx_fail_total=12 intx_fail_episode=3 intx_fail_open=1 intx_fail_in_episode=1 intx_fail_last_errno=22 intx_fail_last_path=raise intx_fail_last_seq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx intx_lin...
+PASS: D8 production-shaped report, reload error with "guest's" (backend keeps it whole): control stats carries all 13 intx_* tokens and no other report text (none found): "...eq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx intx_line_gen=6 intx_fail_last_gen=6"
+PASS: D9 the same at the exit-on-disconnect exit: the stats' plugin line is exactly the 13 intx_* tokens (line 21 after the exit line 15)
+[W6 host level=2 seq=9 part=1 more=0] qdev-host: stats: plugin intx_fail_total=12 intx_fail_episode=3 ... (same 13 tokens)
+PASS: D10 production-shaped report, reload error with "Session's" (backend keeps it whole): control stats carries all 13 intx_* tokens and no other report text (none found): "...eq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx intx_line_gen=6 intx_fail_last_gen=6"
+PASS: D11 the same at the exit-on-disconnect exit: the stats' plugin line is exactly the 13 intx_* tokens (line 21 after the exit line 15)
+vfu-log-diag-test: 11 checks, 0 failures
+
+## QMETAL_SOURCE=<qmetal 89f209e91 include worktree> VFU_PREFIX=<worktree>/build/vfu OUTPUT_DIR=<scratch>/a64v-green \
+##   timeout 300 bash plugins/uniq-vgpu/run_a64v_guard_test.sh   (rc=0, no compiler warning)   uniq-vgpu.c (R3) compiled in
+CASE G-1 checks 5 failures 0
+CASE G-2 checks 4 failures 0
+CASE G-3 checks 3 failures 0
+CASE G-4 checks 3 failures 0
+CASE G-5 checks 3 failures 0
+CASE G-6 checks 4 failures 0
+CASE G-7 checks 4 failures 0
+CASE G-8 checks 6 failures 0
+PASS R3-1 report after the "guest's" refusal: the production backend report (836 bytes)
+PASS R3-1 report after the "guest's" refusal: all 13 intx_* tokens come before the first quoted value (13 before, 0 after, 0 keys missing there)
+PASS R3-1 report after the "guest's" refusal: order: handover_flush, the intx_* tokens (the line's values), then path= (" path=" = <scratch>/a64v-green/fixture/pred_armed.so)
+PASS R3-1 report after the "guest's" refusal: the error text with its apostrophe is reported whole, last: 'the guest's arm64 verdict page is armed (gpa=0x144914000, 25...'
+CASE G-9 checks 8 failures 0
+PASS R3-2 report after the "Session's" refusal: the production backend report (865 bytes)
+PASS R3-2 report after the "Session's" refusal: all 13 intx_* tokens come before the first quoted value (13 before, 0 after, 0 keys missing there)
+PASS R3-2 report after the "Session's" refusal: order: handover_flush, the intx_* tokens (the line's values), then path= (" path=" = <scratch>/a64v-green/fixture/pred_error.so)
+PASS R3-2 report after the "Session's" refusal: the error text with its apostrophe is reported whole, last: 'the current Session's arm64 verdict page state cannot be rea...'
+CASE G-10 checks 8 failures 0
+ALL PASS: 0 of 10 cases failed
+# (the four R3-1 / R3-2 refusal checks before each report PASS as in RED)
+
+## timeout 120 tools/intx-resamplefd-test 2>&1 | grep -E "^FAIL|checks"
+intx-resamplefd-test: 19 checks, 0 failures
+
+## timeout 300 make control-dump-test 2>&1 | grep -E "checks"
+control: 17 checks, 0 failed
+SIGUSR1: 7 checks, 0 failed
+
+## timeout 240 tools/test-reload-guard.sh <scratch dir> 2>&1 | tail   (rc=0)
+   detached: reload proceeds and reaches the plugin (reloads=1): PASS
+   attached: 2 refusals never reach the plugin; --allow-guest-gpu-loss proceeds (2); bad arguments rejected: PASS
+   host log names the refusal reason: PASS
+   after the client detached: reload proceeds (reloads=4): PASS
+   attached, unflushed hand-over: refused without the flag (never reaches the plugin), --allow-unflushed proceeds: PASS
+   host log names the unflushed refusal reason: PASS
+   attached, flushed hand-over: plain reload proceeds: PASS
+overall: PASS
+
+## compile check against QMetal 89f209e91 include/ (sparse detached worktree of /srv/project/qmetal)
+## cc -O2 -g -Wall -Wno-unused-parameter -fPIC -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu -I<qmetal 89f209e91>/include \
+##    -I<worktree>/build/vfu/include/vfio-user $(pkg-config --cflags glib-2.0) -fsyntax-only plugins/uniq-vgpu/{uniq-vgpu.c,pvg-intx.c}
+(no output for either: clean)
+## -Wextra -Wno-sign-compare -Wno-missing-field-initializers: uniq-vgpu.c filtered to lines 550-699 and 5100-5299; pvg-intx.c whole
+(no output)
+
+## make plugins/uniq-vgpu/selftest QMETAL_INCLUDE=<qmetal 89f209e91>/include VFU_PREFIX=<worktree>/build/vfu   (build only)
+plugins/uniq-vgpu/selftest.c:453:55: warning: '_INPROC_WARMSWAP' directive output may be truncated ... [-Wformat-truncation=]
+# pre-existing line, not changed here. Without QMETAL_INCLUDE the target fails on the RED tree as well (an empty -I
+# swallows the next flag). The selftest is not run (it needs the real libmlapi and Vulkan).
+
+## consumer probe (read-only, not a contract test): pve/qdev_pve.py _parse_backend_report on an R3-ordered reply vs
+## the pre-L93 layout of the same report
+same non-intx keys/values as the base layout: True
+path: /opt/uvg/libmlapi.so reloads: 2 intx keys: 13
