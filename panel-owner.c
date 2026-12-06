@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <signal.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -57,10 +59,9 @@ int panel_owner_read(const char *file, char *id, size_t n)
     return 0;
 }
 
-int panel_owner_write(const char *file, const char *id)
+/* one line into file, atomically: "<dir>/.<name>.<pid>.tmp", mode 0644, fsync, rename */
+static int replace_line(const char *file, const char *line)
 {
-    const char *v = id && *id ? id : "none";
-    if (id && *id && !panel_id_valid(id)) return -EINVAL;
     const char *slash = strrchr(file, '/');
     char tmp[4096];
     int len = slash ? snprintf(tmp, sizeof(tmp), "%.*s/.%s.%ld.tmp", (int)(slash - file), file, slash + 1, (long)getpid())
@@ -68,11 +69,10 @@ int panel_owner_write(const char *file, const char *id)
     if (len < 0 || (size_t)len >= sizeof(tmp)) return -ENAMETOOLONG;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) return -errno;
-    char line[PANEL_ID_MAX + 2];
-    int ll = snprintf(line, sizeof(line), "%s\n", v);
+    size_t ll = strlen(line);
     int e = 0;
     if (fchmod(fd, 0644) < 0) e = errno;           /* the umask must not narrow it: other services read it */
-    if (!e && write(fd, line, (size_t)ll) != ll) e = errno ? errno : EIO;
+    if (!e && write(fd, line, ll) != (ssize_t)ll) e = errno ? errno : EIO;
     if (!e && fsync(fd) < 0) e = errno;
     if (close(fd) < 0 && !e) e = errno;
     if (!e && rename(tmp, file) < 0) e = errno;
@@ -80,13 +80,85 @@ int panel_owner_write(const char *file, const char *id)
     return 0;
 }
 
+/* "<file><suffix>" */
+static int sidecar(const char *file, const char *suffix, char *path, size_t n)
+{
+    int len = snprintf(path, n, "%s%s", file, suffix);
+    return len < 0 || (size_t)len >= n ? -ENAMETOOLONG : 0;
+}
+
+/* R2 (audit HOLD 20261206T094409Z finding 1): every writer of the record holds flock(LOCK_EX) on "<file>.lock";
+ * the descriptor (>= 0) or -errno.  Closing it releases the lock (also when the process dies). */
+static int owner_lock(const char *file)
+{
+    char path[4096];
+    int r = sidecar(file, ".lock", path, sizeof(path));
+    if (r < 0) return r;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return -errno;
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno == EINTR) continue;
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    return fd;
+}
+
+/* under the lock: the pid sidecar first (so a reader that sees the record naming id finds its pid), then the record;
+ * "none": the record first, then the sidecar goes */
+static int write_locked(const char *file, const char *id)
+{
+    char pidf[4096], line[PANEL_ID_MAX + 32];
+    int r = sidecar(file, ".pid", pidf, sizeof(pidf));
+    if (r < 0) return r;
+    if (id) {
+        snprintf(line, sizeof(line), "%s %ld\n", id, (long)getpid());
+        if ((r = replace_line(pidf, line)) < 0) return r;
+        snprintf(line, sizeof(line), "%s\n", id);
+        return replace_line(file, line);
+    }
+    if ((r = replace_line(file, "none\n")) < 0) return r;
+    if (unlink(pidf) < 0 && errno != ENOENT) return -errno;
+    return 0;
+}
+
+int panel_owner_write(const char *file, const char *id)
+{
+    if (id && *id && !panel_id_valid(id)) return -EINVAL;
+    int lk = owner_lock(file);
+    if (lk < 0) return lk;
+    int r = write_locked(file, id && *id ? id : NULL);
+    close(lk);
+    return r;
+}
+
 int panel_owner_clear_if(const char *file, const char *id)
 {
+    int lk = owner_lock(file);
+    if (lk < 0) return lk;
     char cur[PANEL_ID_MAX];
     int r = panel_owner_read(file, cur, sizeof(cur));
-    if (r < 0 && r != -EINVAL) return r;
-    if (r < 0 || strcmp(cur, id)) return 1;
-    return panel_owner_write(file, NULL);
+    if (r < 0 && r != -EINVAL) { close(lk); return r; }
+    if (r < 0 || strcmp(cur, id)) { close(lk); return 1; }
+    r = write_locked(file, NULL);
+    close(lk);
+    return r;
+}
+
+bool panel_owner_alive(const char *file, const char *id)
+{
+    char pidf[4096], buf[PANEL_ID_MAX + 32], who[PANEL_ID_MAX];
+    long pid = 0;
+    if (!id || sidecar(file, ".pid", pidf, sizeof(pidf)) < 0) return false;
+    int fd = open(pidf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (got <= 0) return false;
+    buf[got] = 0;
+    if (sscanf(buf, "%31s %ld", who, &pid) != 2 || strcmp(who, id) || pid <= 0) return false;
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
 static double mono_ms(void)

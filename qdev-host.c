@@ -710,7 +710,7 @@ static gboolean kms_hotplug_poll(gpointer data)
 /* Teardown is the last call into the plugin; the plugin is never dlclose()d.
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
-static void panel_publish(bool owner);
+static int panel_publish(bool owner);
 static void host_exit(int status)
 {
     bool owned = kms && kms_is_owner(kms);        /* PANEL-HANDOVER-01: master goes with the close, then display-owner */
@@ -782,16 +782,29 @@ static gboolean on_sigusr1(gpointer data)
  * guest display asleep, or no frame yet) the mode lit black. */
 static struct { char id[PANEL_ID_MAX]; bool have_id; } panel;
 
-static void panel_publish(bool owner)
+/* R2 (audit HOLD 20261206T094409Z finding 3): the record's outcome is part of the reply - 0 or -errno */
+static int panel_publish(bool owner)
 {
-    if (!panel.have_id) return;
+    if (!panel.have_id) return 0;
     const char *file = panel_owner_file();
     int r = owner ? panel_owner_write(file, panel.id) : panel_owner_clear_if(file, panel.id);
     if (r < 0) LOG("kms: display-owner %s: %s", file, strerror(-r));
     else if (owner || r == 0) LOG("kms: display-owner %s: %s", file, owner ? panel.id : "none");
+    return r < 0 ? r : 0;
 }
 
-/* drmSetMaster, then (present) the current scanout shown again; a refused mode set releases the panel again */
+/* why a kms_release failed: a refused CRTC off keeps the output (mode set); a refused drop leaves it off */
+static void release_why(char *why, size_t n, int r)
+{
+    uint32_t w, h, hz;
+    if (kms_mode(kms, &w, &h, &hz))
+        snprintf(why, n, "CRTC off refused: %s (the panel and its output stay with this instance)", strerror(-r));
+    else
+        snprintf(why, n, "drmDropMaster: %s (the output is off, the panel still held)", strerror(-r));
+}
+
+/* drmSetMaster, then (present) the current scanout shown again, then the record.  A refused mode set, or a record that
+ * cannot be written, releases the panel again; the reason says whether that release held. */
 static int panel_take(bool present, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
 {
     bool was_owner = kms_is_owner(kms);
@@ -802,30 +815,97 @@ static int panel_take(bool present, char *why, size_t n, uint32_t *w, uint32_t *
         kms_sink_scanout(NULL);                    /* zero-copy: its slot directly; copy: the whole current frame */
         if (!disp.cur.enabled) kms_blank(kms);
         if (!kms_mode(kms, w, h, hz)) {
-            kms_release(kms);
-            snprintf(why, n, "mode set refused on %s (see the kms log); the panel is released", kms_connector_name(kms));
+            int rr = kms_release(kms);
+            char rw[160] = "";
+            if (rr < 0) release_why(rw, sizeof(rw), rr);
+            if (rr < 0) snprintf(why, n, "mode set refused on %s (see the kms log); releasing it again failed: %s",
+                                 kms_connector_name(kms), rw);
+            else snprintf(why, n, "mode set refused on %s (see the kms log); the panel is released",
+                          kms_connector_name(kms));
             return -EIO;
         }
     }
-    panel_publish(true);
+    int pr = panel_publish(true);
+    if (pr < 0) {
+        int rr = kms_release(kms);
+        char rw[160] = "";
+        if (rr < 0) release_why(rw, sizeof(rw), rr);
+        if (rr < 0) snprintf(why, n, "display-owner %s: %s; releasing the panel again failed: %s", panel_owner_file(),
+                             strerror(-pr), rw);
+        else snprintf(why, n, "display-owner %s: %s; the panel is released again", panel_owner_file(), strerror(-pr));
+        return pr;
+    }
     return 0;
 }
 
 static int panel_release(char *why, size_t n)
 {
     int r = kms_release(kms);
-    if (r < 0) { snprintf(why, n, "drmDropMaster: %s (the output is off, the panel still held)", strerror(-r)); return r; }
-    panel_publish(false);
+    if (r < 0) { release_why(why, n, r); return r; }
+    int pr = panel_publish(false);
+    if (pr < 0) {
+        snprintf(why, n, "display-owner %s: %s (the panel is released; the record may still name %s)", panel_owner_file(),
+                 strerror(-pr), panel.id);
+        return pr;
+    }
     return 0;
 }
 
 /* exit() paths other than host_exit (host_log_exit after a start-up failure): the kernel releases master with the file */
 static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(false); }
 
+/* R2 (audit finding 2): the start takes the panel from the main loop, so this instance's control socket is served
+ * before it can hold the panel.  A recorded owner that does not answer yet but is alive (panel_owner_alive: the pid
+ * the record's writer left) is waited for, and a take refused with EBUSY is tried again (release, then take), both
+ * within PANEL_START_RETRY_MS; a record whose process is gone is stale: taken directly. */
+#define PANEL_START_RETRY_MS 3000
+static gboolean panel_start_cb(gpointer data)
+{
+    (void)data;
+    char why[256], cur[PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
+    uint32_t w, h, hz;
+    double deadline = now_s() + PANEL_START_RETRY_MS / 1e3;
+    unsigned backoff_ms = 50;
+    bool said_wait = false, said_busy = false;
+    for (;;) {
+        const char *file = panel_owner_file();
+        if (panel_owner_read(file, cur, sizeof(cur)) == 0 && cur[0] && !(panel.have_id && !strcmp(cur, panel.id))) {
+            int rr = panel_resolve(panel_sockets_template(), cur, sock, sizeof(sock), 1000);
+            if (rr == 0) {
+                rr = panel_request(sock, "panel release", rep, sizeof(rep), 5000);
+                LOG("kms: the panel's owner %s (%s): panel release: %s", cur, sock, rr ? strerror(-rr) : rep);
+            } else if (panel_owner_alive(file, cur) && now_s() < deadline) {
+                if (!said_wait) LOG("kms: the panel's owner %s is alive but does not answer yet: waiting for it (up to %d ms)",
+                                    cur, PANEL_START_RETRY_MS);
+                said_wait = true;
+                g_usleep(backoff_ms * 1000);
+                continue;
+            } else {
+                LOG("kms: the panel's recorded owner %s %s (%s): taking the panel directly", cur,
+                    panel_owner_alive(file, cur) ? "did not answer in time" : "has no live instance",
+                    rr == -ENOENT ? "none answers" : strerror(-rr));
+            }
+        }
+        int r = panel_take(false, why, sizeof(why), &w, &h, &hz);
+        if (r == 0) {
+            if (disp.cur.enabled) kms_sink_scanout(NULL);   /* a frame recorded while standby shows now */
+            return G_SOURCE_REMOVE;
+        }
+        if (r == -EBUSY && now_s() < deadline) {
+            if (!said_busy) LOG("kms: panel take at start: %s; trying again (release, then take; up to %d ms)", why,
+                                PANEL_START_RETRY_MS);
+            said_busy = true;
+            g_usleep(backoff_ms * 1000);
+            if (backoff_ms < 400) backoff_ms *= 2;
+            continue;
+        }
+        LOG("kms: panel take at start: %s; standby (\"panel take\" on the control socket takes it later)", why);
+        return G_SOURCE_REMOVE;
+    }
+}
+
 static void panel_start(void)
 {
-    char why[200], cur[PANEL_ID_MAX];
-    uint32_t w, h, hz;
     int r = panel_id_derive(opt.panel_id, opt.control, opt.vm_name, panel.id, sizeof(panel.id));
     if (r == -EINVAL) { LOG("--panel-id %s: 1-31 characters of [0-9A-Za-z_.-], not \"none\"", opt.panel_id); host_log_exit(2); }
     panel.have_id = r == 0;
@@ -837,23 +917,11 @@ static void panel_start(void)
         LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
         return;
     }
-    if (panel_owner_read(panel_owner_file(), cur, sizeof(cur)) == 0 && cur[0] && !(panel.have_id && !strcmp(cur, panel.id))) {
-        char sock[4096], rep[PANEL_REPLY_MAX];
-        int rr = panel_resolve(panel_sockets_template(), cur, sock, sizeof(sock), 1000);
-        if (rr == 0) {
-            rr = panel_request(sock, "panel release", rep, sizeof(rep), 5000);
-            LOG("kms: the panel's owner %s (%s): panel release: %s", cur, sock, rr ? strerror(-rr) : rep);
-        } else {
-            LOG("kms: the panel's recorded owner %s has no live instance (%s): taking the panel directly", cur,
-                rr == -ENOENT ? "none answers" : strerror(-rr));
-        }
-    }
-    if (panel_take(false, why, sizeof(why), &w, &h, &hz) < 0)
-        LOG("kms: panel take at start: %s; standby (\"panel take\" on the control socket takes it later)", why);
+    g_idle_add_full(G_PRIORITY_DEFAULT, panel_start_cb, NULL, NULL);   /* once the main loop serves the control socket */
 }
 
 static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
-/* the opened (standby) sink joins the display: then the panel is taken, unless --kms-standby */
+/* the opened (standby) sink joins the display: then (from the main loop) the panel is taken, unless --kms-standby */
 static void kms_attach(void)
 {
     kms_set_dump_done(kms, kms_dump_done, NULL);

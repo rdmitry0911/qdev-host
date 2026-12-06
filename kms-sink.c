@@ -535,7 +535,13 @@ kms_t *kms_open_standby(const char *spec, bool verbose)
     k->fd = open(path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { LOG("open %s: %s", path, strerror(errno)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
-    drmDropMaster(k->fd);                          /* EINVAL when the open did not make it master: nothing to drop */
+    /* EINVAL (drm_dropmaster_ioctl): the open did not make this file master - nothing to drop.  Any other refusal
+     * (R2: qualified, not observed) may leave this file master: then it is not standby, and the open fails */
+    int dr = drmDropMaster(k->fd);
+    if (dr < 0 && drm_err(dr) != EINVAL) {
+        LOG("%s: dropping the DRM master the open gave: %s; not opened standby", path, strerror(drm_err(dr)));
+        goto fail;
+    }
     drmModeRes *res = drmModeGetResources(k->fd);
     if (!res) { LOG("%s: no mode resources (not a KMS device?)", path); goto fail; }
     drmModeConnector *conn = NULL;
@@ -886,17 +892,29 @@ int kms_take(kms_t *k)
     return 0;
 }
 
-/* Nothing of ours stays on the CRTC: the cursor plane first (as kms_close), then the CRTC off (the zero-copy branch of
- * scanout_off); the imports go with it (zc_release), a flip in flight is abandoned (its completion is swallowed), the frame
- * buffers are released (scanout_drop's teardown).  The recorded scanout and cursor stay for the next take. */
+/* Nothing of ours stays on the CRTC: the cursor plane first (as scanout_off and kms_close), then the CRTC off (the
+ * zero-copy branch of scanout_off); once off is acknowledged the imports go with it (zc_release), a flip in flight is
+ * abandoned (its completion is swallowed), the frame buffers are released (scanout_drop's teardown).  The recorded
+ * scanout and cursor stay for the next take.
+ * R2 (audit HOLD 20261206T094409Z findings 4-6), the acknowledged-terminal rules already here:
+ *   - cursor_clear: only an acknowledged clear ends the plane's ownership; a refused one keeps bo[bound] owned
+ *     (cursor.on) - never rewritten, not destroyed by a standby close - and is retried once the panel is taken;
+ *   - scanout_off / zc_off_or_park: a refused CRTC off leaves what is scanned on screen, so nothing is torn down: the
+ *     frame buffers, the imports, the slot in flight (the host keeps waiting for its completion) and master stay; the
+ *     release fails (-errno) and the cursor shows again;
+ *   - the zero-copy wait ends with the output (zc_ready), also when DROP_MASTER is then refused: the release fails
+ *     (-errno), master still held with the output off. */
 int kms_release(kms_t *k)
 {
     if (k->standby) return 0;
-    int cr = k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    cursor_clear(k);                               /* logs a refusal; cursor.on stays until a clear is acknowledged */
     int rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-    if (cr < 0) LOG("panel release: clearing the cursor plane: %s (the CRTC goes off with it)", strerror(drm_err(cr)));
-    if (rr < 0) LOG("panel release: CRTC off: %s; the next owner's mode set replaces our frame", strerror(drm_err(rr)));
-    k->cursor.on = false; k->cursor.clear_failed = false; k->cursor.refused = false;
+    if (rr < 0) {
+        int e = drm_err(rr);
+        LOG("panel release: CRTC off refused: %s; %s keeps its output and the panel", strerror(e), k->conn_name);
+        cursor_sync(k);
+        return -e;
+    }
     k->resume_copy = false;
     zc_release(k);
     flip_abandon(k);
@@ -904,14 +922,15 @@ int kms_release(kms_t *k)
     k->mode_set = false;
     k->crtc_epoch++; k->scan_epoch++;
     k->off_failed = false; k->setup_failed = false; k->flip_failed = false;
+    zc_ready(k, false);                            /* a fetch that waited for a flip of ours goes on (deferred) */
     int dr = drmDropMaster(k->fd);
     if (dr < 0) {
         LOG("panel release: drmDropMaster: %s; %s off, master still held", strerror(drm_err(dr)), k->conn_name);
         return -drm_err(dr);
     }
     k->standby = true;
-    zc_ready(k, false);                            /* a fetch that waited for a flip of ours goes on (deferred) */
-    LOG("%s %s: panel released (output off, DRM master dropped)", k->card, k->conn_name);
+    LOG("%s %s: panel released (output off, DRM master dropped)%s", k->card, k->conn_name,
+        k->cursor.on ? "; the cursor plane's clear is not acknowledged: its buffer stays owned" : "");
     return 0;
 }
 
@@ -962,6 +981,7 @@ static int drm_err(int r) { return r < -1 ? -r : errno; }
 static bool cursor_clear(kms_t *k)
 {
     if (!k->cursor.on) return true;
+    if (k->standby) return false;                  /* PANEL-HANDOVER-01: no master; retried once the panel is taken */
     int r = drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
     if (r < 0) {
         if (!k->cursor.clear_failed)
@@ -1305,6 +1325,9 @@ void kms_close(kms_t *k)
     /* the plane first, so the restored console never shows the guest's glyph.  PANEL-HANDOVER-01: a standby sink holds
      * nothing on the CRTC (released, or never taken) and may not touch it: the owner of the panel restores nothing of it */
     int cr = !k->standby && k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;
+    /* R2: a standby sink whose release could not clear the plane (cursor.on kept, cursor_clear's rule) cannot clear it
+     * now either: the still-bound buffer is left to the kernel, as after a refused clear (H-15) */
+    bool keep_bound = k->cursor.on && (cr < 0 || k->standby);
     int rr = 0;
     if (k->standby) rr = 0;
     else if (k->saved && k->saved->mode_valid)
@@ -1316,9 +1339,12 @@ void kms_close(kms_t *k)
     if (cr < 0)   /* terminal: the handle of the still-bound buffer is left to the kernel, released with the fd */
         LOG("cursor: close: clearing the plane: %s: cursor buffer %d stays bound; its handle is released with the device",
             strerror(drm_err(cr)), k->cursor.bound);
+    else if (keep_bound)
+        LOG("cursor: close (standby): the plane's clear was never acknowledged: cursor buffer %d stays bound; its handle "
+            "is released with the device", k->cursor.bound);
     for (int i = 0; i < 2; i++) {
         dumb_t *b = &k->cursor.bo[i];
-        if (cr < 0 && i == k->cursor.bound) {   /* our mapping goes regardless; the GEM handle stays */
+        if (keep_bound && i == k->cursor.bound) {   /* our mapping goes regardless; the GEM handle stays */
             if (b->map) munmap(b->map, b->size);
             memset(b, 0, sizeof(*b));
         } else {
