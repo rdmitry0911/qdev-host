@@ -1006,7 +1006,7 @@ static void pvg_scanout_publish(PvgState *s, int idx)
 {
     PvgScanout *sc = &s->scan;
     qdp_frame_info info = { 0 };
-    bool have;
+    bool have, woke = false;
 
     pthread_mutex_lock(&sc->lock);
     if (idx >= 0) {
@@ -1016,14 +1016,54 @@ static void pvg_scanout_publish(PvgState *s, int idx)
         sc->width = s->fb_width;
         sc->height = s->fb_height;
         sc->stride = s->fb_stride;
+        woke = sc->sleeping;                      /* DISP-SLEEP-HANDLER-01: a new frame installs a surface again */
+        sc->sleeping = false;
     }
     have = sc->front >= 0;
     info.seq = ++sc->seq;
     pthread_mutex_unlock(&sc->lock);
+    if (woke) {
+        pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 shows frames again (buffer %d)\n", idx);
+    }
     /* the initial (setup-time) frame is fetched by the host's get_scanout() */
     if (have && pvg_host_open(s)) {
         s->host_ops->frame_ready(s->host_ops->host, &info);
     }
+}
+
+/* DISP-SLEEP-HANDLER-01, device loop (QMetal's client queue is pvg_schedule_display_completion): the PGDisplay
+ * sleepHandler.  QMetal calls it for CmdDisplaySleepState state 1 (-[_PGDisplayNub _sleepState:] block 0x22c75e684,
+ * arm64e 25G83).  The reference client, VZ (VirtualMachine 25C56: setSleepHandler: @0x1000fd6b6, block 0x1000fde90),
+ * forwards an empty surface, so the display shows nothing until the next frame, which the wake's signalCurrentFrame
+ * (new_frame_signal) or any later guest frame brings.  Here: the scanout reads as disabled (pvg_get_scanout) until
+ * pvg_scanout_publish installs a new frame, and the unchanged front is announced so the host fetches now.  qdev-host
+ * takes enabled -> disabled as a mode change: "scanout off", Display1 Disable, KMS disabled.  The fetched buffers'
+ * custody (held / prev_held, QDP_F_SCANOUT_RETAIN2) is kept: a disabled fetch releases nothing. */
+static void pvg_display_sleep(void *ctx, uint32_t display_id) __attribute__((unused));
+static void pvg_display_sleep(void *ctx, uint32_t display_id)
+{
+    PvgState *s = ctx;
+    PvgScanout *sc;
+    bool already;
+    int front;
+
+    if (!s) {
+        return;
+    }
+    if (display_id != 0) {   /* config.display_port_count = 1: one scanout, display 0 */
+        pvg_log(s, "[uniq-vgpu-ml] [WARN] display_sleep: display %u has no scanout here (display 0 only)\n",
+                display_id);
+        return;
+    }
+    sc = &s->scan;
+    pthread_mutex_lock(&sc->lock);
+    already = sc->sleeping;
+    sc->sleeping = true;
+    front = sc->front;
+    pthread_mutex_unlock(&sc->lock);
+    pvg_log(s, "[uniq-vgpu-ml] display_sleep: display 0 asleep (front %d%s): scanout disabled until the next frame\n",
+            front, already ? ", already asleep" : "");
+    pvg_scanout_publish(s, -1);
 }
 
 /* KMS-ZC-FLIP-01, device loop: publish what is owed (pvg.h PvgScanout.owed*) if a buffer is free now; otherwise
@@ -3271,6 +3311,10 @@ static int pvg_create_session(PvgState *s)
         .new_frame_signal = pvg_new_frame_signal,
         .frame_completed = NULL,
         .render_frame_complete = pvg_render_frame_complete,
+#ifdef QMU_EXTENDED_CALLBACKS_HAS_DISPLAY_SLEEP
+        /* DISP-SLEEP-HANDLER-01 (qmu_extended ABI 6): the PGDisplay sleepHandler */
+        .display_sleep = pvg_display_sleep,
+#endif
     };
     qmu_extended_config config = {
         .abi_magic = QMU_EXTENDED_CONFIG_ABI_MAGIC,
@@ -3806,7 +3850,8 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&sc->lock);
     out->fd = sc->fd;
-    if (sc->front >= 0 && sc->width && sc->height) {
+    /* DISP-SLEEP-HANDLER-01: an asleep display has no surface (pvg_display_sleep); custody stays as fetched. */
+    if (sc->front >= 0 && sc->width && sc->height && !sc->sleeping) {
         if (sc->front != sc->held || sc->held_gen != sc->gen) {   /* KMS-ZC-FLIP-01: the previous fetch may still be on screen */
             sc->prev_held = sc->held;
             sc->prev_held_gen = sc->held_gen;
