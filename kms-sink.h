@@ -9,8 +9,28 @@
 
 typedef struct kms kms_t;
 
-/* spec: "/dev/dri/card0" (first connected connector) or "/dev/dri/card0:eDP-1" */
+/* spec: "/dev/dri/card0" (first connected connector) or "/dev/dri/card0:eDP-1".  kms_open takes the panel (DRM master)
+ * and fails without it; kms_open_standby opens the same connector without it (PANEL-HANDOVER-01), dropping the master
+ * role an open of a card nobody holds gives. */
 kms_t *kms_open(const char *spec, bool verbose);
+kms_t *kms_open_standby(const char *spec, bool verbose);
+/* PANEL-HANDOVER-01: several instances may open one connector; the one holding DRM master shows its scanout.
+ *   kms_take: drmSetMaster (0, or -errno: -EBUSY while another process holds it), DPMS on.  The CRTC as found at the
+ *     first take is what kms_close restores.  Nothing is presented yet: the caller hands the current scanout to
+ *     kms_scanout (or kms_blank when it has none), then checks kms_mode.
+ *   kms_release: the flips stop (one in flight is abandoned), the cursor plane and the CRTC go off, the imports and
+ *     frame buffers are released, a fetch waiting for a flip may go on (fetch_ready, deferred), drmDropMaster.
+ *     0, or -errno of drmDropMaster (the sink then still holds master; the output is off either way).
+ *   While standby (opened standby, or released) kms_scanout / kms_update / kms_cursor only record the scanout and the
+ *     cursor (no DRM mode, flip or cursor call; kms_scanout returns false), so a later take presents the current one.
+ *   kms_blank: an owner with nothing on the CRTC lights its mode (the connector's preferred one) black: the take of an
+ *     instance whose guest shows no surface (scanout disabled, e.g. its display asleep).  True when a mode is set.
+ *   kms_mode: the acknowledged mode (false when none is set). */
+int  kms_take(kms_t *k);
+int  kms_release(kms_t *k);
+bool kms_is_owner(kms_t *k);
+bool kms_blank(kms_t *k);
+bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz);
 void   kms_close(kms_t *k);
 const uint8_t *kms_edid(kms_t *k, uint32_t *len);
 const char *kms_connector_name(kms_t *k);

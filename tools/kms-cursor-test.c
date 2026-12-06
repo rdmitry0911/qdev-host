@@ -148,6 +148,7 @@ int t_ioctl(int fd, unsigned long req, ...);
 #define drmModeGetConnector t_drmModeGetConnector
 #define drmGetCap t_drmGetCap
 #define drmDropMaster t_drmDropMaster
+#define drmSetMaster t_drmSetMaster
 #define drmPrimeFDToHandle t_drmPrimeFDToHandle
 #define drmModeAddFB2 t_drmModeAddFB2
 #define drmIoctl t_drmIoctl
@@ -210,8 +211,17 @@ static uint32_t bo_sum(uint32_t bo)            /* FNV-1a over a dumb buffer, as 
     return h;
 }
 
+/* PANEL-HANDOVER-01: a including test's model of DRM master (kms-panel-test.c).  KCT_MASTER_HOOK(fd, op) returns 0
+ * when fd may issue the master-only ioctl op ("setcrtc", "flip", "cursor", "move"; drm_ioctl.c DRM_MASTER), else the
+ * errno the call fails with (EACCES for a file that does not hold master); by default every caller holds master. */
+#ifdef KCT_MASTER_HOOK
+#define KCT_MASTER_ONLY(fd, op) do { int e_ = KCT_MASTER_HOOK(fd, op); if (e_) { errno = e_; return -e_; } } while (0)
+#else
+#define KCT_MASTER_ONLY(fd, op) do { } while (0)
+#endif
 int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h, int32_t hx, int32_t hy)
 {
+    KCT_MASTER_ONLY(fd, "cursor");
     T.n_setcursor2++;
     if (T.no_plane) { errno = ENXIO; return -ENXIO; }
     if (T.setcursor2_errno) { errno = T.setcursor2_errno; return -T.setcursor2_errno; }   /* binding unchanged */
@@ -222,6 +232,7 @@ int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t
 }
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
+    KCT_MASTER_ONLY(fd, "cursor");
     if (T.no_plane) { if (!bo) T.n_off++; errno = ENXIO; return -ENXIO; }   /* checked before the handle */
     if (!bo) {
         T.n_off++;
@@ -232,6 +243,7 @@ int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t 
 }
 int t_drmModeMoveCursor(int fd, uint32_t crtc, int x, int y)
 {
+    KCT_MASTER_ONLY(fd, "move");
     T.n_move++;
     if (T.move_errno) { errno = T.move_errno; return -T.move_errno; }
     T.mx = x; T.my = y;
@@ -267,6 +279,7 @@ int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, u
 int t_drmModeRmFB(int fd, uint32_t id) { if (id && id == T.scan_fb) T.scan_fb = 0; return 0; }   /* the CRTC goes dark */
 int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, uint32_t *conn, int n, drmModeModeInfoPtr m)
 {
+    KCT_MASTER_ONLY(fd, fb ? "setcrtc" : "crtc-off");
     if (fb && fb != 777 && T.k) {  /* R3: the candidate stays local until this call acknowledges it */
         T.entry_w = T.k->mode.hdisplay; T.entry_h = T.k->mode.vdisplay; T.entry_ox = T.k->ox; T.entry_oy = T.k->oy;
         if (T.entry_w != T.ack_w || T.entry_h != T.ack_h) T.early_commit++;
@@ -284,6 +297,7 @@ int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
 }
 int t_drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *ud)
 {
+    KCT_MASTER_ONLY(fd, "flip");
     T.n_flip++;
     if (T.flip_errno) { errno = T.flip_errno; return -T.flip_errno; }
 #ifdef KCT_FLIP_HOOK
@@ -360,6 +374,9 @@ void *t_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     if (T.frame_mmap_fail > 0 && hd < NSLOT && !(T.bw[hd] == T.capw && T.bh[hd] == T.caph)) {
         if (T.frame_mmap_skip > 0) T.frame_mmap_skip--; else { T.frame_mmap_fail--; errno = ENOMEM; return MAP_FAILED; }
     }
+#ifdef KCT_DEVICE_MEMORY
+    fd = T.fd;   /* a including test's sink file is not the memfd (panel-handover-test: it must never poll readable) */
+#endif
     return mmap(addr, len, prot, flags, fd, off);
 }
 void *t_realloc(void *p, size_t n)
@@ -367,7 +384,22 @@ void *t_realloc(void *p, size_t n)
     if (T.realloc_fail > 0) { T.realloc_fail--; return NULL; }
     return realloc(p, n);
 }
-int t_drmDropMaster(int fd) { return 0; }
+/* drm_auth.c: SET_MASTER is EBUSY while another file holds master; DROP_MASTER is EINVAL for a file that does not hold it
+ * (a including test's KCT_SET_MASTER_HOOK / KCT_DROP_MASTER_HOOK model that; by default both succeed) */
+int t_drmSetMaster(int fd)
+{
+#ifdef KCT_SET_MASTER_HOOK
+    { int e = KCT_SET_MASTER_HOOK(fd); if (e) { errno = e; return -e; } }
+#endif
+    return 0;
+}
+int t_drmDropMaster(int fd)
+{
+#ifdef KCT_DROP_MASTER_HOOK
+    { int e = KCT_DROP_MASTER_HOOK(fd); if (e) { errno = e; return -e; } }
+#endif
+    return 0;
+}
 int t_open(const char *path, int flags, ...)
 {
     if (!strcmp(path, "/dev/udmabuf")) {

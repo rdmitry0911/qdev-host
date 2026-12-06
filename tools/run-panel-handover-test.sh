@@ -1,0 +1,23 @@
+#!/bin/bash
+# PANEL-HANDOVER-01 across processes: the production qdev-host.c (kms start-up, control "panel" verbs, display-owner,
+# clean exit) and panel-owner.c in forked instances, kms-sink.c with the DRM doubles and the shared DRM-master model of
+# tools/kms-panel-test.c (-DKPT_LIB), moved by the qdev-panelctl binary (built first).
+set -euo pipefail
+vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}
+output_dir=${OUTPUT_DIR:-/tmp/panel-handover-receipt}
+mkdir -p "$output_dir"
+cflags="-std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread -I. ${EXTRA_CFLAGS:-}"
+cc $cflags -o "$output_dir/qdev-panelctl" tools/qdev-panelctl.c panel-owner.c
+cc $cflags -I"$vfu_prefix/include/vfio-user" $(pkg-config --cflags gio-unix-2.0 glib-2.0 libdrm) \
+  -c tools/panel-handover-test.c -o "$output_dir/host.o"
+cc $cflags -DKPT_LIB $(pkg-config --cflags glib-2.0 libdrm) -c tools/kms-panel-test.c -o "$output_dir/kpt.o"
+cc $cflags $(pkg-config --cflags gio-unix-2.0 glib-2.0) -c dbus/dbus-display1.c -o "$output_dir/dbus.o"
+cc $cflags $(pkg-config --cflags glib-2.0) -c qdp-host-async.c -o "$output_dir/async.o"
+cc $cflags -c qdp-log-format.c -o "$output_dir/fmt.o"
+cc $cflags -c screen-dump.c -o "$output_dir/dump.o"
+cc $cflags -c panel-owner.c -o "$output_dir/owner.o"
+cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -o "$output_dir/panel-handover-test" \
+  "$output_dir/host.o" "$output_dir/kpt.o" "$output_dir/dbus.o" "$output_dir/async.o" "$output_dir/fmt.o" \
+  "$output_dir/dump.o" "$output_dir/owner.o" $(pkg-config --libs gio-unix-2.0 glib-2.0 libdrm) -lm -ldl \
+  -L"$vfu_prefix/lib" -lvfio-user -Wl,-rpath,"$vfu_prefix/lib"
+/usr/bin/time -p timeout --signal=TERM --kill-after=3s 60s "$output_dir/panel-handover-test" "$output_dir/qdev-panelctl"
