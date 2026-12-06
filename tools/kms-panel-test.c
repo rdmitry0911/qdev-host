@@ -34,11 +34,13 @@
  *   refused clear keeps the bound buffer owned; kms-cursor-test.c N-05/N-06, H-15):
  *   KP-10 CRTC off refused (copy path; zero-copy with a flip in flight): the release fails, master, the scanned buffers
  *         and the slot in flight are kept, the host waits for that flip as before; released once off is acknowledged
- *   KP-11 cursor clear refused with the CRTC off acknowledged: released, but the bound cursor buffer stays owned - new
- *         glyphs while standby never rewrite it, the take shows the latest glyph in the other buffer, a close while
- *         standby does not destroy it
+ *   KP-11 (R3: the clear before success; audit R2 finding 3) cursor clear refused: the release fails before the CRTC
+ *         off - master, the frame and the bound cursor buffer stay; released once a clear is acknowledged; a close
+ *         while the clear is still refused does not destroy the bound buffer (H-15)
  *   KP-12 DROP_MASTER refused after the CRTC went off with a flip in flight: the release fails (master kept) and the
  *         host may fetch again (the zero-copy wait ended with the output)
+ *   KP-13 (R3) two sinks, the next holder with no cursor of its own: a refused clear keeps the panel with the holder
+ *         (the other's take EBUSY); once acknowledged, the other takes a plane that binds no buffer of the first
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -60,6 +62,8 @@ struct kp_model {
     struct { char op; int id; } ev[128];  /* 'S' set, 's' set refused, 'D' drop, in order; 'x' (before an 'S'): the
                                            * set came while the process's control socket did not exist yet */
     int refuse_drop, refuse_drop_errno;   /* R2: identity whose DROP_MASTER is refused (it keeps master), and the errno */
+    int refuse_crtc_off;        /* R3: identity whose SETCRTC with no fb (the CRTC off) is refused (EIO) */
+    int refuse_cursor_clear;    /* R3: identity whose cursor plane clear (SetCursor with no buffer) is refused (ENOMEM) */
 };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
@@ -70,12 +74,15 @@ static void kp_reset(void)
 {
     memset(M, 0, sizeof(*M));
     M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = M->refuse_drop = -1;
+    M->refuse_crtc_off = M->refuse_cursor_clear = -1;
 }
 static int kp_master_hook(int fd, const char *op)
 {
     int id = kp_ident(fd);
     if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); return EACCES; }
     if (!strcmp(op, "setcrtc") && M->refuse_setcrtc == id) return EIO;
+    if (!strcmp(op, "crtc-off") && M->refuse_crtc_off == id) return EIO;
+    if (!strcmp(op, "cursor-clear") && M->refuse_cursor_clear == id) return ENOMEM;
     M->last = id;
     return 0;
 }
@@ -368,42 +375,63 @@ static void test_release_refusals(void)
     done(a);
     close(pfd);
 
-    /* KP-11 cursor clear refused, CRTC off acknowledged; then the standby glyphs and the take */
-    uint32_t G2[64], G3[64];
-    for (int i = 0; i < 64; i++) { G[i] = 0xff00ff00u; G2[i] = 0xffff0000u; G3[i] = 0xff0000ffu; }
+    /* KP-11 (R3, audit R2 finding 3: the clear before success) a refused cursor clear fails the release before anything
+     * else: master, the output, the frame and the cursor stay; released once a clear is acknowledged */
+    for (int i = 0; i < 64; i++) G[i] = 0xff00ff00u;
     a = mk_owner();
     present(a);
     kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
-    uint32_t h1 = T.bound, sum1 = T.bound_sum;
+    uint32_t h1 = T.bound, sum1 = T.bound_sum, fbc = T.scan_fb;
     T.clear_errno = ENOMEM;
     r = kms_release(a);
-    CHECK(is_cursor_bo(h1) && r == 0 && !kms_is_owner(a) && M->holder == -1 && T.scan_fb == 0 && T.bound == h1 &&
-          T.destroyed[h1] == 0, "KP-11 cursor clear refused (ENOMEM), CRTC off acknowledged: released (%d); the plane "
-          "still binds buffer %u, not destroyed", r, T.bound);
-    kms_cursor(a, G2, 8, 8, 1, 1, true, true, 7, 7);
-    kms_cursor(a, G3, 8, 8, 1, 1, true, true, 8, 8);
-    CHECK(bo_sum(h1) == sum1 && M->denied == 0, "KP-11 standby: two new glyphs never rewrite the still-bound buffer %u "
-          "(%s), no master-only ioctl (denied %d)", h1, bo_sum(h1) == sum1 ? "intact" : "REWRITTEN", M->denied);
+    CHECK(is_cursor_bo(h1) && r < 0 && kms_is_owner(a) && M->holder == a->fd && T.scan_fb == fbc && scans(a) &&
+          T.bound == h1 && bo_sum(h1) == sum1 && T.destroyed[h1] == 0, "KP-11 cursor clear refused (ENOMEM): the release "
+          "fails (%d) before the CRTC off; A keeps master, its frame (fb %u) and its cursor (buffer %u)", r, T.scan_fb,
+          T.bound);
     T.clear_errno = 0;
-    r = kms_take(a);
-    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
-    settle(a);
-    CHECK(r == 0 && scans(a) && is_cursor_bo(T.bound) && T.bound != h1 && bo_px(T.bound, 0, 0) == 0xff0000ffu &&
-          M->denied == 0, "KP-11 take: the latest glyph is on the plane, in the other buffer (%u)", T.bound);
+    r = kms_release(a);
+    CHECK(r == 0 && !kms_is_owner(a) && M->holder == -1 && T.scan_fb == 0 && T.bound == 0, "KP-11 released once the "
+          "clear is acknowledged (%d): the plane binds nothing (%u)", r, T.bound);
     done(a);
 
-    /* KP-11 close while standby, the clear never acknowledged */
+    /* KP-11 close after a refused release, the clear still refused */
     a = mk_owner();
     present(a);
     kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
     h1 = T.bound;
     T.clear_errno = ENOMEM;
-    kms_release(a);
+    r = kms_release(a);
     int den = M->denied;
     done(a);
-    CHECK(is_cursor_bo(h1) && T.destroyed[h1] == 0 && M->denied == den, "KP-11 close while standby, the clear "
-          "unacknowledged: the still-bound buffer %u is not destroyed (its handle goes with the file, as H-15), no "
-          "master-only ioctl", h1);
+    CHECK(is_cursor_bo(h1) && r < 0 && T.destroyed[h1] == 0 && M->denied == den, "KP-11 close of the owner whose release "
+          "failed (%d), the clear still refused: the still-bound buffer %u is not destroyed (its handle goes with the "
+          "file, as H-15)", r, h1);
+    T.clear_errno = 0;
+
+    /* KP-13 (R3, audit R2 finding 3) two sinks: the next holder has no cursor of its own (absent).  A refused clear keeps
+     * the panel with A (B's take is refused); once the clear is acknowledged B takes a plane that binds nothing */
+    a = mk_owner();
+    present(a);
+    kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
+    h1 = T.bound;
+    kms_t *b = mk_peer(a);
+    kms_scanout(b, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);   /* B's guest frame, no cursor */
+    T.clear_errno = ENOMEM;
+    r = kms_release(a);
+    int rb = kms_take(b);
+    CHECK(r < 0 && kms_is_owner(a) && M->holder == a->fd && scans(a) && T.bound == h1 && rb == -EBUSY && !kms_is_owner(b),
+          "KP-13 refused clear: A's release fails (%d) and A keeps the panel with its cursor (%u); B's take is refused (%d)",
+          r, T.bound, rb);
+    T.clear_errno = 0;
+    r = kms_release(a);
+    rb = kms_take(b);
+    kms_scanout(b, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(b);
+    CHECK(r == 0 && rb == 0 && kms_is_owner(b) && scans(b) && T.bound == 0 && M->denied == 0, "KP-13 clear acknowledged: "
+          "A released (%d), B took (%d) and shows its frame; the plane binds no buffer of A's (%u)", r, rb, T.bound);
+    T.k = b;
+    kms_close(a);
+    done(b);
 
     /* KP-12 DROP_MASTER refused after the output went off, a page flip in flight */
     zc_fixture(&a, &pfd);
