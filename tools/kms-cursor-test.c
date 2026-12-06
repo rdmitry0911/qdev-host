@@ -232,7 +232,7 @@ int t_drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t
 }
 int t_drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h)
 {
-    KCT_MASTER_ONLY(fd, "cursor");
+    KCT_MASTER_ONLY(fd, bo ? "cursor" : "cursor-clear");   /* a CURSOR ioctl either way; the hook may tell them apart */
     if (T.no_plane) { if (!bo) T.n_off++; errno = ENXIO; return -ENXIO; }   /* checked before the handle */
     if (!bo) {
         T.n_off++;

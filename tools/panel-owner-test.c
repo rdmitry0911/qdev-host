@@ -23,6 +23,9 @@
  *   PO-11 (R2) a publication by the new holder inside the old holder's clear_if (between its read and its replacement)
  *         survives: the record ends with the new holder (audit HOLD 20261206T094409Z finding 1: the compare-and-clear is
  *         one step against every other writer, not only each file image atomic)
+ *   PO-12 (R3, audit HOLD 20261206T102321Z: the start's wait has one bound) a writer that finds the lock held elsewhere
+ *         gives up after its bound (about 1 s, -ETIMEDOUT), the record untouched; it writes once the lock is free
+ *   PO-13 (R3) resolve's timeout bounds the whole resolution: two silent sockets of one VM share it
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -299,6 +303,51 @@ int main(void)
     check(race_ran && race_r == 0 && rr == 0 && !strcmp(id, "103") && tmps == 0, "PO-11 clear_if(102) racing 103's "
           "publication: the record ends '%s' (103 expected; publication %s the clear's replacement, its result %d), "
           "clear_if %d, %d temporary files", id, race_before ? "finished before" : "waited for", race_r, r, tmps);
+
+    /* PO-12 (R3, audit R2 qualification: the bound of the start's wait): a writer that finds the sidecar lock held by
+     * another process gives up after its bound (about 1 s) with -ETIMEDOUT and leaves the record alone */
+    char lockf[320];
+    snprintf(lockf, sizeof(lockf), "%s.lock", f);
+    panel_owner_write(f, "105");
+    int pp[2];
+    if (pipe(pp) < 0) { perror("pipe"); return 2; }
+    fflush(NULL);
+    pid_t holder = fork();
+    if (holder == 0) {                             /* another process holds the lock for 2.5 s */
+        int lf = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (lf < 0 || flock(lf, LOCK_EX) < 0) _exit(1);
+        (void)!write(pp[1], "L", 1);
+        usleep(2500 * 1000);
+        _exit(0);
+    }
+    char ch = 0;
+    (void)!read(pp[0], &ch, 1);
+    close(pp[0]); close(pp[1]);
+    t0 = now_ms();
+    r = panel_owner_write(f, "106");
+    dt = now_ms() - t0;
+    rr = panel_owner_read(f, id, sizeof(id));
+    check(ch == 'L' && r == -ETIMEDOUT && dt >= 900 && dt < 2000 && rr == 0 && !strcmp(id, "105"), "PO-12 the lock held "
+          "elsewhere for 2.5 s: the write gives up after %.0f ms (%d, -ETIMEDOUT expected), the record still '%s'", dt, r,
+          id);
+    waitpid(holder, NULL, 0);
+    r = panel_owner_write(f, "106");
+    rr = panel_owner_read(f, id, sizeof(id));
+    check(r == 0 && rr == 0 && !strcmp(id, "106"), "PO-12 once the lock is free the write succeeds (%d, '%s')", r, id);
+
+    /* PO-13 (R3, same qualification): resolve's timeout bounds the whole resolution - two silent sockets of one VM share
+     * it, each probe gets what is left */
+    char s9[300], s10[300];
+    snprintf(s9, sizeof(s9), "%s/320-gpu0r/control.sock", dir);
+    snprintf(s10, sizeof(s10), "%s/320-gpu1/control.sock", dir);
+    peer(s9, NULL);
+    peer(s10, NULL);
+    snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+    t0 = now_ms();
+    r = panel_resolve(tmpl, "320", path, sizeof(path), 500);
+    dt = now_ms() - t0;
+    check(r < 0 && dt >= 450 && dt < 800, "PO-13 two silent sockets: resolve gives up after %.0f ms (%d; bound 500 ms for "
+          "the whole resolution)", dt, r);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

@@ -15,7 +15,9 @@
  *   "panel release" -> "ok released"; "panel take" -> "ok taken WxH@Hz" or "err <reason>"; "panel status" -> "owner" |
  *   "standby"; qdev-panelctl switch <vmid>: release by the recorded owner, then take by the target, bounded, the
  *   previous owner takes the panel back when the take fails; a start with --kms takes the panel (asking the recorded
- *   owner to release first: the last one started wins), --kms-standby starts without it; an owner with no live
+ *   owner to release first: the last to take wins - the owner's rule, v-aux request item 3, "the one that took it last
+ *   owns it"; R3: a start takes once its main loop runs, so overlapping starts are ordered by readiness, not launch),
+ *   --kms-standby starts without it; an owner with no live
  *   instance (stale record, dead process) is skipped.  L80 composition: a take presents while the guest shows no
  *   surface.  Linux drm_auth.c: SET_MASTER EBUSY while another file holds master.
  *
@@ -37,10 +39,18 @@
  *   R2 (audit HOLD 20261206T094409Z):
  *   PH-15 overlapping start: a --kms start while the recorded owner holds the panel but does not answer yet (its main
  *         loop busy 1.5 s) waits for it (alive: not stale; no take is tried against it) and then takes the panel: the
- *         last started wins
+ *         last to take wins
  *   PH-19 a --kms start refused with EBUSY by a holder with no record (yet) tries again within its bound and takes it
  *   PH-20 over the whole run: no instance is granted master before its control socket exists (the start's take runs
  *         from the main loop, so the holder can always be asked to release)
+ *   R3 (audit HOLD 20261206T102321Z):
+ *   PH-21 readiness order (the slow-earlier-start control): an earlier start that is slow before its main loop takes
+ *         the panel after a later start that was ready first - the last to take wins; a start with no surface lights
+ *         the mode black, as "panel take" does
+ *   PH-22 a start whose mode set is refused (an enabled initial scanout): released again and the panel handed back to
+ *         the owner that released it (the take path of "panel take" and of a failed switch)
+ *   PH-23 "panel take" with the mode set refused, then the CRTC off refused: the reply names crtc-off
+ *   PH-24 "panel release" with the cursor clear refused: "err cursor-clear", master, output and record kept
  *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
  *   PH-17 "panel release" whose display-owner clear fails: "err ..."; the record recoverable by the next switch
  *   PH-18 "panel take" whose mode set is refused and whose release is then refused at DROP_MASTER: "err ... still held"
@@ -56,6 +66,7 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int holder, denied, last, scan, refuse_set, refuse_set_errno, refuse_setcrtc, nev;
     struct { char op; int id; } ev[128];
     int refuse_drop, refuse_drop_errno;
+    int refuse_crtc_off, refuse_cursor_clear;
 };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
@@ -77,6 +88,9 @@ static struct kp_model *M;
 /* ------------------------------------------------------------------ an instance (child process) */
 static int stall_ms;                               /* PH-15: the instance's main loop is busy this long once it runs */
 static gboolean stall_once(gpointer data) { (void)data; usleep((useconds_t)stall_ms * 1000); return G_SOURCE_REMOVE; }
+static int init_ms;                                /* PH-21/22: a slow start (as plugin setup) before the main loop */
+static bool with_cursor;                           /* PH-24: the guest shows a cursor */
+static uint32_t glyph[8 * 8];
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -102,6 +116,11 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
                             .pixman_format = 0x20020888u };
         disp_set_mode(&now);
     }
+    if (with_cursor && kms) {                      /* recorded while standby; the take shows it */
+        for (int i = 0; i < 64; i++) glyph[i] = 0xff00ff00u;
+        kms_cursor(kms, glyph, 8, 8, 1, 1, true, true, 4, 4);
+    }
+    if (init_ms) usleep((useconds_t)init_ms * 1000);   /* main: plugin setup and the rest run before setup_control */
     setup_control();
     g_unix_signal_add(SIGTERM, on_term, NULL);
     /* PH-15: after everything the start queued on the main loop (the panel's start included), the loop is busy: the
@@ -309,7 +328,7 @@ int main(int argc, char **argv)
 
     /* PH-15 (R2, audit finding 2): an overlapping start.  106 starts with --kms, takes the panel and publishes, but its
      * main loop is then busy for 1.5 s (it answers nothing); 107 starts with --kms in that window.  107 must not take
-     * 106 for a stale record: 106 is alive.  The last started (107) ends with the panel. */
+     * 106 for a stale record: 106 is alive.  107 takes last and ends with the panel. */
     stall_ms = 1500;
     pid_t p106 = spawn("106", "gpu0r", 1, true);
     stall_ms = 0;
@@ -376,6 +395,87 @@ int main(int argc, char **argv)
           "with EBUSY (event %d) tries again and takes the panel (event %d); display-owner '%s'", refused108, s108,
           owner());
 
+    /* PH-21 (R3, audit R2 finding 1; the owner's rule, v-aux request item 3: "the one that took it last owns it"):
+     * overlapping starts are ordered by readiness, not by launch.  109 starts first but is slow before its main loop
+     * (1.2 s, as plugin setup); 110 starts 0.1 s later and is ready first: it takes the panel, then 109 becomes ready,
+     * asks 110 to release and takes it - the last to take wins.  109's guest shows no surface: its start lights the
+     * mode black, as "panel take" does. */
+    request("108", "gpu0r", "panel release", r, sizeof(r));
+    ev0 = M->nev;
+    init_ms = 1200;
+    pid_t p109 = spawn("109", "gpu0r", 1, false);
+    init_ms = 0;
+    usleep(100 * 1000);
+    pid_t p110 = spawn("110", "gpu0r", 1, true);
+    bool rec110 = false, rec109 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && !rec109; usleep(5000)) {
+        const char *o = owner();
+        if (!strcmp(o, "110\n")) rec110 = true;
+        if (!strcmp(o, "109\n")) rec109 = true;
+    }
+    wait_answer("109", "gpu0r");
+    int s110 = ev_find(ev0, 'S', p110), d110 = ev_find(ev0, 'D', p110), s109 = ev_find(ev0, 'S', p109);
+    check(rec110 && rec109 && M->holder == p109 && s110 >= 0 && d110 > s110 && s109 > d110 &&
+          !strcmp(status("110"), "standby"), "PH-21 readiness order: 110 (started 0.1 s after 109, ready first) took "
+          "(event %d) and released (event %d) before 109 took (event %d): the last to take wins; display-owner '%s'",
+          s110, d110, s109, owner());
+    check(rec109 && M->holder == p109 && M->scan == p109, "PH-21 109's start with no surface lit the mode (black), as "
+          "\"panel take\" does (the CRTC scans %d's frame buffer)", M->scan);
+
+    /* PH-22 (R3, audit R2 finding 2): a --kms start whose mode set is refused while its guest shows a frame goes the way
+     * of "panel take" and of a failed switch: released again, and the panel handed back to the owner that released it
+     * (109), which presents again and records itself */
+    ev0 = M->nev;
+    init_ms = 600;
+    pid_t p111 = spawn("111", "gpu0r", 1, true);
+    init_ms = 0;
+    M->refuse_setcrtc = p111;
+    bool back109 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 8000 && !back109; usleep(20000)) {
+        int dd = ev_find(ev0, 'D', p111);
+        back109 = dd >= 0 && ev_find(ev0, 'S', p109) > dd;
+    }
+    wait_answer("111", "gpu0r");
+    int d109 = ev_find(ev0, 'D', p109), s111 = ev_find(ev0, 'S', p111), d111 = ev_find(ev0, 'D', p111);
+    s109 = ev_find(ev0, 'S', p109);
+    check(back109 && d109 >= 0 && s111 > d109 && d111 > s111 && s109 > d111 && M->holder == p109 && M->scan == p109 &&
+          !strcmp(owner(), "109\n") && !strcmp(status("111"), "standby"), "PH-22 start with the mode set refused: 109 "
+          "released (event %d), 111 took (event %d), released again (event %d), 109 took back (event %d) and shows its "
+          "frame; display-owner '%s', 111 %s", d109, s111, d111, s109, owner(), status("111"));
+    M->refuse_setcrtc = -1;
+
+    /* PH-23 (R3, audit R2 finding 4): "panel take" whose mode set is refused and whose release again is refused at the
+     * CRTC off: the reply names the operation that failed (crtc-off), not a master drop that was never tried */
+    request("109", "gpu0r", "panel release", r, sizeof(r));
+    M->refuse_setcrtc = p111; M->refuse_crtc_off = p111;
+    request("111", "gpu0r", "panel take", r, sizeof(r));
+    check(!strncmp(r, "err ", 4) && strstr(r, "crtc-off") && !strstr(r, "drop-master") && !strstr(r, "drmDropMaster") &&
+          M->holder == p111 && !strcmp(status("111"), "owner"), "PH-23 mode set refused, then the CRTC off refused: '%s'; "
+          "111 %s (master %d)", r, status("111"), M->holder);
+    M->refuse_setcrtc = -1; M->refuse_crtc_off = -1;
+    request("111", "gpu0r", "panel release", r2, sizeof(r2));
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-23 then: 111 "
+          "releases '%s', switch 109 exit %d '%s'", r2, rc, out);
+
+    /* PH-24 (R3, audit R2 finding 3): "panel release" whose cursor plane clear is refused fails ("err cursor-clear"):
+     * the instance keeps master, its output and its record; released once a clear is acknowledged */
+    with_cursor = true;
+    pid_t p112 = spawn("112", "gpu0r", 1, true);
+    with_cursor = false;
+    bool rec112 = false;
+    for (double t1 = now_ms(); now_ms() - t1 < 6000 && !(rec112 = !strcmp(owner(), "112\n")); usleep(20000)) {}
+    wait_answer("112", "gpu0r");
+    M->refuse_cursor_clear = p112;
+    request("112", "gpu0r", "panel release", r, sizeof(r));
+    check(rec112 && !strncmp(r, "err cursor-clear", 16) && M->holder == p112 && M->scan == p112 &&
+          !strcmp(status("112"), "owner") && !strcmp(owner(), "112\n"), "PH-24 release with the cursor clear refused: "
+          "'%s'; 112 %s (master %d, scanned %d), display-owner '%s'", r, status("112"), M->holder, M->scan, owner());
+    M->refuse_cursor_clear = -1;
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n") && !strcmp(status("112"), "standby"), "PH-24 then: "
+          "switch 109 exit %d '%s'", rc, out);
+
     check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
     /* PH-20 (R2, coordinator direction for finding 2): an instance holds the panel only once its control socket is
      * there to be asked for it (the start's take runs from the main loop, after setup_control) */
@@ -384,6 +484,10 @@ int main(int argc, char **argv)
     check(M->nev < 128 && early == 0, "PH-20 every take of the run came after the taker's control socket existed: %d "
           "before it (first at event %d of %d)", early, early_at, M->nev);
 
+    kill(p112, SIGTERM); reap(p112, false);
+    kill(p111, SIGTERM); reap(p111, false);
+    kill(p110, SIGTERM); reap(p110, false);
+    kill(p109, SIGTERM); reap(p109, false);
     kill(p108, SIGTERM); reap(p108, false);
     kill(p106, SIGTERM); reap(p106, false);
     kill(p107, SIGTERM); reap(p107, false);
