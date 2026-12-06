@@ -24,8 +24,15 @@
  * - QDP_F_SCANOUT_RETAIN2 (qdp.h, KMS-ZC-FLIP-01): the last two buffers the host fetched are not written; a disabled
  *   fetch is no newer fetch, so it releases neither.  A front published but never fetched is under no custody while the
  *   display sleeps (R2 audit finding 2, kept), so a frame during sleep may take its buffer.
+ * - R4 (audit HOLD 20261206T111111Z finding 1, DISP-D1 opt-in UVG_DISP_D1_DEST=1): a buffer QMetal still reads a frame
+ *   into (a reserved direct destination) is not presented before that read returned (reference QEMU apple-gfx.m
+ *   @ae7f3f939f copies a frame into the console surface only at its completion, 1166-1168).  The wake presents the
+ *   front at once (S-09, S-21), so a destination attached during
+ *   sleep is never the dark front; with no other free buffer the frame keeps the staged path, which may take that front
+ *   (S-22..S-28, production pvg_attach_scanout_destination and pvg_frame_completed_bh; QMetal accepts every destination).
  */
 #define _GNU_SOURCE
+#include <sys/wait.h>
 #include "uniq-vgpu.c"
 #include "scanout-flip.h"
 
@@ -39,11 +46,12 @@ static void check(bool ok, const char *what)
 static unsigned ready_calls;
 static void test_frame_ready(void *host, const qdp_frame_info *f) { (void)host; (void)f; ready_calls++; }
 static void test_release(qmu_owned_display_frame *frame) { (void)frame; }
+static unsigned char terminal_value;   /* the bytes QMetal's terminal read delivers */
 static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target, void *pixels,
                                      uint32_t width, uint32_t height, uint32_t stride, qmu_render_frame_completion *out)
 {
     (void)frame; (void)target;
-    memset(pixels, 0, (size_t)height * stride);
+    memset(pixels, terminal_value, (size_t)height * stride);
     memset(out, 0, sizeof(*out));
     out->pixels = pixels; out->width = width; out->height = height; out->stride = stride; out->frame_expected = 1;
     return QMU_OK;
@@ -301,10 +309,132 @@ static void test_sleep_before_first_frame(void)
     destroy_state(s);
 }
 
+/* R4, DISP-D1: QMetal accepts every destination the device loop attaches (boundary double) */
+static int test_attach_destination(qmu_owned_display_frame *frame, void *bytes, size_t length, uint32_t stride)
+{
+    (void)frame; (void)bytes; (void)length; (void)stride;
+    return 1;
+}
+typedef struct { PvgState *s; PvgFrameJob *job; } AttachArg;
+static void attach_call(void *opaque)
+{
+    AttachArg *a = opaque;
+    pvg_attach_scanout_destination(a->s, (qmu_owned_display_frame *)(uintptr_t)1, a->job);
+}
+/* the next frame in flight: its job, with the destination the device loop attaches to it (dest_slot1, else none) */
+static PvgFrameJob *frame_in_flight(PvgState *s)
+{
+    PvgFrameJob *job = g_new0(PvgFrameJob, 1);
+    AttachArg a = { s, job };
+    job->state = s; job->frame_expected = true;
+    pvg_loop_run_sync(s, attach_call, &a);
+    return job;
+}
+/* its completion on the device loop (pvg_frame_completed_bh with its terminal frame): QMetal's read of value v lands in
+ * the destination, else on the staged path; then every job it queued has run (the device loop is FIFO) */
+static void complete(PvgState *s, PvgFrameJob *job, unsigned char v)
+{
+    PvgJob *envelope = g_new0(PvgJob, 1);
+    envelope->fn = pvg_frame_completed_bh; envelope->opaque = job;
+    envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
+    job->terminal_frame = envelope->terminal_frame;
+    terminal_value = v;
+    pvg_loop_enqueue(s, envelope);
+    pvg_loop_run_sync(s, noop_call, NULL);
+    pvg_loop_run_sync(s, noop_call, NULL);
+    terminal_value = 0;
+}
+
+/* wake, and fetch, while a frame's read into a destination reserved during the sleep is outstanding; then it completes */
+static void test_d1_wake_while_reserved(void)
+{
+    PvgState *s = create_state();
+    qdp_scanout dark, on, shown;
+    qmetal_sleep(s);
+    frame(s, 0x11);                          /* completes during the sleep: the front, dark, never fetched */
+    const int a = s->scan.front;
+    PvgFrameJob *job = frame_in_flight(s);   /* the next frame: its destination is reserved while asleep */
+    const int r = job->dest_slot1 - 1;
+    const unsigned rbit = r >= 0 ? 1u << r : 0;
+    check(a >= 0 && r >= 0 && r != a,
+          "S-22 a direct destination attached while asleep is a free buffer, never the dark front a wake presents");
+    if (r >= 0) {
+        memset(pvg_scanout_buffer(s, r), 0x5c, 4096);   /* QMetal's read into it is outstanding */
+    }
+    check(pvg_get_scanout(s, &dark) && !dark.enabled, "S-23 a fetch during the sleep, with that read outstanding, "
+          "shows nothing");
+    qmetal_wake_mode(s);
+    check(rbit && (s->scan.reserved & rbit) && pvg_get_scanout(s, &on) && on.enabled &&
+              on.offset == offset_of(s, a) && on.offset != offset_of(s, r) && slot_is(s, a, 0x11, 4096),
+          "S-24 the wake and its fetch, with that read still outstanding, present the dark front's completed frame, "
+          "not the reserved buffer");
+    const unsigned before = ready_calls;
+    complete(s, job, 0x22);
+    check(rbit && !(s->scan.reserved & rbit) && s->scan.front == r && ready_calls > before &&
+              pvg_get_scanout(s, &shown) && shown.enabled && shown.offset == offset_of(s, r) &&
+              slot_is(s, r, 0x22, 4096) && slot_is(s, a, 0x11, 4096),
+          "S-25 its completion returns the reservation and publishes that frame: announced and presented at the next "
+          "fetch; the fetched front keeps its bytes");
+    destroy_state(s);
+}
+
+/* the dark front is the only buffer not fetched: no destination; the staged path carries the frame (R2 custody) */
+static void test_d1_dark_front_staged(void)
+{
+    PvgState *s = create_state();
+    qdp_scanout out, dark, on;
+    frame(s, 0xA1);
+    (void)pvg_get_scanout(s, &out);
+    frame(s, 0xB2);
+    (void)pvg_get_scanout(s, &out);
+    const int a = s->scan.prev_held, b = s->scan.held;
+    qmetal_sleep(s);
+    frame(s, 0xC3);
+    const int c = s->scan.front;
+    PvgFrameJob *job = frame_in_flight(s);
+    check(c >= 0 && c != a && c != b && job->dest_slot1 == 0 && s->scan.reserved == 0,
+          "S-26 asleep with both other buffers fetched, the dark front is not offered as a direct destination: none is "
+          "attached and the frame stays on the staged path");
+    complete(s, job, 0x44);
+    check(s->scan.front == c && !s->scan.owed_frame && slot_is(s, c, 0x44, 4096) && slot_is(s, a, 0xA1, 4096) &&
+              slot_is(s, b, 0xB2, 4096) && pvg_get_scanout(s, &dark) && !dark.enabled && s->scan.held == b &&
+              s->scan.prev_held == a,
+          "S-27 its completion during the sleep takes the never-fetched front's buffer on the staged path (not owed), "
+          "dark; both fetched buffers stay unwritten and held");
+    qmetal_wake_mode(s);
+    check(pvg_get_scanout(s, &on) && on.enabled && on.offset == offset_of(s, c) && slot_is(s, c, 0x44, 4096),
+          "S-28 the wake presents that frame");
+    destroy_state(s);
+}
+
+/* DISP-D1 is opt-in per process (pvg_disp_d1_dest_enabled caches UVG_DISP_D1_DEST at its first call): its fixtures run
+ * in a child forked before any scanout exists, as pvg_scanout_ownership_contract_test.c's D-03 does; S-01..S-21 keep the
+ * default (no direct destination) */
+static void test_d1(void)
+{
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) {
+        setenv("UVG_DISP_D1_DEST", "1", 1);
+        vt.display_frame_attach_destination = test_attach_destination;
+        checks = failures = 0;
+        test_d1_wake_while_reserved();
+        test_d1_dark_front_staged();
+        printf("DISP-D1 child: %u checks, %u failures\n", checks, failures);
+        fflush(stdout);
+        _exit(failures ? 1 : 0);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "S-29 every DISP-D1 check (S-22..S-28, child process) passed");
+}
+
 int main(void)
 {
     check(QMU_EXTENDED_ABI_VERSION == 5u, "S-00 built against the unchanged version-5 qmu_extended ABI (no "
           "display_sleep callback: sleep and wake arrive through mode_change and new_frame_signal)");
+    test_d1();   /* first: no scanout has read (and cached) UVG_DISP_D1_DEST in this process yet */
     test_zero_mode_dark();
     test_frames_during_sleep_then_wake();
     test_owed_after_sleep();
