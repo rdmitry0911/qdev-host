@@ -1,0 +1,20 @@
+# tools/vfu-log-diag-test on 5e450fd (qdev-host + plugins/test-v2/test-v2.so built from it), 2026-12-06 ~15:08Z
+# command: timeout 60 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks|libvfio-user|stats: |exiting" | sed -n '1,3p;19,40p'
+# (the test itself echoes the first 22 routed lines, the exit line and the stats line of the qdev-host log; routed
+#  lines 3..18 are elided here by the sed range, all identical "no fd for interrupt 0")
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+[W6 host level=2 seq=4 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+[W6 host level=2 seq=5 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+[W6 host level=2 seq=22 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+[W6 host level=2 seq=23 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+[W6 host level=2 seq=24 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+[W6 host level=2 seq=25 part=1 more=0] qdev-host: libvfio-user error: no fd for interrupt 0 [W6-END]
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0): cannot serve another client, QDP_RESET_EXIT
+[W6 host level=2 seq=26 part=1 more=0] qdev-host: client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting [W6-END]
+[W6 host level=2 seq=27 part=1 more=0] qdev-host: stats: ticks 0 (damaged 0, poll 30 Hz), compare avg 0.000 ms max 0.000 ms, process cpu 0.01s user 0.00s sys [W6-END]
+[W6 host level=2 seq=28 part=1 more=0] qdev-host: stats: v2: frames 31 (frame_ready 31), seq 31, irqs 0 (dropped 503), dma 0 regions 0 MiB, quiesce 1, cursor 31/31, flips 0 [W6-END]
+PASS: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (21 lines)
+PASS: D3 rate limit: 21 routed libvfio-user lines (expected 21) for 503 failed triggers (expected >= 100)
+PASS: D4 stats at the exit-on-disconnect exit: line 59 after the exit line 55, irqs 0 dropped 503
+vfu-log-diag-test: 4 checks, 0 failures
+# earlier unfiltered run on the same build: 4 checks, 0 failures (501 failed triggers, teardown "irqs ok 0 dropped 502")

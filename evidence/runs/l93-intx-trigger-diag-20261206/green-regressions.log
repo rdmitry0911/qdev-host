@@ -1,0 +1,43 @@
+# Regressions on 5e450fd (lane worktree builds), 2026-12-06 ~15:00-15:06Z
+
+## timeout 120 tools/intx-resamplefd-test 2>&1 | grep -E "^(PASS|FAIL)|checks|libvfio-user|stats: v2"
+PASS: H0 INTx trigger eventfd set (vfio_intx_enable)
+PASS: H1 QEMU KVM order MASK, SET_IRQS(INTx, UNMASK, DATA_EVENTFD), UNMASK: accepted by qdev-host
+PASS: H2 EOI signal on the resamplefd: the host's main loop consumes it
+PASS: H3 later EOIs: still watched
+PASS: H4 a second resamplefd while one is registered: EBUSY, the first still watched
+PASS: H17 old route established on its own before the route change: rfd[0] registered and watched
+PASS: H5 route change: the MASK retires the old route's fd, no longer watched
+PASS: H6 new route: its resamplefd is watched
+PASS: H7 SET_IRQS without an fd deassigns it: no longer watched
+PASS: H8 set again: watched
+PASS: H9 full INTx disable (TRIGGER, DATA_NONE, count 0 = vfio_intx_disable): the host closed it
+PASS: H10 INTx disabled: a resamplefd is refused (EINVAL)
+PASS: H11 trigger-fd removal (TRIGGER, DATA_EVENTFD, no fd): the host closed it too
+PASS: H12 set before the client goes
+PASS: H13 lost client: the host closed its resamplefd, no longer watched
+PASS: H14 the next client's resamplefd is watched
+PASS: H18 MSI trigger accepted while INTx owned the resamplefd: the host dropped it, no longer watched
+PASS: H15 MASK with DATA_EVENTFD refused (EINVAL)
+[W6 host level=2 seq=5 part=1 more=0] qdev-host: libvfio-user error: msg0x6: cmd 8 failed: Device or resource busy [W6-END]
+[W6 host level=2 seq=6 part=1 more=0] qdev-host: libvfio-user error: msg0x13: cmd 8 failed: Invalid argument [W6-END]
+[W6 host level=2 seq=9 part=1 more=0] qdev-host: libvfio-user error: msg0x5: cmd 8 failed: Invalid argument [W6-END]
+[W6 host level=2 seq=13 part=1 more=0] qdev-host: stats: v2: frames 63 (frame_ready 63), seq 63, irqs 0 (dropped 0), dma 0 regions 0 MiB, quiesce 2, cursor 63/63, flips 0 [W6-END]
+PASS: H16 no INTx resamplefd error in the host log
+intx-resamplefd-test: 19 checks, 0 failures
+
+## timeout 120 plugins/uniq-vgpu/pvg_intx_test 2>&1 | tail -3
+PASS: B29 irq=msi: MSI eventfd
+PASS: B30 irq=msi: one message per raise, no INTx state
+pvg_intx_test: 72 checks, 0 failures
+
+## timeout 300 make control-dump-test 2>&1 | grep -E "PASS|FAIL|checks|failures|rror" | grep -v "^\[W6" | tail -25
+control: 17 checks, 0 failed
+SIGUSR1: 7 checks, 0 failed
+
+## uniq-vgpu.c compile check (change 1) against QMetal 89f209e91 include/ (sparse detached worktree of /srv/project/qmetal)
+## cc -O2 -g -Wall -Wno-unused-parameter -fPIC -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu -I<qmetal 89f209e91>/include \
+##    -I<worktree>/build/vfu/include/vfio-user $(pkg-config --cflags glib-2.0) -fsyntax-only plugins/uniq-vgpu/uniq-vgpu.c
+(no output: clean)
+## same with -Wextra -Wno-sign-compare -Wno-missing-field-initializers, filtered to uniq-vgpu.c lines 540-669 (the change)
+(no output)

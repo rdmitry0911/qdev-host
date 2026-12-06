@@ -1,0 +1,9 @@
+# tools/vfu-log-diag-test (from 5e450fd) against the BASE qdev-host 1c331b5 (detached worktree, make -j8 qdev-host),
+# plugin test-v2.so from 5e450fd (test-v2.c is unchanged by 5e450fd), 2026-12-06 ~15:07Z
+# command: QMAC_TEST_HOST=<base worktree>/qdev-host timeout 60 tools/vfu-log-diag-test 2>&1 | grep -E "^(PASS|FAIL)|checks"
+PASS: D1 exit-on-disconnect: qdev-host exited by itself with status 0 after the client went
+qdev-host: test-v2: lost connection with 0 regions still mapped (checksum 0x0): cannot serve another client, QDP_RESET_EXIT
+FAIL: D2 libvfio-user's "no fd for interrupt 0" (vfu_irq_trigger, LOG_ERR) is in the qdev-host log (0 lines)
+FAIL: D3 rate limit: 0 routed libvfio-user lines (expected 21) for 0 failed triggers (expected >= 100)
+FAIL: D4 stats at the exit-on-disconnect exit: line 0 after the exit line 13, irqs 0 dropped 0
+vfu-log-diag-test: 4 checks, 3 failures
