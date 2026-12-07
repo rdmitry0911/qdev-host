@@ -61,6 +61,14 @@ const char *kms_release_failed(const kms_t *k);
 bool kms_is_owner(kms_t *k);
 bool kms_blank(kms_t *k);
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz);
+/* L124 QDEVHOST-PANEL-BAR0-01: every entry point of a sink runs on the main loop, except between kms_hold and kms_unhold
+ * (both called on the main loop): then exactly one other thread calls kms_take, kms_release or kms_lease - whose DRM
+ * ioctls may wait seconds for a modeset lock another DRM client holds - and the main loop calls nothing of this sink.
+ * kms_hold takes the sink's own loop sources (DRM events, flip/park retries, the deferred fetch_ready) off the loop and
+ * marks them; one armed by the other thread is marked too; kms_unhold puts every marked one on the loop again.
+ * An entry point the main loop runs for over 100 ms is logged (debug) with its name and duration. */
+void kms_hold(kms_t *k);
+void kms_unhold(kms_t *k);
 void   kms_close(kms_t *k);
 const uint8_t *kms_edid(kms_t *k, uint32_t *len);
 const char *kms_connector_name(kms_t *k);
