@@ -648,6 +648,88 @@ static void test_seal(void)
     g_free(ja); g_free(jb);
     destroy_state(s);
 }
+
+/* F-11 D-TEARDOWN (consultation 184735Z item 3): while the reload's qmu_destroy runs (the production
+ * pvg_reload_teardown; QMetal's destroy is a double), the device loop makes no DISP-D1 destination call - neither the
+ * forget of an owed delivery's grow (a loop job holding no Session work) nor an attach - and what waited is delivered
+ * after it.  The double queues both from inside the destroy, as a release path and a kick would, and waits (2 s at
+ * most) until the loop ran them. */
+void agfx_eeee_native_context_stop_acquiring(AgfxEeeeNativeContext *context) { (void)context; }   /* host owners: */
+bool agfx_ordinary_physical_context_stop(void *context) { (void)context; return true; }           /* none here */
+static PvgState *td_state;
+static volatile bool td_in_destroy, td_marker;
+static unsigned td_calls_in_destroy, td_destroys;
+static void td_note_call(void) { if (td_in_destroy) td_calls_in_destroy++; }
+static void td_forget(struct qmu_vulkan_ctx *vk, const void *base, size_t length)
+{
+    td_note_call();
+    test_forget(vk, base, length);
+}
+static void td_marker_call(void *opaque) { (void)opaque; td_marker = true; }
+static FakeFrame td_frame;
+static PvgFrameJob td_job;
+static void td_attach_call(void *opaque) { pvg_attach_scanout_destination(opaque, H(&td_frame), &td_job); }
+static void td_attach_hold(void) { td_note_call(); }
+static void td_destroy(qmu_session *session)
+{
+    PvgState *s = td_state;
+    (void)session;
+    td_destroys++;
+    td_in_destroy = true; td_marker = false;
+    pthread_mutex_lock(&s->scan.lock);
+    s->scan.owed_wait = true;                 /* a release path meanwhile: the owed (larger) mode is retried */
+    pvg_scanout_queue_owed_locked(s);
+    pthread_mutex_unlock(&s->scan.lock);
+    PvgJob *kick = g_new0(PvgJob, 1);         /* a frame's attach meanwhile */
+    kick->fn = td_attach_call; kick->opaque = s;
+    pvg_loop_enqueue(s, kick);
+    PvgJob *marker = g_new0(PvgJob, 1);
+    marker->fn = td_marker_call;
+    pvg_loop_enqueue(s, marker);
+    for (int i = 0; i < 2000 && !td_marker; i++) { struct timespec ms = { 0, 1000000 }; nanosleep(&ms, NULL); }
+    td_in_destroy = false;
+}
+/* the state a mode change leaves when its larger backing could not be made yet: 64x64 published, owed */
+static void td_owed_mode_call(void *opaque)
+{
+    PvgState *s = opaque;
+    s->fb_width = s->fb_height = 64; s->fb_stride = 256;
+    s->rendering_frame_width = s->rendering_frame_height = 64;
+    pthread_mutex_lock(&s->scan.lock);
+    s->scan.owed_mode = true;
+    pthread_mutex_unlock(&s->scan.lock);
+}
+static bool p_owed_delivered(PvgState *s, const void *x)
+{
+    (void)x;
+    return !s->scan.owed_mode && s->scan.slot_size >= 64u * 64u * 4u && s->scan.front >= 0;
+}
+static void test_teardown_seal(void)
+{
+    PvgState *s = create_state(true);
+    vt.display_forget_destinations = td_forget;
+    vt.destroy = td_destroy;
+    vk_ret = (struct qmu_vulkan_ctx *)(uintptr_t)1;
+    td_state = s; td_calls_in_destroy = 0; td_destroys = 0; forgets = 0;
+    memset(&td_frame, 0, sizeof(td_frame)); memset(&td_job, 0, sizeof(td_job));
+    td_job.state = s;
+    s->loop_started = true;                    /* as pvg_setup records it once the device loop runs */
+    frame_w(s, 0xA1, 32); fetch(s);
+    pvg_loop_run_sync(s, td_owed_mode_call, s);
+    attach_hold = td_attach_hold;
+    pvg_reload_teardown(s);                    /* the production reload teardown: qmu_destroy, then qmu_dev = NULL */
+    attach_hold = NULL;
+    check(td_destroys == 1 && td_marker && td_calls_in_destroy == 0,
+          "F-11a while the Session is destroyed (reload) the device loop makes no DISP-D1 destination call: neither "
+          "the owed grow's forget nor a frame's attach");
+    const unsigned forgets_at_teardown = forgets;
+    check(settle_until(s, p_owed_delivered, NULL) && !s->qmu_dev && forgets == forgets_at_teardown,
+          "F-11b what waited is delivered after the destroy (the larger mode published), with no forget: the context "
+          "is gone");
+    if (td_frame.has_release) { td_frame.refs = 1; fake_drop(&td_frame); }
+    vt.destroy = NULL; vk_ret = NULL; td_state = NULL;
+    destroy_state(s);
+}
 #endif
 
 int main(void)
@@ -662,6 +744,7 @@ int main(void)
     test_drained_at_stop();
     test_lock_order();
     test_seal();
+    test_teardown_seal();
 #else
     check(false, "F-08 needs the final-release thread's drain at stop (PVG_D1_FINAL_RELEASE_R2)");
 #endif
