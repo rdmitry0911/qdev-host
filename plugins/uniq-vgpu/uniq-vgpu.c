@@ -4635,7 +4635,9 @@ static int pvg_slots_apply(PvgState *s, const char *who)
                 pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: its display (%u mode(s)) could not be "
                         "attached again: status %d%s\n", who, k, s->slots[k].nmodes, (int)at.status,
                         injected ? " (test-injected failure)" : "");
-                s->slots[k].attached = false;
+                /* L118 U6a R2 (QMAC 20261207T181846Z item 2): the accepted desired slot is kept (its list and
+                 * descriptor too) until an accepted detach or replacement changes it: a later Session (the rollback's,
+                 * or the next reload's) replays it again */
                 return -EIO;
             }
             attached++;
@@ -4689,9 +4691,14 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
     }
     at.slot = next;
     if (pvg_slot_invoke(s, &at) != QMU_OK) {
-        s->slots[port].attached = false;
-        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u attach (%u mode(s), first %ux%u): status %d\n", port,
-                next->nmodes, next->modes[0].width, next->modes[0].height, (int)at.status);
+        /* L118 U6a R2 (item 2): the request was not accepted, so the desired slot stays the previous one; a previous
+         * display that was disconnected for the replacement is attached again (a failure is logged; the next Session
+         * replays the kept state) */
+        PvgSlotCall back = { .port = port, .op = PVG_SLOT_ATTACH, .slot = &s->slots[port] };
+        const bool restored = was && s->slots[port].attached && pvg_slot_invoke(s, &back) == QMU_OK;
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u attach (%u mode(s), first %ux%u): status %d; the previous "
+                "display %s\n", port, next->nmodes, next->modes[0].width, next->modes[0].height, (int)at.status,
+                !was ? "was none" : restored ? "is attached again" : "could not be attached again (kept as desired)");
         free(next);
         return -EIO;
     }
@@ -5213,6 +5220,20 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_display_set_mode_list, which display-ppi=%u needs, in %s\n",
                 s->display_ppi, new_path);
         return -ENOSYS;
+    }
+    /* L118 U6a R2 (QMAC 20261207T181846Z item 1): with display-ports > 1 every new Session needs the slot exports
+     * (pvg_create_session refuses without them): refuse such a successor here, before any suspend or teardown */
+    if (s->display_ports > 1) {
+        const char *miss = !nvt->display_attach ? "qmu_display_attach"
+                           : !nvt->display_detach ? "qmu_display_detach"
+                           : !nvt->display_get_attached ? "qmu_display_get_attached" : NULL;
+        if (miss) {
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                       "no %s, which display-ports=%u needs, in %s", miss, s->display_ports, new_path);
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no %s, which display-ports=%u needs, in %s\n", miss,
+                    s->display_ports, new_path);
+            return -ENOSYS;
+        }
     }
     r = pvg_reload_a64v_guard(s, nvt, new_path);
     if (r) {

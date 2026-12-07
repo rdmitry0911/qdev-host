@@ -57,6 +57,7 @@ typedef struct qdp_display_attach {
     bool     has_serial;
     uint32_t serial;                     /* the EDID serial number (has_serial) */
     char     name[QDP_DISPLAY_NAME_MAX]; /* the EDID product name, NUL-terminated; "" = none */
+    /* No origin: the plugin gives the guest none (QMetal's 0xffff,0xffff), as for the primary display (U6a R2). */
 } qdp_display_attach;
 
 /* v4 reload() flags */
