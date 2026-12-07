@@ -30,6 +30,9 @@
  *   front at once (S-09, S-21), so a destination attached during
  *   sleep is never the dark front; with no other free buffer the frame keeps the staged path, which may take that front
  *   (S-22..S-28, production pvg_attach_scanout_destination and pvg_frame_completed_bh; QMetal accepts every destination).
+ * - D-DISPD1-FINAL-RELEASE (QMetal qmu_owned_display_frame.h, rulings 1254Z/1331Z): an attached destination is
+ *   QMetal's until the frame's final release, which notifies; the production final-release thread hands it to the
+ *   device loop, whose settle returns the reservation (S-25b).  The completion publishes, but returns nothing (S-25).
  */
 #define _GNU_SOURCE
 #include <sys/wait.h>
@@ -86,11 +89,17 @@ static PvgState *create_state(void)
     pvg_qvt = &vt;
     pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
     if (pthread_create(&loop, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+#ifdef PVG_D1_FINAL_RELEASE
+    if (pvg_scanout_final_start(s)) { perror("pvg_scanout_final_start"); exit(2); }   /* after the loop, as pvg_setup */
+#endif
     ready_calls = 0;
     return s;
 }
 static void destroy_state(PvgState *s)
 {
+#ifdef PVG_D1_FINAL_RELEASE
+    pvg_scanout_final_stop(s);   /* before the loop stops */
+#endif
     pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
     pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
     pthread_join(loop, NULL);
@@ -315,6 +324,41 @@ static int test_attach_destination(qmu_owned_display_frame *frame, void *bytes, 
     (void)frame; (void)bytes; (void)length; (void)stride;
     return 1;
 }
+#ifdef PVG_D1_FINAL_RELEASE
+/* D-DISPD1-FINAL-RELEASE (ruling 1331Z item 2): the producer attaches only through the notifying entry point.  This
+ * double accepts every destination, as test_attach_destination does, and keeps its copy of the notification (the
+ * producer's descriptor is on its stack).  The frame's final release is made by the fixture (final_release), after
+ * the completion: QMetal may hold the frame past done(), so the completion alone returns nothing. */
+static PvgDestRelease held_release;
+static int test_attach_destination_notify(qmu_owned_display_frame *frame, void *bytes, size_t length, uint32_t stride,
+                                          int fd, uint64_t offset, const void *release)
+{
+    const PvgDestRelease *r = release;
+    (void)frame; (void)bytes; (void)length; (void)stride; (void)fd; (void)offset;
+    if (!r || r->size < sizeof(*r) || !r->released) return -1;
+    held_release = *r;
+    return 1;
+}
+/* QMetal's final release of that frame: the notification (non-blocking; here on the test thread), the final-release
+ * thread's hand-over to the device loop (the one asynchronous hop, bounded at 2 s), then every job queued before */
+static bool final_release(PvgState *s)
+{
+    PvgDestRelease r = held_release;
+    if (!r.released) return false;
+    memset(&held_release, 0, sizeof(held_release));
+    r.released(r.context);
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&s->scan.final_handed, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&s->scan.final_posted, __ATOMIC_ACQUIRE)) {
+            pvg_loop_run_sync(s, noop_call, NULL);
+            return true;
+        }
+        struct timespec ms = { 0, 1000000 };
+        nanosleep(&ms, NULL);
+    }
+    return false;
+}
+#endif
 typedef struct { PvgState *s; PvgFrameJob *job; } AttachArg;
 static void attach_call(void *opaque)
 {
@@ -370,11 +414,22 @@ static void test_d1_wake_while_reserved(void)
           "not the reserved buffer");
     const unsigned before = ready_calls;
     complete(s, job, 0x22);
-    check(rbit && !(s->scan.reserved & rbit) && s->scan.front == r && ready_calls > before &&
+    /* D-DISPD1-FINAL-RELEASE (ruling 1331Z item 2): the publish clauses are unchanged; the reservation is held
+     * through the frame's final release, which returns it (S-25b) */
+    check(rbit && (s->scan.reserved & rbit) && s->scan.front == r && ready_calls > before &&
               pvg_get_scanout(s, &shown) && shown.enabled && shown.offset == offset_of(s, r) &&
               slot_is(s, r, 0x22, 4096) && slot_is(s, a, 0x11, 4096),
-          "S-25 its completion returns the reservation and publishes that frame: announced and presented at the next "
-          "fetch; the fetched front keeps its bytes");
+          "S-25 its completion publishes that frame: announced and presented at the next fetch; the fetched front "
+          "keeps its bytes; the destination stays reserved until the frame's final release");
+#ifdef PVG_D1_FINAL_RELEASE
+    const bool released = final_release(s);
+#else
+    const bool released = false;   /* no final-release boundary in this build */
+#endif
+    check(released && rbit && !(s->scan.reserved & rbit) && s->scan.front == r &&
+              pvg_get_scanout(s, &shown) && shown.enabled && shown.offset == offset_of(s, r) &&
+              slot_is(s, r, 0x22, 4096) && slot_is(s, a, 0x11, 4096),
+          "S-25b the frame's final release returns the reservation; that frame stays presented, bytes unchanged");
     destroy_state(s);
 }
 
@@ -418,6 +473,9 @@ static void test_d1(void)
     if (!pid) {
         setenv("UVG_DISP_D1_DEST", "1", 1);
         vt.display_frame_attach_destination = test_attach_destination;
+#ifdef PVG_D1_FINAL_RELEASE
+        vt.display_frame_attach_destination_notify = test_attach_destination_notify;
+#endif
         checks = failures = 0;
         test_d1_wake_while_reserved();
         test_d1_dark_front_staged();

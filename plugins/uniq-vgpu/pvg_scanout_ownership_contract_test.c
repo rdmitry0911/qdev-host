@@ -304,15 +304,38 @@ static void test_no_free_producers(void)
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "N-03 terminal-frame producer handles exhaustion without abort or overwriting front");
     /* A job which owns a reserved slot may complete even when no other slot is
-     * available. QMetal is a synchronous boundary double here; final frame
-     * release and native/GPU destination lifetime need a separate test. */
+     * available. QMetal is a synchronous boundary double here; native/GPU
+     * destination lifetime needs a separate test.
+     * D-DISPD1-FINAL-RELEASE (ruling 1331Z item 2): the front/byte clauses are
+     * unchanged; the reservation is held through the frame's final release
+     * (QMetal may read into the destination until then, after its done()
+     * returned), and that release - the production notification, its
+     * final-release thread and the device loop's settle - returns it. */
     s->scan.reserved = 1u << 2;
     PvgFrameJob owned = { .state=s, .terminal_frame=(qmu_owned_display_frame *)(uintptr_t)1,
                           .dest_slot1=3 };
     bool applied = pvg_apply_staged_frame(s, &owned);
     check(applied && s->scan.front == 2 && s->scan.map[0] == 0x5a &&
-          s->scan.map[2 * s->scan.slot_size] == 0x33 && !(s->scan.reserved & (1u << 2)),
-          "N-04 reserved terminal destination completes without touching the old front");
+          s->scan.map[2 * s->scan.slot_size] == 0x33 && (s->scan.reserved & (1u << 2)),
+          "N-04 reserved terminal destination completes without touching the old front; it stays reserved "
+          "after its publish, until the frame's final release");
+#ifdef PVG_D1_FINAL_RELEASE
+    pthread_mutex_init(&s->loop_lock, NULL); pthread_cond_init(&s->loop_cond, NULL);
+    pthread_t n04_loop;
+    if (pthread_create(&n04_loop, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+    if (pvg_scanout_final_start(s)) { perror("pvg_scanout_final_start"); exit(2); }
+    pvg_scanout_destination_released(&s->scan.dest[2]);   /* QMetal's final-release notification, slot 2 */
+    pvg_scanout_final_stop(s);                           /* drained: slot 2's settle is queued on the loop */
+    pthread_mutex_lock(&s->loop_lock); s->loop_stop = true;
+    pthread_cond_signal(&s->loop_cond); pthread_mutex_unlock(&s->loop_lock);
+    if (pthread_join(n04_loop, NULL)) { perror("pthread_join"); exit(2); }   /* the loop runs every queued job first */
+    check(!(s->scan.reserved & (1u << 2)) && s->scan.front == 2 && s->scan.map[0] == 0x5a &&
+          s->scan.map[2 * s->scan.slot_size] == 0x33,
+          "N-04b the frame's final release returns the reservation; the front and both buffers' bytes are unchanged");
+    pthread_cond_destroy(&s->loop_cond); pthread_mutex_destroy(&s->loop_lock);
+#else
+    check(false, "N-04b the frame's final release returns the reservation (no final-release boundary in this build)");
+#endif
     pvg_qvt = NULL;
     /* This only tests safe refusal. Eventual latest-frame/mode publication is
      * a separate host/producer liveness contract and is not proved here. */
