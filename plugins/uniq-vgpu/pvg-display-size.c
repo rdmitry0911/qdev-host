@@ -180,3 +180,26 @@ void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_
     *x = pvg_div_round(((int64_t)*x - x0) * scan_w, fit_w);
     *y = pvg_div_round(((int64_t)*y - y0) * scan_h, fit_h);
 }
+
+int pvg_display_slot_attach(const qdp_display_attach *a, uint32_t port, qmu_display_mode *modes,
+                            qmu_display_descriptor *desc)
+{
+    if (!a || a->size < sizeof(qdp_display_attach) || !a->modes || a->nmodes == 0 || a->nmodes > QDP_DISPLAY_MODES_MAX) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < a->nmodes; i++) {
+        const qdp_display_mode *m = &a->modes[i];
+        if (m->width < 1 || m->width > 0xffff || m->height < 1 || m->height > 0xffff || !(m->refresh_hz > 0.0)) {
+            return -EINVAL;
+        }
+        modes[i] = (qmu_display_mode){ m->width, m->height, m->refresh_hz, 0 };
+    }
+    memset(desc, 0, sizeof(*desc));
+    desc->struct_size = sizeof(*desc);
+    desc->settings.serial_num = a->has_serial ? a->serial : 1 + port;
+    desc->settings.size_mm_width = a->width_mm && a->height_mm ? (float)a->width_mm : 400.0f;
+    desc->settings.size_mm_height = a->width_mm && a->height_mm ? (float)a->height_mm : 300.0f;
+    memcpy(desc->name, a->name, sizeof(desc->name));
+    desc->name[sizeof(desc->name) - 1] = 0;
+    return 0;
+}

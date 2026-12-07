@@ -90,4 +90,9 @@ bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mod
 void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_t scan_w, uint32_t scan_h,
                                        int32_t *x, int32_t *y);
 
+/* L118 U6a: a display slot's QMetal mode list and descriptor from a qdp v5 attach request for slot `port`.  Returns
+ * 0, or -EINVAL when the request cannot be handed to QMetal (nothing is changed then). */
+int pvg_display_slot_attach(const qdp_display_attach *a, uint32_t port, qmu_display_mode *modes,
+                            qmu_display_descriptor *desc);
+
 #endif

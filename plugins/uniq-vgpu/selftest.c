@@ -48,6 +48,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -913,7 +914,28 @@ int main(int argc, char **argv)
         none.nmodes = 0;
         const uint32_t last = display_ports - 1;
         int errors0 = get_int(&plugin_errors);
+        char root[256], sib[512], m[64];
+        const char *slash = strrchr(display_ports_golden, '/');
+        snprintf(root, sizeof(root), "/tmp/uniq-vgpu-slots-%d", getpid());
+        mkdir(root, 0700);
+        snprintf(sib, sizeof(sib), "%.*s", slash ? (int)(slash - display_ports_golden) : 1,
+                 slash ? display_ports_golden : ".");
 
+        if (display_ports == 1) {
+            /* U6a R2 (QMAC 20261207T181846Z item 1) single-port control: the slot exports stay optional */
+            char *nx = mint_instance(display_ports_golden, sib, 99, root, m, sizeof(m));
+            int hd = nx ? hide_dynstr_export(nx, "qmu_display_attach") : -1;
+            wr(PVG_REG_PROTOCOL_VERSION, 6);
+            r = ops->quiesce(priv);
+            int rn = (nx && hd == 0) ? ops->reload(priv, nx, 0) : -1;
+            ops->resume(priv);
+            CHECK(nx && hd == 0 && rn == 0, "display-ports=1: a successor without qmu_display_attach is accepted (%d)",
+                  rn);
+            printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
+            fflush(stdout);
+            ops->teardown(priv);
+            return failures ? 1 : 0;
+        }
         CHECK(display_ports >= 3, "display-ports=%u: this mode needs at least 3 (two slots)", display_ports);
         CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports, "MMIO 0x122C = %u (want display-ports=%u)",
               rd(PVG_REG_DISPLAY_PORT_COUNT), display_ports);
@@ -934,12 +956,6 @@ int main(int argc, char **argv)
             CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot operations");
 
             /* reload: the new Session starts with every port attached; the plugin re-applies its slots */
-            char root[256], sib[512], m[64];
-            const char *slash = strrchr(display_ports_golden, '/');
-            snprintf(root, sizeof(root), "/tmp/uniq-vgpu-slots-%d", getpid());
-            mkdir(root, 0700);
-            snprintf(sib, sizeof(sib), "%.*s", slash ? (int)(slash - display_ports_golden) : 1,
-                     slash ? display_ports_golden : ".");
             char *next = mint_instance(display_ports_golden, sib, 93, root, m, sizeof(m));
             CHECK(next != NULL, "successor minted from %s (%s)", display_ports_golden, next ? next : "failed");
             /* the guest's handshake first: a Session that never negotiated a protocol version has no binary version
@@ -958,6 +974,55 @@ int main(int argc, char **argv)
             CHECK(r1 == 0 && r1b == -ENOTCONN, "after the reload slot 1 still has its display: detach %d, then %d",
                   r1, r1b);
             CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line through the reload");
+
+            /* U6a R2 (QMAC 20261207T181846Z) item 4: a direct request QMetal cannot take changes nothing */
+            int ra = ops->display_attach(priv, 1, &a);
+            qdp_display_mode bad = mode;
+            qdp_display_attach ab = a;
+            ab.modes = &bad;
+            bad.refresh_hz = INFINITY;
+            int e_inf = ops->display_attach(priv, 1, &ab);
+            bad.refresh_hz = 32768.0;
+            int e_big = ops->display_attach(priv, 1, &ab);
+            int kept = ops->display_detach(priv, 1);
+            int re = ops->display_attach(priv, 1, &a);
+            bad.refresh_hz = 32767.99999;
+            int e_max = ops->display_attach(priv, 1, &ab), e_ok = ops->display_attach(priv, 1, &a);
+            CHECK(ra == 0 && e_inf == -EINVAL && e_big == -EINVAL && kept == 0 && re == 0,
+                  "item 4: on an attached slot, refresh +inf %d and 32768 %d are -EINVAL and the slot keeps its display "
+                  "(detach %d)", e_inf, e_big, kept);
+            CHECK(e_max == 0 && e_ok == 0, "item 4: the largest 16.16 refresh (32767.99999) %d and a valid replacement "
+                  "%d are accepted", e_max, e_ok);
+
+            /* item 1: a successor without one of the slot exports is refused before any teardown */
+            static const char *syms[3] = { "qmu_display_attach", "qmu_display_detach", "qmu_display_get_attached" };
+            for (int i = 0; i < 3; i++) {
+                char *nx = mint_instance(display_ports_golden, sib, 94 + i, root, m, sizeof(m));
+                int hd = nx ? hide_dynstr_export(nx, syms[i]) : -1;
+                r = ops->quiesce(priv);
+                int rr = (nx && hd == 0) ? ops->reload(priv, nx, 0) : 0;
+                ops->resume(priv);
+                int alive = ops->display_attach(priv, 1, &a);
+                CHECK(nx && hd == 0 && rr == -ENOSYS && alive == 0 && rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports,
+                      "item 1: a successor without %s refused before teardown (%d, want -ENOSYS); the Session serves "
+                      "(replace %d)", syms[i], rr, alive);
+            }
+
+            /* item 2: a successor whose slot replay fails: rolled back, the accepted slots kept */
+            void (*fail_replays)(unsigned) = (void (*)(unsigned))dlsym(h, "uniq_vgpu_test_fail_slot_replays");
+            CHECK(fail_replays != NULL, "the plugin exports uniq_vgpu_test_fail_slot_replays");
+            if (fail_replays) {
+                char *nx = mint_instance(display_ports_golden, sib, 97, root, m, sizeof(m));
+                fail_replays(1);
+                r = ops->quiesce(priv);
+                int rf = nx ? ops->reload(priv, nx, 0) : 0;
+                ops->resume(priv);
+                fail_replays(0);
+                int k1 = ops->display_detach(priv, 1), kl = ops->display_detach(priv, last);
+                CHECK(nx && rf != 0 && k1 == 0 && kl == -ENOTCONN, "item 2: a failed replay on the successor: reload "
+                      "%d; after the rollback slot 1 keeps its display (detach %d) and slot %u stays empty (%d)", rf, k1,
+                      last, kl);
+            }
         }
         printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
         fflush(stdout);
