@@ -35,7 +35,9 @@
  *      lost (an empty list, or EACCES: not current master), unknown (any other failed query);
  *   3. the obligation: nothing; an owed detach (from an uncertain attach, a lost lease while attached, a refused or
  *      unanswered detach); attached;
- *   4. the reply of the one request the pass makes (ok / err-kind / malformed / timeout / transport or no reply).
+ *   4. the reply of each request the pass makes, in order: an owed detach, then "panel lease", then "display <k> attach",
+ *      each only after the one before it succeeded (one pass may make all three): ok / err-kind / malformed / timeout /
+ *      transport or no reply.
  *   Inactive or disconnected: an attach becomes an owed detach; the owed detach is sent (acknowledged: cleared; any
  *     other outcome: still owed, retried at every inactive pass); the lease is closed after that attempt; idle.  A
  *     reactivation attaches nothing before the owed detach is acknowledged.
@@ -43,12 +45,14 @@
  *   Active, then (whatever the lease state, lost included) an owed detach is sent first:
  *     acknowledged: cleared; the pass goes on;
  *     any other outcome: still owed; the pass ends: no lease request, probe or attach (the fd is kept if the lease is
- *     held or unknown, it was closed above if lost, there is none if none).
- *   Active, lease unknown: the pass ends here (fd, state and an unacted hotplug event kept).
+ *     held or unknown, it was closed above if lost, there is none if none); blocked (below).
+ *   Active, lease unknown: the pass ends here (fd, state and an unacted hotplug event kept); blocked, measured from the
+ *     failed query.
  *   Active, nothing owed: no-slot waits for a change of owner or connection; attach-refused waits for a hotplug event;
  *     attached: nothing; no lease: "panel lease" (granted with a descriptor: held, probe due; any other outcome:
  *     waiting-lease); held, not attached: probe when due (a fresh lease, a hotplug event, or the paced re-probe of
- *     probe-empty), then "display <k> attach" (ok: attached; "err no-slot": no-slot, lease closed; other err:
+ *     probe-empty; a probe that cannot allocate its state does not run: blocked, what made it due kept, U4 R7), then
+ *     "display <k> attach" (ok: attached; "err no-slot": no-slot, lease closed; other err:
  *     attach-refused, lease closed; malformed, timeout, transport or no reply: uncertain: the lease kept, a detach owed,
  *     the probe due again after its acknowledgement).
  *   Exit (disp_free): as inactive, under one monotonic exit deadline (DISP_EXIT_MS by default) that bounds the first
@@ -58,6 +62,10 @@
  *     since the first refusal of the attempt (both read when the refusal arrives);
  *   the paced re-probe: DISP_REPROBE_MS after an empty probe returned (read when it returned); a hotplug event probes at
  *     once;
+ *   U4 R7 (QMAC 20261207T184945Z), a blocked pass: one that ends without acting on what is due (an unknown lease, an
+ *     unacknowledged owed detach, a probe that could not allocate its state) keeps it due (an overdue re-probe, a fresh
+ *     lease's probe, a hotplug event) and the next pass is DISP_POLL_MS after the outcome that stopped it (read when that
+ *     outcome arrived); disp_next_ms then reports that time, never an elapsed deadline the pass could not act on;
  *   the request bound (DISP_REQUEST_MS, panel_request's one deadline from the request's start) and the exit deadline
  *     (from disp_free's start) bound real waits and use CLOCK_MONOTONIC.
  *   U4 R4 (QMAC 20261207T173754Z): an unknown lease observation changes nothing that pass (no probe, attach, lease
@@ -122,7 +130,8 @@ void disp_free(disp_t *d);
  * and at each event a deadline measures (no caller-sampled time).  Returns the status after the pass. */
 disp_status_t disp_step(disp_t *d, bool hotplug);
 /* the milliseconds until the next pass is due on the schedule clock (DISP_POLL_MS at most; a lease retry or a paced
- * re-probe may be sooner) */
+ * re-probe may be sooner; U4 R7: after a blocked pass, its retry deadline, never an elapsed deadline it could not act
+ * on; 0 only for a deadline the next pass acts on, or a retry deadline that has itself elapsed) */
 int disp_next_ms(const disp_t *d);
 /* A NETLINK_KOBJECT_UEVENT message: true for a "change" of this card in the drm subsystem with HOTPLUG=1. */
 bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
