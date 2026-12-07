@@ -326,6 +326,27 @@ class SetDisplays(unittest.TestCase):
             self.assertNotEqual(rc, 0, f"{bad} accepted")
             self.assertEqual(n.conf(), before, f"{bad}: config unchanged")
 
+    def test_dp24_env_format_for_osxpve(self):
+        """R2: the env-var contract agreed with osx-over-proxmox (coordinator, 2026-12-07 ~21:00Z): osxpve writes
+        /run/qdev-host/VMID-gpu0r-display.env with QDEV_DISPLAY_PLUGIN_SUFFIX=,display-ports=N and
+        QDEV_DISPLAY_ARGS=--display-slot-p2p DIR, both "" without displays; `display-args --env` prints exactly that
+        file, so its writer needs no mapping.  Empty values leave a systemd ExecStart argv byte-identical (measured,
+        u7-systemd-expansion-receipt.txt); here: both assignments are present and empty."""
+        n = Node(self)
+        rc, out, err = n.qdevctl("display-args", VMID, "--env")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out, 'QDEV_DISPLAY_PLUGIN_SUFFIX=""\nQDEV_DISPLAY_ARGS=""\n')
+        rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1", "DP-2")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = n.qdevctl("display-args", VMID, "--env")
+        self.assertEqual((rc, err), (0, ""))
+        run = n.Q.RUN_DIR / f"{VMID}-gpu0r"
+        self.assertEqual(out, 'QDEV_DISPLAY_PLUGIN_SUFFIX=",display-ports=3"\n'
+                              f'QDEV_DISPLAY_ARGS="--display-slot-p2p {run}"\n')
+        rc, out, err = n.qdevctl("display-args", VMID)
+        self.assertEqual(out.splitlines(), ["PLUGIN_ARGS=display-ports=3", f"QDEV_ARGS=--display-slot-p2p {run}"],
+                         "the plain form is unchanged")
+
     def test_dp23_fifteen_is_the_limit(self):
         n = Node(self)
         rc, out, err = n.qdevctl("displays", VMID, *[f"DP-{i}" for i in range(15)])
