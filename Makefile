@@ -76,7 +76,7 @@ ifneq ($(VIDEOTOOLBOX),)
 PLUGINS += $(VT_DIR)/apple-videotoolbox.so
 endif
 
-all: qdev-host $(PLUGINS) tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client pve/libqdev-vugpu-guard.so tools/qdev-panelctl
+all: qdev-host $(PLUGINS) tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client pve/libqdev-vugpu-guard.so tools/qdev-panelctl qdev-disp
 
 vfu: $(VFU_LOCAL)/lib/libvfio-user.so.0
 
@@ -325,6 +325,7 @@ apple-videotoolbox-test:
 install: all
 	install -D -m 755 qdev-host $(DESTDIR)$(PREFIX)/bin/qdev-host
 	install -D -m 755 tools/qdev-panelctl $(DESTDIR)$(PREFIX)/bin/qdev-panelctl
+	install -D -m 755 qdev-disp $(DESTDIR)$(PREFIX)/bin/qdev-disp
 	install -D -m 644 qdp.h $(DESTDIR)$(PREFIX)/include/qdev-host/qdp.h
 	install -D -m 755 plugins/tb-vga/tb-vga.so $(DESTDIR)$(PREFIX)/lib/qdev-host/tb-vga.so
 	install -D -m 644 plugins/tb-vga/edid-1280x800.bin $(DESTDIR)$(PREFIX)/share/qdev-host/edid-1280x800.bin
