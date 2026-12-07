@@ -22,8 +22,48 @@
  *   F-03 an unsubmitted frame's destination returns only at the release of the caller's last reference;
  *   F-04 without the notifying entry point nothing is attached (the copy path);
  *   F-05 a final release made by the device loop itself (native reference already gone) returns the slot.
+ *
+ * Caller-side gates of QMetal's producer contract (consultation 184735Z items 2, 4, 5; qmu_owned_display_frame.h at
+ * QMetal R8 11571b7dc), the production grow/attach/settle/reap with these doubles:
+ *   F-09 D-LOCKORDER: while QMetal's attach holds its import, and while its forget waits, the plugin holds none of its
+ *        locks (scanout, device loop, render), and a final-release notification and a device-loop enqueue complete
+ *        (header: forget may block for a bounded import or drop; released() must take no lock an attach or forget
+ *        holder may hold - so the caller must hold none QMetal's progress needs);
+ *   F-10 D-SEAL / D-ALIAS: a generation's mapping is unmapped only after a forget of exactly its range returned and
+ *        after every frame attached into it was finally released (header: "the bytes may be unmapped then"); no attach
+ *        enters a range after its forget (the admission seal through unmap); one virtual range per backing page, and
+ *        a range attached again after its unmap names new backing only then.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* uniq-vgpu.c's own; these system headers now come first */
+#endif
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <pthread.h>
+/* F-10 ledger: QMetal-boundary events and the plugin's unmaps, in order (only while ev_on) */
+typedef struct { char kind; uintptr_t lo, hi; uint64_t ino, off; } SealEv;
+static SealEv seal_ev[256];
+static unsigned seal_n;
+static bool ev_on;
+static pthread_mutex_t seal_lock = PTHREAD_MUTEX_INITIALIZER;
+static void seal_add(char kind, uintptr_t lo, uintptr_t hi, uint64_t ino, uint64_t off)
+{
+    if (!ev_on) return;
+    pthread_mutex_lock(&seal_lock);
+    if (seal_n < sizeof(seal_ev) / sizeof(seal_ev[0])) seal_ev[seal_n++] = (SealEv){ kind, lo, hi, ino, off };
+    pthread_mutex_unlock(&seal_lock);
+}
+static int seal_munmap(void *addr, size_t len)
+{
+    seal_add('U', (uintptr_t)addr, (uintptr_t)addr + len, 0, 0);
+    return munmap(addr, len);
+}
+#define munmap seal_munmap
 #include "uniq-vgpu.c"
+#undef munmap
 #include <time.h>
 #ifndef PVG_D1_FINAL_RELEASE   /* a producer without the final-release return (the RED build): same double, no notify */
 typedef struct PvgDestRelease { uint32_t size, flags; void (*released)(void *); void *context; } PvgDestRelease;
@@ -41,6 +81,7 @@ typedef struct FakeFrame {
     bool has_release;
     PvgDestRelease rel;
     void *bytes;
+    size_t len;
     unsigned notified;
 } FakeFrame;
 #define H(ff) ((qmu_owned_display_frame *)(void *)(ff))
@@ -50,18 +91,29 @@ static void fake_drop(FakeFrame *ff)      /* one reference; the last is the fina
 {
     if (--ff->refs == 0 && ff->has_release) {
         ff->notified++;
+        seal_add('R', (uintptr_t)ff->bytes, (uintptr_t)ff->bytes + ff->len, 0, 0);   /* released() runs now */
         ff->rel.released(ff->rel.context);
     }
 }
 static void test_release(qmu_owned_display_frame *frame) { fake_drop((FakeFrame *)(void *)frame); }
 static int attach_result = 1;      /* what QMetal's attach returns: 1 attached, 0 refused, -1 error */
+static PvgState *ev_state;         /* F-10: the state whose backing identity an attach records */
+static void (*attach_hold)(void);  /* F-09: runs inside the attach, as QMetal's held import would */
 static int test_attach_notify(qmu_owned_display_frame *f, void *bytes, size_t length, uint32_t stride, int fd,
                               uint64_t off, const void *release)
 {
     FakeFrame *ff = (FakeFrame *)(void *)f;
-    (void)length; (void)stride; (void)fd; (void)off;
+    (void)stride; (void)fd; (void)off;
+    if (attach_hold) attach_hold();
     if (attach_result != 1) return attach_result;   /* not attached: QMetal never notifies (header) */
+    if (ev_on && ev_state) {   /* the device loop: the current generation's memfd and offset are the backing */
+        struct stat st;
+        fstat(ev_state->scan.fd, &st);
+        seal_add('A', (uintptr_t)bytes, (uintptr_t)bytes + length, (uint64_t)st.st_ino,
+                 (uint64_t)((uint8_t *)bytes - ev_state->scan.map));
+    }
     ff->bytes = bytes;
+    ff->len = length;
     if (release) { ff->rel = *(const PvgDestRelease *)release; ff->has_release = true; }
     return 1;
 }
@@ -80,7 +132,17 @@ static qmu_status test_terminal_copy(qmu_owned_display_frame *frame, qmu_display
     out->pixels = pixels; out->width = width; out->height = height; out->stride = stride; out->frame_expected = 1;
     return QMU_OK;
 }
-static struct qmu_vulkan_ctx *test_get_vulkan(qmu_session *s) { (void)s; return NULL; }
+static struct qmu_vulkan_ctx *vk_ret;   /* NULL except in F-09/F-10, which need the grow's forget */
+static struct qmu_vulkan_ctx *test_get_vulkan(qmu_session *s) { (void)s; return vk_ret; }
+static void (*forget_hold)(void);       /* F-09: runs inside the forget, as QMetal's wait for a held import would */
+static unsigned forgets;
+static void test_forget(struct qmu_vulkan_ctx *vk, const void *base, size_t length)
+{
+    (void)vk;
+    forgets++;
+    if (forget_hold) forget_hold();
+    seal_add('F', (uintptr_t)base, (uintptr_t)base + length, 0, 0);   /* recorded as it returns */
+}
 static qdp_host_ops hops = { .size = sizeof(qdp_host_ops), .frame_ready = test_frame_ready };
 static struct pvg_qmu_vt vt;
 static pthread_t loop;
@@ -416,6 +478,177 @@ static void test_drained_at_stop(void)
     pvg_qvt = NULL; free(s);
 }
 #endif
+#ifdef PVG_D1_FINAL_RELEASE_R2
+/* F-09 D-LOCKORDER: a helper thread, started from inside QMetal's attach (its held import) or forget (its wait), must
+ * find every plugin lock free, complete a final-release notification and a device-loop enqueue, within 2 s.  With
+ * -DL125_LOCKORDER_NEGATIVE_CONTROL the hold itself keeps the scanout lock (a caller that held it across the call):
+ * the helper's check must then fail - the oracle's discriminating control. */
+static PvgState *lk_state;
+static FakeFrame *lk_other;
+static bool lk_ok;
+static unsigned lk_runs;
+static void lk_noop(void *opaque) { (void)opaque; }
+static void *lk_helper(void *opaque)
+{
+    PvgState *s = opaque;
+    bool ok = true;
+    if (pthread_mutex_trylock(&s->scan.lock) == 0) pthread_mutex_unlock(&s->scan.lock); else ok = false;
+    if (pthread_mutex_trylock(&s->loop_lock) == 0) pthread_mutex_unlock(&s->loop_lock); else ok = false;
+    if (pthread_mutex_trylock(&s->render_lock) == 0) pthread_mutex_unlock(&s->render_lock); else ok = false;
+    if (lk_other && lk_other->refs > 0) fake_drop(lk_other);   /* a QMetal thread's final release, meanwhile */
+    PvgJob *job = g_new0(PvgJob, 1);
+    job->fn = lk_noop;
+    pvg_loop_enqueue(s, job);                                   /* a device-loop enqueue, meanwhile */
+    lk_ok = ok;
+    return NULL;
+}
+static void lk_hold(void)
+{
+    pthread_t t;
+    lk_runs++;
+#ifdef L125_LOCKORDER_NEGATIVE_CONTROL
+    pthread_mutex_lock(&lk_state->scan.lock);
+#endif
+    if (pthread_create(&t, NULL, lk_helper, lk_state)) { perror("pthread_create"); exit(2); }
+    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 2;
+    if (pthread_timedjoin_np(t, NULL, &until) != 0) { lk_ok = false; pthread_detach(t); }   /* a wait cycle */
+#ifdef L125_LOCKORDER_NEGATIVE_CONTROL
+    pthread_mutex_unlock(&lk_state->scan.lock);
+#endif
+}
+static void grow_call(void *opaque);
+static void test_lock_order(void)
+{
+    PvgState *s = create_state(true);
+    vt.display_forget_destinations = test_forget;
+    vk_ret = (struct qmu_vulkan_ctx *)(uintptr_t)1; forgets = 0;
+    frame_w(s, 0xA1, 32); fetch(s);
+    FakeFrame other = { 0 };
+    PvgFrameJob *ojob = attach(s, &other);   /* a destination whose final release comes during the next calls */
+    int oc = ojob->dest_slot1 - 1;
+    if (oc < 0) { fprintf(stderr, "invalid fixture\n"); exit(2); }
+    other.refs = 1;
+    lk_state = s; lk_other = &other; lk_ok = false; lk_runs = 0;
+    FakeFrame ff = { 0 };
+    attach_hold = lk_hold;
+    PvgFrameJob *job = attach(s, &ff);       /* the production attach on the device loop; QMetal holds its import */
+    attach_hold = NULL;
+    check(lk_runs == 1 && lk_ok && other.notified == 1 && job->dest_slot1 != 0,
+          "F-09a during QMetal's held import (attach) the plugin holds no scanout, loop or render lock; a final "
+          "release and a loop enqueue made meanwhile complete");
+    SlotState ko = { oc, 0, 0, &other };
+    check(settle_until(s, p_returned, &ko), "F-09b that final release returns its slot after the attach");
+    ff.refs = 1; lk_other = &ff; lk_ok = false; lk_runs = 0;
+    forget_hold = lk_hold;
+    pvg_loop_run_sync(s, grow_call, s);      /* the production grow: forget of the retiring generation */
+    forget_hold = NULL;
+    check(forgets == 1 && lk_runs == 1 && lk_ok && ff.notified == 1,
+          "F-09c while QMetal's forget waits (grow) the plugin holds no scanout, loop or render lock; a final release "
+          "and a loop enqueue made meanwhile complete");
+    vk_ret = NULL; lk_state = NULL; lk_other = NULL;
+    g_free(job); g_free(ojob);
+    destroy_state(s);
+}
+
+/* F-10 D-SEAL / D-ALIAS: the ledger of attaches (A), forgets (F, at their return), final releases (R, released()
+ * entry) and the plugin's unmaps (U) across two grows */
+static int ev_find(char kind, uintptr_t lo, uintptr_t hi, int from)
+{
+    for (unsigned i = (unsigned)from; i < seal_n; i++)
+        if (seal_ev[i].kind == kind && seal_ev[i].lo == lo && seal_ev[i].hi == hi) return (int)i;
+    return -1;
+}
+static bool ev_overlap(const SealEv *a, const SealEv *b) { return a->lo < b->hi && b->lo < a->hi; }
+static bool unmapped_between(const SealEv *range, unsigned from, unsigned to)
+{
+    for (unsigned k = from + 1; k < to; k++)
+        if (seal_ev[k].kind == 'U' && seal_ev[k].lo <= range->lo && range->hi <= seal_ev[k].hi) return true;
+    return false;
+}
+static void grow128_call(void *opaque) { pvg_publish_display_mode(opaque, 128, 128, 0, 0); }
+static void test_seal(void)
+{
+    PvgState *s = create_state(true);
+    vt.display_forget_destinations = test_forget;
+    vk_ret = (struct qmu_vulkan_ctx *)(uintptr_t)1;
+#ifdef L125_SEAL_NEGATIVE_CONTROL
+    vk_ret = NULL;   /* the control: the grow then unmaps generations it never forgot - F-10a/F-10c must fail */
+#endif
+    ev_state = s; seal_n = 0; ev_on = true;
+    frame_w(s, 0xA1, 32); fetch(s);
+    const uintptr_t g1lo = (uintptr_t)s->scan.map, g1hi = g1lo + s->scan.slot_size * s->scan.nslots;
+    const int gen1_fd = s->scan.fd;
+    FakeFrame a = { 0 };
+    PvgFrameJob *ja = attach(s, &a);
+    if (!ja->dest_slot1) { fprintf(stderr, "invalid fixture: no gen1 destination\n"); exit(2); }
+    a.refs = 1;                                               /* held across the grow */
+    pvg_loop_run_sync(s, grow_call, s);                       /* gen2: forget of gen1 */
+    s->rendering_frame_width = s->rendering_frame_height = 64;
+    const uintptr_t g2lo = (uintptr_t)s->scan.map, g2hi = g2lo + s->scan.slot_size * s->scan.nslots;
+    const int gen2_fd = s->scan.fd;
+    FakeFrame b = { 0 };
+    PvgFrameJob *jb = attach(s, &b);   /* a later attach, after gen1's forget while gen1 is still mapped (held) */
+    if (!jb->dest_slot1) { fprintf(stderr, "invalid fixture: no gen2 destination\n"); exit(2); }
+    b.refs = 1;
+    fake_drop(&b);                                            /* gen2's frame released BEFORE gen2 retires */
+    SlotState kb = { jb->dest_slot1 - 1, 0, 0, &b };
+    const bool b_back = settle_until(s, p_returned, &kb);
+    fetch(s); frame_w(s, 0xB2, 64); fetch(s);                 /* both fetched buffers in gen2: only a pins gen1 */
+    const bool kept = s->scan.held_gen == s->scan.gen && s->scan.prev_held_gen == s->scan.gen &&
+                      holds(s, p_gen1_kept, &gen1_fd);
+    fake_drop(&a);                                            /* gen1's frame: its final release */
+    const bool freed1 = settle_until(s, p_gen1_freed, &gen1_fd);
+    pvg_loop_run_sync(s, grow128_call, s);                    /* gen3: forget of gen2 */
+    s->rendering_frame_width = s->rendering_frame_height = 128;
+    fetch(s); frame_w(s, 0xC3, 128); fetch(s);
+    const bool freed2 = settle_until(s, p_gen1_freed, &gen2_fd);
+    ev_on = false;
+
+    const int a_at = ev_find('A', (uintptr_t)a.bytes, (uintptr_t)a.bytes + a.len, 0);
+    const int f1 = ev_find('F', g1lo, g1hi, 0), r_a = ev_find('R', (uintptr_t)a.bytes, (uintptr_t)a.bytes + a.len, 0);
+    const int u1 = ev_find('U', g1lo, g1hi, 0);
+    check(kept && freed1 && a_at >= 0 && f1 > a_at && r_a > f1 && u1 > r_a && ev_find('U', g1lo, g1hi, u1 + 1) < 0,
+          "F-10a a generation holding a frame's destination is forgotten at its grow, stays mapped until that frame's "
+          "final release, and is unmapped once, after it (A < F < R < U)");
+    bool late = false;
+    for (unsigned i = (unsigned)(f1 >= 0 ? f1 : 0) + 1; i < seal_n; i++) {
+        const SealEv g1 = { 'U', g1lo, g1hi, 0, 0 };
+        if (seal_ev[i].kind == 'A' && ev_overlap(&seal_ev[i], &g1) && !unmapped_between(&g1, (unsigned)f1, i))
+            late = true;
+    }
+    check(f1 >= 0 && !late && (uintptr_t)b.bytes >= g2lo && (uintptr_t)b.bytes + b.len <= g2hi,
+          "F-10b no attach enters a forgotten generation's range while it is mapped (admission seal through unmap): "
+          "the later attach takes the new generation");
+    const int r_b = ev_find('R', (uintptr_t)b.bytes, (uintptr_t)b.bytes + b.len, 0);
+    const int f2 = ev_find('F', g2lo, g2hi, 0), u2 = ev_find('U', g2lo, g2hi, 0);
+    check(b_back && freed2 && r_b >= 0 && f2 > r_b && u2 > f2,
+          "F-10c a generation whose frames were all released first is unmapped only after its forget returned "
+          "(R < F < U)");
+    bool alias = false;
+    for (unsigned i = 0; i < seal_n; i++) {
+        if (seal_ev[i].kind != 'A') continue;
+        for (unsigned j = i + 1; j < seal_n; j++) {
+            if (seal_ev[j].kind != 'A') continue;
+            const bool same_backing = seal_ev[i].ino == seal_ev[j].ino;
+            const bool va_overlap = ev_overlap(&seal_ev[i], &seal_ev[j]);
+            const uint64_t li = seal_ev[i].hi - seal_ev[i].lo, lj = seal_ev[j].hi - seal_ev[j].lo;
+            const bool page_overlap = same_backing && seal_ev[i].off < seal_ev[j].off + lj &&
+                                      seal_ev[j].off < seal_ev[i].off + li;
+            if (va_overlap && !(same_backing && seal_ev[i].off == seal_ev[j].off) &&
+                !unmapped_between(&seal_ev[i], i, j))
+                alias = true;    /* one virtual range naming other backing while the first is still mapped */
+            if (page_overlap && seal_ev[i].lo - seal_ev[i].off != seal_ev[j].lo - seal_ev[j].off)
+                alias = true;    /* the same backing pages attached at a second virtual address */
+        }
+    }
+    check(!alias && seal_n < sizeof(seal_ev) / sizeof(seal_ev[0]),
+          "F-10d non-aliasing: every attached virtual range names one backing (memfd, offset), and backing pages are "
+          "attached at one virtual address only, until their unmap");
+    vk_ret = NULL; ev_state = NULL;
+    g_free(ja); g_free(jb);
+    destroy_state(s);
+}
+#endif
 
 int main(void)
 {
@@ -427,6 +660,8 @@ int main(void)
 #endif
 #ifdef PVG_D1_FINAL_RELEASE_R2
     test_drained_at_stop();
+    test_lock_order();
+    test_seal();
 #else
     check(false, "F-08 needs the final-release thread's drain at stop (PVG_D1_FINAL_RELEASE_R2)");
 #endif
