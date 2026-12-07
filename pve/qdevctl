@@ -19,8 +19,12 @@
                                extra host displays: connector k of the display source's (gpu0r's) KMS card shows the
                                guest's display slot k while the VM owns the panel; one qdev-host-disp@VMID-disp<k>
                                unit each, from the VM's next start. Without arguments: show them.
-  qdevctl display-args VMID    PLUGIN_ARGS=display-ports=N and QDEV_ARGS=--display-slot-p2p DIR for a display source
-                               that another tool starts
+  qdevctl display-args VMID [--env]
+                               PLUGIN_ARGS=display-ports=N and QDEV_ARGS=--display-slot-p2p DIR for a display source
+                               that another tool starts; --env: QDEV_DISPLAY_PLUGIN_SUFFIX=",display-ports=N" and
+                               QDEV_DISPLAY_ARGS="--display-slot-p2p DIR" (both "" without displays), an
+                               EnvironmentFile for an ExecStart with --plugin-args ARGS${QDEV_DISPLAY_PLUGIN_SUFFIX}
+                               and $QDEV_DISPLAY_ARGS
 
 TB bus devices are QEMU's own: --plugin tb-pci (--args 'host=0000:06:00.0', PVE's hostpciN
 syntax), tb-net (--args 'virtio,bridge=vmbr0[,tag=N]', PVE's netN syntax), tb-xhci (a USB
@@ -218,6 +222,12 @@ def cmd_displays(a):
 
 def cmd_display_args(a):
     ports, opts = Q.display_source_args(a.vmid, Q.load_conf(a.vmid))
+    if a.env:
+        # the display env file of the env-var contract with osx-over-proxmox (/run/qdev-host/VMID-gpu0r-display.env):
+        # gpu0r's ExecStart carries --plugin-args ...${QDEV_DISPLAY_PLUGIN_SUFFIX} and $QDEV_DISPLAY_ARGS; "" = no change
+        print(f'QDEV_DISPLAY_PLUGIN_SUFFIX="{"," + ports if ports else ""}"')
+        print(f'QDEV_DISPLAY_ARGS="{" ".join(opts)}"')
+        return 0
     if ports:
         print(f"PLUGIN_ARGS={ports}")
         print("QDEV_ARGS=" + " ".join(opts))
@@ -369,7 +379,10 @@ def main():
     s.set_defaults(fn=cmd_displays)
     s = sub.add_parser("display-args", help="the display source's additions (PLUGIN_ARGS=, QDEV_ARGS= lines) for a "
                                             "tool that starts it itself")
-    s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_display_args)
+    s.add_argument("vmid", type=int)
+    s.add_argument("--env", action="store_true", help="QDEV_DISPLAY_PLUGIN_SUFFIX= and QDEV_DISPLAY_ARGS= lines (an "
+                   "EnvironmentFile; both \"\" without displays) for an ExecStart that references them")
+    s.set_defaults(fn=cmd_display_args)
     s = sub.add_parser("tb-boot", help=argparse.SUPPRESS); s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_tb_boot)
     s = sub.add_parser("migrate-args", help="rewrite qdev-host's shared memory args of the form before 0.6.8 (size in "
                                             "args) so the size follows the VM's memory; the package runs it on upgrade")
