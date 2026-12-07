@@ -20,6 +20,7 @@
 #include <glib-unix.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -65,6 +66,7 @@ struct kms {
     guint zc_park;                                 /* KMS-ZC-SCALE: both display exits refused, retried (zc_scaled_exit) */
     bool resume_copy;                              /* the CRTC was turned off by zc_scaled_exit: kms_update sets it again */
     unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
+    bool zc_sync_logged;                           /* KMS-ZC-CACHE-01: a refused DMA_BUF_IOCTL_SYNC was reported once */
     void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
@@ -298,12 +300,45 @@ out:
     return e;
 }
 
+/* KMS-ZC-CACHE-01 (lane L123, apple-virgl analysis/20261207-L123-VM104-COMPRESSOR-PANIC.md): the producer writes every
+ * frame into its slot through a CPU mapping of the memfd (the plugin's copy, owed copy or black fill), and the display
+ * engine reads the slot through the dma-buf imported once per slot (zc_slot_get).  On a display engine that is not
+ * IO-coherent (the Snapdragon laptop's display-subsystem@ae00000 has no dma-coherent property) the import's one-time map
+ * cleans the caches only for the bytes of that moment, so lines of a later frame still dirty in a CPU cache are read from
+ * memory with an older frame's bytes: stale rows that move from flip to flip.  The dma-buf rule for CPU access
+ * (DMA_BUF_IOCTL_SYNC, Documentation/driver-api/dma-buf.rst "CPU Access to DMA Buffer Objects") brackets it with
+ * SYNC_START / SYNC_END; udmabuf turns SYNC_END | WRITE into dma_sync_sgtable_for_device (a clean to the point of
+ * coherency on such a system, nothing on an IO-coherent one).  The producer's write is complete when its frame is
+ * published (custody QDP_F_SCANOUT_RETAIN2: a published, scanned or pending slot is never written), so the bracket is
+ * issued here, right before each commit that makes the display read the slot.  A refusal (an old kernel without the
+ * udmabuf CPU-access hooks) is reported once and the commit goes ahead as before. */
+static void zc_slot_sync(kms_t *k, int i)
+{
+    const char *step = "SYNC_START";
+    struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+    int r, tries = 0;
+    while ((r = ioctl(k->zc[i].dmabuf, DMA_BUF_IOCTL_SYNC, &s)) < 0 && (errno == EINTR || errno == EAGAIN) && ++tries < 8) {}
+    if (r == 0) {
+        step = "SYNC_END";
+        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+        tries = 0;
+        while ((r = ioctl(k->zc[i].dmabuf, DMA_BUF_IOCTL_SYNC, &s)) < 0 && (errno == EINTR || errno == EAGAIN) && ++tries < 8) {}
+        if (r == 0) return;
+    }
+    if (!k->zc_sync_logged) {
+        k->zc_sync_logged = true;
+        LOG("zero-copy: DMA_BUF_IOCTL_SYNC %s on slot offset %u: %s (a display that is not IO-coherent may show stale rows; "
+            "reported once)", step, k->zc[i].offset, strerror(errno));
+    }
+}
+
 /* the mode set that starts (or re-places) zero-copy: SETCRTC straight to the slot's fb, or with f (KMS-ZC-SCALE) the
  * atomic commit scaling it into f (the old picture, ours or not, stays until this commit replaces it); the sink's mode is
  * the caller's to commit after this acknowledgement.  A refused scaled commit is the caller's to log (*why, *err). */
 static bool zc_modeset(kms_t *k, int i, const drmModeModeInfo *mode, const fit_t *f, const char **why, int *err)
 {
     uint32_t plane = 0;
+    zc_slot_sync(k, i);                            /* KMS-ZC-CACHE-01: the producer's CPU write, visible to the display */
     if (f) {
         const char *w = NULL;
         int e = scaled_commit(k, k->zc[i].fb, mode, k->zc[i].w, k->zc[i].h, f, &plane, &w);
@@ -422,6 +457,7 @@ static void zc_try_flip(kms_t *k)
 {
     if (k->zc_pend || !k->zc_want) return;
     if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; return; }
+    zc_slot_sync(k, k->zc_want - 1);               /* KMS-ZC-CACHE-01: the producer's CPU write, visible to the display */
     int r = drmModePageFlip(k->fd, k->crtc_id, k->zc[k->zc_want - 1].fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r == 0) {
         k->zc_pend = k->zc_want; k->zc_want = 0; k->zc_refusals = 0;
