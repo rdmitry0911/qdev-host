@@ -163,6 +163,7 @@ qdev-host --plugin plugins/tb-vga/tb-vga.so --socket /run/qdev/tbvga0.sock \
 | `--socket PATH` | vfio-user socket QEMU connects to (unix socket paths are limited to 107 bytes) |
 | `--plugin-args STR` | plugin options, see the plugin's README |
 | `--display-p2p PATH` | `org.qemu.Display1` peer-to-peer server socket; each client gets its own object tree |
+| `--display-slot-p2p DIR` | one more such server per guest display slot k the plugin exports (qdp v5 `get_scanout_port` / `frame_ready_port`; uniq-vgpu `display-ports=N`: k = 1..N-1): `DIR/display<k>.sock`, one Console (head 0) showing slot k, no keyboard, mouse, cursor, clipboard or audio, `SetUIInfo` unsupported |
 | `--display-bus ADDR` | join a message bus (`unix:path=…`) and own `--display-name` (default `org.qemu`, what QSM Direct expects) |
 | `--vm-name NAME` | `org.qemu.Display1.VM.Name` |
 | `--dump-dir DIR` | `SIGUSR1` writes `qdev-fb-N.ppm` there |
