@@ -103,6 +103,8 @@ bool kms_is_owner(kms_t *k) { (void)k; return true; }
 int kms_take(kms_t *k) { (void)k; return 0; }
 int kms_release(kms_t *k) { (void)k; return -ENOTSUP; }
 const char *kms_release_failed(const kms_t *k) { (void)k; return NULL; }
+/* L118 U5: qdev-host.c's "panel lease" links this; the fetch contract never leases */
+int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (void)name; (void)info; return -ENOTSUP; }
 bool kms_blank(kms_t *k) { (void)k; return false; }
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
 const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
