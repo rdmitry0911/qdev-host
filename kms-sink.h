@@ -54,6 +54,30 @@ int  kms_release(kms_t *k);
  *     before records and CRTCs are counted.  U5 R3: an unrevoked record whose lessee the kernel no longer lists (its
  *     file closed) owes the same off (its CRTC may still scan): it goes only once that off is done.
  *   kms_leases: the number of lease records. */
+/* L118 U6b-2 DISP-SLOT-SCANOUT-01: a sink on a DRM lessee's fd, for the per-connector display process (<vmid>-disp<k>)
+ * that holds a lease of its connector and one CRTC from its VM's gpu0r (kms_lease below, "panel lease" on the control
+ * socket) and scans its guest display slot's frames out there.
+ *   kms_open_lessee: lfd is the lessee's DRM fd, borrowed: the sink never closes it (its holder does, after the CRTC off:
+ *     disp-follow.c), never calls SET_MASTER or DROP_MASTER (drm_auth.c refuses both to a lessee; a lessee is current
+ *     master while its lessor is), and sees only its leased objects (a lessee's GETRESOURCES lists the leased connector
+ *     and CRTC; the kernel added that CRTC's own primary and cursor planes to the lease).  connector_id / crtc_id: the
+ *     leased ones; 0 takes the lease's only connector / CRTC; one the lease does not list fails the open.  The CRTC's
+ *     index (possible_crtcs bit) is its index in the lessee's CRTC list (drm_lease_filter_crtcs).  NULL on failure.
+ *   It scans out as an owner sink does: kms_scanout (copy; zero-copy; scaled zero-copy), kms_update, kms_cursor;
+ *     kms_scanout(enabled false) is the scanout off.
+ *   KMS-ZC-CACHE-01 R2 (lane L123, qdev-host 67e0b33): the writer of a scanout buffer brackets its CPU writes.  A
+ *     zero-copy slot is written and bracketed by its producer (the uniq-vgpu plugin) before it is published, so the sink
+ *     issues no sync for it.  The lessee sink's own CPU writes - the copy path's frame buffers (the copied damage, the
+ *     redraw and black fills, the software cursor) and the cursor plane's buffers - are bracketed by the sink:
+ *     DMA_BUF_IOCTL_SYNC START | WRITE before the first byte and END | WRITE after the last, on a dma-buf export of that
+ *     dumb buffer (drmPrimeHandleToFD, made once per buffer), both before the commit (SETCRTC, PAGE_FLIP, SetCursor2)
+ *     that makes the display read it.  An export or a bracket refused is reported once and the write goes ahead as
+ *     before.  (The owner sink of the panel is unchanged: its buffers are outside this lane's scope.)
+ *   kms_take: 0, nothing done (no master of its own); kms_release and kms_lease: -EPERM, nothing done.
+ *   kms_close: the cursor plane cleared; when anything of the sink's may be on the CRTC, the CRTC off (SETCRTC fb 0 on
+ *     lfd; a refusal is logged and the close goes on: the lease holder's off before its close and the lessor's lease
+ *     end still owe it); then the imports and frame buffers released.  lfd stays open; no CRTC is restored. */
+kms_t *kms_open_lessee(int lfd, uint32_t connector_id, uint32_t crtc_id, bool verbose);
 typedef struct { uint32_t lessee_id, connector_id, crtc_id; } kms_lease_info_t;
 int  kms_lease(kms_t *k, const char *name, kms_lease_info_t *info);
 int  kms_leases(const kms_t *k);
