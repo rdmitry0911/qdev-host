@@ -65,6 +65,30 @@ static struct {
 static bool poll_idle; static double last_damage_t;
 
 static kms_t *kms;
+/* L124 QDEVHOST-PANEL-BAR0-01: a panel transition in flight (kx_begin .. kx_done).  Its DRM ioctls - which wait for a
+ * modeset lock as long as another DRM client holds it (stand, boot series 02-09: 3.6-32 s behind the fbdev client's DP
+ * hotplug probe) - run on the transition's own thread while the sink is held (kms_hold): this main loop, which serves the
+ * guest's BAR0 (vfu_run_ctx) and the control socket, calls nothing of the sink meanwhile and goes on.  The sink calls it
+ * skips are owed (presented or recorded once the transition ended).  One transition at a time: another take, release
+ * or lease meanwhile answers "err busy".  The loop does the rest of the transition before and after its thread: the
+ * owner record, the take's present (kms_scanout / kms_blank: D-KMS-OWNER-FRAME-IOCTLS), the replies. */
+typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK } kx_kind_t;
+static struct {
+    kx_kind_t kind;
+    bool held;                     /* the sink is held (every kind but KX_HANDBACK, which touches no DRM) */
+    void *client;                  /* the ctl_t owed the reply; NULL: none (the start), or the client went away */
+    pthread_t thread;
+    bool threaded;
+    double t0, t_thread;           /* begin; the thread's own duration (s) */
+    bool zc;                       /* the sink was zero-copy when held */
+    bool scanout_owed, cursor_owed;
+    int r;                         /* kms_take / kms_release result, or kms_lease's fd or -errno */
+    char lease_name[64];
+    kms_lease_info_t li;
+    double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
+    int handback_ms;               /* KX_HANDBACK: its bound */
+    char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
+} kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
@@ -619,7 +643,7 @@ static gboolean disp_tick(gpointer data)
     if (!disp.cur.enabled) return G_SOURCE_CONTINUE;
     /* nobody needs damage rectangles: zero-copy KMS reads the memfd itself, no Display1 listener
      * is attached and no screendump waits for a frame */
-    if (listeners->len == 0 && !ctl_shots_pending() && (!kms || kms_zero_copy(kms))) { disp.shadow_stale = true; return G_SOURCE_CONTINUE; }
+    if (listeners->len == 0 && !ctl_shots_pending() && (!kms || (kx.held ? kx.zc : kms_zero_copy(kms)))) { disp.shadow_stale = true; return G_SOURCE_CONTINUE; }
     bool baseline = disp.shadow_stale;   /* the shadow is old: this compare only refreshes it, it is no new frame */
     if (disp.shadow_stale) { memset(disp.shadow, 0xff, (size_t)disp.cur.width * 4 * disp.cur.height); disp.shadow_stale = false; }
     int x, y, w, h;
@@ -719,7 +743,7 @@ static void print_stats(bool reset)
             g_hash_table_size(dma_map), dma_bytes >> 20, hstat.quiesce, hstat.cursor_sent, __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), disp.flips);
     char intx[1024];
     if (*plugin_intx_tokens(intx, sizeof(intx))) LOG("stats: plugin %s", intx);
-    if (kms) kms_stats(kms, stderr, reset);
+    if (kms && !kx.held) kms_stats(kms, stderr, reset);   /* L124: a held sink is the transition's */
     if (reset) memset(&tstat, 0, sizeof(tstat));
 }
 static gboolean on_sigusr2(gpointer data) { print_stats(true); return G_SOURCE_CONTINUE; }
@@ -734,8 +758,12 @@ static void disp_fetch_ready(void *ctx)
     disp.zc_wait = false;
     disp_take_frame();
 }
+/* L124 QDEVHOST-PANEL-BAR0-01: while a transition holds the sink, its scanout, damage and (zero-copy) flips are owed:
+ * the whole current scanout goes to the sink once the transition ended (kx_done).  A zero-copy flip keeps the host from
+ * fetching a newer slot until then (disp.zc_wait, as a flip in flight does: the producer keeps the scanned slot). */
 static void kms_sink_scanout(sink_t *s)
 {
+    if (kx.held) { kx.scanout_owed = true; return; }
     if (kms_zero_copy(kms))
         kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
     if (kms_scanout(kms, disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
@@ -744,12 +772,14 @@ static void kms_sink_scanout(sink_t *s)
 }
 static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
+    if (kx.held) { kx.scanout_owed = true; return; }
     kms_update(kms, disp.pix, disp.cur.stride, x, y, w, h);
 }
 /* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset); copy mode reads disp.pix.  KMS-ZC-FLIP-01: the slot
  * change is a page flip at vblank; no other slot is fetched until it completed (disp.zc_wait, disp_fetch_ready) */
 static void kms_sink_flip(sink_t *s)
 {
+    if (kx.held) { if (kx.zc) { disp.zc_wait = true; kx.scanout_owed = true; } return; }
     if (!kms_zero_copy(kms)) return;
     disp.zc_wait = true;
     kms_sink_scanout(s);
@@ -758,6 +788,7 @@ static void kms_sink_flip(sink_t *s)
 static gboolean kms_hotplug_poll(gpointer data)
 {
     static char last[32];
+    if (kx.held) return G_SOURCE_CONTINUE;         /* L124: a held sink is the transition's; the next poll looks */
     const char *st = kms_connector_status(kms);
     if (last[0] && strcmp(last, st) != 0) {
         LOG("%s: %s -> %s", kms_connector_name(kms), last, st);
@@ -773,6 +804,16 @@ static gboolean kms_hotplug_poll(gpointer data)
 static int panel_publish(bool owner, int lock_ms);
 static void host_exit(int status)
 {
+    /* L124 QDEVHOST-PANEL-BAR0-01: a transition in flight ends first (its thread may wait in the kernel for a modeset
+     * lock); then the sink is this loop's again and closes as usual (master goes with the close, then display-owner).
+     * Its client gets no reply: the instance is going away. */
+    if (kx.kind && kx.threaded) {
+        LOG("kms: exit: waiting for the panel transition in flight");
+        pthread_join(kx.thread, NULL);
+        kx.threaded = false;
+    }
+    if (kx.held) { kms_unhold(kms); kx.held = false; }
+    kx.kind = KX_NONE;
     print_stats(false);    /* L93: irqs / irqs dropped of this instance reach the journal at every orderly exit */
     bool owned = kms && kms_is_owner(kms);        /* PANEL-HANDOVER-01: master goes with the close, then display-owner */
     if (kms) kms_close(kms);
@@ -826,7 +867,7 @@ static void dump_ppm(void)
 static gboolean on_sigusr1(gpointer data)
 {
     dump_ppm();
-    if (kms) {
+    if (kms && !kx.held) {                         /* L124: a held sink is the transition's */
         g_autofree char *name = g_strdup_printf("%s/qdev-kms-%u.ppm", opt.dump_dir, dump_count);
         if (!kms_dump_front(kms, name) && errno != ENODATA) LOG("dump: %s: %s", name, strerror(errno));
     }
@@ -901,10 +942,11 @@ static void panel_held(int lock_ms, char *why, size_t n)
  * (panel_held; after a failed record write, one more try that does not wait for the lock).
  * R5: deadline is the start's absolute deadline (now_s() time), or 0 for the control verbs; each record-lock wait takes
  * its bound right before it (lock_bound), so local work in between counts against the start's budget. */
-static int panel_take(bool present, double deadline, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
+/* L124 QDEVHOST-PANEL-BAR0-01: panel_take_finish is the main loop's part after kms_take returned r (on the transition's
+ * thread, or here); was_owner: the sink held master before it */
+static int panel_take_finish(int r, bool was_owner, bool present, double deadline, char *why, size_t n, uint32_t *w,
+                             uint32_t *h, uint32_t *hz)
 {
-    bool was_owner = kms_is_owner(kms);
-    int r = kms_take(kms);
     if (r == -EBUSY) { snprintf(why, n, "busy: another process holds the panel (DRM master)"); return r; }
     if (r < 0) { snprintf(why, n, "drmSetMaster: %s", strerror(-r)); return r; }
     if (present && !(was_owner && kms_mode(kms, w, h, hz))) {
@@ -937,10 +979,16 @@ static int panel_take(bool present, double deadline, char *why, size_t n, uint32
     }
     return 0;
 }
-
-static int panel_release(char *why, size_t n)
+/* all on the main loop: for a sink that already holds master (kms_take returns at once) */
+static int panel_take(bool present, double deadline, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
 {
-    int r = kms_release(kms);
+    bool was_owner = kms_is_owner(kms);
+    return panel_take_finish(kms_take(kms), was_owner, present, deadline, why, n, w, h, hz);
+}
+
+/* L124: the main loop's part after kms_release returned r */
+static int panel_release_finish(int r, char *why, size_t n)
+{
     if (r < 0) { release_why(why, n, r); return r; }
     int pr = panel_publish(false, PANEL_OWNER_LOCK_MS);
     if (pr < 0) {
@@ -950,6 +998,7 @@ static int panel_release(char *why, size_t n)
     }
     return 0;
 }
+static int panel_release(char *why, size_t n) { return panel_release_finish(kms_release(kms), why, n); }
 
 /* exit() paths other than host_exit (host_log_exit after a start-up failure): the kernel releases master with the file */
 static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(false, PANEL_OWNER_LOCK_MS); }
@@ -974,15 +1023,28 @@ static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(fal
  * write and the held record) take what is left right before each wait (finding 1); an instance with no panel id says
  * held and unrecorded, recovered by "panel release" on its own control socket (finding 2). */
 #define PANEL_START_BUDGET_MS 5000
+/* L124 QDEVHOST-PANEL-BAR0-01: the start runs as a transition (KX_START): this thread part - the recorded owner's
+ * resolution, its release request, the waits for it and the take's DRM part (kms_take, an EBUSY tried again within the
+ * budget) - on the transition's thread, which touches nothing of the main loop but the held sink and kx.prev /
+ * kx.prev_sock; the rest (present, record, degraded or standby outcome, the hand-back) in panel_start_finish on the
+ * loop.  The same order, bounds and log lines as when it all ran on the loop. */
+static void kx_begin(kx_kind_t kind, void *client);
 static gboolean panel_start_cb(gpointer data)
 {
     (void)data;
-    char why[320], cur[PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
-    char prev[PANEL_ID_MAX] = "", prev_sock[4096] = "";   /* the owner that released the panel for this start */
-    uint32_t w, h, hz;
-    double deadline = now_s() + PANEL_START_BUDGET_MS / 1e3;
+    kx.deadline = now_s() + PANEL_START_BUDGET_MS / 1e3;
+    kx_begin(KX_START, NULL);
+    return G_SOURCE_REMOVE;
+}
+static int panel_start_take(void)
+{
+    char cur[PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
+    char *prev = kx.prev, *prev_sock = kx.prev_sock;   /* the owner that released the panel for this start */
+    const size_t prev_n = sizeof(kx.prev), prev_sock_n = sizeof(kx.prev_sock);
+    double deadline = kx.deadline;
     unsigned backoff_ms = 50;
     bool said_wait = false, said_busy = false;
+    prev[0] = prev_sock[0] = 0;
     for (;;) {
         const char *file = panel_owner_file();
         if (panel_owner_read(file, cur, sizeof(cur)) == 0 && cur[0] && !(panel.have_id && !strcmp(cur, panel.id))) {
@@ -995,8 +1057,8 @@ static gboolean panel_start_cb(gpointer data)
                 /* R4 (audit HOLD 20261206T105349Z finding 1): any outcome but an exact "ok released" (an error, a
                  * timeout, a short reply) may follow a release that happened: the owner is the hand-back target
                  * either way, as panel_switch treats a refused or lost release */
-                snprintf(prev, sizeof(prev), "%s", cur);
-                snprintf(prev_sock, sizeof(prev_sock), "%s", sock);
+                snprintf(prev, prev_n, "%s", cur);
+                snprintf(prev_sock, prev_sock_n, "%s", sock);
             } else if (panel_owner_alive(file, cur) && (left = left_ms(deadline)) > 0) {
                 if (!said_wait) LOG("kms: the panel's owner %s is alive but does not answer yet: waiting for it (within "
                                     "the start's %d ms)", cur, PANEL_START_BUDGET_MS);
@@ -1009,19 +1071,29 @@ static gboolean panel_start_cb(gpointer data)
                     rr == -ENOENT ? "none answers" : strerror(-rr));
             }
         }
-        int r = panel_take(true, deadline, why, sizeof(why), &w, &h, &hz);   /* R5: the absolute deadline */
-        if (r == 0) {
-            LOG("kms: panel taken at start (%ux%u@%u)", w, h, hz);
-            return G_SOURCE_REMOVE;
-        }
+        int r = kms_take(kms);
         int left = left_ms(deadline);
         if (r == -EBUSY && left > 0) {
-            if (!said_busy) LOG("kms: panel take at start: %s; trying again (release, then take; within the start's %d ms)",
-                                why, PANEL_START_BUDGET_MS);
+            if (!said_busy) LOG("kms: panel take at start: busy: another process holds the panel (DRM master); trying "
+                                "again (release, then take; within the start's %d ms)", PANEL_START_BUDGET_MS);
             said_busy = true;
             g_usleep((gulong)(left < (int)backoff_ms ? left : (int)backoff_ms) * 1000);
             if (backoff_ms < 400) backoff_ms *= 2;
             continue;
+        }
+        return r;
+    }
+}
+/* on the main loop, after panel_start_take returned r0 (the sink was standby before it: opened standby) */
+static void panel_start_finish(int r0)
+{
+    char why[320];
+    uint32_t w = 0, h = 0, hz = 0;
+    {
+        int r = panel_take_finish(r0, false, true, kx.deadline, why, sizeof(why), &w, &h, &hz);   /* R5: the deadline */
+        if (r == 0) {
+            LOG("kms: panel taken at start (%ux%u@%u)", w, h, hz);
+            return;
         }
         if (kms_is_owner(kms)) {                   /* R4 finding 2: the compensating release refused (panel_take) */
             const char *step = kms_release_failed(kms);
@@ -1034,16 +1106,15 @@ static gboolean panel_start_cb(gpointer data)
             else
                 LOG("kms: panel take at start: panel held (degraded: %s): %s; no control socket (--control): released "
                     "when this instance exits", step ? step : "release", why);
-            return G_SOURCE_REMOVE;
+            return;
         }
         LOG("kms: panel take at start: %s; standby (\"panel take\" on the control socket takes it later)", why);
-        if (prev[0]) {                             /* as a failed switch: the panel back to the owner asked to release */
-            left = left_ms(deadline);
-            int hr = left ? panel_request(prev_sock, "panel take", rep, sizeof(rep), left) : -ETIMEDOUT;
-            LOG("kms: the panel back to %s (%s): panel take: %s%s", prev, prev_sock, hr ? strerror(-hr) : rep,
-                hr == -ETIMEDOUT && !left ? " (the start's time is spent; qdev-panelctl switch restores it)" : "");
+        if (kx.prev[0]) {                          /* as a failed switch: the panel back to the owner asked to release */
+            int left = left_ms(kx.deadline);
+            if (left) { kx.handback_ms = left; kx_begin(KX_HANDBACK, NULL); }   /* its socket wait off the loop too */
+            else LOG("kms: the panel back to %s (%s): panel take: %s%s", kx.prev, kx.prev_sock, strerror(ETIMEDOUT),
+                     " (the start's time is spent; qdev-panelctl switch restores it)");
         }
-        return G_SOURCE_REMOVE;
     }
 }
 
@@ -1171,6 +1242,115 @@ static void ctl_resume(ctl_t *c)
     ctl_process(c);
     if (c->eof && !c->shot && !c->busy) ctl_free(c);
 }
+
+/* ------------------------------------------- L124 QDEVHOST-PANEL-BAR0-01: panel transitions off the main loop (kx) */
+static const char *kx_name(kx_kind_t k)
+{
+    return k == KX_TAKE ? "take" : k == KX_RELEASE ? "release" : k == KX_LEASE ? "lease" : k == KX_START ?
+           "take at start" : k == KX_HANDBACK ? "hand-back" : "none";
+}
+static int panel_start_take(void);
+static void panel_start_finish(int r0);
+static void kms_cursor_owed(void);
+static void kms_sink_scanout(sink_t *s);
+static gboolean kx_done(gpointer data);
+/* the transition's thread: the DRM side only (the held sink), or the start's / hand-back's socket waits */
+static void *kx_thread(void *data)
+{
+    (void)data;
+    double t0 = now_s();
+    switch (kx.kind) {
+    case KX_TAKE: kx.r = kms_take(kms); break;
+    case KX_RELEASE: kx.r = kms_release(kms); break;
+    case KX_LEASE: kx.r = kms_lease(kms, kx.lease_name, &kx.li); break;
+    case KX_START: kx.r = panel_start_take(); break;
+    case KX_HANDBACK: {
+        char rep[PANEL_REPLY_MAX];
+        int hr = panel_request(kx.prev_sock, "panel take", rep, sizeof(rep), kx.handback_ms);
+        LOG("kms: the panel back to %s (%s): panel take: %s", kx.prev, kx.prev_sock, hr ? strerror(-hr) : rep);
+        break;
+    }
+    case KX_NONE: break;
+    }
+    kx.t_thread = now_s() - t0;
+    g_idle_add_full(G_PRIORITY_DEFAULT, kx_done, NULL, NULL);   /* the main loop's part: kx_done */
+    return NULL;
+}
+/* on the main loop: hold the sink (but for the hand-back), defer the client's later lines, start the thread */
+static void kx_begin(kx_kind_t kind, void *client)
+{
+    kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
+    kx.scanout_owed = kx.cursor_owed = false;
+    kx.held = kind != KX_HANDBACK;
+    if (kx.held) {
+        kx.zc = kms_zero_copy(kms);
+        kms_hold(kms);
+    }
+    if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
+    int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
+    kx.threaded = e == 0;
+    if (!kx.threaded) {                            /* no thread: as before, on this loop */
+        LOG("kms: panel %s: no thread (%s): on the main loop", kx_name(kind), strerror(e));
+        kx_thread(NULL);
+    }
+}
+/* L118 U5: the reply to "panel lease NAME" (lfd: kms_lease's result; closed here) */
+static void lease_reply(ctl_t *c, int lfd, const char *name, const kms_lease_info_t *li)
+{
+    if (!c) { if (lfd >= 0) close(lfd); return; }
+    if (lfd >= 0) {
+        ctl_reply_fd(c, lfd, "ok lease %u connector %s crtc %u", li->lessee_id, name, li->crtc_id);
+        close(lfd);                                /* the lessee's file lives on in the receiver */
+    } else if (lfd == -EPERM) ctl_reply(c, "err not-master");
+    else if (lfd == -ENOENT) ctl_reply(c, "err no-connector");
+    else if (lfd == -EINVAL) ctl_reply(c, "err own-connector");
+    else if (lfd == -EBUSY) ctl_reply(c, "err busy");
+    else if (lfd == -ENOSPC) ctl_reply(c, "err no-crtc");
+    else ctl_reply(c, "err lease: %s", strerror(-lfd));
+}
+/* on the main loop once the thread is done: the sink is this loop's again; the loop's part of the transition and its
+ * reply; then the sink calls owed meanwhile (the current scanout and cursor), the client's queued lines */
+static gboolean kx_done(gpointer data)
+{
+    (void)data;
+    if (kx.threaded) pthread_join(kx.thread, NULL);
+    kx.threaded = false;
+    kx_kind_t kind = kx.kind;
+    ctl_t *c = kx.client;
+    bool was_held = kx.held, scanout_owed = kx.scanout_owed, cursor_owed = kx.cursor_owed;
+    kx.scanout_owed = kx.cursor_owed = false;
+    if (kx.held) { kms_unhold(kms); kx.held = false; }
+    kx.kind = KX_NONE; kx.client = NULL;
+    if (kx.t_thread > 0.1)
+        LOG("kms: panel %s: %.0f ms on its own thread (the guest's BAR0 and the control socket served meanwhile)",
+            kx_name(kind), kx.t_thread * 1e3);
+    char why[400];
+    uint32_t w = 0, h = 0, hz = 0;
+    switch (kind) {
+    case KX_TAKE: {
+        int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz);   /* own bound */
+        if (c && r < 0) ctl_reply(c, "err %s", why);
+        else if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
+        break;
+    }
+    case KX_RELEASE: {
+        int r = panel_release_finish(kx.r, why, sizeof(why));
+        if (c && r < 0) ctl_reply(c, "err %s", why);
+        else if (c) ctl_reply(c, "ok released");
+        break;
+    }
+    case KX_LEASE: lease_reply(c, kx.r, kx.lease_name, &kx.li); break;
+    case KX_START: panel_start_finish(kx.r); break;
+    case KX_HANDBACK: case KX_NONE: break;
+    }
+    /* owed: a take that presented showed the current scanout already; a sink in standby only records it */
+    if (was_held && scanout_owed && !((kind == KX_TAKE || kind == KX_START) && kms_is_owner(kms)))
+        kms_sink_scanout(NULL);
+    if (was_held && cursor_owed) kms_cursor_owed();
+    if (c) { c->busy = false; ctl_resume(c); }
+    return G_SOURCE_REMOVE;
+}
+static void kx_forget_ctl(ctl_t *c) { if (kx.client == c) kx.client = NULL; }
 /* The worker only fills error and schedules completion; it never touches the
  * client. The loop may forget a disconnected client while the snapshot writes. */
 static gboolean ctl_shot_complete(gpointer data)
@@ -1592,28 +1772,35 @@ static void ctl_command(ctl_t *c, char *line)
         char *arg = g_strstrip(line + 5), why[400];
         uint32_t w = 0, h = 0, hz = 0;
         if (!kms) { ctl_reply(c, "err no kms output (no --kms)"); return; }
-        if (!strcmp(arg, "status")) ctl_reply(c, "%s", kms_is_owner(kms) ? "owner" : "standby");
+        /* L124 QDEVHOST-PANEL-BAR0-01: take, release and lease whose DRM side may wait in the kernel run as a
+         * transition (kx_begin): the reply comes when it ended, this loop serves the guest meanwhile; status answers at
+         * once (while a take is under way: standby; a release or lease: owner); a second transition meanwhile: err busy.
+         * A take by the owner and a release by a standby sink issue no DRM call: answered here as before. */
+        bool transition = !strcmp(arg, "take") || !strcmp(arg, "release") ||
+                          (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
+        if (transition && kx.kind) { ctl_reply(c, "err busy: a panel %s is under way", kx_name(kx.kind)); return; }
+        if (!strcmp(arg, "status"))
+            ctl_reply(c, "%s", kx.held ? (kx.kind == KX_TAKE || kx.kind == KX_START ? "standby" : "owner")
+                                       : kms_is_owner(kms) ? "owner" : "standby");
         else if (!strcmp(arg, "release")) {
+            if (kms_is_owner(kms)) { kx_begin(KX_RELEASE, c); return; }
             if (panel_release(why, sizeof(why)) < 0) ctl_reply(c, "err %s", why);
             else ctl_reply(c, "ok released");
         } else if (!strcmp(arg, "take")) {
+            if (!kms_is_owner(kms)) { kx_begin(KX_TAKE, c); return; }
             if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);   /* own bound */
             else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
         } else if (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0)) {
             /* L118 U5 PANEL-LEASE-01: another connector of the panel's card for this VM's display process */
             const char *name = g_strstrip(arg + 5);
-            kms_lease_info_t li = { 0 };
-            int lfd = *name ? kms_lease(kms, name, &li) : -EINVAL;
             if (!*name) ctl_reply(c, "err usage: panel lease CONNECTOR");
-            else if (lfd >= 0) {
-                ctl_reply_fd(c, lfd, "ok lease %u connector %s crtc %u", li.lessee_id, name, li.crtc_id);
-                close(lfd);                        /* the lessee's file lives on in the receiver */
-            } else if (lfd == -EPERM) ctl_reply(c, "err not-master");
-            else if (lfd == -ENOENT) ctl_reply(c, "err no-connector");
-            else if (lfd == -EINVAL) ctl_reply(c, "err own-connector");
-            else if (lfd == -EBUSY) ctl_reply(c, "err busy");
-            else if (lfd == -ENOSPC) ctl_reply(c, "err no-crtc");
-            else ctl_reply(c, "err lease: %s", strerror(-lfd));
+            else if (!kms_is_owner(kms)) lease_reply(c, -EPERM, name, NULL);
+            else if (strlen(name) >= sizeof(kx.lease_name)) lease_reply(c, -ENOENT, name, NULL);   /* no such name */
+            else {
+                snprintf(kx.lease_name, sizeof(kx.lease_name), "%s", name);
+                memset(&kx.li, 0, sizeof(kx.li));
+                kx_begin(KX_LEASE, c);
+            }
         } else ctl_reply(c, "err usage: panel take | panel release | panel status | panel lease CONNECTOR");
     } else if (!strncmp(line, "display", 7) && (line[7] == ' ' || line[7] == 0)) {
         /* L118 U6a DISP-SLOTS-01: a guest display slot, from this VM's per-connector display process (U4) */
@@ -1657,6 +1844,7 @@ static void reload_job_forget_ctl(ctl_t *c);
 static void ctl_free(ctl_t *c)
 {
     reload_job_forget_ctl(c);
+    kx_forget_ctl(c);
     if (c->shot_job) c->shot_job->client = NULL;
     if (c->watch) g_source_remove(c->watch);
     if (c->shot_timer) g_source_remove(c->shot_timer);
@@ -1824,8 +2012,9 @@ static void cursor_update(void)
     bool changed = define || c.visible != cur.visible || c.x != cur.x || c.y != cur.y;
     cur.visible = c.visible; cur.x = c.x; cur.y = c.y; cur.have = true;
     if (!changed) return;
-    /* the monitor (--kms): the CRTC's hardware cursor plane */
-    if (kms)
+    /* the monitor (--kms): the CRTC's hardware cursor plane (L124: owed while a transition holds the sink) */
+    if (kms && kx.held) kx.cursor_owed = true;
+    else if (kms)
         kms_cursor(kms, define && cur.img ? g_bytes_get_data(cur.img, NULL) : NULL, cur.w, cur.h, cur.hot_x, cur.hot_y,
                    define, cur.visible, cur.x, cur.y);
     for (guint i = 0; i < listeners->len; i++) listener_send_cursor(g_ptr_array_index(listeners, i), define);
@@ -1835,6 +2024,13 @@ static void cursor_update(void)
 static void cursor_refresh_after_scanout(void)
 {
     if (cur.have) cursor_update();
+}
+/* L124 QDEVHOST-PANEL-BAR0-01: the cursor a held sink missed - its current image (defined anew) and position */
+static void kms_cursor_owed(void)
+{
+    if (!kms || !cur.have) return;
+    kms_cursor(kms, cur.img ? g_bytes_get_data(cur.img, NULL) : NULL, cur.w, cur.h, cur.hot_x, cur.hot_y, true,
+               cur.visible, cur.x, cur.y);
 }
 
 /* the batched frame_ready() calls; KMS-ZC-FLIP-01: while a zero-copy flip is in flight they stay batched in hs (latest
