@@ -104,6 +104,23 @@
  *         probe that pass, the lease kept, the next pass DISP_POLL_MS later; with no hotplug event the probe runs then
  *         and attaches on the same lease (finding 2); b) probe-empty, a hotplug event whose probe cannot allocate: the
  *         event is kept and the next pass, before the paced re-probe, probes and attaches
+ *
+ * U4 R8 (QMAC 20261207T191124Z HOLD).  Oracle: the loop invariant of disp-follow.h (disp_wakeup): no pass runs before
+ * disp_next_ms() has elapsed, except for a relevant hotplug event; every pass leaves a nonzero wait.  The loop is
+ * driven through disp_wakeup, the rule qdev-disp's poll loop calls for every wakeup.
+ *   DF-37 a) blocked (unknown lease), then the panel goes to another VM before the retry: the idle pass past the retry
+ *         leaves DISP_POLL_MS, and 8 more loop wakeups at the reported deadlines never see a zero wait; reactivated
+ *         later: a new lease and an attach (finding 1); b) an owed detach refused while blocked, the owner leaves, the
+ *         detach refused again on every inactive pass: one detach per paced pass, no zero wait; acknowledged, then
+ *         reactivated and attached
+ *   DF-38 48 unrelated wakeups during an unknown-lease streak run no pass and no query; the retry at its deadline runs
+ *         (fails again), recovery at the next one probes and attaches; separately, a relevant hotplug before the
+ *         paced re-probe runs a pass at once (finding 2)
+ *   DF-39 the class: 6 seeded random sequences of 400 wakeups changing activity, connection, lease reply, attach and
+ *         detach replies, GET_LEASE failures (EIO / EACCES), probe modes, probe allocation and revocation, with
+ *         wakeup kinds timeout-at-deadline / unrelated-early / relevant-hotplug-early: a pass runs exactly when due or
+ *         on a relevant hotplug; no zero wait after a pass; at most 1000 / DISP_RETRY_FAST_MS + 1 non-hotplug passes in
+ *         any simulated second
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -154,8 +171,10 @@ static void t_set(double t) { pthread_mutex_lock(&T_mu); T_now = t; pthread_mute
 static void t_advance(double ms) { pthread_mutex_lock(&T_mu); T_now += ms; pthread_mutex_unlock(&T_mu); }
 static disp_status_t t_step(disp_t *d, double t, bool hp) { t_set(t); return (disp_step)(d, hp); }
 static int t_next_ms(const disp_t *d, double t) { t_set(t); return (disp_next_ms)(d); }
+static bool t_wakeup(disp_t *d, double t, bool hp) { t_set(t); return (disp_wakeup)(d, hp); }   /* U4 R8 */
 #define disp_step(d, t, hp) t_step((d), (t), (hp))
 #define disp_next_ms(d, t) t_next_ms((d), (t))
+#define disp_wakeup(d, t, hp) t_wakeup((d), (t), (hp))
 
 static int checks, failures;
 #define CHECK(c, ...) do { checks++; if (c) printf("PASS "); else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
@@ -259,6 +278,7 @@ static struct {
     double lease_advance_ms;          /* U4 R6: a "panel lease" reply (grant or refusal) takes this long on the
                                        * schedule clock */
     double query_fail_advance_ms;     /* U4 R7: a failing GET_LEASE returns this long after it began (schedule clock) */
+    int queries;                      /* U4 R8: GET_LEASE calls since reset_gpu */
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static double mono_ms(void)
 {
@@ -273,6 +293,7 @@ drmModeObjectListPtr t_drmModeGetLease(int fd)
     struct stat st;
     if (fstat(fd, &st) < 0) return NULL;
     pthread_mutex_lock(&G.mu);
+    G.queries++;
     if (G.query_fails > 0) {                       /* libdrm: the ioctl or its allocation failed */
         G.query_fails--;
         int e = G.query_errno;
@@ -416,6 +437,7 @@ static void reset_gpu(void)
     pthread_mutex_lock(&G.mu);
     G.lease_reply[0] = 0; G.attach_reply[0] = 0; G.detach_reply[0] = 0;
     G.query_fails = 0; G.query_errno = 0; G.silent_until = 0; G.lease_advance_ms = 0; G.query_fail_advance_ms = 0;
+    G.queries = 0;
     for (int i = 0; i < G.nheld; i++) close(G.held[i]);
     G.nheld = 0;
     G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
@@ -1047,6 +1069,161 @@ int main(void)
           none36b, disp_status_name(st), P.probes);
     T_calloc_fail = 0;
     disp_free(d);
+
+    /* DF-37 (R8 finding 1): a blocked pass, then the panel goes elsewhere before its retry */
+    disp_cfg_t cfg37 = cfg;
+    cfg37.exit_budget_ms = 50;                     /* disp_free's detach budget: real time */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg37);
+    st = disp_step(d, 0, false);                   /* probe-empty, the lease held */
+    pthread_mutex_lock(&G.mu); G.query_errno = EIO; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
+    disp_step(d, 100, false);                      /* blocked: unknown lease, retry at 350 ms */
+    set_owner("102");                              /* the panel goes to another VM before the retry */
+    bool ran37 = disp_wakeup(d, 400, false);       /* past the retry: the idle pass */
+    int t37 = 400, zero37 = 0, passes37 = ran37 ? 1 : 0, first37 = disp_next_ms(d, 400);
+    for (int i = 0; i < 8; i++) {                  /* the loop: every wakeup at the reported deadline */
+        const int n = disp_next_ms(d, t37);
+        if (n <= 0) zero37++;
+        t37 += n;
+        passes37 += disp_wakeup(d, t37, false) ? 1 : 0;
+    }
+    CHECK(st == DISP_PROBE_EMPTY && disp_lease_fd(d) < 0 && disp_status(d) == DISP_IDLE && first37 == DISP_POLL_MS &&
+          zero37 == 0 && passes37 == 9 && t37 == 400 + 8 * DISP_POLL_MS, "DF-37a blocked (unknown lease), then inactive "
+          "past the retry: idle, the lease closed, next pass in %d ms (want %d), no zero wait in 8 more passes (%d "
+          "zero, %d passes over %d ms)", first37, DISP_POLL_MS, zero37, passes37, t37 - 400);
+    set_owner("101"); monitor();
+    st = disp_step(d, t37 + DISP_POLL_MS, false);  /* reactivated: a new lease, probe and attach */
+    CHECK(st == DISP_ATTACHED && G.leases == 2 && G.attaches == 1, "DF-37a reactivated later: %s (leases %d, "
+          "attaches %d)", disp_status_name(st), G.leases, G.attaches);
+    disp_free(d);
+
+    /* DF-37b: an owed detach refused while blocked, the owner leaves, the detach refused again while inactive */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)");
+    snprintf(G.detach_reply, sizeof(G.detach_reply), "err busy"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg37);
+    disp_step(d, 0, false);                        /* the attach got no answer: a detach is owed */
+    disp_step(d, 100, false);                      /* the owed detach refused: blocked, retry at 350 ms */
+    set_owner("102");
+    const int det37 = G.detaches;
+    t37 = 400; zero37 = 0; passes37 = 0;
+    passes37 += disp_wakeup(d, t37, false) ? 1 : 0;   /* inactive: the detach refused again */
+    for (int i = 0; i < 8; i++) {
+        const int n = disp_next_ms(d, t37);
+        if (n <= 0) zero37++;
+        t37 += n;
+        passes37 += disp_wakeup(d, t37, false) ? 1 : 0;
+    }
+    const int sent37 = G.detaches - det37;
+    CHECK(zero37 == 0 && passes37 == 9 && sent37 == 9 && t37 == 400 + 8 * DISP_POLL_MS, "DF-37b an owed detach refused "
+          "across the owner change: one detach per paced pass (%d detaches in %d passes over %d ms), no zero wait (%d)",
+          sent37, passes37, t37 - 400, zero37);
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; G.attach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    t37 += disp_next_ms(d, t37);
+    disp_wakeup(d, t37, false);                    /* acknowledged while inactive */
+    set_owner("101");
+    st = disp_step(d, t37 + DISP_POLL_MS, false);
+    CHECK(st == DISP_ATTACHED && G.attaches == 2, "DF-37b the detach acknowledged, then reactivated: %s (attaches %d)",
+          disp_status_name(st), G.attaches);
+    disp_free(d);
+
+    /* DF-38 (R8 finding 2): unrelated wakeups during a failure streak run no pass; a real hotplug does */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg37);
+    disp_step(d, 0, false);                        /* probe-empty: the re-probe due at 1000 ms */
+    monitor();
+    pthread_mutex_lock(&G.mu); G.query_errno = EIO; G.query_fails = 2; pthread_mutex_unlock(&G.mu);
+    disp_wakeup(d, 1500, false);                   /* the overdue re-probe's pass: the query fails, retry at 1750 */
+    const int q38 = G.queries;
+    int early38 = 0;
+    for (int t = 1510; t < 1750; t += 10) early38 += disp_wakeup(d, t, false) ? 1 : 0;   /* unrelated uevents */
+    const int q38b = G.queries;
+    const bool due38 = disp_wakeup(d, 1750, false);    /* at the retry: the query fails again, retry at 2000 */
+    int early38b = 0;
+    for (int t = 1760; t < 2000; t += 10) early38b += disp_wakeup(d, t, false) ? 1 : 0;
+    const int q38c = G.queries;
+    st = disp_status(d);
+    const bool rec38 = disp_wakeup(d, 2000, false);    /* the query answers: probed and attached */
+    CHECK(early38 == 0 && early38b == 0 && q38b == q38 && due38 && q38c == q38 + 1 && rec38 &&
+          disp_status(d) == DISP_ATTACHED && G.attaches == 1, "DF-38 48 unrelated wakeups in a failure streak: %d + %d "
+          "passes and %d extra queries before the retries; the retry at 1750 ms ran (%d), recovered at 2000 ms (%s, "
+          "attaches %d)", early38, early38b, q38c - q38 - 1, due38, disp_status_name(disp_status(d)), G.attaches);
+    disp_free(d);
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg37);
+    disp_step(d, 0, false);                        /* probe-empty: the re-probe due at 1000 ms */
+    monitor();
+    const bool hp38 = disp_wakeup(d, 100, true);   /* a real hotplug: a pass at once, probed and attached */
+    CHECK(hp38 && disp_status(d) == DISP_ATTACHED && G.attaches == 1, "DF-38 a relevant hotplug at 100 ms runs a pass "
+          "at once (%d): %s", hp38, disp_status_name(disp_status(d)));
+    disp_free(d);
+
+    /* DF-39 (R8: the class): random sequences of activity, connection, lease outcome, reply outcome, probe and
+     * allocation outcome, and wakeup kind (the poll's timeout at the reported deadline; an unrelated wakeup or a
+     * relevant hotplug at a random time up to it).  Invariant: a pass runs exactly when disp_next_ms() has elapsed or a
+     * relevant hotplug woke the loop; after every pass the next wait is nonzero; no spin: at most 1000 /
+     * DISP_RETRY_FAST_MS + 1 passes without a hotplug in any simulated second. */
+    static const char *const lease39[] = { "", "", "err not-master" };
+    static const char *const attach39[] = { "", "", "err no-slot", "err port busy", "(drop)" };
+    static const char *const detach39[] = { "", "", "err busy", "(drop)" };
+    int early39 = 0, late39 = 0, zero39 = 0, spin39 = 0, passes39 = 0, hps39 = 0, wakes39 = 0, maxwin39 = 0;
+    for (uint64_t seed = 1; seed <= 6; seed++) {
+        uint64_t rs = seed * 0x9E3779B97F4A7C15ULL;
+#define RND(n) ((rs = rs * 6364136223846793005ULL + 1442695040888963407ULL), (uint32_t)((rs >> 33) % (uint32_t)(n)))
+        reset_gpu(); monitor(); set_owner("101"); set_status("connected"); T_calloc_fail = 0;
+        T_calloc_fail_size = sizeof(probe_t);
+        d = disp_new(&cfg37);
+        double t = 0, due = 0, win = 0;
+        int inwin = 0;
+        for (int i = 0; i < 400; i++) {
+            switch (RND(14)) {
+            case 0: set_owner(RND(3) ? "101" : "102"); break;
+            case 1: set_status(RND(4) ? "connected" : "disconnected"); break;
+            case 2: pthread_mutex_lock(&G.mu); snprintf(G.lease_reply, sizeof(G.lease_reply), "%s", lease39[RND(3)]);
+                    pthread_mutex_unlock(&G.mu); break;
+            case 3: pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "%s", attach39[RND(5)]);
+                    pthread_mutex_unlock(&G.mu); break;
+            case 4: pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "%s", detach39[RND(4)]);
+                    pthread_mutex_unlock(&G.mu); break;
+            case 5: pthread_mutex_lock(&G.mu); G.query_errno = RND(3) ? EIO : EACCES; G.query_fails = (int)RND(4);
+                    pthread_mutex_unlock(&G.mu); break;
+            case 6: if (RND(2)) monitor(); else P.nmodes = 0; break;
+            case 7: T_calloc_fail = (int)RND(2); break;
+            case 8: revoke_all(); break;
+            default: break;
+            }
+            const uint32_t kind = RND(10);         /* 0-5 the poll's timeout, 6-8 unrelated, 9 a relevant hotplug */
+            const bool hp = kind == 9;
+            double at = kind <= 5 ? due : t + RND(1 + (uint32_t)(due > t ? due - t : 0));
+            if (at < t) at = t;
+            const bool ran = disp_wakeup(d, at, hp);
+            wakes39++;
+            const bool want = hp || at >= due;
+            if (ran && !want) early39++;
+            if (!ran && want) late39++;
+            t = t_clock(NULL);                     /* the doubles keep the clock here; a pass may not move it */
+            if (ran) {
+                passes39++;
+                if (hp) hps39++;
+                else {
+                    if (at - win >= 1000) { win = at; inwin = 0; }
+                    if (++inwin > 1000 / DISP_RETRY_FAST_MS + 1) spin39++;
+                    if (inwin > maxwin39) maxwin39 = inwin;
+                }
+            }
+            const int next = disp_next_ms(d, t);
+            if (ran && next <= 0) zero39++;
+            due = t + next;
+        }
+#undef RND
+        pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+        T_calloc_fail = 0;
+        disp_free(d);
+    }
+    CHECK(early39 == 0 && late39 == 0 && zero39 == 0 && spin39 == 0 && passes39 > 0 && hps39 > 0, "DF-39 %d random "
+          "wakeups (6 seeds): %d passes (%d by a hotplug); a pass before the deadline without a hotplug %d, a due wakeup "
+          "without a pass %d, a zero wait after a pass %d, over-rate seconds %d (busiest second %d passes)", wakes39,
+          passes39, hps39, early39, late39, zero39, spin39, maxwin39);
     reset_gpu();
 
     G.stop = true;

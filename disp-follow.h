@@ -133,6 +133,11 @@ disp_status_t disp_step(disp_t *d, bool hotplug);
  * re-probe may be sooner; U4 R7: after a blocked pass, its retry deadline, never an elapsed deadline it could not act
  * on; 0 only for a deadline the next pass acts on, or a retry deadline that has itself elapsed) */
 int disp_next_ms(const disp_t *d);
+/* U4 R8 (QMAC 20261207T191124Z): the follower loop's rule for one wakeup of qdev-disp's poll; hotplug: a relevant
+ * hotplug event (disp_uevent_is_hotplug) woke it.  Invariant: no pass runs before disp_next_ms() has elapsed, except
+ * for a relevant hotplug event; any other wakeup (an unrelated uevent, a signal interruption) runs none and keeps the
+ * schedule.  Returns true when a pass (disp_step) ran. */
+bool disp_wakeup(disp_t *d, bool hotplug);
 /* A NETLINK_KOBJECT_UEVENT message: true for a "change" of this card in the drm subsystem with HOTPLUG=1. */
 bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
 disp_status_t disp_status(const disp_t *d);

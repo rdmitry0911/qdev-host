@@ -449,6 +449,13 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     return d->status;
 }
 
+/* U4 R8 RED: R7's loop rule, moved here from qdev-disp.c unchanged: every wakeup runs a pass */
+bool disp_wakeup(disp_t *d, bool hotplug)
+{
+    (void)disp_step(d, hotplug);
+    return true;
+}
+
 int disp_next_ms(const disp_t *d)
 {
     const double now_ms = disp_now(d);

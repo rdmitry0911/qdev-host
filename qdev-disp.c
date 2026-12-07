@@ -73,8 +73,11 @@ int main(int argc, char **argv)
     disp_status_t last = DISP_IDLE;
     bool hotplug = false;
     for (;;) {
-        disp_status_t st = disp_step(d, hotplug);   /* U4 R6: the pass reads the clock at each event itself */
+        /* U4 R8: whether this wakeup runs a pass is disp_wakeup's rule (disp-follow.h); the pass reads the clock at each
+         * event itself (U4 R6) */
+        (void)disp_wakeup(d, hotplug);
         hotplug = false;
+        disp_status_t st = disp_status(d);
         if (st != last) fprintf(stderr, "qdev-disp %s-disp%u %s: status %s\n", cfg.vmid, cfg.slot, cfg.connector,
                                 disp_status_name(st));
         last = st;
