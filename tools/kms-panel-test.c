@@ -81,6 +81,7 @@ struct kp_model {
     struct { char op; uint32_t id; } lev[64];   /* 'L' lease made (lessee), 'O' a leased CRTC off by the lessor (crtc),
                                                  * 'X' the lessee lit it again (crtc), 'R' revoked (lessee), 'P' the
                                                  * sink's own CRTC off, 'D' master dropped (identity) */
+    uint32_t refuse_off_after_revoke;   /* U5 R2: from a revoke on, the lessor's off of this CRTC is refused (EIO) */
 };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
@@ -243,7 +244,11 @@ int t_drmModeRevokeLease(int fd, uint32_t lessee_id)
 {
     if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
     for (int i = 0; i < M->nlease; i++) {
-        if (M->lease[i].lessee != lessee_id || M->lease[i].revoked || M->lease[i].gone) continue;
+        if (M->lease[i].lessee != lessee_id || M->lease[i].gone) continue;
+        /* U5 R2 (QMAC 20261207T163236Z finding 1): an open revoked lessee stays in the lessor's lessee_idr until its
+         * last file closes (drm_lease_destroy); a repeated revoke finds it and _drm_lease_revoke empties nothing: 0.
+         * A closed one (gone) is no longer found: ENOENT below. */
+        if (M->lease[i].revoked) return 0;
         if (M->refuse_revoke_errno) { errno = M->refuse_revoke_errno; return -M->refuse_revoke_errno; }
         if (M->relight_in_revoke)                  /* until now the lessee is current master: it lights its CRTC again */
             for (int o = 0; o < M->lease[i].nobj; o++)
@@ -253,6 +258,7 @@ int t_drmModeRevokeLease(int fd, uint32_t lessee_id)
                 }
         M->lease[i].revoked = true;
         kp_lev('R', lessee_id);
+        if (M->refuse_off_after_revoke) M->refuse_off_crtc = M->refuse_off_after_revoke;
         return 0;
     }
     errno = ENOENT; return -ENOENT;
@@ -760,6 +766,72 @@ static void test_leases(void)
     if (lfd >= 0) close(lfd);
 }
 
+/* U5 R2 (QMAC 20261207T163236Z):
+ *   LS-13 finding 1: the lessee lights CRTC 39 again before the revoke lands, the revoke succeeds, the final off is
+ *         refused: the release fails with the record and master kept; an intervening HDMI-A-1 request while that off is
+ *         still refused neither drops the record nor grants a lease; the retried release puts CRTC 39 off before the
+ *         panel's off and DROP_MASTER.  a: the revoked lessee's file still open (a repeated revoke answers 0); b: closed
+ *         after the refused off (ENOENT).
+ *   LS-14 finding 2: a closed HDMI-A-1 lessee's record does not hold CRTC 39 against DP-1 (whose encoder drives only
+ *         CRTC 39): the request reconciles every connector's records first.
+ *   (The four-record limit is checked after the same reconciliation; with one record per connector and two leasable
+ *   connectors the fixture cannot fill it, as before.) */
+static void ls13(bool closed)
+{
+    const char *v = closed ? "LS-13b (lessee closed after the refused off)" : "LS-13a (revoked lessee still open)";
+    kms_lease_info_t li = {0}, li2 = {0};
+    int lfd = -1;
+    kms_t *a = mk_leased(&lfd, &li);
+    M->relight_in_revoke = 1;
+    M->refuse_off_after_revoke = 39;
+    int l0 = M->nlev;
+    int r = kms_release(a);
+    const char *step = kms_release_failed(a);
+    CHECK(r == -EIO && step && !strcmp(step, "lease-off") && lev_at(l0, 'X', 39) >= 0 && lev_at(l0, 'R', li.lessee_id) >= 0 &&
+          M->lit[0] == 9000 && M->holder == a->fd && kms_is_owner(a) && kms_leases(a) == 1,
+          "%s relit, revoked, final off refused: release %d at '%s', the record (%d) and master kept, CRTC 39 lit (fb %u)",
+          v, r, step ? step : "(none)", kms_leases(a), M->lit[0]);
+    M->relight_in_revoke = 0;
+    M->refuse_off_after_revoke = 0;
+    if (closed) {
+        M->lease[M->nlease - 1].gone = true;
+        close(lfd);
+        lfd = -1;
+    }
+    int nl = M->nlease;
+    int g = kms_lease(a, "HDMI-A-1", &li2);
+    CHECK(g < 0 && M->nlease == nl && kms_leases(a) == 1 && M->lit[0] == 9000 && M->holder == a->fd,
+          "%s an HDMI-A-1 request while the off is still refused: %d, no new lease (%d made), the record kept (%d), "
+          "CRTC 39 lit (fb %u)", v, g, M->nlease - nl, kms_leases(a), M->lit[0]);
+    if (g >= 0) close(g);
+    M->refuse_off_crtc = 0;
+    l0 = M->nlev;
+    r = kms_release(a);
+    int o = lev_at(l0, 'O', 39), p = lev_at(l0, 'P', 37), d = lev_at(l0, 'D', (uint32_t)a->fd);
+    CHECK(r == 0 && o >= 0 && p > o && d > p && M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0,
+          "%s the retried release: CRTC 39 off (event %d) before the panel's off (%d) and DROP_MASTER (%d); release %d, "
+          "CRTC 39 dark (fb %u), records %d", v, o, p, d, r, M->lit[0], kms_leases(a));
+    if (lfd >= 0) close(lfd);
+    done(a);
+}
+static void test_lease_obligations(void)
+{
+    ls13(false);
+    ls13(true);
+    /* LS-14 */
+    kms_lease_info_t li = {0}, li2 = {0};
+    int lfd = -1;
+    kms_t *a = mk_leased(&lfd, &li);
+    M->lease[M->nlease - 1].gone = true;           /* the HDMI-A-1 display process closed its lessee file */
+    close(lfd);
+    int dfd = kms_lease(a, "DP-1", &li2);
+    CHECK(dfd >= 0 && li.crtc_id == 39 && li2.connector_id == 3 && li2.crtc_id == 39 && kms_leases(a) == 1,
+          "LS-14 after HDMI-A-1's lessee (CRTC %u) closed, DP-1 is leased on CRTC %u (%d; records %d)", li.crtc_id,
+          li2.crtc_id, dfd, kms_leases(a));
+    if (dfd >= 0) close(dfd);
+    done(a);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -768,6 +840,7 @@ int main(void)
     test_asleep_and_rollback();
     test_release_refusals();
     test_leases();
+    test_lease_obligations();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -99,6 +99,7 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int relight_in_revoke;
     int nlev;
     struct { char op; uint32_t id; } lev[64];
+    uint32_t refuse_off_after_revoke;   /* U5 R2 */
 };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
