@@ -6,6 +6,7 @@
  */
 #include "pvg-display-size.h"
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -189,13 +190,20 @@ int pvg_display_slot_attach(const qdp_display_attach *a, uint32_t port, qmu_disp
     }
     for (uint32_t i = 0; i < a->nmodes; i++) {
         const qdp_display_mode *m = &a->modes[i];
-        if (m->width < 1 || m->width > 0xffff || m->height < 1 || m->height > 0xffff || !(m->refresh_hz > 0.0)) {
+        /* L118 U6a R2 (QMAC 20261207T181846Z item 4): what QMetal's mode list takes (display_mode_list_input): a finite
+         * refresh whose 16.16 value floor(Hz * 65536 + 0.5) is at most 2147483647; checked before anything changes */
+        if (m->width < 1 || m->width > 0xffff || m->height < 1 || m->height > 0xffff || !isfinite(m->refresh_hz) ||
+            !(m->refresh_hz > 0.0) || floor(m->refresh_hz * 65536.0 + 0.5) > 2147483647.0) {
             return -EINVAL;
         }
         modes[i] = (qmu_display_mode){ m->width, m->height, m->refresh_hz, 0 };
     }
     memset(desc, 0, sizeof(*desc));
     desc->struct_size = sizeof(*desc);
+    /* L118 U6a R2 (item 3): a qdp v5 request carries no origin: none (0xffff,0xffff), as QMetal's declared default and
+     * this plugin's primary display (pvg_display_settings_base) */
+    desc->settings.origin_x = 0xffff;
+    desc->settings.origin_y = 0xffff;
     desc->settings.serial_num = a->has_serial ? a->serial : 1 + port;
     desc->settings.size_mm_width = a->width_mm && a->height_mm ? (float)a->width_mm : 400.0f;
     desc->settings.size_mm_height = a->width_mm && a->height_mm ? (float)a->height_mm : 300.0f;
