@@ -23,13 +23,6 @@
 #include "disp-follow.h"
 #include "panel-owner.h"
 
-static double mono_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
-
 static void usage(void)
 {
     fprintf(stderr, "usage: qdev-disp --vmid ID --connector NAME --card cardN --slot K [--control SOCKET] "
@@ -80,14 +73,13 @@ int main(int argc, char **argv)
     disp_status_t last = DISP_IDLE;
     bool hotplug = false;
     for (;;) {
-        double now = mono_ms();
-        disp_status_t st = disp_step(d, now, hotplug);
+        disp_status_t st = disp_step(d, hotplug);   /* U4 R6: the pass reads the clock at each event itself */
         hotplug = false;
         if (st != last) fprintf(stderr, "qdev-disp %s-disp%u %s: status %s\n", cfg.vmid, cfg.slot, cfg.connector,
                                 disp_status_name(st));
         last = st;
         struct pollfd p[2] = { { .fd = sfd, .events = POLLIN }, { .fd = nl, .events = POLLIN } };
-        int r = poll(p, nl >= 0 ? 2 : 1, disp_next_ms(d, mono_ms()));
+        int r = poll(p, nl >= 0 ? 2 : 1, disp_next_ms(d));
         if (r < 0 && errno != EINTR) break;
         if (r > 0 && (p[0].revents & POLLIN)) break;
         if (r > 0 && nl >= 0 && (p[1].revents & POLLIN)) {

@@ -79,6 +79,19 @@
  *         again after it
  *   DF-19 disp_free with an owed detach to a gpu0r that accepts and stays silent: the lease is closed and disp_free
  *         returns within its exit budget (300 ms here), the initial attempt included
+ * U4 R6 (lane L124, QMAC 20261207T182431Z HOLD; the state machine is in disp-follow.h).  The schedule clock is
+ * injected (cfg.clock_ms): a case sets each pass's time, and the stand-in's lease reply and the probe double can
+ * advance it while the pass is inside them.
+ *   DF-29 (strengthened) no probe at all before DISP_REPROBE_MS after the empty probe; the re-probe exactly at it
+ *   DF-30 the lease state re-evaluated at every pass while a detach is owed: an uncertain attach owes a detach;
+ *         a) held, refused: the same fd, nothing attached or asked; b) unknown (ENOMEM), refused: the same;
+ *         c) lost (revoked), refused: the old fd closed, no lease asked, nothing attached; d) no lease, refused: the
+ *         same; e) acknowledged: a new lease (a new file), probed on it and attached in that pass, after the detach
+ *   DF-31 the lease grant answers 900 ms into the pass and the probe is empty: no re-probe before 900 + 1000 ms, the
+ *         re-probe and the single attach at it, nothing after; disp_next_ms points at it
+ *   DF-32 an empty probe returning 300 ms after it began: no re-probe before 1300 ms, re-probed and attached at it
+ *   DF-33 a lease refusal answered 500 ms into the pass: the retry DISP_RETRY_FAST_MS after the refusal, not earlier
+ *   DF-34 the lease request cannot reach the gpu0r (transport): waiting-lease on the fast schedule
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -103,6 +116,20 @@
 #define drmModeGetLease t_drmModeGetLease
 #include "disp-follow.c"
 
+/* U4 R6: the injected schedule clock (cfg.clock_ms).  Each case still states a pass's time: disp_step(d, t, hp) below
+ * sets the clock to t and runs one pass, and the doubles may advance it while the pass is inside them (a slow lease
+ * reply, a slow probe), so a deadline read at an event inside the pass sees the event's time.  (disp_step) and
+ * (disp_next_ms) in parentheses are the production functions. */
+static pthread_mutex_t T_mu = PTHREAD_MUTEX_INITIALIZER;
+static double T_now;
+static double t_clock(void *ctx) { (void)ctx; pthread_mutex_lock(&T_mu); double t = T_now; pthread_mutex_unlock(&T_mu); return t; }
+static void t_set(double t) { pthread_mutex_lock(&T_mu); T_now = t; pthread_mutex_unlock(&T_mu); }
+static void t_advance(double ms) { pthread_mutex_lock(&T_mu); T_now += ms; pthread_mutex_unlock(&T_mu); }
+static disp_status_t t_step(disp_t *d, double t, bool hp) { t_set(t); return (disp_step)(d, hp); }
+static int t_next_ms(const disp_t *d, double t) { t_set(t); return (disp_next_ms)(d); }
+#define disp_step(d, t, hp) t_step((d), (t), (hp))
+#define disp_next_ms(d, t) t_next_ms((d), (t))
+
 static int checks, failures;
 #define CHECK(c, ...) do { checks++; if (c) printf("PASS "); else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
                            printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -116,6 +143,7 @@ static struct {
     bool with_edid;
     int probes;                       /* GETCONNECTOR calls (forced probes) */
     int probe_fd;                     /* the fd of the last one */
+    double probe_advance_ms;          /* U4 R6: each probe takes this long on the schedule clock */
 } P;
 drmModeResPtr t_drmModeGetResources(int fd)
 {
@@ -128,6 +156,7 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 {
     if (id != 2) { errno = ENOENT; return NULL; }
     P.probes++; P.probe_fd = fd;
+    if (P.probe_advance_ms > 0) t_advance(P.probe_advance_ms);
     drmModeConnectorPtr c = calloc(1, sizeof(*c));
     c->connector_id = 2; c->connector_type = DRM_MODE_CONNECTOR_HDMIA; c->connector_type_id = 1;
     c->connection = P.nmodes ? DRM_MODE_CONNECTED : DRM_MODE_CONNECTED;
@@ -200,6 +229,8 @@ static struct {
     int query_errno, query_fails;     /* U4 R3: the next query_fails GET_LEASE calls fail with query_errno */
     double silent_until;              /* U4 R3: "(silent)" detach: accepted, unanswered, until this monotonic time */
     int held[16]; int nheld;          /* the silent connections, closed at reset_gpu */
+    double lease_advance_ms;          /* U4 R6: a "panel lease" reply (grant or refusal) takes this long on the
+                                       * schedule clock */
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static double mono_ms(void)
 {
@@ -279,6 +310,7 @@ static void *g_serve(void *arg)
         if (G.nlines < 64) snprintf(G.lines[G.nlines++], sizeof(G.lines[0]), "%.150s", line);
         if (!strncmp(line, "panel lease ", 12)) {
             G.leases++;
+            if (G.lease_advance_ms > 0) t_advance(G.lease_advance_ms);   /* U4 R6: the reply arrives this much later */
             if (G.lease_reply[0]) { char r[160]; snprintf(r, sizeof(r), "%s\n", G.lease_reply); send(c, r, strlen(r), MSG_NOSIGNAL); }
             else {
                 int fd = memfd_create("stand-in-lessee", MFD_CLOEXEC);
@@ -353,7 +385,7 @@ static void reset_gpu(void)
 {
     pthread_mutex_lock(&G.mu);
     G.lease_reply[0] = 0; G.attach_reply[0] = 0; G.detach_reply[0] = 0;
-    G.query_fails = 0; G.query_errno = 0; G.silent_until = 0;
+    G.query_fails = 0; G.query_errno = 0; G.silent_until = 0; G.lease_advance_ms = 0;
     for (int i = 0; i < G.nheld; i++) close(G.held[i]);
     G.nheld = 0;
     G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
@@ -381,7 +413,7 @@ int main(void)
     pthread_t th;
     pthread_create(&th, NULL, g_serve, NULL);
     cfg = (disp_cfg_t){ .vmid = "101", .connector = "HDMI-A-1", .card = "card2", .control = G.path, .slot = 1,
-                        .owner_file = owner_file, .sysfs_root = dir };
+                        .owner_file = owner_file, .sysfs_root = dir, .clock_ms = t_clock };
 
     /* DF-01 */
     monitor(); reset_gpu(); set_owner("101"); set_status("connected");
@@ -801,14 +833,124 @@ int main(void)
     st = disp_step(d, 0, false);
     pre = st == DISP_PROBE_EMPTY && disp_lease_fd(d) >= 0;
     monitor();                                     /* modes appear; no hotplug event (no uevent socket) */
-    int attached_at = -1;
+    int attached_at = -1, early29 = 0;
     for (int t = 250; t <= 3000; t += 250) {
         st = disp_step(d, t, false);
+        if (t < DISP_REPROBE_MS) early29 += P.probes;   /* U4 R6: no re-probe before the pace has elapsed */
         if (st == DISP_ATTACHED && attached_at < 0) attached_at = t;
     }
-    CHECK(pre && attached_at > 0 && attached_at <= DISP_REPROBE_MS + 250 && G.attaches == 1 && P.probes == 1 &&
-          st == DISP_ATTACHED, "DF-29 no event: probe-empty re-probed at %d ms (pace %d ms), one attach (%d), no probe "
-          "after it (%d)", attached_at, DISP_REPROBE_MS, G.attaches, P.probes);
+    CHECK(pre && early29 == 0 && attached_at == DISP_REPROBE_MS && G.attaches == 1 && P.probes == 1 &&
+          st == DISP_ATTACHED, "DF-29 no event: no probe before %d ms (%d), probe-empty re-probed at %d ms, one attach "
+          "(%d), no probe after it (%d)", DISP_REPROBE_MS, early29, attached_at, G.attaches, P.probes);
+    disp_free(d);
+
+    /* ------------------------------------------------------------------ U4 R6 (QMAC 20261207T182431Z HOLD) */
+    /* DF-30: the lease state is re-evaluated at every pass while a detach is owed (finding 1) */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);                        /* uncertain attach: a detach owed, the lease kept */
+    int fd30 = disp_lease_fd(d);
+    struct stat st30;
+    const ino_t ino30 = fd30 >= 0 && fstat(fd30, &st30) == 0 ? st30.st_ino : 0;
+    pthread_mutex_lock(&G.mu);
+    G.attach_reply[0] = 0;
+    snprintf(G.detach_reply, sizeof(G.detach_reply), "err busy");
+    pthread_mutex_unlock(&G.mu);
+    disp_step(d, 250, false);                      /* held x owed x refused */
+    CHECK(ino30 && disp_lease_fd(d) == fd30 && G.detaches == 1 && G.attaches == 1 && G.leases == 1,
+          "DF-30a lease held, detach owed, refused: the same fd kept (%d), nothing attached or asked (attaches %d, "
+          "leases %d)", disp_lease_fd(d) == fd30, G.attaches, G.leases);
+    pthread_mutex_lock(&G.mu); G.query_errno = ENOMEM; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
+    disp_step(d, 500, false);                      /* unknown x owed x refused */
+    CHECK(disp_lease_fd(d) == fd30 && G.detaches == 2 && G.attaches == 1 && G.leases == 1, "DF-30b lease unknown, "
+          "detach owed, refused: retried (%d), the same fd kept (%d), nothing attached or asked", G.detaches,
+          disp_lease_fd(d) == fd30);
+    revoke_all();
+    disp_step(d, 750, false);                      /* lost x owed x refused */
+    struct stat st30b;
+    const bool closed30 = fstat(fd30, &st30b) != 0 || st30b.st_ino != ino30;
+    CHECK(disp_lease_fd(d) < 0 && closed30 && G.detaches == 3 && G.attaches == 1 && G.leases == 1, "DF-30c lease lost "
+          "while the detach is owed, refused again: the old fd closed (%d), no new lease (%d) and no attach (%d)",
+          closed30, G.leases, G.attaches);
+    disp_step(d, 1000, false);                     /* no lease x owed x refused */
+    CHECK(disp_lease_fd(d) < 0 && G.detaches == 4 && G.attaches == 1 && G.leases == 1, "DF-30d no lease, detach owed, "
+          "refused: still nothing asked or attached (leases %d, attaches %d)", G.leases, G.attaches);
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 1250, false);                /* no lease x owed x acknowledged: recovery in the same pass */
+    struct stat st30c;
+    const int fd30n = disp_lease_fd(d);
+    const bool fresh30 = fd30n >= 0 && fstat(fd30n, &st30c) == 0 && st30c.st_ino != ino30;
+    CHECK(st == DISP_ATTACHED && G.detaches == 5 && G.leases == 2 && G.attaches == 2 && fresh30 && P.probe_fd == fd30n &&
+          nth_line("display 1 detach") < nth_line("display 1 attach"), "DF-30e acknowledged: a new lease (%d, a new "
+          "file %d), probed on it and attached after the detach (%s)", G.leases, fresh30, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-31: the re-probe pace is measured from the empty probe, a slow lease grant before it included (finding 2) */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); G.lease_advance_ms = 900; pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);                   /* the grant answers at 900 ms; the empty probe is at 900 ms */
+    pre = st == DISP_PROBE_EMPTY && P.probes == 1 && t_clock(NULL) == 900;
+    pthread_mutex_lock(&G.mu); G.lease_advance_ms = 0; pthread_mutex_unlock(&G.mu);
+    monitor();                                     /* modes appear; no hotplug event */
+    int early31 = 0;
+    for (int t = 1150; t < 1900; t += 250) { disp_step(d, t, false); early31 += P.probes; }   /* 1150, 1400, 1650 */
+    const int next31 = disp_next_ms(d, 1800);
+    disp_step(d, 1899, false);
+    early31 += P.probes;
+    st = disp_step(d, 1900, false);
+    const int at31 = P.probes;
+    for (int t = 2150; t <= 3000; t += 250) disp_step(d, t, false);
+    CHECK(pre && early31 == 0 && at31 == 1 && st == DISP_ATTACHED && G.attaches == 1 && P.probes == 1,
+          "DF-31 a grant answered at 900 ms, empty probe then: no re-probe before 1900 ms (%d), re-probed and attached "
+          "at 1900 ms (%s), nothing after (probes %d)", early31, disp_status_name(st), P.probes);
+    CHECK(next31 == 100, "DF-31 the next pass is due at the re-probe: %d ms from 1800 ms (want 100)", next31);
+    disp_free(d);
+
+    /* DF-32: a slow empty probe: the pace starts when the probe returns */
+    reset_gpu(); monitor(); P.nmodes = 0; P.probe_advance_ms = 300; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);                   /* the probe runs from 0 to 300 ms */
+    pre = st == DISP_PROBE_EMPTY && P.probes == 1;
+    monitor();
+    disp_step(d, 1000, false); disp_step(d, 1299, false);
+    const int early32 = P.probes;
+    st = disp_step(d, 1300, false);
+    CHECK(pre && early32 == 0 && st == DISP_ATTACHED && P.probes == 1 && G.attaches == 1, "DF-32 an empty probe "
+          "returning at 300 ms: no re-probe at 1000 or 1299 ms (%d), re-probed and attached at 1300 ms (%s)", early32,
+          disp_status_name(st));
+    disp_free(d);
+
+    /* DF-33: a lease refusal is retried DISP_RETRY_FAST_MS after the refusal arrived, not after the pass began */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu);
+    snprintf(G.lease_reply, sizeof(G.lease_reply), "err not-master");
+    G.lease_advance_ms = 500;
+    pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);                   /* refused, the reply at 500 ms */
+    const int next33 = disp_next_ms(d, 500);
+    disp_step(d, 510, false);
+    const int leases33 = G.leases;
+    pthread_mutex_lock(&G.mu); G.lease_reply[0] = 0; G.lease_advance_ms = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 520, false);
+    CHECK(next33 == DISP_RETRY_FAST_MS && leases33 == 1 && G.leases == 2 && st == DISP_ATTACHED, "DF-33 a refusal "
+          "answered at 500 ms: next pass in %d ms, none asked at 510 ms (%d), asked and attached at 520 ms (%s)", next33,
+          leases33, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-34: the "panel lease" request cannot reach the gpu0r (transport): waiting-lease on the fast schedule */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    disp_cfg_t cfg34 = cfg;
+    char nosock[400];
+    snprintf(nosock, sizeof(nosock), "%s/101-gpu0r/absent.sock", dir);
+    cfg34.control = nosock;
+    d = disp_new(&cfg34);
+    st = disp_step(d, 0, false);
+    const int next34 = disp_next_ms(d, 0);
+    CHECK(st == DISP_WAITING_LEASE && disp_lease_fd(d) < 0 && next34 == DISP_RETRY_FAST_MS && G.attaches == 0,
+          "DF-34 no gpu0r socket: status %s, next try in %d ms", disp_status_name(st), next34);
     disp_free(d);
     reset_gpu();
 
