@@ -305,6 +305,11 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
 
+# Production slot attach/replacement/replay with a capturing QMetal boundary double; no VM or GPU.
+.PHONY: uniq-vgpu-slot-origin-test
+uniq-vgpu-slot-origin-test:
+	QMETAL_INCLUDE="$(QMETAL_INCLUDE)" VFU_PREFIX="$(VFU_PREFIX)" bash tools/run-pvg-slot-origin-test.sh
+
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
 plugins/uniq-vgpu/pvg_protocol_test: plugins/uniq-vgpu/pvg_protocol_test.c plugins/uniq-vgpu/pvg-protocol.h
