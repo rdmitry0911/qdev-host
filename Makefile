@@ -100,6 +100,17 @@ qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-lo
 tools/qdev-panelctl: tools/qdev-panelctl.c panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. -o $@ tools/qdev-panelctl.c panel-owner.c
 
+# L118 U4: the per-connector display process (<vmid>-disp<k>): follow display-owner and the connector's hotplug, lease
+# the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  No GLib.
+qdev-disp: qdev-disp.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
+	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c panel-owner.c $(DRM_LIBS) -lm
+# disp-follow-test: production disp-follow.c against a stand-in gpu0r (a control-socket thread) and DRM probe doubles
+tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
+	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ tools/disp-follow-test.c panel-owner.c $(DRM_LIBS) -lm -pthread
+.PHONY: disp-follow-test
+disp-follow-test: tools/disp-follow-test
+	tools/disp-follow-test
+
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
 
@@ -321,7 +332,7 @@ install: all
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test
-	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test
+	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
 	rm -rf $(VT_DIR)/build
 
 distclean: clean

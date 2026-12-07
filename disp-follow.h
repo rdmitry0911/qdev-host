@@ -1,0 +1,70 @@
+/* disp-follow: the per-connector display process of a VM (<vmid>-disp<k>, lane L118 U4).
+ *
+ * An extra host monitor (a connector of the panel's card other than the panel) goes to the guest that owns the panel and
+ * moves with it (owner request 2026-12-07; design apple-virgl analysis/20261207-L118-HOST-EXTRA-DISPLAYS-FOLLOW-GUEST.md
+ * section 4.3).  One process per VM per connector: it is active while display-owner names its VM (the v-aux rule), it
+ * watches the connector's hotplug (NETLINK_KOBJECT_UEVENT, HOTPLUG=1 on its card, then the sysfs status; a 1 s poll
+ * as fallback), and it drives the connector only through a DRM lease from its own VM's gpu0r (U5: "panel lease").
+ *
+ * The rule, at every step (disp_step):
+ *   - active and connected, no lease: "panel lease <connector>" on its gpu0r's control socket; a refusal is retried
+ *     every 20 ms for 3 s, then every 1 s (the v-aux policy) - status waiting-lease;
+ *   - lease held, not attached: a forced probe as lessee (GETCONNECTOR with count_modes 0: the lessee is master while
+ *     its lessor is) gives the modes, the physical size and the EDID; no mode: status probe-empty, retried on the next
+ *     hotplug event or poll; else "display <k> attach ..." (below) on the gpu0r - "ok": status attached; "err no-slot":
+ *     status no-slot, the lease closed, logged once, nothing more until the owner or the connection changes; any other
+ *     refusal: status attach-refused, the lease closed, retried at the next change or hotplug event;
+ *   - inactive or disconnected: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is
+ *     closed (status idle).  U4 lights nothing on the leased CRTC (the frames are U6), so there is no CRTC to put off.
+ *
+ * The gpu0r side of "display <k> attach|detach" is U6; this file fixes the client's lines:
+ *   display <k> attach <W>x<H>@<Hz>[,<W>x<H>@<Hz>...] [mm=<W>x<H>] [serial=<n>] [name=<percent-encoded>]
+ *     the guest modes (refresh in Hz, "%.6f"), preferred first; mm from the connector; serial and name from the EDID
+ *     (bytes 12..15 little-endian; the product name descriptor 0xFC); answered "ok ..." or "err <reason>"
+ *   display <k> detach      answered "ok ..." or "err <reason>"
+ * The guest mode list: the connector's modes without interlace or doublescan, the preferred one first, entries equal
+ * at the page's precision (w, h, floor(Hz * 65536 + 0.5)) dropped (transferred from the UD2-W7H kms-bind provider,
+ * qdev-host 61b532e).
+ *
+ * No GLib: the binary (qdev-disp.c) runs it from a poll loop.
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef DISP_FOLLOW_H
+#define DISP_FOLLOW_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define DISP_MAX_MODES 128            /* QMU_DISPLAY_MODE_LIST_MAX */
+#define DISP_RETRY_FAST_MS 20         /* v-aux: a contended resource is retried every 20 ms ... */
+#define DISP_RETRY_FAST_FOR_MS 3000   /* ... for 3 s ... */
+#define DISP_RETRY_SLOW_MS 1000       /* ... then every 1 s */
+#define DISP_POLL_MS 250              /* display-owner and the connector status are read at least this often */
+#define DISP_REQUEST_MS 1000          /* the bound of one control request */
+
+typedef struct {
+    const char *vmid;                 /* this VM's panel id (display-owner names it while the VM has the panel) */
+    const char *connector;            /* the kernel connector name, e.g. "HDMI-A-1" */
+    const char *card;                 /* the card's sysfs name, e.g. "card2" */
+    const char *control;              /* this VM's gpu0r control socket */
+    unsigned slot;                    /* the guest display port k (>= 1) */
+    const char *owner_file;           /* display-owner (panel_owner_file()) */
+    const char *sysfs_root;           /* "/sys" (a test's directory) */
+} disp_cfg_t;
+
+typedef enum { DISP_IDLE, DISP_WAITING_LEASE, DISP_PROBE_EMPTY, DISP_ATTACHED, DISP_NO_SLOT, DISP_ATTACH_REFUSED } disp_status_t;
+
+typedef struct disp disp_t;
+disp_t *disp_new(const disp_cfg_t *cfg);
+/* "display <k> detach" if attached, then the lease closed */
+void disp_free(disp_t *d);
+/* One pass of the rule at monotonic time now_ms (milliseconds).  hotplug: a hotplug event of this card arrived since
+ * the last pass (a probe-empty or attach-refused state is retried).  Returns the status after the pass. */
+disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug);
+/* the milliseconds from now_ms until the next pass is due (DISP_POLL_MS at most; a lease retry may be sooner) */
+int disp_next_ms(const disp_t *d, double now_ms);
+/* A NETLINK_KOBJECT_UEVENT message: true for a "change" of this card in the drm subsystem with HOTPLUG=1. */
+bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
+disp_status_t disp_status(const disp_t *d);
+const char *disp_status_name(disp_status_t s);
+int disp_lease_fd(const disp_t *d);   /* the lessee's DRM fd, -1 none */
+#endif
