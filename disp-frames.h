@@ -28,8 +28,13 @@
  * RegisterListener, and a closed connection are retried, paced: every DFRAMES_RETRY_FAST_MS for DFRAMES_RETRY_FAST_FOR_MS
  * from the first failure of a streak, then every DFRAMES_RETRY_SLOW_MS; one log line per streak.  A lost connection
  * changes nothing on the output: the next registration's first scanout (the server sends the current one at once)
- * replaces it.  dframes_free closes both connections and cancels any attempt; the sink stays the caller's (it is not
- * touched after dframes_free returns).  GLib: runs on the thread-default main context of the caller of dframes_new.
+ * replaces it.  dframes_free closes both connections and cancels any attempt; when it gave the sink frames it turns the
+ * sink's scanout off first (kms_scanout enabled false: the sink then holds no pointer into the receiver's mapping or
+ * buffer, which go); the sink stays the caller's and is not touched after dframes_free returns.
+ * KMS-ZC-CACHE-01 R2 (lane L123, qdev-host 67e0b33: the writer brackets its CPU writes): the receiver writes no scanout
+ * buffer - the slot mapping is read-only, the inline copy is only the sink's source - so it issues no DMA_BUF_IOCTL_SYNC;
+ * a received slot was bracketed by its producer before it was published, and the sink brackets its own buffers.
+ * GLib: runs on the thread-default main context of the caller of dframes_new.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef DISP_FRAMES_H
 #define DISP_FRAMES_H

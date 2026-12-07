@@ -101,9 +101,13 @@ tools/qdev-panelctl: tools/qdev-panelctl.c panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. -o $@ tools/qdev-panelctl.c panel-owner.c
 
 # L118 U4: the per-connector display process (<vmid>-disp<k>): follow display-owner and the connector's hotplug, lease
-# the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  No GLib.
-qdev-disp: qdev-disp.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
-	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c panel-owner.c $(DRM_LIBS) -lm
+# the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  disp-follow.c has
+# no GLib; U6b-2: the binary runs a GLib main loop for the slot's Display1 receiver (disp-frames.c) and the lessee sink
+# (kms-sink.c kms_open_lessee) that scans the slot out on the leased CRTC.
+qdev-disp: qdev-disp.c disp-follow.c disp-follow.h disp-frames.c disp-frames.h kms-sink.c kms-sink.h panel-owner.c \
+           panel-owner.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c disp-frames.c kms-sink.c panel-owner.c \
+	    screen-dump.c dbus/dbus-display1.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread
 # disp-follow-test: production disp-follow.c against a stand-in gpu0r (a control-socket thread) and DRM probe doubles
 tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ tools/disp-follow-test.c panel-owner.c $(DRM_LIBS) -lm -pthread
