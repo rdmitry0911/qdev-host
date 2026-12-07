@@ -121,6 +121,23 @@
  *         wakeup kinds timeout-at-deadline / unrelated-early / relevant-hotplug-early: a pass runs exactly when due or
  *         on a relevant hotplug; no zero wait after a pass; at most 1000 / DISP_RETRY_FAST_MS + 1 non-hotplug passes in
  *         any simulated second
+ *
+ * L118 U6b-2 DISP-SLOT-SCANOUT-01: the leased CRTC off before every lease close.  Oracle additions: the U6b-2 brief
+ * (coordinator 2026-12-07: at every close site the lessee puts its CRTC off - SETCRTC fb 0 on the lessee fd, the CRTC
+ * of the "ok lease ... crtc <id>" reply - and only then closes the fd; a refused off is logged and the fd closed anyway;
+ * the lessor's lease end owes its own off, qdev-host U5); Linux drm_crtc.c drm_mode_setcrtc (fb 0 and no mode: the CRTC
+ * off; drm_crtc_find with the lease filter: ENOENT for a CRTC of a revoked lease), drm_ioctl.c (SETCRTC is DRM_MASTER:
+ * EACCES for a lessee whose lessor is not master).  The doubles record, per lessee file (its inode): the hook
+ * (cfg.lease_closing), the SETCRTC, the close.  (Filed as DF-30..DF-37 on U4 R5; numbered DF-40..DF-47 since U4 R6..R9
+ * took DF-30..DF-39.)
+ *   DF-40 deactivation: the hook, then the off of CRTC 39 on the lease's fd, then its close
+ *   DF-41 disconnection (no hook configured): the off, then the close
+ *   DF-42 a lost lease (revoked): the off is refused (ENOENT), logged; the fd closed after it; a new lease attached
+ *   DF-43 "err no-slot": the off before the close
+ *   DF-44 a refused attach: the off before the close
+ *   DF-45 exit (disp_free): the off before the close
+ *   DF-46 a refused off at deactivation (EACCES: not current master): logged, the fd closed anyway, status idle
+ *   DF-47 a grant reply that names no CRTC: the lessee's one CRTC (GETRESOURCES) is the one put off
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -143,6 +160,9 @@
 #define drmModeGetProperty t_drmModeGetProperty
 #define drmModeGetPropertyBlob t_drmModeGetPropertyBlob
 #define drmModeGetLease t_drmModeGetLease
+/* L118 U6b-2: the lessee's SETCRTC and disp-follow.c's close(), recorded per lessee file (doubles below) */
+#define drmModeSetCrtc t_drmModeSetCrtc
+int t_close(int fd);
 /* U4 R7 (DF-36): the libc allocation boundary of disp-follow.c.  T_calloc_fail allocations of T_calloc_fail_size bytes
  * fail with ENOMEM (the probe state's size; disp_new's state has another size); every other one is libc's. */
 static int T_calloc_fail;
@@ -157,7 +177,9 @@ static void *t_calloc(size_t n, size_t size)
     return calloc(n, size);
 }
 #define calloc t_calloc
+#define close t_close
 #include "disp-follow.c"
+#undef close
 #undef calloc
 
 /* U4 R6: the injected schedule clock (cfg.clock_ms).  Each case still states a pass's time: disp_step(d, t, hp) below
@@ -296,7 +318,7 @@ static struct {
     int leases, attaches, detaches, granted;
     char last_attach[1024];
     char lines[64][160]; int nlines;
-    struct { ino_t ino; bool revoked; } grant[64];   /* each lessee memfd (its inode) and whether its lease is revoked */
+    struct { ino_t ino; bool revoked; } grant[256];  /* each lessee memfd (its inode) and whether its lease is revoked */
     int ngrant;
     int query_errno, query_fails;     /* U4 R3: the next query_fails GET_LEASE calls fail with query_errno */
     double silent_until;              /* U4 R3: "(silent)" detach: accepted, unanswered, until this monotonic time */
@@ -305,6 +327,7 @@ static struct {
                                        * schedule clock */
     double query_fail_advance_ms;     /* U4 R7: a failing GET_LEASE returns this long after it began (schedule clock) */
     int queries;                      /* U4 R8: GET_LEASE calls since reset_gpu */
+    bool grant_no_crtc;               /* U6b-2: the grant names no CRTC ("ok lease <n> connector <name>") */
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static double mono_ms(void)
 {
@@ -392,10 +415,11 @@ static void *g_serve(void *arg)
             else {
                 int fd = memfd_create("stand-in-lessee", MFD_CLOEXEC);
                 struct stat st;
-                if (fd >= 0 && fstat(fd, &st) == 0 && G.ngrant < 64) {
+                if (fd >= 0 && fstat(fd, &st) == 0 && G.ngrant < 256) {
                     G.grant[G.ngrant].ino = st.st_ino; G.grant[G.ngrant].revoked = false; G.ngrant++;
                 }
-                char r[1100]; snprintf(r, sizeof(r), "ok lease %d connector %s crtc 39\n", ++G.granted, line + 12);
+                char r[1100]; snprintf(r, sizeof(r), "ok lease %d connector %s%s\n", ++G.granted, line + 12,
+                                       G.grant_no_crtc ? "" : " crtc 39");
                 g_send_fd(c, r, fd);
                 close(fd);
             }
@@ -444,6 +468,111 @@ static int nth_line(const char *prefix)   /* the index of the last recorded line
     for (int i = 0; i < G.nlines; i++) if (!strncmp(G.lines[i], prefix, strlen(prefix))) at = i;
     pthread_mutex_unlock(&G.mu);
     return at;
+}
+
+/* ------------------------------------------------------------------ U6b-2: the lease close, per lessee file */
+/* the event log (main thread only): 'H' the hook, 'O' a SETCRTC (crtc, fb, the errno it got), 'C' a close; ino the
+ * lessee file's inode (the stand-in's memfd), 0 for a file that is no lessee's */
+static struct { char op; ino_t ino; uint32_t crtc, fb; int err; int hook_fd; } EV[256];
+static int nev;
+static int off_errno;                 /* SETCRTC answers this (EACCES: the lessee is not current master); 0: by lease */
+static ino_t lessee_ino(int fd)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) return 0;
+    ino_t ino = 0;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.ngrant; i++) if (G.grant[i].ino == st.st_ino) ino = st.st_ino;
+    pthread_mutex_unlock(&G.mu);
+    return ino;
+}
+static bool lessee_revoked(ino_t ino)
+{
+    bool r = false;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.ngrant; i++) if (G.grant[i].ino == ino) r = G.grant[i].revoked;
+    pthread_mutex_unlock(&G.mu);
+    return r;
+}
+static void ev_add(char op, ino_t ino, uint32_t crtc, uint32_t fb, int err, int hook_fd)
+{
+    if (nev < 256) { EV[nev].op = op; EV[nev].ino = ino; EV[nev].crtc = crtc; EV[nev].fb = fb; EV[nev].err = err;
+                     EV[nev].hook_fd = hook_fd; nev++; }
+}
+/* drm_mode_setcrtc on a lessee's file: ENOENT for the CRTC of a revoked lease (drm_crtc_find), else off_errno */
+int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, uint32_t *conns, int n,
+                     drmModeModeInfoPtr mode)
+{
+    ino_t ino = lessee_ino(fd);
+    int e = off_errno ? off_errno : ino && lessee_revoked(ino) ? ENOENT : ino ? 0 : EBADF;
+    ev_add('O', ino, crtc, fb, e, -1);
+    if (e) { errno = e; return -e; }
+    return 0;
+}
+int t_close(int fd)
+{
+    ino_t ino = lessee_ino(fd);
+    if (ino) ev_add('C', ino, 0, 0, 0, -1);
+    return close(fd);
+}
+static int hook_calls;
+static void on_lease_closing(void *ctx, int lfd, uint32_t crtc)
+{
+    hook_calls++;
+    ev_add('H', lessee_ino(lfd), crtc, 0, 0, lfd);
+}
+/* the close of lessee file ino: "ok" when it is [the hook with its fd and CRTC 39, then] the off of CRTC 39 (fb 0) on
+ * it, then one close, nothing of it after; else what is wrong */
+static const char *close_order(ino_t ino, bool hook, int want_err)
+{
+    int h = -1, o = -1, c = -1, closes = 0, after = 0;
+    for (int i = 0; i < nev; i++) {
+        if (EV[i].ino != ino || !ino) continue;
+        if (EV[i].op == 'H' && h < 0) h = i;
+        if (EV[i].op == 'O' && o < 0 && EV[i].fb == 0) o = i;
+        if (EV[i].op == 'C') { if (c < 0) c = i; closes++; }
+        if (c >= 0 && i > c) after++;
+    }
+    if (!ino) return "no lessee file";
+    if (hook && h < 0) return "no hook";
+    if (hook && EV[h].crtc != 39) return "the hook got another CRTC";
+    if (o < 0) return "no CRTC off";
+    if (EV[o].crtc != 39) return "the off of another CRTC";
+    if (EV[o].err != want_err) return "the off answered otherwise";
+    if (c < 0) return "not closed";
+    if (closes != 1) return "closed more than once";
+    if (hook && !(h < o)) return "the off before the hook";
+    if (!(o < c)) return "closed before the off";
+    if (after) return "used after its close";
+    return "ok";
+}
+static ino_t lease_ino_now(const disp_t *d) { return lessee_ino(disp_lease_fd(d)); }
+static ino_t last_grant_ino(void)
+{
+    pthread_mutex_lock(&G.mu);
+    ino_t ino = G.ngrant ? G.grant[G.ngrant - 1].ino : 0;
+    pthread_mutex_unlock(&G.mu);
+    return ino;
+}
+/* disp-follow.c's log lines (stderr) during a call sequence */
+static int lg_fd = -1, lg_saved = -1;
+static void lg_begin(void)
+{
+    fflush(stderr);
+    if (lg_fd < 0) lg_fd = memfd_create("disp-follow-test-log", MFD_CLOEXEC);
+    if (ftruncate(lg_fd, 0) < 0 || lseek(lg_fd, 0, SEEK_SET) < 0) { perror("log"); exit(2); }
+    lg_saved = dup(2);
+    dup2(lg_fd, 2);
+}
+static const char *lg_end(void)
+{
+    static char buf[16384];
+    fflush(stderr);
+    ssize_t n = pread(lg_fd, buf, sizeof(buf) - 1, 0);
+    buf[n > 0 ? n : 0] = 0;
+    dup2(lg_saved, 2); close(lg_saved);
+    fputs(buf, stderr);
+    return buf;
 }
 
 /* ------------------------------------------------------------------ the files */
@@ -1317,6 +1446,102 @@ int main(void)
           "deadline come due in the pass: %d), passes over the bound in a rolling second %d (busiest rolling second %d "
           "passes, bound %d)", wakes39, passes39, hps39, early39, late39, zero39, nowait39, spin39, maxwin39,
           1000 / DISP_RETRY_FAST_MS + 1);
+    reset_gpu();
+
+    /* ---------------------------------------------------------------- U6b-2: the CRTC off before every lease close */
+    disp_cfg_t cfgh = cfg;
+    cfgh.lease_closing = on_lease_closing;
+    /* DF-40 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0; off_errno = 0;
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    ino_t i40 = lease_ino_now(d);
+    set_owner("102");
+    disp_step(d, 250, false);
+    const char *o40 = close_order(i40, true, 0);
+    CHECK(st == DISP_ATTACHED && !strcmp(o40, "ok") && disp_lease_fd(d) < 0, "DF-40 deactivation: the hook, CRTC 39 off "
+          "on the lease's fd, then its close: %s", o40);
+    disp_free(d);
+    /* DF-41 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    int hooks41 = hook_calls;
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    ino_t i41 = lease_ino_now(d);
+    set_status("disconnected");
+    disp_step(d, 250, true);
+    const char *o41 = close_order(i41, false, 0);
+    CHECK(st == DISP_ATTACHED && !strcmp(o41, "ok") && hook_calls == hooks41 && disp_lease_fd(d) < 0,
+          "DF-41 disconnection, no hook configured: CRTC 39 off, then the close: %s", o41);
+    disp_free(d);
+    /* DF-42 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    ino_t i42 = lease_ino_now(d);
+    revoke_all();
+    lg_begin();
+    disp_status_t st42 = disp_step(d, 250, false);
+    const char *lg42 = lg_end();
+    const char *o42 = close_order(i42, true, ENOENT);
+    CHECK(st == DISP_ATTACHED && !strcmp(o42, "ok") && strstr(lg42, "refused") && st42 == DISP_ATTACHED &&
+          lease_ino_now(d) && lease_ino_now(d) != i42, "DF-42 lost lease: the hook, the off refused (ENOENT, logged: %d), "
+          "then the close: %s; a new lease attached (%s)", strstr(lg42, "refused") != NULL, o42, disp_status_name(st42));
+    disp_free(d);
+    /* DF-43 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    snprintf(G.attach_reply, sizeof(G.attach_reply), "err no-slot");
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    const char *o43 = close_order(last_grant_ino(), true, 0);
+    CHECK(st == DISP_NO_SLOT && !strcmp(o43, "ok"), "DF-43 no-slot: the hook, CRTC 39 off, then the close: %s", o43);
+    disp_free(d);
+    /* DF-44 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    snprintf(G.attach_reply, sizeof(G.attach_reply), "err port busy");
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    const char *o44 = close_order(last_grant_ino(), true, 0);
+    CHECK(st == DISP_ATTACH_REFUSED && !strcmp(o44, "ok"), "DF-44 refused attach: the hook, CRTC 39 off, then the close: "
+          "%s", o44);
+    disp_free(d);
+    /* DF-45 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    ino_t i45 = lease_ino_now(d);
+    disp_free(d);
+    const char *o45 = close_order(i45, true, 0);
+    CHECK(st == DISP_ATTACHED && !strcmp(o45, "ok"), "DF-45 exit: the hook, CRTC 39 off, then the close: %s", o45);
+    /* DF-46 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    ino_t i46 = lease_ino_now(d);
+    off_errno = EACCES;
+    set_owner("102");
+    lg_begin();
+    disp_status_t st46 = disp_step(d, 250, false);
+    const char *lg46 = lg_end();
+    off_errno = 0;
+    const char *o46 = close_order(i46, true, EACCES);
+    CHECK(st == DISP_ATTACHED && !strcmp(o46, "ok") && strstr(lg46, "refused") && st46 == DISP_IDLE &&
+          disp_lease_fd(d) < 0, "DF-46 the off refused (EACCES, logged: %d): the fd closed anyway: %s, status %s",
+          strstr(lg46, "refused") != NULL, o46, disp_status_name(st46));
+    disp_free(d);
+    /* DF-47 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;
+    G.grant_no_crtc = true;
+    d = disp_new(&cfgh);
+    st = disp_step(d, 0, false);
+    ino_t i47 = lease_ino_now(d);
+    set_owner("102");
+    disp_step(d, 250, false);
+    G.grant_no_crtc = false;
+    const char *o47 = close_order(i47, true, 0);
+    CHECK(st == DISP_ATTACHED && !strcmp(o47, "ok"), "DF-47 a grant naming no CRTC: the lessee's one CRTC (39) is put "
+          "off before the close: %s", o47);
+    disp_free(d);
     reset_gpu();
 
     G.stop = true;
