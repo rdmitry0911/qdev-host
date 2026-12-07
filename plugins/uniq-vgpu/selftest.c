@@ -942,6 +942,9 @@ int main(int argc, char **argv)
                      slash ? display_ports_golden : ".");
             char *next = mint_instance(display_ports_golden, sib, 93, root, m, sizeof(m));
             CHECK(next != NULL, "successor minted from %s (%s)", display_ports_golden, next ? next : "failed");
+            /* the guest's handshake first: a Session that never negotiated a protocol version has no binary version
+             * its successor can resume (willResume code 3), as the A64V and 10a reload controls negotiate 6 */
+            wr(PVG_REG_PROTOCOL_VERSION, 6);
             r = ops->quiesce(priv);
             int rn = next ? ops->reload(priv, next, 0) : -1;
             ops->resume(priv);

@@ -41,6 +41,9 @@
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
 #include "panel-owner.h"
+/* L118 U6a: the "display <k> attach|detach" verb's grammar and replies, in this translation unit (every harness that
+ * includes qdev-host.c gets it without another object) */
+#include "display-verb.c"
 #include "ui-info-reply.h"
 #include "ppm-format.h"
 #include "qdp-host-async.h"
@@ -1106,6 +1109,10 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  *                    DRM fd attached (SCM_RIGHTS; panel_request_fd) | "err not-master" | "err no-connector" |
  *                    "err own-connector" | "err busy" | "err no-crtc" | "err lease: <reason>".  "panel release" ends
  *                    the leases first (leased CRTC off, revoke, off again)
+ *   display K attach WxH@HZ[,...] [mm=WxH] [serial=N] [name=PCT] | display K detach  (L118 U6a) connect or disconnect
+ *                    guest display slot K (the plugin's qdp v5 display_attach / display_detach; grammar and replies
+ *                    in display-verb.h): "ok attached K N mode(s)" | "ok detached K" | "err no-slot" |
+ *                    "err not-attached" | "err unsupported" | "err stopped" | "err invalid" | "err usage: ..."
  * Errors: "err <reason>". A client's commands are answered in order: while its
  * screendump waits, its later lines stay queued. */
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
@@ -1608,10 +1615,32 @@ static void ctl_command(ctl_t *c, char *line)
             else if (lfd == -ENOSPC) ctl_reply(c, "err no-crtc");
             else ctl_reply(c, "err lease: %s", strerror(-lfd));
         } else ctl_reply(c, "err usage: panel take | panel release | panel status | panel lease CONNECTOR");
+    } else if (!strncmp(line, "display", 7) && (line[7] == ' ' || line[7] == 0)) {
+        /* L118 U6a DISP-SLOTS-01: a guest display slot, from this VM's per-connector display process (U4) */
+        static display_verb_t v;                   /* 128 modes: off the main loop's stack */
+        const char *why = NULL;
+        char out[128];
+        if (display_verb_parse(line + 7, &v, &why) < 0) {
+            ctl_reply(c, "err usage: " DISPLAY_VERB_USAGE " (%s)", why);
+            return;
+        }
+        int (*attach_op)(void *, uint32_t, const qdp_display_attach *) = abi >= 5 ? ops->display_attach : NULL;
+        int (*detach_op)(void *, uint32_t) = abi >= 5 ? ops->display_detach : NULL;
+        int r = v.attach ? (attach_op ? attach_op(priv, v.slot, &v.a) : -ENOTSUP)
+                         : (detach_op ? detach_op(priv, v.slot) : -ENOTSUP);
+        display_verb_reply(&v, r, out, sizeof(out));
+        if (v.attach)
+            LOG("display %u attach: %u mode(s), first %ux%u@%.3f, %ux%u mm, serial %s%u, name '%s': %s", v.slot,
+                v.a.nmodes, v.modes[0].width, v.modes[0].height, v.modes[0].refresh_hz, v.a.width_mm, v.a.height_mm,
+                v.a.has_serial ? "" : "none ", v.a.serial, v.a.name, out);
+        else
+            LOG("display %u detach: %s", v.slot, out);
+        if (r == -ENOTSUP && abi < 5) ctl_reply(c, "%s (plugin ABI %u)", out, abi);
+        else ctl_reply(c, "%s", out);
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
                   "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
-                  "panel take|release|status|lease CONNECTOR)");
+                  "panel take|release|status|lease CONNECTOR | display K attach ...|detach)");
     }
 }
 static void ctl_process(ctl_t *c)
