@@ -92,6 +92,18 @@
  *   DF-32 an empty probe returning 300 ms after it began: no re-probe before 1300 ms, re-probed and attached at it
  *   DF-33 a lease refusal answered 500 ms into the pass: the retry DISP_RETRY_FAST_MS after the refusal, not earlier
  *   DF-34 the lease request cannot reach the gpu0r (transport): waiting-lease on the fast schedule
+ *
+ * U4 R7 (QMAC 20261207T184945Z HOLD).  Oracle: the state machine of disp-follow.h (a pass that cannot act on a due
+ * event keeps it pending and is retried DISP_POLL_MS after the outcome that stopped it, read when that outcome arrived;
+ * disp_next_ms never reports a deadline the last pass could not act on as due; a probe that did not run stays due).
+ *   DF-35 probe-empty with a held lease, the re-probe deadline elapsed, GET_LEASE failing with EIO (classified unknown)
+ *         and answering 100 ms into the pass: no probe; the next pass DISP_POLL_MS after the failed query (a bounded,
+ *         nonzero wait, not 0); still unknown at it: the same; then the query recovers: one probe and one attach in
+ *         that pass, nothing after (finding 1)
+ *   DF-36 a) the first probe of a fresh lease cannot allocate its probe state (ENOMEM, the libc boundary double): no
+ *         probe that pass, the lease kept, the next pass DISP_POLL_MS later; with no hotplug event the probe runs then
+ *         and attaches on the same lease (finding 2); b) probe-empty, a hotplug event whose probe cannot allocate: the
+ *         event is kept and the next pass, before the paced re-probe, probes and attaches
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -114,7 +126,22 @@
 #define drmModeGetProperty t_drmModeGetProperty
 #define drmModeGetPropertyBlob t_drmModeGetPropertyBlob
 #define drmModeGetLease t_drmModeGetLease
+/* U4 R7 (DF-36): the libc allocation boundary of disp-follow.c.  T_calloc_fail allocations of T_calloc_fail_size bytes
+ * fail with ENOMEM (the probe state's size; disp_new's state has another size); every other one is libc's. */
+static int T_calloc_fail;
+static size_t T_calloc_fail_size;
+static void *t_calloc(size_t n, size_t size)
+{
+    if (T_calloc_fail > 0 && size == T_calloc_fail_size) {
+        T_calloc_fail--;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return calloc(n, size);
+}
+#define calloc t_calloc
 #include "disp-follow.c"
+#undef calloc
 
 /* U4 R6: the injected schedule clock (cfg.clock_ms).  Each case still states a pass's time: disp_step(d, t, hp) below
  * sets the clock to t and runs one pass, and the doubles may advance it while the pass is inside them (a slow lease
@@ -231,6 +258,7 @@ static struct {
     int held[16]; int nheld;          /* the silent connections, closed at reset_gpu */
     double lease_advance_ms;          /* U4 R6: a "panel lease" reply (grant or refusal) takes this long on the
                                        * schedule clock */
+    double query_fail_advance_ms;     /* U4 R7: a failing GET_LEASE returns this long after it began (schedule clock) */
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static double mono_ms(void)
 {
@@ -248,7 +276,9 @@ drmModeObjectListPtr t_drmModeGetLease(int fd)
     if (G.query_fails > 0) {                       /* libdrm: the ioctl or its allocation failed */
         G.query_fails--;
         int e = G.query_errno;
+        const double late = G.query_fail_advance_ms;
         pthread_mutex_unlock(&G.mu);
+        if (late > 0) t_advance(late);             /* U4 R7: the failure is answered this much later */
         errno = e;
         return NULL;
     }
@@ -385,7 +415,7 @@ static void reset_gpu(void)
 {
     pthread_mutex_lock(&G.mu);
     G.lease_reply[0] = 0; G.attach_reply[0] = 0; G.detach_reply[0] = 0;
-    G.query_fails = 0; G.query_errno = 0; G.silent_until = 0; G.lease_advance_ms = 0;
+    G.query_fails = 0; G.query_errno = 0; G.silent_until = 0; G.lease_advance_ms = 0; G.query_fail_advance_ms = 0;
     for (int i = 0; i < G.nheld; i++) close(G.held[i]);
     G.nheld = 0;
     G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
@@ -951,6 +981,71 @@ int main(void)
     const int next34 = disp_next_ms(d, 0);
     CHECK(st == DISP_WAITING_LEASE && disp_lease_fd(d) < 0 && next34 == DISP_RETRY_FAST_MS && G.attaches == 0,
           "DF-34 no gpu0r socket: status %s, next try in %d ms", disp_status_name(st), next34);
+    disp_free(d);
+
+    /* DF-35 (R7 finding 1): an unknown lease across the elapsed re-probe deadline is paced, then recovers */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);                   /* empty probe at 0: the re-probe is due at 1000 ms */
+    const int fd35 = disp_lease_fd(d);
+    pre = st == DISP_PROBE_EMPTY && fd35 >= 0 && P.probes == 1;
+    monitor();                                     /* modes appear; no hotplug event */
+    pthread_mutex_lock(&G.mu); G.query_errno = EIO; G.query_fails = 2; G.query_fail_advance_ms = 100;
+    pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 1500, false);                /* the re-probe is overdue; GET_LEASE fails at 1600 ms */
+    const bool kept35 = disp_lease_fd(d) == fd35 && P.probes == 0 && G.attaches == 0 && st == DISP_PROBE_EMPTY;
+    const int next35a = disp_next_ms(d, 1600);     /* want DISP_POLL_MS: the retry from the failed query */
+    const int next35b = disp_next_ms(d, 1700);     /* 150 left */
+    st = disp_step(d, 1850, false);                /* still unknown, failing at 1950 ms */
+    const int next35c = disp_next_ms(d, 1950);
+    const bool kept35b = disp_lease_fd(d) == fd35 && P.probes == 0 && G.attaches == 0;
+    pthread_mutex_lock(&G.mu); G.query_fail_advance_ms = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 2200, false);                /* the query answers: the pending re-probe runs */
+    const int probes35 = P.probes, attaches35 = G.attaches;
+    for (int t = 2450; t <= 3500; t += 250) disp_step(d, t, false);
+    CHECK(pre && kept35 && kept35b && next35a == DISP_POLL_MS && next35b == 150 && next35c == DISP_POLL_MS,
+          "DF-35 probe-empty, re-probe overdue, GET_LEASE EIO answered 100 ms into the pass: lease kept, nothing probed "
+          "(%d %d); next pass in %d ms at the failure, %d ms 100 ms later, %d ms after the second failure (want %d, 150, "
+          "%d)", kept35, kept35b, next35a, next35b, next35c, DISP_POLL_MS, DISP_POLL_MS);
+    CHECK(st == DISP_ATTACHED && probes35 == 1 && attaches35 == 1 && P.probes == 1 && G.attaches == 1 &&
+          G.leases == 1 && disp_lease_fd(d) == fd35, "DF-35 recovered: one probe and one attach on the same lease in "
+          "that pass (%d, %d), nothing after (probes %d, attaches %d, leases %d)", probes35, attaches35, P.probes,
+          G.attaches, G.leases);
+    disp_free(d);
+
+    /* DF-36a (R7 finding 2): the first probe of a fresh lease cannot allocate; no hotplug event follows */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    CHECK(sizeof(probe_t) != sizeof(disp_t), "DF-36 the allocation double tells the probe state (%zu bytes) from the "
+          "follower's (%zu)", sizeof(probe_t), sizeof(disp_t));
+    d = disp_new(&cfg);
+    T_calloc_fail_size = sizeof(probe_t);
+    T_calloc_fail = 1;
+    st = disp_step(d, 0, false);                   /* granted; the probe's allocation fails */
+    const int fd36 = disp_lease_fd(d);
+    const bool kept36 = fd36 >= 0 && P.probes == 0 && G.attaches == 0 && G.leases == 1 && T_calloc_fail == 0;
+    const int next36 = disp_next_ms(d, 0);
+    st = disp_step(d, 250, false);                 /* no hotplug: the unperformed probe is still due */
+    CHECK(kept36 && next36 == DISP_POLL_MS && st == DISP_ATTACHED && P.probes == 1 && G.attaches == 1 &&
+          G.leases == 1 && disp_lease_fd(d) == fd36, "DF-36a a fresh lease whose probe could not allocate: lease kept, "
+          "nothing probed (%d), next pass in %d ms (want %d); then probed and attached on the same lease without a "
+          "hotplug event (%s, probes %d, attaches %d, leases %d)", kept36, next36, DISP_POLL_MS, disp_status_name(st),
+          P.probes, G.attaches, G.leases);
+    disp_free(d);
+
+    /* DF-36b: probe-empty, a hotplug event whose probe cannot allocate: the event is kept */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);                   /* empty at 0: the paced re-probe at 1000 ms */
+    pre = st == DISP_PROBE_EMPTY && P.probes == 1;
+    monitor();
+    T_calloc_fail = 1;
+    st = disp_step(d, 100, true);                  /* the hotplug's probe cannot allocate */
+    const bool none36b = P.probes == 0 && G.attaches == 0;
+    st = disp_step(d, 350, false);                 /* before the paced re-probe; no new event */
+    CHECK(pre && none36b && st == DISP_ATTACHED && P.probes == 1 && G.attaches == 1, "DF-36b a hotplug event whose "
+          "probe could not allocate is kept: nothing at 100 ms (%d), probed and attached at 350 ms (%s, probes %d)",
+          none36b, disp_status_name(st), P.probes);
+    T_calloc_fail = 0;
     disp_free(d);
     reset_gpu();
 
