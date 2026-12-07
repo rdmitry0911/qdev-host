@@ -36,6 +36,11 @@ struct disp {
     double first_fail;                /* the first refusal of this attempt (-1 none) */
     bool probe_due;                   /* probe at the next pass (a fresh lease) */
     bool waiting_said, empty_said;    /* log latches: one line per streak */
+    bool blocked;                     /* U4 R7: the last pass ended without acting (an unknown lease, an unacknowledged
+                                       * owed detach, a probe that could not allocate): what was due stays due ... */
+    double retry_at;                  /* ... and the next pass is due at this time: DISP_POLL_MS after the outcome that
+                                       * stopped the pass, read when that outcome arrived */
+    bool alloc_said;                  /* U4 R7 log latch: one line per probe-allocation failure streak */
     double (*clock_ms)(void *ctx);    /* U4 R6: the schedule clock (NULL: CLOCK_MONOTONIC) */
     void *clock_ctx;
 };
@@ -286,6 +291,14 @@ static char *attach_line(const disp_t *d, const probe_t *p)
     return s;
 }
 
+/* U4 R7: the pass ends without acting on what is due (kept); the next one is due DISP_POLL_MS after `at`, the time the
+ * outcome that stopped it arrived */
+static void block(disp_t *d, double at)
+{
+    d->blocked = true;
+    d->retry_at = at + DISP_POLL_MS;
+}
+
 /* One pass of the state machine of disp-follow.h, in its order: (1) observe activity and connection; (2) observe the
  * lease (re-evaluated at every active pass, whatever is owed); (3) the owed detach; (4) progress (lease, probe,
  * attach).  U4 R6: every deadline is read from the schedule clock at the event it measures (disp_now at that point),
@@ -304,8 +317,10 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     }
     /* U4 R2 finding 1: a lease revoked under an unchanged owner (the gpu0r gave the panel up and took it again between
      * passes, or was replaced) is closed and acquired again; an attach made under it is detached first */
+    d->blocked = false;
     int qerr = 0;
     lease_state_t ls = d->lfd >= 0 ? lease_state(d, &qerr) : LEASE_HELD;
+    const double queried_at = disp_now(d);   /* U4 R7: the query's outcome, read when it arrived */
     if (ls == LEASE_UNKNOWN) {
         if (!d->query_said) DLOG(d, "lease query failed (%s): the lease is kept, asked again at the next pass",
                                  strerror(qerr));
@@ -339,12 +354,14 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
      * one).  U4 R4 precedence: an owed detach is retried at every pass, an unknown lease observation included (the
      * detach only removes a state; it needs no lease) */
     if (d->detach_owed) {
-        if (!send_detach(d, "owed")) { d->hotplug_pending = hp; return d->status; }
+        if (!send_detach(d, "owed")) { d->hotplug_pending = hp; block(d, disp_now(d)); return d->status; }
         d->detach_owed = false;
     }
     /* U4 R4 (QMAC 20261207T173754Z finding 1): an unknown lease observation changes nothing: no probe, no attach, no
-     * lease request or close; the pass ends and the lease is asked again at the next one */
-    if (ls == LEASE_UNKNOWN) { d->hotplug_pending = hp; return d->status; }
+     * lease request or close; the pass ends and the lease is asked again at the next one.  U4 R7 (QMAC
+     * 20261207T184945Z finding 1): that next pass is DISP_POLL_MS after the failed query, whatever was due (an overdue
+     * re-probe stays due and runs once the lease is known again) */
+    if (ls == LEASE_UNKNOWN) { d->hotplug_pending = hp; block(d, queried_at); return d->status; }
     if (d->status == DISP_NO_SLOT) return d->status;              /* until the owner or the connection changes */
     if (d->status == DISP_ATTACH_REFUSED) {
         if (!hp) return d->status;                                /* retried on the next hotplug event */
@@ -383,9 +400,18 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
      * a connector that stays connected while its modes appear has no event at all */
     const bool reprobe = d->status == DISP_PROBE_EMPTY && disp_now(d) >= d->next_probe;
     if (!d->probe_due && !hp && !reprobe) return d->status;
-    d->probe_due = false;
     probe_t *p = calloc(1, sizeof(*p));
-    if (!p) return d->status;
+    if (!p) {
+        /* U4 R7 (QMAC 20261207T184945Z finding 2): the probe did not run, so what made it due stays (the fresh lease's
+         * probe_due, the hotplug event, the overdue re-probe); the next pass is DISP_POLL_MS after the failure */
+        if (!d->alloc_said) DLOG(d, "probe: %s: tried again in %d ms", strerror(ENOMEM), DISP_POLL_MS);
+        d->alloc_said = true;
+        d->hotplug_pending = hp;
+        block(d, disp_now(d));
+        return d->status;
+    }
+    d->alloc_said = false;
+    d->probe_due = false;   /* U4 R7: cleared only once the probe runs */
     int pr = probe(d, p);
     if (pr < 0 || p->n == 0) {
         if (!d->empty_said) DLOG(d, "probe-empty: %s", pr < 0 ? strerror(-pr) : "no mode; probed again on a hotplug event "
@@ -427,8 +453,14 @@ int disp_next_ms(const disp_t *d)
 {
     const double now_ms = disp_now(d);
     double due = -1;                     /* the next scheduled event, -1 none */
-    if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
-    if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
+    if (d->blocked) {
+        /* U4 R7 (QMAC 20261207T184945Z finding 1): the last pass could not act on what was due; its retry deadline
+         * replaces every elapsed one, so an overdue deadline that pass could not serve is never reported as due */
+        due = d->retry_at;
+    } else {
+        if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
+        if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
+    }
     if (due >= 0) {
         double w = ceil(due - now_ms);
         if (w < 0) w = 0;
