@@ -957,6 +957,9 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
     if (frame_size <= sc->slot_size) {
         return true;
     }
+    if (sc->d1_closed && pvg_disp_d1_dest_enabled()) {
+        return false;   /* D-TEARDOWN: the forget of the retiring generation cannot be made now; what waits stays owed */
+    }
     pthread_mutex_lock(&sc->lock);
     freed = pvg_scanout_reap_locked(s);
     last = sc->last_freed_gen;
@@ -1362,6 +1365,43 @@ static void pvg_scanout_owed_bh(void *opaque)
     pvg_scanout_deliver_owed(opaque);
 }
 
+/* D-TEARDOWN (consultation 184735Z item 3; QMetal qmu_owned_display_frame.h: the caller proves its destination calls
+ * have returned before the context and its destination cache are destroyed).  Around a Session destroy (reload) or a
+ * QMetal device reset (which may replace the Vulkan context) the plugin makes no DISP-D1 destination call.  Every
+ * attach and every forget runs on the device loop, and not every loop job holds Session work (the owed delivery, whose
+ * grow forgets the retiring generation, holds none), so the close is a device-loop job: once it returned, no attach or
+ * forget is in progress, and until the reopen attach is refused (the copy path) and a grow waits (its forget cannot be
+ * made; the owed mode stays armed and nothing is retired or unmapped).  The reopen retries what waits; after a destroy
+ * the Session is gone (qmu_dev NULL: a grow then needs no forget, the context freed its imports). */
+static void pvg_scanout_d1_close_call(void *opaque)
+{
+    ((PvgState *)opaque)->scan.d1_closed = true;
+}
+
+static void pvg_scanout_d1_open_call(void *opaque)
+{
+    PvgState *s = opaque;
+
+    s->scan.d1_closed = false;
+    pvg_scanout_deliver_owed(s);
+}
+
+/* from a non-loop thread, around the destroy or reset (the loop runs: started in pvg_setup).  DISP-D1 off (the
+ * default): no destination call is ever made, and nothing changes. */
+static void pvg_scanout_d1_close(PvgState *s)
+{
+    if (s->loop_started && pvg_disp_d1_dest_enabled()) {
+        pvg_loop_run_sync(s, pvg_scanout_d1_close_call, s);
+    }
+}
+
+static void pvg_scanout_d1_open(PvgState *s)
+{
+    if (s->loop_started && pvg_disp_d1_dest_enabled()) {
+        pvg_loop_run_sync(s, pvg_scanout_d1_open_call, s);
+    }
+}
+
 /* host main loop (get_scanout), sc->lock held: a buffer was freed while a delivery waits for one.  A plain device-loop
  * job (no Session work: the delivery only copies bytes and calls frame_ready). */
 static void pvg_scanout_queue_owed_locked(PvgState *s)
@@ -1646,7 +1686,7 @@ static void pvg_attach_scanout_destination(PvgState *s, qmu_owned_display_frame 
 
     /* D-DISPD1-FINAL-RELEASE: attached bytes are QMetal's until the frame's final release, which may come on a
      * QMetal thread after its done() returned; only the notifying attach tells the plugin when that is. */
-    if (!pvg_disp_d1_dest_enabled() || !pvg_qvt->display_frame_attach_destination_notify ||
+    if (!pvg_disp_d1_dest_enabled() || !pvg_qvt->display_frame_attach_destination_notify || s->scan.d1_closed ||
         !prepared || !s->fb_width || !s->fb_height || s->fb_stride != s->fb_width * 4u) {
         return;
     }
@@ -4036,7 +4076,10 @@ static void pvg_qmetal_device_reset(PvgState *s, vfu_reset_type_t type)
     /* teardownDisplays, host side: workers stop and the mode target returns
      * while lookups are not blocked (render jobs read guest memory). */
     const bool display_running = pvg_display_reset_stop(s);
+    /* D-TEARDOWN: QMetal's reset may replace its Vulkan context (H-DEVLOST-B); no DISP-D1 destination call meanwhile */
+    pvg_scanout_d1_close(s);
     pvg_host_work_invoke(&owner, pvg_qmetal_device_reset_call, &call);
+    pvg_scanout_d1_open(s);
     int display_restart = 0;
     if (display_running) {
         display_restart = pvg_restart_workers(s);   /* and re-publishes the mode */
@@ -4501,9 +4544,12 @@ static void pvg_reload_teardown(PvgState *s)
         s->display_target = NULL;
     }
 
-    /* foundation step 5: the clean full teardown (workers joined, VkDevice gone) */
+    /* foundation step 5: the clean full teardown (workers joined, VkDevice gone).  D-TEARDOWN: no DISP-D1 destination
+     * call is in progress or made while the context and its destination cache are destroyed. */
+    pvg_scanout_d1_close(s);
     qmu_destroy(s->qmu_dev);
     s->qmu_dev = NULL;
+    pvg_scanout_d1_open(s);
 
     /* D-RELOAD-RESIDUE: the destroyed instance keeps nothing running.  A reload
      * copy (not the base instance the plugin links) that retired cleanly is

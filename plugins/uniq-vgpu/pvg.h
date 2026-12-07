@@ -337,6 +337,10 @@ typedef struct PvgScanout {
     uint64_t final_posted, final_handed;   /* notifications posted / handed to the loop (atomic receipts) */
     bool final_stop;
     bool final_started;
+    /* D-TEARDOWN (consultation 184735Z item 3): DISP-D1 destination calls closed around a Session destroy (reload) or
+     * a QMetal device reset, which may destroy or replace the Vulkan context; device loop only (uniq-vgpu.c
+     * pvg_scanout_d1_close_call). */
+    bool d1_closed;
     sem_t final_sem;
     pthread_t final_thread;
 } PvgScanout;
