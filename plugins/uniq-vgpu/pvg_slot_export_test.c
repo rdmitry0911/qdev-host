@@ -12,13 +12,18 @@
  * not E2E evidence and not a QMetal test.
  *
  * Oracle (independent of this implementation):
- * - QMetal DISP-PORT-FRAMES-01 (lane L124 U3/U3b, origin/lane/l124-u3b-disp-port-current-20261207 @ 53f6f0d86,
- *   include/qmu/qmetal_unified.h, qmu_owned_display_frame.h): for each pair <name> / <name>_port, a set _port member
- *   receives every port's events, port 0's included, and the legacy member none; unset, the legacy member gets port 0
- *   only.  Per port k: new_frame_signal_port(k) -> qmu_vk_prepare_owned_display_frame_port(vk, k, target_k,
- *   done_port, ...) on port k's own target (qmu_display_publish_mode_target at that port's size; one target per port);
- *   done_port(ctx, k, terminal, completion) names k; the terminal read selects port k's frame.  The legacy prepare
- *   serves port 0 only.  The frame signal is acknowledged (qmu_vk_consume_current_frame_signal) inside the callback.
+ * - QMetal DISP-PORT-FRAMES-01 R2 / DISP-PORT-CURRENT-01 R2 (lane L124 U3 R2, U3b R2, U3c R2:
+ *   origin/lane/l124-u3c-disp-port-wake-20261207 @ d85ead9f8, include/qmu/qmetal_unified.h, qmu_owned_display_frame.h):
+ *   the per-port callbacks are a separate record, qmu_display_port_callbacks (abi_magic
+ *   QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC, abi_version QMU_DISPLAY_PORT_CALLBACKS_ABI_VERSION, struct_size), given to
+ *   qmu_create_extended_display_ports(); qmu_extended_callbacks is unchanged.  A member set in the record receives
+ *   every port's events, port 0's included, and the legacy member none (the frame family {present_frame,
+ *   frame_completed, render_frame_complete} as a whole); unset, the legacy member gets port 0 only.  Per port k:
+ *   new_frame_signal(k) -> qmu_vk_prepare_owned_display_frame_port(vk, k, target_k, done_port, ...) on port k's own
+ *   target, published with qmu_display_publish_mode_target_port(vk, k, w, h) (each port its own physical target; the
+ *   legacy qmu_display_publish_mode_target is port 0's, and a slot must not re-version it); done_port(ctx, k, terminal,
+ *   completion) names k; the terminal read selects port k's frame.  The legacy prepare serves port 0 only.  The frame
+ *   signal is acknowledged (qmu_vk_consume_current_frame_signal) inside the callback.
  * - qdp.h v5 (this unit): get_scanout_port(port) is false for port 0, a port at or past the port count, or when the
  *   plugin exports no slot frames; true with enabled false while the slot shows nothing; frame_ready_port(port)
  *   announces each new frame (and each change to "nothing") of a slot; QDP_F_SCANOUT_RETAIN2 per port.
@@ -26,15 +31,17 @@
  *   per-port API and the host frame_ready_port (else refused, logged); port 0 and every port that stays attached
  *   behave as before; a detached slot exports nothing.
  *
- *  SE-01 display-ports 3, per-port API, a v5 host: mode_change_port, new_frame_signal_port, render_frame_complete_port
- *        registered; the legacy members unchanged; the cursor, present_frame, frame_completed and live-takeover pairs
- *        stay legacy-only
- *  SE-02 not registered with display-ports 1, without qmu_vk_prepare_owned_display_frame_port, or with a host without
- *        frame_ready_port; the last two are logged
+ *  SE-01 display-ports 3, per-port API, a v5 host: a qmu_display_port_callbacks record (its ABI prefix) with
+ *        mode_change, new_frame_signal and render_frame_complete; the cursor, present_frame, frame_completed and
+ *        live-takeover members unset (they stay legacy-only)
+ *  SE-02 no record with display-ports 1, without qmu_vk_prepare_owned_display_frame_port, without
+ *        qmu_create_extended_display_ports or qmu_display_publish_mode_target_port, or with a host without
+ *        frame_ready_port; the last three are logged
  *  SE-03 get_scanout_port: false for 0, 3, 16, UINT32_MAX; true and disabled for slots 1 and 2 before any mode; false
  *        for every port when slot frames are not exported
- *  SE-04 mode_change_port(1, 64x32): one target at 64x32 for port 1 (not port 0's), a black 64x32 surface in a memfd of
- *        its own (not port 0's), frame_ready_port(1); port 0 untouched
+ *  SE-04 mode_change_port(1, 64x32): one target at 64x32 published for port 1 (qmu_display_publish_mode_target_port,
+ *        never port 0's legacy publish), a black 64x32 surface in a memfd of its own (not port 0's),
+ *        frame_ready_port(1); port 0 untouched
  *  SE-05 mode_change_port(2, 32x16): a second target and memfd, distinct from port 1's
  *  SE-06 new_frame_signal_port(1): acknowledged inside the callback; prepare_port(port 1, port 1's target); never the
  *        legacy prepare; done_port's frame read on port 1's target into slot 1's buffer and published with
@@ -165,7 +172,7 @@ static bool log_has(const char *needle)
 }
 
 /* ------------------------------------------------------------------ the QMetal doubles */
-typedef struct ttarget { uint32_t id, w, h; bool released; } ttarget;
+typedef struct ttarget { uint32_t id, w, h, port; bool by_port, released; } ttarget;
 typedef struct tframe {
     int kind;                      /* 1 prepared, 2 terminal */
     bool legacy;
@@ -204,6 +211,27 @@ static qmu_status d_publish(qmu_vulkan_ctx *vk, uint32_t w, uint32_t h, qmu_disp
     pthread_mutex_unlock(&qlock);
     *next = (qmu_display_target *)t;
     return QMU_OK;
+}
+/* qmu_display_publish_mode_target_port: port `port`'s own target (QMU_INVALID_ARGUMENT at or past the port count) */
+static unsigned port_publishes[17];
+static qmu_status d_publish_port(struct qmu_vulkan_ctx *vk, uint32_t port, uint32_t w, uint32_t h,
+                                 struct qmu_display_target **next)
+{
+    qmu_display_target *t = NULL;
+    *next = NULL;
+    if (port >= 3) return QMU_INVALID_ARGUMENT;
+    (void)d_publish(vk, w, h, &t);
+    pthread_mutex_lock(&qlock);
+    ((ttarget *)t)->port = port; ((ttarget *)t)->by_port = true; port_publishes[port]++;
+    pthread_mutex_unlock(&qlock);
+    *next = (struct qmu_display_target *)t;
+    return QMU_OK;
+}
+/* qmu_create_extended_display_ports: never reached here (no Session is created); present or absent per case */
+static qmu_session *d_create_ports(const qmu_extended_config *cfg, const qmu_extended_callbacks *c,
+                                   const struct qmu_display_port_callbacks *p)
+{
+    (void)cfg; (void)c; (void)p; return NULL;
 }
 static void d_target_release(qmu_display_target *t) { if (t) ((ttarget *)t)->released = true; }
 static int d_prepare(qmu_vulkan_ctx *vk, qmu_display_target *t, qmu_owned_display_done done, void *ctx,
@@ -302,9 +330,11 @@ static unsigned q(unsigned *v) { pthread_mutex_lock(&qlock); unsigned n = *v; pt
 /* ------------------------------------------------------------------ the fixture */
 static struct pvg_qmu_vt vt;
 static pthread_t loop, render[PVG_RENDER_THREADS];
-static qmu_extended_callbacks cb;
+static qmu_display_port_callbacks pcb;   /* the per-port record pvg_create_session gives the Session */
 
-static PvgState *create_state(uint32_t ports, bool port_api, const qdp_host_ops *host)
+/* port_api: 1 the full per-port API; 0 no qmu_vk_prepare_owned_display_frame_port; 2 no
+ * qmu_create_extended_display_ports; 3 no qmu_display_publish_mode_target_port */
+static PvgState *create_state(uint32_t ports, int port_api, const qdp_host_ops *host)
 {
     PvgState *s = calloc(1, sizeof(*s));
     ttarget *t0;
@@ -328,6 +358,8 @@ static PvgState *create_state(uint32_t ports, bool port_api, const qdp_host_ops 
     vt.display_target_release = d_target_release;
     vt.vk_prepare_owned_display_frame = d_prepare;
     vt.vk_prepare_owned_display_frame_port = port_api ? d_prepare_port : NULL;
+    vt.create_extended_display_ports = port_api && port_api != 2 ? d_create_ports : NULL;
+    vt.display_publish_mode_target_port = port_api && port_api != 3 ? d_publish_port : NULL;
     vt.vk_encode_submit_owned_display_frame = d_encode;
     vt.display_copy_selected_current_target = d_copy;
     vt.owned_display_frame_release = d_frame_release;
@@ -343,31 +375,32 @@ static PvgState *create_state(uint32_t ports, bool port_api, const qdp_host_ops 
     if (pthread_create(&loop, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
     for (int i = 0; i < PVG_RENDER_THREADS; i++)
         if (pthread_create(&render[i], NULL, pvg_render_thread, s)) { perror("pthread_create"); exit(2); }
-    /* the Session's callbacks as pvg_create_session fills them: the legacy display members, then the per-port ones */
-    memset(&cb, 0, sizeof(cb));
-    cb.mode_change = pvg_mode_change;
-    cb.new_frame_signal = pvg_new_frame_signal;
-    cb.render_frame_complete = pvg_render_frame_complete;
-    cb.cursor_glyph = pvg_cursor_glyph;
-    cb.cursor_move = pvg_cursor_move;
-    cb.cursor_show = pvg_cursor_show;
-    cb.display_live_takeover = pvg_display_live_takeover;
-    pvg_display_callbacks(s, &cb);
+    /* the per-port record as pvg_create_session fills it (garbage first: the plugin must set every member) */
+    memset(&pcb, 0x5a, sizeof(pcb));
+    pvg_display_callbacks(s, &pcb);
     return s;
+}
+
+/* the record names none of its members (what pvg_create_session gives qmu_create_extended instead) */
+static bool pcb_empty(void)
+{
+    return !pcb.mode_change && !pcb.new_frame_signal && !pcb.render_frame_complete && !pcb.present_frame &&
+           !pcb.frame_completed && !pcb.cursor_glyph && !pcb.cursor_move && !pcb.cursor_show &&
+           !pcb.display_live_takeover;
 }
 
 static void noop_call(void *opaque) { (void)opaque; }
 static void drain(PvgState *s) { pvg_loop_run_sync(s, noop_call, NULL); }
-/* QMetal's client queue delivers mode_change_port as a device-loop job */
+/* QMetal's client queue delivers the per-port mode_change as a device-loop job */
 typedef struct { PvgState *s; uint32_t port, w, h; } ModeArg;
 static void mode_call(void *opaque)
 {
     ModeArg *a = opaque;
-    if (cb.mode_change_port) cb.mode_change_port(a->s, a->port, a->w, a->h, 0, 0);
+    if (pcb.mode_change) pcb.mode_change(a->s, a->port, a->w, a->h, 0, 0);
 }
 static void qmode(PvgState *s, uint32_t port, uint32_t w, uint32_t h) { ModeArg a = { s, port, w, h }; pvg_loop_run_sync(s, mode_call, &a); }
 /* a QMetal thread signals the port's current frame */
-static void qsignal(PvgState *s, uint32_t port) { if (cb.new_frame_signal_port) cb.new_frame_signal_port(s, port); }
+static void qsignal(PvgState *s, uint32_t port) { if (pcb.new_frame_signal) pcb.new_frame_signal(s, port); }
 static bool wait_for(bool (*cond)(void *), void *arg)
 {
     for (int i = 0; i < 400; i++) {
@@ -401,48 +434,56 @@ static void destroy_state(PvgState *s)
 /* ------------------------------------------------------------------ cases */
 static void case_registration(void)
 {
-    PvgState *s = create_state(3, true, &hops);
-    check(s->slot_frames && cb.mode_change_port == pvg_mode_change_port &&
-          cb.new_frame_signal_port == pvg_new_frame_signal_port &&
-          cb.render_frame_complete_port == pvg_render_frame_complete_port,
-          "SE-01 display-ports 3: mode_change_port, new_frame_signal_port, render_frame_complete_port registered");
-    check(cb.mode_change == pvg_mode_change && cb.new_frame_signal == pvg_new_frame_signal &&
-          cb.render_frame_complete == pvg_render_frame_complete && cb.cursor_move == pvg_cursor_move &&
-          cb.display_live_takeover == pvg_display_live_takeover && !cb.frame_completed,
-          "SE-01 the legacy members unchanged");
-    check(!cb.cursor_glyph_port && !cb.cursor_move_port && !cb.cursor_show_port && !cb.present_frame_port &&
-          !cb.frame_completed_port && !cb.display_live_takeover_port,
-          "SE-01 cursor, present_frame, frame_completed and live-takeover pairs stay legacy-only (port 0)");
+    PvgState *s = create_state(3, 1, &hops);
+    check(s->slot_frames && pcb.abi_magic == QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC &&
+          pcb.abi_version == QMU_DISPLAY_PORT_CALLBACKS_ABI_VERSION && pcb.struct_size == sizeof(pcb),
+          "SE-01 display-ports 3: a qmu_display_port_callbacks record with its ABI prefix");
+    check(pcb.mode_change == pvg_mode_change_port && pcb.new_frame_signal == pvg_new_frame_signal_port &&
+          pcb.render_frame_complete == pvg_render_frame_complete_port,
+          "SE-01 the record's mode_change, new_frame_signal and render_frame_complete are the per-port handlers");
+    check(!pcb.cursor_glyph && !pcb.cursor_move && !pcb.cursor_show && !pcb.present_frame && !pcb.frame_completed &&
+          !pcb.display_live_takeover,
+          "SE-01 cursor, present_frame, frame_completed and live takeover unset in the record: legacy-only (port 0)");
     destroy_state(s);
 }
 
 static void case_not_registered(void)
 {
-    PvgState *s = create_state(1, true, &hops);
+    PvgState *s = create_state(1, 1, &hops);
     qdp_scanout o;
-    check(!s->slot_frames && !cb.mode_change_port && !cb.new_frame_signal_port && !cb.render_frame_complete_port &&
-          cb.mode_change == pvg_mode_change, "SE-02 display-ports 1: no per-port member (port 0 exactly as before)");
+    check(!s->slot_frames && pcb_empty(), "SE-02 display-ports 1: no per-port member (port 0 exactly as before)");
     check(!scan(s, 1, &o), "SE-03 display-ports 1: get_scanout_port(1) false");
     destroy_state(s);
 
     g_string_truncate(hlog, 0);
-    s = create_state(3, false, &hops);
-    check(!s->slot_frames && !cb.mode_change_port && !cb.new_frame_signal_port && !cb.render_frame_complete_port &&
-          log_has("qmu_vk_prepare_owned_display_frame_port"),
+    s = create_state(3, 0, &hops);
+    check(!s->slot_frames && pcb_empty() && log_has("qmu_vk_prepare_owned_display_frame_port"),
           "SE-02 without qmu_vk_prepare_owned_display_frame_port: not registered, logged");
     check(!scan(s, 1, &o) && !scan(s, 2, &o), "SE-03 slot frames not exported: get_scanout_port(1), (2) false");
     destroy_state(s);
 
     g_string_truncate(hlog, 0);
-    s = create_state(3, true, &hops_old);
-    check(!s->slot_frames && !cb.mode_change_port && !cb.new_frame_signal_port && log_has("frame_ready_port"),
+    s = create_state(3, 2, &hops);
+    check(!s->slot_frames && pcb_empty() && log_has("qmu_create_extended_display_ports"),
+          "SE-02 without qmu_create_extended_display_ports: not registered, logged");
+    destroy_state(s);
+
+    g_string_truncate(hlog, 0);
+    s = create_state(3, 3, &hops);
+    check(!s->slot_frames && pcb_empty() && log_has("qmu_display_publish_mode_target_port"),
+          "SE-02 without qmu_display_publish_mode_target_port: not registered, logged");
+    destroy_state(s);
+
+    g_string_truncate(hlog, 0);
+    s = create_state(3, 1, &hops_old);
+    check(!s->slot_frames && pcb_empty() && log_has("frame_ready_port"),
           "SE-02 a host without frame_ready_port: not registered, logged");
     destroy_state(s);
 }
 
 static void case_slot_frames(void)
 {
-    PvgState *s = create_state(3, true, &hops);
+    PvgState *s = create_state(3, 1, &hops);
     qdp_scanout o, o0, o1, o2;
     WaitArg w;
 
@@ -453,7 +494,7 @@ static void case_slot_frames(void)
     check(b1 && b2 && !o1.enabled && !o2.enabled, "SE-03 slots 1 and 2 before any mode: true, disabled");
 
     /* SE-04 */
-    unsigned t0 = q(&ntargets), f1 = rp(1), z0 = r0();
+    unsigned t0 = q(&ntargets), f1 = rp(1), z0 = r0(), pub1 = q(&port_publishes[1]);
     struct qmu_display_target *port0_target = s->display_target;
     qdp_scanout before0;
     (void)pvg_get_scanout(s, &before0);
@@ -461,6 +502,9 @@ static void case_slot_frames(void)
     ttarget *tg1 = targets[(t0 + 1) % 64];
     check(q(&ntargets) == t0 + 1 && tg1 && tg1->w == 64 && tg1->h == 32 && (void *)tg1 != (void *)port0_target,
           "SE-04 mode_change_port(1, 64x32): one target at 64x32, not port 0's");
+    check(tg1 && tg1->by_port && tg1->port == 1 && q(&port_publishes[1]) == pub1 + 1,
+          "SE-04 the target is published for port 1 (qmu_display_publish_mode_target_port), not by port 0's legacy "
+          "publish");
     b1 = scan(s, 1, &o1);
     check(b1 && o1.enabled && o1.width == 64 && o1.height == 32 && o1.stride == 256 && o1.pixman_format == PIXMAN_x8r8g8b8 &&
           o1.fd >= 0 && o1.fd != s->scan.fd && px(&o1) == 0, "SE-04 slot 1: a black 64x32 surface (stride 256) in its "
@@ -534,10 +578,10 @@ static void case_slot_frames(void)
         qmu_render_frame_completion c = { .pixels = pix, .width = 48, .height = 40, .stride = 192, .frame_expected = 1 };
         z0 = r0(); f1 = rp(1);
         s->rendering_frame_width = 48; s->rendering_frame_height = 40;
-        if (cb.render_frame_complete_port) cb.render_frame_complete_port(s, 1, &c);
+        if (pcb.render_frame_complete) pcb.render_frame_complete(s, 1, &c);
         drain(s);
         check(r0() == z0 && rp(1) == f1, "SE-07 render_frame_complete_port(1): dropped (no port 0 or slot frame)");
-        if (cb.render_frame_complete_port) cb.render_frame_complete_port(s, 0, &c);
+        if (pcb.render_frame_complete) pcb.render_frame_complete(s, 0, &c);
         drain(s);
         (void)pvg_get_scanout(s, &o0);
         check(r0() == z0 + 1 && px(&o0) == 0x7e7e7e7e, "SE-07 render_frame_complete_port(0): port 0's compatibility "
