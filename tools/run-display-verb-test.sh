@@ -15,9 +15,8 @@ cc $cflags $(pkg-config --cflags glib-2.0) -c qdp-host-async.c -o "$output_dir/a
 cc $cflags -c qdp-log-format.c -o "$output_dir/fmt.o"
 cc $cflags -c screen-dump.c -o "$output_dir/dump.o"
 cc $cflags -c panel-owner.c -o "$output_dir/owner.o"
-cc $cflags -I"$vfu_prefix/include/vfio-user" -c display-verb.c -o "$output_dir/verb.o"
 cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -o "$output_dir/display-verb-test" \
   "$output_dir/host.o" "$output_dir/kpt.o" "$output_dir/dbus.o" "$output_dir/async.o" "$output_dir/fmt.o" \
-  "$output_dir/dump.o" "$output_dir/owner.o" "$output_dir/verb.o" $(pkg-config --libs gio-unix-2.0 glib-2.0 libdrm) \
+  "$output_dir/dump.o" "$output_dir/owner.o" $(pkg-config --libs gio-unix-2.0 glib-2.0 libdrm) \
   -lm -ldl -L"$vfu_prefix/lib" -lvfio-user -Wl,-rpath,"$vfu_prefix/lib"
 timeout --signal=TERM --kill-after=3s 60s "$output_dir/display-verb-test"

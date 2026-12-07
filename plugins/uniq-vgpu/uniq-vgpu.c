@@ -60,6 +60,14 @@
  *                                 mm gets 4.8 px/mm. An arm64 guest takes its
  *                                 native mode from the size's aspect ratio
  *                                 (D-ARM64-DISPLAY-PHYSICAL-SIZE).
+ *   display-ports=N               (L118 U6a) the device's display port count,
+ *                                 1..16 (default 1). Ports 1..N-1 are slots:
+ *                                 each starts without a display and is
+ *                                 connected and disconnected by the host
+ *                                 (qdp v5 display_attach / display_detach,
+ *                                 the control socket's "display <k> ...").
+ *                                 N > 1 needs a libmlapi with
+ *                                 qmu_display_attach / qmu_display_detach.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -162,6 +170,9 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_get_private_ordinary_physical_comparison_v1",  (void **)&vt->get_private_ordinary_physical_comparison_v1 },
         { "qmu_get_private_ordinary_task_memory_v1",          (void **)&vt->get_private_ordinary_task_memory_v1 },
         { "qmu_display_set_mode_list",                        (void **)&vt->display_set_mode_list },
+        { "qmu_display_attach",                               (void **)&vt->display_attach },
+        { "qmu_display_detach",                               (void **)&vt->display_detach },
+        { "qmu_display_get_attached",                         (void **)&vt->display_get_attached },
         { "qmu_session_reset_for_device_reset",               (void **)&vt->session_reset_for_device_reset },
         { "qmu_display_frame_attach_destination",             (void **)&vt->display_frame_attach_destination },
         { "qmu_display_frame_attach_destination_fd",          (void **)&vt->display_frame_attach_destination_fd },
@@ -3199,6 +3210,12 @@ static int pvg_parse_args(PvgState *s, const char *args)
         } else if (!strcmp(tok, "display-modes")) {
             ok = !strcmp(val, "follow") || !strcmp(val, "fixed");
             s->display_modes_follow = !strcmp(val, "follow");
+        } else if (!strcmp(tok, "display-ports")) {
+            /* L118 U6a: 1..16 (QMetal's kQmuDisplayPortCapacity), a whole decimal number */
+            char *end = NULL;
+            unsigned long n = strtoul(val, &end, 10);
+            ok = val[0] >= '0' && val[0] <= '9' && end && !*end && n >= 1 && n <= 16;
+            if (ok) s->display_ports = (uint32_t)n;
         } else if (!strcmp(tok, "display-ppi")) {
             if (!pvg_display_ppi_parse(val, &s->display_ppi)) {
                 fprintf(stderr, "[uniq-vgpu-ml] [ERROR] display-ppi='%s': pixels per inch must be a whole "
@@ -3468,6 +3485,7 @@ static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)
 
 /* defined with the UI size requests below */
 static int pvg_install_configured_mode_list(PvgState *s);
+static int pvg_slots_apply(PvgState *s, const char *who);
 
 static int pvg_create_session(PvgState *s)
 {
@@ -3515,7 +3533,7 @@ static int pvg_create_session(PvgState *s)
         .max_protocol_version = pvg_max_protocol_version(s->pci_device_id, UNIQ_VGPU_ML_DEVICE_ID,
                                                          s->guest_page_shift),
         .iosfc_caps = 0x03,
-        .display_port_count = 1,
+        .display_port_count = s->display_ports ? s->display_ports : 1,   /* L118 U6a display-ports */
         .vram_size = s->vram_size,
         .direct_scanout = s->direct_scanout,
         .vsync_enabled = s->vsync_enabled,
@@ -3578,6 +3596,11 @@ static int pvg_create_session(PvgState *s)
                 "this libmlapi does not export\n", s->display_ppi);
         return -ENOTSUP;
     }
+    if (s->display_ports > 1 && (!qmu_display_attach || !qmu_display_detach || !qmu_display_get_attached)) {
+        pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: display-ports=%u needs qmu_display_attach, qmu_display_detach "
+                "and qmu_display_get_attached, which this libmlapi does not export\n", s->display_ports);
+        return -ENOTSUP;
+    }
     r = pvg_negotiate_peers(s);
     if (r) {
         return r;
@@ -3590,6 +3613,12 @@ static int pvg_create_session(PvgState *s)
     /* The Session's VkInstance has the ICD loaded now. */
     pvg_pin_static_tls_objects(s);
     r = pvg_install_configured_mode_list(s);
+    if (r) {
+        return r;
+    }
+    /* L118 U6a: every port of a new Session (realize, or a reload's or rollback's re-creation) starts attached:
+     * each slot is made the plugin's (empty, or its last attach again) before the guest can see it */
+    r = pvg_slots_apply(s, "new Session");
     if (r) {
         return r;
     }
@@ -4391,6 +4420,201 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     return 0;
 }
 
+/* =================================================== guest display slots (L118 U6a, qdp v5)
+ * display-ports=N gives the device N display ports; ports 1..N-1 are slots whose client display the host connects
+ * and disconnects at runtime (the VM's per-connector display process, through the control socket's "display <k>
+ * attach|detach").  QMetal's attach/detach (DISP-PORT-ATTACH-01) are called on the host main loop, outside any MMIO
+ * dispatch, inside the plugin's host work, as qmu_display_set_mode_list is (pvg_ui_info).  The plugin is each slot's
+ * client: what it last attached is its state, applied to every new Session (QMetal starts every port attached;
+ * realize empties each slot, a reload re-attaches or empties it). */
+typedef struct PvgSlotCall {
+    PvgState *state;
+    uint32_t port;
+    enum { PVG_SLOT_GET, PVG_SLOT_ATTACH, PVG_SLOT_DETACH } op;
+    const struct PvgDisplaySlot *slot;
+    bool attached;
+    qmu_status status;
+} PvgSlotCall;
+
+static void pvg_slot_call(void *opaque)
+{
+    PvgSlotCall *c = opaque;
+    qmu_session *q = c->state->qmu_dev;
+
+    switch (c->op) {
+    case PVG_SLOT_GET:
+        c->status = qmu_display_get_attached(q, c->port, &c->attached);
+        break;
+    case PVG_SLOT_ATTACH:
+        c->status = qmu_display_attach(q, c->port, c->slot->modes, c->slot->nmodes, &c->slot->desc);
+        break;
+    case PVG_SLOT_DETACH:
+        c->status = qmu_display_detach(q, c->port);
+        break;
+    }
+}
+
+static qmu_status pvg_slot_invoke(PvgState *s, PvgSlotCall *c)
+{
+    PvgHostWork owner = pvg_host_work_ref(s, true);
+
+    if (!owner.work) {
+        return QMU_ERROR;
+    }
+    c->state = s;
+    c->status = QMU_ERROR;
+    pvg_host_work_invoke(&owner, pvg_slot_call, c);
+    pvg_host_work_unref(&owner);
+    return c->status;
+}
+
+static bool pvg_slot_valid(const PvgState *s, uint32_t port)
+{
+    return port >= 1 && port < s->display_ports && port < 16;
+}
+
+/* Disconnects `port` when QMetal has a display on it: 0, or -EIO */
+static int pvg_slot_empty(PvgState *s, uint32_t port, bool *was)
+{
+    PvgSlotCall get = { .port = port, .op = PVG_SLOT_GET };
+    PvgSlotCall det = { .port = port, .op = PVG_SLOT_DETACH };
+
+    if (pvg_slot_invoke(s, &get) != QMU_OK) {
+        return -EIO;
+    }
+    if (was) {
+        *was = get.attached;
+    }
+    if (get.attached && pvg_slot_invoke(s, &det) != QMU_OK) {
+        return -EIO;
+    }
+    return 0;
+}
+
+/* Every slot of the current Session made the plugin's: empty, or its last attach again.  0, or -EIO. */
+static int pvg_slots_apply(PvgState *s, const char *who)
+{
+    uint32_t attached = 0;
+
+    for (uint32_t k = 1; k < s->display_ports && k < 16; k++) {
+        PvgSlotCall at = { .port = k, .op = PVG_SLOT_ATTACH, .slot = &s->slots[k] };
+
+        if (pvg_slot_empty(s, k, NULL) != 0) {
+            pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u could not be emptied\n", who, k);
+            return -EIO;
+        }
+        if (s->slots[k].attached) {
+            if (pvg_slot_invoke(s, &at) != QMU_OK) {
+                pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: its display (%u mode(s)) could not be "
+                        "attached again: status %d\n", who, k, s->slots[k].nmodes, (int)at.status);
+                s->slots[k].attached = false;
+                return -EIO;
+            }
+            attached++;
+        }
+    }
+    if (s->display_ports > 1) {
+        pvg_log(s, "[uniq-vgpu-ml][display] %s: %u display port(s), %u of %u slot(s) with a display\n", who,
+                s->display_ports, attached, s->display_ports - 1);
+    }
+    return 0;
+}
+
+static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attach *a)
+{
+    PvgState *s = priv;
+    struct PvgDisplaySlot *next;
+    PvgSlotCall at = { .port = port, .op = PVG_SLOT_ATTACH };
+    bool was = false;
+
+    if (!s || !a || a->size < sizeof(qdp_display_attach)) {
+        return -EINVAL;
+    }
+    if (!pvg_slot_valid(s, port)) {
+        return -ENOENT;
+    }
+    if (!a->modes || a->nmodes == 0 || a->nmodes > QDP_DISPLAY_MODES_MAX) {
+        return -EINVAL;
+    }
+    if (!qmu_display_attach || !qmu_display_detach || !qmu_display_get_attached) {
+        return -ENOTSUP;
+    }
+    if (s->retired || !s->qmu_dev) {
+        return -ENODEV;
+    }
+    next = calloc(1, sizeof(*next));
+    if (!next) {
+        return -ENOMEM;
+    }
+    next->attached = true;
+    next->nmodes = a->nmodes;
+    for (uint32_t i = 0; i < a->nmodes; i++) {
+        const qdp_display_mode *m = &a->modes[i];
+        if (m->width < 1 || m->width > 0xffff || m->height < 1 || m->height > 0xffff || !(m->refresh_hz > 0.0)) {
+            free(next);
+            return -EINVAL;
+        }
+        next->modes[i] = (qmu_display_mode){ m->width, m->height, m->refresh_hz, 0 };
+    }
+    next->desc.struct_size = sizeof(next->desc);
+    /* the EDID serial, else QMetal's per-port default (device serial 1 + port); the size, else QMetal's 400 x 300 mm */
+    next->desc.settings.serial_num = a->has_serial ? a->serial : 1 + port;
+    next->desc.settings.size_mm_width = a->width_mm && a->height_mm ? (float)a->width_mm : 400.0f;
+    next->desc.settings.size_mm_height = a->width_mm && a->height_mm ? (float)a->height_mm : 300.0f;
+    memcpy(next->desc.name, a->name, sizeof(next->desc.name));
+    next->desc.name[sizeof(next->desc.name) - 1] = 0;
+    /* a slot already connected is replaced: disconnected first */
+    if (pvg_slot_empty(s, port, &was) != 0) {
+        free(next);
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u: the previous display could not be detached\n", port);
+        return -EIO;
+    }
+    at.slot = next;
+    if (pvg_slot_invoke(s, &at) != QMU_OK) {
+        s->slots[port].attached = false;
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u attach (%u mode(s), first %ux%u): status %d\n", port,
+                next->nmodes, next->modes[0].width, next->modes[0].height, (int)at.status);
+        free(next);
+        return -EIO;
+    }
+    s->slots[port] = *next;
+    pvg_log(s, "[uniq-vgpu-ml][display] slot %u %s: %u mode(s), first %ux%u @ %.3f Hz, %.0fx%.0f mm, serial %u, "
+            "name '%s'\n", port, was ? "replaced" : "attached", next->nmodes, next->modes[0].width,
+            next->modes[0].height, next->modes[0].refresh_hz, (double)next->desc.settings.size_mm_width,
+            (double)next->desc.settings.size_mm_height, next->desc.settings.serial_num, next->desc.name);
+    free(next);
+    return 0;
+}
+
+static int pvg_display_detach(void *priv, uint32_t port)
+{
+    PvgState *s = priv;
+    bool was = false;
+
+    if (!s) {
+        return -EINVAL;
+    }
+    if (!pvg_slot_valid(s, port)) {
+        return -ENOENT;
+    }
+    if (!qmu_display_attach || !qmu_display_detach || !qmu_display_get_attached) {
+        return -ENOTSUP;
+    }
+    if (s->retired || !s->qmu_dev) {
+        return -ENODEV;
+    }
+    if (pvg_slot_empty(s, port, &was) != 0) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u detach failed\n", port);
+        return -EIO;
+    }
+    s->slots[port].attached = false;
+    if (!was) {
+        return -ENOTCONN;
+    }
+    pvg_log(s, "[uniq-vgpu-ml][display] slot %u detached\n", port);
+    return 0;
+}
+
 /* =================================================== in-process renderer reload
  * (L-WARMSWAP-INPROC-RELOAD) Reload the REAL renderer (libmlapi/QMetal) under a
  * live, un-rebooted guest on STOCK QEMU -- no QEMU patch, no device_del/add,
@@ -4929,6 +5153,7 @@ static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *
      * any resume (setNub: -> setModeList:).  A failure is logged; the Session
      * then keeps its configured list, as before this step. */
     (void)pvg_reinstall_ui_info_mode_list(s, new_path);
+    /* L118 U6a: the slots got the plugin's client state again when the Session was created (pvg_slots_apply) */
     return 0;
 }
 
@@ -5362,6 +5587,8 @@ static const qdp_device_ops ops = {
     .swap = pvg_swap,
     .reload = pvg_reload_op,
     .backend_report = pvg_backend_report,
+    .display_attach = pvg_display_attach,                /* qdp v5 (L118 U6a) */
+    .display_detach = pvg_display_detach,
 };
 
 __attribute__((visibility("default")))

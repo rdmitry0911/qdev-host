@@ -95,6 +95,10 @@ struct pvg_qmu_vt {
     /* Optional (newer than the first qdev package's QMetal): NULL when the
      * instance does not export it, exactly like the private getters. */
     __typeof__(qmu_display_set_mode_list)                             *display_set_mode_list;
+    /* Optional (L118 U6a, QMetal DISP-PORT-ATTACH-01): the guest display slots' client attach/detach. */
+    __typeof__(qmu_display_attach)                                    *display_attach;
+    __typeof__(qmu_display_detach)                                    *display_detach;
+    __typeof__(qmu_display_get_attached)                              *display_get_attached;
     /* Optional: the PGDevice reset boundary (reference -[PGDevice reset]).
      * NULL on a libmlapi older than the port of the reset lifecycle; pvg_reset
      * then logs an [ERROR] (the guest's next boot would stall) and goes on. */
@@ -185,6 +189,9 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
 #define qmu_vk_encode_submit_owned_display_frame             (pvg_qvt->vk_encode_submit_owned_display_frame)
 #define qmu_vk_prepare_owned_display_frame                   (pvg_qvt->vk_prepare_owned_display_frame)
 #define qmu_display_set_mode_list                            (pvg_qvt->display_set_mode_list)
+#define qmu_display_attach                                   (pvg_qvt->display_attach)
+#define qmu_display_detach                                   (pvg_qvt->display_detach)
+#define qmu_display_get_attached                             (pvg_qvt->display_get_attached)
 #define qmu_session_reset_for_device_reset                   (pvg_qvt->session_reset_for_device_reset)
 
 /* ------------------------------------------------------------ atomics */
@@ -350,6 +357,18 @@ typedef struct PvgState {
     /* last accepted UI size request (host main loop only) */
     bool ui_info_accepted;
     qdp_ui_info ui_info_last;
+
+    /* L118 U6a display-ports=N (1..16, default 1): the device's display port count; ports 1..N-1 are slots whose
+     * client display the host connects and disconnects (qdp v5).  The plugin is each slot's client: what it last
+     * attached (host main loop only) is applied again to every new Session (realize starts each slot empty; a
+     * reload re-attaches or detaches, as setNub: hands the client's list to a new Nub). */
+    uint32_t display_ports;
+    struct PvgDisplaySlot {
+        bool attached;
+        uint32_t nmodes;
+        qmu_display_mode modes[QDP_DISPLAY_MODES_MAX];
+        qmu_display_descriptor desc;
+    } slots[16];
 
     vfu_ctx_t *vfu;
     const qdp_host_ops *host_ops;
