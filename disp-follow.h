@@ -24,6 +24,10 @@
  *   - a detach is owed until it is acknowledged ("ok ..." or "err not-attached"): a refused or unanswered one is retried
  *     at every pass (the lease is closed at once all the same), and nothing is attached before it is acknowledged; an
  *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.
+ *   U4 R4 (QMAC 20261207T173754Z): an unknown lease observation changes nothing that pass (no probe, attach, lease
+ *     request or close); an owed detach is still retried first (precedence: it only removes a state); a hotplug event a
+ *     pass does not act on is kept for the next one; an attach answered with neither "ok..." nor "err ..." is uncertain
+ *     like an unanswered one.  panel_request checks its one monotonic deadline at every write and read iteration.
  *   U4 R3 (QMAC 20261207T172726Z): only an empty GET_LEASE list or EACCES (not current master) is a lost lease; any
  *     other failed query (libdrm's allocation or ioctl failure) keeps the lease and asks again at the next pass.  At
  *     exit (disp_free) one monotonic deadline (exit_budget_ms, default DISP_EXIT_MS) bounds the first detach attempt and
