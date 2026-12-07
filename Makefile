@@ -93,7 +93,7 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
-qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h $(VFU_DEP)
+qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h display-verb.c display-verb.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c qdp-host-async.c qdp-log-format.c kms-sink.c panel-owner.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
 
 # PANEL-HANDOVER-01: move the --kms panel between instances (qdev-panelctl switch VMID | status); libc only
