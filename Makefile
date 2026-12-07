@@ -236,7 +236,7 @@ plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DE
 	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -o $@ $(UNIQ_VGPU_SRC) \
 	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
 	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) \
-	    $(GLIB_ONLY_LIBS) -ldl
+	    $(GLIB_ONLY_LIBS) -ldl -lm
 
 # Warm-swap VARIABLE backings (increment 2): tiny backend-identity .so's the
 # plugin dlopen-swaps under a live guest (quiesce -> swap -> resume). The frozen

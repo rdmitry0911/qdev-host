@@ -1012,16 +1012,26 @@ int main(int argc, char **argv)
             void (*fail_replays)(unsigned) = (void (*)(unsigned))dlsym(h, "uniq_vgpu_test_fail_slot_replays");
             CHECK(fail_replays != NULL, "the plugin exports uniq_vgpu_test_fail_slot_replays");
             if (fail_replays) {
+                /* the plugin reports the failed re-creation; recovery is the host's reload of the previous backend
+                 * (qdp.h v4 reload: "the caller should reload the previous backend (auto-rollback)") */
                 char *nx = mint_instance(display_ports_golden, sib, 97, root, m, sizeof(m));
+                char *back = mint_instance(display_ports_golden, sib, 98, root, m, sizeof(m));
+                char rep[2048] = "";
                 fail_replays(1);
                 r = ops->quiesce(priv);
                 int rf = nx ? ops->reload(priv, nx, 0) : 0;
                 ops->resume(priv);
                 fail_replays(0);
+                if (ops->backend_report) ops->backend_report(priv, rep, sizeof(rep));
+                printf("INFO item 2: after the failed reload: %.300s\n", rep);
+                r = ops->quiesce(priv);
+                int rb = back ? ops->reload(priv, back, 0) : -1;
+                ops->resume(priv);
                 int k1 = ops->display_detach(priv, 1), kl = ops->display_detach(priv, last);
-                CHECK(nx && rf != 0 && k1 == 0 && kl == -ENOTCONN, "item 2: a failed replay on the successor: reload "
-                      "%d; after the rollback slot 1 keeps its display (detach %d) and slot %u stays empty (%d)", rf, k1,
-                      last, kl);
+                CHECK(nx && back && rf != 0 && rb == 0, "item 2: a failed replay on the successor fails the reload (%d); "
+                      "the host's recovery reload of the previous backend succeeds (%d)", rf, rb);
+                CHECK(k1 == 0 && kl == -ENOTCONN, "item 2: after the recovery slot 1 still has its accepted display "
+                      "(detach %d) and slot %u stays empty (%d)", k1, last, kl);
             }
         }
         printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
