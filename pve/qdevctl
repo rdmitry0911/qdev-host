@@ -15,6 +15,12 @@
                                cold: an in-guest reboot (or QMP system_reset) becomes a VM-level cold restart
                                (new QEMU, new device processes); reset (default): QEMU's in-process reset.
                                Without a policy: show the configured and the running one.
+  qdevctl displays VMID [CONNECTOR ...] [--clear] [--kms-copy|--no-kms-copy]
+                               extra host displays: connector k of the display source's (gpu0r's) KMS card shows the
+                               guest's display slot k while the VM owns the panel; one qdev-host-disp@VMID-disp<k>
+                               unit each, from the VM's next start. Without arguments: show them.
+  qdevctl display-args VMID    PLUGIN_ARGS=display-ports=N and QDEV_ARGS=--display-slot-p2p DIR for a display source
+                               that another tool starts
 
 TB bus devices are QEMU's own: --plugin tb-pci (--args 'host=0000:06:00.0', PVE's hostpciN
 syntax), tb-net (--args 'virtio,bridge=vmbr0[,tag=N]', PVE's netN syntax), tb-xhci (a USB
@@ -189,6 +195,34 @@ def cmd_device_reload(a):
                              allow_unflushed=a.allow_unflushed):
         print(m)
 
+def cmd_displays(a):
+    if a.clear and a.connectors:
+        raise Q.QdevError("--clear takes no connector")
+    kms_copy = True if a.kms_copy else (False if a.no_kms_copy else None)
+    if a.clear or a.connectors or kms_copy is not None:
+        for m in Q.set_displays(a.vmid, [] if a.clear else (a.connectors or None), kms_copy):
+            print(m)
+        return 0
+    conf = Q.load_conf(a.vmid)
+    conns = conf.get("displays") or []
+    if not conns:
+        print(f"VM {a.vmid}: no extra displays"); return 0
+    ports, opts = Q.display_source_args(a.vmid, conf)
+    print(f"VM {a.vmid}: source {Q.display_source(conf)} ({ports}, {' '.join(opts)})"
+          + (", --kms-copy" if conf.get("display_kms_copy") else ""))
+    for k, c in enumerate(conns, 1):
+        u = Q.unit_name(a.vmid, Q.disp_id(k), "display-sink")
+        state = Q.run(["systemctl", "is-active", u], check=False).stdout.strip() or "unknown"
+        print(f"  {Q.disp_id(k)}: {c} {u} ({state})")
+    return 0
+
+def cmd_display_args(a):
+    ports, opts = Q.display_source_args(a.vmid, Q.load_conf(a.vmid))
+    if ports:
+        print(f"PLUGIN_ARGS={ports}")
+        print("QDEV_ARGS=" + " ".join(opts))
+    return 0
+
 def cmd_migrate_args(a):
     for line in Q.migrate_memory_args():
         print(line)
@@ -201,6 +235,9 @@ def cmd_hook(a):
         # active unit is a no-op)
         for note in Q.stop_stale_processes(a.vmid, conf):
             print(f"qdev-host: {note}", file=sys.stderr)
+        for unit in Q.stop_displays(a.vmid, conf):
+            print(f"qdev-host: stopped the still-active display process {unit} of the previous run before the start",
+                  file=sys.stderr)
         if conf.get("reboot_policy") == "cold" or \
                 Q.args_reboot_policy(Q.read_vm_config(a.vmid).get("args", ""), a.vmid) == "cold":
             Q.ensure_relay(a.vmid)
@@ -256,7 +293,15 @@ def cmd_hook(a):
                 print(Q.attach(a.vmid, d))
             except Q.QdevError as e:
                 print(f"qdev-host: {d['id']}: {e}", file=sys.stderr); rc = 1
+        # extra host displays: after the VM's devices (the source is up; another tool starts it at pre-start)
+        for k in range(1, len(conf.get("displays") or []) + 1):
+            try:
+                print(Q.start_display(a.vmid, conf, k))
+            except Q.QdevError as e:
+                print(f"qdev-host: {Q.disp_id(k)}: {e}", file=sys.stderr); rc = 1
     elif a.phase == "post-stop":
+        # display processes first: each detaches its slot and closes its lease while the source still answers
+        Q.stop_displays(a.vmid, conf)
         try:
             TB.post_stop(a.vmid, conf)
         except Q.QdevError as e:
@@ -316,6 +361,15 @@ def main():
     s = sub.add_parser("reboot-policy", help="cold: an in-guest reboot becomes a VM-level cold restart; reset: in-process reset")
     s.add_argument("vmid", type=int); s.add_argument("policy", nargs="?", choices=Q.REBOOT_POLICIES)
     s.set_defaults(fn=cmd_reboot_policy)
+    s = sub.add_parser("displays", help="extra host displays: connectors of the display source's card that show the "
+                                        "guest's display slots 1..n while the VM owns the panel (next VM start)")
+    s.add_argument("vmid", type=int); s.add_argument("connectors", nargs="*", metavar="CONNECTOR")
+    s.add_argument("--clear", action="store_true", help="no extra displays")
+    g = s.add_mutually_exclusive_group(); g.add_argument("--kms-copy", action="store_true"); g.add_argument("--no-kms-copy", action="store_true")
+    s.set_defaults(fn=cmd_displays)
+    s = sub.add_parser("display-args", help="the display source's additions (PLUGIN_ARGS=, QDEV_ARGS= lines) for a "
+                                            "tool that starts it itself")
+    s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_display_args)
     s = sub.add_parser("tb-boot", help=argparse.SUPPRESS); s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_tb_boot)
     s = sub.add_parser("migrate-args", help="rewrite qdev-host's shared memory args of the form before 0.6.8 (size in "
                                             "args) so the size follows the VM's memory; the package runs it on upgrade")

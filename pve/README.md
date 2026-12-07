@@ -77,6 +77,30 @@ Display1 export and persistence of a device; the device ID and plugin stay. A
 vfio-user device of a running VM gets a new process and is unplugged and plugged
 again; `set` without options applies a device's settings to the VM config again.
 
+### Extra host displays (`qdevctl displays VMID CONNECTOR...`)
+
+Connectors of the panel's card (an HDMI or DP output next to the eDP panel) that
+show the guest's extra displays while the VM owns the panel (`qdev-panelctl`'s
+display-owner), and go to the next owner's guest with it.
+
+```bash
+qdevctl displays 102 HDMI-A-1      # connector 1 = guest display slot 1; effective at the next VM start
+qdevctl displays 102               # list, with the units' states
+qdevctl displays 102 --kms-copy    # scan out by copying (no udmabuf zero-copy)
+qdevctl displays 102 --clear
+qdevctl display-args 102           # PLUGIN_ARGS=display-ports=2 / QDEV_ARGS=--display-slot-p2p DIR
+```
+
+- `"displays": [...]` in `/etc/qdev-host/vms/VMID.json` gives the display source (`"display_source"`, default
+  `gpu0r`) `display-ports=1+n` in its plugin arguments (the guest reads its display port count once at boot) and
+  `--display-slot-p2p /run/qdev-host/VMID-gpu0r` (slot k's frames on `display<k>.sock` there).
+- Each connector k gets `qdev-host-disp@VMID-disp<k>.service` (`qdev-disp --vmid VMID --connector CONN --card cardN
+  --slot k --control …/control.sock --display-socket …/display<k>.sock`), started at post-start after the VM's
+  devices and stopped at post-stop before them (pre-start stops one left from the previous run). It takes a DRM lease
+  of its connector from the source, so the connector must be on the source's `--kms` card; that card comes from the
+  source's qdevctl device or, for a source another tool starts (osx-over-proxmox's gpu0r), from its
+  `/etc/qdev-host/units/VMID-gpu0r.env`. Such a tool adds `qdevctl display-args VMID` to the source's start itself.
+
 ## VirGL 3D GPU (`virgl-gpu`)
 
 A built-in plugin backed by QEMU's own out-of-process virtio-gpu, the

@@ -23,6 +23,7 @@ QSM_BUS = "/run/qsm-pve-direct/{vmid}/qemu-display1.bus"
 VUG_BINARY = Path("/usr/lib/kvm/vhost-user-gpu")   # QEMU's own out-of-process virtio-gpu, in pve-qemu-kvm
 SHARED_MEM_ID = "qdev-mem"
 QSM_GPU_ID = "qsm-direct-gpu"                     # the in-process GPU of QSM Direct's Display1 VirGL profile
+DRM_SYSFS = Path("/sys/class/drm")
 
 # Plugins that are not a qdev-host .so: their device process is another program.
 BUILTIN_PLUGINS: dict[str, dict] = {
@@ -402,7 +403,7 @@ def device_del(vmid: int, dev_id: str, timeout: float = 20.0) -> bool:
 
 # --------------------------------------------------------------- systemd
 def unit_name(vmid: int, dev_id: str, kind: str = "vfio-user") -> str:
-    template = "qdev-host-vugpu" if kind == "vhost-user-gpu" else "qdev-host-device"
+    template = {"vhost-user-gpu": "qdev-host-vugpu", "display-sink": "qdev-host-disp"}.get(kind, "qdev-host-device")
     return f"{template}@{vmid}-{dev_id}.service"
 
 def dev_unit(vmid: int, dev: dict) -> str:
@@ -599,10 +600,18 @@ def build_args(vmid: int, dev: dict) -> list[str]:
     args = ["--plugin", str(plugin), "--socket", str(device_socket(vmid, dev["id"])),
             "--control", str(device_control(vmid, dev["id"])),
             "--dump-dir", str(STATE_DIR), "--vm-name", f"VM{vmid}-{dev['id']}"]
-    if dev.get("args"):
-        args += ["--plugin-args", dev["args"]]
+    conf = load_conf(vmid)
+    is_source = display_ports(conf) and dev["id"] == (conf.get("display_source") or "gpu0r")
+    ports, slot_args = display_source_args(vmid, conf) if is_source else ("", [])
+    plugin_args = dev.get("args") or ""
+    if ports:       # the generated display-ports replaces one set by hand
+        plugin_args = ",".join([kv for kv in plugin_args.split(",") if kv and kv.split("=", 1)[0] != "display-ports"]
+                               + [ports])
+    if plugin_args:
+        args += ["--plugin-args", plugin_args]
     if dev.get("display", True):
         args += ["--display-p2p", str(device_display(vmid, dev["id"]))]
+    args += slot_args
     if dev.get("kms"):
         args += ["--kms", dev["kms"]]
     qsm = Path(QSM_BUS.format(vmid=vmid))
@@ -658,6 +667,147 @@ def stop_stale_processes(vmid: int, conf: dict) -> list[str]:
             notes.append(f"{d['id']}: stopped the still-active device process {unit} of the previous run "
                          f"({time.monotonic() - t0:.1f} s) before the start")
     return notes
+
+# ------------------------------------------------------- extra host displays
+# DISP-PVE-01 (L118 U7). "displays": ["HDMI-A-1", ...] in VMID.json: connector k (1-based) of the display source's
+# card shows the guest's display slot k while the VM owns the panel (qdev-panelctl's display-owner). The source device
+# ("display_source", default gpu0r: a qdevctl device, or one another tool starts with an env file in UNIT_DIR) gets
+# display-ports = 1 + n (uniq-vgpu: the guest reads it once at boot) and --display-slot-p2p RUNDIR (DIR/display<k>.sock
+# per slot); each connector gets a qdev-host-disp@VMID-disp<k> unit running qdev-disp, which follows the owner and the
+# connector's hotplug, takes a DRM lease of the connector from the source's control socket and scans slot k out on it.
+# "display_kms_copy": true gives qdev-disp --kms-copy (the copy path only).
+DISPLAY_MAX = 15                                   # qdev-disp --slot 1..15; uniq-vgpu display-ports 1..16
+CONNECTOR_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+CARD_RE = re.compile(r"^card[0-9]+$")
+
+def display_source(conf: dict) -> str:
+    src = conf.get("display_source") or "gpu0r"
+    if not ID_RE.match(src):
+        raise QdevError(f"display_source {src!r} is not a device id")
+    return src
+
+def display_ports(conf: dict) -> int:
+    """The source's display-ports: 1 + the number of extra displays (0: the setting is absent, nothing generated)."""
+    n = len(conf.get("displays") or [])
+    return 1 + n if n else 0
+
+def display_source_args(vmid: int, conf: dict) -> tuple[str, list[str]]:
+    """What the display source's start adds: the plugin arg and the qdev-host options (("", []) without displays)."""
+    ports = display_ports(conf)
+    if not ports:
+        return "", []
+    return f"display-ports={ports}", ["--display-slot-p2p", str(unit_run_dir(vmid, display_source(conf)))]
+
+def disp_id(k: int) -> str:
+    return f"disp{k}"
+
+def source_kms(vmid: int, conf: dict) -> str:
+    """The display source's --kms CARD:CONNECTOR: its qdevctl device's, else its unit env file's QDEV_ARGS."""
+    src = display_source(conf)
+    dev = find_device(conf, src)
+    if dev is not None:
+        kms = dev.get("kms")
+    else:
+        envf = UNIT_DIR / f"{vmid}-{src}.env"
+        if not envf.exists():
+            raise QdevError(f"display source {src} is neither a device of VM {vmid} nor has a unit env file {envf}")
+        kms = None
+        for line in envf.read_text().splitlines():
+            if line.startswith("QDEV_ARGS="):
+                argv = shlex.split(line[len("QDEV_ARGS="):])
+                kms = next((argv[i + 1] for i, x in enumerate(argv[:-1]) if x == "--kms"), None)
+    if not kms or ":" not in kms:
+        raise QdevError(f"display source {src} of VM {vmid} has no --kms CARD:CONNECTOR: an extra display is a DRM "
+                        "lease from the source's own card")
+    return kms
+
+def display_card(vmid: int, conf: dict, connector: str) -> str:
+    """cardN of the display source's --kms (a by-path name resolved), on which CONNECTOR must exist."""
+    path = source_kms(vmid, conf).rsplit(":", 1)[0]
+    card = Path(os.path.realpath(path)).name
+    if not CARD_RE.match(card):
+        raise QdevError(f"the display source's KMS card {path} is not a DRM card (resolves to {card})")
+    if not (DRM_SYSFS / f"{card}-{connector}").exists():
+        raise QdevError(f"connector {connector} is not on {card}, the display source {display_source(conf)}'s card "
+                        f"(no {DRM_SYSFS / f'{card}-{connector}'})")
+    return card
+
+def disp_args(vmid: int, conf: dict, k: int) -> list[str]:
+    conns = conf.get("displays") or []
+    if not 1 <= k <= len(conns):
+        raise QdevError(f"VM {vmid} has no extra display {k} (displays: {', '.join(conns) or 'none'})")
+    conn = conns[k - 1]
+    if not isinstance(conn, str) or not CONNECTOR_RE.match(conn):
+        raise QdevError(f"VM {vmid} display {k}: connector name {conn!r} is not valid")
+    src_dir = unit_run_dir(vmid, display_source(conf))
+    args = ["--vmid", str(vmid), "--connector", conn, "--card", display_card(vmid, conf, conn), "--slot", str(k),
+            "--control", str(device_control(vmid, display_source(conf))),
+            "--display-socket", str(src_dir / f"display{k}.sock")]
+    return args + (["--kms-copy"] if conf.get("display_kms_copy") else [])
+
+def write_disp_env(vmid: int, conf: dict, k: int) -> None:
+    line = "QDEV_ARGS=" + " ".join(disp_args(vmid, conf, k))
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    p = UNIT_DIR / f"{vmid}-{disp_id(k)}.env"
+    p.write_text(line + "\n")
+    p.chmod(0o640)
+
+def start_display(vmid: int, conf: dict, k: int) -> str:
+    """post-start: (re)start connector k's display process on a fresh env file."""
+    write_disp_env(vmid, conf, k)
+    unit = unit_name(vmid, disp_id(k), "display-sink")
+    run(["systemctl", "reset-failed", unit], check=False)
+    run(["systemctl", "start", unit])
+    return (f"{disp_id(k)}: {conf['displays'][k - 1]} follows the display owner as slot {k} of "
+            f"{display_source(conf)} ({unit})")
+
+def stop_displays(vmid: int, conf: dict) -> list[str]:
+    """Stop every active display unit of the VM, also those of connectors no longer in its config."""
+    units = {unit_name(vmid, disp_id(k), "display-sink") for k in range(1, len(conf.get("displays") or []) + 1)}
+    units = {u for u in units if run(["systemctl", "is-active", u], check=False).stdout.strip() == "active"}
+    listed = run(["systemctl", "list-units", "--plain", "--no-legend", f"qdev-host-disp@{vmid}-*"],
+                 check=False).stdout.split()
+    units |= {u for u in listed if u.startswith(f"qdev-host-disp@{vmid}-disp") and u.endswith(".service")}
+    for u in sorted(units):
+        run(["systemctl", "stop", u], check=False)
+        run(["systemctl", "reset-failed", u], check=False)
+    return sorted(units)
+
+def set_displays(vmid: int, connectors: list[str] | None, kms_copy: bool | None = None) -> list[str]:
+    """`qdevctl displays VMID CONNECTOR...` ([] clears; None keeps the list and changes only kms_copy)."""
+    conf = load_conf(vmid)
+    if connectors is not None:
+        for c in connectors:
+            if not CONNECTOR_RE.match(c):
+                raise QdevError(f"connector name {c!r}: 1-32 letters, digits or '-' (as in /sys/class/drm/cardN-NAME)")
+        if len(set(connectors)) != len(connectors):
+            raise QdevError("a connector is listed twice")
+        if len(connectors) > DISPLAY_MAX:
+            raise QdevError(f"at most {DISPLAY_MAX} extra displays (display-ports 1..{DISPLAY_MAX + 1})")
+        if connectors:
+            conf["displays"] = list(connectors)
+        else:
+            conf.pop("displays", None)
+    if kms_copy is True:
+        conf["display_kms_copy"] = True
+    elif kms_copy is False:
+        conf.pop("display_kms_copy", None)
+    if conf.get("displays"):
+        ensure_hookscript(vmid, read_vm_config(vmid), conf)
+    save_conf(conf)
+    out = []
+    ports, opts = display_source_args(vmid, conf)
+    src = display_source(conf)
+    if not ports:
+        out.append(f"VM {vmid}: no extra displays (display units stop with the VM; {src} without display-ports from "
+                   "its next start)")
+        return out
+    out.append(f"VM {vmid}: extra displays {', '.join(conf['displays'])} as slots 1..{len(conf['displays'])} of {src}; "
+               "effective at the next VM start (the guest reads its display port count once at boot)")
+    if find_device(conf, src) is None:
+        out.append(f"{src} is not a qdevctl device: the tool that starts it must add {ports} to its --plugin-args "
+                   f"and {' '.join(opts)} to its options (qdevctl display-args {vmid})")
+    return out
 
 # ----------------------------------------------------------- reboot policy
 # `cold`: an in-guest reboot (or QMP system_reset) becomes a VM-level cold restart. QEMU runs with -action
