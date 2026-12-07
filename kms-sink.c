@@ -1014,11 +1014,17 @@ static bool lessee_alive(kms_t *k, uint32_t lessee)
 }
 /* U5 R2 (QMAC 20261207T163236Z): the records of every connector, before a request counts records or CRTCs.  A revoked
  * record owes the final off of its CRTC: put it off now, and only then drop the record (a refused off keeps the record,
- * its CRTC and its place).  An unrevoked record whose lessee the kernel no longer lists (its file closed: the lease was
- * destroyed with it, and its frame buffers with them) holds nothing: dropped. */
+ * its CRTC and its place).  U5 R3 (QMAC 20261207T165836Z): an unrevoked record whose lessee the kernel no longer lists
+ * (its file closed) holds no lease any more, but its CRTC may still scan (drm_fb_release's drm_framebuffer_remove does
+ * not guarantee an acknowledged disable): it owes the same off, so it is marked revoked and takes the same path. */
 static void lease_reconcile(kms_t *k)
 {
     for (int i = 0; i < k->nlease;) {
+        if (!k->lease[i].revoked && !lessee_alive(k, k->lease[i].lessee)) {
+            LOG("%s: lease %u of %s: the lessee is gone (its file closed); the off of CRTC %u is owed", k->card,
+                k->lease[i].lessee, k->lease[i].name, k->lease[i].crtc);
+            k->lease[i].revoked = true;
+        }
         if (k->lease[i].revoked) {
             int r = lease_crtc_off(k, i);
             if (r) {
@@ -1029,12 +1035,6 @@ static void lease_reconcile(kms_t *k)
             }
             LOG("%s: lease %u of %s: the owed off of CRTC %u done; record dropped", k->card, k->lease[i].lessee,
                 k->lease[i].name, k->lease[i].crtc);
-            lease_forget(k, i);
-            continue;
-        }
-        if (!lessee_alive(k, k->lease[i].lessee)) {
-            LOG("%s: lease %u of %s: the lessee is gone (its file closed); record dropped", k->card, k->lease[i].lessee,
-                k->lease[i].name);
             lease_forget(k, i);
             continue;
         }

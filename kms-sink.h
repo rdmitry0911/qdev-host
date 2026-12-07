@@ -50,8 +50,9 @@ int  kms_release(kms_t *k);
  *     (ENOENT) counts as revoked.  kms_close ends them the same way, best effort, before it drops master.
  *   U5 R2 (QMAC 20261207T163236Z): a record whose revoke is done but whose final off was refused stays, with its CRTC,
  *     until that off is done (by a later release or close, or by kms_lease); kms_lease first reconciles the records of
- *     every connector: an owed off is retried (done: the record goes; refused: it stays, -EBUSY for its connector) and an
- *     unrevoked record whose lessee the kernel no longer lists is dropped, before records and CRTCs are counted.
+ *     every connector: an owed off is retried (done: the record goes; refused: it stays, -EBUSY for its connector),
+ *     before records and CRTCs are counted.  U5 R3: an unrevoked record whose lessee the kernel no longer lists (its
+ *     file closed) owes the same off (its CRTC may still scan): it goes only once that off is done.
  *   kms_leases: the number of lease records. */
 typedef struct { uint32_t lessee_id, connector_id, crtc_id; } kms_lease_info_t;
 int  kms_lease(kms_t *k, const char *name, kms_lease_info_t *info);
