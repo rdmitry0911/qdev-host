@@ -242,8 +242,57 @@ static void test_parse(void)
     }
 }
 
+/* L118 U6a R2 (QMAC 20261207T181846Z items 3 and 4): a slot's descriptor and list from a qdp v5 attach.  Oracle:
+ * qmetal_unified.h qmu_display_settings (origin 0xffff,0xffff = none given, as pvg_display_settings_base and QMetal's
+ * declared default; QMetal's attach copies the whole settings, U2) and QMetal's display_mode_list_input (a refresh is
+ * finite and its floor(Hz * 65536 + 0.5) at most 2147483647; width and height 1..65535; 1..128 modes). */
+static void test_slot_attach(void)
+{
+    qdp_display_mode m[2] = { { 2560, 1440, 59.951 }, { 1920, 1080, 60.0 } };
+    qdp_display_attach a = { .size = sizeof(a), .nmodes = 2, .modes = m, .width_mm = 600, .height_mm = 340,
+                             .has_serial = true, .serial = 16909060, .name = "DELL U2720Q" };
+    qmu_display_mode out[QDP_DISPLAY_MODES_MAX];
+    qmu_display_descriptor d;
+
+    int r = pvg_display_slot_attach(&a, 1, out, &d);
+    check(r == 0 && d.struct_size == sizeof(d) && out[0].width == 2560 && out[0].height == 1440 &&
+          fabs(out[0].refresh_hz - 59.951) < 1e-9 && out[1].width == 1920 && d.settings.serial_num == 16909060u &&
+          d.settings.size_mm_width == 600.0f && d.settings.size_mm_height == 340.0f && !strcmp(d.name, "DELL U2720Q"),
+          "SA-01 slot attach: list, serial, size and name handed over (%d)", r);
+    check(r == 0 && d.settings.origin_x == 0xffff && d.settings.origin_y == 0xffff && d.settings.scale_factor == 0,
+          "SA-01 no origin in the request: origin %u,%u (want 0xffff,0xffff: none), scale %u", d.settings.origin_x,
+          d.settings.origin_y, d.settings.scale_factor);
+    qdp_display_attach bare = { .size = sizeof(bare), .nmodes = 1, .modes = m };
+    r = pvg_display_slot_attach(&bare, 2, out, &d);
+    check(r == 0 && d.settings.serial_num == 3 && d.settings.size_mm_width == 400.0f &&
+          d.settings.size_mm_height == 300.0f && d.name[0] == 0 && d.settings.origin_x == 0xffff &&
+          d.settings.origin_y == 0xffff, "SA-01 a bare request on slot 2: serial 1 + port (%u), 400 x 300 mm, no name, "
+          "origin none (%u,%u)", d.settings.serial_num, d.settings.origin_x, d.settings.origin_y);
+
+    struct { double hz; int want; const char *what; } hz[] = {
+        { INFINITY, -EINVAL, "+inf" }, { -INFINITY, -EINVAL, "-inf" }, { NAN, -EINVAL, "NaN" }, { 0.0, -EINVAL, "0" },
+        { -1.0, -EINVAL, "-1" }, { 32768.0, -EINVAL, "32768 (16.16 overflow)" },
+        { 32767.99999, 0, "32767.99999 (the largest 16.16 value)" }, { 0.001, 0, "0.001" },
+    };
+    for (size_t i = 0; i < sizeof(hz) / sizeof(hz[0]); i++) {
+        qdp_display_mode one = { 1920, 1080, hz[i].hz };
+        qdp_display_attach x = { .size = sizeof(x), .nmodes = 1, .modes = &one };
+        r = pvg_display_slot_attach(&x, 1, out, &d);
+        check(r == hz[i].want, "SA-02 refresh %s: %d (want %d)", hz[i].what, r, hz[i].want);
+    }
+    qdp_display_mode wide = { 65536, 1080, 60.0 }, zero = { 1920, 0, 60.0 };
+    qdp_display_attach w = { .size = sizeof(w), .nmodes = 1, .modes = &wide }, z = w, n0 = w, small = w;
+    z.modes = &zero;
+    n0.nmodes = 0;
+    small.size = sizeof(small) - 1;
+    check(pvg_display_slot_attach(&w, 1, out, &d) == -EINVAL && pvg_display_slot_attach(&z, 1, out, &d) == -EINVAL &&
+          pvg_display_slot_attach(&n0, 1, out, &d) == -EINVAL && pvg_display_slot_attach(&small, 1, out, &d) == -EINVAL,
+          "SA-03 width 65536, height 0, no mode, a short request: -EINVAL");
+}
+
 int main(void)
 {
+    test_slot_attach();
     test_unset();
     test_reference_default_is_4_3();
     /* receipt :72-74 */
