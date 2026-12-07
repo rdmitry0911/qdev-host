@@ -59,7 +59,9 @@ typedef struct {
     unsigned slot;                    /* the guest display port k (>= 1) */
     const char *owner_file;           /* display-owner (panel_owner_file()) */
     const char *sysfs_root;           /* "/sys" (a test's directory) */
+    unsigned exit_budget_ms;          /* U4 R3: disp_free's whole budget for an owed detach; 0 = DISP_EXIT_MS */
 } disp_cfg_t;
+#define DISP_EXIT_MS 3000             /* U4 R3: the v-aux fast window, as one monotonic deadline at exit */
 
 typedef enum { DISP_IDLE, DISP_WAITING_LEASE, DISP_PROBE_EMPTY, DISP_ATTACHED, DISP_NO_SLOT, DISP_ATTACH_REFUSED } disp_status_t;
 
