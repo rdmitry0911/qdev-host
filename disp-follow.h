@@ -23,8 +23,11 @@
  *     restarted, or was replaced);
  *   - a detach is owed until it is acknowledged ("ok ..." or "err not-attached"): a refused or unanswered one is retried
  *     at every pass (the lease is closed at once all the same), and nothing is attached before it is acknowledged; an
- *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.  At exit an
- *     owed detach is retried for the fast window (20 ms for 3 s), then logged.
+ *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.
+ *   U4 R3 (QMAC 20261207T172726Z): only an empty GET_LEASE list or EACCES (not current master) is a lost lease; any
+ *     other failed query (libdrm's allocation or ioctl failure) keeps the lease and asks again at the next pass.  At
+ *     exit (disp_free) one monotonic deadline (exit_budget_ms, default DISP_EXIT_MS) bounds the first detach attempt and
+ *     its retries, every request capped by what is left; an owed detach still unacknowledged then is logged.
  *
  * The gpu0r side of "display <k> attach|detach" is U6; this file fixes the client's lines:
  *   display <k> attach <W>x<H>@<Hz>[,<W>x<H>@<Hz>...] [mm=<W>x<H>] [serial=<n>] [name=<percent-encoded>]
