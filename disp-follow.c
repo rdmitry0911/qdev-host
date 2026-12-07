@@ -36,7 +36,7 @@ struct disp {
     double first_fail;                /* the first refusal of this attempt (-1 none) */
     bool probe_due;                   /* probe at the next pass (a fresh lease) */
     bool waiting_said, empty_said;    /* log latches: one line per streak */
-    bool blocked;                     /* U4 R7: the last pass ended without acting (an unknown lease, an unacknowledged
+    bool blocked;                    /* U4 R7: the last pass ended without acting (an unknown lease, an unacknowledged
                                        * owed detach, a probe that could not allocate): what was due stays due ... */
     double retry_at;                  /* ... and the next pass is due at this time: DISP_POLL_MS after the outcome that
                                        * stopped the pass, read when that outcome arrived */
@@ -45,6 +45,9 @@ struct disp {
                                        * every pass (0: at once); always after that pass's end */
     double (*clock_ms)(void *ctx);    /* U4 R6: the schedule clock (NULL: CLOCK_MONOTONIC) */
     void *clock_ctx;
+    uint32_t crtc;                    /* U6b-2: the leased CRTC (the grant's "crtc <id>", else the lessee's one) */
+    void (*lease_closing)(void *ctx, int lfd, uint32_t crtc);   /* U6b-2: cfg.lease_closing */
+    void *lease_ctx;
 };
 
 disp_t *disp_new(const disp_cfg_t *cfg)
@@ -62,6 +65,8 @@ disp_t *disp_new(const disp_cfg_t *cfg)
     d->exit_budget_ms = cfg->exit_budget_ms ? cfg->exit_budget_ms : DISP_EXIT_MS;
     d->clock_ms = cfg->clock_ms;
     d->clock_ctx = cfg->clock_ctx;
+    d->lease_closing = cfg->lease_closing;
+    d->lease_ctx = cfg->lease_ctx;
     d->lfd = -1;
     d->first_fail = -1;
     return d;
@@ -101,8 +106,41 @@ static bool send_detach(disp_t *d, const char *why)
     return acked;
 }
 
-/* "display <k> detach" if attached or owed (an unacknowledged one stays owed), then the lease closed at once (U4 lights
- * nothing on the leased CRTC: no CRTC to put off) */
+/* L118 U6b-2: the lease close (disp-follow.h), at every site that closes the lessee's fd: the hook (what uses the fd
+ * stops), the leased CRTC off on the lessee's fd, then the close.  A refused off is logged and the fd closed anyway (the
+ * lessor's lease end owes its own off, qdev-host U5). */
+static void lease_close(disp_t *d, const char *why)
+{
+    if (d->lfd < 0) return;
+    if (d->lease_closing) d->lease_closing(d->lease_ctx, d->lfd, d->crtc);
+    if (d->crtc) {
+        errno = 0;
+        int r = drmModeSetCrtc(d->lfd, d->crtc, 0, 0, 0, NULL, 0, NULL);
+        if (r < 0)
+            DLOG(d, "%s: CRTC %u off refused (%s): the lease is closed anyway; the gpu0r's lease end owes its off", why,
+                 d->crtc, strerror(r < -1 ? -r : errno ? errno : EIO));
+    } else {
+        DLOG(d, "%s: no leased CRTC known: nothing put off before the close", why);
+    }
+    close(d->lfd);
+    d->lfd = -1;
+    d->crtc = 0;
+}
+/* "ok lease <lessee> connector <name> crtc <id>" (U5); a grant that names none: the lessee's one CRTC (a lessee's
+ * GETRESOURCES lists only its leased objects) */
+static uint32_t grant_crtc(int lfd, const char *reply)
+{
+    const char *c = strstr(reply, " crtc ");
+    unsigned long v = c ? strtoul(c + 6, NULL, 10) : 0;
+    if (v && v <= UINT32_MAX) return (uint32_t)v;
+    drmModeRes *res = drmModeGetResources(lfd);
+    uint32_t id = res && res->count_crtcs == 1 ? res->crtcs[0] : 0;
+    if (res) drmModeFreeResources(res);
+    return id;
+}
+
+/* "display <k> detach" if attached or owed (an unacknowledged one stays owed), then the lease closed at once, its CRTC
+ * put off first (U6b-2: lease_close) */
 static void go_idle(disp_t *d, const char *why)
 {
     if (d->attached) {
@@ -111,8 +149,7 @@ static void go_idle(disp_t *d, const char *why)
     }
     if (d->detach_owed && send_detach(d, why)) d->detach_owed = false;
     if (d->lfd >= 0) {
-        close(d->lfd);
-        d->lfd = -1;
+        lease_close(d, why);
         DLOG(d, "%s: lease closed", why);
     }
     d->status = DISP_IDLE;
@@ -344,8 +381,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
             d->attached = false;
             d->detach_owed = true;
         }
-        close(d->lfd);
-        d->lfd = -1;
+        lease_close(d, "lease lost");
         d->status = DISP_IDLE;
         d->first_fail = -1;
         d->next_lease = 0;
@@ -382,6 +418,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
         int r = panel_request_fd(d->control, line, reply, sizeof(reply), &fd, DISP_REQUEST_MS);
         if (r == 0 && !strncmp(reply, "ok lease ", 9) && fd >= 0) {
             d->lfd = fd;
+            d->crtc = grant_crtc(fd, reply);          /* U6b-2: the CRTC put off before this lease is closed */
             d->first_fail = -1;
             d->next_lease = 0;
             d->probe_due = true;
@@ -447,9 +484,8 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
         d->probe_due = true;
         d->status = DISP_IDLE;
     } else {
-        close(d->lfd);
-        d->lfd = -1;
         d->status = r == 0 && !strcmp(reply, "err no-slot") ? DISP_NO_SLOT : DISP_ATTACH_REFUSED;
+        lease_close(d, disp_status_name(d->status));
         DLOG(d, "%s: lease closed", disp_status_name(d->status));
     }
     return d->status;
@@ -538,3 +574,4 @@ const char *disp_status_name(disp_status_t s)
     return "?";
 }
 int disp_lease_fd(const disp_t *d) { return d->lfd; }
+uint32_t disp_lease_crtc(const disp_t *d) { return d->lfd >= 0 ? d->crtc : 0; }
