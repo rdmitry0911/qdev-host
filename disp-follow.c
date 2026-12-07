@@ -456,21 +456,24 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
 }
 
 /* U4 R8 (QMAC 20261207T191124Z): when the next pass is due, fixed at the end of every pass from that pass's own state,
- * read at its end: a blocked pass's retry (U4 R7), else the lease retry of waiting-lease or the paced re-probe of
- * probe-empty when sooner than the status poll, else the status poll DISP_POLL_MS after the pass.  A time not after the
- * pass's end (a deadline the pass did not act on) is replaced by the status poll: no pass leaves a wait of 0. */
+ * read at its end.  U4 R9 (QMAC 20261207T192340Z finding 1): the earliest pending deadline, and one already due (it came
+ * due while the pass ran: a slow request, preemption) means at once.  The pending deadlines: a blocked pass's retry (U4
+ * R7; it replaces the others, which that pass could not act on), else the lease retry of waiting-lease and the paced
+ * re-probe of probe-empty; and the status poll DISP_POLL_MS after the pass, the only spacing, for a pass that left
+ * nothing due sooner.  Every deadline was set at an event at least DISP_RETRY_FAST_MS before it (a refusal, an empty
+ * probe's return, a blocked outcome) and a pass at a deadline acts on it, so passes without a hotplug event stay at
+ * most 1000 / DISP_RETRY_FAST_MS + 1 in any second. */
 static void schedule_next(disp_t *d)
 {
     const double end = disp_now(d);
-    double due = -1;                     /* the next scheduled event, -1 none */
+    double due = end + DISP_POLL_MS;     /* the status poll */
     if (d->blocked) {
-        due = d->retry_at;
+        if (d->retry_at < due) due = d->retry_at;
     } else {
-        if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
-        if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
+        if (d->status == DISP_WAITING_LEASE && d->lfd < 0 && d->next_lease < due) due = d->next_lease;
+        if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0 && d->next_probe < due) due = d->next_probe;   /* U4 R6 */
     }
-    const double poll = end + DISP_POLL_MS;
-    if (due < 0 || due > poll || due <= end) due = poll;
+    if (due < end) due = end;            /* already due: the next pass at once */
     d->due_at = due;
 }
 
