@@ -35,6 +35,20 @@
  *   DF-09 the panel back with this VM: a new lease and attach
  *   DF-10 another attach refusal: status attach-refused, lease closed; retried on the next hotplug event
  *   DF-11 disp_free while attached: detach, lease closed
+ * U4 R2 (QMAC 20261207T163236Z HOLD).  Oracle additions: Linux drm_lease.c drm_mode_get_lease_ioctl (a lessee's
+ * GET_LEASE lists its leased objects; _drm_lease_revoke empties them), drm_auth.c drm_master_release (a released real
+ * master revokes its lessees' leases), drm_ioctl.c (GET_LEASE is DRM_MASTER; a lessee is current master only while its
+ * lease owner is the device's master, drm_is_current_master_locked); the U4 follow contract (active and connected:
+ * attached with a lease; inactive or disconnected: detached, the lease closed).
+ *   DF-12 attached, the lease revoked (the gpu0r released and re-took the panel, or was replaced) while the owner and
+ *         the connection stay: the old attach is detached, a new lease asked, probed and attached
+ *   DF-13 probe-empty with a revoked lease and no hotplug: a new lease is asked; its probe attaches
+ *   DF-14 a refused detach ("err busy") at deactivation: the lease is closed, the detach retried until acknowledged,
+ *         then nothing more; the next activation attaches after it
+ *   DF-15 a detach whose reply is lost: retried; an activation while it is still owed attaches only after its
+ *         acknowledgement (the new attach is never followed by the old detach)
+ *   DF-16 an attach applied by the gpu0r whose reply is lost: a deactivation detaches it; while still active it is
+ *         detached and attached again
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -56,6 +70,7 @@
 #define drmModeGetConnector t_drmModeGetConnector
 #define drmModeGetProperty t_drmModeGetProperty
 #define drmModeGetPropertyBlob t_drmModeGetPropertyBlob
+#define drmModeGetLease t_drmModeGetLease
 #include "disp-follow.c"
 
 static int checks, failures;
@@ -145,11 +160,35 @@ static struct {
     int lfd;
     volatile bool stop;
     char lease_reply[128];            /* "" = grant */
-    char attach_reply[128];
+    char attach_reply[128];           /* "" = "ok attached"; "(drop)" = applied, the connection closed without a reply */
+    char detach_reply[128];           /* "" = "ok detached"; "(drop)" = the connection closed without a reply */
     int leases, attaches, detaches, granted;
     char last_attach[1024];
     char lines[64][160]; int nlines;
+    struct { ino_t ino; bool revoked; } grant[64];   /* each lessee memfd (its inode) and whether its lease is revoked */
+    int ngrant;
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
+/* U4 R2: GET_LEASE on a lessee's fd (drm_mode_get_lease_ioctl): its leased objects (HDMI-A-1 and CRTC 39), none once
+ * revoked (_drm_lease_revoke; drm_master_release revokes a released master's lessees) */
+drmModeObjectListPtr t_drmModeGetLease(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) < 0) return NULL;
+    int found = -1;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.ngrant; i++) if (G.grant[i].ino == st.st_ino) found = G.grant[i].revoked ? 0 : 1;
+    pthread_mutex_unlock(&G.mu);
+    if (found < 0) { errno = EACCES; return NULL; }
+    drmModeObjectListPtr l = calloc(1, sizeof(*l) + 2 * sizeof(uint32_t));   /* as libdrm: one block, drmFree */
+    if (found) { l->count = 2; l->objects[0] = 2; l->objects[1] = 39; }
+    return l;
+}
+static void revoke_all(void)          /* the gpu0r revoked every lease it granted (released the panel, or went away) */
+{
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.ngrant; i++) G.grant[i].revoked = true;
+    pthread_mutex_unlock(&G.mu);
+}
 static void g_send_fd(int c, const char *line, int fd)
 {
     union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
@@ -179,6 +218,10 @@ static void *g_serve(void *arg)
             if (G.lease_reply[0]) { char r[160]; snprintf(r, sizeof(r), "%s\n", G.lease_reply); send(c, r, strlen(r), MSG_NOSIGNAL); }
             else {
                 int fd = memfd_create("stand-in-lessee", MFD_CLOEXEC);
+                struct stat st;
+                if (fd >= 0 && fstat(fd, &st) == 0 && G.ngrant < 64) {
+                    G.grant[G.ngrant].ino = st.st_ino; G.grant[G.ngrant].revoked = false; G.ngrant++;
+                }
                 char r[1100]; snprintf(r, sizeof(r), "ok lease %d connector %s crtc 39\n", ++G.granted, line + 12);
                 g_send_fd(c, r, fd);
                 close(fd);
@@ -186,11 +229,16 @@ static void *g_serve(void *arg)
         } else if (strstr(line, " attach ")) {
             G.attaches++;
             snprintf(G.last_attach, sizeof(G.last_attach), "%s", line);
-            char r[160]; snprintf(r, sizeof(r), "%s\n", G.attach_reply[0] ? G.attach_reply : "ok attached");
-            send(c, r, strlen(r), MSG_NOSIGNAL);
+            if (strcmp(G.attach_reply, "(drop)")) {
+                char r[160]; snprintf(r, sizeof(r), "%s\n", G.attach_reply[0] ? G.attach_reply : "ok attached");
+                send(c, r, strlen(r), MSG_NOSIGNAL);
+            }
         } else if (strstr(line, " detach")) {
             G.detaches++;
-            send(c, "ok detached\n", 12, MSG_NOSIGNAL);
+            if (strcmp(G.detach_reply, "(drop)")) {
+                char r[160]; snprintf(r, sizeof(r), "%s\n", G.detach_reply[0] ? G.detach_reply : "ok detached");
+                send(c, r, strlen(r), MSG_NOSIGNAL);
+            }
         } else send(c, "err unknown\n", 12, MSG_NOSIGNAL);
         pthread_mutex_unlock(&G.mu);
         close(c);
@@ -221,7 +269,7 @@ static disp_cfg_t cfg;
 static void reset_gpu(void)
 {
     pthread_mutex_lock(&G.mu);
-    G.lease_reply[0] = 0; G.attach_reply[0] = 0;
+    G.lease_reply[0] = 0; G.attach_reply[0] = 0; G.detach_reply[0] = 0;
     G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
     pthread_mutex_unlock(&G.mu);
 }
@@ -369,6 +417,95 @@ int main(void)
     st = disp_step(d, 500, true);
     CHECK(st == DISP_ATTACHED && G.leases == 2 && G.attaches == 2, "DF-10 retried on the hotplug event: %s",
           disp_status_name(st));
+    disp_free(d);
+
+    /* DF-12 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    bool pre = st == DISP_ATTACHED && G.leases == 1 && G.attaches == 1;
+    revoke_all();                                  /* owner and connection unchanged */
+    for (int t = 250; t <= 1000; t += 250) st = disp_step(d, t, false);
+    CHECK(pre && G.leases == 2 && G.detaches == 1 && G.attaches == 2 && st == DISP_ATTACHED &&
+          nth_line("display 1 detach") < nth_line("display 1 attach") && disp_lease_fd(d) >= 0,
+          "DF-12 attached, lease revoked, owner unchanged: detach %d, new lease %d, attach %d after it, status %s",
+          G.detaches, G.leases, G.attaches, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-13 */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    pre = st == DISP_PROBE_EMPTY && G.leases == 1;
+    revoke_all();
+    monitor();                                     /* modes again, but no hotplug event */
+    for (int t = 250; t <= 1000; t += 250) st = disp_step(d, t, false);
+    CHECK(pre && G.leases == 2 && G.attaches == 1 && G.detaches == 0 && st == DISP_ATTACHED,
+          "DF-13 probe-empty, lease revoked, no hotplug: new lease %d, attach %d, detach %d, status %s", G.leases,
+          G.attaches, G.detaches, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-14 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "err busy"); pthread_mutex_unlock(&G.mu);
+    set_owner("102");
+    st = disp_step(d, 250, false);
+    int closed = disp_lease_fd(d) < 0;
+    disp_step(d, 500, false); disp_step(d, 750, false);
+    int refused = G.detaches;
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    for (int t = 1000; t <= 3000; t += 250) disp_step(d, t, false);
+    int acked = G.detaches;
+    CHECK(closed && refused >= 3 && acked == refused + 1, "DF-14 detach refused: lease closed at once (%d), retried "
+          "(%d requests while refused), one more acknowledged, then none (%d)", closed, refused, acked);
+    set_owner("101");
+    st = disp_step(d, 3250, false);
+    CHECK(st == DISP_ATTACHED && G.detaches == acked && G.attaches == 2 && nth_line("display 1 detach") <
+          nth_line("display 1 attach"), "DF-14 the next activation attaches after it (%s, detaches %d)",
+          disp_status_name(st), G.detaches);
+    disp_free(d);
+
+    /* DF-15 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    set_owner("102");
+    disp_step(d, 250, false);
+    set_owner("101");                              /* back while the detach is still owed */
+    for (int t = 500; t <= 1000; t += 250) st = disp_step(d, t, false);
+    int owed_attaches = G.attaches, owed_detaches = G.detaches;
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    for (int t = 1250; t <= 2000; t += 250) st = disp_step(d, t, false);
+    CHECK(owed_attaches == 1 && owed_detaches >= 2 && st == DISP_ATTACHED && G.attaches == 2 &&
+          G.detaches == owed_detaches + 1 && nth_line("display 1 detach") < nth_line("display 1 attach"),
+          "DF-15 lost detach reply: retried (%d) and no attach while it is owed (%d); then acknowledged, attached after "
+          "it (attaches %d, detaches %d, status %s)", owed_detaches, owed_attaches, G.attaches, G.detaches,
+          disp_status_name(st));
+    disp_free(d);
+
+    /* DF-16 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    int applied = G.attaches;
+    set_owner("102");
+    st = disp_step(d, 250, false);
+    CHECK(applied == 1 && G.detaches == 1 && disp_lease_fd(d) < 0 && st == DISP_IDLE, "DF-16 attach applied, reply lost, "
+          "then deactivated: detach %d, lease closed, status %s", G.detaches, disp_status_name(st));
+    disp_free(d);
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    pthread_mutex_lock(&G.mu); G.attach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    for (int t = 250; t <= 1000; t += 250) st = disp_step(d, t, false);
+    CHECK(st == DISP_ATTACHED && G.detaches == 1 && G.attaches == 2 && nth_line("display 1 detach") <
+          nth_line("display 1 attach"), "DF-16 still active: the unanswered attach detached (%d), attached again (%d), "
+          "status %s", G.detaches, G.attaches, disp_status_name(st));
     disp_free(d);
 
     G.stop = true;
