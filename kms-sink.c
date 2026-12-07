@@ -84,6 +84,9 @@ struct kms {
     struct { bool scaled; uint32_t sw, sh; int dx, dy; uint32_t dw, dh; uint32_t plane; } geo;
     struct { uint32_t w, h, mw, mh; } scale_refused;
     guint ev_watch;
+    /* L124 QDEVHOST-PANEL-BAR0-01: held (kms_hold .. kms_unhold) = one other thread runs a panel transition on this
+     * sink and the main loop runs none of its code: its loop sources are off the loop, marked SRC_HELD */
+    bool held;
     /* Entry points (kms_scanout, kms_update, kms_cursor) only record the desired state; the checked commits below change
      * the acknowledged fields (mode_set, zero_copy, mode, front, the cursor's on/bound) and say so in the log.
      * crtc_epoch: ++ on every acknowledged CRTC configuration (mode set, zero-copy switch, scanout off->on).
@@ -127,6 +130,27 @@ static int lease_end(kms_t *k, int i, const char **step);
 
 #define ZC_N ((int)(sizeof(((kms_t *)0)->zc) / sizeof(((kms_t *)0)->zc[0])))
 
+/* L124 QDEVHOST-PANEL-BAR0-01: the sink's main-loop sources (DRM events, the refused-flip retry, the park retry, the
+ * deferred fetch_ready).  While the sink is held, a source is not on the loop: its id is SRC_HELD (true, as an armed
+ * one: zc_fetch_blocked and the park checks read it so), one armed meanwhile is marked the same, and kms_unhold puts
+ * every marked one on the loop again.  src_drop ends one either way. */
+#define SRC_HELD G_MAXUINT
+#define SRC_ARM(k, expr) ((k)->held ? SRC_HELD : (expr))
+static void src_drop(guint *id) { if (*id && *id != SRC_HELD) g_source_remove(*id); *id = 0; }
+
+/* L124 QDEVHOST-PANEL-BAR0-01 (D-KMS-OWNER-FRAME-IOCTLS): an entry of this sink that the main loop ran for over 100 ms -
+ * DRM ioctls waiting for a modeset lock another DRM client holds, while the guest's BAR0 waits for the loop too - is
+ * logged (debug, -v) with its name and duration.  A held sink's entries run on the transition's thread: not logged. */
+static double now_s(void);
+typedef struct { kms_t *k; const char *what; double t0; } slow_t;
+static void slow_end(slow_t *s)
+{
+    if (s->k->held || !s->k->verbose) return;
+    double ms = (now_s() - s->t0) * 1e3;
+    if (ms > 100) LOG("slow: %s took %.0f ms on the main loop (%s %s)", s->what, ms, s->k->card, s->k->conn_name);
+}
+#define SLOW_NOTE(k, what) slow_t slow_ __attribute__((cleanup(slow_end))) = { (k), (what), now_s() }
+
 static void zc_slot_free(kms_t *k, int i)
 {
     struct zc_slot *z = &k->zc[i];
@@ -140,8 +164,8 @@ static void zc_slot_free(kms_t *k, int i)
 /* only once nothing of ours scans the imports (after SETCRTC to another fb or off, or at close) */
 static void zc_release(kms_t *k)
 {
-    if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
-    if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
+    src_drop(&k->zc_retry);
+    src_drop(&k->zc_park);
     if (k->zc_pend) flip_abandon(k);              /* the commit that replaced it completed it; its event is swallowed */
     for (int i = 0; i < ZC_N; i++) zc_slot_free(k, i);
     k->zc_scan = k->zc_pend = k->zc_want = 0;
@@ -350,8 +374,8 @@ static gboolean zc_ready_cb(gpointer data)
 static void zc_ready(kms_t *k, bool now)
 {
     if (!k->fetch_ready || zc_fetch_blocked(k)) return;
-    if (now) { if (k->zc_ready_idle) { g_source_remove(k->zc_ready_idle); k->zc_ready_idle = 0; } k->fetch_ready(k->fetch_ready_ctx); }
-    else if (!k->zc_ready_idle) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
+    if (now) { src_drop(&k->zc_ready_idle); k->fetch_ready(k->fetch_ready_ctx); }
+    else if (!k->zc_ready_idle) k->zc_ready_idle = SRC_ARM(k, g_idle_add(zc_ready_cb, k));
 }
 
 static gboolean zc_retry_cb(gpointer data);
@@ -360,7 +384,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
 #define ZC_SCALED_RETRIES 64                       /* refused flips of a scaled scanout before the copy path (~1 s) */
 #define ZC_PARK_RETRY_MS 1000                      /* both display exits refused: how often they are tried again */
 
-static void zc_unpark(kms_t *k) { if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; } }
+static void zc_unpark(kms_t *k) { src_drop(&k->zc_park); }
 static gboolean zc_park_cb(gpointer data);
 
 /* The copied setup refused and the previous import is still scanned. Disable it or hold both producer slots. */
@@ -378,7 +402,7 @@ static void zc_off_or_park(kms_t *k, bool report)
     if (report) LOG("zero-copy: the copied mode set and CRTC off both refused (%s): the device memfd stays on screen, no new "
                     "frame is fetched; retried every %d ms", strerror(drm_err(r)), ZC_PARK_RETRY_MS);
     k->zc_refusals = 0;
-    k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
+    k->zc_park = SRC_ARM(k, g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k));
 }
 
 /* KMS-ZC-SCALE (QMAC R1 item 2, R2 item 1): a scaled scanout whose slot flips stay refused, and whose scaled re-commit is
@@ -395,7 +419,7 @@ static void zc_off_or_park(kms_t *k, bool report)
  * acknowledged.  One line for the transition (per geometry), one when parked. */
 static void zc_scaled_exit(kms_t *k, const char *why, int err)
 {
-    if (k->zc_retry) { g_source_remove(k->zc_retry); k->zc_retry = 0; }
+    src_drop(&k->zc_retry);
     zc_unpark(k);
     if (why) {
         if (!(k->scale_refused.w == k->sw && k->scale_refused.h == k->sh && k->scale_refused.mw == k->mode.hdisplay &&
@@ -410,6 +434,7 @@ static void zc_scaled_exit(kms_t *k, const char *why, int err)
 static gboolean zc_park_cb(gpointer data)
 {
     kms_t *k = data;
+    SLOW_NOTE(k, "zero-copy park retry");
     k->zc_park = 0;
     if (k->zero_copy && !k->zc_pend) zc_scaled_exit(k, NULL, 0);
     zc_ready(k, true);
@@ -441,11 +466,12 @@ static void zc_try_flip(kms_t *k)
         zc_scaled_exit(k, "page flip", e);       /* a transient refusal is retried, but not without end */
         return;
     }
-    if (!k->zc_retry) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
+    if (!k->zc_retry) k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
 }
 static gboolean zc_retry_cb(gpointer data)
 {
     kms_t *k = data;
+    SLOW_NOTE(k, "zero-copy flip retry");
     k->zc_retry = 0;
     zc_try_flip(k);
     zc_ready(k, true);
@@ -704,6 +730,7 @@ static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec,
 
 static gboolean drm_event_cb(gint fd, GIOCondition cond, gpointer data)
 {
+    SLOW_NOTE((kms_t *)data, "drm-event");
     drmEventContext ev = { .version = DRM_EVENT_CONTEXT_VERSION, .page_flip_handler = page_flip_handler };
     drmHandleEvent(fd, &ev);
     return G_SOURCE_CONTINUE;
@@ -715,7 +742,7 @@ static void scanout_drop(kms_t *k, const char *what, int err)
 {
     if (!k->setup_failed) LOG("%s: %s: no scanout until the mode is set again", what, strerror(err));
     k->setup_failed = true;
-    if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
+    src_drop(&k->ev_watch);
     flip_abandon(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
     k->mode_set = false;
@@ -802,7 +829,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
             k->mode = best;                                    /* acknowledged */
             if (exact) { k->ox = ox; k->oy = oy; } else { k->ox = fit.x; k->oy = fit.y; }
             memset(&k->scale_refused, 0, sizeof(k->scale_refused));
-            if (!k->ev_watch) k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
+            if (!k->ev_watch) k->ev_watch = SRC_ARM(k, g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k));
             for (int j = 0; j < 2; j++) dumb_destroy(k, &k->buf[j]);   /* no longer scanned */
             for (int j = 0; j < ZC_N; j++)             /* fbs of another geometry are not scanned any more either */
                 if (j != i && k->zc[j].used && (k->zc[j].w != w || k->zc[j].h != h || k->zc[j].stride != stride)) zc_slot_free(k, j);
@@ -828,7 +855,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
         const char *why = NULL;
         /* the candidate geometry (best, ox, oy) stays local until SetCrtc acknowledges it: buffers of its size, the
          * first frame placed with it; only then does the sink take it (a refusal leaves the acknowledged geometry) */
-        if (k->ev_watch) { g_source_remove(k->ev_watch); k->ev_watch = 0; }
+        src_drop(&k->ev_watch);
         flip_abandon(k);
         for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
         k->mode_set = false;                       /* until SetCrtc acknowledges the new buffers */
@@ -848,7 +875,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
         k->mode_set = true;
         if (was_zc) zc_release(k);                 /* the copied buffer is on screen now */
         k->crtc_epoch++;
-        k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
+        k->ev_watch = SRC_ARM(k, g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k));
         LOG("mode %ux%u@%u on %s (%s), guest %ux%u at +%d+%d", k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh,
             k->conn_name, exact ? "exact" : "centered in preferred", w, h, k->ox, k->oy);
     } else {
@@ -866,6 +893,7 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
 bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset)
 {
+    SLOW_NOTE(k, "scanout");
     if (k->standby) {                              /* PANEL-HANDOVER-01: recorded only; the take presents the current one */
         k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
         return false;
@@ -889,6 +917,7 @@ bool kms_is_owner(kms_t *k) { return k && !k->standby; }
 
 int kms_take(kms_t *k)
 {
+    SLOW_NOTE(k, "take");
     if (!k->standby) return 0;
     int r = drmSetMaster(k->fd);
     if (r < 0) return -drm_err(r);
@@ -919,6 +948,7 @@ int kms_take(kms_t *k)
 const char *kms_release_failed(const kms_t *k) { return k ? k->release_failed : NULL; }
 int kms_release(kms_t *k)
 {
+    SLOW_NOTE(k, "release");
     k->release_failed = NULL;
     if (k->standby) return 0;
     /* L118 U5: every lease ends before the panel's own steps (kms-sink.h): a refusal keeps master and the output */
@@ -1044,6 +1074,7 @@ static void lease_reconcile(kms_t *k)
 
 int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
 {
+    SLOW_NOTE(k, "lease");
     if (k->standby) return -EPERM;
     if (!name || !*name) return -ENOENT;
     drmModeRes *res = drmModeGetResources(k->fd);
@@ -1108,6 +1139,7 @@ int kms_leases(const kms_t *k) { return k->nlease; }
 
 bool kms_blank(kms_t *k)
 {
+    SLOW_NOTE(k, "blank");
     if (k->standby) return false;
     if (k->mode_set) return true;
     scanout_set(k, NULL, 0, 0, 0, true, -1, 0);    /* the copied mode set of an empty scanout: the mode, black */
@@ -1436,6 +1468,7 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
                 bool define, bool visible, int32_t x, int32_t y)
 {
     if (!k) return;
+    SLOW_NOTE(k, "cursor");
     k->cursor.visible = visible; k->cursor.x = x; k->cursor.y = y;
     if (define) cursor_define(k, argb, w, h, hot_x, hot_y);
     cursor_sync(k);
@@ -1444,6 +1477,7 @@ void kms_cursor(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h, uint32_t
 
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h)
 {
+    SLOW_NOTE(k, "update");
     if (k->resume_copy && !k->mode_set && k->enabled && !k->zero_copy) {
         /* KMS-ZC-SCALE: zc_scaled_exit turned the CRTC off; this frame sets the copied mode (tried again per frame) */
         scanout_set(k, pix, k->sw, k->sh, stride, true, -1, 0);
@@ -1489,12 +1523,31 @@ bool kms_dump_front(kms_t *k, const char *path)
                               2, 1, 0, k->dump_done, k->dump_context);
 }
 
+/* L124 QDEVHOST-PANEL-BAR0-01 (kms-sink.h): the sink's loop sources off the loop while one other thread uses it */
+void kms_hold(kms_t *k)
+{
+    if (!k || k->held) return;
+    guint *src[] = { &k->ev_watch, &k->zc_retry, &k->zc_park, &k->zc_ready_idle };
+    for (size_t i = 0; i < sizeof(src) / sizeof(src[0]); i++)
+        if (*src[i]) { g_source_remove(*src[i]); *src[i] = SRC_HELD; }
+    k->held = true;
+}
+void kms_unhold(kms_t *k)
+{
+    if (!k || !k->held) return;
+    k->held = false;
+    if (k->ev_watch == SRC_HELD) k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
+    if (k->zc_retry == SRC_HELD) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
+    if (k->zc_park == SRC_HELD) k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
+    if (k->zc_ready_idle == SRC_HELD) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
+}
+
 void kms_close(kms_t *k)
 {
     if (!k) return;
-    if (k->ev_watch) g_source_remove(k->ev_watch);
-    if (k->zc_ready_idle) g_source_remove(k->zc_ready_idle);
-    if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
+    src_drop(&k->ev_watch);
+    src_drop(&k->zc_ready_idle);
+    src_drop(&k->zc_park);
     /* L118 U5: the leases first (off, revoke, off), best effort: the kernel revokes them with this file anyway, but a
      * lessee's frame would stay on its CRTC until that lessee closes */
     while (!k->standby && k->nlease) {
