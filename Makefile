@@ -162,6 +162,11 @@ panel-handover-test: $(VFU_DEP) dbus/dbus-display1.h
 .PHONY: display-verb-test
 display-verb-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-display-verb-test.sh
+# L118 U6b-1: each guest display slot's frames on its own Display1 p2p socket (production qdev-host.c display core and
+# servers before a qdp v5 plugin double; a GDBus Display1 client in a forked process)
+.PHONY: display1-slot-test
+display1-slot-test: $(VFU_DEP) dbus/dbus-display1.h
+	VFU_PREFIX=$(VFU_PREFIX) tools/run-display1-slot-test.sh
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
 .PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
@@ -304,6 +309,13 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
+
+# L118 U6b-1 (DISP-SLOT-EXPORT-01): production uniq-vgpu.c as the per-port display client of QMetal and the producer of
+# each slot's scanout, before QMetal and host doubles.  QMETAL_INCLUDE: a QMetal include with the per-port callbacks.
+.PHONY: uniq-vgpu-slot-export-test
+uniq-vgpu-slot-export-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-slot-export-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_SOURCE=$(QMETAL_INCLUDE)/.. VFU_PREFIX=$(VFU_PREFIX) plugins/uniq-vgpu/run_slot_export_test.sh
 
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.

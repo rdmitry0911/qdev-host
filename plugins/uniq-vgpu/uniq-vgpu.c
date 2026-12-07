@@ -173,6 +173,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_display_attach",                               (void **)&vt->display_attach },
         { "qmu_display_detach",                               (void **)&vt->display_detach },
         { "qmu_display_get_attached",                         (void **)&vt->display_get_attached },
+        { "qmu_vk_prepare_owned_display_frame_port",          (void **)&vt->vk_prepare_owned_display_frame_port },
         { "qmu_session_reset_for_device_reset",               (void **)&vt->session_reset_for_device_reset },
         { "qmu_display_frame_attach_destination",             (void **)&vt->display_frame_attach_destination },
         { "qmu_display_frame_attach_destination_fd",          (void **)&vt->display_frame_attach_destination_fd },
@@ -3486,6 +3487,9 @@ static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)
 /* defined with the UI size requests below */
 static int pvg_install_configured_mode_list(PvgState *s);
 static int pvg_slots_apply(PvgState *s, const char *who);
+/* defined with the guest display slots below (L118 U6b-1) */
+static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb);
+static void pvg_slots_output_init(PvgState *s);
 
 static int pvg_create_session(PvgState *s)
 {
@@ -3605,6 +3609,8 @@ static int pvg_create_session(PvgState *s)
     if (r) {
         return r;
     }
+    /* L118 U6b-1: with display-ports > 1 the per-port display callbacks (slot frames), port 0's unchanged */
+    pvg_display_callbacks(s, &callbacks);
     s->qmu_dev = qmu_create_extended(&config, &callbacks);
     if (!s->qmu_dev) {
         pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: Failed to create qmetal device\n");
@@ -3771,6 +3777,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     if (r) {
         goto fail;
     }
+    pvg_slots_output_init(s);   /* L118 U6b-1: each slot's buffers start empty (allocated at its first mode) */
     r = pvg_start_thread(&s->loop_thread, pvg_loop_thread, s, "agfx-main");
     if (r) {
         goto fail;
@@ -4621,6 +4628,49 @@ static int pvg_display_detach(void *priv, uint32_t port)
     }
     pvg_log(s, "[uniq-vgpu-ml][display] slot %u detached\n", port);
     return 0;
+}
+
+/* =================================================== the slots' frames (L118 U6b-1, DISP-SLOT-EXPORT-01)
+ * RED stubs: no per-port callback, no slot frame. */
+static void pvg_slots_output_init(PvgState *s)
+{
+    (void)s;
+}
+
+static void pvg_mode_change_port(void *ctx, uint32_t port, uint32_t width, uint32_t height,
+                                 uint32_t iosurface_pixel_format, uint64_t protection_requirements)
+{
+    (void)ctx; (void)port; (void)width; (void)height; (void)iosurface_pixel_format; (void)protection_requirements;
+}
+
+static void pvg_new_frame_signal_port(void *ctx, uint32_t port)
+{
+    (void)ctx; (void)port;
+}
+
+static void pvg_render_frame_complete_port(void *ctx, uint32_t port, const qmu_render_frame_completion *completion)
+{
+    (void)ctx; (void)port; (void)completion;
+}
+
+static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb)
+{
+    (void)s; (void)cb;
+}
+
+static bool pvg_get_scanout_port(void *priv, uint32_t port, qdp_scanout *out)
+{
+    (void)priv; (void)port;
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+    return false;
+}
+
+__attribute__((visibility("default"))) int uniq_vgpu_test_slot_event(unsigned port, unsigned what, uint32_t width,
+                                                                    uint32_t height)
+{
+    (void)port; (void)what; (void)width; (void)height;
+    return -ENOSYS;
 }
 
 /* =================================================== in-process renderer reload
@@ -5611,6 +5661,7 @@ static const qdp_device_ops ops = {
     .backend_report = pvg_backend_report,
     .display_attach = pvg_display_attach,                /* qdp v5 (L118 U6a) */
     .display_detach = pvg_display_detach,
+    .get_scanout_port = pvg_get_scanout_port,            /* qdp v5 (L118 U6b-1) */
 };
 
 __attribute__((visibility("default")))
