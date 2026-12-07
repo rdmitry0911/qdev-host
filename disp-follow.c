@@ -28,6 +28,7 @@ struct disp {
     bool detach_said;                 /* log latch: one line per owed streak */
     bool query_said;                  /* U4 R3 log latch: one line per failed-lease-query streak */
     bool hotplug_pending;             /* U4 R4: a hotplug event a pass did not act on (kept for the next pass) */
+    double next_probe;                /* U4 R5: probe-empty is probed again from this time on (paced) */
     unsigned exit_budget_ms;          /* U4 R3: disp_free's budget (cfg, else DISP_EXIT_MS) */
     double deadline;                  /* U4 R3: monotonic ms; requests end by then (0: none) */
     bool have_view, was_active, was_connected;
@@ -358,15 +359,21 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
             return d->status;
         }
     }
-    if (!d->probe_due && !hp) return d->status;
+    /* U4 R5 (QMAC 20261207T175527Z finding 2): probe-empty with a held lease is probed again at a bounded pace
+     * (DISP_REPROBE_MS) whether or not a hotplug event arrives: without an event socket (qdev-disp's 250 ms status poll)
+     * a connector that stays connected while its modes appear has no event at all */
+    const bool reprobe = d->status == DISP_PROBE_EMPTY && now_ms >= d->next_probe;
+    if (!d->probe_due && !hp && !reprobe) return d->status;
     d->probe_due = false;
     probe_t *p = calloc(1, sizeof(*p));
     if (!p) return d->status;
     int pr = probe(d, p);
     if (pr < 0 || p->n == 0) {
-        if (!d->empty_said) DLOG(d, "probe-empty: %s", pr < 0 ? strerror(-pr) : "no mode; retried on the next hotplug event");
+        if (!d->empty_said) DLOG(d, "probe-empty: %s", pr < 0 ? strerror(-pr) : "no mode; probed again on a hotplug event "
+                                 "or every 1 s");
         d->empty_said = true;
         d->status = DISP_PROBE_EMPTY;
+        d->next_probe = now_ms + DISP_REPROBE_MS;
         free(p);
         return d->status;
     }

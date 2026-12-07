@@ -24,6 +24,11 @@
  *   - a detach is owed until it is acknowledged ("ok ..." or "err not-attached"): a refused or unanswered one is retried
  *     at every pass (the lease is closed at once all the same), and nothing is attached before it is acknowledged; an
  *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.
+ *   U4 R5 (QMAC 20261207T175527Z): probe-empty with a held lease is probed again every DISP_REPROBE_MS, event or not
+ *     (the no-uevent status poll has no event for a connector that stays connected while its modes appear).  The lease
+ *     state decides an owed detach's fd: an active uncertain attach keeps its lease while the detach is owed (the same
+ *     lease is attached again after the acknowledgement); a lost lease is closed at once, and no new lease is asked
+ *     while the detach is owed; deactivation and exit close the lease after the first detach attempt.
  *   U4 R4 (QMAC 20261207T173754Z): an unknown lease observation changes nothing that pass (no probe, attach, lease
  *     request or close); an owed detach is still retried first (precedence: it only removes a state); a hotplug event a
  *     pass does not act on is kept for the next one; an attach answered with neither "ok..." nor "err ..." is uncertain
