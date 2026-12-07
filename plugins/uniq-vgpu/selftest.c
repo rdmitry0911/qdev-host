@@ -626,6 +626,19 @@ int main(int argc, char **argv)
         fw_identity = true;
         personality = 0xeee1;
     }
+    /* --display-ports N GOLDEN (lane L118 U6a): the stock personality with display-ports=N (N >= 3); the guest sees
+     * N display ports (0x122C); slots 1..N-1 start without a display; qdp v5 display_attach / display_detach connect
+     * and disconnect them; after an in-process reload to a minted copy of GOLDEN (the libmlapi the plugin loads) each
+     * slot is what it was before.  Oracle: qdp.h v5 (the operations and their results), qmetal_unified.h (MMIO 0x122C
+     * is the configured display_port_count; every port of a new Session starts attached, so an empty slot after the
+     * reload shows that the plugin re-applied its detach). */
+    unsigned display_ports = 0;
+    const char *display_ports_golden = NULL;
+    if (argc > 4 && !strcmp(argv[2], "--display-ports")) {
+        display_ports = strtoul(argv[3], NULL, 0);
+        display_ports_golden = argv[4];
+        personality = 0xeeee;
+    }
     /* --reload N GOLDEN : after the boot sequence, run N in-process real-renderer
      * reload cycles against banner-distinct copies of GOLDEN (the base libmlapi). */
     int reload_n = 0; const char *reload_golden = NULL;
@@ -741,6 +754,16 @@ int main(int argc, char **argv)
         }
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
                  "log=host,device-id=0x%x,display-ppi=%u,spirv_cache_dir=%s", personality, display_ppi, cache);
+    } else if (display_ports) {
+        /* refused before any device state: not a whole number in 1..16 (QMetal's kQmuDisplayPortCapacity) */
+        static const char *bad[] = { "display-ports=0", "display-ports=17", "display-ports=abc", "display-ports=2x" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(args, sizeof(args), "log=host,%s,spirv_cache_dir=%s", bad[i], cache);
+            r = ops->setup(ctx, args, &env, &priv);
+            CHECK(r == -EINVAL && !priv, "setup with %s refused (%d)", bad[i], r);
+        }
+        snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,device-id=0x%x,"
+                 "display-ports=%u,exit-on-disconnect=off,spirv_cache_dir=%s", personality, display_ports, cache);
     } else if (a64v_golden) {
         /* the arm64 stock route: device id 0xeeee with 16 KiB guest pages (ARM64-PVG-CHANNEL-01) */
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,device-id=0xeeee,"
@@ -881,6 +904,62 @@ int main(int argc, char **argv)
         m[0] = rd(PVG_REG_IOSFC_DATA);
         CHECK(m[0] == ((1440u << 16) | 2560u), "mode list [2560x1440] (0x%08x)", m[0]);
         CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line with display-ppi=%u", display_ppi);
+    }
+    if (display_ports) {
+        const qdp_display_mode mode = { 1920, 1080, 60.0 };
+        qdp_display_attach a = { .size = sizeof(a), .nmodes = 1, .modes = &mode, .width_mm = 600, .height_mm = 340,
+                                 .has_serial = true, .serial = 7, .name = "SELFTEST" };
+        qdp_display_attach none = a;
+        none.nmodes = 0;
+        const uint32_t last = display_ports - 1;
+        int errors0 = get_int(&plugin_errors);
+
+        CHECK(display_ports >= 3, "display-ports=%u: this mode needs at least 3 (two slots)", display_ports);
+        CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports, "MMIO 0x122C = %u (want display-ports=%u)",
+              rd(PVG_REG_DISPLAY_PORT_COUNT), display_ports);
+        const bool v5 = ops->abi_version >= 5 && ops->display_attach && ops->display_detach;
+        CHECK(v5, "plugin exposes qdp v5 display_attach + display_detach (abi %u)", ops->abi_version);
+        if (v5) {
+            int d1 = ops->display_detach(priv, 1), dl = ops->display_detach(priv, last);
+            CHECK(d1 == -ENOTCONN && dl == -ENOTCONN, "slots 1 and %u start without a display: detach %d, %d (want "
+                  "-ENOTCONN)", last, d1, dl);
+            int a1 = ops->display_attach(priv, 1, &a), a1b = ops->display_attach(priv, 1, &a);
+            CHECK(a1 == 0 && a1b == 0, "attach slot 1: %d; again (replaced): %d", a1, a1b);
+            int an = ops->display_attach(priv, display_ports, &a), a0 = ops->display_attach(priv, 0, &a);
+            int dn = ops->display_detach(priv, display_ports), d0 = ops->display_detach(priv, 0);
+            CHECK(an == -ENOENT && a0 == -ENOENT && dn == -ENOENT && d0 == -ENOENT, "no slot %u or 0: attach %d, %d; "
+                  "detach %d, %d (want -ENOENT)", display_ports, an, a0, dn, d0);
+            int ae = ops->display_attach(priv, last, &none);
+            CHECK(ae == -EINVAL, "attach with no mode: %d (want -EINVAL)", ae);
+            CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot operations");
+
+            /* reload: the new Session starts with every port attached; the plugin re-applies its slots */
+            char root[256], sib[512], m[64];
+            const char *slash = strrchr(display_ports_golden, '/');
+            snprintf(root, sizeof(root), "/tmp/uniq-vgpu-slots-%d", getpid());
+            mkdir(root, 0700);
+            snprintf(sib, sizeof(sib), "%.*s", slash ? (int)(slash - display_ports_golden) : 1,
+                     slash ? display_ports_golden : ".");
+            char *next = mint_instance(display_ports_golden, sib, 93, root, m, sizeof(m));
+            CHECK(next != NULL, "successor minted from %s (%s)", display_ports_golden, next ? next : "failed");
+            r = ops->quiesce(priv);
+            int rn = next ? ops->reload(priv, next, 0) : -1;
+            ops->resume(priv);
+            CHECK(rn == 0, "reload to %s: %d", next ? next : "-", rn);
+            CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports, "after the reload MMIO 0x122C = %u",
+                  rd(PVG_REG_DISPLAY_PORT_COUNT));
+            int rl = ops->display_detach(priv, last), r1 = ops->display_detach(priv, 1);
+            int r1b = ops->display_detach(priv, 1);
+            CHECK(rl == -ENOTCONN, "after the reload slot %u is still without a display: detach %d (want -ENOTCONN)",
+                  last, rl);
+            CHECK(r1 == 0 && r1b == -ENOTCONN, "after the reload slot 1 still has its display: detach %d, then %d",
+                  r1, r1b);
+            CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line through the reload");
+        }
+        printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
+        fflush(stdout);
+        ops->teardown(priv);
+        return failures ? 1 : 0;
     }
     if (personality) {
         /* The client goes away: with exit-on-disconnect (default on) the

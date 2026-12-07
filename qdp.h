@@ -34,8 +34,30 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-#define QDP_ABI_VERSION 4
+#define QDP_ABI_VERSION 5
 #define QDP_ABI_VERSION_MIN 1
+
+/* ---------------------------------------------------------------- ABI v5
+ * Version 5 (lane L118 U6a) adds optional guest display slots: ports 1..N-1 of
+ * a device with N display ports, each connected and disconnected at runtime
+ * like a cable (the control socket's "display <k> attach|detach", sent by the
+ * per-connector display process of the VM).  Port 0 is the device's primary
+ * display and is not a slot. */
+#define QDP_DISPLAY_MODES_MAX 128        /* QMetal's QMU_DISPLAY_MODE_LIST_MAX */
+#define QDP_DISPLAY_NAME_MAX  14         /* with its NUL: QMetal's QMU_DISPLAY_NAME_MAX */
+typedef struct qdp_display_mode {
+    uint32_t width, height;              /* pixels */
+    double   refresh_hz;                 /* Hz */
+} qdp_display_mode;
+typedef struct qdp_display_attach {
+    uint32_t size;                       /* sizeof(qdp_display_attach) of the host */
+    uint32_t nmodes;                     /* 1..QDP_DISPLAY_MODES_MAX */
+    const qdp_display_mode *modes;       /* the guest list, the preferred mode first */
+    uint16_t width_mm, height_mm;        /* physical size; 0 = unknown */
+    bool     has_serial;
+    uint32_t serial;                     /* the EDID serial number (has_serial) */
+    char     name[QDP_DISPLAY_NAME_MAX]; /* the EDID product name, NUL-terminated; "" = none */
+} qdp_display_attach;
 
 /* v4 reload() flags */
 #define QDP_RELOAD_RESET 1u    /* trigger the in-place device-reset re-handshake */
@@ -306,6 +328,21 @@ typedef struct qdp_device_ops {
      * the build banner, reload count, handshake generation, and error / GPU-
      * restart counters.  Returns buf, or NULL if unsupported. */
     const char *(*backend_report)(void *priv, char *buf, size_t len);
+
+    /* ------------------------------------------------------------ v5
+     * Guest display slots (the host reads these only when abi_version >= 5;
+     * both optional, host main loop).  A slot is a port k, 1 <= k < the
+     * device's display port count. */
+
+    /* Connect a display on slot `port` with the list and descriptor in `a`;
+     * a slot already connected is disconnected first (replaced).  Returns 0,
+     * or -ENOENT no such slot, -EINVAL a bad list or descriptor, -ENODEV the
+     * device is stopped, -ENOTSUP the backend cannot attach, -EIO refused. */
+    int (*display_attach)(void *priv, uint32_t port, const qdp_display_attach *a);
+
+    /* Disconnect slot `port`.  Returns 0, or -ENOENT no such slot, -ENOTCONN
+     * nothing connected on it, -ENODEV, -ENOTSUP, -EIO as above. */
+    int (*display_detach)(void *priv, uint32_t port);
 } qdp_device_ops;
 
 /* The single exported symbol of a plugin shared object. */
