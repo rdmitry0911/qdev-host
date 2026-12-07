@@ -42,6 +42,9 @@ with open(os.environ["FAKE_PVE_LOG"], "a") as f:
 if a[0] == "config":
     for k in sorted(cfg):
         print(f"{k}: {cfg[k]}")
+    for k in filter(None, os.environ.get("FAKE_QM_UNREADABLE", "").split(",")):
+        # qemu-server's warning for a setting this node cannot parse (R3: check_editable)
+        print(f"vm {a[1]} - unable to parse value of '{k}' - unknown setting '{k}'", file=sys.stderr)
 elif a[0] == "set":
     i = 2
     while i < len(a):
@@ -62,6 +65,12 @@ a = sys.argv[1:]
 with open(os.environ["FAKE_PVE_LOG"], "a") as f:
     f.write(json.dumps(["systemctl"] + a) + "\n")
 active = json.load(open(os.environ["FAKE_ACTIVE"]))
+# R3: FAKE_FAIL {"VERB:ARG": rc} makes that call fail (nothing changed), e.g. "stop:UNIT", "list-units:PATTERN"
+fail = json.load(open(os.environ["FAKE_FAIL"])) if os.environ.get("FAKE_FAIL") else {}
+key = f"{a[0]}:{next((x for x in a[1:] if not x.startswith('--')), '')}"
+if key in fail:
+    print(f"Failed to {a[0]}: injected failure", file=sys.stderr)
+    sys.exit(fail[key])
 if a[0] == "is-active":
     print("active" if active.get(a[1]) else "inactive")
     sys.exit(0 if active.get(a[1]) else 3)
@@ -97,17 +106,21 @@ def load(name, path):
 class Node:
     """A PVE node double: VM 102 with qdev-host's hookscript, card2 with eDP-1 and HDMI-A-1, card0 with Unknown-1."""
 
-    def __init__(self, t, devices=None, external_gpu0r=True, displays=None, extra_conf=None):
+    def __init__(self, t, devices=None, external_gpu0r=True, displays=None, extra_conf=None, vm_cfg=None,
+                 unreadable=""):
         self.d = Path(tempfile.mkdtemp(prefix="pvedisp-"))
         t.addCleanup(shutil.rmtree, self.d, True)
         b = self.d / "bin"; b.mkdir()
         for n, body in (("qm", QM), ("systemctl", SYSTEMCTL)):
             (b / n).write_text(body); (b / n).chmod(0o755)
         self.state, self.log, self.active = self.d / "vm.json", self.d / "calls.log", self.d / "active.json"
-        self.state.write_text(json.dumps({"machine": "virt", "hookscript": "local:snippets/qdev-host-hook.pl"}))
+        self.fail = self.d / "fail.json"
+        self.state.write_text(json.dumps(vm_cfg if vm_cfg is not None else
+                                         {"machine": "virt", "hookscript": "local:snippets/qdev-host-hook.pl"}))
         self.active.write_text("{}")
+        self.fail.write_text("{}")
         env = {"PATH": f"{b}:{os.environ['PATH']}", "FAKE_PVE_STATE": str(self.state), "FAKE_PVE_LOG": str(self.log),
-               "FAKE_ACTIVE": str(self.active)}
+               "FAKE_ACTIVE": str(self.active), "FAKE_FAIL": str(self.fail), "FAKE_QM_UNREADABLE": unreadable}
         self.old_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         t.addCleanup(self.restore_env)
@@ -172,10 +185,22 @@ class Node:
         return json.loads((self.Q.CONF_DIR / f"{VMID}.json").read_text())
 
     def env_args(self, name):
-        for line in (self.Q.UNIT_DIR / f"{name}.env").read_text().splitlines():
+        """QDEV_ARGS of a device's (or an externally started source's) env file, UNIT_DIR/NAME.env."""
+        return self.args_of(self.Q.UNIT_DIR / f"{name}.env")
+
+    def disp_env(self, k):
+        """R3: display sink k's env file, in its own namespace UNIT_DIR/disp/VMID-disp<k>.env."""
+        return self.Q.UNIT_DIR / "disp" / f"{VMID}-disp{k}.env"
+
+    def disp_args(self, k):
+        return self.args_of(self.disp_env(k))
+
+    @staticmethod
+    def args_of(path):
+        for line in path.read_text().splitlines():
             if line.startswith("QDEV_ARGS="):
                 return shlex.split(line[len("QDEV_ARGS="):])
-        raise AssertionError(f"{name}.env has no QDEV_ARGS")
+        raise AssertionError(f"{path} has no QDEV_ARGS")
 
 
 def gpu0r_dev(kms="/dev/dri/card2:eDP-1", args="device-id=0xeeee,xres=2880"):
@@ -244,17 +269,18 @@ class DisplayUnits(unittest.TestCase):
         Q = n.Q
         Q.write_disp_env(VMID, n.conf(), 1)
         run = Q.RUN_DIR / f"{VMID}-gpu0r"
-        self.assertEqual(n.env_args(f"{VMID}-disp1"),
+        self.assertEqual(n.disp_args(1),
                          ["--vmid", str(VMID), "--connector", "HDMI-A-1", "--card", "card2", "--slot", "1",
                           "--control", str(run / "control.sock"), "--display-socket", str(run / "display1.sock")])
-        self.assertEqual(oct((Q.UNIT_DIR / f"{VMID}-disp1.env").stat().st_mode & 0o777), oct(0o640))
+        self.assertEqual(oct(n.disp_env(1).stat().st_mode & 0o777), oct(0o640))
+        self.assertFalse((Q.UNIT_DIR / f"{VMID}-disp1.env").exists(), "R3: not in the devices' namespace")
 
     def test_dp12_qdevctl_source_card_and_kms_copy(self):
         n = Node(self, devices=[gpu0r_dev()], external_gpu0r=False, displays=["eDP-1", "HDMI-A-1"],
                  extra_conf={"display_kms_copy": True})
         Q = n.Q
         Q.write_disp_env(VMID, n.conf(), 2)
-        argv = n.env_args(f"{VMID}-disp2")
+        argv = n.disp_args(2)
         self.assertEqual(opt(argv, "--card"), "card2")
         self.assertEqual(opt(argv, "--connector"), "HDMI-A-1")
         self.assertEqual(opt(argv, "--slot"), "2")
@@ -266,6 +292,7 @@ class DisplayUnits(unittest.TestCase):
         with self.assertRaises(n.Q.QdevError) as e:
             n.Q.write_disp_env(VMID, n.conf(), 1)
         self.assertIn("card2", str(e.exception))
+        self.assertFalse(n.disp_env(1).exists())
         self.assertFalse((n.Q.UNIT_DIR / f"{VMID}-disp1.env").exists())
 
     def test_dp14_source_without_kms(self):
@@ -365,7 +392,7 @@ class Hook(unittest.TestCase):
         calls = n.calls()
         self.assertIn(["systemctl", "start", unit], calls)
         self.assertLess(calls.index(["systemctl", "reset-failed", unit]), calls.index(["systemctl", "start", unit]))
-        self.assertEqual(opt(n.env_args(f"{VMID}-disp1"), "--connector"), "HDMI-A-1")
+        self.assertEqual(opt(n.disp_args(1), "--connector"), "HDMI-A-1")
         self.assertIn("disp1", out)
 
     def test_dp31_post_start_error_is_reported_not_fatal(self):
@@ -376,6 +403,33 @@ class Hook(unittest.TestCase):
         self.assertNotIn(["systemctl", "start", f"qdev-host-disp@{VMID}-disp1.service"], n.calls())
         self.assertIn(["systemctl", "start", f"qdev-host-disp@{VMID}-disp2.service"], n.calls(),
                       "the other connector still starts")
+
+    def test_dp31b_slot_file_error_is_that_slots(self):
+        """R3 (QMAC 20261207T212332Z item 5): an OSError writing slot 1's env file (here: a directory in its place)
+        is slot 1's error line and rc 1; slot 2 still gets its env file and starts."""
+        n = Node(self, displays=["HDMI-A-1", "DP-2"])
+        (n.Q.DRM_SYSFS / "card2-DP-2").mkdir()
+        n.disp_env(1).mkdir(parents=True)
+        rc, out, err = n.qdevctl("hook", VMID, "post-start")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("disp1", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn(["systemctl", "start", f"qdev-host-disp@{VMID}-disp1.service"], n.calls())
+        self.assertIn(["systemctl", "start", f"qdev-host-disp@{VMID}-disp2.service"], n.calls(),
+                      "slot 2 still starts")
+        self.assertEqual(opt(n.disp_args(2), "--connector"), "DP-2")
+
+    def test_dp31c_source_env_parse_error_is_reported(self):
+        """R3: a ValueError parsing the external source's env (an unbalanced quote) is reported for each slot, rc 1,
+        no traceback."""
+        n = Node(self, displays=["HDMI-A-1", "DP-2"])
+        (n.Q.UNIT_DIR / f"{VMID}-gpu0r.env").write_text('QDEV_ARGS=--kms "/dev/dri/card2:eDP-1\n')
+        rc, out, err = n.qdevctl("hook", VMID, "post-start")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("disp1", err)
+        self.assertIn("disp2", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse([c for c in n.calls() if c[:2] == ["systemctl", "start"]])
 
     def test_dp32_post_stop_stops_display_units_first(self):
         n = Node(self, displays=["HDMI-A-1"])
@@ -399,12 +453,200 @@ class Hook(unittest.TestCase):
         self.assertIn(["systemctl", "stop", f"qdev-host-disp@{VMID}-disp1.service"], n.calls())
         self.assertFalse([c for c in n.calls() if c[:2] == ["systemctl", "start"]], "nothing starts before QEMU")
 
+    def test_dp35_post_stop_failed_sink_stop_is_reported(self):
+        """R3 (QMAC 20261207T212332Z item 4): a display unit whose stop fails is reported (rc 1), not claimed
+        stopped; the other display unit is still stopped, and every display stop is attempted before the source."""
+        n = Node(self, displays=["HDMI-A-1"])
+        d1, d3 = f"qdev-host-disp@{VMID}-disp1.service", f"qdev-host-disp@{VMID}-disp3.service"
+        src = f"qdev-host-device@{VMID}-gpu0r.service"
+        n.active.write_text(json.dumps({d1: True, d3: True, src: True}))
+        n.fail.write_text(json.dumps({f"stop:{d1}": 1}))
+        rc, out, err = n.qdevctl("hook", VMID, "post-stop")
+        self.assertEqual(rc, 1, "a failed display stop is a failure")
+        self.assertIn(f"could not stop display unit {d1}", err)
+        stops = [c[2] for c in n.calls() if c[:2] == ["systemctl", "stop"]]
+        self.assertIn(d3, stops)
+        self.assertLess(max(stops.index(d1), stops.index(d3)), stops.index(src), "display stops before the source")
+        self.assertNotIn(["systemctl", "reset-failed", d1], n.calls(), "no cleanup claimed for the unstopped unit")
+        self.assertTrue(json.loads(n.active.read_text())[d1], "the double's unit is still active")
+
+    def test_dp36_post_stop_failed_discovery_is_reported(self):
+        """R3: a failed `systemctl list-units` of the display units is reported (rc 1); the configured active unit is
+        still stopped, before the source."""
+        n = Node(self, displays=["HDMI-A-1"])
+        d1, src = f"qdev-host-disp@{VMID}-disp1.service", f"qdev-host-device@{VMID}-gpu0r.service"
+        n.active.write_text(json.dumps({d1: True, src: True}))
+        n.fail.write_text(json.dumps({f"list-units:qdev-host-disp@{VMID}-*": 1}))
+        rc, out, err = n.qdevctl("hook", VMID, "post-stop")
+        self.assertEqual(rc, 1)
+        self.assertIn("could not list", err)
+        stops = [c[2] for c in n.calls() if c[:2] == ["systemctl", "stop"]]
+        self.assertLess(stops.index(d1), stops.index(src))
+
+    def test_dp37_pre_start_failures_reported_not_claimed(self):
+        """R3: at pre-start a failed stale-unit stop and a failed discovery are reported, never as "stopped"; the VM
+        still starts (rc 0: pre-start fails only when QEMU could not start, qdev-host-hook.pl)."""
+        n = Node(self, displays=["HDMI-A-1", "DP-2"])
+        d1, d2 = f"qdev-host-disp@{VMID}-disp1.service", f"qdev-host-disp@{VMID}-disp2.service"
+        n.active.write_text(json.dumps({d1: True, d2: True}))
+        n.fail.write_text(json.dumps({f"stop:{d1}": 1, f"list-units:qdev-host-disp@{VMID}-*": 1}))
+        rc, out, err = n.qdevctl("hook", VMID, "pre-start")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"could not stop display unit {d1}", err)
+        self.assertIn("could not list", err)
+        self.assertNotIn(f"stopped the still-active display process {d1}", err)
+        self.assertIn(f"stopped the still-active display process {d2}", err, "the other stale unit is stopped")
+
     def test_dp34_no_displays_no_display_calls(self):
         n = Node(self)
         for phase in ("pre-start", "post-start", "post-stop"):
             rc, out, err = n.qdevctl("hook", VMID, phase)
             self.assertEqual(rc, 0, err)
         self.assertFalse([c for c in n.calls() if any("qdev-host-disp@" in x and "*" not in x for x in c)])
+
+
+class R3Editable(unittest.TestCase):
+    """R3 (QMAC 20261207T212332Z item 1): `qdevctl displays` runs check_editable before any change to the VM."""
+
+    def test_dp25_unreadable_setting_nothing_changed(self):
+        """A VM that still needs qdev-host's hookscript and has a setting this node's qemu-server cannot read: refused
+        with check_editable's reason; no `qm set`, no hook copied, VM config and qdev-host setting unchanged."""
+        n = Node(self, vm_cfg={"machine": "virt"}, unreadable="dbus-display")
+        vm_before, conf_before = n.state.read_text(), n.conf()
+        rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read (dbus-display)", err)
+        self.assertFalse([c for c in n.calls() if c[:2] == ["qm", "set"]], "no qm set")
+        self.assertFalse((n.d / "snippets" / "qdev-host-hook.pl").exists(), "no hook copied")
+        self.assertEqual(n.state.read_text(), vm_before, "VM config unchanged")
+        self.assertEqual(n.conf(), conf_before, "displays setting unchanged")
+
+    def test_dp26_editable_vm_gets_hook_and_setting(self):
+        """Positive control: the same VM without the unreadable setting gets the hook and the setting."""
+        n = Node(self, vm_cfg={"machine": "virt"})
+        rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1")
+        self.assertEqual(rc, 0, err)
+        calls = n.calls()
+        self.assertIn(["qm", "config", str(VMID)], calls, "check_editable ran")
+        qm_set = ["qm", "set", str(VMID), "--hookscript", "local:snippets/qdev-host-hook.pl"]
+        self.assertIn(qm_set, calls)
+        self.assertLess(calls.index(["qm", "config", str(VMID)]), calls.index(qm_set), "the check comes first")
+        self.assertTrue((n.d / "snippets" / "qdev-host-hook.pl").exists())
+        self.assertEqual(n.conf()["displays"], ["HDMI-A-1"])
+
+
+class R3EnvNamespace(unittest.TestCase):
+    """R3 (QMAC 20261207T212332Z item 2): a display sink's env file never shares a name with a device's."""
+
+    def kb_disp1(self):
+        return {"id": "disp1", "plugin": "uniq-vgpu", "args": "backend=keyboard", "bus": "qdev-tb0", "display": False,
+                "kms": None, "persistent": False, "extra": []}
+
+    def check_both(self, n, dev):
+        argv = n.env_args(f"{VMID}-disp1")
+        self.assertEqual(opt(argv, "--plugin-args"), "backend=keyboard", "the device disp1's args unchanged")
+        self.assertEqual(opt(argv, "--vm-name"), f"VM{VMID}-disp1")
+        self.assertEqual(opt(n.disp_args(1), "--connector"), "HDMI-A-1", "display 1's args unchanged")
+
+    def test_dp17a_device_disp1_then_display(self):
+        dev = self.kb_disp1()
+        n = Node(self, devices=[gpu0r_dev(), dev], external_gpu0r=False, displays=["HDMI-A-1"])
+        n.Q.write_unit_env(VMID, dev)
+        n.Q.write_disp_env(VMID, n.conf(), 1)
+        self.check_both(n, dev)
+
+    def test_dp17b_display_then_device_disp1(self):
+        dev = self.kb_disp1()
+        n = Node(self, devices=[gpu0r_dev(), dev], external_gpu0r=False, displays=["HDMI-A-1"])
+        n.Q.write_disp_env(VMID, n.conf(), 1)
+        n.Q.write_unit_env(VMID, dev)
+        self.check_both(n, dev)
+
+    def ext_disp1(self):
+        n = Node(self, external_gpu0r=False, displays=["HDMI-A-1"], extra_conf={"display_source": "disp1"})
+        n.Q.UNIT_DIR.mkdir(parents=True, exist_ok=True)
+        env = GPU0R_ENV.format(dri=n.dri).replace("gpu0r", "disp1")
+        return n, env
+
+    def test_dp17c_external_source_disp1_then_display(self):
+        n, env = self.ext_disp1()
+        (n.Q.UNIT_DIR / f"{VMID}-disp1.env").write_text(env)
+        n.Q.write_disp_env(VMID, n.conf(), 1)
+        self.assertEqual((n.Q.UNIT_DIR / f"{VMID}-disp1.env").read_text(), env, "the source's env file unchanged")
+        self.assertEqual(opt(n.disp_args(1), "--card"), "card2", "its card read from that file")
+
+    def test_dp17d_display_then_external_source_disp1(self):
+        n, env = self.ext_disp1()
+        (n.Q.UNIT_DIR / f"{VMID}-disp1.env").write_text(env)
+        n.Q.write_disp_env(VMID, n.conf(), 1)
+        disp = n.disp_env(1).read_text()
+        (n.Q.UNIT_DIR / f"{VMID}-disp1.env").write_text(env)     # the external tool writes its file again
+        self.assertEqual(n.disp_env(1).read_text(), disp, "display 1's env file unchanged")
+        self.assertEqual(opt(n.disp_args(1), "--slot"), "1")
+
+
+class R3SourceOptions(unittest.TestCase):
+    """R3 (QMAC 20261207T212332Z item 3): the display source's generated options are its effective ones."""
+
+    CONFLICTING = (["--plugin-args=display-ports=1"], ["--plugin-args", "display-ports=1"], ["-adisplay-ports=1"],
+                   ["--plugin-a=display-ports=1"], ["--kms=/dev/dri/card0:Unknown-1"], ["--kms", "/dev/dri/card0:X"],
+                   ["-K/dev/dri/card0:X"], ["-vK", "/dev/dri/card0:X"], ["--control=/tmp/c.sock"],
+                   ["--cont", "/tmp/c.sock"], ["--display-slot-p2p=/tmp/d"], ["--km=/dev/dri/card0:X"])
+    FINE = (["--fps=30"], ["--kms-copy"], ["-v"], ["--verbose"], ["--vm-name", "--kms"], ["--qemu-qmp", "/run/x"],
+            ["--idle-fps", "5"])
+
+    def test_dp05_conflicting_extra_refused_at_start(self):
+        for extra in self.CONFLICTING:
+            dev = gpu0r_dev(); dev["extra"] = extra
+            n = Node(self, devices=[dev], external_gpu0r=False, displays=["HDMI-A-1"])
+            with self.assertRaises(n.Q.QdevError, msg=f"{extra} accepted") as e:
+                n.Q.build_args(VMID, n.conf()["devices"][0])
+            self.assertIn(extra[0], str(e.exception))
+            self.assertIn("display source", str(e.exception))
+
+    def test_dp06_conflicting_extra_refused_by_displays(self):
+        for extra in (["--plugin-args=display-ports=1"], ["--kms", "/dev/dri/card0:X"], ["--control=/tmp/c.sock"]):
+            dev = gpu0r_dev(); dev["extra"] = extra
+            n = Node(self, devices=[dev], external_gpu0r=False, vm_cfg={"machine": "virt"})
+            before = n.conf()
+            rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1")
+            self.assertEqual(rc, 1, f"{extra} accepted")
+            self.assertIn(extra[0], err)
+            self.assertEqual(n.conf(), before, "nothing saved")
+            self.assertFalse([c for c in n.calls() if c[:2] == ["qm", "set"]], "no qm set")
+
+    def test_dp07_nonconflicting_extras_kept(self):
+        for extra in self.FINE:
+            dev = gpu0r_dev(); dev["extra"] = extra
+            n = Node(self, devices=[dev], external_gpu0r=False, displays=["HDMI-A-1"])
+            argv = n.Q.build_args(VMID, n.conf()["devices"][0])
+            self.assertEqual(argv[-len(extra):], extra, f"{extra} appended")
+            self.assertIn("display-ports=2", opt(argv, "--plugin-args").split(","))
+            i = argv.index("--kms")                     # the generated one (an extra "--kms" may be a value)
+            self.assertEqual(argv[i + 1], "/dev/dri/card2:eDP-1")
+
+    def test_dp08_extras_of_another_device_untouched(self):
+        kb = {"id": "kb0", "plugin": "uniq-vgpu", "args": "backend=keyboard", "bus": "qdev-tb0", "display": False,
+              "kms": None, "persistent": False, "extra": ["--kms=/dev/dri/card0:X"]}
+        n = Node(self, devices=[gpu0r_dev(), kb], external_gpu0r=False, displays=["HDMI-A-1"])
+        self.assertEqual(n.Q.build_args(VMID, n.conf()["devices"][1])[-1], "--kms=/dev/dri/card0:X")
+
+    def test_dp18_external_source_kms_forms(self):
+        """The external source's card is the --kms value qdev-host takes: --kms V, --kms=V, -K V, -KV, last wins."""
+        bp = "{dri}/by-path/platform-ae01000.display-controller-card:eDP-1"
+        cases = (f"--kms={bp}", f"-K {bp}", f"-K{bp}", f"--kms /dev/dri/card0:Unknown-1 --kms {bp}",
+                 f"--kms=/dev/dri/card0:Unknown-1 -K{bp}", f"--vm-name --kms --kms={bp}")
+        for kms in cases:
+            n = Node(self, displays=["HDMI-A-1"])
+            (n.Q.UNIT_DIR / f"{VMID}-gpu0r.env").write_text(
+                f"QDEV_ARGS=--plugin /x.so --control /run/qdev-host/102-gpu0r/control.sock {kms.format(dri=n.dri)}\n")
+            n.Q.write_disp_env(VMID, n.conf(), 1)
+            self.assertEqual(opt(n.disp_args(1), "--card"), "card2", kms)
+        n = Node(self, displays=["HDMI-A-1"])
+        (n.Q.UNIT_DIR / f"{VMID}-gpu0r.env").write_text(
+            f"QDEV_ARGS=--kms {bp.format(dri=n.dri)} --kms=/dev/dri/card0:Unknown-1\n")
+        with self.assertRaises(n.Q.QdevError, msg="the last --kms (card0) wins: HDMI-A-1 is not on it"):
+            n.Q.write_disp_env(VMID, n.conf(), 1)
 
 
 class Packaging(unittest.TestCase):
@@ -414,7 +656,12 @@ class Packaging(unittest.TestCase):
         cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.optionxform = str
         cp.read(os.path.join(PVE, "qdev-host-disp@.service"))
-        self.assertEqual(cp["Service"]["EnvironmentFile"], "/etc/qdev-host/units/%i.env")
+        self.assertEqual(cp["Service"]["EnvironmentFile"], "/etc/qdev-host/units/disp/%i.env",
+                         "R3: the display sinks' own env namespace (write_disp_env writes UNIT_DIR/disp/)")
+        dev = configparser.ConfigParser(interpolation=None, strict=False)
+        dev.optionxform = str
+        dev.read(os.path.join(PVE, "qdev-host-device@.service"))
+        self.assertEqual(dev["Service"]["EnvironmentFile"], "/etc/qdev-host/units/%i.env", "the devices' unchanged")
         self.assertEqual(cp["Service"]["ExecStart"], "/usr/bin/qdev-disp $QDEV_ARGS")
 
     def test_dp41_packaged(self):
