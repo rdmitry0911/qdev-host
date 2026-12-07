@@ -20,6 +20,7 @@
 #include <glib-unix.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -29,7 +30,9 @@
 #define LOG(...) do { fprintf(stderr, "kms: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 typedef struct { int x0, y0, x1, y1; bool any; } rect_t;
-typedef struct { uint32_t handle, pitch, fb; uint64_t size; uint8_t *map; rect_t dirty; uint64_t epoch; } dumb_t;
+/* has_sync / sync_fd (L118 U6b-2, a lessee sink): the dma-buf export of the buffer its CPU writes are bracketed on */
+typedef struct { uint32_t handle, pitch, fb; uint64_t size; uint8_t *map; rect_t dirty; uint64_t epoch;
+                 bool has_sync; int sync_fd; } dumb_t;
 /* who presents the cursor: undecided until the first acknowledged SetCursor2 (plane) or the no-plane ENXIO (software) */
 enum { CUR_PROBE, CUR_PLANE, CUR_SW };
 
@@ -39,6 +42,9 @@ struct kms {
     /* PANEL-HANDOVER-01: standby = this file does not hold DRM master (opened standby, or released): the entry points only
      * record the scanout and the cursor.  took = a take has captured saved (the CRTC as found then, kms_close restores it). */
     bool standby, took;
+    bool lessee;                   /* L118 U6b-2: opened on a DRM lessee's fd (kms_open_lessee): the fd is borrowed, no
+                                    * master of its own, no CRTC to restore; its CPU writes are bracketed (cpu_begin) */
+    bool sync_said;                /* L118 U6b-2: a refused export or bracket was reported once */
     const char *release_failed;    /* R3: the step the last kms_release was refused at ("cursor-clear", "crtc-off",
                                     * "drop-master"), NULL after one that held */
     char card[32], conn_name[32];
@@ -491,6 +497,48 @@ static void rect_add(rect_t *r, int x, int y, int w, int h)
     if (y + h > r->y1) r->y1 = y + h;
 }
 
+/* L118 U6b-2, KMS-ZC-CACHE-01 R2 (lane L123, qdev-host 67e0b33: the writer brackets its CPU writes of a scanout buffer;
+ * the dma-buf rule, uapi DMA_BUF_IOCTL_SYNC and driver-api "CPU Access to DMA Buffer Objects").  A zero-copy slot is
+ * written and bracketed by its producer (the uniq-vgpu plugin) before it is published: the sink never syncs it.  A lessee
+ * sink brackets its own CPU writes into its dumb buffers - the copy path's frames (the first frame, damage, redraw and
+ * black fills, the software cursor) and the cursor plane's images: START | WRITE before the first byte, END | WRITE
+ * after the last, on a dma-buf export of that buffer (PRIME_HANDLE_TO_FD, made once per buffer), both before the commit
+ * (SETCRTC, PAGE_FLIP, SetCursor2) that makes the display read it.  A refused export or bracket is reported once and the
+ * write goes ahead as before.  An owner sink (the panel) is unchanged: outside this lane's scope. */
+static void sync_refused(kms_t *k, const char *step, int err)
+{
+    if (k->sync_said) return;
+    k->sync_said = true;
+    LOG("%s: no CPU-write bracket on a frame or cursor buffer (%s: %s); a display that is not IO-coherent may show stale "
+        "rows (reported once)", k->conn_name, step, strerror(err));
+}
+static bool dumb_sync(dumb_t *b, uint64_t flags)
+{
+    struct dma_buf_sync s = { .flags = flags };
+    int r, tries = 0;
+    while ((r = ioctl(b->sync_fd, DMA_BUF_IOCTL_SYNC, &s)) < 0 && (errno == EINTR || errno == EAGAIN) && ++tries < 8) {}
+    return r == 0;
+}
+/* before the first CPU byte into b: true when a bracket is open (cpu_end closes it) */
+static bool cpu_begin(kms_t *k, dumb_t *b)
+{
+    if (!k->lessee || !b->handle) return false;
+    if (!b->has_sync) {
+        int fd = -1;
+        errno = 0;
+        int r = drmPrimeHandleToFD(k->fd, b->handle, DRM_CLOEXEC | DRM_RDWR, &fd);
+        if (r < 0 || fd < 0) { sync_refused(k, "PRIME export", r < -1 ? -r : errno ? errno : EIO); return false; }
+        b->sync_fd = fd; b->has_sync = true;
+    }
+    if (!dumb_sync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)) { sync_refused(k, "SYNC_START", errno); return false; }
+    return true;
+}
+/* after the last CPU byte into b, before the commit that scans it */
+static void cpu_end(kms_t *k, dumb_t *b, bool begun)
+{
+    if (begun && !dumb_sync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)) sync_refused(k, "SYNC_END", errno);
+}
+
 /* a frame buffer of the mode's size; on failure *why names the step (the caller rolls the whole mode set back) */
 static bool dumb_create(kms_t *k, dumb_t *b, uint32_t w, uint32_t h, const char **why)
 {
@@ -500,13 +548,16 @@ static bool dumb_create(kms_t *k, dumb_t *b, uint32_t w, uint32_t h, const char 
     if (drmModeMapDumbBuffer(k->fd, b->handle, &off) < 0) { *why = "map dumb"; return false; }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, k->fd, off);
     if (b->map == MAP_FAILED) { b->map = NULL; *why = "mmap dumb"; return false; }
+    const bool begun = cpu_begin(k, b);
     memset(b->map, 0, b->size);
+    cpu_end(k, b, begun);
     b->dirty.any = false;
     return true;
 }
 
 static void dumb_destroy(kms_t *k, dumb_t *b)
 {
+    if (b->has_sync) close(b->sync_fd);
     if (b->map) munmap(b->map, b->size);
     if (b->fb) drmModeRmFB(k->fd, b->fb);
     if (b->handle) drmModeDestroyDumbBuffer(k->fd, b->handle);
@@ -621,11 +672,55 @@ fail:
     return NULL;
 }
 
-/* L118 U6b-2 (kms-sink.h): RED stub */
+/* L118 U6b-2 DISP-SLOT-SCANOUT-01 (kms-sink.h): a sink on a DRM lessee's fd.  Only the leased objects exist for it
+ * (drm_mode_getresources lists what drm_lease_held admits); its CRTC's index, the possible_crtcs bit of its planes, is
+ * the index in that list (drm_lease_filter_crtcs).  Nothing master-related is done here or later: a lessee is current
+ * master while its lessor is (drm_is_current_master), and SET_MASTER / DROP_MASTER are refused to it (drm_auth.c). */
 kms_t *kms_open_lessee(int lfd, uint32_t connector_id, uint32_t crtc_id, bool verbose)
 {
-    errno = ENOSYS;
-    return NULL;
+    if (lfd < 0) { errno = EBADF; return NULL; }
+    errno = 0;
+    drmModeRes *res = drmModeGetResources(lfd);
+    if (!res) {
+        int e = errno ? errno : ENODEV;
+        LOG("lessee fd %d: no mode resources: %s", lfd, strerror(e));
+        errno = e;
+        return NULL;
+    }
+    uint32_t conn_id = 0, crtc = 0, index = 0;
+    for (int i = 0; i < res->count_connectors; i++)
+        if (connector_id ? res->connectors[i] == connector_id : res->count_connectors == 1) conn_id = res->connectors[i];
+    for (int c = 0; c < res->count_crtcs; c++)
+        if (crtc_id ? res->crtcs[c] == crtc_id : res->count_crtcs == 1) { crtc = res->crtcs[c]; index = (uint32_t)c; }
+    int ncon = res->count_connectors, ncrtc = res->count_crtcs;
+    drmModeFreeResources(res);
+    if (!conn_id || !crtc) {
+        LOG("lessee fd %d: connector %u / CRTC %u not in the lease (it lists %d connector(s), %d CRTC(s))", lfd,
+            connector_id, crtc_id, ncon, ncrtc);
+        errno = ENOENT;
+        return NULL;
+    }
+    drmModeConnector *conn = drmModeGetConnector(lfd, conn_id);
+    if (!conn) {
+        int e = errno ? errno : ENOENT;
+        LOG("lessee fd %d: connector %u: %s", lfd, conn_id, strerror(e));
+        errno = e;
+        return NULL;
+    }
+    kms_t *k = g_new0(kms_t, 1);
+    k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;   /* zc_scan/pend/want 0: none */
+    k->fd = lfd; k->lessee = true;                 /* not standby: it scans out while its lessor holds master */
+    snprintf(k->card, sizeof(k->card), "lessee");
+    snprintf(k->conn_name, sizeof(k->conn_name), "%s-%u", drmModeGetConnectorTypeName(conn->connector_type) ?: "Unknown",
+             conn->connector_type_id);
+    k->conn_id = conn_id; k->crtc_id = crtc; k->crtc_index = index;
+    find_edid(k, conn);
+    if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
+    for (int i = 0; i < conn->count_modes; i++) if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { k->mode = conn->modes[i]; break; }
+    LOG("lessee fd %d %s: crtc %u, %d modes, preferred %ux%u@%u, EDID %u bytes", lfd, k->conn_name, k->crtc_id,
+        conn->count_modes, k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh, k->edid_len);
+    drmModeFreeConnector(conn);
+    return k;
 }
 
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
@@ -671,6 +766,7 @@ static void do_flip(kms_t *k)
     int back = 1 - k->front;
     dumb_t *b = &k->buf[back];
     double t0 = now_s();
+    const bool begun = cpu_begin(k, b);           /* L118 U6b-2: the writer's bracket (a lessee sink) */
     if (b->epoch != k->scan_epoch) {              /* geometry or on/off changed since b was drawn: redraw it whole */
         memset(b->map, 0, b->size);
         rect_add(&b->dirty, 0, 0, (int)k->sw, (int)k->sh);
@@ -679,6 +775,7 @@ static void do_flip(kms_t *k)
     if (k->cursor.owner == CUR_SW && k->cursor.dw) rect_add(&b->dirty, k->cursor.dx, k->cursor.dy, (int)k->cursor.dw, (int)k->cursor.dh);
     uint64_t bytes = copy_dirty(k, b);
     sw_cursor_blend(k, b);
+    cpu_end(k, b, begun);                         /* before the flip that scans it */
     double tc = now_s() - t0;
     k->st.copy_sum += tc; if (tc > k->st.copy_max) k->st.copy_max = tc; k->st.bytes += bytes;
     int r = drmModePageFlip(k->fd, k->crtc_id, b->fb, DRM_MODE_PAGE_FLIP_EVENT, k);
@@ -774,7 +871,12 @@ static void scanout_off(kms_t *k)
         LOG("scanout off, screen blanked");
     } else if (k->mode_set) {
         /* both buffers black and no further flip: a completion still pending lands on black */
-        for (int i = 0; i < 2; i++) { memset(k->buf[i].map, 0, k->buf[i].size); k->buf[i].dirty.any = false; }
+        for (int i = 0; i < 2; i++) {
+            const bool begun = cpu_begin(k, &k->buf[i]);   /* L118 U6b-2: the writer's bracket (a lessee sink) */
+            memset(k->buf[i].map, 0, k->buf[i].size);
+            cpu_end(k, &k->buf[i], begun);
+            k->buf[i].dirty.any = false;
+        }
         k->damage_while_pending = false;
         k->scan_epoch++;
         LOG("scanout off, screen blanked");
@@ -871,7 +973,9 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
         if (!why) {
             k->scan_epoch++;
             rect_add(&k->buf[0].dirty, 0, 0, w, h);
+            const bool begun = cpu_begin(k, &k->buf[0]);   /* L118 U6b-2: the writer's bracket, before the SETCRTC */
             copy_dirty_at(k, &k->buf[0], ox, oy, best.hdisplay, best.vdisplay);
+            cpu_end(k, &k->buf[0], begun);
             k->buf[0].epoch = k->scan_epoch;
             r = drmModeSetCrtc(k->fd, k->crtc_id, k->buf[0].fb, 0, 0, &k->conn_id, 1, &best);
             if (r < 0) why = "setcrtc";
@@ -925,6 +1029,7 @@ bool kms_is_owner(kms_t *k) { return k && !k->standby; }
 int kms_take(kms_t *k)
 {
     SLOW_NOTE(k, "take");
+    if (k->lessee) return 0;                       /* L118 U6b-2: no master of its own to take */
     if (!k->standby) return 0;
     int r = drmSetMaster(k->fd);
     if (r < 0) return -drm_err(r);
@@ -957,6 +1062,7 @@ int kms_release(kms_t *k)
 {
     SLOW_NOTE(k, "release");
     k->release_failed = NULL;
+    if (k->lessee) return -EPERM;                  /* L118 U6b-2: no master of its own to release; nothing done */
     if (k->standby) return 0;
     /* L118 U5: every lease ends before the panel's own steps (kms-sink.h): a refusal keeps master and the output */
     while (k->nlease) {
@@ -1082,7 +1188,7 @@ static void lease_reconcile(kms_t *k)
 int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
 {
     SLOW_NOTE(k, "lease");
-    if (k->standby) return -EPERM;
+    if (k->standby || k->lessee) return -EPERM;    /* L118 U6b-2: a lessee leases nothing on */
     if (!name || !*name) return -ENOENT;
     drmModeRes *res = drmModeGetResources(k->fd);
     if (!res) return -(errno ? errno : ENODEV);
@@ -1309,7 +1415,9 @@ static bool cursor_render(kms_t *k, const uint32_t *argb, uint32_t w, uint32_t h
             k->cursor.fit_w = w; k->cursor.fit_h = h; memcpy(k->cursor.fit_key, key, sizeof(key));
         }
     }
+    const bool begun = cpu_begin(k, b);           /* L118 U6b-2: the writer's bracket (a lessee sink), before SetCursor2 */
     cursor_fill(k, b, argb, w, h, rkey, &gw, &gh);
+    cpu_end(k, b, begun);
     k->cursor.cur = next; k->cursor.w = gw; k->cursor.h = gh;
     k->cursor.hot_x = (uint32_t)scale_round(hot_x, rkey[0], rkey[1]); k->cursor.hot_y = (uint32_t)scale_round(hot_y, rkey[2], rkey[3]);
     if (scaled && hot_x < w && hot_y < h) {
@@ -1574,6 +1682,16 @@ void kms_close(kms_t *k)
     bool keep_bound = k->cursor.on && (cr < 0 || k->standby);
     int rr = 0;
     if (k->standby) rr = 0;
+    else if (k->lessee) {
+        /* L118 U6b-2: a lessee has no console CRTC of its own to restore: its CRTC off when anything of ours may be on
+         * it (any acknowledged configuration), before the frame buffers and imports go (RmFB of a scanned fb would be an
+         * unacknowledged implicit disable).  A refusal (EACCES: the lessor is no longer master; ENOENT: the lease was
+         * revoked) is logged and the close goes on: the lease holder's off and the lessor's lease end still owe it. */
+        if (k->mode_set || k->zero_copy || k->crtc_epoch) rr = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+        if (rr < 0) LOG("close: the lessee's CRTC %u off refused: %s; the lease holder's off and the lessor's lease end "
+                        "owe it", k->crtc_id, strerror(drm_err(rr)));
+        rr = 0;
+    }
     else if (k->saved && k->saved->mode_valid)
         rr = drmModeSetCrtc(k->fd, k->saved->crtc_id, k->saved->buffer_id, k->saved->x, k->saved->y, &k->conn_id, 1, &k->saved->mode);
     else if (k->mode_set)
@@ -1589,6 +1707,7 @@ void kms_close(kms_t *k)
     for (int i = 0; i < 2; i++) {
         dumb_t *b = &k->cursor.bo[i];
         if (keep_bound && i == k->cursor.bound) {   /* our mapping goes regardless; the GEM handle stays */
+            if (b->has_sync) close(b->sync_fd);      /* L118 U6b-2: its bracket export */
             if (b->map) munmap(b->map, b->size);
             memset(b, 0, sizeof(*b));
         } else {
@@ -1599,8 +1718,8 @@ void kms_close(kms_t *k)
     free(k->cursor.orig);
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
-    if (!k->standby) drmDropMaster(k->fd);
-    close(k->fd);
+    if (!k->standby && !k->lessee) drmDropMaster(k->fd);
+    if (!k->lessee) close(k->fd);                  /* L118 U6b-2: a lessee's fd is its holder's (closed after its off) */
     g_free(k->edid);
     g_free(k);
 }

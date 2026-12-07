@@ -1,16 +1,24 @@
 /* qdev-disp: the per-connector display process of a VM (<vmid>-disp<k>, L118 U4): runs disp-follow.c (see
- * disp-follow.h) from a poll loop on the kernel's uevent socket (NETLINK_KOBJECT_UEVENT) and the next-pass timer.
+ * disp-follow.h) from a GLib main loop on the kernel's uevent socket (NETLINK_KOBJECT_UEVENT) and the next-pass timer.
  *
  *   qdev-disp --vmid ID --connector NAME --card cardN --slot K [--control SOCKET] [--owner-file PATH] [--sysfs-root DIR]
+ *             [--display-socket PATH] [--kms-copy]
  *
  * --control defaults to this VM's gpu0r control socket /run/qdev-host/<vmid>-gpu0r/control.sock; --owner-file to
  * panel_owner_file() (QDEV_PANEL_OWNER_FILE or /run/qdev-host/display-owner).  SIGTERM / SIGINT: "display <k> detach"
  * if attached, the lease closed, exit 0.  Without a uevent socket the status poll (DISP_POLL_MS) alone sees hotplug.
+ *
+ * L118 U6b-2 DISP-SLOT-SCANOUT-01: while disp-follow holds the lease and the slot is attached, the guest display slot's
+ * frames are scanned out on the leased CRTC: a lessee sink on the lessee's fd (kms-sink.h kms_open_lessee: the CRTC of
+ * the grant, never SET/DROP_MASTER) fed by the slot's Display1 receiver (disp-frames.h) on --display-socket, by default
+ * display<K>.sock in the control socket's directory (the gpu0r's per-slot export, U6b-1).  --kms-copy: the copy path
+ * only (no udmabuf zero-copy of the received slots).  Both stop when the slot is no longer attached, and at every lease
+ * close before the fd goes (cfg.lease_closing): the receiver first, then the sink, whose close puts the CRTC off when
+ * it lit it; then disp-follow puts the leased CRTC off itself and closes the fd (disp-follow.h "the lease close").
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <getopt.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,80 +26,171 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/netlink.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <glib.h>
+#include <glib-unix.h>
 #include "disp-follow.h"
+#include "disp-frames.h"
+#include "kms-sink.h"
 #include "panel-owner.h"
+
+typedef struct {
+    disp_cfg_t cfg;
+    disp_t *d;
+    char tag[96];
+    const char *display_socket;
+    bool kms_copy;
+    kms_t *k;                             /* the lessee sink of lease fd k_fd (NULL none) */
+    dframes_t *f;                         /* its slot receiver */
+    int k_fd;
+    bool open_said;
+    GMainLoop *loop;
+    guint step_src;                       /* the next-pass timer */
+    disp_status_t last;
+    int nl;
+} app_t;
 
 static void usage(void)
 {
     fprintf(stderr, "usage: qdev-disp --vmid ID --connector NAME --card cardN --slot K [--control SOCKET] "
-                    "[--owner-file PATH] [--sysfs-root DIR]\n");
+                    "[--owner-file PATH] [--sysfs-root DIR] [--display-socket PATH] [--kms-copy]\n");
     exit(2);
+}
+
+/* the receiver first (no frame reaches the sink after it), then the sink (its close puts the CRTC off when it lit it) */
+static void frames_stop(app_t *a, const char *why)
+{
+    if (!a->k && !a->f) return;
+    if (a->f) { dframes_free(a->f); a->f = NULL; }
+    if (a->k) { kms_close(a->k); a->k = NULL; }
+    a->k_fd = -1;
+    fprintf(stderr, "qdev-disp %s: frames stopped (%s)\n", a->tag, why);
+}
+/* disp-follow.h cfg.lease_closing: called at every lease close, before the CRTC off and the close of lfd */
+static void on_lease_closing(void *ctx, int lfd, uint32_t crtc)
+{
+    frames_stop(ctx, "the lease closes");
+}
+/* after every pass: the frames run exactly while the slot is attached on a held lease */
+static void frames_sync(app_t *a)
+{
+    const int lfd = disp_lease_fd(a->d);
+    if (disp_status(a->d) != DISP_ATTACHED || lfd < 0) { frames_stop(a, "not attached"); return; }
+    if (a->k && a->k_fd == lfd) return;
+    frames_stop(a, "another lease");
+    a->k = kms_open_lessee(lfd, 0, disp_lease_crtc(a->d), false);
+    if (!a->k) {
+        if (!a->open_said) fprintf(stderr, "qdev-disp %s: no lessee sink on the lease (%s): tried again at every pass\n",
+                                   a->tag, strerror(errno));
+        a->open_said = true;
+        return;
+    }
+    a->open_said = false;
+    kms_set_allow_zero_copy(a->k, !a->kms_copy);
+    a->k_fd = lfd;
+    a->f = dframes_new(a->display_socket, a->k, a->tag);
+}
+
+/* One wakeup of the loop.  Whether it runs a pass is disp_wakeup's rule (disp-follow.h, U4 R8/R9): a relevant hotplug
+ * event at once, anything else only once the next pass is due; the pass reads the schedule clock itself (U4 R6).  After
+ * a pass the frames follow its outcome.  The next-pass timer is then armed at disp_next_ms(), whether or not a pass ran
+ * (a timer that fired before the due time runs none and keeps the schedule). */
+static gboolean step_cb(gpointer data);
+static void wake(app_t *a, bool hotplug)
+{
+    if (disp_wakeup(a->d, hotplug)) {
+        const disp_status_t st = disp_status(a->d);
+        if (st != a->last) fprintf(stderr, "qdev-disp %s: status %s\n", a->tag, disp_status_name(st));
+        a->last = st;
+        frames_sync(a);
+    }
+    if (a->step_src) g_source_remove(a->step_src);
+    a->step_src = g_timeout_add((guint)disp_next_ms(a->d), step_cb, a);
+}
+static gboolean step_cb(gpointer data)
+{
+    app_t *a = data;
+    a->step_src = 0;                      /* this source ends on return; wake arms the next one */
+    wake(a, false);
+    return G_SOURCE_REMOVE;
+}
+/* a relevant hotplug event (disp_uevent_is_hotplug) wakes the loop with hotplug; any other uevent is no wakeup of the
+ * follower at all: the timer keeps the schedule */
+static gboolean uevent_cb(gint fd, GIOCondition cond, gpointer data)
+{
+    app_t *a = data;
+    char buf[8192];
+    ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n > 0 && disp_uevent_is_hotplug(a->d, buf, (size_t)n)) wake(a, true);
+    return G_SOURCE_CONTINUE;
+}
+static gboolean signal_cb(gpointer data)
+{
+    app_t *a = data;
+    g_main_loop_quit(a->loop);
+    return G_SOURCE_CONTINUE;             /* a second signal while exiting is absorbed */
 }
 
 int main(int argc, char **argv)
 {
     static const struct option o[] = {
         { "vmid", 1, 0, 'v' }, { "connector", 1, 0, 'c' }, { "card", 1, 0, 'k' }, { "slot", 1, 0, 's' },
-        { "control", 1, 0, 'C' }, { "owner-file", 1, 0, 'o' }, { "sysfs-root", 1, 0, 'r' }, { 0, 0, 0, 0 } };
-    disp_cfg_t cfg = { .sysfs_root = "/sys" };
-    char control[256] = "";
+        { "control", 1, 0, 'C' }, { "owner-file", 1, 0, 'o' }, { "sysfs-root", 1, 0, 'r' },
+        { "display-socket", 1, 0, 'D' }, { "kms-copy", 0, 0, 'K' }, { 0, 0, 0, 0 } };
+    static app_t app = { .cfg = { .sysfs_root = "/sys" }, .k_fd = -1, .last = DISP_IDLE, .nl = -1 };
+    app_t *a = &app;
+    char control[256] = "", dsock[300] = "";
     long slot = -1;
     for (int ch; (ch = getopt_long(argc, argv, "", o, NULL)) != -1;) {
         switch (ch) {
-        case 'v': cfg.vmid = optarg; break;
-        case 'c': cfg.connector = optarg; break;
-        case 'k': cfg.card = optarg; break;
+        case 'v': a->cfg.vmid = optarg; break;
+        case 'c': a->cfg.connector = optarg; break;
+        case 'k': a->cfg.card = optarg; break;
         case 's': slot = strtol(optarg, NULL, 10); break;
-        case 'C': cfg.control = optarg; break;
-        case 'o': cfg.owner_file = optarg; break;
-        case 'r': cfg.sysfs_root = optarg; break;
+        case 'C': a->cfg.control = optarg; break;
+        case 'o': a->cfg.owner_file = optarg; break;
+        case 'r': a->cfg.sysfs_root = optarg; break;
+        case 'D': a->display_socket = optarg; break;
+        case 'K': a->kms_copy = true; break;
         default: usage();
         }
     }
-    if (!cfg.vmid || !panel_id_valid(cfg.vmid) || !cfg.connector || !cfg.card || slot < 1 || slot > 15) usage();
-    cfg.slot = (unsigned)slot;
-    if (!cfg.control) {
-        snprintf(control, sizeof(control), "/run/qdev-host/%s-gpu0r/control.sock", cfg.vmid);
-        cfg.control = control;
+    if (!a->cfg.vmid || !panel_id_valid(a->cfg.vmid) || !a->cfg.connector || !a->cfg.card || slot < 1 || slot > 15) usage();
+    a->cfg.slot = (unsigned)slot;
+    if (!a->cfg.control) {
+        snprintf(control, sizeof(control), "/run/qdev-host/%s-gpu0r/control.sock", a->cfg.vmid);
+        a->cfg.control = control;
     }
-    if (!cfg.owner_file) cfg.owner_file = panel_owner_file();
+    if (!a->cfg.owner_file) a->cfg.owner_file = panel_owner_file();
+    if (!a->display_socket) {             /* display<K>.sock beside the control socket (the gpu0r's run directory) */
+        const char *sl = strrchr(a->cfg.control, '/');
+        snprintf(dsock, sizeof(dsock), "%.*s/display%u.sock", sl ? (int)(sl - a->cfg.control) : 1,
+                 sl ? a->cfg.control : ".", a->cfg.slot);
+        a->display_socket = dsock;
+    }
+    snprintf(a->tag, sizeof(a->tag), "%s-disp%u %s", a->cfg.vmid, a->cfg.slot, a->cfg.connector);
+    a->cfg.lease_closing = on_lease_closing;
+    a->cfg.lease_ctx = a;
 
-    sigset_t ss;
-    sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
-    sigprocmask(SIG_BLOCK, &ss, NULL);
-    int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
-    int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    a->loop = g_main_loop_new(NULL, FALSE);
+    g_unix_signal_add(SIGTERM, signal_cb, a);
+    g_unix_signal_add(SIGINT, signal_cb, a);
+    a->nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = 1 };
-    if (nl >= 0 && bind(nl, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(nl); nl = -1; }
-    if (nl < 0) fprintf(stderr, "qdev-disp: no uevent socket (%s): hotplug seen by the %d ms status poll only\n",
-                        strerror(errno), DISP_POLL_MS);
+    if (a->nl >= 0 && bind(a->nl, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(a->nl); a->nl = -1; }
+    if (a->nl < 0) fprintf(stderr, "qdev-disp: no uevent socket (%s): hotplug seen by the %d ms status poll only\n",
+                           strerror(errno), DISP_POLL_MS);
+    else g_unix_fd_add(a->nl, G_IO_IN, uevent_cb, a);
+    fprintf(stderr, "qdev-disp %s: frames from %s%s\n", a->tag, a->display_socket, a->kms_copy ? " (copy path only)" : "");
 
-    disp_t *d = disp_new(&cfg);
-    if (!d) return 1;
-    disp_status_t last = DISP_IDLE;
-    bool hotplug = false;
-    for (;;) {
-        /* U4 R8: whether this wakeup runs a pass is disp_wakeup's rule (disp-follow.h); the pass reads the clock at each
-         * event itself (U4 R6) */
-        (void)disp_wakeup(d, hotplug);
-        hotplug = false;
-        disp_status_t st = disp_status(d);
-        if (st != last) fprintf(stderr, "qdev-disp %s-disp%u %s: status %s\n", cfg.vmid, cfg.slot, cfg.connector,
-                                disp_status_name(st));
-        last = st;
-        struct pollfd p[2] = { { .fd = sfd, .events = POLLIN }, { .fd = nl, .events = POLLIN } };
-        int r = poll(p, nl >= 0 ? 2 : 1, disp_next_ms(d));
-        if (r < 0 && errno != EINTR) break;
-        if (r > 0 && (p[0].revents & POLLIN)) break;
-        if (r > 0 && nl >= 0 && (p[1].revents & POLLIN)) {
-            char buf[8192];
-            ssize_t n = recv(nl, buf, sizeof(buf), MSG_DONTWAIT);
-            if (n > 0 && disp_uevent_is_hotplug(d, buf, (size_t)n)) hotplug = true;
-        }
-    }
-    disp_free(d);
-    if (nl >= 0) close(nl);
+    a->d = disp_new(&a->cfg);
+    if (!a->d) return 1;
+    wake(a, false);                       /* the first pass is due at once (a new follower's due time is 0) */
+    g_main_loop_run(a->loop);
+    if (a->step_src) { g_source_remove(a->step_src); a->step_src = 0; }
+    disp_free(a->d);                      /* detach, the hook (frames stop), the CRTC off, the lease closed */
+    frames_stop(a, "exit");
+    if (a->nl >= 0) close(a->nl);
+    g_main_loop_unref(a->loop);
     return 0;
 }
