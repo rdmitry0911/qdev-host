@@ -12,25 +12,300 @@
 #include "disp-follow.h"
 #include "panel-owner.h"
 
+#define DLOG(d, fmt, ...) fprintf(stderr, "qdev-disp %s-disp%u %s: " fmt "\n", (d)->vmid, (d)->slot, (d)->connector, \
+                                  ##__VA_ARGS__)
+
 struct disp {
-    disp_cfg_t cfg;
+    char vmid[PANEL_ID_MAX], connector[32], card[32], control[256], owner_file[256], status_path[512];
+    unsigned slot;
     disp_status_t status;
-    int lfd;
+    int lfd;                          /* the lessee's DRM fd (-1 none) */
+    bool attached;                    /* "display <k> attach" acknowledged */
+    bool have_view, was_active, was_connected;
+    double next_lease;                /* no lease request before this time */
+    double first_fail;                /* the first refusal of this attempt (-1 none) */
+    bool probe_due;                   /* probe at the next pass (a fresh lease) */
+    bool waiting_said, empty_said;    /* log latches: one line per streak */
 };
 
-/* L118 U4 RED phase: the entry points exist, the rule is not implemented */
 disp_t *disp_new(const disp_cfg_t *cfg)
 {
     disp_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
-    d->cfg = *cfg;
+    snprintf(d->vmid, sizeof(d->vmid), "%s", cfg->vmid ? cfg->vmid : "");
+    snprintf(d->connector, sizeof(d->connector), "%s", cfg->connector ? cfg->connector : "");
+    snprintf(d->card, sizeof(d->card), "%s", cfg->card ? cfg->card : "");
+    snprintf(d->control, sizeof(d->control), "%s", cfg->control ? cfg->control : "");
+    snprintf(d->owner_file, sizeof(d->owner_file), "%s", cfg->owner_file ? cfg->owner_file : panel_owner_file());
+    snprintf(d->status_path, sizeof(d->status_path), "%s/class/drm/%s-%s/status", cfg->sysfs_root ? cfg->sysfs_root : "/sys",
+             d->card, d->connector);
+    d->slot = cfg->slot;
     d->lfd = -1;
+    d->first_fail = -1;
     return d;
 }
-void disp_free(disp_t *d) { free(d); }
-disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug) { (void)now_ms; (void)hotplug; return d->status; }
-int disp_next_ms(const disp_t *d, double now_ms) { (void)d; (void)now_ms; return DISP_POLL_MS; }
-bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len) { (void)d; (void)msg; (void)len; return false; }
+
+/* "display <k> detach" if attached, then the lease closed (U4 lights nothing on the leased CRTC: no CRTC to put off) */
+static void go_idle(disp_t *d, const char *why)
+{
+    if (d->attached) {
+        char line[64], reply[PANEL_REPLY_MAX];
+        snprintf(line, sizeof(line), "display %u detach", d->slot);
+        int r = panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS);
+        DLOG(d, "%s: display %u detach: %s", why, d->slot, r ? strerror(-r) : reply);
+        d->attached = false;
+    }
+    if (d->lfd >= 0) {
+        close(d->lfd);
+        d->lfd = -1;
+        DLOG(d, "%s: lease closed", why);
+    }
+    d->status = DISP_IDLE;
+    d->first_fail = -1;
+    d->next_lease = 0;
+    d->probe_due = false;
+    d->waiting_said = d->empty_said = false;
+}
+
+void disp_free(disp_t *d)
+{
+    if (!d) return;
+    go_idle(d, "exit");
+    free(d);
+}
+
+static bool read_connected(const disp_t *d)
+{
+    char buf[32] = "";
+    FILE *f = fopen(d->status_path, "r");
+    if (!f) return false;
+    if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+    fclose(f);
+    return !strncmp(buf, "connected", 9);
+}
+
+/* ------------------------------------------------------------------ the probe (as lessee) and the guest list
+ * The refresh, the EDID fields and the guest list rule are transferred from the UD2-W7H kms-bind provider (qdev-host
+ * 61b532e): refresh = clock * 1000 / (htotal * vtotal), x2 interlace, x1/2 doublescan, /vscan; EDID serial at bytes
+ * 12..15 little-endian and the product name descriptor 0xFC; the guest list without interlace or doublescan, the
+ * preferred mode first, (w, h, floor(Hz * 65536 + 0.5)) duplicates dropped. */
+typedef struct { uint32_t w, h; double hz; } disp_mode_t;
+typedef struct {
+    uint32_t n;
+    disp_mode_t modes[DISP_MAX_MODES];
+    uint32_t mm_w, mm_h;
+    bool edid;
+    uint32_t serial;
+    char name[14];
+} probe_t;
+
+static double mode_hz(const drmModeModeInfo *m)
+{
+    if (!m->htotal || !m->vtotal) return m->vrefresh;
+    double num = m->clock * 1000.0, den = (double)m->htotal * m->vtotal;
+    if (m->flags & DRM_MODE_FLAG_INTERLACE) num *= 2;
+    if (m->flags & DRM_MODE_FLAG_DBLSCAN) den *= 2;
+    if (m->vscan > 1) den *= m->vscan;
+    return num / den;
+}
+
+static void edid_fields(probe_t *p, const uint8_t *e, uint32_t len)
+{
+    if (len < 128) return;
+    p->edid = true;
+    p->serial = (uint32_t)e[12] | (uint32_t)e[13] << 8 | (uint32_t)e[14] << 16 | (uint32_t)e[15] << 24;
+    for (int d = 0; d < 4; d++) {
+        const uint8_t *q = e + 54 + 18 * d;
+        if (q[0] || q[1] || q[3] != 0xFC) continue;
+        int n = 0;
+        for (int i = 5; i < 18 && q[i] != 0x0A && n < (int)sizeof(p->name) - 1; i++) p->name[n++] = (char)q[i];
+        while (n > 0 && p->name[n - 1] == ' ') n--;
+        p->name[n] = 0;
+        break;
+    }
+}
+
+static void guest_modes(probe_t *p, const drmModeConnector *c)
+{
+    int pref = -1;
+    for (int i = 0; i < c->count_modes && pref < 0; i++)
+        if ((c->modes[i].type & DRM_MODE_TYPE_PREFERRED) &&
+            !(c->modes[i].flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))) pref = i;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < c->count_modes && p->n < DISP_MAX_MODES; i++) {
+            const drmModeModeInfo *m = &c->modes[i];
+            if ((pass == 0) != (i == pref)) continue;
+            if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) continue;
+            double hz = mode_hz(m);
+            uint32_t q = (uint32_t)floor(hz * 65536.0 + 0.5);
+            bool dup = false;
+            for (uint32_t j = 0; j < p->n && !dup; j++)
+                dup = p->modes[j].w == m->hdisplay && p->modes[j].h == m->vdisplay &&
+                      (uint32_t)floor(p->modes[j].hz * 65536.0 + 0.5) == q;
+            if (!dup) p->modes[p->n++] = (disp_mode_t){ m->hdisplay, m->vdisplay, hz };
+        }
+}
+
+/* GETCONNECTOR with count_modes 0 from the lessee: a forced probe (drm_mode_getconnector; the lessee is current master
+ * while its lessor is).  0, or -errno (the connector is not in the lease) */
+static int probe(disp_t *d, probe_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    drmModeRes *res = drmModeGetResources(d->lfd);
+    if (!res) return -(errno ? errno : ENODEV);
+    int r = -ENOENT;
+    for (int i = 0; i < res->count_connectors && r == -ENOENT; i++) {
+        drmModeConnector *c = drmModeGetConnector(d->lfd, res->connectors[i]);
+        if (!c) continue;
+        char nm[32];
+        snprintf(nm, sizeof(nm), "%s-%u", drmModeGetConnectorTypeName(c->connector_type) ?: "Unknown", c->connector_type_id);
+        if (!strcmp(nm, d->connector)) {
+            r = 0;
+            guest_modes(p, c);
+            p->mm_w = c->mmWidth; p->mm_h = c->mmHeight;
+            for (int j = 0; j < c->count_props && !p->edid; j++) {
+                drmModePropertyRes *pr = drmModeGetProperty(d->lfd, c->props[j]);
+                if (!pr) continue;
+                if (!strcmp(pr->name, "EDID") && c->prop_values[j]) {
+                    drmModePropertyBlobRes *b = drmModeGetPropertyBlob(d->lfd, (uint32_t)c->prop_values[j]);
+                    if (b) { edid_fields(p, b->data, b->length); drmModeFreePropertyBlob(b); }
+                }
+                drmModeFreeProperty(pr);
+            }
+        }
+        drmModeFreeConnector(c);
+    }
+    drmModeFreeResources(res);
+    return r;
+}
+
+/* "display <k> attach <W>x<H>@<Hz>,... [mm=WxH] [serial=N] [name=<percent-encoded>]" */
+static char *attach_line(const disp_t *d, const probe_t *p)
+{
+    size_t cap = 64 + (size_t)p->n * 48 + 128;
+    char *s = malloc(cap);
+    if (!s) return NULL;
+    size_t o = (size_t)snprintf(s, cap, "display %u attach ", d->slot);
+    for (uint32_t i = 0; i < p->n; i++)
+        o += (size_t)snprintf(s + o, cap - o, "%s%ux%u@%.6f", i ? "," : "", p->modes[i].w, p->modes[i].h, p->modes[i].hz);
+    if (p->mm_w && p->mm_h) o += (size_t)snprintf(s + o, cap - o, " mm=%ux%u", p->mm_w, p->mm_h);
+    if (p->edid) o += (size_t)snprintf(s + o, cap - o, " serial=%u", p->serial);
+    if (p->name[0]) {
+        o += (size_t)snprintf(s + o, cap - o, " name=");
+        for (const char *c = p->name; *c; c++) {
+            unsigned char u = (unsigned char)*c;
+            bool keep = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '.' ||
+                        u == '-' || u == '_';
+            o += (size_t)snprintf(s + o, cap - o, keep ? "%c" : "%%%02X", u);
+        }
+    }
+    return s;
+}
+
+disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
+{
+    char owner[PANEL_ID_MAX] = "";
+    bool active = panel_owner_read(d->owner_file, owner, sizeof(owner)) == 0 && owner[0] && !strcmp(owner, d->vmid);
+    bool connected = read_connected(d);
+    if (!d->have_view || active != d->was_active || connected != d->was_connected)
+        DLOG(d, "%s, %s", active ? "active (display-owner names this VM)" : "inactive", connected ? "connected" : "not connected");
+    d->have_view = true; d->was_active = active; d->was_connected = connected;
+    if (!active || !connected) {
+        go_idle(d, active ? "disconnected" : "the panel is not with this VM");
+        return d->status;
+    }
+    if (d->status == DISP_NO_SLOT) return d->status;              /* until the owner or the connection changes */
+    if (d->status == DISP_ATTACH_REFUSED) {
+        if (!hotplug) return d->status;                           /* retried on the next hotplug event */
+        d->status = DISP_IDLE;
+    }
+    if (d->attached) return d->status;
+    if (d->lfd < 0) {
+        if (now_ms < d->next_lease) return d->status;
+        char line[64], reply[PANEL_REPLY_MAX];
+        int fd = -1;
+        snprintf(line, sizeof(line), "panel lease %s", d->connector);
+        int r = panel_request_fd(d->control, line, reply, sizeof(reply), &fd, DISP_REQUEST_MS);
+        if (r == 0 && !strncmp(reply, "ok lease ", 9) && fd >= 0) {
+            d->lfd = fd;
+            d->first_fail = -1;
+            d->next_lease = 0;
+            d->probe_due = true;
+            d->waiting_said = false;
+            DLOG(d, "%s", reply);
+        } else {
+            if (fd >= 0) close(fd);
+            if (d->first_fail < 0) d->first_fail = now_ms;
+            d->next_lease = now_ms + (now_ms - d->first_fail < DISP_RETRY_FAST_FOR_MS ? DISP_RETRY_FAST_MS : DISP_RETRY_SLOW_MS);
+            d->status = DISP_WAITING_LEASE;
+            if (!d->waiting_said) DLOG(d, "waiting-lease: %s: %s", line, r ? strerror(-r) : reply);
+            d->waiting_said = true;
+            return d->status;
+        }
+    }
+    if (!d->probe_due && !hotplug) return d->status;
+    d->probe_due = false;
+    probe_t *p = calloc(1, sizeof(*p));
+    if (!p) return d->status;
+    int pr = probe(d, p);
+    if (pr < 0 || p->n == 0) {
+        if (!d->empty_said) DLOG(d, "probe-empty: %s", pr < 0 ? strerror(-pr) : "no mode; retried on the next hotplug event");
+        d->empty_said = true;
+        d->status = DISP_PROBE_EMPTY;
+        free(p);
+        return d->status;
+    }
+    d->empty_said = false;
+    char *line = attach_line(d, p);
+    free(p);
+    char reply[PANEL_REPLY_MAX] = "";
+    int r = line ? panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS) : -ENOMEM;
+    DLOG(d, "%s: %s", line ? line : "display attach", r ? strerror(-r) : reply);
+    free(line);
+    if (r == 0 && !strncmp(reply, "ok", 2)) {
+        d->attached = true;
+        d->status = DISP_ATTACHED;
+    } else {
+        close(d->lfd);
+        d->lfd = -1;
+        d->status = r == 0 && !strcmp(reply, "err no-slot") ? DISP_NO_SLOT : DISP_ATTACH_REFUSED;
+        DLOG(d, "%s: lease closed", disp_status_name(d->status));
+    }
+    return d->status;
+}
+
+int disp_next_ms(const disp_t *d, double now_ms)
+{
+    if (d->status == DISP_WAITING_LEASE && d->lfd < 0) {
+        double w = ceil(d->next_lease - now_ms);
+        if (w < 0) w = 0;
+        if (w < DISP_POLL_MS) return (int)w;
+    }
+    return DISP_POLL_MS;
+}
+
+/* "ACTION@DEVPATH\0KEY=VALUE\0..." (kobject_uevent; drm_sysfs_hotplug_event: SUBSYSTEM=drm, HOTPLUG=1) */
+bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len)
+{
+    bool change = false, drm = false, hp = false;
+    const char *devpath = NULL;
+    for (size_t i = 0; i < len;) {
+        const char *s = msg + i;
+        size_t n = strnlen(s, len - i);
+        if (i == 0) {
+            const char *at = memchr(s, '@', n);
+            if (at) { change = (size_t)(at - s) == 6 && !strncmp(s, "change", 6); devpath = at + 1; }
+        } else if (!strncmp(s, "ACTION=", 7)) change = !strcmp(s + 7, "change");
+        else if (!strncmp(s, "SUBSYSTEM=", 10)) drm = !strcmp(s + 10, "drm");
+        else if (!strncmp(s, "HOTPLUG=", 8)) hp = !strcmp(s + 8, "1");
+        else if (!strncmp(s, "DEVPATH=", 8)) devpath = s + 8;
+        i += n + 1;
+    }
+    if (!change || !drm || !hp || !devpath) return false;
+    const char *base = strrchr(devpath, '/');
+    return !strcmp(base ? base + 1 : devpath, d->card);
+}
+
 disp_status_t disp_status(const disp_t *d) { return d->status; }
 const char *disp_status_name(disp_status_t s)
 {
