@@ -69,6 +69,7 @@
 #include <link.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 #include <limits.h>
 #include <sys/mman.h>
@@ -738,6 +739,98 @@ static int pvg_scanout_dmabuf(int memfd, size_t length)
     return fd < 0 ? -1 : fd;
 }
 
+/* KMS-ZC-CACHE-01 R2 (lane L123, apple-virgl analysis/20261207-L123-VM104-COMPRESSOR-PANIC.md section 10).  The plugin
+ * writes a frame into a scanout slot with the CPU (QMetal's copy into the slot, the owed copy, a mode's black fill)
+ * through its cacheable MAP_SHARED mapping of the memfd, and a zero-copy monitor (qdev-host kms-sink) scans the slot
+ * through its own udmabuf import of the same pages.  The dma-buf rule for CPU access (Linux uapi DMA_BUF_IOCTL_SYNC;
+ * Documentation/driver-api/dma-buf.rst "CPU Access to DMA Buffer Objects"): SYNC_START before the first CPU access,
+ * SYNC_END after the last, so the exporter makes the bytes coherent for every device that reads them.  The writer issues
+ * the bracket on a udmabuf of exactly that slot's pages (one per slot: udmabuf refuses buffers above 64 MiB), START |
+ * WRITE before its first byte and END | WRITE after its last, both before the slot is published (frame_ready), and the
+ * host fetches only published slots.  udmabuf's end_cpu_udmabuf syncs the sg of those pages for its own device; on the
+ * Snapdragon laptop's running 7.3.5-1-pve that device is neither coherent nor skip-sync, so the sync is a dc cvac
+ * clean of the pages to the point of coherency, which a display engine that is not IO-coherent then reads (receipt in
+ * the analysis note); on an IO-coherent system it does nothing.  Without /dev/udmabuf, or when a bracket is refused,
+ * this is reported once and the write and publication go ahead as before (the previous behaviour, no new failure). */
+static int pvg_scanout_slot_dmabuf(int memfd, size_t offset, size_t length)
+{
+    struct udmabuf_create create = { 0 };
+    int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    int fd;
+
+    if (dev < 0) {
+        return -1;
+    }
+    create.memfd = (uint32_t)memfd;
+    create.flags = UDMABUF_FLAGS_CLOEXEC;
+    create.offset = offset;
+    create.size = length;
+    fd = ioctl(dev, UDMABUF_CREATE, &create);
+    close(dev);
+    return fd < 0 ? -1 : fd;
+}
+
+/* the per-slot bracket dma-bufs of a (new) generation: memfd, slot bytes per slot */
+static void pvg_scanout_slot_syncs_open(PvgScanout *sc, int memfd, size_t slot)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->slot_sync_fd); i++) {
+        sc->slot_sync_fd[i] = i < sc->nslots ? pvg_scanout_slot_dmabuf(memfd, (size_t)i * slot, slot) : -1;
+    }
+}
+
+/* growth: the retiring generation is never written again (every write goes to the current generation) */
+static void pvg_scanout_slot_syncs_close(PvgScanout *sc)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->slot_sync_fd); i++) {
+        if (sc->slot_sync_fd[i] >= 0) {
+            close(sc->slot_sync_fd[i]);
+        }
+        sc->slot_sync_fd[i] = -1;
+    }
+}
+
+static int pvg_scanout_sync(int fd, uint64_t flags)
+{
+    struct dma_buf_sync sync = { .flags = flags };
+    int r, tries = 0;
+
+    while ((r = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) < 0 && (errno == EINTR || errno == EAGAIN) && ++tries < 8) {
+    }
+    return r;
+}
+
+/* device loop: the CPU access of slot idx begins (before its first byte).  true: the bracket is open and
+ * pvg_scanout_cpu_end must close it; false: no bracket (reported once), the write goes ahead unbracketed. */
+static bool pvg_scanout_cpu_begin(PvgState *s, int idx)
+{
+    PvgScanout *sc = &s->scan;
+    const int fd = idx >= 0 && (unsigned)idx < G_N_ELEMENTS(sc->slot_sync_fd) ? sc->slot_sync_fd[idx] : -1;
+    const int err = fd < 0 ? ENODEV : pvg_scanout_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0 ? errno : 0;
+
+    if (err && !sc->sync_refused) {
+        sc->sync_refused = true;
+        pvg_log(s, "[uniq-vgpu-ml][display] scanout slot %d: no DMA_BUF_IOCTL_SYNC bracket (%s); a display that is not "
+                "IO-coherent may show stale rows (reported once)\n", idx,
+                fd < 0 ? "no per-slot udmabuf" : strerror(err));
+    }
+    return err == 0;
+}
+
+/* device loop: the CPU access of slot idx ended (after its last byte, before the slot is published) */
+static void pvg_scanout_cpu_end(PvgState *s, int idx, bool begun)
+{
+    PvgScanout *sc = &s->scan;
+
+    if (!begun) {
+        return;
+    }
+    if (pvg_scanout_sync(sc->slot_sync_fd[idx], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0 && !sc->sync_refused) {
+        sc->sync_refused = true;
+        pvg_log(s, "[uniq-vgpu-ml][display] scanout slot %d: DMA_BUF_SYNC_END refused (%s); a display that is not "
+                "IO-coherent may show stale rows (reported once)\n", idx, strerror(errno));
+    }
+}
+
 static int pvg_scanout_init(PvgState *s, size_t max_frame)
 {
     PvgScanout *sc = &s->scan;
@@ -752,6 +845,9 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
         sc->res_gen[i] = 1;      /* a reservation is of the generation current when it was made (init: the first) */
     }
     sc->dmabuf_fd = -1;
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->slot_sync_fd); i++) {
+        sc->slot_sync_fd[i] = -1;
+    }
     sc->nslots = PVG_SCANOUT_SLOTS;
     sc->fd = memfd_create("uniq-vgpu-scanout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (sc->fd < 0 || ftruncate(sc->fd, (off_t)(slot * sc->nslots)) < 0) {
@@ -766,12 +862,14 @@ static int pvg_scanout_init(PvgState *s, size_t max_frame)
     }
     sc->slot_size = slot;
     sc->dmabuf_fd = pvg_disp_d1_dest_enabled() ? pvg_scanout_dmabuf(sc->fd, slot * sc->nslots) : -1;
+    pvg_scanout_slot_syncs_open(sc, sc->fd, slot);   /* KMS-ZC-CACHE-01 R2 */
     return 0;
 }
 
 static void pvg_scanout_queue_owed_locked(PvgState *s);
 
 G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->retired) >= PVG_SCANOUT_SLOTS + 2);
+G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->slot_sync_fd) >= PVG_SCANOUT_SLOTS);
 G_STATIC_ASSERT(G_N_ELEMENTS(((PvgScanout *)0)->res_gen) >= PVG_SCANOUT_SLOTS);
 
 /* sc->lock held: generation g is still referred to (held, prev_held, or a reservation made in it; pvg.h) */
@@ -893,8 +991,10 @@ static bool pvg_scanout_ensure(PvgState *s, size_t frame_size)
         close(sc->dmabuf_fd);   /* QMetal's imports keep their own references */
     }
     sc->dmabuf_fd = pvg_disp_d1_dest_enabled() ? pvg_scanout_dmabuf(fd, slot * sc->nslots) : -1;
+    pvg_scanout_slot_syncs_close(sc);           /* KMS-ZC-CACHE-01 R2: the new generation's slots get their own */
+    pvg_scanout_slot_syncs_open(sc, fd, slot);
     pthread_mutex_lock(&sc->lock);
-    sc->retired[r].used = true;            /* the old generation: kept while held, prev_held or a reservation uses it */
+    sc->retired[r].used = true;           /* the old generation: kept while held, prev_held or a reservation uses it */
     sc->retired[r].gen = sc->gen;
     sc->retired[r].fd = sc->fd;
     sc->retired[r].map = sc->map;
@@ -1172,11 +1272,13 @@ static void pvg_scanout_deliver_owed(PvgState *s)
     if (idx < 0) {
         return;
     }
+    const bool begun = pvg_scanout_cpu_begin(s, idx);   /* KMS-ZC-CACHE-01 R2: before the first byte */
     if (sc->owed_frame) {
         memcpy(pvg_scanout_buffer(s, idx), sc->owed, (size_t)sc->owed_h * sc->owed_stride);
     } else {
         memset(pvg_scanout_buffer(s, idx), 0, (size_t)s->fb_height * s->fb_stride);
     }
+    pvg_scanout_cpu_end(s, idx, begun);                 /* after the last byte, before the publication */
     pvg_scanout_publish(s, idx);          /* clears owed_frame / owed_mode */
 }
 
@@ -1724,10 +1826,14 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         }
         /* DISP-D1: the reserved buffer already holds the frame; the read below then copies nothing */
         idx = job->dest_slot1 ? job->dest_slot1 - 1 : pvg_scanout_back(s);
+        /* KMS-ZC-CACHE-01 R2: QMetal's read writes the slot with the CPU (copy_rows; with a DISP-D1 destination it
+         * normally copies nothing, and the bracket then covers no CPU byte) */
+        const bool begun = idx >= 0 && pvg_scanout_cpu_begin(s, idx);
         /* returns only after a real read, or a nil-receiver no-op; with every buffer taken, into the staging copy */
         (void)qmu_display_copy_selected_current_target(job->terminal_frame,
             s->display_target, idx >= 0 ? pvg_scanout_buffer(s, idx) : pvg_scanout_staging(s, frame_size),
             width, height, stride, &actual_read);
+        pvg_scanout_cpu_end(s, idx, begun);
         copy_pixels = actual_read.pixels != NULL;
         job->frame_expected = actual_read.frame_expected != 0;
     } else {
@@ -1748,10 +1854,12 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         idx = pvg_scanout_back(s);
         uint8_t *dst = idx >= 0 ? pvg_scanout_buffer(s, idx) :
                        pvg_scanout_staging(s, (size_t)height * s->fb_stride);
+        const bool begun = idx >= 0 && pvg_scanout_cpu_begin(s, idx);   /* KMS-ZC-CACHE-01 R2 (a slot, not staging) */
         /* rows of the payload's stride into the scanout's stride */
         for (uint32_t y = 0; y < height; y++) {
             memcpy(dst + (size_t)y * s->fb_stride, job->pixels + (size_t)y * stride, (size_t)width * 4);
         }
+        pvg_scanout_cpu_end(s, idx, begun);
         stride = s->fb_stride;
     }
     if (idx < 0 && copy_pixels) {

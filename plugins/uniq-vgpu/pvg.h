@@ -265,6 +265,12 @@ typedef struct PvgScanout {
     int front;                   /* last published buffer */
     uint32_t reserved;           /* DISP-D1: buffers a frame in flight reads back into (bit per slot) */
     int dmabuf_fd;               /* DISP-D1: udmabuf over the whole memfd (RADV import path), -1 if none */
+    /* KMS-ZC-CACHE-01 R2: one udmabuf per slot of the current generation (-1: none), the dma-buf the plugin's CPU writes
+     * of that slot are bracketed on (DMA_BUF_IOCTL_SYNC START|WRITE before the first byte, END|WRITE after the last, both
+     * before the slot is published), so a display that is not IO-coherent reads the written bytes; sync_refused: a
+     * refused or impossible bracket was reported once (the write and the publication then go ahead as before). */
+    int slot_sync_fd[8];
+    bool sync_refused;
     int held;                    /* buffer the host fetched last */
     int prev_held;               /* KMS-ZC-FLIP-01: the one it fetched before (zero-copy may scan it until a flip completes) */
     /* KMS-ZC-FLIP-01 no-free-buffer delivery (device loop owns all but owed_wait): the latest completed frame
