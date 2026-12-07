@@ -166,12 +166,38 @@ static void *t_calloc(size_t n, size_t size)
  * (disp_next_ms) in parentheses are the production functions. */
 static pthread_mutex_t T_mu = PTHREAD_MUTEX_INITIALIZER;
 static double T_now;
-static double t_clock(void *ctx) { (void)ctx; pthread_mutex_lock(&T_mu); double t = T_now; pthread_mutex_unlock(&T_mu); return t; }
+/* U4 R9 (DF-39): time passing inside a pass.  While disp_wakeup runs (t_wakeup), every schedule-clock read after its
+ * first (the due check, at the wakeup's own time) moves the clock by 0 .. T_jitter_max ms (seeded), so deadlines come
+ * due while a pass runs.  Off (0) elsewhere. */
+static unsigned T_jitter_max;
+static uint64_t T_jitter_rs = 1;
+static bool T_in_wakeup;
+static int T_reads;
+static double t_clock(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&T_mu);
+    if (T_in_wakeup && T_jitter_max && T_reads++ > 0) {
+        T_jitter_rs = T_jitter_rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        T_now += (double)((T_jitter_rs >> 33) % (T_jitter_max + 1));
+    }
+    double t = T_now;
+    pthread_mutex_unlock(&T_mu);
+    return t;
+}
 static void t_set(double t) { pthread_mutex_lock(&T_mu); T_now = t; pthread_mutex_unlock(&T_mu); }
 static void t_advance(double ms) { pthread_mutex_lock(&T_mu); T_now += ms; pthread_mutex_unlock(&T_mu); }
 static disp_status_t t_step(disp_t *d, double t, bool hp) { t_set(t); return (disp_step)(d, hp); }
 static int t_next_ms(const disp_t *d, double t) { t_set(t); return (disp_next_ms)(d); }
-static bool t_wakeup(disp_t *d, double t, bool hp) { t_set(t); return (disp_wakeup)(d, hp); }   /* U4 R8 */
+static bool t_wakeup(disp_t *d, double t, bool hp)   /* U4 R8; R9: the jitter applies inside it only */
+{
+    t_set(t);
+    T_reads = 0;
+    T_in_wakeup = true;
+    const bool ran = (disp_wakeup)(d, hp);
+    T_in_wakeup = false;
+    return ran;
+}
 #define disp_step(d, t, hp) t_step((d), (t), (hp))
 #define disp_next_ms(d, t) t_next_ms((d), (t))
 #define disp_wakeup(d, t, hp) t_wakeup((d), (t), (hp))
@@ -1158,25 +1184,79 @@ int main(void)
           "at once (%d): %s", hp38, disp_status_name(disp_status(d)));
     disp_free(d);
 
+    /* DF-40 (R9 finding 1): a deadline that came due while a pass ran makes the next pass due at once.  The pass is
+     * disp_step's two production halves, step_pass then schedule_next, with the clock moved between them: the end of
+     * the pass delayed (preempted, a slow log write) past the deadline. */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.lease_reply, sizeof(G.lease_reply), "err not-master"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg37);
+    t_set(0); (void)step_pass(d, false);           /* refused at 0 ms: the fast retry is due at 20 ms */
+    t_set(30); schedule_next(d);                   /* the pass ends at 30 ms */
+    const int next40a = disp_next_ms(d, 30);
+    pthread_mutex_lock(&G.mu); G.lease_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    const bool ran40a = disp_wakeup(d, 30, false);
+    const int after40a = disp_next_ms(d, 30);
+    CHECK(next40a == 0 && ran40a && G.leases == 2 && disp_status(d) == DISP_ATTACHED && after40a == DISP_POLL_MS,
+          "DF-40a a lease refusal at 0 ms (retry due at 20 ms), the pass ending at 30 ms: next pass in %d ms (want 0), "
+          "the retry runs at 30 ms (%d, leases %d, %s); then %d ms (nothing due)", next40a, ran40a, G.leases,
+          disp_status_name(disp_status(d)), after40a);
+    disp_free(d);
+
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg37);
+    disp_step(d, 0, false);                        /* probe-empty: the re-probe due at 1000 ms */
+    monitor();                                     /* modes appear; no hotplug event */
+    t_set(900); (void)step_pass(d, false);         /* before the re-probe: nothing probed */
+    const int probes40b = P.probes;
+    t_set(1050); schedule_next(d);                 /* the pass ends at 1050 ms, past the re-probe */
+    const int next40b = disp_next_ms(d, 1050);
+    const bool ran40b = disp_wakeup(d, 1050, false);
+    CHECK(probes40b == 0 && next40b == 0 && ran40b && P.probes == 1 && disp_status(d) == DISP_ATTACHED, "DF-40b the "
+          "re-probe due at 1000 ms, a pass from 900 to 1050 ms: nothing probed in it (%d), next pass in %d ms (want 0), "
+          "re-probed and attached at 1050 ms (%s)", probes40b, next40b, disp_status_name(disp_status(d)));
+    disp_free(d);
+
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg37);
+    disp_step(d, 0, false);                        /* probe-empty, the lease held */
+    pthread_mutex_lock(&G.mu); G.query_errno = EIO; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
+    t_set(100); (void)step_pass(d, false);         /* unknown lease at 100 ms: the blocked retry due at 350 ms */
+    const int q40c = G.queries;
+    t_set(400); schedule_next(d);                  /* the pass ends at 400 ms, past its retry */
+    const int next40c = disp_next_ms(d, 400);
+    const bool ran40c = disp_wakeup(d, 400, false);
+    CHECK(next40c == 0 && ran40c && G.queries == q40c + 1 && disp_lease_fd(d) >= 0, "DF-40c a blocked retry due at "
+          "350 ms, the blocked pass ending at 400 ms: next pass in %d ms (want 0), the query asked again at 400 ms "
+          "(%d)", next40c, G.queries - q40c);
+    disp_free(d);
+
     /* DF-39 (R8: the class): random sequences of activity, connection, lease outcome, reply outcome, probe and
      * allocation outcome, and wakeup kind (the poll's timeout at the reported deadline; an unrelated wakeup or a
      * relevant hotplug at a random time up to it).  Invariant: a pass runs exactly when disp_next_ms() has elapsed or a
-     * relevant hotplug woke the loop; after every pass the next wait is nonzero; no spin: at most 1000 /
-     * DISP_RETRY_FAST_MS + 1 passes without a hotplug in any simulated second. */
+     * relevant hotplug woke the loop; a pass leaves a zero wait only when a deadline came due while it ran (the clock
+     * moved during it); no spin: at most 1000 / DISP_RETRY_FAST_MS + 1 passes without a hotplug in every rolling
+     * simulated second (t - 1000, t] ending at a pass (U4 R9: rolling, not disjoint buckets).  U4 R9: the doubles also
+     * move the clock inside a pass at random (a slow lease reply, a slow failing GET_LEASE, a slow probe), so deadlines
+     * come due during passes. */
     static const char *const lease39[] = { "", "", "err not-master" };
     static const char *const attach39[] = { "", "", "err no-slot", "err port busy", "(drop)" };
     static const char *const detach39[] = { "", "", "err busy", "(drop)" };
+    static const double slow39[] = { 0, 0, 5, 30 };
     int early39 = 0, late39 = 0, zero39 = 0, spin39 = 0, passes39 = 0, hps39 = 0, wakes39 = 0, maxwin39 = 0;
+    int nowait39 = 0;                              /* passes that left a zero wait because a deadline came due in them */
     for (uint64_t seed = 1; seed <= 6; seed++) {
         uint64_t rs = seed * 0x9E3779B97F4A7C15ULL;
 #define RND(n) ((rs = rs * 6364136223846793005ULL + 1442695040888963407ULL), (uint32_t)((rs >> 33) % (uint32_t)(n)))
         reset_gpu(); monitor(); set_owner("101"); set_status("connected"); T_calloc_fail = 0;
         T_calloc_fail_size = sizeof(probe_t);
+        T_jitter_max = seed <= 2 ? 0u : seed <= 4 ? 3u : 12u;   /* time passing inside passes (seeds 3-6) */
+        T_jitter_rs = seed;
         d = disp_new(&cfg37);
-        double t = 0, due = 0, win = 0;
-        int inwin = 0;
+        double t = 0, due = 0;
+        double starts[400];                        /* the start of every non-hotplug pass, in order */
+        int nstarts = 0;
         for (int i = 0; i < 400; i++) {
-            switch (RND(14)) {
+            switch (RND(17)) {
             case 0: set_owner(RND(3) ? "101" : "102"); break;
             case 1: set_status(RND(4) ? "connected" : "disconnected"); break;
             case 2: pthread_mutex_lock(&G.mu); snprintf(G.lease_reply, sizeof(G.lease_reply), "%s", lease39[RND(3)]);
@@ -1190,6 +1270,10 @@ int main(void)
             case 6: if (RND(2)) monitor(); else P.nmodes = 0; break;
             case 7: T_calloc_fail = (int)RND(2); break;
             case 8: revoke_all(); break;
+            case 9: pthread_mutex_lock(&G.mu); G.lease_advance_ms = slow39[RND(4)]; pthread_mutex_unlock(&G.mu); break;
+            case 10: pthread_mutex_lock(&G.mu); G.query_fail_advance_ms = slow39[RND(4)]; pthread_mutex_unlock(&G.mu);
+                     break;
+            case 11: P.probe_advance_ms = slow39[RND(4)]; break;
             default: break;
             }
             const uint32_t kind = RND(10);         /* 0-5 the poll's timeout, 6-8 unrelated, 9 a relevant hotplug */
@@ -1201,29 +1285,38 @@ int main(void)
             const bool want = hp || at >= due;
             if (ran && !want) early39++;
             if (!ran && want) late39++;
-            t = t_clock(NULL);                     /* the doubles keep the clock here; a pass may not move it */
+            t = t_clock(NULL);                     /* the clock after the pass (the doubles may have moved it) */
             if (ran) {
                 passes39++;
                 if (hp) hps39++;
                 else {
-                    if (at - win >= 1000) { win = at; inwin = 0; }
-                    if (++inwin > 1000 / DISP_RETRY_FAST_MS + 1) spin39++;
+                    starts[nstarts++] = at;        /* rolling window (at - 1000, at] over the passes so far */
+                    int inwin = 0;
+                    for (int j = nstarts - 1; j >= 0 && starts[j] > at - 1000; j--) inwin++;
+                    if (inwin > 1000 / DISP_RETRY_FAST_MS + 1) spin39++;
                     if (inwin > maxwin39) maxwin39 = inwin;
                 }
             }
             const int next = disp_next_ms(d, t);
-            if (ran && next <= 0) zero39++;
+            if (ran && next <= 0) {
+                if (t > at) nowait39++;            /* a deadline came due while the pass ran: at once */
+                else zero39++;                     /* a zero wait with nothing come due in the pass */
+            }
             due = t + next;
         }
 #undef RND
         pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
         T_calloc_fail = 0;
+        T_jitter_max = 0;
         disp_free(d);
     }
-    CHECK(early39 == 0 && late39 == 0 && zero39 == 0 && spin39 == 0 && passes39 > 0 && hps39 > 0, "DF-39 %d random "
-          "wakeups (6 seeds): %d passes (%d by a hotplug); a pass before the deadline without a hotplug %d, a due wakeup "
-          "without a pass %d, a zero wait after a pass %d, over-rate seconds %d (busiest second %d passes)", wakes39,
-          passes39, hps39, early39, late39, zero39, spin39, maxwin39);
+    CHECK(early39 == 0 && late39 == 0 && zero39 == 0 && spin39 == 0 && passes39 > 0 && hps39 > 0 && nowait39 > 0,
+          "DF-39 %d random wakeups (6 seeds; slow doubles and, seeds 3-6, 0-3 / 0-12 ms per clock read inside passes): "
+          "%d passes (%d by a hotplug); a pass before the deadline "
+          "without a hotplug %d, a due wakeup without a pass %d, a zero wait with nothing come due %d (zero waits for a "
+          "deadline come due in the pass: %d), passes over the bound in a rolling second %d (busiest rolling second %d "
+          "passes, bound %d)", wakes39, passes39, hps39, early39, late39, zero39, nowait39, spin39, maxwin39,
+          1000 / DISP_RETRY_FAST_MS + 1);
     reset_gpu();
 
     G.stop = true;
