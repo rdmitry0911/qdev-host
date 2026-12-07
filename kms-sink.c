@@ -595,6 +595,13 @@ fail:
     return NULL;
 }
 
+/* L118 U6b-2 (kms-sink.h): RED stub */
+kms_t *kms_open_lessee(int lfd, uint32_t connector_id, uint32_t crtc_id, bool verbose)
+{
+    errno = ENOSYS;
+    return NULL;
+}
+
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
 const char *kms_connector_name(kms_t *k) { return k->conn_name; }
 
