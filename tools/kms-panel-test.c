@@ -824,11 +824,43 @@ static void test_lease_obligations(void)
     kms_t *a = mk_leased(&lfd, &li);
     M->lease[M->nlease - 1].gone = true;           /* the HDMI-A-1 display process closed its lessee file */
     close(lfd);
+    int l0 = M->nlev;
     int dfd = kms_lease(a, "DP-1", &li2);
     CHECK(dfd >= 0 && li.crtc_id == 39 && li2.connector_id == 3 && li2.crtc_id == 39 && kms_leases(a) == 1,
           "LS-14 after HDMI-A-1's lessee (CRTC %u) closed, DP-1 is leased on CRTC %u (%d; records %d)", li.crtc_id,
           li2.crtc_id, dfd, kms_leases(a));
+    /* U5 R3 (QMAC 20261207T165836Z): the closed lessee's CRTC is put off (acknowledged) before its record goes */
+    int o14 = lev_at(l0, 'O', 39), L14 = lev_at(l0, 'L', li2.lessee_id);
+    CHECK(o14 >= 0 && L14 > o14, "LS-14 CRTC 39 off (event %d) before DP-1's lease (%d)", o14, L14);
     if (dfd >= 0) close(dfd);
+    done(a);
+
+    /* LS-15 (U5 R3, QMAC 20261207T165836Z): HDMI-A-1's lessee closes with CRTC 39 still lit; the lessor's off of CRTC 39
+     * is refused.  A DP-1 request keeps the record and its CRTC (DP-1, CRTC 39 only: -ENOSPC, no CREATE_LEASE); a release
+     * fails at "lease-off" with master and the panel kept; once the off succeeds, the release puts CRTC 39 off before
+     * the panel's off and DROP_MASTER. */
+    a = mk_leased(&lfd, &li);
+    M->lease[M->nlease - 1].gone = true;
+    close(lfd);
+    M->refuse_off_crtc = 39;
+    int nl = M->nlease;
+    dfd = kms_lease(a, "DP-1", &li2);
+    CHECK(dfd == -ENOSPC && M->nlease == nl && kms_leases(a) == 1 && M->lit[0] == 9000,
+          "LS-15 HDMI-A-1's lessee gone, CRTC 39 still lit, its off refused: DP-1 %d (want -ENOSPC), no lease made (%d), "
+          "the record kept (%d), CRTC 39 lit (fb %u)", dfd, M->nlease - nl, kms_leases(a), M->lit[0]);
+    if (dfd >= 0) close(dfd);
+    int r = kms_release(a);
+    const char *step = kms_release_failed(a);
+    CHECK(r == -EIO && step && !strcmp(step, "lease-off") && M->holder == a->fd && scans(a) && kms_leases(a) == 1 &&
+          M->lit[0] == 9000, "LS-15 the release fails at '%s' (%d): master, the panel's output and the record kept",
+          step ? step : "(none)", r);
+    M->refuse_off_crtc = 0;
+    l0 = M->nlev;
+    r = kms_release(a);
+    int o = lev_at(l0, 'O', 39), p = lev_at(l0, 'P', 37), d = lev_at(l0, 'D', (uint32_t)a->fd);
+    CHECK(r == 0 && o >= 0 && p > o && d > p && M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0,
+          "LS-15 then released: CRTC 39 off (event %d) before the panel's off (%d) and DROP_MASTER (%d); CRTC 39 dark "
+          "(fb %u)", o, p, d, M->lit[0]);
     done(a);
 }
 
