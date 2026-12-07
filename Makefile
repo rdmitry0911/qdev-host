@@ -158,6 +158,10 @@ panel-owner-test: tools/panel-owner-test
 	tools/panel-owner-test
 panel-handover-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-panel-handover-test.sh
+# L118 U6a: gpu0r's "display <k> attach|detach" verb (production ctl_command + display-verb.c) before a qdp v5 double
+.PHONY: display-verb-test
+display-verb-test: $(VFU_DEP) dbus/dbus-display1.h
+	VFU_PREFIX=$(VFU_PREFIX) tools/run-display-verb-test.sh
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
 .PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
