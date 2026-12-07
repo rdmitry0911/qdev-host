@@ -540,6 +540,28 @@ static struct {
      * is fetched until kms_set_fetch_ready()'s callback; frame_ready() batches and their damage wait in hs meanwhile. */
     bool zc_wait;
 } disp;
+
+/* L118 U6b-1 (DISP-SLOT-EXPORT-01): a guest display slot whose frames the plugin exports (qdp v5 get_scanout_port /
+ * frame_ready_port), shown on its own Display1 p2p server (--display-slot-p2p DIR: DIR/display<k>.sock): one Console
+ * (head 0) whose scanout is the slot's, no input, cursor, clipboard or audio.  The slot's display is the guest's, its
+ * monitor the client's (the VM's per-connector display process); the --kms panel, screendumps, the cursor plane and
+ * the control socket's frame/screendump stay port 0's.  Main loop only, except the frame_ready_port() batch (hs_*),
+ * which is under hs_lock.  slot_disps[k] is set once, before the main loop runs, and never freed. */
+typedef struct slot_disp {
+    uint32_t port;
+    char *path;
+    qdp_scanout cur;            /* the slot's current scanout (enabled false: nothing shown) */
+    qdp_scanout_maps maps;      /* the mapped buffers of its current mode (scanout-flip.h) */
+    uint8_t *pix;               /* first pixel of the current buffer */
+    GPtrArray *listeners;       /* listener_t* registered on this slot's consoles */
+    GPtrArray *exports;         /* export_t* of this slot's server connections */
+    uint64_t seq, frames;
+    bool hs_frame, hs_full;     /* under hs_lock: the frame_ready_port() batch, as hs for port 0 */
+    uint64_t hs_seq;
+    uint32_t hs_x0, hs_y0, hs_x1, hs_y1;
+} slot_disp_t;
+static slot_disp_t *slot_disps[QDP_DISPLAY_PORTS_MAX];   /* [k] for each exported slot k >= 1; [0] stays NULL */
+static uint64_t slot_frame_drops;                         /* frame_ready_port() for a port without an export */
 static void disp_presented(uint64_t seq);
 static bool ctl_shots_pending(void);
 
@@ -1928,7 +1950,13 @@ typedef struct {
     bool can_map;     /* listener implements org.qemu.Display1.Listener.Unix.Map */
     bool mapped;      /* ScanoutMap of the current scanout succeeded */
     bool scanout_sent;
+    slot_disp_t *slot;   /* L118 U6b-1: the guest display slot it listens to; NULL: port 0 (disp) */
 } listener_t;
+
+/* what a listener shows: port 0's scanout (disp) or its slot's */
+static const qdp_scanout *listener_cur(const listener_t *l) { return l->slot ? &l->slot->cur : &disp.cur; }
+static const uint8_t *listener_pix(const listener_t *l) { return l->slot ? l->slot->pix : disp.pix; }
+static GPtrArray *listener_list(const listener_t *l) { return l->slot ? l->slot->listeners : listeners; }
 
 static void listener_free(listener_t *l)
 {
@@ -1941,24 +1969,24 @@ static void listener_free(listener_t *l)
 static void listener_closed(GDBusConnection *c, gboolean remote, GError *err, gpointer data)
 {
     listener_t *l = data;
-    LOG("listener gone");
-    g_ptr_array_remove(listeners, l);
+    if (l->slot) LOG("slot %u listener gone", l->slot->port);
+    else LOG("listener gone");
+    g_ptr_array_remove(listener_list(l), l);
     listener_free(l);
 }
 
-static GVariant *packed_rect(int x, int y, int w, int h)
+static GVariant *packed_rect(const qdp_scanout *s, const uint8_t *pix, int x, int y, int w, int h)
 {
-    const qdp_scanout *s = &disp.cur;
     size_t len = (size_t)w * 4 * h;
     uint8_t *buf = g_malloc(len);
     for (int r = 0; r < h; r++)
-        memcpy(buf + (size_t)r * w * 4, disp.pix + (size_t)(y + r) * s->stride + (size_t)x * 4, (size_t)w * 4);
+        memcpy(buf + (size_t)r * w * 4, pix + (size_t)(y + r) * s->stride + (size_t)x * 4, (size_t)w * 4);
     return g_variant_new_from_data(G_VARIANT_TYPE("ay"), buf, len, TRUE, g_free, buf);
 }
 
 static void listener_send_scanout(listener_t *l)
 {
-    const qdp_scanout *s = &disp.cur;
+    const qdp_scanout *s = listener_cur(l);
     g_autoptr(GError) err = NULL;
     l->mapped = false;
     if (!s->enabled) {
@@ -1986,7 +2014,7 @@ static void listener_send_scanout(listener_t *l)
         }
     }
     if (!qemu_dbus_display1_listener_call_scanout_sync(l->proxy, s->width, s->height, s->width * 4,
-            s->pixman_format, packed_rect(0, 0, s->width, s->height),
+            s->pixman_format, packed_rect(s, listener_pix(l), 0, 0, s->width, s->height),
             G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, &err)) {
         LOG("Scanout failed: %s", err->message);
         return;
@@ -1998,13 +2026,14 @@ static void listener_send_scanout(listener_t *l)
 static void listener_send_update(listener_t *l, int x, int y, int w, int h)
 {
     if (!l->scanout_sent) { listener_send_scanout(l); return; }
-    if (!disp.cur.enabled) return;
+    const qdp_scanout *s = listener_cur(l);
+    if (!s->enabled) return;
     if (l->mapped) {
         qemu_dbus_display1_listener_unix_map_call_update_map(l->map_proxy, x, y, w, h,
             G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
     } else {
-        qemu_dbus_display1_listener_call_update(l->proxy, x, y, w, h, w * 4, disp.cur.pixman_format,
-            packed_rect(x, y, w, h), G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
+        qemu_dbus_display1_listener_call_update(l->proxy, x, y, w, h, w * 4, s->pixman_format,
+            packed_rect(s, listener_pix(l), x, y, w, h), G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
     }
 }
 
@@ -2080,7 +2109,9 @@ static void disp_take_frame(void)
     }
 }
 
-/* main loop side of frame_ready()/cursor_changed() */
+static void slots_take_frames(void);
+
+/* main loop side of frame_ready()/cursor_changed() (and L118 U6b-1 frame_ready_port()) */
 static gboolean wake_cb(gint fd, GIOCondition cond, gpointer data)
 {
     uint64_t v;
@@ -2090,6 +2121,7 @@ static gboolean wake_cb(gint fd, GIOCondition cond, gpointer data)
     hs.cursor = false;
     pthread_mutex_unlock(&hs_lock);
     disp_take_frame();
+    slots_take_frames();
     if (cursor) cursor_update();
     return G_SOURCE_CONTINUE;
 }
@@ -2119,6 +2151,7 @@ typedef struct {
     QemuDBusDisplay1Console *console;
     QemuDBusDisplay1Mouse *mouse;
     QemuDBusDisplay1VM *vm;      /* borrowed: lives as long as mgr exports it */
+    slot_disp_t *slot;           /* L118 U6b-1: the slot this connection shows; NULL: port 0 */
 } export_t;
 static GPtrArray *exports;   /* export_t*, one per connection serving the objects */
 
@@ -2157,11 +2190,24 @@ static gboolean handle_register_listener(QemuDBusDisplay1Console *object, GDBusM
         l->can_map = l->map_proxy != NULL;
         if (!l->map_proxy) { LOG("map proxy: %s", err->message); g_clear_error(&err); }
     }
+    l->slot = data;                    /* L118 U6b-1: the console's slot (NULL: port 0) */
     g_signal_connect(conn, "closed", G_CALLBACK(listener_closed), l);
-    g_ptr_array_add(listeners, l);
-    LOG("listener registered (Unix.Map: %s)", l->can_map ? "yes" : "no");
+    g_ptr_array_add(listener_list(l), l);
+    if (l->slot) LOG("slot %u listener registered (Unix.Map: %s)", l->slot->port, l->can_map ? "yes" : "no");
+    else LOG("listener registered (Unix.Map: %s)", l->can_map ? "yes" : "no");
     listener_send_scanout(l);
-    if (cur.have) listener_send_cursor(l, true);
+    if (cur.have && !l->slot) listener_send_cursor(l, true);   /* the cursor plane is port 0's */
+    return TRUE;
+}
+
+/* L118 U6b-1: a slot's console has no ui_info (the plugin's ui_info is port 0's display size request): QEMU's answer
+ * for a console without one (ui/dbus-console.c, ui-info-reply.h) */
+static gboolean handle_set_uiinfo_slot(QemuDBusDisplay1Console *o, GDBusMethodInvocation *inv, guint16 wmm,
+                                       guint16 hmm, gint xoff, gint yoff, guint w, guint h, gpointer data)
+{
+    char msg[160];
+    const char *err = ui_info_dbus_error(-ENOTSUP, w, h, msg, sizeof(msg));
+    g_dbus_method_invocation_return_dbus_error(inv, err, msg);
     return TRUE;
 }
 
@@ -2660,7 +2706,7 @@ static void export_closed(GDBusConnection *c, gboolean remote, GError *err, gpoi
 {
     export_t *e = data;
     DBG("display client connection closed");
-    g_ptr_array_remove(exports, e);
+    g_ptr_array_remove(e->slot ? e->slot->exports : exports, e);
     g_clear_object(&e->mgr);
     g_clear_object(&e->console);
     g_clear_object(&e->mouse);
@@ -2690,10 +2736,17 @@ static void export_audio(export_t *e)
     g_object_unref(au); g_object_unref(auo);
 }
 
-static void export_display1(GDBusConnection *conn)
+/* The Display1 objects on one client connection: port 0's (sd NULL: the console with keyboard and mouse, and the
+ * VM's clipboard and audio when forwarded) or guest display slot sd's (L118 U6b-1: one console, head 0, showing the
+ * slot; no input interface - the slot's keyboard and mouse are out of this unit's scope -, no clipboard or audio,
+ * SetUIInfo unsupported). */
+static void export_display1_for(GDBusConnection *conn, slot_disp_t *sd)
 {
     static const char *con_ifaces[] = { "org.qemu.Display1.Keyboard", "org.qemu.Display1.Mouse", NULL };
+    static const char *no_ifaces[] = { NULL };
+    const qdp_scanout *s = sd ? &sd->cur : &disp.cur;
     export_t *e = g_new0(export_t, 1);
+    e->slot = sd;
     e->conn = g_object_ref(conn);
     e->mgr = g_dbus_object_manager_server_new(DISPLAY1_ROOT);
 
@@ -2702,20 +2755,32 @@ static void export_display1(GDBusConnection *conn)
     g_autofree char *uuid = g_uuid_string_random();
     g_object_set(vm, "name", opt.vm_name, "uuid", uuid,
                  "console-ids", g_variant_new_fixed_array(G_VARIANT_TYPE("u"), ids, 1, sizeof(guint32)), NULL);
-    export_vm_interfaces(vm);
+    if (sd) qemu_dbus_display1_vm_set_interfaces(vm, no_ifaces);
+    else export_vm_interfaces(vm);
     e->vm = vm;
     GDBusObjectSkeleton *vmo = g_dbus_object_skeleton_new(DISPLAY1_ROOT "/VM");
     g_dbus_object_skeleton_add_interface(vmo, G_DBUS_INTERFACE_SKELETON(vm));
     g_dbus_object_manager_server_export(e->mgr, vmo);
     g_object_unref(vm); g_object_unref(vmo);
 
+    g_autofree char *label = sd ? g_strdup_printf("%s display %u", ops->name, sd->port) : g_strdup(ops->name);
     e->console = qemu_dbus_display1_console_skeleton_new();
-    g_object_set(e->console, "label", ops->name, "type", "Graphic", "head", 0u,
-                 "width", disp.cur.enabled ? disp.cur.width : 0u,
-                 "height", disp.cur.enabled ? disp.cur.height : 0u,
-                 "device-address", "", "interfaces", con_ifaces, NULL);
-    g_signal_connect(e->console, "handle-register-listener", G_CALLBACK(handle_register_listener), NULL);
-    g_signal_connect(e->console, "handle-set-uiinfo", G_CALLBACK(handle_set_uiinfo), NULL);
+    g_object_set(e->console, "label", label, "type", "Graphic", "head", 0u,
+                 "width", s->enabled ? s->width : 0u,
+                 "height", s->enabled ? s->height : 0u,
+                 "device-address", "", "interfaces", sd ? no_ifaces : con_ifaces, NULL);
+    g_signal_connect(e->console, "handle-register-listener", G_CALLBACK(handle_register_listener), sd);
+    g_signal_connect(e->console, "handle-set-uiinfo", G_CALLBACK(sd ? handle_set_uiinfo_slot : handle_set_uiinfo), NULL);
+    if (sd) {
+        GDBusObjectSkeleton *co = g_dbus_object_skeleton_new(DISPLAY1_ROOT "/Console_0");
+        g_dbus_object_skeleton_add_interface(co, G_DBUS_INTERFACE_SKELETON(e->console));
+        g_dbus_object_manager_server_export(e->mgr, co);
+        g_object_unref(co);
+        g_dbus_object_manager_server_set_connection(e->mgr, conn);
+        g_signal_connect(conn, "closed", G_CALLBACK(export_closed), e);
+        g_ptr_array_add(sd->exports, e);
+        return;
+    }
     QemuDBusDisplay1Keyboard *kbd = qemu_dbus_display1_keyboard_skeleton_new();
     g_signal_connect(kbd, "handle-press", G_CALLBACK(kbd_press), NULL);
     g_signal_connect(kbd, "handle-release", G_CALLBACK(kbd_release), NULL);
@@ -2755,6 +2820,11 @@ static void export_display1(GDBusConnection *conn)
     g_ptr_array_add(exports, e);
 }
 
+static void export_display1(GDBusConnection *conn)
+{
+    export_display1_for(conn, NULL);
+}
+
 /* keep Console.Width/Height in sync with the mode */
 static void exports_sink_scanout(sink_t *s)
 {
@@ -2771,10 +2841,134 @@ static void exports_set_absolute(bool abs)
         qemu_dbus_display1_mouse_set_is_absolute(((export_t *)g_ptr_array_index(exports, i))->mouse, abs);
 }
 
+/* ------------------------------------------------ guest display slots (L118 U6b-1, DISP-SLOT-EXPORT-01)
+ * Each slot the plugin exports is shown like port 0 on the Display1 side (listener_send_scanout / _update, the same
+ * ScanoutMap memfd + UpdateMap, Disable while it shows nothing), from its own scanout: qdp v5 get_scanout_port(k),
+ * fetched after each frame_ready_port(k) batch.  A FLIP to another buffer of the same mode re-points the ScanoutMap
+ * listeners (scanout-flip.h), a mode change re-sends the scanout and the consoles' Width / Height. */
+
+/* Take slot sd's new scanout; true when the mode changed (the next update covers everything). */
+static bool slot_set_mode(slot_disp_t *sd, const qdp_scanout *now)
+{
+    const enum qdp_scanout_change ch = qdp_scanout_classify(&sd->cur, now);
+    if (ch == QDP_SC_SAME) return false;
+    if (ch == QDP_SC_FLIP) {
+        uint8_t *pix = qdp_scanout_maps_get(&sd->maps, now);
+        if (pix) {
+            sd->pix = pix;
+            sd->cur = *now;
+            for (guint i = 0; i < sd->listeners->len; i++) {
+                listener_t *l = g_ptr_array_index(sd->listeners, i);
+                if (l->mapped) listener_send_scanout(l);
+            }
+            return false;
+        }
+    }
+    qdp_scanout_maps_clear(&sd->maps);
+    sd->pix = NULL;
+    sd->cur = *now;
+    if (now->enabled && !(sd->pix = qdp_scanout_maps_get(&sd->maps, now))) sd->cur.enabled = false;
+    LOG("slot %u scanout %s %ux%u stride %u fmt 0x%x", sd->port, sd->cur.enabled ? "on" : "off", now->width,
+        now->height, now->stride, now->pixman_format);
+    for (guint i = 0; i < sd->listeners->len; i++) listener_send_scanout(g_ptr_array_index(sd->listeners, i));
+    for (guint i = 0; i < sd->exports->len; i++) {
+        export_t *e = g_ptr_array_index(sd->exports, i);
+        qemu_dbus_display1_console_set_width(e->console, sd->cur.enabled ? sd->cur.width : 0);
+        qemu_dbus_display1_console_set_height(e->console, sd->cur.enabled ? sd->cur.height : 0);
+    }
+    return true;
+}
+
+/* main loop: slot sd's frame_ready_port() batch -> get_scanout_port -> its listeners */
+static void slot_take_frame(slot_disp_t *sd)
+{
+    pthread_mutex_lock(&hs_lock);
+    bool frame = sd->hs_frame, full = sd->hs_full;
+    uint64_t seq = sd->hs_seq;
+    uint32_t x0 = sd->hs_x0, y0 = sd->hs_y0, x1 = sd->hs_x1, y1 = sd->hs_y1;
+    sd->hs_frame = sd->hs_full = false;
+    pthread_mutex_unlock(&hs_lock);
+    if (!frame) return;
+    qdp_scanout now;
+    memset(&now, 0, sizeof(now));
+    now.fd = -1;
+    if (!v5.get_scanout_port || !v5.get_scanout_port(priv, sd->port, &now)) return;
+    if (slot_set_mode(sd, &now)) full = true;
+    sd->seq = seq;
+    if (!sd->cur.enabled) return;
+    uint32_t W = sd->cur.width, H = sd->cur.height;
+    if (full) { x0 = 0; y0 = 0; x1 = W; y1 = H; }
+    x1 = MIN(x1, W); y1 = MIN(y1, H);
+    if (x0 < x1 && y0 < y1)
+        for (guint i = 0; i < sd->listeners->len; i++)
+            listener_send_update(g_ptr_array_index(sd->listeners, i), x0, y0, x1 - x0, y1 - y0);
+    sd->frames++;
+}
+
+static void slots_take_frames(void)
+{
+    for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX; k++)
+        if (slot_disps[k]) slot_take_frame(slot_disps[k]);
+}
+
+/* qdp v5 host service: any plugin thread; batched per port like frame_ready() (hs), the main loop fetches */
+static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *f)
+{
+    slot_disp_t *sd = port < QDP_DISPLAY_PORTS_MAX ? __atomic_load_n(&slot_disps[port], __ATOMIC_ACQUIRE) : NULL;
+    if (!sd || !f) {                   /* port 0 (frame_ready's), a port beyond the device's, or no export */
+        __atomic_add_fetch(&slot_frame_drops, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    pthread_mutex_lock(&hs_lock);
+    bool kick = !sd->hs_frame;
+    if (f->w == 0 || f->h == 0) sd->hs_full = true;
+    else if (!sd->hs_frame) { sd->hs_x0 = f->x; sd->hs_y0 = f->y; sd->hs_x1 = f->x + f->w; sd->hs_y1 = f->y + f->h; }
+    else {
+        sd->hs_x0 = MIN(sd->hs_x0, f->x); sd->hs_y0 = MIN(sd->hs_y0, f->y);
+        sd->hs_x1 = MAX(sd->hs_x1, f->x + f->w); sd->hs_y1 = MAX(sd->hs_y1, f->y + f->h);
+    }
+    sd->hs_seq = f->seq; sd->hs_frame = true;
+    pthread_mutex_unlock(&hs_lock);
+    if (kick) wake_main();
+}
+
+/* After setup() and the initial get_scanout(): ask the plugin for every port 1 .. QDP_DISPLAY_PORTS_MAX - 1 once
+ * (qdp.h v5); each port it answers is a slot whose frames it exports, served on DIR/display<k>.sock by
+ * setup_display1().  Only with --display-slot-p2p. */
+static void slots_initial(void)
+{
+    if (!opt.display_slot_p2p) return;
+    if (!v5.get_scanout_port) {
+        LOG("--display-slot-p2p %s: plugin %s (ABI %u) has no get_scanout_port: no display slot is exported",
+            opt.display_slot_p2p, ops->name, abi);
+        return;
+    }
+    unsigned n = 0;
+    for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX; k++) {
+        qdp_scanout now;
+        memset(&now, 0, sizeof(now));
+        now.fd = -1;
+        if (!v5.get_scanout_port(priv, k, &now)) continue;
+        slot_disp_t *sd = g_new0(slot_disp_t, 1);
+        sd->port = k;
+        sd->path = g_strdup_printf("%s/display%u.sock", opt.display_slot_p2p, k);
+        sd->listeners = g_ptr_array_new();
+        sd->exports = g_ptr_array_new();
+        sd->maps.map = disp_mmap; sd->maps.unmap = disp_munmap; sd->maps.page = sysconf(_SC_PAGESIZE);
+        sd->cur.fd = -1;
+        slot_set_mode(sd, &now);
+        __atomic_store_n(&slot_disps[k], sd, __ATOMIC_RELEASE);
+        n++;
+    }
+    if (!n) LOG("--display-slot-p2p %s: plugin %s exports no display slot", opt.display_slot_p2p, ops->name);
+}
+
 static gboolean on_new_connection(GDBusServer *srv, GDBusConnection *conn, gpointer data)
 {
-    LOG("display client connected (p2p)");
-    export_display1(conn);
+    slot_disp_t *sd = data;
+    if (sd) LOG("display client connected (p2p, slot %u)", sd->port);
+    else LOG("display client connected (p2p)");
+    export_display1_for(conn, sd);
     return TRUE;
 }
 
@@ -2791,6 +2985,20 @@ static void setup_display1(void)
         g_dbus_server_start(srv);
         LOG("Display1 p2p: %s", addr);
     }
+    /* L118 U6b-1: one p2p server per exported slot (slots_initial) */
+    for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX; k++) {
+        slot_disp_t *sd = slot_disps[k];
+        if (!sd) continue;
+        g_autoptr(GError) serr = NULL;
+        unlink(sd->path);
+        g_autofree char *addr = g_strdup_printf("unix:path=%s", sd->path);
+        g_autofree char *guid = g_dbus_generate_guid();
+        GDBusServer *srv = g_dbus_server_new_sync(addr, G_DBUS_SERVER_FLAGS_NONE, guid, NULL, NULL, &serr);
+        if (!srv) { LOG("display slot %u p2p server: %s", k, serr->message); host_log_exit(1); }
+        g_signal_connect(srv, "new-connection", G_CALLBACK(on_new_connection), sd);
+        g_dbus_server_start(srv);
+        LOG("Display1 p2p slot %u: %s", k, addr);
+    }
     if (opt.display_bus) {
         GDBusConnection *bus = g_dbus_connection_new_for_address_sync(opt.display_bus,
             G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
@@ -2800,16 +3008,6 @@ static void setup_display1(void)
         g_bus_own_name_on_connection(bus, opt.display_name, G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
         LOG("Display1 bus: %s as %s", opt.display_bus, opt.display_name);
     }
-}
-
-/* ------------------------------------------------ guest display slots (L118 U6b-1)
- * RED stub: no slot is exported, frame_ready_port() is dropped. */
-static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *f)
-{
-    (void)h; (void)port; (void)f;
-}
-static void slots_initial(void)
-{
 }
 
 /* The display core's sinks and Display1 lists and the main loop's wake (frame_ready / cursor_changed), as main sets
