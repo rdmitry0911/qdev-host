@@ -36,6 +36,8 @@ struct disp {
     double first_fail;                /* the first refusal of this attempt (-1 none) */
     bool probe_due;                   /* probe at the next pass (a fresh lease) */
     bool waiting_said, empty_said;    /* log latches: one line per streak */
+    double (*clock_ms)(void *ctx);    /* U4 R6: the schedule clock (NULL: CLOCK_MONOTONIC) */
+    void *clock_ctx;
 };
 
 disp_t *disp_new(const disp_cfg_t *cfg)
@@ -51,6 +53,8 @@ disp_t *disp_new(const disp_cfg_t *cfg)
              d->card, d->connector);
     d->slot = cfg->slot;
     d->exit_budget_ms = cfg->exit_budget_ms ? cfg->exit_budget_ms : DISP_EXIT_MS;
+    d->clock_ms = cfg->clock_ms;
+    d->clock_ctx = cfg->clock_ctx;
     d->lfd = -1;
     d->first_fail = -1;
     return d;
@@ -63,6 +67,11 @@ static double disp_mono_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+/* U4 R6: the schedule clock (cfg clock_ms, else CLOCK_MONOTONIC) */
+static double disp_now(const disp_t *d)
+{
+    return d->clock_ms ? d->clock_ms(d->clock_ctx) : disp_mono_ms();
 }
 /* the bound of the next request: DISP_REQUEST_MS, capped by the deadline when one is set (U4 R3); 0 = none left */
 static int request_ms(const disp_t *d)
@@ -277,8 +286,9 @@ static char *attach_line(const disp_t *d, const probe_t *p)
     return s;
 }
 
-disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
+disp_status_t disp_step(disp_t *d, bool hotplug)
 {
+    const double now_ms = disp_now(d);   /* U4 R6 RED: the pass-entry sample (R5's schedule) */
     char owner[PANEL_ID_MAX] = "";
     bool active = panel_owner_read(d->owner_file, owner, sizeof(owner)) == 0 && owner[0] && !strcmp(owner, d->vmid);
     bool connected = read_connected(d);
@@ -404,8 +414,9 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
     return d->status;
 }
 
-int disp_next_ms(const disp_t *d, double now_ms)
+int disp_next_ms(const disp_t *d)
 {
+    const double now_ms = disp_now(d);
     if (d->status == DISP_WAITING_LEASE && d->lfd < 0) {
         double w = ceil(d->next_lease - now_ms);
         if (w < 0) w = 0;

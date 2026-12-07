@@ -72,6 +72,10 @@ typedef struct {
     const char *owner_file;           /* display-owner (panel_owner_file()) */
     const char *sysfs_root;           /* "/sys" (a test's directory) */
     unsigned exit_budget_ms;          /* U4 R3: disp_free's whole budget for an owed detach; 0 = DISP_EXIT_MS */
+    /* U4 R6: the schedule clock, monotonic milliseconds, read at every event a schedule deadline measures (NULL:
+     * CLOCK_MONOTONIC).  The request and exit bounds, which bound real waits, always use CLOCK_MONOTONIC. */
+    double (*clock_ms)(void *ctx);
+    void *clock_ctx;
 } disp_cfg_t;
 #define DISP_EXIT_MS 3000             /* U4 R3: the v-aux fast window, as one monotonic deadline at exit */
 #define DISP_REPROBE_MS 1000          /* U4 R5: probe-empty with a lease is probed again at this pace, event or not */
@@ -82,11 +86,13 @@ typedef struct disp disp_t;
 disp_t *disp_new(const disp_cfg_t *cfg);
 /* "display <k> detach" if attached, then the lease closed */
 void disp_free(disp_t *d);
-/* One pass of the rule at monotonic time now_ms (milliseconds).  hotplug: a hotplug event of this card arrived since
- * the last pass (a probe-empty or attach-refused state is retried).  Returns the status after the pass. */
-disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug);
-/* the milliseconds from now_ms until the next pass is due (DISP_POLL_MS at most; a lease retry may be sooner) */
-int disp_next_ms(const disp_t *d, double now_ms);
+/* One pass of the state machine above.  hotplug: a hotplug event of this card arrived since the last pass (a
+ * probe-empty or attach-refused state is retried).  U4 R6: the pass reads the schedule clock itself, at each decision
+ * and at each event a deadline measures (no caller-sampled time).  Returns the status after the pass. */
+disp_status_t disp_step(disp_t *d, bool hotplug);
+/* the milliseconds until the next pass is due on the schedule clock (DISP_POLL_MS at most; a lease retry or a paced
+ * re-probe may be sooner) */
+int disp_next_ms(const disp_t *d);
 /* A NETLINK_KOBJECT_UEVENT message: true for a "change" of this card in the drm subsystem with HOTPLUG=1. */
 bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
 disp_status_t disp_status(const disp_t *d);
