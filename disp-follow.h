@@ -108,7 +108,8 @@
  * at the page's precision (w, h, floor(Hz * 65536 + 0.5)) dropped (transferred from the UD2-W7H kms-bind provider,
  * qdev-host 61b532e).
  *
- * No GLib: the binary (qdev-disp.c) runs it from a poll loop.
+ * No GLib here: the binary (qdev-disp.c) runs it from its GLib main loop (L118 U6b-2), every wakeup through disp_wakeup
+ * (the next-pass timer at disp_next_ms(), a relevant hotplug event at once).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef DISP_FOLLOW_H
 #define DISP_FOLLOW_H
@@ -169,4 +170,5 @@ bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
 disp_status_t disp_status(const disp_t *d);
 const char *disp_status_name(disp_status_t s);
 int disp_lease_fd(const disp_t *d);   /* the lessee's DRM fd, -1 none */
+uint32_t disp_lease_crtc(const disp_t *d);   /* U6b-2: the leased CRTC of that fd, 0 none */
 #endif
