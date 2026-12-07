@@ -286,9 +286,12 @@ static char *attach_line(const disp_t *d, const probe_t *p)
     return s;
 }
 
+/* One pass of the state machine of disp-follow.h, in its order: (1) observe activity and connection; (2) observe the
+ * lease (re-evaluated at every active pass, whatever is owed); (3) the owed detach; (4) progress (lease, probe,
+ * attach).  U4 R6: every deadline is read from the schedule clock at the event it measures (disp_now at that point),
+ * never from a time sampled earlier in the pass. */
 disp_status_t disp_step(disp_t *d, bool hotplug)
 {
-    const double now_ms = disp_now(d);   /* U4 R6 RED: the pass-entry sample (R5's schedule) */
     char owner[PANEL_ID_MAX] = "";
     bool active = panel_owner_read(d->owner_file, owner, sizeof(owner)) == 0 && owner[0] && !strcmp(owner, d->vmid);
     bool connected = read_connected(d);
@@ -311,9 +314,11 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
         d->query_said = false;
     }
     if (ls == LEASE_LOST) {
+        /* U4 R6: a loss confirmed while a detach is already owed (an uncertain attach) closes the fd the same way; the
+         * detach stays owed and no new lease is asked until it is acknowledged */
         DLOG(d, "lease lost (%s): closed, acquired again%s", qerr == EACCES ? "not current master: the gpu0r released "
-             "the panel" : "revoked: the gpu0r released the panel or was replaced", d->attached ? " after its attach "
-             "is detached" : "");
+             "the panel" : "revoked: the gpu0r released the panel or was replaced",
+             d->attached || d->detach_owed ? " after the owed detach is acknowledged" : "");
         if (d->attached) {
             d->attached = false;
             d->detach_owed = true;
@@ -347,7 +352,7 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     }
     if (d->attached) return d->status;
     if (d->lfd < 0) {
-        if (now_ms < d->next_lease) return d->status;
+        if (disp_now(d) < d->next_lease) return d->status;
         char line[64], reply[PANEL_REPLY_MAX];
         int fd = -1;
         snprintf(line, sizeof(line), "panel lease %s", d->connector);
@@ -361,8 +366,12 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
             DLOG(d, "%s", reply);
         } else {
             if (fd >= 0) close(fd);
-            if (d->first_fail < 0) d->first_fail = now_ms;
-            d->next_lease = now_ms + (now_ms - d->first_fail < DISP_RETRY_FAST_FOR_MS ? DISP_RETRY_FAST_MS : DISP_RETRY_SLOW_MS);
+            /* U4 R6: the retry is scheduled from the refusal (the reply, or the request's failure), read now; the fast
+             * window from the first refusal of this attempt */
+            const double refused_at = disp_now(d);
+            if (d->first_fail < 0) d->first_fail = refused_at;
+            d->next_lease = refused_at + (refused_at - d->first_fail < DISP_RETRY_FAST_FOR_MS ? DISP_RETRY_FAST_MS
+                                                                                            : DISP_RETRY_SLOW_MS);
             d->status = DISP_WAITING_LEASE;
             if (!d->waiting_said) DLOG(d, "waiting-lease: %s: %s", line, r ? strerror(-r) : reply);
             d->waiting_said = true;
@@ -372,7 +381,7 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     /* U4 R5 (QMAC 20261207T175527Z finding 2): probe-empty with a held lease is probed again at a bounded pace
      * (DISP_REPROBE_MS) whether or not a hotplug event arrives: without an event socket (qdev-disp's 250 ms status poll)
      * a connector that stays connected while its modes appear has no event at all */
-    const bool reprobe = d->status == DISP_PROBE_EMPTY && now_ms >= d->next_probe;
+    const bool reprobe = d->status == DISP_PROBE_EMPTY && disp_now(d) >= d->next_probe;
     if (!d->probe_due && !hp && !reprobe) return d->status;
     d->probe_due = false;
     probe_t *p = calloc(1, sizeof(*p));
@@ -383,7 +392,7 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
                                  "or every 1 s");
         d->empty_said = true;
         d->status = DISP_PROBE_EMPTY;
-        d->next_probe = now_ms + DISP_REPROBE_MS;
+        d->next_probe = disp_now(d) + DISP_REPROBE_MS;   /* U4 R6: from the empty probe's return, read now */
         free(p);
         return d->status;
     }
@@ -417,8 +426,11 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
 int disp_next_ms(const disp_t *d)
 {
     const double now_ms = disp_now(d);
-    if (d->status == DISP_WAITING_LEASE && d->lfd < 0) {
-        double w = ceil(d->next_lease - now_ms);
+    double due = -1;                     /* the next scheduled event, -1 none */
+    if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
+    if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
+    if (due >= 0) {
+        double w = ceil(due - now_ms);
         if (w < 0) w = 0;
         if (w < DISP_POLL_MS) return (int)w;
     }
