@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -25,6 +26,9 @@ struct disp {
                                        * detach, an unanswered attach, an attach of a lost lease): nothing new is
                                        * attached before it is */
     bool detach_said;                 /* log latch: one line per owed streak */
+    bool query_said;                  /* U4 R3 log latch: one line per failed-lease-query streak */
+    unsigned exit_budget_ms;          /* U4 R3: disp_free's budget (cfg, else DISP_EXIT_MS) */
+    double deadline;                  /* U4 R3: monotonic ms; requests end by then (0: none) */
     bool have_view, was_active, was_connected;
     double next_lease;                /* no lease request before this time */
     double first_fail;                /* the first refusal of this attempt (-1 none) */
@@ -44,6 +48,7 @@ disp_t *disp_new(const disp_cfg_t *cfg)
     snprintf(d->status_path, sizeof(d->status_path), "%s/class/drm/%s-%s/status", cfg->sysfs_root ? cfg->sysfs_root : "/sys",
              d->card, d->connector);
     d->slot = cfg->slot;
+    d->exit_budget_ms = cfg->exit_budget_ms ? cfg->exit_budget_ms : DISP_EXIT_MS;
     d->lfd = -1;
     d->first_fail = -1;
     return d;
@@ -51,11 +56,26 @@ disp_t *disp_new(const disp_cfg_t *cfg)
 
 /* U4 R2 (QMAC 20261207T163236Z finding 2): "display <k> detach"; true once acknowledged: "ok ..." or "err not-attached"
  * (the slot holds nothing: the outcome a detach wants).  Any other reply, or none, leaves it owed. */
+static double disp_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+/* the bound of the next request: DISP_REQUEST_MS, capped by the deadline when one is set (U4 R3); 0 = none left */
+static int request_ms(const disp_t *d)
+{
+    if (d->deadline <= 0) return DISP_REQUEST_MS;
+    double left = d->deadline - disp_mono_ms();
+    return left <= 0 ? 0 : left < DISP_REQUEST_MS ? (int)ceil(left) : DISP_REQUEST_MS;
+}
 static bool send_detach(disp_t *d, const char *why)
 {
     char line[64], reply[PANEL_REPLY_MAX] = "";
     snprintf(line, sizeof(line), "display %u detach", d->slot);
-    int r = panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS);
+    int ms = request_ms(d);
+    if (ms <= 0) return false;                     /* the exit budget is spent */
+    int r = panel_request(d->control, line, reply, sizeof(reply), ms);
     bool acked = r == 0 && (!strncmp(reply, "ok", 2) || !strcmp(reply, "err not-attached"));
     if (acked || !d->detach_said)
         DLOG(d, "%s: %s: %s%s", why, line, r ? strerror(-r) : reply, acked ? "" : " (owed: retried at every pass)");
@@ -87,13 +107,19 @@ static void go_idle(disp_t *d, const char *why)
 void disp_free(disp_t *d)
 {
     if (!d) return;
+    /* U4 R3 (QMAC 20261207T172726Z finding 2): one monotonic deadline for the whole exit, the first detach attempt
+     * included; every request and pause is capped by what is left; an owed detach still unacknowledged at the deadline
+     * is logged.  The lease is closed after the first attempt, as go_idle always does. */
+    d->deadline = disp_mono_ms() + d->exit_budget_ms;
     go_idle(d, "exit");
-    /* an owed detach is retried at exit for the v-aux fast window (20 ms for 3 s), then left logged */
-    for (int i = 0; d->detach_owed && i < DISP_RETRY_FAST_FOR_MS / DISP_RETRY_FAST_MS; i++) {
-        usleep(DISP_RETRY_FAST_MS * 1000);
+    while (d->detach_owed) {
+        double left = d->deadline - disp_mono_ms();
+        if (left <= 0) break;
+        usleep((useconds_t)((left < DISP_RETRY_FAST_MS ? left : DISP_RETRY_FAST_MS) * 1000));
         if (send_detach(d, "exit")) d->detach_owed = false;
     }
-    if (d->detach_owed) DLOG(d, "exit: display %u detach still unacknowledged", d->slot);
+    if (d->detach_owed)
+        DLOG(d, "exit: display %u detach still unacknowledged after %u ms", d->slot, d->exit_budget_ms);
     free(d);
 }
 
@@ -101,13 +127,23 @@ void disp_free(disp_t *d)
  * (drm_lease.c drm_mode_get_lease_ioctl); a revoked lease lists none (_drm_lease_revoke), and so do the lessees of a
  * released master (drm_auth.c drm_master_release: a gpu0r that gave the panel up, exited or was replaced); GET_LEASE is
  * DRM_MASTER (drm_ioctl.c), so a lessee whose lease owner is no longer the device's master is refused.  Lost either way. */
-static bool lease_held(const disp_t *d)
+/* U4 R3 (QMAC 20261207T172726Z finding 1): libdrm's drmModeGetLease returns NULL also when its allocation or the ioctl
+ * fails for another reason; only an empty list (revoked) or EACCES (drm_ioctl_permit: the lessee is not current master;
+ * U5's release ends every lease before the panel's DROP_MASTER, and drm_master_release revokes a released master's
+ * lessees) are a lost lease.  Any other failure is unknown: the lease is kept and asked again at the next pass. */
+typedef enum { LEASE_HELD, LEASE_LOST, LEASE_UNKNOWN } lease_state_t;
+static lease_state_t lease_state(const disp_t *d, int *err)
 {
+    errno = 0;
     drmModeObjectListPtr l = drmModeGetLease(d->lfd);
-    if (!l) return false;
+    if (!l) {
+        *err = errno ? errno : EIO;
+        return *err == EACCES ? LEASE_LOST : LEASE_UNKNOWN;
+    }
     bool held = l->count > 0;
     drmFree(l);
-    return held;
+    *err = 0;
+    return held ? LEASE_HELD : LEASE_LOST;
 }
 
 static bool read_connected(const disp_t *d)
@@ -252,9 +288,19 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
     }
     /* U4 R2 finding 1: a lease revoked under an unchanged owner (the gpu0r gave the panel up and took it again between
      * passes, or was replaced) is closed and acquired again; an attach made under it is detached first */
-    if (d->lfd >= 0 && !lease_held(d)) {
-        DLOG(d, "lease lost (revoked: the gpu0r released the panel or was replaced): closed, acquired again%s",
-             d->attached ? " after its attach is detached" : "");
+    int qerr = 0;
+    lease_state_t ls = d->lfd >= 0 ? lease_state(d, &qerr) : LEASE_HELD;
+    if (ls == LEASE_UNKNOWN) {
+        if (!d->query_said) DLOG(d, "lease query failed (%s): the lease is kept, asked again at the next pass",
+                                 strerror(qerr));
+        d->query_said = true;
+    } else if (d->lfd >= 0) {
+        d->query_said = false;
+    }
+    if (ls == LEASE_LOST) {
+        DLOG(d, "lease lost (%s): closed, acquired again%s", qerr == EACCES ? "not current master: the gpu0r released "
+             "the panel" : "revoked: the gpu0r released the panel or was replaced", d->attached ? " after its attach "
+             "is detached" : "");
         if (d->attached) {
             d->attached = false;
             d->detach_owed = true;
