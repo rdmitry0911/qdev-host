@@ -11,7 +11,8 @@
  *     every 20 ms for 3 s, then every 1 s (the v-aux policy) - status waiting-lease;
  *   - lease held, not attached: a forced probe as lessee (GETCONNECTOR with count_modes 0: the lessee is master while
  *     its lessor is) gives the modes, the physical size and the EDID; no mode: status probe-empty, retried on the next
- *     hotplug event or poll; else "display <k> attach ..." (below) on the gpu0r - "ok": status attached; "err no-slot":
+ *     hotplug event or the paced re-probe (U4 R5); else "display <k> attach ..." (below) on the gpu0r - "ok": status
+ *     attached; "err no-slot":
  *     status no-slot, the lease closed, logged once, nothing more until the owner or the connection changes; any other
  *     refusal: status attach-refused, the lease closed, retried at the next change or hotplug event;
  *   - inactive or disconnected: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is
@@ -22,13 +23,43 @@
  *     even though display-owner still names this VM (the gpu0r gave the panel up and took it again between passes,
  *     restarted, or was replaced);
  *   - a detach is owed until it is acknowledged ("ok ..." or "err not-attached"): a refused or unanswered one is retried
- *     at every pass (the lease is closed at once all the same), and nothing is attached before it is acknowledged; an
- *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.
+ *     at every pass, and nothing is attached before it is acknowledged; an attach that got no answer (the gpu0r may have
+ *     applied it) and the attach of a lost lease owe one too.  What happens to the lease meanwhile is decided by the
+ *     lease state AT EACH PASS (U4 R6, the state machine below), not when the detach became owed.
  *   U4 R5 (QMAC 20261207T175527Z): probe-empty with a held lease is probed again every DISP_REPROBE_MS, event or not
- *     (the no-uevent status poll has no event for a connector that stays connected while its modes appear).  The lease
- *     state decides an owed detach's fd: an active uncertain attach keeps its lease while the detach is owed (the same
- *     lease is attached again after the acknowledgement); a lost lease is closed at once, and no new lease is asked
- *     while the detach is owed; deactivation and exit close the lease after the first detach attempt.
+ *     (the no-uevent status poll has no event for a connector that stays connected while its modes appear).
+ *
+ * U4 R6 (QMAC 20261207T182431Z; lane L124): the state machine.  Every pass re-evaluates, in this order:
+ *   1. activity: active (display-owner names this VM) and connected, or not;
+ *   2. the lease NOW (active only, at every pass, whatever is owed): none (no fd), held (GET_LEASE lists objects),
+ *      lost (an empty list, or EACCES: not current master), unknown (any other failed query);
+ *   3. the obligation: nothing; an owed detach (from an uncertain attach, a lost lease while attached, a refused or
+ *      unanswered detach); attached;
+ *   4. the reply of the one request the pass makes (ok / err-kind / malformed / timeout / transport or no reply).
+ *   Inactive or disconnected: an attach becomes an owed detach; the owed detach is sent (acknowledged: cleared; any
+ *     other outcome: still owed, retried at every inactive pass); the lease is closed after that attempt; idle.  A
+ *     reactivation attaches nothing before the owed detach is acknowledged.
+ *   Active, lease lost: the fd is closed in that pass, whatever is owed; an attach becomes an owed detach.
+ *   Active, then (whatever the lease state, lost included) an owed detach is sent first:
+ *     acknowledged: cleared; the pass goes on;
+ *     any other outcome: still owed; the pass ends: no lease request, probe or attach (the fd is kept if the lease is
+ *     held or unknown, it was closed above if lost, there is none if none).
+ *   Active, lease unknown: the pass ends here (fd, state and an unacted hotplug event kept).
+ *   Active, nothing owed: no-slot waits for a change of owner or connection; attach-refused waits for a hotplug event;
+ *     attached: nothing; no lease: "panel lease" (granted with a descriptor: held, probe due; any other outcome:
+ *     waiting-lease); held, not attached: probe when due (a fresh lease, a hotplug event, or the paced re-probe of
+ *     probe-empty), then "display <k> attach" (ok: attached; "err no-slot": no-slot, lease closed; other err:
+ *     attach-refused, lease closed; malformed, timeout, transport or no reply: uncertain: the lease kept, a detach owed,
+ *     the probe due again after its acknowledgement).
+ *   Exit (disp_free): as inactive, under one monotonic exit deadline (DISP_EXIT_MS by default) that bounds the first
+ *     detach attempt, its retries and their pauses; the lease is closed after the first attempt.
+ * Deadlines, each read from the schedule clock (cfg.clock_ms, CLOCK_MONOTONIC by default) at the event it measures:
+ *   the lease retry: DISP_RETRY_FAST_MS after a refusal, DISP_RETRY_SLOW_MS once DISP_RETRY_FAST_FOR_MS have passed
+ *     since the first refusal of the attempt (both read when the refusal arrives);
+ *   the paced re-probe: DISP_REPROBE_MS after an empty probe returned (read when it returned); a hotplug event probes at
+ *     once;
+ *   the request bound (DISP_REQUEST_MS, panel_request's one deadline from the request's start) and the exit deadline
+ *     (from disp_free's start) bound real waits and use CLOCK_MONOTONIC.
  *   U4 R4 (QMAC 20261207T173754Z): an unknown lease observation changes nothing that pass (no probe, attach, lease
  *     request or close); an owed detach is still retried first (precedence: it only removes a state); a hotplug event a
  *     pass does not act on is kept for the next one; an attach answered with neither "ok..." nor "err ..." is uncertain
