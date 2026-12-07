@@ -68,6 +68,15 @@
  *   DF-25 "ok lease ..." without a descriptor is no lease: waiting-lease, retried; the next grant attaches
  *   DF-26 disp_free with a gpu0r whose detach reply never ends and is always readable: within the exit budget, lease
  *         closed
+ * U4 R5 (QMAC 20261207T175527Z HOLD):
+ *   DF-27 active, an uncertain (unanswered) attach keeps its lease; the owed detach is then refused ("err busy"): the
+ *         same fd is kept, nothing is attached while it is owed; once acknowledged the same lease is probed and
+ *         attached again
+ *   DF-28 attached, the lease confirmed lost (revoked); the owed detach is refused: the old fd is closed, no new lease
+ *         is asked while it is owed; once acknowledged a new lease is asked and attached
+ *   DF-29 the no-uevent fallback: connected, owner unchanged, no hotplug event ever; the first probe finds no mode,
+ *         modes appear later: a paced re-probe (DISP_REPROBE_MS) attaches once, and nothing is probed or attached
+ *         again after it
  *   DF-19 disp_free with an owed detach to a gpu0r that accepts and stays silent: the lease is closed and disp_free
  *         returns within its exit budget (300 ms here), the initial attempt included
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -744,6 +753,63 @@ int main(void)
           "DF-26 disp_free with an endless, always readable detach reply: %.0f ms (budget 300), %d request(s), the lease "
           "closed (fd %d now '%s')", took26, G.detaches, lfd26, target);
     usleep(2100 * 1000);                           /* the stand-in's stream thread ends */
+
+    /* DF-27 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);                        /* the attach goes unanswered: uncertain, the lease kept */
+    int fd27 = disp_lease_fd(d);
+    pthread_mutex_lock(&G.mu);
+    G.attach_reply[0] = 0;
+    snprintf(G.detach_reply, sizeof(G.detach_reply), "err busy");
+    pthread_mutex_unlock(&G.mu);
+    disp_step(d, 250, false); disp_step(d, 500, false);
+    bool owed27 = disp_lease_fd(d) == fd27 && G.attaches == 1 && G.detaches == 2 && G.leases == 1;
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 750, false);
+    CHECK(fd27 >= 0 && owed27 && st == DISP_ATTACHED && G.detaches == 3 && G.attaches == 2 && G.leases == 1 &&
+          disp_lease_fd(d) == fd27, "DF-27 uncertain attach, owed detach refused: the same fd kept and nothing attached "
+          "while owed (%d); acknowledged: attached again on the same lease (%s, attaches %d, leases %d)", owed27,
+          disp_status_name(st), G.attaches, G.leases);
+    disp_free(d);
+
+    /* DF-28 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    int fd28 = disp_lease_fd(d);
+    char fdlink[64], fdtarget[256] = "";
+    snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd28);
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "err busy"); pthread_mutex_unlock(&G.mu);
+    revoke_all();
+    disp_step(d, 250, false); disp_step(d, 500, false);
+    ssize_t fl = readlink(fdlink, fdtarget, sizeof(fdtarget) - 1);
+    if (fl > 0) fdtarget[fl] = 0;
+    bool owed28 = disp_lease_fd(d) < 0 && !strstr(fdtarget, "stand-in-lessee") && G.leases == 1 && G.detaches == 2 &&
+                  G.attaches == 1;
+    pthread_mutex_lock(&G.mu); G.detach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 750, false);
+    CHECK(owed28 && st == DISP_ATTACHED && G.detaches == 3 && G.leases == 2 && G.attaches == 2,
+          "DF-28 lease lost, owed detach refused: the old fd closed, no new lease while owed (%d); acknowledged: a new "
+          "lease and attach (%s, leases %d, attaches %d)", owed28, disp_status_name(st), G.leases, G.attaches);
+    disp_free(d);
+
+    /* DF-29 */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    pre = st == DISP_PROBE_EMPTY && disp_lease_fd(d) >= 0;
+    monitor();                                     /* modes appear; no hotplug event (no uevent socket) */
+    int attached_at = -1;
+    for (int t = 250; t <= 3000; t += 250) {
+        st = disp_step(d, t, false);
+        if (st == DISP_ATTACHED && attached_at < 0) attached_at = t;
+    }
+    CHECK(pre && attached_at > 0 && attached_at <= DISP_REPROBE_MS + 250 && G.attaches == 1 && P.probes == 1 &&
+          st == DISP_ATTACHED, "DF-29 no event: probe-empty re-probed at %d ms (pace %d ms), one attach (%d), no probe "
+          "after it (%d)", attached_at, DISP_REPROBE_MS, G.attaches, P.probes);
+    disp_free(d);
     reset_gpu();
 
     G.stop = true;

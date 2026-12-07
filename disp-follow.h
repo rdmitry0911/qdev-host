@@ -69,6 +69,7 @@ typedef struct {
     unsigned exit_budget_ms;          /* U4 R3: disp_free's whole budget for an owed detach; 0 = DISP_EXIT_MS */
 } disp_cfg_t;
 #define DISP_EXIT_MS 3000             /* U4 R3: the v-aux fast window, as one monotonic deadline at exit */
+#define DISP_REPROBE_MS 1000          /* U4 R5: probe-empty with a lease is probed again at this pace, event or not */
 
 typedef enum { DISP_IDLE, DISP_WAITING_LEASE, DISP_PROBE_EMPTY, DISP_ATTACHED, DISP_NO_SLOT, DISP_ATTACH_REFUSED } disp_status_t;
 
