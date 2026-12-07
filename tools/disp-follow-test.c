@@ -1,0 +1,380 @@
+/* disp-follow-test - L118 U4: the per-connector display process (disp-follow.c) against a stand-in gpu0r.
+ *
+ * Production disp-follow.c (and panel-owner.c's panel_request_fd) with:
+ *   - a stand-in gpu0r: a real unix control socket served by a thread of this process, answering "panel lease" with a
+ *     lessee descriptor (a memfd) attached by SCM_RIGHTS as U5's qdev-host does, or with a configured refusal, and
+ *     recording the "display <k> attach|detach" lines (whose gpu0r side is U6);
+ *   - doubles of the lessee's DRM probe (GETRESOURCES, GETCONNECTOR, the EDID property blob);
+ *   - a display-owner file and a sysfs tree in a temporary directory, and the step clock given by the test.
+ * No DRM device, monitor, gpu0r process or guest: boundary doubles, not panel or E2E evidence.
+ *
+ * Contract sources (the oracle; not derived from disp-follow.c):
+ *   - design apple-virgl analysis/20261207-L118-HOST-EXTRA-DISPLAYS-FOLLOW-GUEST.md 4.3-4.6 and the coordinator's U4
+ *     brief (2026-12-07): follow display-owner (the v-aux rule: active while it names this VM), hotplug on the card,
+ *     lease from this VM's gpu0r, retry 20 ms for 3 s then 1 s (v-aux ACTIVE.md policy), detach then close the lease when
+ *     inactive or disconnected, no-slot terminal;
+ *   - Linux drm_connector.c drm_mode_getconnector: count_modes 0 by the current master forces a probe (a lessee is
+ *     current master while its lessor is, drm_auth.c); kobject uevent: "ACTION@DEVPATH\0KEY=VALUE\0...", the DRM
+ *     hotplug event carries SUBSYSTEM=drm and HOTPLUG=1 (drm_sysfs.c drm_sysfs_hotplug_event);
+ *   - DRM refresh (drm_modes.c drm_mode_vrefresh): clock * 1000 / (htotal * vtotal), x2 interlace, /2 doublescan;
+ *     EDID 1.4: serial at bytes 12..15 little-endian, display product name descriptor tag 0xFC in the four 18-byte
+ *     descriptors at 54, text ended by 0x0A and padded with spaces;
+ *   - the guest mode rule of the UD2-W7H provider (qdev-host 61b532e): no interlace/doublescan, preferred first, equal
+ *     (w, h, floor(Hz * 65536 + 0.5)) dropped.
+ *
+ *   DF-01 owner = this VM and connected: one "panel lease HDMI-A-1", a probe on the lessee's fd, one
+ *         "display 1 attach ..." with the guest list, mm, serial and name; status attached
+ *   DF-02 the owner changes to another VM: "display 1 detach", then the lease closed; status idle; no lease asked
+ *   DF-03 the connector disconnects (a hotplug event): detach, lease closed
+ *   DF-04 a connect while another VM owns the panel: nothing asked
+ *   DF-05 "err no-slot": status no-slot, the lease closed, no further request until the owner changes
+ *   DF-06 the lease refused: retried every 20 ms for 3 s, then every 1 s; the next grant attaches
+ *   DF-07 uevent: a drm change of this card with HOTPLUG=1 is a hotplug; another card, no HOTPLUG, another subsystem
+ *         are not
+ *   DF-08 connected with no mode: status probe-empty, the lease held, no attach; re-probed on a hotplug event
+ *   DF-09 the panel back with this VM: a new lease and attach
+ *   DF-10 another attach refusal: status attach-refused, lease closed; retried on the next hotplug event
+ *   DF-11 disp_free while attached: detach, lease closed
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+#define drmModeGetResources t_drmModeGetResources
+#define drmModeGetConnector t_drmModeGetConnector
+#define drmModeGetProperty t_drmModeGetProperty
+#define drmModeGetPropertyBlob t_drmModeGetPropertyBlob
+#include "disp-follow.c"
+
+static int checks, failures;
+#define CHECK(c, ...) do { checks++; if (c) printf("PASS "); else { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); } \
+                           printf(__VA_ARGS__); printf("\n"); } while (0)
+
+/* ------------------------------------------------------------------ the lessee's DRM probe (doubles) */
+static struct {
+    int nmodes;
+    drmModeModeInfo modes[8];
+    uint32_t mm_w, mm_h;
+    uint8_t edid[128];
+    bool with_edid;
+    int probes;                       /* GETCONNECTOR calls (forced probes) */
+    int probe_fd;                     /* the fd of the last one */
+} P;
+drmModeResPtr t_drmModeGetResources(int fd)
+{
+    drmModeResPtr r = calloc(1, sizeof(*r));      /* a lessee sees its leased objects only */
+    r->count_connectors = 1; r->connectors = calloc(1, sizeof(uint32_t)); r->connectors[0] = 2;
+    r->count_crtcs = 1; r->crtcs = calloc(1, sizeof(uint32_t)); r->crtcs[0] = 39;
+    return r;
+}
+drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
+{
+    if (id != 2) { errno = ENOENT; return NULL; }
+    P.probes++; P.probe_fd = fd;
+    drmModeConnectorPtr c = calloc(1, sizeof(*c));
+    c->connector_id = 2; c->connector_type = DRM_MODE_CONNECTOR_HDMIA; c->connector_type_id = 1;
+    c->connection = P.nmodes ? DRM_MODE_CONNECTED : DRM_MODE_CONNECTED;
+    c->mmWidth = P.mm_w; c->mmHeight = P.mm_h;
+    c->count_modes = P.nmodes;
+    c->modes = calloc(P.nmodes ? (size_t)P.nmodes : 1, sizeof(drmModeModeInfo));
+    memcpy(c->modes, P.modes, sizeof(drmModeModeInfo) * (size_t)P.nmodes);
+    c->count_props = 1; c->props = calloc(1, sizeof(uint32_t)); c->prop_values = calloc(1, sizeof(uint64_t));
+    c->props[0] = 700; c->prop_values[0] = P.with_edid ? 800 : 0;
+    return c;
+}
+drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
+{
+    if (id != 700) return NULL;
+    drmModePropertyPtr p = calloc(1, sizeof(*p));
+    p->prop_id = 700; snprintf(p->name, sizeof(p->name), "EDID"); p->flags = DRM_MODE_PROP_BLOB;
+    return p;
+}
+drmModePropertyBlobPtr t_drmModeGetPropertyBlob(int fd, uint32_t id)
+{
+    if (id != 800 || !P.with_edid) return NULL;
+    drmModePropertyBlobPtr b = calloc(1, sizeof(*b));
+    b->id = 800; b->length = sizeof(P.edid); b->data = malloc(sizeof(P.edid));
+    memcpy(b->data, P.edid, sizeof(P.edid));
+    return b;
+}
+static drmModeModeInfo mode(uint16_t w, uint16_t h, uint32_t clock, uint16_t ht, uint16_t vt, uint32_t flags, bool pref)
+{
+    drmModeModeInfo m = { 0 };
+    m.hdisplay = w; m.vdisplay = h; m.clock = clock; m.htotal = ht; m.vtotal = vt; m.flags = flags;
+    m.type = DRM_MODE_TYPE_DRIVER | (pref ? DRM_MODE_TYPE_PREFERRED : 0);
+    return m;
+}
+/* the monitor: DRM order puts 1920x1080 first; the preferred 2560x1440 second; an interlaced and a duplicate entry */
+static void monitor(void)
+{
+    memset(&P, 0, sizeof(P));
+    P.nmodes = 5;
+    P.modes[0] = mode(1920, 1080, 148500, 2200, 1125, 0, false);                        /* 60 Hz */
+    P.modes[1] = mode(2560, 1440, 244800, 2720, 1500, 0, true);                         /* 60 Hz, preferred */
+    P.modes[2] = mode(1920, 1080, 74250, 2200, 1125, DRM_MODE_FLAG_INTERLACE, false);   /* 60 Hz interlaced */
+    P.modes[3] = mode(1920, 1080, 148500, 2200, 1125, 0, false);                        /* the same as [0] */
+    P.modes[4] = mode(1280, 720, 90000, 1600, 750, 0, false);                           /* 75 Hz */
+    P.mm_w = 600; P.mm_h = 340;
+    P.with_edid = true;
+    P.edid[0] = 0x00; for (int i = 1; i < 7; i++) P.edid[i] = 0xff; P.edid[7] = 0x00;
+    P.edid[12] = 0x04; P.edid[13] = 0x03; P.edid[14] = 0x02; P.edid[15] = 0x01;            /* serial 0x01020304 */
+    uint8_t *dsc = P.edid + 54 + 18;                                                    /* the second descriptor */
+    dsc[0] = 0; dsc[1] = 0; dsc[2] = 0; dsc[3] = 0xFC; dsc[4] = 0;
+    const char *nm = "DELL U2720Q\n";
+    memset(dsc + 5, ' ', 13);
+    memcpy(dsc + 5, nm, strlen(nm));
+}
+static const char *kExpectedModes = "2560x1440@60.000000,1920x1080@60.000000,1280x720@75.000000";
+
+/* ------------------------------------------------------------------ the stand-in gpu0r */
+static struct {
+    pthread_mutex_t mu;
+    char path[300];
+    int lfd;
+    volatile bool stop;
+    char lease_reply[128];            /* "" = grant */
+    char attach_reply[128];
+    int leases, attaches, detaches, granted;
+    char last_attach[1024];
+    char lines[64][160]; int nlines;
+} G = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static void g_send_fd(int c, const char *line, int fd)
+{
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    memset(&u, 0, sizeof(u));
+    struct iovec iov = { .iov_base = (void *)line, .iov_len = strlen(line) };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &fd, sizeof(int));
+    if (sendmsg(c, &m, MSG_NOSIGNAL) < 0) perror("stand-in sendmsg");
+}
+static void *g_serve(void *arg)
+{
+    (void)arg;
+    while (!G.stop) {
+        struct pollfd p = { .fd = G.lfd, .events = POLLIN };
+        if (poll(&p, 1, 50) <= 0) continue;
+        int c = accept4(G.lfd, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        char line[1024]; size_t n = 0; char ch;
+        while (n + 1 < sizeof(line) && recv(c, &ch, 1, 0) == 1 && ch != '\n') line[n++] = ch;
+        line[n] = 0;
+        pthread_mutex_lock(&G.mu);
+        if (G.nlines < 64) snprintf(G.lines[G.nlines++], sizeof(G.lines[0]), "%.150s", line);
+        if (!strncmp(line, "panel lease ", 12)) {
+            G.leases++;
+            if (G.lease_reply[0]) { char r[160]; snprintf(r, sizeof(r), "%s\n", G.lease_reply); send(c, r, strlen(r), MSG_NOSIGNAL); }
+            else {
+                int fd = memfd_create("stand-in-lessee", MFD_CLOEXEC);
+                char r[1100]; snprintf(r, sizeof(r), "ok lease %d connector %s crtc 39\n", ++G.granted, line + 12);
+                g_send_fd(c, r, fd);
+                close(fd);
+            }
+        } else if (strstr(line, " attach ")) {
+            G.attaches++;
+            snprintf(G.last_attach, sizeof(G.last_attach), "%s", line);
+            char r[160]; snprintf(r, sizeof(r), "%s\n", G.attach_reply[0] ? G.attach_reply : "ok attached");
+            send(c, r, strlen(r), MSG_NOSIGNAL);
+        } else if (strstr(line, " detach")) {
+            G.detaches++;
+            send(c, "ok detached\n", 12, MSG_NOSIGNAL);
+        } else send(c, "err unknown\n", 12, MSG_NOSIGNAL);
+        pthread_mutex_unlock(&G.mu);
+        close(c);
+    }
+    return NULL;
+}
+static int nth_line(const char *prefix)   /* the index of the last recorded line starting with prefix; -1 none */
+{
+    int at = -1;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.nlines; i++) if (!strncmp(G.lines[i], prefix, strlen(prefix))) at = i;
+    pthread_mutex_unlock(&G.mu);
+    return at;
+}
+
+/* ------------------------------------------------------------------ the files */
+static char dir[256], owner_file[300], status_file[400];
+static void put(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    fputs(text, f);
+    fclose(f);
+}
+static void set_owner(const char *id) { char b[64]; snprintf(b, sizeof(b), "%s\n", id); put(owner_file, b); }
+static void set_status(const char *s) { char b[64]; snprintf(b, sizeof(b), "%s\n", s); put(status_file, b); }
+static disp_cfg_t cfg;
+static void reset_gpu(void)
+{
+    pthread_mutex_lock(&G.mu);
+    G.lease_reply[0] = 0; G.attach_reply[0] = 0;
+    G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
+    pthread_mutex_unlock(&G.mu);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    snprintf(dir, sizeof(dir), "/tmp/disp-follow-XXXXXX");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
+    snprintf(owner_file, sizeof(owner_file), "%s/display-owner", dir);
+    char p[400];
+    snprintf(p, sizeof(p), "%s/class", dir); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/class/drm", dir); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/class/drm/card2-HDMI-A-1", dir); mkdir(p, 0755);
+    snprintf(status_file, sizeof(status_file), "%s/class/drm/card2-HDMI-A-1/status", dir);
+    snprintf(p, sizeof(p), "%s/101-gpu0r", dir); mkdir(p, 0755);
+    snprintf(G.path, sizeof(G.path), "%s/101-gpu0r/control.sock", dir);
+    G.lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(G.path) >= sizeof(a.sun_path)) { fprintf(stderr, "socket path too long\n"); return 2; }
+    memcpy(a.sun_path, G.path, strlen(G.path) + 1);
+    if (G.lfd < 0 || bind(G.lfd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(G.lfd, 8) < 0) { perror("stand-in"); return 2; }
+    pthread_t th;
+    pthread_create(&th, NULL, g_serve, NULL);
+    cfg = (disp_cfg_t){ .vmid = "101", .connector = "HDMI-A-1", .card = "card2", .control = G.path, .slot = 1,
+                        .owner_file = owner_file, .sysfs_root = dir };
+
+    /* DF-01 */
+    monitor(); reset_gpu(); set_owner("101"); set_status("connected");
+    disp_t *d = disp_new(&cfg);
+    disp_status_t st = disp_step(d, 0, false);
+    char want[512];
+    snprintf(want, sizeof(want), "display 1 attach %s mm=600x340 serial=16909060 name=DELL%%20U2720Q", kExpectedModes);
+    CHECK(G.leases == 1 && nth_line("panel lease HDMI-A-1") == 0 && disp_lease_fd(d) >= 0 && P.probes == 1 &&
+          P.probe_fd == disp_lease_fd(d), "DF-01 one lease asked (%d), held (fd %d), probed on the lessee's fd (%d probes)",
+          G.leases, disp_lease_fd(d), P.probes);
+    CHECK(G.attaches == 1 && !strcmp(G.last_attach, want) && st == DISP_ATTACHED, "DF-01 one attach: '%s' (status %s)",
+          G.last_attach, disp_status_name(st));
+    /* DF-02 */
+    set_owner("102");
+    st = disp_step(d, 300, false);
+    int det = nth_line("display 1 detach");
+    CHECK(G.detaches == 1 && det > nth_line("display 1 attach") && disp_lease_fd(d) < 0 && st == DISP_IDLE &&
+          G.leases == 1, "DF-02 owner 102: detach (%d), lease closed (fd %d), status %s, no lease asked (%d)", G.detaches,
+          disp_lease_fd(d), disp_status_name(st), G.leases);
+    /* DF-04 */
+    st = disp_step(d, 600, true);
+    CHECK(G.leases == 1 && G.attaches == 1 && st == DISP_IDLE, "DF-04 connected while 102 owns the panel: nothing asked "
+          "(leases %d, attaches %d)", G.leases, G.attaches);
+    /* DF-09 */
+    set_owner("101");
+    st = disp_step(d, 900, false);
+    CHECK(G.leases == 2 && G.attaches == 2 && disp_lease_fd(d) >= 0 && st == DISP_ATTACHED, "DF-09 the panel back with "
+          "101: a new lease (%d) and attach (%d)", G.leases, G.attaches);
+    /* DF-03 */
+    set_status("disconnected");
+    st = disp_step(d, 1000, true);
+    CHECK(G.detaches == 2 && disp_lease_fd(d) < 0 && st == DISP_IDLE, "DF-03 disconnected: detach (%d), lease closed, "
+          "status %s", G.detaches, disp_status_name(st));
+    /* DF-11 */
+    set_status("connected");
+    st = disp_step(d, 1100, true);
+    int dets = G.detaches;
+    disp_free(d);
+    CHECK(st == DISP_ATTACHED && G.detaches == dets + 1, "DF-11 freed while attached: detach (%d -> %d)", dets, G.detaches);
+
+    /* DF-05 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    snprintf(G.attach_reply, sizeof(G.attach_reply), "err no-slot");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    disp_step(d, 250, false); disp_step(d, 500, true);
+    CHECK(st == DISP_NO_SLOT && disp_status(d) == DISP_NO_SLOT && G.leases == 1 && G.attaches == 1 &&
+          disp_lease_fd(d) < 0, "DF-05 no-slot: status %s, one lease (%d) and attach (%d), lease closed",
+          disp_status_name(disp_status(d)), G.leases, G.attaches);
+    set_owner("102"); disp_step(d, 750, false);
+    set_owner("101"); disp_step(d, 1000, false);
+    CHECK(G.leases == 2 && G.attaches == 2, "DF-05 tried again once the owner changed (leases %d, attaches %d)", G.leases,
+          G.attaches);
+    disp_free(d);
+
+    /* DF-06 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    snprintf(G.lease_reply, sizeof(G.lease_reply), "err not-master");
+    d = disp_new(&cfg);
+    int fast_next = -1;
+    for (int t = 0; t < 3000; t += 20) {
+        st = disp_step(d, t, false);
+        if (t == 0) fast_next = disp_next_ms(d, 0);
+    }
+    int at_fast = G.leases;
+    disp_step(d, 3000, false);
+    disp_step(d, 3250, false);
+    disp_step(d, 3500, false);
+    disp_step(d, 3750, false);
+    int at_3750 = G.leases;
+    disp_step(d, 4000, false);
+    CHECK(st == DISP_WAITING_LEASE && fast_next == 20 && at_fast == 150, "DF-06 refused: status %s, retried every %d ms "
+          "for 3 s (%d requests)", disp_status_name(st), fast_next, at_fast);
+    CHECK(at_3750 == 151 && G.leases == 152, "DF-06 then every 1 s: %d requests up to 3.75 s (polls at 3.25/3.5/3.75 s ask "
+          "nothing), %d at 4 s", at_3750, G.leases);
+    pthread_mutex_lock(&G.mu); G.lease_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 5000, false);
+    CHECK(st == DISP_ATTACHED && G.attaches == 1 && disp_next_ms(d, 5000) <= DISP_POLL_MS, "DF-06 granted at 5 s: "
+          "attached (%s)", disp_status_name(st));
+    disp_free(d);
+
+    /* DF-07 */
+    d = disp_new(&cfg);
+    static const char ev_yes[] = "change@/devices/platform/soc/ae00000.display/drm/card2\0ACTION=change\0"
+                                 "DEVPATH=/devices/platform/soc/ae00000.display/drm/card2\0SUBSYSTEM=drm\0HOTPLUG=1\0"
+                                 "DEVNAME=dri/card2\0SEQNUM=4242\0";
+    static const char ev_other[] = "change@/devices/platform/soc/drm/card1\0ACTION=change\0"
+                                   "DEVPATH=/devices/platform/soc/drm/card1\0SUBSYSTEM=drm\0HOTPLUG=1\0";
+    static const char ev_nohp[] = "change@/devices/platform/soc/drm/card2\0ACTION=change\0"
+                                  "DEVPATH=/devices/platform/soc/drm/card2\0SUBSYSTEM=drm\0";
+    static const char ev_sub[] = "change@/devices/platform/soc/input/card2\0ACTION=change\0SUBSYSTEM=input\0HOTPLUG=1\0";
+    bool y = disp_uevent_is_hotplug(d, ev_yes, sizeof(ev_yes)), o = disp_uevent_is_hotplug(d, ev_other, sizeof(ev_other));
+    bool n = disp_uevent_is_hotplug(d, ev_nohp, sizeof(ev_nohp)), s = disp_uevent_is_hotplug(d, ev_sub, sizeof(ev_sub));
+    CHECK(y && !o && !n && !s, "DF-07 uevent: card2 hotplug %d, card1 %d, no HOTPLUG %d, other subsystem %d", y, o, n, s);
+    disp_free(d);
+
+    /* DF-08 */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    disp_step(d, 250, false);
+    CHECK(st == DISP_PROBE_EMPTY && disp_lease_fd(d) >= 0 && G.attaches == 0 && P.probes == 1, "DF-08 no mode: status %s, "
+          "lease held, no attach, one probe until a hotplug event (%d)", disp_status_name(st), P.probes);
+    monitor();
+    st = disp_step(d, 300, true);
+    CHECK(st == DISP_ATTACHED && G.attaches == 1 && G.leases == 1, "DF-08 the hotplug event's probe attaches (%s)",
+          disp_status_name(st));
+    disp_free(d);
+
+    /* DF-10 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    snprintf(G.attach_reply, sizeof(G.attach_reply), "err port busy");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    disp_step(d, 250, false);
+    CHECK(st == DISP_ATTACH_REFUSED && disp_lease_fd(d) < 0 && G.leases == 1 && G.attaches == 1, "DF-10 refused attach: "
+          "status %s, lease closed, nothing more without a change (%d, %d)", disp_status_name(st), G.leases, G.attaches);
+    pthread_mutex_lock(&G.mu); G.attach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 500, true);
+    CHECK(st == DISP_ATTACHED && G.leases == 2 && G.attaches == 2, "DF-10 retried on the hotplug event: %s",
+          disp_status_name(st));
+    disp_free(d);
+
+    G.stop = true;
+    pthread_join(th, NULL);
+    close(G.lfd);
+    unlink(G.path);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}
