@@ -4383,6 +4383,14 @@ static int pvg_slot_empty(PvgState *s, uint32_t port, bool *was)
     return 0;
 }
 
+/* L118 U6a R2 test support (selftest --display-ports, via dlsym): the next n slot replays fail at their attach, as a
+ * QMetal refusal would (QMAC 20261207T181846Z item 2). */
+static unsigned pvg_test_slot_replay_failures;
+__attribute__((visibility("default"))) void uniq_vgpu_test_fail_slot_replays(unsigned n)
+{
+    pvg_test_slot_replay_failures = n;
+}
+
 /* Every slot of the current Session made the plugin's: empty, or its last attach again.  0, or -EIO. */
 static int pvg_slots_apply(PvgState *s, const char *who)
 {
@@ -4396,9 +4404,12 @@ static int pvg_slots_apply(PvgState *s, const char *who)
             return -EIO;
         }
         if (s->slots[k].attached) {
-            if (pvg_slot_invoke(s, &at) != QMU_OK) {
+            const bool injected = pvg_test_slot_replay_failures > 0;
+            if (injected) pvg_test_slot_replay_failures--;
+            if (injected || pvg_slot_invoke(s, &at) != QMU_OK) {
                 pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: its display (%u mode(s)) could not be "
-                        "attached again: status %d\n", who, k, s->slots[k].nmodes, (int)at.status);
+                        "attached again: status %d%s\n", who, k, s->slots[k].nmodes, (int)at.status,
+                        injected ? " (test-injected failure)" : "");
                 s->slots[k].attached = false;
                 return -EIO;
             }
@@ -4440,21 +4451,11 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
     }
     next->attached = true;
     next->nmodes = a->nmodes;
-    for (uint32_t i = 0; i < a->nmodes; i++) {
-        const qdp_display_mode *m = &a->modes[i];
-        if (m->width < 1 || m->width > 0xffff || m->height < 1 || m->height > 0xffff || !(m->refresh_hz > 0.0)) {
-            free(next);
-            return -EINVAL;
-        }
-        next->modes[i] = (qmu_display_mode){ m->width, m->height, m->refresh_hz, 0 };
+    /* the list and descriptor (pvg-display-size.c): validated completely before anything is changed */
+    if (pvg_display_slot_attach(a, port, next->modes, &next->desc) != 0) {
+        free(next);
+        return -EINVAL;
     }
-    next->desc.struct_size = sizeof(next->desc);
-    /* the EDID serial, else QMetal's per-port default (device serial 1 + port); the size, else QMetal's 400 x 300 mm */
-    next->desc.settings.serial_num = a->has_serial ? a->serial : 1 + port;
-    next->desc.settings.size_mm_width = a->width_mm && a->height_mm ? (float)a->width_mm : 400.0f;
-    next->desc.settings.size_mm_height = a->width_mm && a->height_mm ? (float)a->height_mm : 300.0f;
-    memcpy(next->desc.name, a->name, sizeof(next->desc.name));
-    next->desc.name[sizeof(next->desc.name) - 1] = 0;
     /* a slot already connected is replaced: disconnected first */
     if (pvg_slot_empty(s, port, &was) != 0) {
         free(next);
