@@ -423,6 +423,15 @@ int t_ioctl(int fd, unsigned long req, ...)
 #endif
         return d;
     }
+#ifdef KCT_IOCTL_HOOK
+    /* a including test's model of another ioctl (kms-zc-cache-test.c: DMA_BUF_IOCTL_SYNC on a slot's dma-buf);
+     * true: handled, the hook's result is returned */
+    {
+        va_list ap; va_start(ap, req); void *arg = va_arg(ap, void *); va_end(ap);
+        int r = 0;
+        if (KCT_IOCTL_HOOK(fd, req, arg, &r)) return r;
+    }
+#endif
     errno = ENOTTY; return -1;
 }
 
