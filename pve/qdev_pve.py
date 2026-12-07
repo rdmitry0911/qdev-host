@@ -777,11 +777,19 @@ def check_source_extras(vmid: int, conf: dict, dev: dict | None = None) -> None:
         dev = find_device(conf, src)
     elif dev.get("id") != src:
         return
-    hits = owned_option_tokens(list(dev.get("extra") or [])) if dev is not None else []
+    hits = []
+    if dev is not None:
+        # write_unit_env serializes all extras into QDEV_ARGS, which the service expands into argv words.
+        # Parse that joined form rather than assuming each --extra value is already exactly one word.
+        try:
+            extra_argv = shlex.split(" ".join(dev.get("extra") or []))
+        except ValueError as e:
+            raise QdevError(f"VM {vmid}: {dev['id']} display source extra options have invalid quoting: {e}") from e
+        hits = owned_option_tokens(extra_argv)
     if hits:
         raise QdevError(f"VM {vmid}: {dev['id']} is the display source, and its extra option(s) {' '.join(hits)} would "
                         f"replace the generated {', '.join('--' + o for o in SOURCE_OWNED_LONG)} (qdev-host takes the "
-                        f"last value); remove them (qdevctl set {vmid} {dev['id']} without them) or clear the displays")
+                        "last value); remove the conflicting extras or clear the displays")
 
 def kms_option(argv: list[str]) -> str | None:
     """The --kms value qdev-host takes from argv (--kms V, --kms=V, -K V, -KV): the last one wins."""
