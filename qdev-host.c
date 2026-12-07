@@ -57,7 +57,8 @@
 static struct {
     const char *plugin, *socket, *plugin_args, *display_p2p, *display_bus,
                *display_name, *vm_name, *dump_dir, *kms, *on_connect, *on_disconnect,
-               *qemu_display, *qemu_display_dest, *head_origin, *desktop, *control, *qemu_qmp, *vm_qmp, *panel_id;
+               *qemu_display, *qemu_display_dest, *head_origin, *desktop, *control, *qemu_qmp, *vm_qmp, *panel_id,
+               *display_slot_p2p;   /* L118 U6b-1: DIR of the guest display slots' Display1 servers (display<k>.sock) */
     int fps, idle_fps, idle_after, qemu_console, stats_interval;
     bool verbose, kms_copy, kms_standby;
 } opt = { .display_name = "org.qemu", .vm_name = "qdev-host", .dump_dir = ".", .fps = 30,
@@ -210,6 +211,10 @@ static struct {
 static struct {
     int  (*ui_info)(void *, const qdp_ui_info *);
 } v3;
+/* v5 fields (L118 U6b-1), likewise zero for an older plugin */
+static struct {
+    bool (*get_scanout_port)(void *, uint32_t, qdp_scanout *);
+} v5;
 
 /* counters shown by SIGUSR2/--stats-interval and the control socket "stats";
  * the irq ones are bumped from plugin threads (atomics) */
@@ -322,6 +327,8 @@ static void host_frame_ready(void *h, const qdp_frame_info *f)
     if (kick) wake_main();
 }
 
+static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *f);
+
 static void host_cursor_changed(void *h)
 {
     pthread_mutex_lock(&hs_lock);
@@ -345,6 +352,7 @@ static int host_token;
 static const qdp_host_ops host_ops = {
     .size = sizeof(qdp_host_ops), .host = &host_token, .irq_trigger = host_irq_trigger,
     .frame_ready = host_frame_ready, .cursor_changed = host_cursor_changed, .log = host_log,
+    .frame_ready_port = host_frame_ready_port,   /* v5, L118 U6b-1 */
 };
 
 /* D-VFU-INTX-RESAMPLEFD: the KVM client's INTx resamplefd (libvfio-user vfu_irq_intx_unmask_fd).  KVM signals it at
@@ -406,17 +414,11 @@ static gboolean vfu_io_cb(gint fd, GIOCondition cond, gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static void load_plugin(void)
+/* The fields of the plugin's ABI version, copied once: nothing past them is read (a v1 plugin's qdp_device_ops ends at
+ * get_scanout).  L118 U6b-1: separated from load_plugin so that harnesses adopt a plugin double the same way. */
+static void adopt_plugin_ops(const qdp_device_ops *o)
 {
-    void *h = dlopen(opt.plugin, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);   /* never unloaded */
-    if (!h) { LOG("dlopen %s: %s", opt.plugin, dlerror()); host_log_exit(1); }
-    qdp_plugin_v1_fn fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
-    if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); host_log_exit(1); }
-    ops = fn();
-    if (!ops || ops->abi_version < QDP_ABI_VERSION_MIN || ops->abi_version > QDP_ABI_VERSION) {
-        LOG("%s: ABI %u, host supports %u..%u", opt.plugin, ops ? ops->abi_version : 0, QDP_ABI_VERSION_MIN, QDP_ABI_VERSION);
-        host_log_exit(1);
-    }
+    ops = o;
     abi = ops->abi_version;
     if (abi >= 2) {
         v2.flags = ops->flags; v2.quiesce = ops->quiesce; v2.resume = ops->resume;
@@ -425,6 +427,21 @@ static void load_plugin(void)
     if (abi >= 3) v3.ui_info = ops->ui_info;
     if (abi >= 3) { v2.abi_tag = ops->abi_tag; v2.swap = ops->swap; }
     if (abi >= 4) { v2.reload = ops->reload; v2.backend_report = ops->backend_report; }
+    if (abi >= 5) v5.get_scanout_port = ops->get_scanout_port;
+}
+
+static void load_plugin(void)
+{
+    void *h = dlopen(opt.plugin, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);   /* never unloaded */
+    if (!h) { LOG("dlopen %s: %s", opt.plugin, dlerror()); host_log_exit(1); }
+    qdp_plugin_v1_fn fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
+    if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); host_log_exit(1); }
+    const qdp_device_ops *o = fn();
+    if (!o || o->abi_version < QDP_ABI_VERSION_MIN || o->abi_version > QDP_ABI_VERSION) {
+        LOG("%s: ABI %u, host supports %u..%u", opt.plugin, o ? o->abi_version : 0, QDP_ABI_VERSION_MIN, QDP_ABI_VERSION);
+        host_log_exit(1);
+    }
+    adopt_plugin_ops(o);
     LOG("plugin %s %s (ABI %u%s)", ops->name, ops->version, abi, PLUGIN_DAMAGE ? ", plugin damage" : "");
 }
 
@@ -2785,6 +2802,32 @@ static void setup_display1(void)
     }
 }
 
+/* ------------------------------------------------ guest display slots (L118 U6b-1)
+ * RED stub: no slot is exported, frame_ready_port() is dropped. */
+static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *f)
+{
+    (void)h; (void)port; (void)f;
+}
+static void slots_initial(void)
+{
+}
+
+/* The display core's sinks and Display1 lists and the main loop's wake (frame_ready / cursor_changed), as main sets
+ * them up before the plugin is loaded; harnesses that include this file call it too. */
+static void display_init(void)
+{
+    listeners = g_ptr_array_new();
+    exports = g_ptr_array_new();
+    disp.sinks = g_ptr_array_new();
+    static sink_t display1_sink = { "display1", display1_sink_scanout, display1_sink_update, NULL, display1_sink_flip };
+    static sink_t console_props_sink = { "console-props", exports_sink_scanout, NULL };
+    g_ptr_array_add(disp.sinks, &console_props_sink);
+    g_ptr_array_add(disp.sinks, &display1_sink);
+    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); host_log_exit(1); }
+    g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
+}
+
 /* ------------------------------------------------------------------ main */
 static void usage(void)
 {
@@ -2792,6 +2835,9 @@ static void usage(void)
         "usage: qdev-host --plugin FILE.so --socket PATH [options]\n"
         "  --plugin-args STR        plugin options (e.g. edid=file,vram=16)\n"
         "  --display-p2p PATH       org.qemu.Display1 peer-to-peer server socket\n"
+        "  --display-slot-p2p DIR   one more such server per guest display slot k the plugin exports (qdp v5\n"
+        "                           get_scanout_port): DIR/display<k>.sock, one Console (head 0) showing slot k,\n"
+        "                           no keyboard/mouse/clipboard/audio (display-ports=N: k = 1..N-1)\n"
         "  --display-bus ADDR       join a message bus (unix:path=...) and own --display-name\n"
         "  --display-name NAME      bus name (default org.qemu, what QSM Direct expects)\n"
         "  --vm-name NAME           Display1.VM.Name\n"
@@ -2993,7 +3039,7 @@ int main(int argc, char **argv)
         { "stats-interval", 1, 0, 'S' }, { "idle-fps", 1, 0, 5 }, { "idle-after", 1, 0, 6 },
         { "head-origin", 1, 0, 7 }, { "desktop", 1, 0, 8 }, { "kms-copy", 0, 0, 9 }, { "control", 1, 0, 10 },
         { "qemu-qmp", 1, 0, 11 }, { "vm-qmp", 1, 0, 12 }, { "kms-standby", 0, 0, 13 }, { "panel-id", 1, 0, 14 },
-        { "help", 0, 0, 'h' }, { 0 }
+        { "display-slot-p2p", 1, 0, 15 }, { "help", 0, 0, 'h' }, { 0 }
     };
     setup_limits();
     setup_cpu_affinity();
@@ -3016,32 +3062,24 @@ int main(int argc, char **argv)
         case 10: opt.control = optarg; break;      case 11: opt.qemu_qmp = optarg; break;
         case 12: opt.vm_qmp = optarg; break;
         case 13: opt.kms_standby = true; break;    case 14: opt.panel_id = optarg; break;
+        case 15: opt.display_slot_p2p = optarg; break;
         default: usage();
         }
     }
     if (!opt.plugin || !opt.socket || opt.fps < 1 || opt.fps > 240) usage();
 
-    listeners = g_ptr_array_new();
-    exports = g_ptr_array_new();
-    disp.sinks = g_ptr_array_new();
-    static sink_t display1_sink = { "display1", display1_sink_scanout, display1_sink_update, NULL, display1_sink_flip };
-    static sink_t console_props_sink = { "console-props", exports_sink_scanout, NULL };
-    g_ptr_array_add(disp.sinks, &console_props_sink);
-    g_ptr_array_add(disp.sinks, &display1_sink);
-
+    display_init();
     if (opt.kms) {
         kms = kms_open_standby(opt.kms, opt.verbose);
         if (!kms) host_log_exit(1);
         kms_attach();                          /* PANEL-HANDOVER-01: takes the panel unless --kms-standby */
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
-    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); host_log_exit(1); }
-    g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
     load_plugin();
     kms_negotiate_zero_copy();
     setup_vfu();
     disp_initial();
+    slots_initial();                           /* L118 U6b-1: the slots whose frames the plugin exports */
     setup_input_forwarding();
     setup_qmp();
     setup_display1();

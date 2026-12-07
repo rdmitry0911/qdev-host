@@ -25,12 +25,17 @@
  * for (window resized, fullscreen entered or left), from Display1 SetUIInfo
  * or the control socket. A v2 plugin is loaded and served as before.
  *
+ * Version 5 (unreleased while lane L118 builds it) adds guest display slots: display_attach / display_detach (U6a)
+ * and each slot's frames, get_scanout_port() and the host service frame_ready_port() (U6b-1, appended to v5 before
+ * any release: a plugin built against the U6a header has no get_scanout_port member and must be rebuilt).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef QDP_H
 #define QDP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "libvfio-user.h"
 
@@ -45,6 +50,10 @@
  * display and is not a slot. */
 #define QDP_DISPLAY_MODES_MAX 128        /* QMetal's QMU_DISPLAY_MODE_LIST_MAX */
 #define QDP_DISPLAY_NAME_MAX  14         /* with its NUL: QMetal's QMU_DISPLAY_NAME_MAX */
+/* v5 (L118 U6b-1): the most display ports a device has (QMetal's kQmuDisplayPortCapacity); slots are 1..15 at most.
+ * Each slot's frames are exported like port 0's: get_scanout_port() / frame_ready_port() below, one Display1 server
+ * per slot in qdev-host (--display-slot-p2p DIR: DIR/display<k>.sock). */
+#define QDP_DISPLAY_PORTS_MAX 16
 typedef struct qdp_display_mode {
     uint32_t width, height;              /* pixels */
     double   refresh_hz;                 /* Hz */
@@ -155,7 +164,19 @@ typedef struct qdp_host_ops {
      * unchanged. */
     void (*log)(void *host, int level, const char *fmt, ...)
         __attribute__((format(printf, 3, 4)));
+
+    /* ------------------------------------------------------------ v5 (L118 U6b-1)
+     * Appended: a plugin uses it only when size covers it (QDP_HOST_OPS_HAS_FRAME_READY_PORT) and it is not NULL;
+     * an older host has neither, and the plugin then exports no slot frames (it says so in its log).
+     * A new frame is in guest display slot `port`'s scanout, the one get_scanout_port(port) returns: frame_ready()
+     * for a slot (port 1 .. the device's port count - 1; port 0 stays frame_ready()'s).  seq counts per port; the
+     * rectangle as in frame_ready().  The host batches per port and calls get_scanout_port(port) on its main loop
+     * soon after, as it calls get_scanout() after frame_ready().  A port the host exports nothing for is dropped.
+     * Any plugin thread, as frame_ready(). */
+    void (*frame_ready_port)(void *host, uint32_t port, const qdp_frame_info *frame);
 } qdp_host_ops;
+#define QDP_HOST_OPS_HAS_FRAME_READY_PORT(o) \
+    ((o) && (o)->size >= offsetof(qdp_host_ops, frame_ready_port) + sizeof(void (*)(void)) && (o)->frame_ready_port)
 
 /* ---------------------------------------------------------------- ABI v3 */
 
@@ -344,6 +365,16 @@ typedef struct qdp_device_ops {
     /* Disconnect slot `port`.  Returns 0, or -ENOENT no such slot, -ENOTCONN
      * nothing connected on it, -ENODEV, -ENOTSUP, -EIO as above. */
     int (*display_detach)(void *priv, uint32_t port);
+
+    /* (L118 U6b-1, appended to v5; optional, host main loop) get_scanout() for guest display slot `port`: fill *out
+     * with that slot's current scanout.  Returns false when `port` is not a slot whose frames the plugin exports (port 0
+     * - get_scanout()'s -, a port at or past the device's port count, or a backend or host that cannot export slot
+     * frames); true otherwise, with out->enabled false while the slot shows nothing (no display connected, no mode
+     * yet, the display asleep).  The host calls it once per port 1 .. QDP_DISPLAY_PORTS_MAX - 1 right after setup()
+     * (after the initial get_scanout()) to learn which slots to export, and after each batch of frame_ready_port()
+     * calls for that port.  Scanout custody per port as get_scanout()'s, QDP_F_SCANOUT_RETAIN2 included: the host
+     * reads only the buffer of its latest get_scanout_port(port) result, on the main loop. */
+    bool (*get_scanout_port)(void *priv, uint32_t port, qdp_scanout *out);
 } qdp_device_ops;
 
 /* The single exported symbol of a plugin shared object. */

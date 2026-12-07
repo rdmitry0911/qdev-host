@@ -100,6 +100,13 @@ struct pvg_qmu_vt {
     __typeof__(qmu_display_attach)                                    *display_attach;
     __typeof__(qmu_display_detach)                                    *display_detach;
     __typeof__(qmu_display_get_attached)                              *display_get_attached;
+    /* Optional (L118 U6b-1, QMetal DISP-PORT-FRAMES-01 U3b): a display port's own owned frame; the done callback names
+     * the port (qmu_owned_display_done_port).  Plain pointer types, so the plugin builds against an older QMetal
+     * include; NULL on an instance that does not export it -> the slots' frames are not exported (logged). */
+    int (*vk_prepare_owned_display_frame_port)(struct qmu_vulkan_ctx *, uint32_t port, struct qmu_display_target *,
+                                               void (*done_port)(void *, uint32_t, qmu_owned_display_frame *,
+                                                                 const qmu_render_frame_completion *),
+                                               void *done_context, qmu_owned_display_frame **out_owned);
     /* Optional: the PGDevice reset boundary (reference -[PGDevice reset]).
      * NULL on a libmlapi older than the port of the reset lifecycle; pvg_reset
      * then logs an [ERROR] (the guest's next boot would stall) and goes on. */
@@ -352,6 +359,40 @@ typedef struct PvgScanout {
     pthread_t final_thread;
 } PvgScanout;
 
+/* L118 U6b-1 (DISP-SLOT-EXPORT-01): one guest display slot's buffers (port k >= 1), exported to the host through qdp
+ * v5 get_scanout_port(k) / frame_ready_port(k).  PVG_SLOT_BUFFERS memfd buffers of one size: the front (last
+ * published) and the two the host fetched last (held, prev_held: QDP_F_SCANOUT_RETAIN2) leave at least one free, so a
+ * completed frame always has a buffer (no owed delivery as port 0 needs).  A larger mode gets a new memfd generation;
+ * an older one is freed once neither held nor prev_held is in it.  Device loop writes (frames, modes), host main loop
+ * fetches (get_scanout_port), both under lock. */
+#define PVG_SLOT_BUFFERS 4
+typedef struct PvgSlotScanout {
+    pthread_mutex_t lock;
+    int fd;                      /* -1 until the slot's first mode */
+    uint8_t *map;
+    size_t buf_size;             /* bytes per buffer, page aligned */
+    uint32_t gen, held_gen, prev_held_gen;
+    int front, held, prev_held;  /* -1: none */
+    uint32_t width, height, stride;   /* of the front */
+    bool shown;                  /* a display is connected and has a mode: the front is shown */
+    bool sleeping;               /* the guest put the slot's display to sleep (mode_change_port 0x0) */
+    uint64_t seq;
+    struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[3];
+} PvgSlotScanout;
+
+/* L118 U6b-1: one slot's output, device loop (scan has its own lock). */
+typedef struct PvgSlotOut {
+    struct qmu_display_target *target;   /* this port's own mode target (one per port, at its size) */
+    uint32_t width, height;              /* the mode the guest set on the port (mode_change_port) */
+    uint32_t render_w, render_h;         /* the mode when the frame in flight was prepared */
+    bool busy;                           /* a frame is in flight */
+    bool again;                          /* a signal came meanwhile: one more frame after it (merged) */
+    PvgHostWork again_owner;             /* that signal's host work, for the chained frame */
+    uint64_t frames, dropped, signals;
+    uint64_t log_count;
+    PvgSlotScanout scan;
+} PvgSlotOut;
+
 typedef struct PvgCursor {
     pthread_mutex_t lock;
     bool defined;
@@ -410,6 +451,10 @@ typedef struct PvgState {
         qmu_display_mode modes[QDP_DISPLAY_MODES_MAX];
         qmu_display_descriptor desc;
     } slots[16];
+    /* L118 U6b-1: the slots' frames are exported (per-port callbacks registered at the Session's creation: the
+     * backend has qmu_vk_prepare_owned_display_frame_port and the host frame_ready_port); slot_out[k], k >= 1 */
+    bool slot_frames;
+    PvgSlotOut slot_out[16];
 
     vfu_ctx_t *vfu;
     const qdp_host_ops *host_ops;

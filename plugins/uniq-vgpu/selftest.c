@@ -156,6 +156,27 @@ static void host_frame_ready(void *host, const qdp_frame_info *f)
     pthread_mutex_unlock(&host_lock);
 }
 
+/* L118 U6b-1: qdp v5 frame_ready_port, counted per port; the plugin's slot lines ("[uniq-vgpu-ml][display] slot ..."),
+ * from the host log and, for setup-time lines, from stderr (banner_reader) */
+static int port_frames[17];
+static char slot_lines[65536];
+static void host_frame_ready_port(void *host, uint32_t port, const qdp_frame_info *f)
+{
+    (void)host; (void)f;
+    pthread_mutex_lock(&host_lock);
+    port_frames[port < 16 ? port : 16]++;
+    pthread_mutex_unlock(&host_lock);
+}
+static void slot_line_locked(const char *line, size_t n)
+{
+    size_t have = strlen(slot_lines);
+    if (have + n + 2 < sizeof(slot_lines)) {
+        memcpy(slot_lines + have, line, n);
+        slot_lines[have + n] = '\n';
+        slot_lines[have + n + 1] = 0;
+    }
+}
+
 static void host_cursor_changed(void *host)
 {
     pthread_mutex_lock(&host_lock);
@@ -199,6 +220,9 @@ static void host_log(void *host, int level, const char *fmt, ...)
         display_ppi_lines++;
         snprintf(last_display_ppi, sizeof(last_display_ppi), "%s", line);
     }
+    if (strstr(line, "[uniq-vgpu-ml][display] slot") || strstr(line, "[uniq-vgpu-ml][display][WARN] display-ports=")) {
+        slot_line_locked(line, strlen(line));
+    }
     if (strstr(line, "[uniq-vgpu-ml][display][WARN] ui_info ") && strstr(line, " refused: ")) {
         ui_info_refusals++;
         snprintf(last_ui_info_refusal, sizeof(last_ui_info_refusal), "%s", line);
@@ -236,6 +260,20 @@ static void *banner_reader(void *arg)
             pthread_mutex_lock(&host_lock);
             display_ppi_lines++;
             snprintf(last_display_ppi, sizeof(last_display_ppi), "%.*s", e ? (int)(e - d) : 400, d);
+            pthread_mutex_unlock(&host_lock);
+        }
+        for (char *l = strstr(buf, "[uniq-vgpu-ml][display] slot frames:"); l;
+             l = strstr(l + 1, "[uniq-vgpu-ml][display] slot frames:")) {
+            char *e = strchr(l, '\n');
+            pthread_mutex_lock(&host_lock);
+            slot_line_locked(l, e ? (size_t)(e - l) : strlen(l));
+            pthread_mutex_unlock(&host_lock);
+        }
+        for (char *l = strstr(buf, "[uniq-vgpu-ml][display][WARN] display-ports="); l;
+             l = strstr(l + 1, "[uniq-vgpu-ml][display][WARN] display-ports=")) {
+            char *e = strchr(l, '\n');
+            pthread_mutex_lock(&host_lock);
+            slot_line_locked(l, e ? (size_t)(e - l) : strlen(l));
             pthread_mutex_unlock(&host_lock);
         }
         char *b = strstr(buf, "libmlapi built");
@@ -276,6 +314,21 @@ static int get_int(int *v)
     r = *v;
     pthread_mutex_unlock(&host_lock);
     return r;
+}
+
+/* L118 U6b-1: wait (at most ms) until a plugin slot line contains needle */
+static bool wait_slot_line(const char *needle, int ms)
+{
+    for (int i = 0; i <= ms; i++) {
+        pthread_mutex_lock(&host_lock);
+        bool seen = strstr(slot_lines, needle) != NULL;
+        pthread_mutex_unlock(&host_lock);
+        if (seen) {
+            return true;
+        }
+        usleep(1000);
+    }
+    return false;
 }
 
 /* The plugin logs from its own writer thread: wait (at most 2 s) until more
@@ -603,7 +656,7 @@ int main(int argc, char **argv)
     qdp_host_ops host_ops = {
         .size = sizeof(host_ops), .host = NULL, .irq_trigger = host_irq_trigger,
         .frame_ready = host_frame_ready, .cursor_changed = host_cursor_changed,
-        .log = host_log,
+        .log = host_log, .frame_ready_port = host_frame_ready_port,
     };
     qdp_host_env env = { .size = sizeof(env), .host_ops = &host_ops };
     const qdp_device_ops *ops;
@@ -756,6 +809,7 @@ int main(int argc, char **argv)
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,"
                  "log=host,device-id=0x%x,display-ppi=%u,spirv_cache_dir=%s", personality, display_ppi, cache);
     } else if (display_ports) {
+        banner_capture_start();   /* L118 U6b-1: the realize-time "slot frames:" line goes to stderr */
         /* refused before any device state: not a whole number in 1..16 (QMetal's kQmuDisplayPortCapacity) */
         static const char *bad[] = { "display-ports=0", "display-ports=17", "display-ports=abc", "display-ports=2x" };
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -954,6 +1008,59 @@ int main(int argc, char **argv)
             int ae = ops->display_attach(priv, last, &none);
             CHECK(ae == -EINVAL, "attach with no mode: %d (want -EINVAL)", ae);
             CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot operations");
+
+            /* L118 U6b-1 DISP-SLOT-EXPORT-01: each slot's frames, exported per port (qdp v5 get_scanout_port /
+             * frame_ready_port) through QMetal's per-port display callbacks and owned frames (DISP-PORT-FRAMES-01
+             * U3/U3b, this libmlapi).  No guest presents here: the slot's display events are delivered through the
+             * plugin's test entry (uniq_vgpu_test_slot_event) the way QMetal delivers them, on the real Session; the
+             * per-port routing with a guest's frames is covered by pvg_slot_export_test (QMetal doubles). */
+            qdp_scanout so, s1o;
+            CHECK(ops->get_scanout_port != NULL, "plugin exposes qdp v5 get_scanout_port");
+            CHECK(wait_slot_line("slot frames: per-port display callbacks registered", 2000),
+                  "the plugin registered QMetal's per-port display callbacks (%d slot(s))", display_ports - 1);
+            int (*slot_event)(unsigned, unsigned, uint32_t, uint32_t) =
+                (int (*)(unsigned, unsigned, uint32_t, uint32_t))dlsym(h, "uniq_vgpu_test_slot_event");
+            CHECK(slot_event != NULL, "the plugin exports uniq_vgpu_test_slot_event");
+            if (ops->get_scanout_port && slot_event) {
+                bool g0 = ops->get_scanout_port(priv, 0, &so), gn = ops->get_scanout_port(priv, display_ports, &so);
+                bool g16 = ops->get_scanout_port(priv, 16, &so), gx = ops->get_scanout_port(priv, UINT32_MAX, &so);
+                CHECK(!g0 && !gn && !g16 && !gx, "get_scanout_port refuses ports 0, %u, 16, UINT32_MAX", display_ports);
+                bool g1 = ops->get_scanout_port(priv, 1, &so);
+                CHECK(g1 && !so.enabled, "slot 1 attached, no mode yet: get_scanout_port true, nothing shown");
+                qdp_scanout p0a, p0b;
+                ops->get_scanout(priv, &p0a);
+                int fr0 = get_int(&frame_calls), fp1 = get_int(&port_frames[1]);
+                int e1 = slot_event(1, 0, 1280, 720);
+                g1 = ops->get_scanout_port(priv, 1, &s1o);
+                CHECK(e1 == 0 && g1 && s1o.enabled && s1o.width == 1280 && s1o.height == 720 && s1o.stride == 5120 &&
+                      s1o.fd >= 0 && get_int(&port_frames[1]) > fp1, "slot 1 mode 1280x720 (%d): get_scanout_port "
+                      "%ux%u stride %u fd %d, frame_ready_port(1) %d -> %d", e1, s1o.width, s1o.height, s1o.stride,
+                      s1o.fd, fp1, get_int(&port_frames[1]));
+                CHECK(wait_slot_line("slot 1 mode 1280x720: its own target (status 0)", 2000),
+                      "slot 1 got its own QMetal mode target at 1280x720 (qmu_display_publish_mode_target, status 0)");
+                ops->get_scanout(priv, &p0b);
+                CHECK(get_int(&frame_calls) == fr0 && p0b.fd == p0a.fd && p0b.width == p0a.width &&
+                      p0b.offset == p0a.offset && s1o.fd != p0a.fd, "port 0 untouched by slot 1's mode (frame_ready "
+                      "%d -> %d, its scanout %ux%u kept)", fr0, get_int(&frame_calls), p0b.width, p0b.height);
+                /* the last slot: a display attached for this check only (detached again below) */
+                int al = ops->display_attach(priv, last, &a), fpl = get_int(&port_frames[last]);
+                int el = slot_event(last, 0, 800, 600);
+                bool gl = ops->get_scanout_port(priv, last, &so);
+                CHECK(al == 0 && el == 0 && gl && so.enabled && so.width == 800 && so.height == 600 && so.fd != s1o.fd &&
+                      get_int(&port_frames[last]) > fpl, "slot %u mode 800x600: its own scanout (fd %d, slot 1's %d)",
+                      last, so.fd, s1o.fd);
+                /* a frame signal on slot 1: prepared on port 1's own target, completed for port 1 */
+                int ef = slot_event(1, 1, 0, 0);
+                CHECK(ef == 0 && wait_slot_line("slot 1 frame completed (done_port 1", 5000),
+                      "slot 1's frame signal (%d): QMetal's owned frame prepared for port 1 completed for port 1", ef);
+                int dl2 = ops->display_detach(priv, last);
+                usleep(50 * 1000);
+                gl = ops->get_scanout_port(priv, last, &so);
+                CHECK(dl2 == 0 && gl && !so.enabled && get_int(&port_frames[last]) > fpl + 1,
+                      "slot %u detached (%d): nothing shown, announced (frame_ready_port %d)", last, dl2,
+                      get_int(&port_frames[last]));
+                CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot frames");
+            }
 
             /* reload: the new Session starts with every port attached; the plugin re-applies its slots */
             char *next = mint_instance(display_ports_golden, sib, 93, root, m, sizeof(m));
