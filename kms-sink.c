@@ -75,8 +75,9 @@ struct kms {
      * the kernel accepted the commit.  A refused commit leaves today's copy path (guest centered 1:1), logged once per
      * refused geometry (scale_refused). */
     bool atomic_cap;                               /* L118 U5: DRM_CLIENT_CAP_ATOMIC set (scaled_commit): universal planes on */
-    /* L118 U5: the leases this file made (kms_lease), ended by lease_end before a release or close */
-    struct { uint32_t lessee, conn, crtc; char name[32]; } lease[4];
+    /* L118 U5: the leases this file made (kms_lease), ended by lease_end before a release or close.  revoked (U5 R2): the
+     * lease is revoked (or its lessee was already gone at the revoke) and only the final off of its CRTC is owed */
+    struct { uint32_t lessee, conn, crtc; char name[32]; bool revoked; } lease[4];
     int nlease;
     uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (possible_crtcs bit) */
     uint32_t primary_id;                           /* the primary plane last seen bound to this CRTC (0: never seen) */
@@ -974,18 +975,30 @@ static int lease_crtc_off(kms_t *k, int i)
     return r < 0 ? -drm_err(r) : 0;
 }
 /* End lease i: off, revoke, off again (until the revoke the lessee is current master and may have lit the CRTC again).
- * 0 and the record forgotten; else -errno with *step "lease-off" / "lease-revoke" and the record kept (a later release
- * repeats the end: a revoke already done answers ENOENT, which counts as revoked). */
+ * 0 and the record forgotten; else -errno with *step "lease-off" / "lease-revoke" and the record kept, so a later
+ * release, close or kms_lease (lease_reconcile) completes it.  U5 R2 (QMAC 20261207T163236Z finding 1): once the revoke
+ * is done (ENOENT, a lessee already gone, counts as done) the record is marked revoked: the lessee holds nothing, can
+ * light nothing, and only the final off is owed; it is never revoked again. */
 static int lease_end(kms_t *k, int i, const char **step)
 {
+    const char *how = "revoked earlier";
+    if (!k->lease[i].revoked) {
+        int r = lease_crtc_off(k, i);
+        if (r) { *step = "lease-off"; return r; }
+        int rv = drmModeRevokeLease(k->fd, k->lease[i].lessee);
+        if (rv < 0 && drm_err(rv) != ENOENT) { *step = "lease-revoke"; return -drm_err(rv); }
+        k->lease[i].revoked = true;
+        how = rv < 0 ? "off, lessee already gone" : "off, revoked";
+    }
     int r = lease_crtc_off(k, i);
-    if (r) { *step = "lease-off"; return r; }
-    int rv = drmModeRevokeLease(k->fd, k->lease[i].lessee);
-    if (rv < 0 && drm_err(rv) != ENOENT) { *step = "lease-revoke"; return -drm_err(rv); }
-    r = lease_crtc_off(k, i);
-    if (r) { *step = "lease-off"; return r; }
-    LOG("%s: lease %u of %s on CRTC %u ended (off, %s, off)", k->card, k->lease[i].lessee, k->lease[i].name,
-        k->lease[i].crtc, rv < 0 ? "lessee already gone" : "revoked");
+    if (r) {
+        *step = "lease-off";
+        LOG("%s: lease %u of %s: the off of CRTC %u after the revoke refused: %s; the record keeps the CRTC until it is off",
+            k->card, k->lease[i].lessee, k->lease[i].name, k->lease[i].crtc, strerror(-r));
+        return r;
+    }
+    LOG("%s: lease %u of %s on CRTC %u ended (%s, off)", k->card, k->lease[i].lessee, k->lease[i].name,
+        k->lease[i].crtc, how);
     lease_forget(k, i);
     return 0;
 }
@@ -998,6 +1011,35 @@ static bool lessee_alive(kms_t *k, uint32_t lessee)
     for (uint32_t i = 0; i < l->count; i++) if (l->lessees[i] == lessee) alive = true;
     drmFree(l);
     return alive;
+}
+/* U5 R2 (QMAC 20261207T163236Z): the records of every connector, before a request counts records or CRTCs.  A revoked
+ * record owes the final off of its CRTC: put it off now, and only then drop the record (a refused off keeps the record,
+ * its CRTC and its place).  An unrevoked record whose lessee the kernel no longer lists (its file closed: the lease was
+ * destroyed with it, and its frame buffers with them) holds nothing: dropped. */
+static void lease_reconcile(kms_t *k)
+{
+    for (int i = 0; i < k->nlease;) {
+        if (k->lease[i].revoked) {
+            int r = lease_crtc_off(k, i);
+            if (r) {
+                LOG("%s: lease %u of %s: the owed off of CRTC %u still refused (%s); the record keeps it", k->card,
+                    k->lease[i].lessee, k->lease[i].name, k->lease[i].crtc, strerror(-r));
+                i++;
+                continue;
+            }
+            LOG("%s: lease %u of %s: the owed off of CRTC %u done; record dropped", k->card, k->lease[i].lessee,
+                k->lease[i].name, k->lease[i].crtc);
+            lease_forget(k, i);
+            continue;
+        }
+        if (!lessee_alive(k, k->lease[i].lessee)) {
+            LOG("%s: lease %u of %s: the lessee is gone (its file closed); record dropped", k->card, k->lease[i].lessee,
+                k->lease[i].name);
+            lease_forget(k, i);
+            continue;
+        }
+        i++;
+    }
 }
 
 int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
@@ -1018,15 +1060,7 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
     }
     if (!c) { r = -ENOENT; goto out; }
     if (c->connector_id == k->conn_id) { r = -EINVAL; goto out; }
-    for (int i = 0; i < k->nlease;) {              /* a record whose lessee closed its file no longer holds anything */
-        if (k->lease[i].conn == c->connector_id && !lessee_alive(k, k->lease[i].lessee)) {
-            LOG("%s: lease %u of %s: the lessee is gone (its file closed); record dropped", k->card, k->lease[i].lessee,
-                k->lease[i].name);
-            lease_forget(k, i);
-            continue;
-        }
-        i++;
-    }
+    lease_reconcile(k);                            /* every connector's records, before they count (U5 R2) */
     for (int i = 0; i < k->nlease; i++) if (k->lease[i].conn == c->connector_id) { r = -EBUSY; goto out; }
     if (k->nlease == (int)(sizeof(k->lease) / sizeof(k->lease[0]))) { r = -ENOSPC; goto out; }
     uint32_t possible = 0;
@@ -1060,6 +1094,7 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
     if (lfd < 0) { r = lfd; goto out; }
     int i = k->nlease++;
     k->lease[i].lessee = lessee; k->lease[i].conn = c->connector_id; k->lease[i].crtc = crtc;
+    k->lease[i].revoked = false;
     snprintf(k->lease[i].name, sizeof(k->lease[i].name), "%s", name);
     if (info) { info->lessee_id = lessee; info->connector_id = c->connector_id; info->crtc_id = crtc; }
     LOG("%s: lease %u: %s with CRTC %u (and its own planes) for a display process", k->card, lessee, name, crtc);
