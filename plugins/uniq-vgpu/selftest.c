@@ -47,6 +47,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
@@ -476,6 +477,21 @@ static int mint_replace(uint8_t *buf, size_t n, const char *from, const char *to
         if (!memcmp(buf + i, from, fl)) { memcpy(buf + i, to, tl); return 0; }
     }
     return -1;                             /* not found */
+}
+
+static int rm_tree_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st; (void)flag; (void)ftw;
+    (void)remove(path);
+    return 0;
+}
+
+/* remove this run's own /tmp tree (tmpfs is RAM): depth-first, symlinks not followed */
+static void rm_tree(const char *path)
+{
+    if (path && path[0]) {
+        (void)nftw(path, rm_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
+    }
 }
 
 static char *mint_instance(const char *golden, const char *sibdir, int cycle,
@@ -988,6 +1004,9 @@ int main(int argc, char **argv)
             printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
             fflush(stdout);
             ops->teardown(priv);
+            rm_tree(root);
+            rm_tree(cache);
+            unlink(sock);
             return failures ? 1 : 0;
         }
         CHECK(display_ports >= 3, "display-ports=%u: this mode needs at least 3 (two slots)", display_ports);
@@ -1117,6 +1136,24 @@ int main(int argc, char **argv)
                       "(replace %d)", syms[i], rr, alive);
             }
 
+            /* L118 U6b-1 R2: with the slots' frames registered (checked above), a successor without one of the
+             * per-port frame exports (owned frame, Session creation with the callback record, mode target) is
+             * refused the same way */
+            static const char *frame_syms[3] = { "qmu_vk_prepare_owned_display_frame_port",
+                                                 "qmu_create_extended_display_ports",
+                                                 "qmu_display_publish_mode_target_port" };
+            for (int i = 0; i < 3; i++) {
+                char *nx = mint_instance(display_ports_golden, sib, 90 + i, root, m, sizeof(m));
+                int hd = nx ? hide_dynstr_export(nx, frame_syms[i]) : -1;
+                r = ops->quiesce(priv);
+                int rr = (nx && hd == 0) ? ops->reload(priv, nx, 0) : 0;
+                ops->resume(priv);
+                int alive = ops->display_attach(priv, 1, &a);
+                CHECK(nx && hd == 0 && rr == -ENOSYS && alive == 0 && rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports,
+                      "slot frames: a successor without %s refused before teardown (%d, want -ENOSYS); the Session "
+                      "serves (replace %d)", frame_syms[i], rr, alive);
+            }
+
             /* item 2: a successor whose slot replay fails: rolled back, the accepted slots kept */
             void (*fail_replays)(unsigned) = (void (*)(unsigned))dlsym(h, "uniq_vgpu_test_fail_slot_replays");
             CHECK(fail_replays != NULL, "the plugin exports uniq_vgpu_test_fail_slot_replays");
@@ -1146,6 +1183,10 @@ int main(int argc, char **argv)
         printf("SUMMARY display-ports=%u: %d checks, %d failures\n", display_ports, checks, failures);
         fflush(stdout);
         ops->teardown(priv);
+        /* L118 U6b-1 R2: this mode's /tmp (the minted successors, ~100 MB, its spirv cache and socket) */
+        rm_tree(root);
+        rm_tree(cache);
+        unlink(sock);
         return failures ? 1 : 0;
     }
     if (personality) {

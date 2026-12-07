@@ -73,8 +73,10 @@
  *                                 get_scanout_port / frame_ready_port) when
  *                                 the libmlapi has QMetal's per-port display
  *                                 frames (qmu_vk_prepare_owned_display_frame_
- *                                 port) and the host frame_ready_port;
- *                                 otherwise not (logged).
+ *                                 port, qmu_create_extended_display_ports,
+ *                                 qmu_display_publish_mode_target_port) and
+ *                                 the host frame_ready_port; otherwise not
+ *                                 (logged).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -181,6 +183,8 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_display_detach",                               (void **)&vt->display_detach },
         { "qmu_display_get_attached",                         (void **)&vt->display_get_attached },
         { "qmu_vk_prepare_owned_display_frame_port",          (void **)&vt->vk_prepare_owned_display_frame_port },
+        { "qmu_create_extended_display_ports",                (void **)&vt->create_extended_display_ports },
+        { "qmu_display_publish_mode_target_port",             (void **)&vt->display_publish_mode_target_port },
         { "qmu_session_reset_for_device_reset",               (void **)&vt->session_reset_for_device_reset },
         { "qmu_display_frame_attach_destination",             (void **)&vt->display_frame_attach_destination },
         { "qmu_display_frame_attach_destination_fd",          (void **)&vt->display_frame_attach_destination_fd },
@@ -3503,7 +3507,7 @@ static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)
 static int pvg_install_configured_mode_list(PvgState *s);
 static int pvg_slots_apply(PvgState *s, const char *who);
 /* defined with the guest display slots below (L118 U6b-1) */
-static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb);
+static void pvg_display_callbacks(PvgState *s, struct qmu_display_port_callbacks *pcb);
 static void pvg_slots_output_init(PvgState *s);
 static void pvg_slots_release_all(PvgState *s, const char *why);
 static void pvg_slots_reload_teardown(PvgState *s);
@@ -3632,9 +3636,18 @@ static int pvg_create_session(PvgState *s)
     if (r) {
         return r;
     }
-    /* L118 U6b-1: with display-ports > 1 the per-port display callbacks (slot frames), port 0's unchanged */
-    pvg_display_callbacks(s, &callbacks);
+    /* L118 U6b-1 R2: with display-ports > 1 the per-port display callback record (slot frames) given to
+     * qmu_create_extended_display_ports (L124 U3 R2); port 0's legacy members unchanged.  Otherwise, as before. */
+#ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
+    qmu_display_port_callbacks port_callbacks;
+    pvg_display_callbacks(s, &port_callbacks);
+    s->qmu_dev = s->slot_frames
+        ? pvg_qvt->create_extended_display_ports(&config, &callbacks, &port_callbacks)
+        : qmu_create_extended(&config, &callbacks);
+#else
+    pvg_display_callbacks(s, NULL);
     s->qmu_dev = qmu_create_extended(&config, &callbacks);
+#endif
     if (!s->qmu_dev) {
         pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: Failed to create qmetal device\n");
         return -ENODEV;
@@ -4660,9 +4673,10 @@ static int pvg_display_detach(void *priv, uint32_t port)
 
 /* =================================================== the slots' frames (L118 U6b-1, DISP-SLOT-EXPORT-01)
  * With display-ports=N > 1 the plugin is the client of each display port's frames, as it is of port 0's: QMetal's
- * per-port display callbacks (DISP-PORT-FRAMES-01 U3/U3b, qmetal_unified.h: a set <name>_port member receives every
- * port's events, port 0's included, and the legacy member none) route port 0 to its unchanged path and a slot k >= 1
- * here.  Per slot: its own mode target (qmu_display_publish_mode_target at the slot's size, one per port), its own
+ * per-port display callbacks (DISP-PORT-FRAMES-01 R2, L124 U3 R2, qmetal_unified.h: the qmu_display_port_callbacks
+ * record given to qmu_create_extended_display_ports; a member set there receives every port's events, port 0's
+ * included, and the legacy member none) route port 0 to its unchanged path and a slot k >= 1 here.  Per slot: its own
+ * mode target (qmu_display_publish_mode_target_port(k) at the slot's size: DISP-PORT-CURRENT-01 R2), its own
  * memfd buffers (PvgSlotScanout), and its frames: new_frame_signal_port(k) -> on the device loop
  * qmu_vk_prepare_owned_display_frame_port(vk, k, target_k, done_port) -> encode on a render worker -> done_port(k) ->
  * on the device loop the terminal read into a free buffer of slot k -> frame_ready_port(k).  One frame per slot is in
@@ -4861,6 +4875,19 @@ static void pvg_slot_set_shown(PvgSlotScanout *sc, bool shown, bool *was)
     pthread_mutex_unlock(&sc->lock);
 }
 
+/* L118 U6b-1 R2: slot `port`'s own mode target (QMetal DISP-PORT-CURRENT-01 R2, qmu_owned_display_frame.h: each port
+ * has its own physical target, published with qmu_display_publish_mode_target_port; the legacy publish is port 0's and
+ * a slot must never re-version it).  Slot frames are only exported when the backend has it (pvg_display_callbacks). */
+static qmu_status pvg_slot_publish_target(PvgState *s, uint32_t port, uint32_t w, uint32_t h,
+                                          struct qmu_display_target **next)
+{
+    *next = NULL;
+    if (!pvg_qvt->display_publish_mode_target_port) {
+        return QMU_ERROR;
+    }
+    return pvg_qvt->display_publish_mode_target_port(qmu_session_get_vulkan(s->qmu_dev), port, w, h, next);
+}
+
 /* device loop (QMetal's client queue): the mode of slot `port`'s display.  0x0 is its sleepHandler (DISP-SLEEP-HANDLER-01
  * carriage, as port 0's): nothing shown until a mode again.  A new geometry gets the port's own new target and a black
  * surface at once (port 0: pvg_apply_mode_change / pvg_publish_display_mode); the same geometry keeps its target. */
@@ -4899,7 +4926,7 @@ static void pvg_slot_mode_change(PvgState *s, uint32_t port, uint32_t w, uint32_
         return;
     }
     if (s->qmu_dev) {
-        status = qmu_display_publish_mode_target(qmu_session_get_vulkan(s->qmu_dev), w, h, &next);
+        status = pvg_slot_publish_target(s, port, w, h, &next);
         g_assert(status == QMU_OK || next == NULL);
     }
     outgoing = o->target;
@@ -5217,33 +5244,50 @@ static G_GNUC_UNUSED void pvg_render_frame_complete_port(void *ctx, uint32_t por
     }
 }
 
-/* pvg_create_session: with display-ports > 1 the per-port members (port 0's legacy members stay as filled); only when
- * the backend has the per-port owned frame and the host frame_ready_port; s->slot_frames records the decision */
-static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb)
+/* pvg_create_session: the per-port display callback record (QMetal DISP-PORT-FRAMES-01 R2, qmetal_unified.h: a
+ * separate qmu_display_port_callbacks given to qmu_create_extended_display_ports; a member set there receives every
+ * port's events, port 0's included, and its legacy member none; the frame family as a whole).  Filled, with its ABI
+ * prefix, only with display-ports > 1 and when the backend has the per-port Session creation, the per-port mode target
+ * and the per-port owned frame, and the host frame_ready_port: mode_change, new_frame_signal and render_frame_complete,
+ * which hand port 0's events to its unchanged handlers; cursor, present_frame, frame_completed and live takeover stay
+ * legacy (port 0).  Otherwise the record names no member and the Session is created as before.  s->slot_frames
+ * records the decision. */
+static void pvg_display_callbacks(PvgState *s, struct qmu_display_port_callbacks *pcb)
 {
     const char *why = NULL;
 
     s->slot_frames = false;
+#ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
+    memset(pcb, 0, sizeof(*pcb));
+    pcb->abi_magic = QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC;
+    pcb->abi_version = QMU_DISPLAY_PORT_CALLBACKS_ABI_VERSION;
+    pcb->struct_size = sizeof(*pcb);
     if (s->display_ports <= 1) {
         return;
     }
-#ifdef QMU_EXTENDED_CALLBACKS_HAS_DISPLAY_PORT_CALLBACKS
     if (!pvg_qvt->vk_prepare_owned_display_frame_port) {
         why = "this libmlapi has no qmu_vk_prepare_owned_display_frame_port";
+    } else if (!pvg_qvt->create_extended_display_ports) {
+        why = "this libmlapi has no qmu_create_extended_display_ports";
+    } else if (!pvg_qvt->display_publish_mode_target_port) {
+        why = "this libmlapi has no qmu_display_publish_mode_target_port";
     } else if (!QDP_HOST_OPS_HAS_FRAME_READY_PORT(s->host_ops)) {
         why = "the host has no qdp v5 frame_ready_port";
     } else {
-        cb->mode_change_port = pvg_mode_change_port;
-        cb->new_frame_signal_port = pvg_new_frame_signal_port;
-        cb->render_frame_complete_port = pvg_render_frame_complete_port;
+        pcb->mode_change = pvg_mode_change_port;
+        pcb->new_frame_signal = pvg_new_frame_signal_port;
+        pcb->render_frame_complete = pvg_render_frame_complete_port;
         s->slot_frames = true;
         pvg_log(s, "[uniq-vgpu-ml][display] slot frames: per-port display callbacks registered for %u slot(s)\n",
                 s->display_ports - 1);
         return;
     }
 #else
-    (void)cb;
-    why = "the QMetal header this plugin was built with has no per-port display callbacks";
+    (void)pcb;
+    if (s->display_ports <= 1) {
+        return;
+    }
+    why = "the QMetal header this plugin was built with has no per-port display callback record";
 #endif
     pvg_log(s, "[uniq-vgpu-ml][display][WARN] display-ports=%u: the slots' frames are not exported: %s\n",
             s->display_ports, why);
@@ -5329,7 +5373,7 @@ static void pvg_slots_restart_call(void *opaque)
             pvg_slot_output_release(s, k, "new Session");
             continue;
         }
-        status = qmu_display_publish_mode_target(qmu_session_get_vulkan(s->qmu_dev), o->width, o->height, &next);
+        status = pvg_slot_publish_target(s, k, o->width, o->height, &next);
         g_assert(status == QMU_OK || next == NULL);
         qmu_display_target_release(o->target);
         o->target = next;
@@ -5894,13 +5938,21 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
     }
     /* L118 U6b-1: a Session whose slots export frames keeps exporting them on the successor (the host's slot servers
      * stay): a successor without the per-port owned frame is refused here, before any suspend or teardown */
-    if (s->slot_frames && !nvt->vk_prepare_owned_display_frame_port) {
-        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
-                   "no qmu_vk_prepare_owned_display_frame_port, which the slots' frames (display-ports=%u) need, in %s",
-                   s->display_ports, new_path);
-        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_vk_prepare_owned_display_frame_port, which the slots' "
-                "frames (display-ports=%u) need, in %s\n", s->display_ports, new_path);
-        return -ENOSYS;
+    /* L118 U6b-1 R2: the slots' frames need the per-port owned frame, the per-port Session creation (the callback
+     * record) and the per-port mode target on the successor too */
+    if (s->slot_frames) {
+        const char *missing = !nvt->vk_prepare_owned_display_frame_port ? "qmu_vk_prepare_owned_display_frame_port"
+                            : !nvt->create_extended_display_ports ? "qmu_create_extended_display_ports"
+                            : !nvt->display_publish_mode_target_port ? "qmu_display_publish_mode_target_port"
+                            : NULL;
+        if (missing) {
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                       "no %s, which the slots' frames (display-ports=%u) need, in %s",
+                       missing, s->display_ports, new_path);
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no %s, which the slots' frames (display-ports=%u) need, in %s\n",
+                    missing, s->display_ports, new_path);
+            return -ENOSYS;
+        }
     }
     r = pvg_reload_a64v_guard(s, nvt, new_path);
     if (r) {

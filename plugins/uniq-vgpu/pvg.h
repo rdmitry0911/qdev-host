@@ -106,6 +106,14 @@ struct pvg_qmu_vt {
                                                void (*done_port)(void *, uint32_t, qmu_owned_display_frame *,
                                                                  const qmu_render_frame_completion *),
                                                void *done_context, qmu_owned_display_frame **out_owned);
+    /* Optional (L118 U6b-1 R2, QMetal DISP-PORT-FRAMES-01 R2 / DISP-PORT-CURRENT-01 R2, lane L124 U3 R2 / U3b R2): the
+     * Session's creation with the per-port display callback record (qmu_display_port_callbacks), and a port's own
+     * output target (the legacy qmu_display_publish_mode_target is port 0's).  Plain pointer types, so the plugin
+     * builds against an older QMetal include; NULL on an instance that does not export them -> no slot frames. */
+    qmu_session *(*create_extended_display_ports)(const qmu_extended_config *, const qmu_extended_callbacks *,
+                                                  const struct qmu_display_port_callbacks *);
+    qmu_status (*display_publish_mode_target_port)(struct qmu_vulkan_ctx *, uint32_t port, uint32_t width,
+                                                   uint32_t height, struct qmu_display_target **out_owned_current);
     /* Optional: the PGDevice reset boundary (reference -[PGDevice reset]).
      * NULL on a libmlapi older than the port of the reset lifecycle; pvg_reset
      * then logs an [ERROR] (the guest's next boot would stall) and goes on. */
