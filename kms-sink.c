@@ -75,6 +75,9 @@ struct kms {
      * the kernel accepted the commit.  A refused commit leaves today's copy path (guest centered 1:1), logged once per
      * refused geometry (scale_refused). */
     bool atomic_cap;                               /* L118 U5: DRM_CLIENT_CAP_ATOMIC set (scaled_commit): universal planes on */
+    /* L118 U5: the leases this file made (kms_lease), ended by lease_end before a release or close */
+    struct { uint32_t lessee, conn, crtc; char name[32]; } lease[4];
+    int nlease;
     uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (possible_crtcs bit) */
     uint32_t primary_id;                           /* the primary plane last seen bound to this CRTC (0: never seen) */
     struct { bool scaled; uint32_t sw, sh; int dx, dy; uint32_t dw, dh; uint32_t plane; } geo;
@@ -119,6 +122,7 @@ static void sw_cursor_blend(kms_t *k, dumb_t *b);
 static void sw_cursor_place(kms_t *k);
 static int drm_err(int r);
 static void flip_abandon(kms_t *k);
+static int lease_end(kms_t *k, int i, const char **step);
 
 #define ZC_N ((int)(sizeof(((kms_t *)0)->zc) / sizeof(((kms_t *)0)->zc[0])))
 
@@ -260,6 +264,7 @@ static int scaled_commit(kms_t *k, uint32_t fb, const drmModeModeInfo *mode, uin
 {
     int r = drmSetClientCap(k->fd, DRM_CLIENT_CAP_ATOMIC, 1);
     if (r < 0) { *why = "no atomic modesetting (DRM_CLIENT_CAP_ATOMIC)"; return drm_err(r); }
+    k->atomic_cap = true;                          /* L118 U5: universal planes are on for this file from now on */
     uint32_t plane = primary_plane(k);
     if (!plane) { *why = "the CRTC's primary plane is not identifiable"; return ENOENT; }
     static const char *const pn[] = { "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H" };
@@ -915,6 +920,17 @@ int kms_release(kms_t *k)
 {
     k->release_failed = NULL;
     if (k->standby) return 0;
+    /* L118 U5: every lease ends before the panel's own steps (kms-sink.h): a refusal keeps master and the output */
+    while (k->nlease) {
+        const char *step = NULL;
+        int lr = lease_end(k, 0, &step);
+        if (lr < 0) {
+            k->release_failed = step;
+            LOG("panel release: %s of lease %u (%s, CRTC %u) refused: %s; %s keeps the panel and its output", step,
+                k->lease[0].lessee, k->lease[0].name, k->lease[0].crtc, strerror(-lr), k->conn_name);
+            return lr;
+        }
+    }
     if (!cursor_clear(k)) {
         int e = k->cursor.clear_err ? k->cursor.clear_err : EIO;
         k->release_failed = "cursor-clear";
@@ -949,9 +965,111 @@ int kms_release(kms_t *k)
     return 0;
 }
 
-/* L118 U5 RED phase: the lease API is declared, not implemented */
-int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (void)name; (void)info; return -ENOSYS; }
-int kms_leases(const kms_t *k) { (void)k; return 0; }
+/* ------------------------------------------------------------------ L118 U5 PANEL-LEASE-01 (kms-sink.h) */
+static void lease_forget(kms_t *k, int i) { k->lease[i] = k->lease[--k->nlease]; }
+/* the leased CRTC off, as lessor (the owner holds every object of its leases: drm_lease.c _drm_lease_held_master) */
+static int lease_crtc_off(kms_t *k, int i)
+{
+    int r = drmModeSetCrtc(k->fd, k->lease[i].crtc, 0, 0, 0, NULL, 0, NULL);
+    return r < 0 ? -drm_err(r) : 0;
+}
+/* End lease i: off, revoke, off again (until the revoke the lessee is current master and may have lit the CRTC again).
+ * 0 and the record forgotten; else -errno with *step "lease-off" / "lease-revoke" and the record kept (a later release
+ * repeats the end: a revoke already done answers ENOENT, which counts as revoked). */
+static int lease_end(kms_t *k, int i, const char **step)
+{
+    int r = lease_crtc_off(k, i);
+    if (r) { *step = "lease-off"; return r; }
+    int rv = drmModeRevokeLease(k->fd, k->lease[i].lessee);
+    if (rv < 0 && drm_err(rv) != ENOENT) { *step = "lease-revoke"; return -drm_err(rv); }
+    r = lease_crtc_off(k, i);
+    if (r) { *step = "lease-off"; return r; }
+    LOG("%s: lease %u of %s on CRTC %u ended (off, %s, off)", k->card, k->lease[i].lessee, k->lease[i].name,
+        k->lease[i].crtc, rv < 0 ? "lessee already gone" : "revoked");
+    lease_forget(k, i);
+    return 0;
+}
+/* the kernel still lists the lessee (its file is open); a refused query keeps the record (true) */
+static bool lessee_alive(kms_t *k, uint32_t lessee)
+{
+    drmModeLesseeListPtr l = drmModeListLessees(k->fd);
+    if (!l) return true;
+    bool alive = false;
+    for (uint32_t i = 0; i < l->count; i++) if (l->lessees[i] == lessee) alive = true;
+    drmFree(l);
+    return alive;
+}
+
+int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
+{
+    if (k->standby) return -EPERM;
+    if (!name || !*name) return -ENOENT;
+    drmModeRes *res = drmModeGetResources(k->fd);
+    if (!res) return -(errno ? errno : ENODEV);
+    int r = 0;
+    drmModeConnector *c = NULL;
+    for (int i = 0; i < res->count_connectors && !c; i++) {
+        drmModeConnector *x = drmModeGetConnectorCurrent(k->fd, res->connectors[i]);   /* no forced probe: the lessee's */
+        if (!x) continue;
+        char nm[32];
+        snprintf(nm, sizeof(nm), "%s-%u", drmModeGetConnectorTypeName(x->connector_type) ?: "Unknown", x->connector_type_id);
+        if (!strcmp(nm, name)) c = x;
+        else drmModeFreeConnector(x);
+    }
+    if (!c) { r = -ENOENT; goto out; }
+    if (c->connector_id == k->conn_id) { r = -EINVAL; goto out; }
+    for (int i = 0; i < k->nlease;) {              /* a record whose lessee closed its file no longer holds anything */
+        if (k->lease[i].conn == c->connector_id && !lessee_alive(k, k->lease[i].lessee)) {
+            LOG("%s: lease %u of %s: the lessee is gone (its file closed); record dropped", k->card, k->lease[i].lessee,
+                k->lease[i].name);
+            lease_forget(k, i);
+            continue;
+        }
+        i++;
+    }
+    for (int i = 0; i < k->nlease; i++) if (k->lease[i].conn == c->connector_id) { r = -EBUSY; goto out; }
+    if (k->nlease == (int)(sizeof(k->lease) / sizeof(k->lease[0]))) { r = -ENOSPC; goto out; }
+    uint32_t possible = 0;
+    for (int e = 0; e < c->count_encoders; e++) {
+        drmModeEncoder *enc = drmModeGetEncoder(k->fd, c->encoders[e]);
+        if (enc) { possible |= enc->possible_crtcs; drmModeFreeEncoder(enc); }
+    }
+    uint32_t crtc = 0;
+    for (int ci = 0; ci < res->count_crtcs && ci < 32 && !crtc; ci++) {
+        uint32_t id = res->crtcs[ci];
+        if (!(possible & (1u << ci)) || id == k->crtc_id) continue;   /* never the panel's own CRTC */
+        bool leased = false;
+        for (int i = 0; i < k->nlease; i++) leased |= k->lease[i].crtc == id;
+        if (!leased) crtc = id;
+    }
+    if (!crtc) { r = -ENOSPC; goto out; }
+    /* fill_object_idr adds a leased CRTC's own primary and cursor planes only while the lessor's universal planes are
+     * off (with them on, validate_lease wants the planes listed, and which plane is that CRTC's primary is the kernel's
+     * knowledge): an atomic sink clears the cap for the call (drm_setclientcap: independent of ATOMIC) */
+    if (k->atomic_cap) {
+        int cr = drmSetClientCap(k->fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 0);
+        if (cr < 0) { r = -drm_err(cr); goto out; }
+    }
+    uint32_t objs[2] = { c->connector_id, crtc }, lessee = 0;
+    int lfd = drmModeCreateLease(k->fd, objs, 2, O_CLOEXEC, &lessee);
+    if (k->atomic_cap) {
+        int cr = drmSetClientCap(k->fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        if (cr < 0) LOG("%s: setting universal planes again after the lease: %s; the scaled path's plane lookup may fail",
+                        k->card, strerror(drm_err(cr)));
+    }
+    if (lfd < 0) { r = lfd; goto out; }
+    int i = k->nlease++;
+    k->lease[i].lessee = lessee; k->lease[i].conn = c->connector_id; k->lease[i].crtc = crtc;
+    snprintf(k->lease[i].name, sizeof(k->lease[i].name), "%s", name);
+    if (info) { info->lessee_id = lessee; info->connector_id = c->connector_id; info->crtc_id = crtc; }
+    LOG("%s: lease %u: %s with CRTC %u (and its own planes) for a display process", k->card, lessee, name, crtc);
+    r = lfd;
+out:
+    if (c) drmModeFreeConnector(c);
+    drmModeFreeResources(res);
+    return r;
+}
+int kms_leases(const kms_t *k) { return k->nlease; }
 
 bool kms_blank(kms_t *k)
 {
@@ -1342,6 +1460,17 @@ void kms_close(kms_t *k)
     if (k->ev_watch) g_source_remove(k->ev_watch);
     if (k->zc_ready_idle) g_source_remove(k->zc_ready_idle);
     if (k->zc_park) { g_source_remove(k->zc_park); k->zc_park = 0; }
+    /* L118 U5: the leases first (off, revoke, off), best effort: the kernel revokes them with this file anyway, but a
+     * lessee's frame would stay on its CRTC until that lessee closes */
+    while (!k->standby && k->nlease) {
+        const char *step = NULL;
+        int lr = lease_end(k, 0, &step);
+        if (lr < 0) {
+            LOG("close: %s of lease %u (%s, CRTC %u): %s", step, k->lease[0].lessee, k->lease[0].name, k->lease[0].crtc,
+                strerror(-lr));
+            lease_forget(k, 0);
+        }
+    }
     /* the plane first, so the restored console never shows the guest's glyph.  PANEL-HANDOVER-01: a standby sink holds
      * nothing on the CRTC (released, or never taken) and may not touch it: the owner of the panel restores nothing of it */
     int cr = !k->standby && k->cursor.on ? drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0) : 0;

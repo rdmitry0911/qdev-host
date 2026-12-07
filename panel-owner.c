@@ -196,7 +196,41 @@ static int wait_fd(int fd, short events, double deadline)
     }
 }
 
+/* L118 U5: one byte of the reply; with rfd, any SCM_RIGHTS descriptor that comes with it (the first kept in *rfd, the rest
+ * closed; MSG_CMSG_CLOEXEC) */
+static ssize_t recv_byte(int fd, char *c, int *rfd)
+{
+    if (!rfd) return recv(fd, c, 1, 0);
+    union { struct cmsghdr h; char buf[CMSG_SPACE(4 * sizeof(int))]; } u;
+    struct iovec iov = { .iov_base = c, .iov_len = 1 };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+    ssize_t r = recvmsg(fd, &m, MSG_CMSG_CLOEXEC);
+    if (r <= 0) return r;
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+        size_t nfd = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < nfd; i++) {
+            int got;
+            memcpy(&got, CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+            if (*rfd < 0) *rfd = got;
+            else close(got);
+        }
+    }
+    return r;
+}
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms);
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms)
+{
+    return request_ex(socket_path, line, reply, n, NULL, timeout_ms);
+}
+int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms)
+{
+    if (fd) *fd = -1;
+    int r = request_ex(socket_path, line, reply, n, fd, timeout_ms);
+    if (r && fd && *fd >= 0) { close(*fd); *fd = -1; }
+    return r;
+}
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms)
 {
     double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);
     if (n) reply[0] = 0;
@@ -225,7 +259,7 @@ int panel_request(const char *socket_path, const char *line, char *reply, size_t
     size_t got = 0;
     while (!r) {
         char c;
-        ssize_t rd = recv(fd, &c, 1, 0);
+        ssize_t rd = recv_byte(fd, &c, rfd);
         if (rd == 1) {
             if (c == '\n') break;
             if (got + 1 < n) reply[got++] = c;
@@ -238,15 +272,6 @@ int panel_request(const char *socket_path, const char *line, char *reply, size_t
     if (n) reply[got < n ? got : n - 1] = 0;
     close(fd);
     return r;
-}
-
-/* L118 U5 RED phase: declared, not implemented */
-int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms)
-{
-    (void)socket_path; (void)line; (void)timeout_ms;
-    if (n) reply[0] = 0;
-    if (fd) *fd = -1;
-    return -ENOSYS;
 }
 
 /* the template with every %v replaced by id (%% is a %); false when it does not fit */

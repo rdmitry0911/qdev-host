@@ -1101,6 +1101,11 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  *                    shows the size once the guest presents at it
  *   panel take|release|status  the --kms panel shared with other instances (PANEL-HANDOVER-01, above):
  *                    "ok taken WxH@Hz" | "ok released" | "owner" / "standby"
+ *   panel lease CONNECTOR  (L118 U5) a DRM lease of another connector of the panel's card for this VM's display
+ *                    process (kms_lease, kms-sink.h): "ok lease <lessee> connector <name> crtc <id>" with the lessee's
+ *                    DRM fd attached (SCM_RIGHTS; panel_request_fd) | "err not-master" | "err no-connector" |
+ *                    "err own-connector" | "err busy" | "err no-crtc" | "err lease: <reason>".  "panel release" ends
+ *                    the leases first (leased CRTC off, revoke, off again)
  * Errors: "err <reason>". A client's commands are answered in order: while its
  * screendump waits, its later lines stay queued. */
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
@@ -1120,6 +1125,28 @@ static void ctl_reply(ctl_t *c, const char *fmt, ...)
     va_end(ap);
     g_autofree char *line = g_strconcat(body, "\n", NULL);
     if (send(c->fd, line, strlen(line), MSG_NOSIGNAL) < 0) DBG("control: send: %s", strerror(errno));
+}
+/* L118 U5: a reply line with one file descriptor attached (SCM_RIGHTS on the line's first byte; panel_request_fd).
+ * The descriptor is the caller's: it closes its copy after this. */
+static void ctl_reply_fd(ctl_t *c, int fd, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void ctl_reply_fd(ctl_t *c, int fd, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    g_autofree char *body = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    g_autofree char *line = g_strconcat(body, "\n", NULL);
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    memset(&u, 0, sizeof(u));
+    struct iovec iov = { .iov_base = line, .iov_len = strlen(line) };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &fd, sizeof(int));
+    ssize_t w = sendmsg(c->fd, &m, MSG_NOSIGNAL);
+    if (w < 0) LOG("control: sending the reply with its descriptor: %s", strerror(errno));
+    else if ((size_t)w < iov.iov_len &&           /* the rest of the line, without the descriptor (sent with byte 0) */
+             send(c->fd, line + w, iov.iov_len - (size_t)w, MSG_NOSIGNAL) < 0)
+        LOG("control: send: %s", strerror(errno));
 }
 static bool ctl_shots_pending(void)
 {
@@ -1565,11 +1592,26 @@ static void ctl_command(ctl_t *c, char *line)
         } else if (!strcmp(arg, "take")) {
             if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);   /* own bound */
             else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
-        } else ctl_reply(c, "err usage: panel take | panel release | panel status");
+        } else if (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0)) {
+            /* L118 U5 PANEL-LEASE-01: another connector of the panel's card for this VM's display process */
+            const char *name = g_strstrip(arg + 5);
+            kms_lease_info_t li = { 0 };
+            int lfd = *name ? kms_lease(kms, name, &li) : -EINVAL;
+            if (!*name) ctl_reply(c, "err usage: panel lease CONNECTOR");
+            else if (lfd >= 0) {
+                ctl_reply_fd(c, lfd, "ok lease %u connector %s crtc %u", li.lessee_id, name, li.crtc_id);
+                close(lfd);                        /* the lessee's file lives on in the receiver */
+            } else if (lfd == -EPERM) ctl_reply(c, "err not-master");
+            else if (lfd == -ENOENT) ctl_reply(c, "err no-connector");
+            else if (lfd == -EINVAL) ctl_reply(c, "err own-connector");
+            else if (lfd == -EBUSY) ctl_reply(c, "err busy");
+            else if (lfd == -ENOSPC) ctl_reply(c, "err no-crtc");
+            else ctl_reply(c, "err lease: %s", strerror(-lfd));
+        } else ctl_reply(c, "err usage: panel take | panel release | panel status | panel lease CONNECTOR");
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
                   "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
-                  "panel take|release|status)");
+                  "panel take|release|status|lease CONNECTOR)");
     }
 }
 static void ctl_process(ctl_t *c)
