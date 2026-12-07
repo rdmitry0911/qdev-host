@@ -245,9 +245,14 @@ def cmd_hook(a):
         # active unit is a no-op)
         for note in Q.stop_stale_processes(a.vmid, conf):
             print(f"qdev-host: {note}", file=sys.stderr)
-        for unit in Q.stop_displays(a.vmid, conf):
+        stopped, failures = Q.stop_displays(a.vmid, conf)
+        for unit in stopped:
             print(f"qdev-host: stopped the still-active display process {unit} of the previous run before the start",
                   file=sys.stderr)
+        # R3: reported, not claimed stopped.  The VM still starts (pre-start fails only when QEMU could not start,
+        # qdev-host-hook.pl); a stale display process only shows the source's slot it follows
+        for f in failures:
+            print(f"qdev-host: display cleanup before the start: {f}", file=sys.stderr)
         if conf.get("reboot_policy") == "cold" or \
                 Q.args_reboot_policy(Q.read_vm_config(a.vmid).get("args", ""), a.vmid) == "cold":
             Q.ensure_relay(a.vmid)
@@ -304,14 +309,22 @@ def cmd_hook(a):
             except Q.QdevError as e:
                 print(f"qdev-host: {d['id']}: {e}", file=sys.stderr); rc = 1
         # extra host displays: after the VM's devices (the source is up; another tool starts it at pre-start)
+        # R3: a connector's error (its env file or the source's env: OSError, ValueError) is that connector's: reported,
+        # rc 1, the other connectors still start
         for k in range(1, len(conf.get("displays") or []) + 1):
             try:
                 print(Q.start_display(a.vmid, conf, k))
-            except Q.QdevError as e:
+            except (Q.QdevError, OSError, ValueError) as e:
                 print(f"qdev-host: {Q.disp_id(k)}: {e}", file=sys.stderr); rc = 1
     elif a.phase == "post-stop":
-        # display processes first: each detaches its slot and closes its lease while the source still answers
-        Q.stop_displays(a.vmid, conf)
+        # display processes first: each detaches its slot and closes its lease while the source still answers.
+        # R3: a failed stop or discovery is reported (rc 1), never claimed done; the VM has stopped, so its devices
+        # are still stopped after it (a display process that did not stop loses its source then)
+        _, failures = Q.stop_displays(a.vmid, conf)
+        for f in failures:
+            print(f"qdev-host: display cleanup: {f}; the source is stopped anyway (the VM has stopped)",
+                  file=sys.stderr)
+            rc = 1
         try:
             TB.post_stop(a.vmid, conf)
         except Q.QdevError as e:

@@ -602,6 +602,8 @@ def build_args(vmid: int, dev: dict) -> list[str]:
             "--dump-dir", str(STATE_DIR), "--vm-name", f"VM{vmid}-{dev['id']}"]
     conf = load_conf(vmid)
     is_source = display_ports(conf) and dev["id"] == (conf.get("display_source") or "gpu0r")
+    if is_source:
+        check_source_extras(vmid, conf, dev)   # R3: before its env file and its start
     ports, slot_args = display_source_args(vmid, conf) if is_source else ("", [])
     plugin_args = dev.get("args") or ""
     if ports:       # the generated display-ports replaces one set by hand
@@ -701,8 +703,94 @@ def display_source_args(vmid: int, conf: dict) -> tuple[str, list[str]]:
 def disp_id(k: int) -> str:
     return f"disp{k}"
 
+# R3 (QMAC 20261207T212332Z item 2): a display sink's env file has its own namespace, UNIT_DIR/disp/VMID-disp<k>.env
+# (qdev-host-disp@.service reads /etc/qdev-host/units/disp/%i.env); a device's is UNIT_DIR/VMID-ID.env and a device
+# id has no '/', so a device or an externally started source named disp<k> never shares a file with a display sink.
+DISP_UNIT_SUBDIR = "disp"
+
+def disp_env_path(vmid: int, k: int) -> Path:
+    return UNIT_DIR / DISP_UNIT_SUBDIR / f"{vmid}-{disp_id(k)}.env"
+
+# R3 (QMAC 20261207T212332Z item 3): the qdev-host options a display source's generated args own.  qdev-host parses
+# with getopt_long, last value wins: an extra that sets one of these would replace what the display wiring generated
+# (display-ports, the slot exports, the card the sinks lease from, the control socket they lease through).
+SOURCE_OWNED_LONG = ("plugin-args", "kms", "control", "display-slot-p2p")
+# qdev-host.c main(): getopt_long(argc, argv, "p:s:a:P:B:N:V:D:f:K:Q:S:vh", lopts) (name: takes a value), plus
+# --display-slot-p2p (qdev-host U6b-1, DISP-SLOT-EXPORT-01).
+QDEV_HOST_LONG = {
+    "plugin": 1, "socket": 1, "plugin-args": 1, "display-p2p": 1, "display-bus": 1, "display-name": 1, "vm-name": 1,
+    "dump-dir": 1, "fps": 1, "verbose": 0, "kms": 1, "on-connect": 1, "on-disconnect": 1, "qemu-display": 1,
+    "qemu-display-dest": 1, "qemu-console": 1, "stats-interval": 1, "idle-fps": 1, "idle-after": 1, "head-origin": 1,
+    "desktop": 1, "kms-copy": 0, "control": 1, "qemu-qmp": 1, "vm-qmp": 1, "kms-standby": 0, "panel-id": 1, "help": 0,
+    "display-slot-p2p": 1}
+QDEV_HOST_SHORT = {"p": "plugin", "s": "socket", "a": "plugin-args", "P": "display-p2p", "B": "display-bus",
+                   "N": "display-name", "V": "vm-name", "D": "dump-dir", "f": "fps", "K": "kms", "Q": "qemu-display",
+                   "S": "stats-interval", "v": "verbose", "h": "help"}
+
+def qdev_host_options(argv: list[str]) -> list[tuple[str | None, str | None, str, list[str]]]:
+    """argv as qdev-host's getopt_long reads it: (option, value, token, candidates) per option; option None for an
+    unknown or ambiguous one (candidates: the long options it abbreviates).  Exact names win, a unique prefix is an
+    abbreviation, --NAME=V or the next token is a value, short options cluster; "--" ends the options."""
+    out, i = [], 0
+    while i < len(argv):
+        t = argv[i]
+        if t == "--":
+            break
+        if t.startswith("--"):
+            name, eq, val = t[2:].partition("=")
+            cands = [name] if name in QDEV_HOST_LONG else [o for o in QDEV_HOST_LONG if name and o.startswith(name)]
+            if len(cands) != 1:
+                out.append((None, None, t, cands)); i += 1; continue
+            o = cands[0]
+            if QDEV_HOST_LONG[o] and not eq:
+                val = argv[i + 1] if i + 1 < len(argv) else None
+                i += 1
+            out.append((o, val if QDEV_HOST_LONG[o] else None, t, cands)); i += 1; continue
+        if t.startswith("-") and len(t) > 1:
+            for j, ch in enumerate(t[1:], 1):
+                o = QDEV_HOST_SHORT.get(ch)
+                if o is None:
+                    out.append((None, None, t, [])); break
+                if QDEV_HOST_LONG[o]:
+                    if j + 1 < len(t):
+                        val = t[j + 1:]
+                    else:
+                        val = argv[i + 1] if i + 1 < len(argv) else None
+                        i += 1
+                    out.append((o, val, t, [o])); break
+                out.append((o, None, t, [o]))
+        i += 1                                  # an option token, or a non-option argument
+    return out
+
+def owned_option_tokens(argv: list[str]) -> list[str]:
+    """The tokens of argv that set (or abbreviate ambiguously into) an option the display wiring generates."""
+    return [t for o, _, t, cands in qdev_host_options(argv)
+            if o in SOURCE_OWNED_LONG or (o is None and any(c in SOURCE_OWNED_LONG for c in cands))]
+
+def check_source_extras(vmid: int, conf: dict, dev: dict | None = None) -> None:
+    """Refuse a display source device whose --extra options set what the display wiring generates (DEV: a device
+    record not saved yet, checked when it is the source; default: the saved source device)."""
+    if not display_ports(conf):
+        return
+    src = display_source(conf)
+    if dev is None:
+        dev = find_device(conf, src)
+    elif dev.get("id") != src:
+        return
+    hits = owned_option_tokens(list(dev.get("extra") or [])) if dev is not None else []
+    if hits:
+        raise QdevError(f"VM {vmid}: {dev['id']} is the display source, and its extra option(s) {' '.join(hits)} would "
+                        f"replace the generated {', '.join('--' + o for o in SOURCE_OWNED_LONG)} (qdev-host takes the "
+                        f"last value); remove them (qdevctl set {vmid} {dev['id']} without them) or clear the displays")
+
+def kms_option(argv: list[str]) -> str | None:
+    """The --kms value qdev-host takes from argv (--kms V, --kms=V, -K V, -KV): the last one wins."""
+    vals = [v for o, v, _, _ in qdev_host_options(argv) if o == "kms"]
+    return vals[-1] if vals else None
+
 def source_kms(vmid: int, conf: dict) -> str:
-    """The display source's --kms CARD:CONNECTOR: its qdevctl device's, else its unit env file's QDEV_ARGS."""
+    """The display source's --kms CARD:CONNECTOR: its qdevctl device's, else its unit env file's QDEV_ARGS (the
+    value qdev-host would take: kms_option)."""
     src = display_source(conf)
     dev = find_device(conf, src)
     if dev is not None:
@@ -714,8 +802,7 @@ def source_kms(vmid: int, conf: dict) -> str:
         kms = None
         for line in envf.read_text().splitlines():
             if line.startswith("QDEV_ARGS="):
-                argv = shlex.split(line[len("QDEV_ARGS="):])
-                kms = next((argv[i + 1] for i, x in enumerate(argv[:-1]) if x == "--kms"), None)
+                kms = kms_option(shlex.split(line[len("QDEV_ARGS="):]))
     if not kms or ":" not in kms:
         raise QdevError(f"display source {src} of VM {vmid} has no --kms CARD:CONNECTOR: an extra display is a DRM "
                         "lease from the source's own card")
@@ -747,8 +834,8 @@ def disp_args(vmid: int, conf: dict, k: int) -> list[str]:
 
 def write_disp_env(vmid: int, conf: dict, k: int) -> None:
     line = "QDEV_ARGS=" + " ".join(disp_args(vmid, conf, k))
-    UNIT_DIR.mkdir(parents=True, exist_ok=True)
-    p = UNIT_DIR / f"{vmid}-{disp_id(k)}.env"
+    p = disp_env_path(vmid, k)
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(line + "\n")
     p.chmod(0o640)
 
@@ -761,17 +848,33 @@ def start_display(vmid: int, conf: dict, k: int) -> str:
     return (f"{disp_id(k)}: {conf['displays'][k - 1]} follows the display owner as slot {k} of "
             f"{display_source(conf)} ({unit})")
 
-def stop_displays(vmid: int, conf: dict) -> list[str]:
-    """Stop every active display unit of the VM, also those of connectors no longer in its config."""
+def stop_displays(vmid: int, conf: dict) -> tuple[list[str], list[str]]:
+    """Stop every active display unit of the VM, also those of connectors no longer in its config.
+
+    Returns (stopped, failures).  R3 (QMAC 20261207T212332Z item 4): a unit is reported stopped only when its
+    `systemctl stop` succeeded; a failed stop, or a failed discovery of the VM's display units (`list-units`: an
+    orphaned unit of a connector no longer configured may then still run), is a failure line instead.  Every unit
+    found is still tried (each is independent); the caller decides what a failure means for its phase."""
+    failures = []
     units = {unit_name(vmid, disp_id(k), "display-sink") for k in range(1, len(conf.get("displays") or []) + 1)}
     units = {u for u in units if run(["systemctl", "is-active", u], check=False).stdout.strip() == "active"}
-    listed = run(["systemctl", "list-units", "--plain", "--no-legend", f"qdev-host-disp@{vmid}-*"],
-                 check=False).stdout.split()
-    units |= {u for u in listed if u.startswith(f"qdev-host-disp@{vmid}-disp") and u.endswith(".service")}
+    r = run(["systemctl", "list-units", "--plain", "--no-legend", f"qdev-host-disp@{vmid}-*"], check=False)
+    if r.returncode != 0:
+        failures.append(f"could not list VM {vmid}'s display units (systemctl list-units rc={r.returncode}: "
+                        f"{(r.stderr or r.stdout).strip() or 'no output'}); a display unit of a connector no longer "
+                        "configured may still run")
+    else:
+        units |= {u for u in r.stdout.split() if u.startswith(f"qdev-host-disp@{vmid}-disp") and u.endswith(".service")}
+    stopped = []
     for u in sorted(units):
-        run(["systemctl", "stop", u], check=False)
+        s = run(["systemctl", "stop", u], check=False)
+        if s.returncode != 0:
+            failures.append(f"could not stop display unit {u} (systemctl stop rc={s.returncode}: "
+                            f"{(s.stderr or s.stdout).strip() or 'no output'})")
+            continue
         run(["systemctl", "reset-failed", u], check=False)
-    return sorted(units)
+        stopped.append(u)
+    return stopped, failures
 
 def set_displays(vmid: int, connectors: list[str] | None, kms_copy: bool | None = None) -> list[str]:
     """`qdevctl displays VMID CONNECTOR...` ([] clears; None keeps the list and changes only kms_copy)."""
@@ -793,6 +896,11 @@ def set_displays(vmid: int, connectors: list[str] | None, kms_copy: bool | None 
     elif kms_copy is False:
         conf.pop("display_kms_copy", None)
     if conf.get("displays"):
+        # R3 (QMAC 20261207T212332Z items 1, 3): every check that can fail comes before the first change (the hook
+        # copy, a `qm set hookscript`, the saved setting): the source's extras, and check_editable (`qm set` would
+        # drop a setting this node's qemu-server cannot read)
+        check_source_extras(vmid, conf)
+        check_editable(vmid)
         ensure_hookscript(vmid, read_vm_config(vmid), conf)
     save_conf(conf)
     out = []
@@ -1335,6 +1443,7 @@ def add_device(vmid: int, dev_id: str, plugin: str, args: str = "", bus: str = "
                         "PCIe hot-plug needs one")
     dev = {"id": dev_id, "plugin": plugin, "args": args or "", "bus": bus, "display": bool(display),
            "kms": kms or None, "persistent": bool(persistent), "extra": extra or []}
+    check_source_extras(vmid, conf, dev)   # DISP-PVE-01 R3: the VM's display source, before any change
     if plugin_kind(plugin) == "tb":
         if kms:
             raise QdevError(f"{plugin} has no KMS output")

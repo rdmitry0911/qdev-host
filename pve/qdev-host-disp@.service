@@ -4,7 +4,8 @@ Documentation=https://github.com/rdmitry0911/qdev-host
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/qdev-host/units/%i.env
+# its own namespace (units/disp/): a device or a source named disp<k> keeps units/VMID-disp<k>.env
+EnvironmentFile=/etc/qdev-host/units/disp/%i.env
 WorkingDirectory=/var/lib/qdev-host
 ExecStart=/usr/bin/qdev-disp $QDEV_ARGS
 KillSignal=SIGTERM

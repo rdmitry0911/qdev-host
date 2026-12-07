@@ -99,7 +99,15 @@ qdevctl display-args 102           # PLUGIN_ARGS=display-ports=2 / QDEV_ARGS=--d
   devices and stopped at post-stop before them (pre-start stops one left from the previous run). It takes a DRM lease
   of its connector from the source, so the connector must be on the source's `--kms` card; that card comes from the
   source's qdevctl device or, for a source another tool starts (osx-over-proxmox's gpu0r), from its
-  `/etc/qdev-host/units/VMID-gpu0r.env`. Such a tool adds `qdevctl display-args VMID` to the source's start itself.
+  `/etc/qdev-host/units/VMID-gpu0r.env` (the `--kms` value qdev-host takes: `--kms V`, `--kms=V`, `-K V`, `-KV`,
+  the last one). Such a tool adds `qdevctl display-args VMID` to the source's start itself. A display unit's own
+  arguments are in `/etc/qdev-host/units/disp/VMID-disp<k>.env`, apart from the devices' env files.
+- The display wiring owns the source's `--plugin-args`, `--kms`, `--control` and `--display-slot-p2p`: a qdevctl
+  source device whose `--extra` options set one of them is refused (when the displays are set, the device is added,
+  or the source starts).
+- `qdevctl displays` refuses, before any change, a VM with settings this node's qemu-server cannot read (as every
+  other qdevctl change does). A display unit that cannot be stopped, or a failed discovery of them, is reported, not
+  claimed stopped; one connector's error is reported and the others still start.
 
 ## VirGL 3D GPU (`virgl-gpu`)
 
