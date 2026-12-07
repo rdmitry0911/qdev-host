@@ -74,6 +74,7 @@ struct kms {
      * rectangle; the rest of the CRTC is background, black bars).  geo is the acknowledged placement: scaled only after
      * the kernel accepted the commit.  A refused commit leaves today's copy path (guest centered 1:1), logged once per
      * refused geometry (scale_refused). */
+    bool atomic_cap;                               /* L118 U5: DRM_CLIENT_CAP_ATOMIC set (scaled_commit): universal planes on */
     uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (possible_crtcs bit) */
     uint32_t primary_id;                           /* the primary plane last seen bound to this CRTC (0: never seen) */
     struct { bool scaled; uint32_t sw, sh; int dx, dy; uint32_t dw, dh; uint32_t plane; } geo;
@@ -947,6 +948,10 @@ int kms_release(kms_t *k)
     LOG("%s %s: panel released (output off, DRM master dropped)", k->card, k->conn_name);
     return 0;
 }
+
+/* L118 U5 RED phase: the lease API is declared, not implemented */
+int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (void)name; (void)info; return -ENOSYS; }
+int kms_leases(const kms_t *k) { (void)k; return 0; }
 
 bool kms_blank(kms_t *k)
 {

@@ -279,6 +279,11 @@ int t_drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, u
 int t_drmModeRmFB(int fd, uint32_t id) { if (id && id == T.scan_fb) T.scan_fb = 0; return 0; }   /* the CRTC goes dark */
 int t_drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, uint32_t *conn, int n, drmModeModeInfoPtr m)
 {
+#ifdef KCT_OTHER_CRTC_HOOK
+    /* L118 U5: a including test's model of the card's other CRTCs (kms-panel-test.c: leased CRTCs); this double's state
+     * is the sink's own CRTC */
+    if (crtc != CRTC) return KCT_OTHER_CRTC_HOOK(fd, crtc, fb);
+#endif
     KCT_MASTER_ONLY(fd, fb ? "setcrtc" : "crtc-off");
     if (fb && fb != 777 && T.k) {  /* R3: the candidate stays local until this call acknowledges it */
         T.entry_w = T.k->mode.hdisplay; T.entry_h = T.k->mode.vdisplay; T.entry_ox = T.k->ox; T.entry_oy = T.k->oy;

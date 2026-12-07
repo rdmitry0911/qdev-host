@@ -30,6 +30,28 @@ kms_t *kms_open_standby(const char *spec, bool verbose);
  *   kms_mode: the acknowledged mode (false when none is set). */
 int  kms_take(kms_t *k);
 int  kms_release(kms_t *k);
+/* L118 U5 PANEL-LEASE-01: a DRM lease of another connector of the panel's card, for the per-connector display process
+ * of the same VM (<vmid>-disp<k>; apple-virgl analysis/20261207-L118-HOST-EXTRA-DISPLAYS-FOLLOW-GUEST.md section 2).
+ * DRM master is per card, so another process can drive another output of it only through a lease from the master
+ * (drm_lease.c drm_mode_create_lease_ioctl), and a lessee is current master only while its lessor is (drm_auth.c
+ * drm_is_current_master).
+ *   kms_lease: the owner leases the connector `name` (the kernel name, e.g. "HDMI-A-1") with one CRTC that one of its
+ *     encoders can drive and that is neither the panel's nor already leased.  The lease lists the connector and the
+ *     CRTC; the kernel adds that CRTC's own primary and cursor planes because the call is made with this file's
+ *     universal planes off (drm_lease.c fill_object_idr; a sink that enabled atomic has the cap cleared for the call
+ *     and set again after it).  Returns the lessee's DRM fd (O_CLOEXEC: the caller hands it over, then closes its copy)
+ *     and fills info, or -errno: -EPERM standby (no master), -ENOENT no such connector, -EINVAL the panel's own
+ *     connector, -EBUSY the connector has a live lease, -ENOSPC no free CRTC (or no record left), else the kernel's.
+ *     A record whose lessee is gone (drmModeListLessees no longer lists it: its file was closed) is dropped first.
+ *   kms_release ends every lease before its own steps, each in this order (coordinator decision 2026-12-07): the leased
+ *     CRTC off (as lessor; the owner holds every object), the lease revoked, the CRTC off again (until the revoke the
+ *     lessee is current master and may have lit it again).  A refusal fails the release at "lease-off" or
+ *     "lease-revoke" (kms_release_failed) with master and the panel's output kept; a lessee already gone at the revoke
+ *     (ENOENT) counts as revoked.  kms_close ends them the same way, best effort, before it drops master.
+ *   kms_leases: the number of lease records. */
+typedef struct { uint32_t lessee_id, connector_id, crtc_id; } kms_lease_info_t;
+int  kms_lease(kms_t *k, const char *name, kms_lease_info_t *info);
+int  kms_leases(const kms_t *k);
 const char *kms_release_failed(const kms_t *k);
 bool kms_is_owner(kms_t *k);
 bool kms_blank(kms_t *k);

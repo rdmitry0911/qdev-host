@@ -63,6 +63,11 @@
  *   PH-28 local work in the start's take (a 5.3 s mode set) uses up the start's budget while the record's lock is
  *         held elsewhere: the lock is not waited for past the start's deadline - a: the held path, b: the normal
  *         publication
+ *   L118 U5 PANEL-LEASE-01:
+ *   PH-30 "panel lease HDMI-A-1" on the owner: "ok lease <id> connector HDMI-A-1 crtc 39" with the lessee's DRM fd
+ *         (SCM_RIGHTS, panel_request_fd); a standby instance "err not-master" and the panel's own connector
+ *         "err own-connector", neither with an fd
+ *   PH-31 "panel release" with a lease out: the leased CRTC off, revoked, off again, then DROP_MASTER
  *   PH-29 an instance with no panel id, held after a refused compensating release: its log says held, unrecorded
  *         (no panel id), recovered by "panel release" on its own control socket - no record name, no switch claim
  *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
@@ -84,6 +89,16 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int refuse_drop, refuse_drop_errno;
     int refuse_crtc_off, refuse_cursor_clear;
     int slow_setcrtc, slow_setcrtc_ms;
+    /* L118 U5 (tools/kms-panel-test.c): the card's other objects and DRM leases */
+    int universal, universal_at_lease, nlease;
+    struct { uint32_t lessee; int lessor; uint32_t obj[8]; int nobj; bool revoked, gone; } lease[8];
+    uint32_t next_lessee;
+    uint32_t lit[2];
+    int refuse_lease_errno, refuse_revoke_errno;
+    uint32_t refuse_off_crtc;
+    int relight_in_revoke;
+    int nlev;
+    struct { char op; uint32_t id; } lev[64];
 };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
@@ -686,6 +701,42 @@ int main(int argc, char **argv)
     rc = panelctl_run(out, sizeof(out), "switch", "109");
     check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-29 then: "
           "\"panel release\" on its socket '%s', switch 109 exit %d '%s'", r2, rc, out);
+
+    /* PH-30 (L118 U5 PANEL-LEASE-01): "panel lease CONNECTOR" on the owner's control socket answers with the lease and
+     * the lessee's DRM fd (SCM_RIGHTS), received by panel_request_fd; a standby instance and the panel's own connector
+     * are refused, with no fd */
+    char lpath[400], path[400];
+    int lfd = -1, nfd = -1, ofd = -1;
+    snprintf(lpath, sizeof(lpath), "%s/109-gpu0r/control.sock", dir);
+    M->nlev = 0;                                   /* the lease event log is read only from here on (no instance is busy) */
+    int lr = panel_request_fd(lpath, "panel lease HDMI-A-1", r, sizeof(r), &lfd, 3000);
+    struct stat lst;
+    bool lfd_ok = lfd >= 0 && fstat(lfd, &lst) == 0;
+    check(lr == 0 && !strncmp(r, "ok lease ", 9) && strstr(r, " connector HDMI-A-1 crtc 39") && lfd_ok && M->nlease >= 1 &&
+          M->lease[M->nlease - 1].lessor == p109, "PH-30 owner 109: panel lease HDMI-A-1 -> '%s' (%d), lessee fd %d", r, lr,
+          lfd);
+    char nr[PANEL_REPLY_MAX], orr[PANEL_REPLY_MAX];
+    snprintf(path, sizeof(path), "%s/noid-gpu0r/control.sock", dir);
+    int nrr = panel_request_fd(path, "panel lease HDMI-A-1", nr, sizeof(nr), &nfd, 3000);
+    int orc = panel_request_fd(lpath, "panel lease eDP-1", orr, sizeof(orr), &ofd, 3000);
+    check(nrr == 0 && !strcmp(nr, "err not-master") && nfd < 0 && orc == 0 && !strcmp(orr, "err own-connector") && ofd < 0,
+          "PH-30 standby noid: '%s' (fd %d); the panel's own connector: '%s' (fd %d)", nr, nfd, orr, ofd);
+    /* PH-31: "panel release" with the lease out: the leased CRTC off, revoked, off again, then master dropped */
+    M->lit[0] = 9000;
+    int lv0 = M->nlev;
+    request("109", "gpu0r", "panel release", r2, sizeof(r2));
+    int lo1 = -1, lrv = -1, lo2 = -1, ld = -1;
+    for (int i = lv0; i < M->nlev; i++) {
+        if (M->lev[i].op == 'O' && M->lev[i].id == 39) { if (lo1 < 0) lo1 = i; else if (lrv >= 0 && lo2 < 0) lo2 = i; }
+        if (M->lev[i].op == 'R' && lrv < 0 && lo1 >= 0) lrv = i;
+        if (M->lev[i].op == 'D' && M->lev[i].id == (uint32_t)p109 && ld < 0) ld = i;
+    }
+    check(!strcmp(r2, "ok released") && lo1 >= 0 && lrv > lo1 && lo2 > lrv && ld > lo2 && M->lit[0] == 0 &&
+          M->holder == -1, "PH-31 panel release with a lease out: '%s'; off %d, revoke %d, off %d, DROP_MASTER %d; leased "
+          "output fb %u", r2, lo1, lrv, lo2, ld, M->lit[0]);
+    if (lfd >= 0) close(lfd);
+    rc = panelctl_run(out, sizeof(out), "switch", "109");
+    check(rc == 0 && M->holder == p109, "PH-31 then switch 109 again: exit %d '%s'", rc, out);
 
     check(M->denied == 0, "PH-all no master-only ioctl by a process without master (%d)", M->denied);
     /* PH-20 (R2, coordinator direction for finding 2): an instance holds the panel only once its control socket is

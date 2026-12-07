@@ -55,6 +55,10 @@ bool panel_owner_alive(const char *file, const char *id);
 /* One command line to a qdev-host control socket and its one reply line (without the newline), bounded by timeout_ms
  * for the whole exchange.  0; -ENOENT / -ECONNREFUSED: no instance listens there (gone); -ETIMEDOUT; else -errno. */
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms);
+/* L118 U5: panel_request that also receives a file descriptor sent with the reply (SCM_RIGHTS, "panel lease"): *fd is
+ * the received descriptor (O_CLOEXEC, the caller closes it) or -1 when the reply carried none; extra descriptors are
+ * closed.  Same returns and bound as panel_request; on an error *fd is -1. */
+int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms);
 
 /* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
  * answers "owner" or "standby" (no live panel instance of that id) within timeout_ms; -EEXIST: more than one does

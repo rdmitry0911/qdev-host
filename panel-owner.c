@@ -240,6 +240,15 @@ int panel_request(const char *socket_path, const char *line, char *reply, size_t
     return r;
 }
 
+/* L118 U5 RED phase: declared, not implemented */
+int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms)
+{
+    (void)socket_path; (void)line; (void)timeout_ms;
+    if (n) reply[0] = 0;
+    if (fd) *fd = -1;
+    return -ENOSYS;
+}
+
 /* the template with every %v replaced by id (%% is a %); false when it does not fit */
 static bool expand(const char *tmpl, const char *id, char *out, size_t n)
 {

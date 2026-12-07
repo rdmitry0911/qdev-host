@@ -65,11 +65,28 @@ struct kp_model {
     int refuse_crtc_off;        /* R3: identity whose SETCRTC with no fb (the CRTC off) is refused (EIO) */
     int refuse_cursor_clear;    /* R3: identity whose cursor plane clear (SetCursor with no buffer) is refused (ENOMEM) */
     int slow_setcrtc, slow_setcrtc_ms;    /* R5: identity whose SETCRTC with an fb takes this long (local work) */
+    /* L118 U5 PANEL-LEASE-01: the card's other display objects and DRM leases (drm_lease.c).  CRTCs 37 (the sink's), 39,
+     * 41 with their own primary/cursor planes 50/60, 56/62, 58/-; connectors 1 eDP-1 (the sink's), 2 HDMI-A-1, 3 DP-1,
+     * one encoder each (possible CRTCs 0b001, 0b111, 0b010). */
+    int universal;              /* the sink file's DRM_CLIENT_CAP_UNIVERSAL_PLANES (ATOMIC sets it too) */
+    int universal_at_lease;     /* its value when the last CREATE_LEASE ran */
+    int nlease;
+    struct { uint32_t lessee; int lessor; uint32_t obj[8]; int nobj; bool revoked, gone; } lease[8];
+    uint32_t next_lessee;
+    uint32_t lit[2];            /* the fb CRTC 39 / 41 scans (0: dark), the kernel side */
+    int refuse_lease_errno, refuse_revoke_errno;
+    uint32_t refuse_off_crtc;   /* the lessor's SETCRTC off of this CRTC is refused (EIO) */
+    int relight_in_revoke;      /* the lessee lights its CRTC again just before the revoke lands (the window) */
+    int nlev;
+    struct { char op; uint32_t id; } lev[64];   /* 'L' lease made (lessee), 'O' a leased CRTC off by the lessor (crtc),
+                                                 * 'X' the lessee lit it again (crtc), 'R' revoked (lessee), 'P' the
+                                                 * sink's own CRTC off, 'D' master dropped (identity) */
 };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
 static void kp_ev(char op, int id) { if (M->nev < 128) { M->ev[M->nev].op = op; M->ev[M->nev].id = id; M->nev++; } }
+static void kp_lev(char op, uint32_t id) { if (M->nlev < 64) { M->lev[M->nlev].op = op; M->lev[M->nlev].id = id; M->nlev++; } }
 static const char *kp_ctl_probe;   /* panel-handover-test: this process's control socket (kpt_ctl_probe) */
 static void kp_reset(void)
 {
@@ -105,9 +122,33 @@ static int kp_drop_master(int fd)
     if (M->refuse_drop == id) return M->refuse_drop_errno;   /* refused: the file still holds master */
     M->holder = -1;
     kp_ev('D', id);
+    kp_lev('D', (uint32_t)id);
     return 0;
 }
-static void kp_setcrtc(uint32_t fb) { M->scan = !fb ? -1 : fb == 777 ? -2 : M->last; }
+static void kp_setcrtc(uint32_t fb)
+{
+    M->scan = !fb ? -1 : fb == 777 ? -2 : M->last;
+    if (!fb) kp_lev('P', 37);
+}
+/* L118 U5: the lessor's SETCRTC on another CRTC (the owner holds every object, drm_lease.c _drm_lease_held_master) */
+static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
+{
+    if (crtc != 39 && crtc != 41) { errno = EINVAL; return -EINVAL; }
+    if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
+    if (!fb && M->refuse_off_crtc == crtc) { errno = EIO; return -EIO; }
+    M->lit[crtc == 39 ? 0 : 1] = fb;
+    if (!fb) kp_lev('O', crtc);
+    return 0;
+}
+#define KCT_OTHER_CRTC_HOOK(fd, crtc, fb) kp_other_crtc(fd, crtc, fb)
+/* L118 U5: the lease/resource entry points kms_lease uses (doubles below the include) */
+#define drmModeGetResources t_drmModeGetResources
+#define drmModeGetConnectorCurrent t_drmModeGetConnectorCurrent
+#define drmModeGetEncoder t_drmModeGetEncoder
+#define drmSetClientCap t_drmSetClientCap
+#define drmModeCreateLease t_drmModeCreateLease
+#define drmModeRevokeLease t_drmModeRevokeLease
+#define drmModeListLessees t_drmModeListLessees
 #define KCT_MASTER_HOOK(fd, op) kp_master_hook(fd, op)
 #define KCT_SET_MASTER_HOOK(fd) kp_set_master(fd)
 #define KCT_DROP_MASTER_HOOK(fd) kp_drop_master(fd)
@@ -118,6 +159,112 @@ static void kp_setcrtc(uint32_t fb) { M->scan = !fb ? -1 : fb == 777 ? -2 : M->l
 #define main unrun_kms_cursor_main
 #include "kms-cursor-test.c"
 #undef main
+
+/* ------------------------------------------------------------------ L118 U5: the card's display objects and leases */
+/* Oracle: Linux drm_lease.c (v7.x) drm_mode_create_lease_ioctl / fill_object_idr / validate_lease / drm_lease_create /
+ * drm_mode_revoke_lease_ioctl / drm_mode_list_lessees_ioctl, drm_ioctl.c (CREATE_LEASE, LIST_LESSEES, REVOKE_LEASE and
+ * SETCRTC are DRM_MASTER; drm_setclientcap: UNIVERSAL_PLANES 0/1 independently of ATOMIC, ATOMIC sets universal planes
+ * too), drm_auth.c drm_is_current_master (a lessee is master only while its lessor is). */
+static uint32_t kp_primary_of(uint32_t crtc) { return crtc == 37 ? 50 : crtc == 39 ? 56 : crtc == 41 ? 58 : 0; }
+static uint32_t kp_cursor_of(uint32_t crtc) { return crtc == 37 ? 60 : crtc == 39 ? 62 : 0; }
+drmModeResPtr t_drmModeGetResources(int fd)
+{
+    drmModeResPtr r = calloc(1, sizeof(*r));
+    r->count_crtcs = 3; r->crtcs = calloc(3, sizeof(uint32_t));
+    r->crtcs[0] = CRTC; r->crtcs[1] = 39; r->crtcs[2] = 41;
+    r->count_connectors = 3; r->connectors = calloc(3, sizeof(uint32_t));
+    r->count_encoders = 3; r->encoders = calloc(3, sizeof(uint32_t));
+    for (int i = 0; i < 3; i++) { r->connectors[i] = (uint32_t)i + 1; r->encoders[i] = 101u + (uint32_t)i; }
+    return r;
+}
+drmModeConnectorPtr t_drmModeGetConnectorCurrent(int fd, uint32_t id)
+{
+    static const uint32_t type[] = { 0, DRM_MODE_CONNECTOR_eDP, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_DisplayPort };
+    if (id < 1 || id > 3) { errno = ENOENT; return NULL; }
+    drmModeConnectorPtr c = calloc(1, sizeof(*c));
+    c->connector_id = id; c->connector_type = type[id]; c->connector_type_id = 1; c->connection = DRM_MODE_CONNECTED;
+    c->count_encoders = 1; c->encoders = calloc(1, sizeof(uint32_t)); c->encoders[0] = 100u + id;
+    return c;
+}
+drmModeEncoderPtr t_drmModeGetEncoder(int fd, uint32_t id)
+{
+    if (id < 101 || id > 103) { errno = ENOENT; return NULL; }
+    drmModeEncoderPtr e = calloc(1, sizeof(*e));
+    e->encoder_id = id; e->possible_crtcs = id == 101 ? 0x1u : id == 102 ? 0x7u : 0x2u;
+    return e;
+}
+int t_drmSetClientCap(int fd, uint64_t cap, uint64_t v)
+{
+    if (cap == DRM_CLIENT_CAP_UNIVERSAL_PLANES || cap == DRM_CLIENT_CAP_ATOMIC) { M->universal = (int)v; return 0; }
+    errno = EINVAL; return -EINVAL;
+}
+static bool kp_leased(uint32_t obj)               /* held by a live lease (drm_lease_create: EBUSY) */
+{
+    for (int i = 0; i < M->nlease; i++)
+        if (!M->lease[i].revoked && !M->lease[i].gone)
+            for (int o = 0; o < M->lease[i].nobj; o++) if (M->lease[i].obj[o] == obj) return true;
+    return false;
+}
+int t_drmModeCreateLease(int fd, const uint32_t *objects, int num_objects, int flags, uint32_t *lessee_id)
+{
+    int id = kp_ident(fd);
+    if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
+    if (M->refuse_lease_errno) { errno = M->refuse_lease_errno; return -M->refuse_lease_errno; }
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK) || M->nlease == 8 || num_objects > 4) { errno = EINVAL; return -EINVAL; }
+    bool conn = false, crtc = false, plane = false;
+    uint32_t obj[8]; int n = 0;
+    for (int o = 0; o < num_objects; o++) {
+        uint32_t x = objects[o];
+        if (x >= 1 && x <= 3) conn = true;
+        else if (x == 37 || x == 39 || x == 41) crtc = true;
+        else if (x == 50 || x == 56 || x == 58 || x == 60 || x == 62) plane = true;
+        else { errno = ENOENT; return -ENOENT; }           /* fill_object_idr: no such object */
+        obj[n++] = x;
+    }
+    if (!conn || !crtc || (M->universal && !plane)) { errno = EINVAL; return -EINVAL; }   /* validate_lease */
+    for (int o = 0; o < num_objects; o++)                  /* fill_object_idr: a CRTC brings its own planes */
+        if (!M->universal && (objects[o] == 37 || objects[o] == 39 || objects[o] == 41)) {
+            obj[n++] = kp_primary_of(objects[o]);
+            if (kp_cursor_of(objects[o])) obj[n++] = kp_cursor_of(objects[o]);
+        }
+    for (int o = 0; o < n; o++) if (kp_leased(obj[o])) { errno = EBUSY; return -EBUSY; }   /* drm_lease_create */
+    int lfd = memfd_create("kp-lessee", MFD_CLOEXEC);   /* the lessee's DRM file */
+    if (lfd < 0) return -errno;
+    M->universal_at_lease = M->universal;
+    int i = M->nlease++;
+    memset(&M->lease[i], 0, sizeof(M->lease[i]));
+    M->lease[i].lessee = ++M->next_lessee; M->lease[i].lessor = id; M->lease[i].nobj = n;
+    memcpy(M->lease[i].obj, obj, sizeof(uint32_t) * (size_t)n);
+    *lessee_id = M->lease[i].lessee;
+    kp_lev('L', M->lease[i].lessee);
+    return lfd;
+}
+int t_drmModeRevokeLease(int fd, uint32_t lessee_id)
+{
+    if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
+    for (int i = 0; i < M->nlease; i++) {
+        if (M->lease[i].lessee != lessee_id || M->lease[i].revoked || M->lease[i].gone) continue;
+        if (M->refuse_revoke_errno) { errno = M->refuse_revoke_errno; return -M->refuse_revoke_errno; }
+        if (M->relight_in_revoke)                  /* until now the lessee is current master: it lights its CRTC again */
+            for (int o = 0; o < M->lease[i].nobj; o++)
+                if (M->lease[i].obj[o] == 39 || M->lease[i].obj[o] == 41) {
+                    M->lit[M->lease[i].obj[o] == 39 ? 0 : 1] = 9000;
+                    kp_lev('X', M->lease[i].obj[o]);
+                }
+        M->lease[i].revoked = true;
+        kp_lev('R', lessee_id);
+        return 0;
+    }
+    errno = ENOENT; return -ENOENT;
+}
+drmModeLesseeListPtr t_drmModeListLessees(int fd)
+{
+    if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return NULL; }
+    drmModeLesseeListPtr l = calloc(1, sizeof(*l) + 8 * sizeof(uint32_t));
+    for (int i = 0; i < M->nlease; i++)
+        if (!M->lease[i].revoked && !M->lease[i].gone) l->lessees[l->count++] = M->lease[i].lessee;
+    return l;
+}
 
 /* ------------------------------------------------------------------ fixture */
 /* a second file of the same device, the same connector and CRTC, opened standby (as kms_open_standby leaves it) */
@@ -453,6 +600,166 @@ static void test_release_refusals(void)
     close(pfd);
 }
 
+/* ------------------------------------------------------------------ L118 U5 PANEL-LEASE-01 */
+/* The owner leases another connector of its card to a per-connector display process; the release ends every lease
+ * first, each as: the leased CRTC off (as lessor), the lease revoked, the CRTC off again (until the revoke the lessee is
+ * current master and may light it again; coordinator decision 2026-12-07), then the panel's own steps.
+ *   LS-01 owner leases HDMI-A-1: a lessee fd and id; the lease is {HDMI-A-1, a CRTC it can drive other than the panel's}
+ *         and the kernel adds that CRTC's own primary and cursor plane (the call made with universal planes off); the
+ *         panel keeps its output and master
+ *   LS-02 a standby sink (no master) is refused (EPERM) without a CREATE_LEASE
+ *   LS-03 an unknown connector ENOENT, the panel's own connector EINVAL, a connector with a live lease EBUSY, a connector
+ *         whose only CRTC is leased ENOSPC; nothing is leased
+ *   LS-04 a lease whose lessee is gone (its file closed: the kernel destroyed it) does not block a new lease
+ *   LS-05 the panel's CRTC (37) and its planes (50, 60) are in no lease, though HDMI-A-1's encoder can drive CRTC 37
+ *   LS-06 an atomic sink (universal planes on): the cap is cleared for the call and set again after it
+ *   LS-07 release: leased CRTC off, revoke, off again, then the panel's CRTC off and DROP_MASTER, in that order; the
+ *         leased output dark
+ *   LS-08 the window: a lessee that lights its CRTC again before the revoke lands is dark after the release
+ *   LS-09 the first leased-CRTC off refused: the release fails at "lease-off", nothing revoked, master and the panel's
+ *         output kept; released once the off is acknowledged
+ *   LS-10 the revoke refused: the release fails at "lease-revoke", master and the panel's output kept; then released
+ *   LS-11 a lessee already gone at the release (revoke ENOENT): its CRTC is still put off and the release holds
+ *   LS-12 the owner's close ends its leases (off, revoke, off) before dropping master */
+static int lev_at(int from, char op, uint32_t id)   /* the first such event at or after from; -1 none */
+{
+    for (int i = from; i < M->nlev; i++) if (M->lev[i].op == op && M->lev[i].id == id) return i;
+    return -1;
+}
+static bool lease_has(int i, uint32_t obj)
+{
+    for (int o = 0; o < M->lease[i].nobj; o++) if (M->lease[i].obj[o] == obj) return true;
+    return false;
+}
+/* an owner that has leased HDMI-A-1 (CRTC 39), whose lessee scans a frame there */
+static kms_t *mk_leased(int *lfd, kms_lease_info_t *li)
+{
+    kms_t *a = mk_owner();
+    present(a);
+    *lfd = kms_lease(a, "HDMI-A-1", li);
+    M->lit[0] = 9000;
+    return a;
+}
+static void test_leases(void)
+{
+    kms_lease_info_t li = {0};
+    int lfd = -1;
+    kms_t *a = mk_leased(&lfd, &li);
+    /* LS-01 */
+    CHECK(lfd >= 0 && li.connector_id == 2 && li.crtc_id == 39 && M->nlease == 1 && li.lessee_id == M->lease[0].lessee &&
+          kms_leases(a) == 1, "LS-01 owner leases HDMI-A-1: fd %d, lessee %u, connector %u, CRTC %u", lfd, li.lessee_id,
+          li.connector_id, li.crtc_id);
+    CHECK(M->nlease == 1 && M->lease[0].nobj == 4 && lease_has(0, 2) && lease_has(0, 39) && lease_has(0, 56) &&
+          lease_has(0, 62) && M->universal_at_lease == 0, "LS-01 the lease is {HDMI-A-1, CRTC 39} with CRTC 39's own primary "
+          "56 and cursor 62 added by the kernel (universal planes at the call: %d)", M->universal_at_lease);
+    CHECK(scans(a) && M->holder == a->fd && M->denied == 0, "LS-01 the panel keeps its output and master");
+    /* LS-02 */
+    kms_t *b = mk_peer(a);
+    int nl = M->nlease, r = kms_lease(b, "DP-1", NULL);
+    CHECK(r == -EPERM && M->nlease == nl && M->denied == 0, "LS-02 a standby sink is refused (%d) with no CREATE_LEASE", r);
+    T.k = a;
+    kms_close(b);
+    /* LS-03 */
+    int e1 = kms_lease(a, "DP-9", NULL), e2 = kms_lease(a, "eDP-1", NULL), e3 = kms_lease(a, "HDMI-A-1", NULL),
+        e4 = kms_lease(a, "DP-1", NULL);
+    CHECK(e1 == -ENOENT && e2 == -EINVAL && e3 == -EBUSY && e4 == -ENOSPC && M->nlease == 1 && kms_leases(a) == 1,
+          "LS-03 unknown connector %d (ENOENT), own connector %d (EINVAL), live lease %d (EBUSY), only CRTC leased %d "
+          "(ENOSPC); nothing leased", e1, e2, e3, e4);
+    /* LS-04 */
+    M->lease[0].gone = true;                       /* the display process closed its lessee file */
+    close(lfd);
+    lfd = kms_lease(a, "HDMI-A-1", &li);
+    CHECK(lfd >= 0 && M->nlease == 2 && li.lessee_id == M->lease[1].lessee && li.crtc_id == 39 && kms_leases(a) == 1,
+          "LS-04 a gone lessee does not block: new lease %u on CRTC %u (records %d)", li.lessee_id, li.crtc_id, kms_leases(a));
+    /* LS-05 */
+    bool panel_free = true;
+    for (int i = 0; i < M->nlease; i++) panel_free &= !lease_has(i, CRTC) && !lease_has(i, 50) && !lease_has(i, 60);
+    CHECK(panel_free, "LS-05 the panel's CRTC %d and its planes 50/60 are in no lease", CRTC);
+    /* LS-07 */
+    M->lit[0] = 9000;
+    int l0 = M->nlev;
+    r = kms_release(a);
+    int o1 = lev_at(l0, 'O', 39), rv = lev_at(l0, 'R', li.lessee_id), o2 = o1 >= 0 ? lev_at(o1 + 1, 'O', 39) : -1;
+    int p = lev_at(l0, 'P', 37), d = lev_at(l0, 'D', (uint32_t)a->fd);
+    CHECK(r == 0 && o1 >= 0 && rv > o1 && o2 > rv && p > o2 && d > p, "LS-07 release order: leased CRTC off (event %d), "
+          "revoke (%d), off again (%d), the panel's CRTC off (%d), DROP_MASTER (%d); release %d", o1, rv, o2, p, d, r);
+    CHECK(M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0 && M->lease[1].revoked, "LS-07 the leased output is "
+          "dark (fb %u), master dropped, no lease record left", M->lit[0]);
+    close(lfd);
+    done(a);
+
+    /* LS-08 */
+    a = mk_leased(&lfd, &li);
+    M->relight_in_revoke = 1;
+    l0 = M->nlev;
+    r = kms_release(a);
+    int x = lev_at(l0, 'X', 39);
+    o1 = lev_at(l0, 'O', 39); rv = lev_at(l0, 'R', li.lessee_id); o2 = o1 >= 0 ? lev_at(o1 + 1, 'O', 39) : -1;
+    CHECK(r == 0 && x > o1 && rv > x && o2 > rv && M->lit[0] == 0, "LS-08 the lessee lit CRTC 39 again before the revoke "
+          "(event %d): the off after the revoke (%d) leaves it dark (fb %u)", x, o2, M->lit[0]);
+    M->relight_in_revoke = 0;
+    close(lfd);
+    done(a);
+
+    /* LS-09 */
+    a = mk_leased(&lfd, &li);
+    M->refuse_off_crtc = 39;
+    l0 = M->nlev;
+    r = kms_release(a);
+    const char *step = kms_release_failed(a);
+    CHECK(r == -EIO && step && !strcmp(step, "lease-off") && lev_at(l0, 'R', li.lessee_id) < 0 && M->holder == a->fd &&
+          scans(a) && kms_is_owner(a) && kms_leases(a) == 1 && M->lit[0] == 9000, "LS-09 leased-CRTC off refused: release "
+          "%d at '%s', nothing revoked, master and the panel's output kept", r, step ? step : "(none)");
+    M->refuse_off_crtc = 0;
+    r = kms_release(a);
+    CHECK(r == 0 && M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0, "LS-09 then released (%d)", r);
+    close(lfd);
+    done(a);
+
+    /* LS-10 */
+    a = mk_leased(&lfd, &li);
+    M->refuse_revoke_errno = EPERM;
+    r = kms_release(a);
+    step = kms_release_failed(a);
+    CHECK(r == -EPERM && step && !strcmp(step, "lease-revoke") && M->holder == a->fd && scans(a) && kms_leases(a) == 1,
+          "LS-10 revoke refused: release %d at '%s', master and the panel's output kept", r, step ? step : "(none)");
+    M->refuse_revoke_errno = 0;
+    r = kms_release(a);
+    CHECK(r == 0 && M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0, "LS-10 then released (%d)", r);
+    close(lfd);
+    done(a);
+
+    /* LS-11 */
+    a = mk_leased(&lfd, &li);
+    M->lease[M->nlease - 1].gone = true;           /* the lessee closed its file before the release */
+    close(lfd);
+    r = kms_release(a);
+    CHECK(r == 0 && M->lit[0] == 0 && M->holder == -1 && kms_leases(a) == 0, "LS-11 a lessee gone at the release: its CRTC "
+          "put off, the release holds (%d)", r);
+    done(a);
+
+    /* LS-06 */
+    a = mk_owner();
+    present(a);
+    a->atomic_cap = true;                          /* the scaled path's DRM_CLIENT_CAP_ATOMIC (universal planes on) */
+    M->universal = 1;
+    lfd = kms_lease(a, "HDMI-A-1", &li);
+    CHECK(lfd >= 0 && M->universal_at_lease == 0 && M->universal == 1 && lease_has(M->nlease - 1, 56),
+          "LS-06 atomic sink: universal planes off for the call (%d), on again after (%d), the kernel added CRTC 39's "
+          "planes", M->universal_at_lease, M->universal);
+    /* LS-12 */
+    M->lit[0] = 9000;
+    l0 = M->nlev;
+    uint32_t lessee = li.lessee_id;
+    done(a);
+    o1 = lev_at(l0, 'O', 39); rv = lev_at(l0, 'R', lessee); o2 = o1 >= 0 ? lev_at(o1 + 1, 'O', 39) : -1;
+    int dd = -1;
+    for (int i = l0; i < M->nlev; i++) if (M->lev[i].op == 'D') { dd = i; break; }
+    CHECK(o1 >= 0 && rv > o1 && o2 > rv && dd > o2 && M->lit[0] == 0, "LS-12 the owner's close ends the lease (off %d, "
+          "revoke %d, off %d) before DROP_MASTER (%d)", o1, rv, o2, dd);
+    if (lfd >= 0) close(lfd);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -460,6 +767,7 @@ int main(void)
     test_zero_copy();
     test_asleep_and_rollback();
     test_release_refusals();
+    test_leases();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
