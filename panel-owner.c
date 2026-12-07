@@ -247,8 +247,12 @@ static int request_ex(const char *socket_path, const char *line, char *reply, si
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
         r = errno == EAGAIN || errno == EINPROGRESS ? -ETIMEDOUT : -errno;
     if (!r && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) r = -errno;
+    /* L118 U4 R4 (QMAC 20261207T173754Z finding 2): the one monotonic deadline is checked at every loop iteration, a
+     * write or a read that made progress included, not only where the socket would block: a peer that keeps a reply
+     * coming without its newline cannot hold the request past its bound */
     size_t len = strlen(line), sent = 0;
     while (!r && sent <= len) {                    /* the line and its newline */
+        if (mono_ms() >= deadline) { r = -ETIMEDOUT; break; }
         const char *p = sent < len ? line + sent : "\n";
         size_t want = sent < len ? len - sent : 1;
         ssize_t w = send(fd, p, want, MSG_NOSIGNAL);
@@ -258,6 +262,7 @@ static int request_ex(const char *socket_path, const char *line, char *reply, si
     }
     size_t got = 0;
     while (!r) {
+        if (mono_ms() >= deadline) { r = -ETIMEDOUT; break; }
         char c;
         ssize_t rd = recv_byte(fd, &c, rfd);
         if (rd == 1) {

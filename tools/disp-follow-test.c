@@ -640,9 +640,10 @@ int main(void)
     reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
     d = disp_new(&cfg);
     st = disp_step(d, 0, false);
-    int fd20 = disp_lease_fd(d), probes20 = P.probes;
+    int fd20 = disp_lease_fd(d);
     pre = st == DISP_PROBE_EMPTY && fd20 >= 0;
-    monitor();
+    monitor();                                     /* modes again (monitor() also zeroes the probe count) */
+    int probes20 = P.probes;
     pthread_mutex_lock(&G.mu); G.query_errno = ENOMEM; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
     st = disp_step(d, 250, true);                  /* the hotplug arrives on the failed query's pass */
     bool held20 = disp_lease_fd(d) == fd20 && G.attaches == 0 && P.probes == probes20 && G.leases == 1;

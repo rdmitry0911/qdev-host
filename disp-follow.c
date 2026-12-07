@@ -27,6 +27,7 @@ struct disp {
                                        * attached before it is */
     bool detach_said;                 /* log latch: one line per owed streak */
     bool query_said;                  /* U4 R3 log latch: one line per failed-lease-query streak */
+    bool hotplug_pending;             /* U4 R4: a hotplug event a pass did not act on (kept for the next pass) */
     unsigned exit_budget_ms;          /* U4 R3: disp_free's budget (cfg, else DISP_EXIT_MS) */
     double deadline;                  /* U4 R3: monotonic ms; requests end by then (0: none) */
     bool have_view, was_active, was_connected;
@@ -101,6 +102,7 @@ static void go_idle(disp_t *d, const char *why)
     d->first_fail = -1;
     d->next_lease = 0;
     d->probe_due = false;
+    d->hotplug_pending = false;
     d->waiting_said = d->empty_said = false;
 }
 
@@ -313,15 +315,23 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
         d->probe_due = false;
         d->empty_said = false;
     }
+    /* U4 R4: a hotplug event that this pass does not act on (an unknown lease, an unacknowledged owed detach) is kept
+     * for the next pass, so it is never lost */
+    bool hp = hotplug || d->hotplug_pending;
+    d->hotplug_pending = false;
     /* U4 R2 finding 2: nothing is attached before an owed detach is acknowledged (the old attach never outlives a new
-     * one) */
+     * one).  U4 R4 precedence: an owed detach is retried at every pass, an unknown lease observation included (the
+     * detach only removes a state; it needs no lease) */
     if (d->detach_owed) {
-        if (!send_detach(d, "owed")) return d->status;
+        if (!send_detach(d, "owed")) { d->hotplug_pending = hp; return d->status; }
         d->detach_owed = false;
     }
+    /* U4 R4 (QMAC 20261207T173754Z finding 1): an unknown lease observation changes nothing: no probe, no attach, no
+     * lease request or close; the pass ends and the lease is asked again at the next one */
+    if (ls == LEASE_UNKNOWN) { d->hotplug_pending = hp; return d->status; }
     if (d->status == DISP_NO_SLOT) return d->status;              /* until the owner or the connection changes */
     if (d->status == DISP_ATTACH_REFUSED) {
-        if (!hotplug) return d->status;                           /* retried on the next hotplug event */
+        if (!hp) return d->status;                                /* retried on the next hotplug event */
         d->status = DISP_IDLE;
     }
     if (d->attached) return d->status;
@@ -348,7 +358,7 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
             return d->status;
         }
     }
-    if (!d->probe_due && !hotplug) return d->status;
+    if (!d->probe_due && !hp) return d->status;
     d->probe_due = false;
     probe_t *p = calloc(1, sizeof(*p));
     if (!p) return d->status;
@@ -370,11 +380,11 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
     if (r == 0 && !strncmp(reply, "ok", 2)) {
         d->attached = true;
         d->status = DISP_ATTACHED;
-    } else if (r != 0) {
-        /* U4 R2 finding 2: unanswered: the gpu0r may have applied it.  A detach is owed (at the next pass while active,
-         * at once on deactivation); the lease stays, and after the detach's acknowledgement the probe and the attach
-         * run again */
-        DLOG(d, "attach unanswered: reconciled by a detach before anything else");
+    } else if (r != 0 || strncmp(reply, "err ", 4)) {
+        /* U4 R2 finding 2: unanswered (timeout, transport error, no reply) or, U4 R4, answered with neither "ok..."
+         * nor "err ...": the gpu0r may have applied it.  A detach is owed (at the next pass while active, at once on
+         * deactivation); the lease stays, and after the detach's acknowledgement the probe and the attach run again */
+        DLOG(d, "attach %s: reconciled by a detach before anything else", r ? "unanswered" : "answered malformed");
         d->detach_owed = true;
         d->probe_due = true;
         d->status = DISP_IDLE;
