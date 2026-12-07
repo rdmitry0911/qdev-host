@@ -604,6 +604,49 @@ class R3SourceOptions(unittest.TestCase):
             self.assertIn(extra[0], str(e.exception))
             self.assertIn("display source", str(e.exception))
 
+    def test_dp05b_multiword_extra_refused_before_env_write(self):
+        # A single --extra is serialized into QDEV_ARGS before systemd splits it into argv words.
+        for extra, owned in (("--plugin-args display-ports=1", "--plugin-args"),
+                             ("--kms /dev/dri/card0:X", "--kms"),
+                             ("--control /tmp/c.sock", "--control"),
+                             ("--display-slot-p2p /tmp/d", "--display-slot-p2p")):
+            with self.subTest(extra=extra):
+                dev = gpu0r_dev(); dev["extra"] = [extra]
+                n = Node(self, devices=[dev], external_gpu0r=False, displays=["HDMI-A-1"])
+                with self.assertRaises(n.Q.QdevError) as e:
+                    n.Q.write_unit_env(VMID, n.conf()["devices"][0])
+                self.assertIn(owned, str(e.exception))
+                self.assertFalse((n.Q.UNIT_DIR / f"{VMID}-gpu0r.env").exists())
+
+    def test_dp06b_multiword_extra_refused_before_vm_change(self):
+        dev = gpu0r_dev(); dev["extra"] = ["--plugin-args display-ports=1"]
+        n = Node(self, devices=[dev], external_gpu0r=False, vm_cfg={"machine": "virt"})
+        before = n.conf()
+        rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("--plugin-args", err)
+        self.assertEqual(n.conf(), before)
+        self.assertFalse([c for c in n.calls() if c[:2] == ["qm", "set"]])
+
+    def test_dp06c_bad_extra_quoting_is_reported_before_vm_change(self):
+        dev = gpu0r_dev(); dev["extra"] = ["--fps '30"]
+        n = Node(self, devices=[dev], external_gpu0r=False, vm_cfg={"machine": "virt"})
+        before = n.conf()
+        rc, out, err = n.qdevctl("displays", VMID, "HDMI-A-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("extra", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(n.conf(), before)
+        self.assertFalse([c for c in n.calls() if c[:2] == ["qm", "set"]])
+
+    def test_dp07b_nonconflicting_multiword_extra_is_preserved(self):
+        dev = gpu0r_dev(); dev["extra"] = ["--fps 30", "--vm-name --kms"]
+        n = Node(self, devices=[dev], external_gpu0r=False, displays=["HDMI-A-1"])
+        n.Q.write_unit_env(VMID, n.conf()["devices"][0])
+        argv = n.env_args(f"{VMID}-gpu0r")
+        self.assertEqual(argv[-4:], ["--fps", "30", "--vm-name", "--kms"])
+        self.assertIn("display-ports=2", opt(argv, "--plugin-args").split(","))
+
     def test_dp06_conflicting_extra_refused_by_displays(self):
         for extra in (["--plugin-args=display-ports=1"], ["--kms", "/dev/dri/card0:X"], ["--control=/tmp/c.sock"]):
             dev = gpu0r_dev(); dev["extra"] = extra
