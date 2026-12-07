@@ -142,7 +142,11 @@ int t_ioctl(int fd, unsigned long req, ...);
 #define drmModeMapDumbBuffer t_drmModeMapDumbBuffer
 #define drmModeDestroyDumbBuffer t_drmModeDestroyDumbBuffer
 #define drmModeAddFB t_drmModeAddFB
+#ifdef KCT_RMFB_WRAP
+#define drmModeRmFB KCT_RMFB_WRAP    /* a including test's observer of RmFB (kms-lessee-test.c); it calls t_drmModeRmFB */
+#else
 #define drmModeRmFB t_drmModeRmFB
+#endif
 #define drmModeSetCrtc t_drmModeSetCrtc
 #define drmModePageFlip t_drmModePageFlip
 #define drmModeGetConnector t_drmModeGetConnector
@@ -429,6 +433,15 @@ int t_ioctl(int fd, unsigned long req, ...)
 #endif
         return d;
     }
+#ifdef KCT_IOCTL_HOOK
+    /* a including test's model of another ioctl (kms-lessee-test.c: DMA_BUF_IOCTL_SYNC on a frame buffer's dma-buf);
+     * true: handled, the hook's result is returned */
+    {
+        va_list ap; va_start(ap, req); void *arg = va_arg(ap, void *); va_end(ap);
+        int r = 0;
+        if (KCT_IOCTL_HOOK(fd, req, arg, &r)) return r;
+    }
+#endif
     errno = ENOTTY; return -1;
 }
 

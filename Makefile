@@ -110,6 +110,21 @@ tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h pan
 .PHONY: disp-follow-test
 disp-follow-test: tools/disp-follow-test
 	tools/disp-follow-test
+# L118 U6b-2 DISP-SLOT-SCANOUT-01.  kms-lessee-test: the production kms-sink.c opened on a DRM lessee's fd
+# (kms_open_lessee) against the cursor test's doubles plus a model of the lessee's view, master and dma-buf syncs;
+# disp-frames-test: the production Display1 receiver (disp-frames.c) fed by a fake gpu0r slot export (GDBus p2p on its
+# own thread) into that lessee sink.  No DRM device, GPU or guest.
+tools/kms-lessee-test: tools/kms-lessee-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+tools/disp-frames-test: tools/disp-frames-test.c tools/kms-lessee-test.c tools/kms-cursor-test.c disp-frames.c disp-frames.h \
+                        kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
+	    $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+.PHONY: kms-lessee-test disp-frames-test
+kms-lessee-test: tools/kms-lessee-test
+	tools/kms-lessee-test
+disp-frames-test: tools/disp-frames-test
+	tools/disp-frames-test
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -355,6 +370,7 @@ clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
+	rm -f tools/kms-lessee-test tools/disp-frames-test
 	rm -rf $(VT_DIR)/build
 
 distclean: clean

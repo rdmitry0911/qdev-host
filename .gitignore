@@ -29,4 +29,6 @@ tools/qdev-panelctl
 tools/kms-panel-test
 tools/panel-owner-test
 tools/disp-follow-test
+tools/kms-lessee-test
+tools/disp-frames-test
 qdev-disp
