@@ -82,7 +82,16 @@ struct kp_model {
                                                  * 'X' the lessee lit it again (crtc), 'R' revoked (lessee), 'P' the
                                                  * sink's own CRTC off, 'D' master dropped (identity) */
     uint32_t refuse_off_after_revoke;   /* U5 R2: from a revoke on, the lessor's off of this CRTC is refused (EIO) */
+    /* L124 QDEVHOST-PANEL-BAR0-01: the kernel's wait for a modeset lock another DRM client holds (stand, boot series
+     * 03-09: GETCRTC and OBJ_GETPROPERTIES of the take waited 3.6-32 s in drm_modeset_lock behind the fbdev client's DP
+     * hotplug probe).  Identity slow_id (-2: any): its SET_MASTER takes slow_set_master_ms; its ioctl latch_op
+     * (KP_LATCH_*) stops until the test opens the latch (latch_release; one-shot), latch_entered says it is there, and
+     * every master-only ioctl of that identity meanwhile (necessarily from another thread of it) counts in
+     * during_latch */
+    int slow_id, slow_set_master_ms;
+    int latch_op, latch_entered, latch_release, during_latch;
 };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
@@ -94,11 +103,31 @@ static void kp_reset(void)
     memset(M, 0, sizeof(*M));
     M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = M->refuse_drop = -1;
     M->refuse_crtc_off = M->refuse_cursor_clear = M->slow_setcrtc = -1;
+    M->slow_id = -1;
 }
+/* L124 PANEL-BAR0-01: the lock wait of one ioctl of identity id */
+static bool kp_slow_id(int id) { return M->slow_id == id || M->slow_id == -2; }
+static void kp_slow(int id, int ms) { if (ms > 0 && kp_slow_id(id)) usleep((useconds_t)ms * 1000); }
+static bool kp_latched(int id)
+{
+    return kp_slow_id(id) && __atomic_load_n(&M->latch_entered, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST);
+}
+static void kp_latch(int id, int op)
+{
+    if (__atomic_load_n(&M->latch_op, __ATOMIC_SEQ_CST) != op || !kp_slow_id(id)) return;
+    __atomic_store_n(&M->latch_op, KP_LATCH_NONE, __ATOMIC_SEQ_CST);      /* one-shot */
+    __atomic_store_n(&M->latch_entered, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 2000 && !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST); i++) usleep(10000);   /* 20 s cap */
+}
+static void kp_getcrtc(int fd) { kp_latch(kp_ident(fd), KP_LATCH_GETCRTC); }
+#define KCT_GETCRTC_HOOK(fd) kp_getcrtc(fd)
 static int kp_master_hook(int fd, const char *op)
 {
     int id = kp_ident(fd);
+    if (kp_latched(id)) __atomic_fetch_add(&M->during_latch, 1, __ATOMIC_SEQ_CST);
     if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); return EACCES; }
+    if (!strcmp(op, "crtc-off")) kp_latch(id, KP_LATCH_CRTC_OFF);
     if (!strcmp(op, "setcrtc") && M->slow_setcrtc == id) usleep((useconds_t)M->slow_setcrtc_ms * 1000);
     if (!strcmp(op, "setcrtc") && M->refuse_setcrtc == id) return EIO;
     if (!strcmp(op, "crtc-off") && M->refuse_crtc_off == id) return EIO;
@@ -109,6 +138,9 @@ static int kp_master_hook(int fd, const char *op)
 static int kp_set_master(int fd)
 {
     int id = kp_ident(fd);
+    if (kp_latched(id)) __atomic_fetch_add(&M->during_latch, 1, __ATOMIC_SEQ_CST);
+    kp_slow(id, M->slow_set_master_ms);
+    kp_latch(id, KP_LATCH_SET_MASTER);
     if (M->refuse_set == id) { kp_ev('s', id); return M->refuse_set_errno; }
     if (M->holder != -1 && M->holder != id) { kp_ev('s', id); return EBUSY; }
     M->holder = id;
@@ -119,6 +151,7 @@ static int kp_set_master(int fd)
 static int kp_drop_master(int fd)
 {
     int id = kp_ident(fd);
+    if (kp_latched(id)) __atomic_fetch_add(&M->during_latch, 1, __ATOMIC_SEQ_CST);
     if (M->holder != id) return EINVAL;
     if (M->refuse_drop == id) return M->refuse_drop_errno;   /* refused: the file still holds master */
     M->holder = -1;
@@ -209,6 +242,7 @@ static bool kp_leased(uint32_t obj)               /* held by a live lease (drm_l
 int t_drmModeCreateLease(int fd, const uint32_t *objects, int num_objects, int flags, uint32_t *lessee_id)
 {
     int id = kp_ident(fd);
+    kp_latch(id, KP_LATCH_LEASE);
     if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
     if (M->refuse_lease_errno) { errno = M->refuse_lease_errno; return -M->refuse_lease_errno; }
     if (flags & ~(O_CLOEXEC | O_NONBLOCK) || M->nlease == 8 || num_objects > 4) { errno = EINVAL; return -EINVAL; }
@@ -908,6 +942,7 @@ kms_t *kpt_sink(void)
     k->crtc_id = CRTC; k->conn_id = 1; snprintf(k->conn_name, sizeof(k->conn_name), "Test-1");
     k->mode.hdisplay = MW; k->mode.vdisplay = MH; k->mode.vrefresh = 60;
     k->standby = true;
+    k->verbose = getenv("KPT_VERBOSE") != NULL;   /* L124 PANEL-BAR0-01: as qdev-host -v (the debug lines) */
     return k;
 }
 #endif

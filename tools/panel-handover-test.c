@@ -73,6 +73,27 @@
  *   PH-16 "panel take" whose display-owner write fails: "err ...", the panel released again (truthful, recoverable)
  *   PH-17 "panel release" whose display-owner clear fails: "err ..."; the record recoverable by the next switch
  *   PH-18 "panel take" whose mode set is refused and whose release is then refused at DROP_MASTER: "err ... still held"
+ *   L124 QDEVHOST-PANEL-BAR0-01 (stand, VM 102 boot series 02-05, 2026-12-08: "panel take" left the main loop 7-28 s in
+ *   drm_modeset_lock - GETCRTC, OBJ_GETPROPERTIES - and no guest BAR0 access was served; reference: -[_PGDevice
+ *   mmioReadAtOffset:] / mmioWriteAtOffset:value: never wait for display work).  The guest is tools/vfu-test-client on
+ *   the instance's real vfio-user socket (test-v2 plugin, 30 frames/s, a moving cursor); the kernel's lock wait is the
+ *   model's latch (kms-panel-test.c): one ioctl stops until the test opens it.  Once it has entered and while it holds
+ *   (auditor consultation 20261207T232525Z): the guest's 10 BAR0 reads (each answered within 250 ms) and writes finish
+ *   within 3 s, "panel status" answers within 250 ms, another transition request "err busy" within 250 ms, and the
+ *   instance issues no master-only ioctl (its frames and cursor are owed, not concurrent); then the latch opens and
+ *   every actor is joined, also on RED:
+ *   PH-32 "panel take", the first take's GETCRTC latched (the stand's run-03/12 stack): status "standby"; then
+ *         "ok taken WxH@Hz", master, scan, display-owner
+ *   PH-33 "panel release", its CRTC off latched: status "owner"; then "ok released", master dropped, display-owner none
+ *   PH-34 "panel lease", its CREATE_LEASE latched: status "owner"; the lessee fd arrives with the deferred reply
+ *   PH-35 the start's take (--kms), its SET_MASTER latched: status "standby"; then the start holds the panel
+ *   PH-36 D-PANELCTL-TIMEOUT: qdev-panelctl switch to a take that waits 4 s (beyond the 3 s request bound) waits for
+ *         its answer and exits 0; one refused after that wait exits 1 with the instance's reason, not "no reply"
+ *   PH-37 a KMS call on the main loop that takes over 100 ms is logged (debug) with its name and duration
+ *         (D-KMS-OWNER-FRAME-IOCTLS: the frame path stays on the loop): the take's present with a 300 ms SETCRTC
+ *   PH-38 the deferred reply's client, the take's SET_MASTER latched: (a) a half-closed client gets the answer; (b) a
+ *         client gone before it: the take completes and is recorded, the instance serves on; (c) SIGTERM meanwhile:
+ *         the instance waits for the transition, exits 0, master dropped with the close, display-owner not naming it
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -80,6 +101,7 @@
 #undef main
 #include <sys/wait.h>
 #include <sys/file.h>
+#include <poll.h>
 #include <fcntl.h>
 #include "panel-owner.h"
 
@@ -100,7 +122,10 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int nlev;
     struct { char op; uint32_t id; } lev[64];
     uint32_t refuse_off_after_revoke;   /* U5 R2 */
+    int slow_id, slow_set_master_ms;                                        /* L124 PANEL-BAR0-01 */
+    int latch_op, latch_entered, latch_release, during_latch;
 };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
@@ -125,6 +150,8 @@ static int init_ms;                                /* PH-21/22: a slow start (as
 static bool with_cursor;                           /* PH-24: the guest shows a cursor */
 static uint32_t glyph[8 * 8];
 static char log_to[320];                           /* PH-25/26: the instance's log (stderr) into this file */
+static char vfu_plugin[512], vfu_client[512];      /* PH-32..: the test-v2 plugin and tools/vfu-test-client */
+static bool with_vfu;                              /* PH-32..: the instance serves a guest's BAR0 (setup_vfu) */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -147,6 +174,19 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
         opt.kms_standby = kms_mode_arg == 2;
         kms = kpt_sink();
         kms_attach();
+    }
+    if (with_vfu) {                                /* PH-32..: as main: the plugin, its BAR0 on this main loop, frames */
+        static char vsock[400];
+        snprintf(vsock, sizeof(vsock), "%s/%s-%s/dev.sock", dir, id, dev);
+        opt.plugin = vfu_plugin; opt.plugin_args = "fps=30,mode=128x128"; opt.socket = vsock;
+        dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+        wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (wake_fd < 0) _exit(3);
+        g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
+        load_plugin();
+        kms_negotiate_zero_copy();
+        setup_vfu();
+        disp_initial();
     }
     if (surface) {                                 /* the guest's current frame: a 64x48 XRGB slot */
         int fd = memfd_create("panel-handover-guest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -251,6 +291,209 @@ static bool log_has(const char *path, const char *needle, int wait_ms)
         if (now_ms() - t0 >= wait_ms) return false;
     }
 }
+/* ------------------------------------------------------------------ L124 QDEVHOST-PANEL-BAR0-01 (PH-32..PH-37) */
+static bool request_within(const char *id, const char *line, char *reply, size_t n, int ms)
+{
+    char path[400];
+    snprintf(path, sizeof(path), "%s/%s-gpu0r/control.sock", dir, id);
+    return panel_request(path, line, reply, n, ms) == 0;
+}
+static bool wait_path(const char *path, int ms)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (access(path, F_OK) == 0) return true;
+    return false;
+}
+/* a guest on the instance's BAR0 (tools/vfu-test-client, its output into out): after start_ms, rounds of a read that
+ * must be answered within bound_ms and a write, gap_ms apart; last, the plugin's host-rule violations (0x34) must be 0 */
+static pid_t bar0_guest(const char *id, int start_ms, int rounds, int bound_ms, int gap_ms, const char *out)
+{
+    char sock[400], s0[16], b[16], g[16];
+    snprintf(sock, sizeof(sock), "%s/%s-gpu0r/dev.sock", dir, id);
+    snprintf(s0, sizeof(s0), "%d", start_ms); snprintf(b, sizeof(b), "%d", bound_ms); snprintf(g, sizeof(g), "%d", gap_ms);
+    char **av = calloc((size_t)(16 + rounds * 10), sizeof(char *));
+    int n = 0;
+    av[n++] = vfu_client; av[n++] = sock; av[n++] = "sleep"; av[n++] = s0;
+    for (int i = 0; i < rounds; i++) {
+        av[n++] = "r32max"; av[n++] = "bar0"; av[n++] = "0x0"; av[n++] = b;
+        av[n++] = "w32"; av[n++] = "bar0"; av[n++] = "0x4"; av[n++] = "0";
+        av[n++] = "sleep"; av[n++] = g;
+    }
+    av[n++] = "expect32"; av[n++] = "bar0"; av[n++] = "0x34"; av[n++] = "0";
+    av[n] = NULL;
+    fflush(NULL);
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+        if (fd < 0) _exit(3);
+        dup2(fd, 1); dup2(fd, 2);
+        execv(vfu_client, av);
+        _exit(127);
+    }
+    free(av);
+    return p;
+}
+/* the guest's result: its exit status, reads answered in time, failed checks, the slowest read */
+typedef struct { int rc, reads, fails; double max_ms; } guest_t;
+static guest_t bar0_result(pid_t p, const char *out)
+{
+    guest_t g = { -1, 0, 0, 0 };
+    int st = 0;
+    if (p > 0) {                                   /* else reaped by the caller already */
+        waitpid(p, &st, 0);
+        g.rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+    }
+    FILE *f = fopen(out, "r");
+    char line[512];
+    while (f && fgets(line, sizeof(line), f)) {
+        double ms;
+        const char *a = strstr(line, "answered in ");
+        if (a && sscanf(a, "answered in %lf ms", &ms) == 1) { if (ms > g.max_ms) g.max_ms = ms; g.reads += !strncmp(line, "PASS", 4); }
+        g.fails += !strncmp(line, "FAIL", 4);
+    }
+    if (f) fclose(f);
+    return g;
+}
+/* a control request from another process, sent after delay_ms; its answer time and reply (async_result) */
+typedef struct { pid_t pid; int fd; } areq_t;
+/* half_close: the request written, then the socket half-closed (as socat does), then its answer read (one line) */
+static bool hc_request(const char *id, const char *line, char *reply, size_t n, int bound_ms)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s/%s-gpu0r/control.sock", dir, id);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) return false;
+    char l[256];
+    snprintf(l, sizeof(l), "%s\n", line);
+    if (write(fd, l, strlen(l)) != (ssize_t)strlen(l) || shutdown(fd, SHUT_WR) < 0) { close(fd); return false; }
+    size_t got = 0;
+    for (double t0 = now_ms(); got + 1 < n && now_ms() - t0 < bound_ms;) {
+        struct pollfd pf = { .fd = fd, .events = POLLIN };
+        if (poll(&pf, 1, 50) <= 0) continue;
+        ssize_t r = read(fd, reply + got, 1);
+        if (r <= 0) break;
+        if (reply[got] == '\n') break;
+        got++;
+    }
+    reply[got] = 0;
+    close(fd);
+    return got > 0;
+}
+static areq_t async_request_hc(const char *id, const char *line, int delay_ms, int bound_ms, bool half_close)
+{
+    int p[2];
+    if (pipe(p) < 0) { perror("pipe"); exit(2); }
+    fflush(NULL);
+    pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        usleep((useconds_t)delay_ms * 1000);
+        char r[PANEL_REPLY_MAX], path[400];
+        double t0 = now_ms();
+        bool ok;
+        int lfd = -1;
+        if (half_close) ok = hc_request(id, line, r, sizeof(r), bound_ms);
+        else if (!strncmp(line, "panel lease", 11)) {      /* the lessee fd comes with the reply (SCM_RIGHTS) */
+            snprintf(path, sizeof(path), "%s/%s-gpu0r/control.sock", dir, id);
+            ok = panel_request_fd(path, line, r, sizeof(r), &lfd, bound_ms) == 0;
+        } else ok = request_within(id, line, r, sizeof(r), bound_ms);
+        dprintf(p[1], "%.0f %s%s", now_ms() - t0, ok ? r : "(no answer)", lfd >= 0 ? " [fd]" : "");
+        _exit(0);
+    }
+    close(p[1]);
+    return (areq_t){ c, p[0] };
+}
+static areq_t async_request(const char *id, const char *line, int delay_ms, int bound_ms)
+{
+    return async_request_hc(id, line, delay_ms, bound_ms, false);
+}
+static double async_result(areq_t a, char *reply, size_t n)
+{
+    char buf[PANEL_REPLY_MAX + 32] = "";
+    size_t got = 0;
+    for (ssize_t r; got + 1 < sizeof(buf) && (r = read(a.fd, buf + got, sizeof(buf) - 1 - got)) > 0;) got += (size_t)r;
+    buf[got] = 0;
+    close(a.fd);
+    waitpid(a.pid, NULL, 0);
+    double ms = -1;
+    int off = 0;
+    if (sscanf(buf, "%lf %n", &ms, &off) < 1) ms = -1;
+    snprintf(reply, n, "%s", buf + off);
+    return ms;
+}
+/* the kernel model's latch (kms-panel-test.c): armed for identity id (-2: any) at ioctl op; entered; opened */
+static void latch_arm(int id, int op)
+{
+    __atomic_store_n(&M->latch_release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&M->latch_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&M->during_latch, 0, __ATOMIC_SEQ_CST);
+    M->slow_id = id;
+    __atomic_store_n(&M->latch_op, op, __ATOMIC_SEQ_CST);
+}
+static bool latch_wait_entered(int ms)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(5000))
+        if (__atomic_load_n(&M->latch_entered, __ATOMIC_SEQ_CST)) return true;
+    return false;
+}
+static void latch_open(void) { __atomic_store_n(&M->latch_release, 1, __ATOMIC_SEQ_CST); }
+static bool wait_exit(pid_t p, int ms, int *st)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (waitpid(p, st, WNOHANG) == p) return true;
+    return false;
+}
+/* PH-32..35: the transition (line on id's control socket; NULL: the instance's start, already under way) stops at the
+ * armed latch.  Once it is there and while it stays: a guest on BAR0 (10 rounds of a read bound by 250 ms and a write;
+ * it must finish within 3 s), "panel status" and a second transition request (sec_line), each bound by 1 s; the master-
+ * only ioctls of the identity meanwhile (during_latch).  Then the latch opens and every actor is joined (also on RED). */
+typedef struct {
+    bool entered, guest_done;
+    guest_t g;
+    double st_ms, sec_ms, req_ms;
+    char st[PANEL_REPLY_MAX], sec[PANEL_REPLY_MAX], reply[PANEL_REPLY_MAX + 8];
+    int during;
+} latched_t;
+static latched_t latched_run(const char *id, const char *line, const char *sec_line, const char *tag)
+{
+    latched_t L = { 0 };
+    char gout[400];
+    areq_t req = { -1, -1 };
+    double t0 = now_ms();
+    if (line) req = async_request(id, line, 0, 20000);
+    L.entered = latch_wait_entered(5000);
+    snprintf(gout, sizeof(gout), "%s/%s-guest.log", dir, tag);
+    pid_t g = bar0_guest(id, 0, 10, 250, 30, gout);
+    areq_t st = async_request(id, "panel status", 0, 1000);
+    areq_t sec = async_request(id, sec_line, 50, 1000);
+    int gst = 0;
+    L.guest_done = wait_exit(g, 3000, &gst);
+    L.st_ms = async_result(st, L.st, sizeof(L.st));
+    L.sec_ms = async_result(sec, L.sec, sizeof(L.sec));
+    L.during = __atomic_load_n(&M->during_latch, __ATOMIC_SEQ_CST);
+    latch_open();
+    if (!L.guest_done) waitpid(g, &gst, 0);
+    /* bar0_result reaps; here the child is reaped already: read its output with the status kept */
+    L.g = bar0_result(-1, gout);
+    L.g.rc = WIFEXITED(gst) ? WEXITSTATUS(gst) : 128;
+    if (line) {
+        async_result(req, L.reply, sizeof(L.reply));
+        L.req_ms = now_ms() - t0;
+    }
+    return L;
+}
+static void check_latched(const latched_t *L, const char *ph, const char *what, const char *status_during, bool pre)
+{
+    check(pre && L->entered && L->guest_done && L->g.rc == 0 && L->g.fails == 0 && L->g.reads == 10 && L->g.max_ms <= 250,
+          "%s the guest's BAR0 while the %s is latched in the kernel: done in time %d, %d of 10 reads answered (slowest "
+          "%.1f ms, bound 250), %d failed checks, exit %d", ph, what, L->guest_done, L->g.reads, L->g.max_ms, L->g.fails,
+          L->g.rc);
+    check(L->st_ms >= 0 && L->st_ms <= 250 && !strcmp(L->st, status_during), "%s panel status while the %s is latched: "
+          "'%s' in %.0f ms (expected '%s')", ph, what, L->st, L->st_ms, status_during);
+    check(L->sec_ms >= 0 && L->sec_ms <= 250 && !strncmp(L->sec, "err busy", 8), "%s another transition request while "
+          "the %s is latched: '%s' in %.0f ms", ph, what, L->sec, L->sec_ms);
+    check(L->during == 0, "%s no master-only ioctl of the instance while its %s is latched (frames and cursor of the guest "
+          "keep coming): %d", ph, what, L->during);
+}
+
 /* the index of the last master event (op, id) at or after from; -1 none */
 static int ev_find(int from, char op, int id)
 {
@@ -271,8 +514,12 @@ static void reap(pid_t p, bool killed_model)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) { fprintf(stderr, "usage: panel-handover-test QDEV-PANELCTL\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: panel-handover-test QDEV-PANELCTL [VFU-TEST-CLIENT TEST-V2-PLUGIN]\n"); return 2; }
     snprintf(panelctl, sizeof(panelctl), "%s", argv[1]);
+    if (argc >= 4) {                               /* PH-32..: VFU-TEST-CLIENT TEST-V2-PLUGIN */
+        snprintf(vfu_client, sizeof(vfu_client), "%s", argv[2]);
+        snprintf(vfu_plugin, sizeof(vfu_plugin), "%s", argv[3]);
+    }
     snprintf(dir, sizeof(dir), "/tmp/panel-handover-XXXXXX");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
     snprintf(owner_file, sizeof(owner_file), "%s/display-owner", dir);
@@ -761,6 +1008,142 @@ int main(int argc, char **argv)
     kill(p107, SIGTERM); reap(p107, false);
     kill(p104, SIGTERM); reap(p104, false);
     kill(p102kb, SIGTERM); reap(p102kb, false);
+
+    /* L124 QDEVHOST-PANEL-BAR0-01: the panel's transitions never hold the main loop that serves the guest's BAR0.
+     * Stand evidence (VM 102, boot series 02-05, 2026-12-08): "panel take" left the main loop in drm_modeset_lock (GETCRTC,
+     * OBJ_GETPROPERTIES) 7-28 s; no BAR0 access was served meanwhile and the guest's GPU timed out.  Reference:
+     * -[_PGDevice mmioReadAtOffset:] / mmioWriteAtOffset:value: never wait for display work.  The guest here is
+     * tools/vfu-test-client on the instance's real vfio-user socket (test-v2 plugin, 30 frames/s); the lock wait is the
+     * model's (slow_*).  Bound of one guest access: 250 ms (stock QEMU gives up at 5 s). */
+    if (vfu_plugin[0]) {
+        char vs[400];
+        double t0;
+        with_vfu = true;
+        log_to[0] = 0;
+        /* PH-32 "panel take": the first take's GETCRTC latched in the kernel model */
+        pid_t p120 = spawn("120", "gpu0r", 2, false);
+        snprintf(vs, sizeof(vs), "%s/120-gpu0r/dev.sock", dir);
+        bool up120 = wait_answer("120", "gpu0r") && wait_path(vs, 3000);
+        latch_arm(p120, KP_LATCH_GETCRTC);
+        latched_t L = latched_run("120", "panel take", "panel take", "ph32");
+        check(up120 && L.entered && !strncmp(L.reply, "ok taken ", 9) && M->holder == p120 && M->scan == p120 &&
+              !strcmp(owner(), "120\n"), "PH-32 panel take, its GETCRTC latched (entered %d): '%s' after %.0f ms; master "
+              "%d (120 is %d), scan %d, display-owner '%s'", L.entered, L.reply, L.req_ms, M->holder, p120, M->scan,
+              owner());
+        check_latched(&L, "PH-32", "take", "standby", true);
+
+        /* PH-33 "panel release": its CRTC off latched; the owner's frames (30/s) and cursor keep coming meanwhile */
+        latch_arm(p120, KP_LATCH_CRTC_OFF);
+        L = latched_run("120", "panel release", "panel take", "ph33");
+        check(L.entered && !strcmp(L.reply, "ok released") && M->holder == -1 && !strcmp(owner(), "none\n"),
+              "PH-33 panel release, its CRTC off latched (entered %d): '%s' after %.0f ms; master %d, display-owner '%s'",
+              L.entered, L.reply, L.req_ms, M->holder, owner());
+        check_latched(&L, "PH-33", "release", "owner", true);
+
+        /* PH-34 "panel lease": its CREATE_LEASE latched; the lessee fd arrives with the deferred reply */
+        request_within("120", "panel take", r, sizeof(r), 5000);
+        latch_arm(p120, KP_LATCH_LEASE);
+        L = latched_run("120", "panel lease DP-1", "panel release", "ph34");
+        check(L.entered && !strncmp(L.reply, "ok lease ", 9) && strstr(L.reply, " connector DP-1 ") &&
+              strstr(L.reply, " [fd]"), "PH-34 panel lease, its CREATE_LEASE latched (entered %d): '%s' after %.0f ms",
+              L.entered, L.reply, L.req_ms);
+        check_latched(&L, "PH-34", "lease", "owner", true);
+        request_within("120", "panel release", r, sizeof(r), 5000);
+        check(!strcmp(r, "ok released") && M->holder == -1, "PH-34 then panel release (the lease ended first): '%s'", r);
+
+        /* PH-35 the start's take (--kms): its SET_MASTER latched */
+        latch_arm(-2, KP_LATCH_SET_MASTER);
+        pid_t p121 = spawn("121", "gpu0r", 1, false);
+        snprintf(vs, sizeof(vs), "%s/121-gpu0r/dev.sock", dir);
+        bool sock121 = wait_path(vs, 3000);
+        L = latched_run("121", NULL, "panel take", "ph35");
+        for (double tw = now_ms(); M->holder != p121 && now_ms() - tw < 3000;) usleep(20000);
+        usleep(100000);
+        check_latched(&L, "PH-35", "start's take", "standby", sock121);
+        check(M->holder == p121 && M->scan == p121 && !strcmp(status("121"), "owner") && !strcmp(owner(), "121\n"),
+              "PH-35 then the start holds the panel: master %d (121 is %d), scan %d, display-owner '%s'", M->holder, p121,
+              M->scan, owner());
+
+        /* PH-36 (D-PANELCTL-TIMEOUT) qdev-panelctl switch to a take that waits 4 s (beyond the 3 s request bound): it
+         * waits for the take's answer, exit 0; and a take refused after that wait: exit 1 with the instance's reason */
+        snprintf(log_to, sizeof(log_to), "%s/122.log", dir);
+        setenv("KPT_VERBOSE", "1", 1);
+        pid_t p122 = spawn("122", "gpu0r", 2, false);
+        log_to[0] = 0;
+        unsetenv("KPT_VERBOSE");
+        bool up122 = wait_answer("122", "gpu0r");
+        M->slow_id = p122; M->slow_set_master_ms = 4000;
+        t0 = now_ms();
+        rc = panelctl_run(out, sizeof(out), "switch", "122");
+        double sw_ms = now_ms() - t0;
+        check(up122 && rc == 0 && strstr(out, "ok 122 has the panel") && M->holder == p122 && !strcmp(owner(), "122\n"),
+              "PH-36 switch 122 whose take waits 4 s: exit %d '%s' after %.0f ms; master %d (122 is %d)", rc, out, sw_ms,
+              M->holder, p122);
+        rc = panelctl_run(out, sizeof(out), "switch", "121");
+        M->refuse_set = p122; M->refuse_set_errno = EPERM;
+        rc = panelctl_run(out, sizeof(out), "switch", "122");
+        M->refuse_set = -1; M->slow_set_master_ms = 0; M->slow_id = -1;
+        check(rc == 1 && strstr(out, "err 122 did not take the panel: err ") && strstr(out, "returned to 121") &&
+              !strstr(out, "no reply") && M->holder == p121, "PH-36 switch 122 whose take waits 4 s and is refused: exit %d "
+              "'%s'; master %d (121 is %d)", rc, out, M->holder, p121);
+
+        /* PH-37 a KMS call on the main loop that takes over 100 ms is logged (debug) with its name and duration
+         * (D-KMS-OWNER-FRAME-IOCTLS: the frame path stays on the loop): the take's present, its SETCRTC 300 ms */
+        M->slow_setcrtc = p122; M->slow_setcrtc_ms = 300;
+        rc = panelctl_run(out, sizeof(out), "switch", "122");
+        M->slow_setcrtc = -1;
+        snprintf(vs, sizeof(vs), "%s/122.log", dir);
+        check(rc == 0 && log_has(vs, " ms on the main loop", 2000) && log_has(vs, "kms: slow: scanout ", 0),
+              "PH-37 the take's present with a 300 ms SETCRTC on the main loop is logged: switch exit %d, log %s", rc, vs);
+
+        /* PH-38 the deferred reply's client: (a) a client that half-closed after "panel take" still gets the answer;
+         * (b) a client gone before the answer: the take completes, holds and is recorded, the instance keeps serving;
+         * (c) SIGTERM during the transition: the instance waits for it, then exits cleanly (master dropped with the
+         * close, display-owner not naming it) */
+        rc = panelctl_run(out, sizeof(out), "switch", "121");              /* 122 releases; 120 standby, its own take */
+        latch_arm(p120, KP_LATCH_SET_MASTER);
+        request_within("121", "panel release", r2, sizeof(r2), 5000);
+        areq_t hc = async_request_hc("120", "panel take", 0, 20000, true);
+        bool ent = latch_wait_entered(3000);
+        latch_open();
+        char hc_r[PANEL_REPLY_MAX];
+        async_result(hc, hc_r, sizeof(hc_r));
+        check(rc == 0 && ent && !strncmp(hc_r, "ok taken ", 9) && M->holder == p120, "PH-38a a half-closed client of "
+              "\"panel take\" (latched, entered %d) gets '%s'; master %d (120 is %d)", ent, hc_r, M->holder, p120);
+        request_within("120", "panel release", r2, sizeof(r2), 5000);
+        latch_arm(p120, KP_LATCH_SET_MASTER);
+        areq_t gone = async_request("120", "panel take", 0, 300);       /* gives up and closes while latched */
+        ent = latch_wait_entered(3000);
+        char gone_r[PANEL_REPLY_MAX];
+        async_result(gone, gone_r, sizeof(gone_r));
+        latch_open();
+        for (double tw = now_ms(); M->holder != p120 && now_ms() - tw < 3000;) usleep(20000);
+        usleep(100000);
+        check(ent && !strcmp(gone_r, "(no answer)") && M->holder == p120 && !strcmp(status("120"), "owner") &&
+              !strcmp(owner(), "120\n"), "PH-38b a client gone during the take ('%s'): master %d (120 is %d), status %s, "
+              "display-owner '%s'", gone_r, M->holder, p120, status("120"), owner());
+        request_within("120", "panel release", r2, sizeof(r2), 5000);
+        latch_arm(p120, KP_LATCH_SET_MASTER);
+        areq_t term = async_request("120", "panel take", 0, 20000);
+        ent = latch_wait_entered(3000);
+        kill(p120, SIGTERM);
+        usleep(300000);
+        latch_open();
+        int st120 = -1;
+        bool exited = wait_exit(p120, 5000, &st120);
+        char term_r[PANEL_REPLY_MAX];
+        async_result(term, term_r, sizeof(term_r));
+        if (!exited) { kill(p120, SIGKILL); waitpid(p120, NULL, 0); }
+        check(ent && exited && WIFEXITED(st120) && WEXITSTATUS(st120) == 0 && M->holder != p120 &&
+              strcmp(owner(), "120\n"), "PH-38c SIGTERM during the take: exited %d (status %#x), master %d (120 was %d), "
+              "display-owner '%s', the client got '%s'", exited, st120, M->holder, p120, owner(), term_r);
+        if (M->holder == p120) M->holder = -1;
+
+        latch_arm(-1, KP_LATCH_NONE);
+        kill(p122, SIGTERM); reap(p122, false);
+        kill(p121, SIGTERM); reap(p121, false);
+        check(M->denied == 0, "PH-32..38 no master-only ioctl by a process without master (%d)", M->denied);
+    }
     printf("%u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

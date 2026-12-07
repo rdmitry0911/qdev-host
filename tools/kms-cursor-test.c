@@ -346,7 +346,13 @@ int t_drmIoctl(int fd, unsigned long req, void *arg)
     }
     errno = EINVAL; return -1;
 }
-drmModeCrtcPtr t_drmModeGetCrtc(int fd, uint32_t id) { return NULL; }
+drmModeCrtcPtr t_drmModeGetCrtc(int fd, uint32_t id)
+{
+#ifdef KCT_GETCRTC_HOOK
+    KCT_GETCRTC_HOOK(fd);          /* a including test's kernel model (kms-panel-test.c: a modeset-lock wait) */
+#endif
+    return NULL;
+}
 /* the connector's modes: none (NULL: kms_scanout keeps the preferred mode and centers the scanout), or t_modes */
 static drmModeModeInfo t_modes[4];
 static int t_nmodes;
