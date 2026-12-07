@@ -78,9 +78,14 @@ int panel_id_derive(const char *explicit_id, const char *control_path, const cha
  *      dead process) is skipped and the target takes the panel directly.
  *   4. The target is asked to "panel take".  When that fails after a release, the previous owner is asked to
  *      "panel take" again (rollback); a refused or failed release is rolled back the same way.
- * Every request is bounded by timeout_ms.  msg receives one line for the operator.
+ * "panel status" is bounded by timeout_ms; "panel release" and "panel take" by transition_ms (L124 D-PANELCTL-TIMEOUT:
+ * an instance answers them once its DRM side ended, and the kernel holds that for as long as another DRM client holds a
+ * modeset lock - 3.6-32 s on the stand, boot series 03-09; PANEL_TRANSITION_MS by default).  msg receives one line for
+ * the operator.
  * Returns PANEL_SWITCH_OK, PANEL_SWITCH_FAILED (refused; the panel is with its previous owner, or with nobody when
  * there was none), PANEL_SWITCH_ROLLBACK_FAILED (the previous owner did not take the panel back: it may be dark). */
 enum { PANEL_SWITCH_OK = 0, PANEL_SWITCH_FAILED = 1, PANEL_SWITCH_ROLLBACK_FAILED = 2 };
-int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, char *msg, size_t n);
+#define PANEL_TRANSITION_MS 60000
+int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, int transition_ms,
+                 char *msg, size_t n);
 #endif

@@ -368,7 +368,8 @@ static const char *ask(const char *sock, const char *line, char *rep, size_t n, 
     return rep;
 }
 
-int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, char *msg, size_t n)
+int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, int transition_ms,
+                 char *msg, size_t n)
 {
     char tsock[4096], osock[4096], cur[PANEL_ID_MAX], rep[PANEL_REPLY_MAX], rep2[PANEL_REPLY_MAX];
     int probe = timeout_ms < 1000 ? timeout_ms : 1000;
@@ -394,9 +395,9 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
     if (cur[0]) {
         r = panel_resolve(tmpl, cur, osock, sizeof(osock), probe);
         if (r == 0) {
-            if (strcmp(ask(osock, "panel release", rep, sizeof(rep), timeout_ms), "ok released")) {
+            if (strcmp(ask(osock, "panel release", rep, sizeof(rep), transition_ms), "ok released")) {
                 /* a refused or lost release: the owner is asked to show its picture again */
-                const char *back = ask(osock, "panel take", rep2, sizeof(rep2), timeout_ms);
+                const char *back = ask(osock, "panel take", rep2, sizeof(rep2), transition_ms);
                 bool ok = !strncmp(back, "ok taken", 8);
                 snprintf(msg, n, "err %s did not release the panel: %s; %s", cur, rep,
                          ok ? "it keeps it" : back);
@@ -409,7 +410,7 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
             return PANEL_SWITCH_FAILED;
         }                                          /* -ENOENT: a stale record, no live owner: take directly */
     }
-    const char *got = ask(tsock, "panel take", rep, sizeof(rep), timeout_ms);
+    const char *got = ask(tsock, "panel take", rep, sizeof(rep), transition_ms);
     if (!strncmp(got, "ok taken", 8)) {
         snprintf(msg, n, "ok %s has the panel (%s; previous %s%s)", target, got + 3, prev,
                  cur[0] && !released ? ", no live instance" : "");
@@ -420,7 +421,7 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
                  cur[0] ? " had no live instance" : "");
         return PANEL_SWITCH_FAILED;
     }
-    const char *back = ask(osock, "panel take", rep2, sizeof(rep2), timeout_ms);
+    const char *back = ask(osock, "panel take", rep2, sizeof(rep2), transition_ms);
     if (!strncmp(back, "ok taken", 8)) {
         snprintf(msg, n, "err %s did not take the panel: %s; returned to %s", target, got, cur);
         return PANEL_SWITCH_FAILED;

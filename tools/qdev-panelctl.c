@@ -10,7 +10,10 @@
  *                       PANEL_SOCKETS_DEFAULT: any device of the VM in the qdev-host unit layout
  *                       /run/qdev-host/<vmid>-<devid>/control.sock; /run/qdev-host/%v-gpu0r/control.sock names the GPU
  *                       device only)
- *   --timeout MS        bound of every request (default 3000)
+ *   --timeout MS        bound of a "panel status" request (default 3000)
+ *   --transition-timeout MS  bound of a "panel release" / "panel take" request (default PANEL_TRANSITION_MS, 60000):
+ *                       the instance answers once its DRM side ended, which the kernel holds while another DRM client
+ *                       holds a modeset lock (L124 D-PANELCTL-TIMEOUT: 3.6-32 s on the stand)
  * Exit: 0 done; 1 refused or failed, the panel with its previous owner (or with nobody when it had none); 2 the previous
  * owner did not take the panel back (it may be dark); 64 usage.
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -23,27 +26,29 @@
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: qdev-panelctl [--owner-file PATH] [--sockets TEMPLATE] [--timeout MS] switch VMID | status\n");
+    fprintf(stderr, "usage: qdev-panelctl [--owner-file PATH] [--sockets TEMPLATE] [--timeout MS] [--transition-timeout MS] "
+            "switch VMID | status\n");
     return 64;
 }
 
 int main(int argc, char **argv)
 {
     const char *file = panel_owner_file(), *tmpl = panel_sockets_template();
-    int timeout = 3000, i = 1;
+    int timeout = 3000, transition = PANEL_TRANSITION_MS, i = 1;
     for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
         if (i + 1 >= argc) return usage();
         if (!strcmp(argv[i], "--owner-file")) file = argv[++i];
         else if (!strcmp(argv[i], "--sockets")) tmpl = argv[++i];
-        else if (!strcmp(argv[i], "--timeout")) {
+        else if (!strcmp(argv[i], "--timeout") || !strcmp(argv[i], "--transition-timeout")) {
+            bool t = !strcmp(argv[i], "--transition-timeout");
             char *end; long v = strtol(argv[++i], &end, 10);
             if (*end || v < 1 || v > 600000) return usage();
-            timeout = (int)v;
+            *(t ? &transition : &timeout) = (int)v;
         } else return usage();
     }
     if (i < argc && !strcmp(argv[i], "switch") && i + 2 == argc) {
         char msg[1024];
-        int r = panel_switch(file, tmpl, argv[i + 1], timeout, msg, sizeof(msg));
+        int r = panel_switch(file, tmpl, argv[i + 1], timeout, transition, msg, sizeof(msg));
         fprintf(r ? stderr : stdout, "%s\n", msg);
         return r;
     }
