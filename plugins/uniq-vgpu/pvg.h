@@ -337,6 +337,11 @@ typedef struct PvgSlotScanout {
     bool sleeping;               /* the guest put the slot's display to sleep (mode_change_port 0x0) */
     uint64_t seq;
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[3];
+    /* KMS-ZC-CACHE-01 R2 (qdev-host 67e0b339), the same writer-side bracket as port 0's buffers: one udmabuf per
+     * buffer of the current generation (-1: none); every CPU write of a buffer lies inside DMA_BUF_IOCTL_SYNC
+     * START|WRITE .. END|WRITE, ended before the buffer is published.  Device loop only; sync_refused: reported once. */
+    int sync_fd[PVG_SLOT_BUFFERS];
+    bool sync_refused;
 } PvgSlotScanout;
 
 /* L118 U6b-1: one slot's output, device loop (scan has its own lock). */
@@ -344,6 +349,7 @@ typedef struct PvgSlotOut {
     struct qmu_display_target *target;   /* this port's own mode target (one per port, at its size) */
     uint32_t width, height;              /* the mode the guest set on the port (mode_change_port) */
     uint32_t render_w, render_h;         /* the mode when the frame in flight was prepared */
+    struct qmu_display_target *render_target;   /* and the target it was prepared on (compared, never released) */
     bool busy;                           /* a frame is in flight */
     bool again;                          /* a signal came meanwhile: one more frame after it (merged) */
     PvgHostWork again_owner;             /* that signal's host work, for the chained frame */

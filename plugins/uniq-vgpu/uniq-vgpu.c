@@ -68,6 +68,13 @@
  *                                 the control socket's "display <k> ...").
  *                                 N > 1 needs a libmlapi with
  *                                 qmu_display_attach / qmu_display_detach.
+ *                                 (L118 U6b-1) Each slot's frames are
+ *                                 exported per port (qdp v5
+ *                                 get_scanout_port / frame_ready_port) when
+ *                                 the libmlapi has QMetal's per-port display
+ *                                 frames (qmu_vk_prepare_owned_display_frame_
+ *                                 port) and the host frame_ready_port;
+ *                                 otherwise not (logged).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1434,6 +1441,8 @@ typedef struct PvgFrameJob {
     int dest_slot1;           /* DISP-D1: 1 + scanout buffer this frame reads back into; 0 = none */
     uint8_t *pixels;          /* compatibility producers only */
     uint32_t width, height, stride;
+    uint32_t port;            /* L118 U6b-1: the display port it was prepared for (0: port 0's chain) */
+    uint32_t done_port;       /* the port QMetal's done_port named (slots only) */
 } PvgFrameJob;
 
 struct PvgRenderJob {
@@ -1443,10 +1452,12 @@ struct PvgRenderJob {
     qmu_owned_display_frame *prepared_frame;
     /* completion envelope and its work, owned before native prepare */
     PvgJob *completion;
+    uint32_t port;            /* L118 U6b-1: 0, or the slot whose frame this is */
 };
 
 static void pvg_frame_completed_bh(void *opaque);
 static void pvg_frame_completed(void *ctx, int frame_expected);
+static void pvg_slot_frame_failed(PvgState *s, uint32_t port);   /* L118 U6b-1, with the slots' frames below */
 
 static void pvg_free_frame_job(PvgFrameJob *job)
 {
@@ -1522,6 +1533,10 @@ static void pvg_render_submit_call(void *opaque)
     if (pvg_log_should_emit(&s->render_worker_log_count)) {
         pvg_log(s, "[uniq-vgpu-ml] render_worker: submit_owned_output rc=%d pending_frames=%d\n",
                 rc, pvg_atomic_read(&s->pending_frames));
+    }
+    if (job->port) {
+        pvg_slot_frame_failed(s, job->port);   /* L118 U6b-1: a slot's frame; port 0's chain is not touched */
+        return;
     }
     pvg_frame_completed(s, 0);
 }
@@ -3490,6 +3505,14 @@ static int pvg_slots_apply(PvgState *s, const char *who);
 /* defined with the guest display slots below (L118 U6b-1) */
 static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb);
 static void pvg_slots_output_init(PvgState *s);
+static void pvg_slots_release_all(PvgState *s, const char *why);
+static void pvg_slots_reload_teardown(PvgState *s);
+static void pvg_slots_restart_call(void *opaque);
+static void pvg_slot_output_release_async(PvgState *s, uint32_t port);
+typedef struct PvgSlotsRestart {
+    PvgState *state;
+    bool handover;
+} PvgSlotsRestart;
 
 static int pvg_create_session(PvgState *s)
 {
@@ -3920,6 +3943,7 @@ static void pvg_display_release_call(void *opaque)
         memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
         pvg_host_work_unref(&owner);
     }
+    pvg_slots_release_all(s, "device reset");   /* L118 U6b-1: every slot's display ends too */
 }
 
 /* Returns whether the display workers were running (and are to be restarted). */
@@ -4593,6 +4617,9 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
         return -EIO;
     }
     s->slots[port] = *next;
+    if (was) {
+        pvg_slot_output_release_async(s, port);   /* L118 U6b-1: the replaced display's output ends */
+    }
     pvg_log(s, "[uniq-vgpu-ml][display] slot %u %s: %u mode(s), first %ux%u @ %.3f Hz, %.0fx%.0f mm, serial %u, "
             "name '%s'\n", port, was ? "replaced" : "attached", next->nmodes, next->modes[0].width,
             next->modes[0].height, next->modes[0].refresh_hz, (double)next->desc.settings.size_mm_width,
@@ -4627,50 +4654,744 @@ static int pvg_display_detach(void *priv, uint32_t port)
         return -ENOTCONN;
     }
     pvg_log(s, "[uniq-vgpu-ml][display] slot %u detached\n", port);
+    pvg_slot_output_release_async(s, port);   /* L118 U6b-1: the slot exports nothing (its target returns) */
     return 0;
 }
 
 /* =================================================== the slots' frames (L118 U6b-1, DISP-SLOT-EXPORT-01)
- * RED stubs: no per-port callback, no slot frame. */
+ * With display-ports=N > 1 the plugin is the client of each display port's frames, as it is of port 0's: QMetal's
+ * per-port display callbacks (DISP-PORT-FRAMES-01 U3/U3b, qmetal_unified.h: a set <name>_port member receives every
+ * port's events, port 0's included, and the legacy member none) route port 0 to its unchanged path and a slot k >= 1
+ * here.  Per slot: its own mode target (qmu_display_publish_mode_target at the slot's size, one per port), its own
+ * memfd buffers (PvgSlotScanout), and its frames: new_frame_signal_port(k) -> on the device loop
+ * qmu_vk_prepare_owned_display_frame_port(vk, k, target_k, done_port) -> encode on a render worker -> done_port(k) ->
+ * on the device loop the terminal read into a free buffer of slot k -> frame_ready_port(k).  One frame per slot is in
+ * flight; signals meanwhile merge into one more frame after it (port 0's chain, apple-gfx.m newFrameEventHandler).  A
+ * mode's black surface and every frame are written inside the KMS-ZC-CACHE-01 R2 dma-buf bracket.  Registered only
+ * when the backend has the per-port frame API and the host frame_ready_port; else the slots export nothing (logged):
+ * QMetal then delivers a slot's events to nobody (legacy members serve port 0 only).  Not exported: a slot's cursor
+ * (the cursor pairs stay legacy, port 0's), DISP-D1 destinations (slots use the copy path), the frame diagnostics. */
+static bool pvg_slot_port_ok(const PvgState *s, uint32_t port)
+{
+    return s && s->slot_frames && port >= 1 && port < s->display_ports && port < G_N_ELEMENTS(s->slot_out);
+}
+
 static void pvg_slots_output_init(PvgState *s)
 {
-    (void)s;
+    for (unsigned k = 0; k < G_N_ELEMENTS(s->slot_out); k++) {
+        PvgSlotScanout *sc = &s->slot_out[k].scan;
+
+        pthread_mutex_init(&sc->lock, NULL);
+        sc->fd = -1;
+        sc->front = sc->held = sc->prev_held = -1;
+        sc->gen = sc->held_gen = sc->prev_held_gen = 1;
+        for (unsigned i = 0; i < PVG_SLOT_BUFFERS; i++) {
+            sc->sync_fd[i] = -1;
+        }
+    }
 }
 
-static void pvg_mode_change_port(void *ctx, uint32_t port, uint32_t width, uint32_t height,
-                                 uint32_t iosurface_pixel_format, uint64_t protection_requirements)
+static uint8_t *pvg_slot_buffer(PvgSlotScanout *sc, int idx)
 {
-    (void)ctx; (void)port; (void)width; (void)height; (void)iosurface_pixel_format; (void)protection_requirements;
+    return sc->map + (size_t)idx * sc->buf_size;
 }
 
-static void pvg_new_frame_signal_port(void *ctx, uint32_t port)
+/* sc->lock held: free every retired generation neither held nor prev_held is in (QDP_F_SCANOUT_RETAIN2) */
+static void pvg_slot_reap_locked(PvgSlotScanout *sc)
 {
-    (void)ctx; (void)port;
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired); i++) {
+        const uint32_t g = sc->retired[i].gen;
+
+        if (!sc->retired[i].used || (sc->held >= 0 && sc->held_gen == g) ||
+            (sc->prev_held >= 0 && sc->prev_held_gen == g)) {
+            continue;
+        }
+        munmap(sc->retired[i].map, sc->retired[i].len);
+        close(sc->retired[i].fd);
+        sc->retired[i].used = false;
+    }
 }
 
-static void pvg_render_frame_complete_port(void *ctx, uint32_t port, const qmu_render_frame_completion *completion)
+/* device loop: buffers for frames of frame_size bytes; a larger size gets a new memfd generation (the old one stays
+ * while the host holds a buffer of it).  false: none (logged), the slot keeps what it shows. */
+static bool pvg_slot_scanout_ensure(PvgState *s, uint32_t port, size_t frame_size)
 {
-    (void)ctx; (void)port; (void)completion;
+    PvgSlotScanout *sc = &s->slot_out[port].scan;
+    const size_t buf = (frame_size + pvg_page_size() - 1) & ~(pvg_page_size() - 1);
+    int sync[PVG_SLOT_BUFFERS];
+    uint8_t *map;
+    int fd, r = -1;
+
+    if (sc->fd >= 0 && frame_size <= sc->buf_size) {
+        return true;
+    }
+    pthread_mutex_lock(&sc->lock);
+    pvg_slot_reap_locked(sc);
+    for (unsigned i = 0; i < G_N_ELEMENTS(sc->retired) && r < 0; i++) {
+        if (!sc->retired[i].used) {
+            r = (int)i;
+        }
+    }
+    pthread_mutex_unlock(&sc->lock);
+    if (sc->fd >= 0 && r < 0) {   /* not reachable: held and prev_held pin at most two of the three (pvg.h) */
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u: every retired buffer generation is still held\n", port);
+        return false;
+    }
+    fd = memfd_create("uniq-vgpu-slot", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || ftruncate(fd, (off_t)(buf * PVG_SLOT_BUFFERS)) < 0) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u buffers of %zu bytes: %s\n", port, buf, strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);   /* lets the host (and the bracket's udmabufs) wrap it */
+    map = mmap(NULL, buf * PVG_SLOT_BUFFERS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u buffer map: %s\n", port, strerror(errno));
+        close(fd);
+        return false;
+    }
+    for (unsigned i = 0; i < PVG_SLOT_BUFFERS; i++) {   /* KMS-ZC-CACHE-01 R2: one bracket dma-buf per buffer */
+        sync[i] = pvg_scanout_slot_dmabuf(fd, (size_t)i * buf, buf);
+        if (sc->sync_fd[i] >= 0) {
+            close(sc->sync_fd[i]);              /* the retiring generation is never written again */
+        }
+        sc->sync_fd[i] = sync[i];
+    }
+    pthread_mutex_lock(&sc->lock);
+    if (sc->fd >= 0) {
+        sc->retired[r].used = true;
+        sc->retired[r].gen = sc->gen;
+        sc->retired[r].fd = sc->fd;
+        sc->retired[r].map = sc->map;
+        sc->retired[r].len = sc->buf_size * PVG_SLOT_BUFFERS;
+    }
+    sc->fd = fd;
+    sc->map = map;
+    sc->buf_size = buf;
+    sc->gen++;
+    sc->front = -1;                              /* a new generation: published again before the host fetches */
+    pvg_slot_reap_locked(sc);
+    pthread_mutex_unlock(&sc->lock);
+    pvg_log(s, "[uniq-vgpu-ml][display] slot %u buffers: %u of %zu bytes (generation %u)\n", port, PVG_SLOT_BUFFERS,
+            buf, sc->gen);
+    return true;
 }
 
+/* a buffer the slot may write: not the front, not one of the last two the host fetched (QDP_F_SCANOUT_RETAIN2); with
+ * PVG_SLOT_BUFFERS = 4 there always is one */
+static int pvg_slot_back(PvgSlotScanout *sc)
+{
+    int idx = -1;
+
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < PVG_SLOT_BUFFERS && idx < 0; i++) {
+        if (i != sc->front && !(i == sc->held && sc->held_gen == sc->gen) &&
+            !(i == sc->prev_held && sc->prev_held_gen == sc->gen)) {
+            idx = i;
+        }
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return idx;
+}
+
+/* device loop, KMS-ZC-CACHE-01 R2 (qdev-host 67e0b339; pvg_scanout_cpu_begin / _end for port 0): START | WRITE
+ * before the first CPU byte of buffer idx, END | WRITE after the last, both before its publication */
+static bool pvg_slot_cpu_begin(PvgState *s, uint32_t port, int idx)
+{
+    PvgSlotScanout *sc = &s->slot_out[port].scan;
+    const int fd = idx >= 0 && idx < PVG_SLOT_BUFFERS ? sc->sync_fd[idx] : -1;
+    const int err = fd < 0 ? ENODEV : pvg_scanout_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0 ? errno : 0;
+
+    if (err && !sc->sync_refused) {
+        sc->sync_refused = true;
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u buffer %d: no DMA_BUF_IOCTL_SYNC bracket (%s); a display that is "
+                "not IO-coherent may show stale rows (reported once)\n", port, idx,
+                fd < 0 ? "no per-buffer udmabuf" : strerror(err));
+    }
+    return err == 0;
+}
+
+static void pvg_slot_cpu_end(PvgState *s, uint32_t port, int idx, bool begun)
+{
+    PvgSlotScanout *sc = &s->slot_out[port].scan;
+
+    if (!begun) {
+        return;
+    }
+    if (pvg_scanout_sync(sc->sync_fd[idx], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0 && !sc->sync_refused) {
+        sc->sync_refused = true;
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u buffer %d: DMA_BUF_SYNC_END refused (%s); a display that is not "
+                "IO-coherent may show stale rows (reported once)\n", port, idx, strerror(errno));
+    }
+}
+
+/* device loop: buffer idx (w x h, stride) is slot `port`'s new front; idx < 0: only what is shown changed (a sleep, a
+ * wake, a release).  Either way the host is told (frame_ready_port) and fetches with get_scanout_port. */
+static void pvg_slot_publish(PvgState *s, uint32_t port, int idx, uint32_t w, uint32_t h, uint32_t stride)
+{
+    PvgSlotScanout *sc = &s->slot_out[port].scan;
+    qdp_frame_info info = { 0 };
+
+    pthread_mutex_lock(&sc->lock);
+    if (idx >= 0) {
+        sc->front = idx;
+        sc->width = w;
+        sc->height = h;
+        sc->stride = stride;
+    }
+    info.seq = ++sc->seq;
+    pthread_mutex_unlock(&sc->lock);
+    if (pvg_host_open(s) && QDP_HOST_OPS_HAS_FRAME_READY_PORT(s->host_ops)) {
+        s->host_ops->frame_ready_port(s->host_ops->host, port, &info);
+    }
+}
+
+static void pvg_slot_set_shown(PvgSlotScanout *sc, bool shown, bool *was)
+{
+    pthread_mutex_lock(&sc->lock);
+    if (was) {
+        *was = sc->shown;
+    }
+    sc->shown = shown;
+    if (!shown) {
+        sc->sleeping = false;
+    }
+    pthread_mutex_unlock(&sc->lock);
+}
+
+/* device loop (QMetal's client queue): the mode of slot `port`'s display.  0x0 is its sleepHandler (DISP-SLEEP-HANDLER-01
+ * carriage, as port 0's): nothing shown until a mode again.  A new geometry gets the port's own new target and a black
+ * surface at once (port 0: pvg_apply_mode_change / pvg_publish_display_mode); the same geometry keeps its target. */
+static void pvg_slot_mode_change(PvgState *s, uint32_t port, uint32_t w, uint32_t h)
+{
+    PvgSlotOut *o = &s->slot_out[port];
+    PvgSlotScanout *sc = &o->scan;
+    struct qmu_display_target *next = NULL, *outgoing;
+    qmu_status status = QMU_OK;
+    bool was, begun;
+    int idx;
+
+    if (w == 0 && h == 0) {
+        pthread_mutex_lock(&sc->lock);
+        was = sc->sleeping;
+        sc->sleeping = true;
+        pthread_mutex_unlock(&sc->lock);
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u asleep%s: nothing shown until the wake\n", port,
+                was ? " (already)" : "");
+        pvg_slot_publish(s, port, -1, 0, 0, 0);
+        return;
+    }
+    if (w == 0 || h == 0) {
+        return;
+    }
+    pthread_mutex_lock(&sc->lock);
+    was = sc->sleeping;
+    sc->sleeping = false;
+    pthread_mutex_unlock(&sc->lock);
+    if (o->target && o->width == w && o->height == h) {
+        pvg_slot_set_shown(sc, true, NULL);
+        if (was) {
+            pvg_log(s, "[uniq-vgpu-ml][display] slot %u awake (mode %ux%u)\n", port, w, h);
+            pvg_slot_publish(s, port, -1, 0, 0, 0);
+        }
+        return;
+    }
+    if (s->qmu_dev) {
+        status = qmu_display_publish_mode_target(qmu_session_get_vulkan(s->qmu_dev), w, h, &next);
+        g_assert(status == QMU_OK || next == NULL);
+    }
+    outgoing = o->target;
+    o->target = next;
+    o->width = w;
+    o->height = h;
+    qmu_display_target_release(outgoing);
+    pvg_log(s, "[uniq-vgpu-ml][display]%s slot %u mode %ux%u: its own target (status %d)\n",
+            status != QMU_OK ? "[ERROR]" : "", port, w, h, (int)status);
+    if (!pvg_slot_scanout_ensure(s, port, (size_t)w * 4u * h) || (idx = pvg_slot_back(sc)) < 0) {
+        return;
+    }
+    begun = pvg_slot_cpu_begin(s, port, idx);
+    memset(pvg_slot_buffer(sc, idx), 0, (size_t)w * 4u * h);
+    pvg_slot_cpu_end(s, port, idx, begun);
+    pvg_slot_set_shown(sc, true, NULL);
+    pvg_slot_publish(s, port, idx, w, h, w * 4u);
+}
+
+/* device loop: slot `port`'s display is gone (detached, a device reset's teardownDisplays, a new Session without a
+ * hand-over): its target returns to QMetal, nothing is shown, the host is told; a frame in flight completes unseen */
+static void pvg_slot_output_release(PvgState *s, uint32_t port, const char *why)
+{
+    PvgSlotOut *o = &s->slot_out[port];
+    bool was;
+
+    if (o->target) {
+        qmu_display_target_release(o->target);
+        o->target = NULL;
+    }
+    o->width = o->height = 0;
+    if (o->again) {
+        PvgHostWork owner = o->again_owner;
+
+        memset(&o->again_owner, 0, sizeof(o->again_owner));
+        o->again = false;
+        pvg_host_work_unref(&owner);
+    }
+    pvg_slot_set_shown(&o->scan, false, &was);
+    if (was) {
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u: nothing shown (%s)\n", port, why);
+        pvg_slot_publish(s, port, -1, 0, 0, 0);
+    }
+}
+
+typedef struct PvgSlotSignal {
+    PvgState *state;
+    uint32_t port;
+} PvgSlotSignal;
+
+static void pvg_slot_release_job(void *opaque)
+{
+    PvgSlotSignal *sig = opaque;
+
+    pvg_slot_output_release(sig->state, sig->port, "display detached");
+    g_free(sig);
+}
+
+/* host main loop (display_detach / a replacing display_attach): the release runs on the device loop, which owns the
+ * slot's target */
+static void pvg_slot_output_release_async(PvgState *s, uint32_t port)
+{
+    PvgSlotSignal *sig;
+    PvgJob *job;
+
+    if (!pvg_slot_port_ok(s, port)) {
+        return;
+    }
+    sig = g_new0(PvgSlotSignal, 1);
+    sig->state = s;
+    sig->port = port;
+    job = g_new0(PvgJob, 1);
+    job->fn = pvg_slot_release_job;
+    job->opaque = sig;
+    pvg_loop_enqueue(s, job);
+}
+
+/* device loop: the frame QMetal completed for the slot, read on its target into a free buffer and published */
+static bool pvg_slot_apply_frame(PvgState *s, uint32_t port, PvgFrameJob *job)
+{
+    PvgSlotOut *o = &s->slot_out[port];
+    PvgSlotScanout *sc = &o->scan;
+    const uint32_t w = o->width, h = o->height, stride = o->width * 4u;
+    qmu_render_frame_completion read;
+    bool begun;
+    int idx;
+
+    if (job->done_port != port) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] slot %u: its frame completed for port %u: not shown\n", port,
+                job->done_port);
+        return false;
+    }
+    /* the mode or the target changed since its preparation (a new mode, a detach): dropped, as port 0's start-mode
+     * guard drops a frame of an old mode */
+    if (!o->target || o->target != o->render_target || o->render_w != w || o->render_h != h || !sc->map ||
+        (size_t)stride * h > sc->buf_size || (idx = pvg_slot_back(sc)) < 0) {
+        return false;
+    }
+    begun = pvg_slot_cpu_begin(s, port, idx);
+    memset(&read, 0, sizeof(read));
+    (void)qmu_display_copy_selected_current_target(job->terminal_frame, o->target, pvg_slot_buffer(sc, idx), w, h,
+                                                   stride, &read);
+    pvg_slot_cpu_end(s, port, idx, begun);
+    if (!read.pixels) {
+        return false;                         /* a nil read: what is shown stays */
+    }
+    pvg_slot_publish(s, port, idx, w, h, stride);
+    o->frames++;
+    return true;
+}
+
+static void pvg_slot_kick(PvgState *s, uint32_t port);
+
+static void pvg_slot_kick_call(void *opaque)
+{
+    PvgSlotSignal *sig = opaque;
+
+    pvg_slot_kick(sig->state, sig->port);
+}
+
+/* device loop: a slot's frame completed (done_port), or will never complete (refused at prepare or encode) */
+static void pvg_slot_frame_completed_bh(void *opaque)
+{
+    PvgFrameJob *job = opaque;
+    PvgState *s = job ? job->state : NULL;
+    PvgSlotOut *o;
+    bool shown = false;
+
+    if (!s || !job->port || job->port >= G_N_ELEMENTS(s->slot_out)) {
+        pvg_free_frame_job(job);
+        return;
+    }
+    o = &s->slot_out[job->port];
+    o->busy = false;
+    if (job->terminal_frame) {
+        if (job->frame_expected) {
+            shown = pvg_slot_apply_frame(s, job->port, job);
+        }
+        if (pvg_log_should_emit(&o->log_count)) {
+            pvg_log(s, "[uniq-vgpu-ml][display] slot %u frame completed (done_port %u, frame_expected %d, shown %d)\n",
+                    job->port, job->done_port, job->frame_expected ? 1 : 0, shown ? 1 : 0);
+        }
+    } else if (pvg_log_should_emit(&o->log_count)) {
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u frame dropped before completion (prepare or encode refused)\n",
+                job->port);
+    }
+    if (o->again) {                           /* the signals that came meanwhile: one more frame */
+        PvgHostWork owner = o->again_owner;
+        PvgSlotSignal kick = { .state = s, .port = job->port };
+
+        memset(&o->again_owner, 0, sizeof(o->again_owner));
+        o->again = false;
+        if (o->target && s->qmu_dev) {
+            pvg_host_work_invoke(&owner, pvg_slot_kick_call, &kick);
+        }
+        pvg_host_work_unref(&owner);
+    }
+    pvg_free_frame_job(job);
+}
+
+static void pvg_slot_frame_failed(PvgState *s, uint32_t port)
+{
+    PvgFrameJob *job = g_new0(PvgFrameJob, 1);
+
+    job->state = s;
+    job->port = port;
+    pvg_schedule_host_bh(s, pvg_slot_frame_completed_bh, job);
+}
+
+/* any QMetal thread: port k's done_port adopts the terminal reference into the preowned envelope (as
+ * pvg_owned_display_done for port 0) and queues it on the device loop */
+static void pvg_slot_owned_display_done(void *ctx, uint32_t port, qmu_owned_display_frame *owned_terminal,
+                                        const qmu_render_frame_completion *completion)
+{
+    PvgJob *envelope = ctx;
+    PvgFrameJob *job = envelope ? envelope->opaque : NULL;
+    PvgState *s = job ? job->state : NULL;
+
+    g_assert(s && owned_terminal && completion);
+    g_assert(!envelope->terminal_frame && !job->terminal_frame);
+    envelope->terminal_frame = owned_terminal;
+    job->terminal_frame = owned_terminal;
+    job->done_port = port;
+    job->frame_expected = completion->frame_expected != 0;
+    pvg_loop_enqueue(s, envelope);
+}
+
+/* device loop, inside a Session host work: prepare slot `port`'s frame on its own target and hand it to a render
+ * worker (port 0: pvg_kick_display_render) */
+static void pvg_slot_kick(PvgState *s, uint32_t port)
+{
+    PvgSlotOut *o = &s->slot_out[port];
+    struct qmu_vulkan_ctx *vk = s->qmu_dev ? qmu_session_get_vulkan(s->qmu_dev) : NULL;
+    PvgRenderJob *job;
+    PvgFrameJob *frame;
+    int rc;
+
+    if (!vk || !o->target || !pvg_qvt->vk_prepare_owned_display_frame_port) {
+        o->dropped++;
+        return;
+    }
+    o->busy = true;
+    o->render_w = o->width;
+    o->render_h = o->height;
+    o->render_target = o->target;
+    job = g_new0(PvgRenderJob, 1);
+    job->state = s;
+    job->port = port;
+    job->owner = pvg_host_work_ref(s, false);
+    job->completion = g_new0(PvgJob, 1);
+    job->completion->owner = pvg_host_work_ref(s, false);
+    job->completion->fn = pvg_slot_frame_completed_bh;
+    frame = g_new0(PvgFrameJob, 1);
+    frame->state = s;
+    frame->port = port;
+    job->completion->opaque = frame;
+    rc = pvg_qvt->vk_prepare_owned_display_frame_port(vk, port, o->target, pvg_slot_owned_display_done,
+                                                       job->completion, &job->prepared_frame);
+    if (rc > 0) {
+        pvg_render_submit(s, job);
+        return;
+    }
+    if (pvg_log_should_emit(&o->log_count)) {
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u: prepare_owned_display_frame_port rc=%d\n", port, rc);
+    }
+    g_assert(!job->prepared_frame);           /* a returned rejection is unsubmitted and owes no callback */
+    pvg_discard_unsubmitted_completion(job);
+    pvg_render_job_destroy(job);
+    pvg_slot_frame_failed(s, port);
+}
+
+/* device loop, in the signal's host work: one frame per slot in flight; signals meanwhile merge into one more */
+static void pvg_slot_frame_handler_bh(void *opaque)
+{
+    PvgSlotSignal *sig = opaque;
+    PvgState *s = sig->state;
+    const uint32_t port = sig->port;
+    PvgSlotOut *o = &s->slot_out[port];
+
+    g_free(sig);
+    o->signals++;
+    if (!s->qmu_dev || !o->target) {          /* no mode yet, or the display is gone */
+        o->dropped++;
+        return;
+    }
+    if (o->busy) {
+        if (!o->again) {
+            o->again = true;
+            o->again_owner = pvg_host_work_ref(s, false);
+        }
+        return;
+    }
+    pvg_slot_kick(s, port);
+}
+
+/* any QMetal thread, inside the Session's host work: port k's new frame signal */
+static void pvg_slot_new_frame_signal(PvgState *s, uint32_t port)
+{
+    struct qmu_vulkan_ctx *vk = s->qmu_dev ? qmu_session_get_vulkan(s->qmu_dev) : NULL;
+    PvgSlotSignal *sig;
+
+    /* acknowledge the port's merged signal before the callback returns (QMetal selects the callback's source) */
+    if (vk) {
+        qmu_vk_consume_current_frame_signal(vk);
+    }
+    if (!pvg_slot_port_ok(s, port)) {
+        return;
+    }
+    sig = g_new0(PvgSlotSignal, 1);
+    sig->state = s;
+    sig->port = port;
+    pvg_schedule_host_bh(s, pvg_slot_frame_handler_bh, sig);
+}
+
+/* ---- QMetal's per-port display callbacks: port 0 to its unchanged path, a slot here */
+static G_GNUC_UNUSED void pvg_mode_change_port(void *ctx, uint32_t port, uint32_t width, uint32_t height,
+                                               uint32_t iosurface_pixel_format, uint64_t protection_requirements)
+{
+    PvgState *s = ctx;
+
+    if (port == 0) {
+        pvg_mode_change(ctx, width, height, iosurface_pixel_format, protection_requirements);
+        return;
+    }
+    if (pvg_slot_port_ok(s, port)) {
+        pvg_slot_mode_change(s, port, width, height);
+    }
+}
+
+static G_GNUC_UNUSED void pvg_new_frame_signal_port(void *ctx, uint32_t port)
+{
+    if (port == 0) {
+        pvg_new_frame_signal(ctx);
+        return;
+    }
+    if (ctx) {
+        pvg_slot_new_frame_signal(ctx, port);
+    }
+}
+
+/* port 0: its compatibility completions (pvg_render_frame_complete).  A slot's frames come with done_port; a
+ * frame-request completion for a slot (QMetal: a request for port >= 1) carries no frame of ours: dropped. */
+static G_GNUC_UNUSED void pvg_render_frame_complete_port(void *ctx, uint32_t port,
+                                                         const qmu_render_frame_completion *completion)
+{
+    PvgState *s = ctx;
+
+    if (port == 0) {
+        pvg_render_frame_complete(ctx, completion);
+        return;
+    }
+    if (s && port < G_N_ELEMENTS(s->slot_out) && pvg_log_should_emit(&s->slot_out[port].log_count)) {
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u: a frame-request completion (no owned frame of the slot): "
+                "dropped\n", port);
+    }
+}
+
+/* pvg_create_session: with display-ports > 1 the per-port members (port 0's legacy members stay as filled); only when
+ * the backend has the per-port owned frame and the host frame_ready_port; s->slot_frames records the decision */
 static void pvg_display_callbacks(PvgState *s, qmu_extended_callbacks *cb)
 {
-    (void)s; (void)cb;
+    const char *why = NULL;
+
+    s->slot_frames = false;
+    if (s->display_ports <= 1) {
+        return;
+    }
+#ifdef QMU_EXTENDED_CALLBACKS_HAS_DISPLAY_PORT_CALLBACKS
+    if (!pvg_qvt->vk_prepare_owned_display_frame_port) {
+        why = "this libmlapi has no qmu_vk_prepare_owned_display_frame_port";
+    } else if (!QDP_HOST_OPS_HAS_FRAME_READY_PORT(s->host_ops)) {
+        why = "the host has no qdp v5 frame_ready_port";
+    } else {
+        cb->mode_change_port = pvg_mode_change_port;
+        cb->new_frame_signal_port = pvg_new_frame_signal_port;
+        cb->render_frame_complete_port = pvg_render_frame_complete_port;
+        s->slot_frames = true;
+        pvg_log(s, "[uniq-vgpu-ml][display] slot frames: per-port display callbacks registered for %u slot(s)\n",
+                s->display_ports - 1);
+        return;
+    }
+#else
+    (void)cb;
+    why = "the QMetal header this plugin was built with has no per-port display callbacks";
+#endif
+    pvg_log(s, "[uniq-vgpu-ml][display][WARN] display-ports=%u: the slots' frames are not exported: %s\n",
+            s->display_ports, why);
 }
 
+/* qdp v5 get_scanout_port, host main loop: slot `port`'s front, fetched (held / prev_held) as pvg_get_scanout does */
 static bool pvg_get_scanout_port(void *priv, uint32_t port, qdp_scanout *out)
 {
-    (void)priv; (void)port;
+    PvgState *s = priv;
+    PvgSlotScanout *sc;
+
     memset(out, 0, sizeof(*out));
     out->fd = -1;
-    return false;
+    if (!pvg_slot_port_ok(s, port)) {
+        return false;
+    }
+    sc = &s->slot_out[port].scan;
+    pthread_mutex_lock(&sc->lock);
+    out->fd = sc->fd;
+    if (sc->shown && !sc->sleeping && sc->front >= 0 && sc->width && sc->height) {
+        if (sc->front != sc->held || sc->held_gen != sc->gen) {
+            sc->prev_held = sc->held;
+            sc->prev_held_gen = sc->held_gen;
+            sc->held = sc->front;
+            sc->held_gen = sc->gen;
+            pvg_slot_reap_locked(sc);
+        }
+        out->enabled = true;
+        out->offset = (uint32_t)((size_t)sc->front * sc->buf_size);
+        out->width = sc->width;
+        out->height = sc->height;
+        out->stride = sc->stride;
+        out->pixman_format = PIXMAN_x8r8g8b8;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return true;
+}
+
+/* device loop (pvg_display_release_call): a device reset ends every display (teardownDisplays): the slots' too */
+static void pvg_slots_release_all(PvgState *s, const char *why)
+{
+    for (uint32_t k = 1; k < s->display_ports && k < G_N_ELEMENTS(s->slot_out); k++) {
+        s->slot_out[k].busy = false;
+        pvg_slot_output_release(s, k, why);
+    }
+}
+
+/* reload teardown (quiesced, before qmu_destroy): the old instance's slot targets return (qmu_destroy refuses an
+ * owned output lease); the merged-signal owners belong to the old Session (leak-reset, as port 0's); the slots'
+ * buffers and fronts stay for the hand-over */
+static void pvg_slots_reload_teardown(PvgState *s)
+{
+    for (uint32_t k = 1; k < G_N_ELEMENTS(s->slot_out); k++) {
+        PvgSlotOut *o = &s->slot_out[k];
+
+        if (o->target) {
+            qmu_display_target_release(o->target);
+            o->target = NULL;
+        }
+        o->render_target = NULL;
+        o->busy = false;
+        o->again = false;
+        memset(&o->again_owner, 0, sizeof(o->again_owner));
+    }
+}
+
+/* device loop, a new Session's workers started: a hand-over re-publishes each shown slot's mode target at its size
+ * and keeps its front (port 0: pvg_handover_mode_call); otherwise the slots show nothing until their next mode */
+static void pvg_slots_restart_call(void *opaque)
+{
+    PvgSlotsRestart *r = opaque;
+    PvgState *s = r->state;
+
+    if (!s->slot_frames) {
+        return;
+    }
+    for (uint32_t k = 1; k < s->display_ports && k < G_N_ELEMENTS(s->slot_out); k++) {
+        PvgSlotOut *o = &s->slot_out[k];
+        struct qmu_display_target *next = NULL;
+        qmu_status status = QMU_OK;
+
+        if (!r->handover || !o->width || !o->scan.shown || !s->qmu_dev) {
+            pvg_slot_output_release(s, k, "new Session");
+            continue;
+        }
+        status = qmu_display_publish_mode_target(qmu_session_get_vulkan(s->qmu_dev), o->width, o->height, &next);
+        g_assert(status == QMU_OK || next == NULL);
+        qmu_display_target_release(o->target);
+        o->target = next;
+        pvg_log(s, "[uniq-vgpu-ml][reload]%s hand-over slot %u: mode target %ux%u on the new Session (status %d), "
+                "front kept\n", status != QMU_OK ? "[ERROR]" : "", k, o->width, o->height, (int)status);
+    }
+}
+
+/* L118 U6b-1 test support (selftest --display-ports, via dlsym): deliver one of slot `port`'s display events the way
+ * QMetal does, on the real Session: what 0 = mode_change_port(port, width, height) as a client-queue job on the device
+ * loop; 1 = new_frame_signal_port(port) from this thread inside the Session's host work.  Returns 0 once the device
+ * loop has run what was queued, or -errno. */
+typedef struct PvgTestSlotEvent {
+    PvgState *state;
+    uint32_t port, what, width, height;
+} PvgTestSlotEvent;
+
+static void pvg_test_slot_mode_job(void *opaque)
+{
+    PvgTestSlotEvent *ev = opaque;
+
+    pvg_mode_change_port(ev->state, ev->port, ev->width, ev->height, 0, 0);
+    g_free(ev);
+}
+
+static void pvg_test_slot_event_call(void *opaque)
+{
+    PvgTestSlotEvent *ev = opaque;
+
+    if (ev->what == 0) {
+        pvg_schedule_display_completion(ev->state, pvg_test_slot_mode_job, g_memdup2(ev, sizeof(*ev)));
+    } else {
+        pvg_new_frame_signal_port(ev->state, ev->port);
+    }
+}
+
+static void pvg_test_noop(void *opaque)
+{
+    (void)opaque;
 }
 
 __attribute__((visibility("default"))) int uniq_vgpu_test_slot_event(unsigned port, unsigned what, uint32_t width,
                                                                     uint32_t height)
 {
-    (void)port; (void)what; (void)width; (void)height;
-    return -ENOSYS;
+    PvgState *s = g;
+    PvgTestSlotEvent ev = { .state = s, .port = port, .what = what, .width = width, .height = height };
+    PvgHostWork owner;
+
+    if (!s || !s->qmu_dev || s->retired) {
+        return -ENODEV;
+    }
+    if (!pvg_slot_port_ok(s, port) || what > 1) {
+        return -EINVAL;
+    }
+    owner = pvg_host_work_ref(s, true);
+    if (!owner.work) {
+        return -ENODEV;
+    }
+    pvg_host_work_invoke(&owner, pvg_test_slot_event_call, &ev);
+    pvg_host_work_unref(&owner);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    return 0;
 }
 
 /* =================================================== in-process renderer reload
@@ -4708,6 +5429,7 @@ static void pvg_reload_teardown(PvgState *s)
         qmu_display_target_release(s->display_target);
         s->display_target = NULL;
     }
+    pvg_slots_reload_teardown(s);   /* L118 U6b-1: the slots' own targets likewise */
 
     /* foundation step 5: the clean full teardown (workers joined, VkDevice gone) */
     qmu_destroy(s->qmu_dev);
@@ -4876,6 +5598,11 @@ static int pvg_restart_workers_ex(PvgState *s, bool handover)
         pvg_loop_run_sync(s, pvg_handover_mode_call, &mode);
     } else {
         pvg_loop_run_sync(s, pvg_initial_mode_call, &mode);
+    }
+    {   /* L118 U6b-1: the slots (a hand-over keeps what they show on new targets; otherwise they show nothing) */
+        PvgSlotsRestart slots = { .state = s, .handover = handover };
+
+        pvg_loop_run_sync(s, pvg_slots_restart_call, &slots);
     }
     return 0;
 }
@@ -5164,6 +5891,16 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
                     s->display_ports, new_path);
             return -ENOSYS;
         }
+    }
+    /* L118 U6b-1: a Session whose slots export frames keeps exporting them on the successor (the host's slot servers
+     * stay): a successor without the per-port owned frame is refused here, before any suspend or teardown */
+    if (s->slot_frames && !nvt->vk_prepare_owned_display_frame_port) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "no qmu_vk_prepare_owned_display_frame_port, which the slots' frames (display-ports=%u) need, in %s",
+                   s->display_ports, new_path);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] no qmu_vk_prepare_owned_display_frame_port, which the slots' "
+                "frames (display-ports=%u) need, in %s\n", s->display_ports, new_path);
+        return -ENOSYS;
     }
     r = pvg_reload_a64v_guard(s, nvt, new_path);
     if (r) {
