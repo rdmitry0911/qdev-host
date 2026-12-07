@@ -66,6 +66,13 @@
  *     unacknowledged owed detach, a probe that could not allocate its state) keeps it due (an overdue re-probe, a fresh
  *     lease's probe, a hotplug event) and the next pass is DISP_POLL_MS after the outcome that stopped it (read when that
  *     outcome arrived); disp_next_ms then reports that time, never an elapsed deadline the pass could not act on;
+ *   U4 R8 (QMAC 20261207T191124Z), the loop: every pass, the inactive one included, decides its own blocked retry (an
+ *     owed detach still refused on an inactive pass is retried DISP_POLL_MS after that attempt; no earlier pass's retry
+ *     survives a pass), and at its end fixes when the next pass is due: the blocked retry, else the lease retry or the
+ *     paced re-probe when sooner, else the status poll DISP_POLL_MS after the pass; a time not after the pass's end is
+ *     replaced by the status poll.  The loop runs a pass only then, or at once for a relevant hotplug event
+ *     (disp_wakeup): an unrelated wakeup keeps the schedule.  Hence no pass leaves a zero wait, and without hotplug
+ *     events there are at most 1000 / DISP_RETRY_FAST_MS + 1 passes in any second;
  *   the request bound (DISP_REQUEST_MS, panel_request's one deadline from the request's start) and the exit deadline
  *     (from disp_free's start) bound real waits and use CLOCK_MONOTONIC.
  *   U4 R4 (QMAC 20261207T173754Z): an unknown lease observation changes nothing that pass (no probe, attach, lease
@@ -130,8 +137,9 @@ void disp_free(disp_t *d);
  * and at each event a deadline measures (no caller-sampled time).  Returns the status after the pass. */
 disp_status_t disp_step(disp_t *d, bool hotplug);
 /* the milliseconds until the next pass is due on the schedule clock (DISP_POLL_MS at most; a lease retry or a paced
- * re-probe may be sooner; U4 R7: after a blocked pass, its retry deadline, never an elapsed deadline it could not act
- * on; 0 only for a deadline the next pass acts on, or a retry deadline that has itself elapsed) */
+ * re-probe may be sooner; U4 R7: after a blocked pass, its retry deadline).  U4 R8: the due time is fixed at the end of
+ * every pass and is always after that end, so right after a pass this is never 0; it reaches 0 only once the next pass
+ * is due. */
 int disp_next_ms(const disp_t *d);
 /* U4 R8 (QMAC 20261207T191124Z): the follower loop's rule for one wakeup of qdev-disp's poll; hotplug: a relevant
  * hotplug event (disp_uevent_is_hotplug) woke it.  Invariant: no pass runs before disp_next_ms() has elapsed, except

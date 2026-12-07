@@ -41,6 +41,8 @@ struct disp {
     double retry_at;                  /* ... and the next pass is due at this time: DISP_POLL_MS after the outcome that
                                        * stopped the pass, read when that outcome arrived */
     bool alloc_said;                  /* U4 R7 log latch: one line per probe-allocation failure streak */
+    double due_at;                    /* U4 R8: the next pass is due at this schedule-clock time, set at the end of
+                                       * every pass (0: at once); always after that pass's end */
     double (*clock_ms)(void *ctx);    /* U4 R6: the schedule clock (NULL: CLOCK_MONOTONIC) */
     void *clock_ctx;
 };
@@ -302,9 +304,11 @@ static void block(disp_t *d, double at)
 /* One pass of the state machine of disp-follow.h, in its order: (1) observe activity and connection; (2) observe the
  * lease (re-evaluated at every active pass, whatever is owed); (3) the owed detach; (4) progress (lease, probe,
  * attach).  U4 R6: every deadline is read from the schedule clock at the event it measures (disp_now at that point),
- * never from a time sampled earlier in the pass. */
-disp_status_t disp_step(disp_t *d, bool hotplug)
+ * never from a time sampled earlier in the pass.  U4 R8: every pass, the inactive one included, decides its own retry
+ * (blocked is cleared first), and disp_step then fixes when the next pass is due (schedule_next). */
+static disp_status_t step_pass(disp_t *d, bool hotplug)
 {
+    d->blocked = false;
     char owner[PANEL_ID_MAX] = "";
     bool active = panel_owner_read(d->owner_file, owner, sizeof(owner)) == 0 && owner[0] && !strcmp(owner, d->vmid);
     bool connected = read_connected(d);
@@ -313,11 +317,13 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     d->have_view = true; d->was_active = active; d->was_connected = connected;
     if (!active || !connected) {
         go_idle(d, active ? "disconnected" : "the panel is not with this VM");
+        /* U4 R8 (QMAC 20261207T191124Z finding 1): an owed detach still unacknowledged after this pass's attempt is
+         * retried DISP_POLL_MS after that attempt, read when it returned (paced reconciliation while inactive) */
+        if (d->detach_owed) block(d, disp_now(d));
         return d->status;
     }
     /* U4 R2 finding 1: a lease revoked under an unchanged owner (the gpu0r gave the panel up and took it again between
      * passes, or was replaced) is closed and acquired again; an attach made under it is detached first */
-    d->blocked = false;
     int qerr = 0;
     lease_state_t ls = d->lfd >= 0 ? lease_state(d, &qerr) : LEASE_HELD;
     const double queried_at = disp_now(d);   /* U4 R7: the query's outcome, read when it arrived */
@@ -449,31 +455,48 @@ disp_status_t disp_step(disp_t *d, bool hotplug)
     return d->status;
 }
 
-/* U4 R8 RED: R7's loop rule, moved here from qdev-disp.c unchanged: every wakeup runs a pass */
+/* U4 R8 (QMAC 20261207T191124Z): when the next pass is due, fixed at the end of every pass from that pass's own state,
+ * read at its end: a blocked pass's retry (U4 R7), else the lease retry of waiting-lease or the paced re-probe of
+ * probe-empty when sooner than the status poll, else the status poll DISP_POLL_MS after the pass.  A time not after the
+ * pass's end (a deadline the pass did not act on) is replaced by the status poll: no pass leaves a wait of 0. */
+static void schedule_next(disp_t *d)
+{
+    const double end = disp_now(d);
+    double due = -1;                     /* the next scheduled event, -1 none */
+    if (d->blocked) {
+        due = d->retry_at;
+    } else {
+        if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
+        if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
+    }
+    const double poll = end + DISP_POLL_MS;
+    if (due < 0 || due > poll || due <= end) due = poll;
+    d->due_at = due;
+}
+
+disp_status_t disp_step(disp_t *d, bool hotplug)
+{
+    const disp_status_t st = step_pass(d, hotplug);
+    schedule_next(d);
+    return st;
+}
+
+/* U4 R8 (QMAC 20261207T191124Z finding 2): the loop rule of disp-follow.h.  A relevant hotplug event runs a pass at
+ * once; any other wakeup runs one only once the next pass is due (disp_next_ms() has elapsed), so an unrelated uevent,
+ * a signal interruption or an early poll return keeps the schedule (a blocked pass's retry included). */
 bool disp_wakeup(disp_t *d, bool hotplug)
 {
+    if (!hotplug && disp_now(d) < d->due_at) return false;
     (void)disp_step(d, hotplug);
     return true;
 }
 
 int disp_next_ms(const disp_t *d)
 {
-    const double now_ms = disp_now(d);
-    double due = -1;                     /* the next scheduled event, -1 none */
-    if (d->blocked) {
-        /* U4 R7 (QMAC 20261207T184945Z finding 1): the last pass could not act on what was due; its retry deadline
-         * replaces every elapsed one, so an overdue deadline that pass could not serve is never reported as due */
-        due = d->retry_at;
-    } else {
-        if (d->status == DISP_WAITING_LEASE && d->lfd < 0) due = d->next_lease;
-        if (d->status == DISP_PROBE_EMPTY && d->lfd >= 0) due = d->next_probe;   /* U4 R6: the paced re-probe */
-    }
-    if (due >= 0) {
-        double w = ceil(due - now_ms);
-        if (w < 0) w = 0;
-        if (w < DISP_POLL_MS) return (int)w;
-    }
-    return DISP_POLL_MS;
+    /* U4 R8: the time until the next pass is due (schedule_next), at most DISP_POLL_MS; 0 only once it is due */
+    double w = ceil(d->due_at - disp_now(d));
+    if (w < 0) w = 0;
+    return w < DISP_POLL_MS ? (int)w : DISP_POLL_MS;
 }
 
 /* "ACTION@DEVPATH\0KEY=VALUE\0..." (kobject_uevent; drm_sysfs_hotplug_event: SUBSYSTEM=drm, HOTPLUG=1) */
