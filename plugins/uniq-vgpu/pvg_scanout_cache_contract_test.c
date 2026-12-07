@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 static int cache_test_ioctl(int fd, unsigned long req, ...);
@@ -310,6 +311,86 @@ static void test_post_write_bracket_rejected(void)
     destroy_state(s);
 }
 
+#ifdef PVG_D1_FINAL_RELEASE_R2
+/* K-06 (lane L125, D-DISPD1 GPU-write cache discipline; KMS-ZC-CACHE-01 R2 H2): with DISP-D1 on, a destination is
+ * written by the device (QMetal's readback through its import), not by the CPU.  The model: the device's write goes to
+ * the pages through another mapping of the memfd (not the producer's, so it is never a CPU write the MMU traps), and
+ * QMetal's terminal read then copies nothing into its own destination.  Checks, on the production attach, completion,
+ * publication, final release and the slot's later CPU reuse: the producer makes no CPU write of the slot outside a
+ * START..END (so no dirty CPU line of it can be written back over the device's bytes), the published slot holds the
+ * device's bytes at its publication and up to its final release (no CPU write while attached), and its later CPU reuse
+ * is bracketed.  The device side - QMetal making its writes visible to the display on a non-coherent GPU - is
+ * QMetal's (not this test's).  With -DL125_K06_NEGATIVE_CONTROL the "device" write is made through the producer's
+ * own mapping, a CPU write outside any bracket: K-06c must fail. */
+static void *d1_bytes;
+static PvgDestRelease d1_release;
+static int k06_attach(qmu_owned_display_frame *f, void *bytes, size_t length, uint32_t stride, int fd, uint64_t off,
+                      const void *release)
+{
+    (void)f; (void)length; (void)stride; (void)fd; (void)off;
+    d1_bytes = bytes;
+    d1_release = *(const PvgDestRelease *)release;
+    return 1;
+}
+static qmu_status k06_terminal_copy(qmu_owned_display_frame *frame, qmu_display_target *target, void *pixels,
+                                    uint32_t width, uint32_t height, uint32_t stride, qmu_render_frame_completion *out)
+{
+    if (pixels != d1_bytes) return test_terminal_copy(frame, target, pixels, width, height, stride, out);
+    memset(out, 0, sizeof(*out));   /* its own destination: the readback is already there, nothing is copied */
+    out->pixels = pixels; out->width = width; out->height = height; out->stride = stride; out->frame_expected = 1;
+    return QMU_OK;
+}
+typedef struct { PvgState *s; PvgFrameJob *job; } K06Arg;
+static void k06_attach_call(void *opaque)
+{
+    K06Arg *a = opaque;
+    pvg_attach_scanout_destination(a->s, (qmu_owned_display_frame *)(uintptr_t)1, a->job);
+}
+static int k06_child(void)
+{
+    PvgState *s = create_state();
+    vt.display_copy_selected_current_target = k06_terminal_copy;
+    vt.display_frame_attach_destination_notify = k06_attach;
+    if (pvg_scanout_final_start(s)) { perror("pvg_scanout_final_start"); return 2; }
+    frame(s, 0x11); fetch(s); barrier(s);
+    const unsigned published0 = g_published;
+    PvgFrameJob *job = g_new0(PvgFrameJob, 1);
+    job->state = s; job->frame_expected = true;
+    K06Arg a = { s, job };
+    pvg_loop_run_sync(s, k06_attach_call, &a);
+    const int d = job->dest_slot1 - 1;
+    check(d >= 0 && d1_bytes == pvg_scanout_buffer(s, d) && d1_release.released,
+          "K-06a precondition: the production attach gave QMetal slot %d with a final-release notification", d);
+    if (d < 0) return 1;
+    uint8_t *dev = mmap(NULL, s->scan.slot_size * s->scan.nslots, PROT_READ | PROT_WRITE, MAP_SHARED, s->scan.fd, 0);
+    if (dev == MAP_FAILED) { perror("device mapping"); return 2; }
+#ifdef L125_K06_NEGATIVE_CONTROL
+    memset(pvg_scanout_buffer(s, d), 0x6d, 32 * 128);          /* the control: a CPU write of the producer's mapping */
+#else
+    memset(dev + (size_t)d * s->scan.slot_size, 0x6d, 32 * 128);   /* the device's readback into the destination */
+#endif
+    PvgJob *envelope = g_new0(PvgJob, 1);
+    envelope->fn = pvg_frame_completed_bh; envelope->opaque = job;
+    envelope->terminal_frame = (qmu_owned_display_frame *)(uintptr_t)1;
+    job->terminal_frame = envelope->terminal_frame;
+    pvg_loop_enqueue(s, envelope); barrier(s);
+    const bool shown = s->scan.front == d && slot_is(s, d, 0x6d, 32 * 128);
+    fetch(s); barrier(s);
+    const bool kept = slot_is(s, d, 0x6d, 32 * 128) && (s->scan.reserved & (1u << d));
+    d1_release.released(d1_release.context);                    /* QMetal's final release */
+    pvg_scanout_final_stop(s);                                  /* handed to the loop */
+    barrier(s); barrier(s);
+    for (unsigned i = 0; i < 4; i++) { frame(s, (unsigned char)(0x20 + i)); fetch(s); barrier(s); }   /* CPU reuse */
+    check(shown && kept, "K-06b the published destination holds the device's bytes at its publication and up to its "
+          "final release (no CPU write of it while attached)");
+    report("K-06c DISP-D1 destination: attach, device write, publication, final release, CPU reuse:", published0,
+           !(s->scan.reserved & (1u << d)));
+    munmap(dev, s->scan.slot_size * s->scan.nslots);
+    destroy_state(s);
+    return failures ? 1 : 0;
+}
+#endif
+
 int main(void)
 {
     struct sigaction sa = { 0 };
@@ -320,6 +401,17 @@ int main(void)
                strerror(errno));
         return 77;
     }
+#ifdef PVG_D1_FINAL_RELEASE_R2
+    {   /* DISP-D1 is opt-in per process (cached at its first read): its case runs in a child forked first */
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return 2; }
+        if (!pid) { setenv("UVG_DISP_D1_DEST", "1", 1); _exit(k06_child()); }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); return 2; }
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "K-06 every DISP-D1 check (child process) passed");
+    }
+#endif
     test_post_write_bracket_rejected();
     test_compat_frames(); test_terminal_frames(); test_owed_copy(); test_black_fill();
     printf("%u checks, %u failed\n", checks, failures);
