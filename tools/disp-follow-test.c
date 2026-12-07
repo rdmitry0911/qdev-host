@@ -57,6 +57,17 @@
  *         the same lease fd, still attached
  *   DF-18 attached; GET_LEASE answers EACCES (the lessee is no longer current master: the lease is lost): detached,
  *         a new lease and attach
+ * U4 R4 (QMAC 20261207T173754Z HOLD; the class-wide table is in the R4 request):
+ *   DF-20 probe-empty, a hotplug event while GET_LEASE fails transiently: no probe or attach that pass, the lease kept;
+ *         the next pass with an answered query probes (the hotplug is not lost) and attaches
+ *   DF-21 an unanswered attach owes a detach; GET_LEASE then fails transiently: the owed detach is retried
+ *         (acknowledged) but nothing is probed or attached that pass; the next answered pass re-attaches
+ *   DF-22 an attach answered with a malformed line is uncertain like an unanswered one: detached, attached again
+ *   DF-23 an attach the gpu0r leaves unanswered until the request's bound (silent): uncertain, as DF-22
+ *   DF-24 a detach answered with a malformed line stays owed; "err not-attached" acknowledges it
+ *   DF-25 "ok lease ..." without a descriptor is no lease: waiting-lease, retried; the next grant attaches
+ *   DF-26 disp_free with a gpu0r whose detach reply never ends and is always readable: within the exit budget, lease
+ *         closed
  *   DF-19 disp_free with an owed detach to a gpu0r that accepts and stays silent: the lease is closed and disp_free
  *         returns within its exit budget (300 ms here), the initial attempt included
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -228,6 +239,22 @@ static void g_send_fd(int c, const char *line, int fd)
     memcpy(CMSG_DATA(h), &fd, sizeof(int));
     if (sendmsg(c, &m, MSG_NOSIGNAL) < 0) perror("stand-in sendmsg");
 }
+/* U4 R4: a reply that never ends and is always readable: 4 KiB blocks of 'x', no newline, sent as fast as the client
+ * reads them (blocking sends keep the socket buffer full) for 2 s (a bound for an unbounded client) */
+static void *g_stream(void *arg)
+{
+    int c = *(int *)arg;
+    free(arg);
+    static const char blk[4096] = { [0 ... 4095] = 'x' };
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    double end = mono_ms() + 2000;
+    while (mono_ms() < end) {
+        if (send(c, blk, sizeof(blk), MSG_NOSIGNAL) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;   /* gone */
+    }
+    close(c);
+    return NULL;
+}
 static void *g_serve(void *arg)
 {
     (void)arg;
@@ -254,6 +281,19 @@ static void *g_serve(void *arg)
                 g_send_fd(c, r, fd);
                 close(fd);
             }
+        } else if (strstr(line, " attach ") && !strcmp(G.attach_reply, "(silent)") && G.nheld < 16) {
+            G.attaches++;                          /* U4 R4: applied, never answered (closed at reset_gpu) */
+            snprintf(G.last_attach, sizeof(G.last_attach), "%s", line);
+            G.held[G.nheld++] = c;
+            c = -1;
+        } else if (strstr(line, " detach") && !strcmp(G.detach_reply, "(stream)")) {
+            G.detaches++;                          /* U4 R4: an endless reply with no newline (its own thread) */
+            pthread_t t;
+            int *cp = malloc(sizeof(int));
+            *cp = c;
+            c = -1;
+            pthread_create(&t, NULL, g_stream, cp);
+            pthread_detach(t);
         } else if (strstr(line, " attach ")) {
             G.attaches++;
             snprintf(G.last_attach, sizeof(G.last_attach), "%s", line);
@@ -595,6 +635,114 @@ int main(void)
     CHECK(st == DISP_ATTACHED && G.detaches >= 1 && took >= 250 && took <= 600 && !strstr(target, "stand-in-lessee"),
           "DF-19 disp_free with a silent gpu0r: %.0f ms (budget 300), %d detach request(s), the lease closed (fd %d "
           "now '%s')", took, G.detaches, lfd19, target);
+
+    /* DF-20 */
+    reset_gpu(); monitor(); P.nmodes = 0; set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    int fd20 = disp_lease_fd(d), probes20 = P.probes;
+    pre = st == DISP_PROBE_EMPTY && fd20 >= 0;
+    monitor();
+    pthread_mutex_lock(&G.mu); G.query_errno = ENOMEM; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 250, true);                  /* the hotplug arrives on the failed query's pass */
+    bool held20 = disp_lease_fd(d) == fd20 && G.attaches == 0 && P.probes == probes20 && G.leases == 1;
+    st = disp_step(d, 500, false);                 /* answered; no new hotplug event */
+    CHECK(pre && held20 && st == DISP_ATTACHED && G.attaches == 1 && G.leases == 1 && disp_lease_fd(d) == fd20,
+          "DF-20 probe-empty + hotplug on a failed query: lease kept, nothing probed or attached (%d); the next pass "
+          "probes and attaches (%s, attaches %d)", held20, disp_status_name(st), G.attaches);
+    disp_free(d);
+
+    /* DF-21 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(drop)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);                        /* unanswered attach: a detach is owed */
+    int fd21 = disp_lease_fd(d);
+    pthread_mutex_lock(&G.mu); G.attach_reply[0] = 0; G.query_errno = ENOMEM; G.query_fails = 1; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 250, false);
+    int det21 = G.detaches, att21 = G.attaches;
+    st = disp_step(d, 500, false);
+    CHECK(fd21 >= 0 && det21 == 1 && att21 == 1 && st == DISP_ATTACHED && G.attaches == 2 && G.detaches == 1 &&
+          disp_lease_fd(d) == fd21, "DF-21 owed detach on a failed query: retried (%d) with no attach (%d attaches); "
+          "the next pass re-attaches (%s, attaches %d, the same lease)", det21, att21, disp_status_name(st), G.attaches);
+    disp_free(d);
+
+    /* DF-22 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "huh"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    pthread_mutex_lock(&G.mu); G.attach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    disp_step(d, 250, false);
+    st = disp_step(d, 500, false);
+    CHECK(G.detaches == 1 && G.attaches == 2 && st == DISP_ATTACHED && nth_line("display 1 detach") <
+          nth_line("display 1 attach"), "DF-22 a malformed attach reply is uncertain: detach %d, attaches %d, %s",
+          G.detaches, G.attaches, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-23 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu); snprintf(G.attach_reply, sizeof(G.attach_reply), "(silent)"); pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    double t23 = mono_ms();
+    st = disp_step(d, 0, false);                   /* the attach waits out the request's bound */
+    double took23 = mono_ms() - t23;
+    pthread_mutex_lock(&G.mu); G.attach_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    disp_step(d, 1250, false);
+    st = disp_step(d, 1500, false);
+    CHECK(took23 >= 900 && took23 <= 1500 && G.detaches == 1 && G.attaches == 2 && st == DISP_ATTACHED,
+          "DF-23 a silent attach (%.0f ms, the request's bound) is uncertain: detach %d, attaches %d, %s", took23,
+          G.detaches, G.attaches, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-24 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "huh"); pthread_mutex_unlock(&G.mu);
+    set_owner("102");
+    disp_step(d, 250, false); disp_step(d, 500, false);
+    int malformed = G.detaches;
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "err not-attached"); pthread_mutex_unlock(&G.mu);
+    disp_step(d, 750, false);
+    int acked24 = G.detaches;
+    disp_step(d, 1000, false); disp_step(d, 1250, false);
+    CHECK(malformed == 2 && acked24 == 3 && G.detaches == 3 && disp_lease_fd(d) < 0, "DF-24 a malformed detach reply "
+          "stays owed (%d requests), 'err not-attached' acknowledges it (%d), then none (%d)", malformed, acked24,
+          G.detaches);
+    disp_free(d);
+
+    /* DF-25 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    pthread_mutex_lock(&G.mu);
+    snprintf(G.lease_reply, sizeof(G.lease_reply), "ok lease 9 connector HDMI-A-1 crtc 39");   /* no descriptor */
+    pthread_mutex_unlock(&G.mu);
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    bool wait25 = st == DISP_WAITING_LEASE && disp_lease_fd(d) < 0 && G.attaches == 0;
+    pthread_mutex_lock(&G.mu); G.lease_reply[0] = 0; pthread_mutex_unlock(&G.mu);
+    st = disp_step(d, 250, false);
+    CHECK(wait25 && st == DISP_ATTACHED && G.leases == 2 && G.attaches == 1, "DF-25 'ok lease' without a descriptor: "
+          "waiting-lease (%d); the next grant attaches (%s)", wait25, disp_status_name(st));
+    disp_free(d);
+
+    /* DF-26 */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg19);
+    st = disp_step(d, 0, false);
+    int lfd26 = disp_lease_fd(d);
+    pthread_mutex_lock(&G.mu); snprintf(G.detach_reply, sizeof(G.detach_reply), "(stream)"); pthread_mutex_unlock(&G.mu);
+    double t26 = mono_ms();
+    disp_free(d);
+    double took26 = mono_ms() - t26;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", lfd26);
+    target[0] = 0;
+    tl = readlink(link, target, sizeof(target) - 1);
+    if (tl > 0) target[tl] = 0;
+    CHECK(st == DISP_ATTACHED && G.detaches >= 1 && took26 <= 600 && !strstr(target, "stand-in-lessee"),
+          "DF-26 disp_free with an endless, always readable detach reply: %.0f ms (budget 300), %d request(s), the lease "
+          "closed (fd %d now '%s')", took26, G.detaches, lfd26, target);
+    usleep(2100 * 1000);                           /* the stand-in's stream thread ends */
     reset_gpu();
 
     G.stop = true;
