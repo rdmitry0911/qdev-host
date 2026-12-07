@@ -21,6 +21,10 @@ struct disp {
     disp_status_t status;
     int lfd;                          /* the lessee's DRM fd (-1 none) */
     bool attached;                    /* "display <k> attach" acknowledged */
+    bool detach_owed;                 /* U4 R2: a "display <k> detach" not yet acknowledged (a refused or unanswered
+                                       * detach, an unanswered attach, an attach of a lost lease): nothing new is
+                                       * attached before it is */
+    bool detach_said;                 /* log latch: one line per owed streak */
     bool have_view, was_active, was_connected;
     double next_lease;                /* no lease request before this time */
     double first_fail;                /* the first refusal of this attempt (-1 none) */
@@ -45,16 +49,29 @@ disp_t *disp_new(const disp_cfg_t *cfg)
     return d;
 }
 
-/* "display <k> detach" if attached, then the lease closed (U4 lights nothing on the leased CRTC: no CRTC to put off) */
+/* U4 R2 (QMAC 20261207T163236Z finding 2): "display <k> detach"; true once acknowledged: "ok ..." or "err not-attached"
+ * (the slot holds nothing: the outcome a detach wants).  Any other reply, or none, leaves it owed. */
+static bool send_detach(disp_t *d, const char *why)
+{
+    char line[64], reply[PANEL_REPLY_MAX] = "";
+    snprintf(line, sizeof(line), "display %u detach", d->slot);
+    int r = panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS);
+    bool acked = r == 0 && (!strncmp(reply, "ok", 2) || !strcmp(reply, "err not-attached"));
+    if (acked || !d->detach_said)
+        DLOG(d, "%s: %s: %s%s", why, line, r ? strerror(-r) : reply, acked ? "" : " (owed: retried at every pass)");
+    d->detach_said = !acked;
+    return acked;
+}
+
+/* "display <k> detach" if attached or owed (an unacknowledged one stays owed), then the lease closed at once (U4 lights
+ * nothing on the leased CRTC: no CRTC to put off) */
 static void go_idle(disp_t *d, const char *why)
 {
     if (d->attached) {
-        char line[64], reply[PANEL_REPLY_MAX];
-        snprintf(line, sizeof(line), "display %u detach", d->slot);
-        int r = panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS);
-        DLOG(d, "%s: display %u detach: %s", why, d->slot, r ? strerror(-r) : reply);
         d->attached = false;
+        d->detach_owed = true;
     }
+    if (d->detach_owed && send_detach(d, why)) d->detach_owed = false;
     if (d->lfd >= 0) {
         close(d->lfd);
         d->lfd = -1;
@@ -71,7 +88,26 @@ void disp_free(disp_t *d)
 {
     if (!d) return;
     go_idle(d, "exit");
+    /* an owed detach is retried at exit for the v-aux fast window (20 ms for 3 s), then left logged */
+    for (int i = 0; d->detach_owed && i < DISP_RETRY_FAST_FOR_MS / DISP_RETRY_FAST_MS; i++) {
+        usleep(DISP_RETRY_FAST_MS * 1000);
+        if (send_detach(d, "exit")) d->detach_owed = false;
+    }
+    if (d->detach_owed) DLOG(d, "exit: display %u detach still unacknowledged", d->slot);
     free(d);
+}
+
+/* U4 R2 (QMAC 20261207T163236Z finding 1): the lease still holds its objects.  GET_LEASE on the lessee's fd lists them
+ * (drm_lease.c drm_mode_get_lease_ioctl); a revoked lease lists none (_drm_lease_revoke), and so do the lessees of a
+ * released master (drm_auth.c drm_master_release: a gpu0r that gave the panel up, exited or was replaced); GET_LEASE is
+ * DRM_MASTER (drm_ioctl.c), so a lessee whose lease owner is no longer the device's master is refused.  Lost either way. */
+static bool lease_held(const disp_t *d)
+{
+    drmModeObjectListPtr l = drmModeGetLease(d->lfd);
+    if (!l) return false;
+    bool held = l->count > 0;
+    drmFree(l);
+    return held;
 }
 
 static bool read_connected(const disp_t *d)
@@ -214,6 +250,29 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
         go_idle(d, active ? "disconnected" : "the panel is not with this VM");
         return d->status;
     }
+    /* U4 R2 finding 1: a lease revoked under an unchanged owner (the gpu0r gave the panel up and took it again between
+     * passes, or was replaced) is closed and acquired again; an attach made under it is detached first */
+    if (d->lfd >= 0 && !lease_held(d)) {
+        DLOG(d, "lease lost (revoked: the gpu0r released the panel or was replaced): closed, acquired again%s",
+             d->attached ? " after its attach is detached" : "");
+        if (d->attached) {
+            d->attached = false;
+            d->detach_owed = true;
+        }
+        close(d->lfd);
+        d->lfd = -1;
+        d->status = DISP_IDLE;
+        d->first_fail = -1;
+        d->next_lease = 0;
+        d->probe_due = false;
+        d->empty_said = false;
+    }
+    /* U4 R2 finding 2: nothing is attached before an owed detach is acknowledged (the old attach never outlives a new
+     * one) */
+    if (d->detach_owed) {
+        if (!send_detach(d, "owed")) return d->status;
+        d->detach_owed = false;
+    }
     if (d->status == DISP_NO_SLOT) return d->status;              /* until the owner or the connection changes */
     if (d->status == DISP_ATTACH_REFUSED) {
         if (!hotplug) return d->status;                           /* retried on the next hotplug event */
@@ -265,6 +324,14 @@ disp_status_t disp_step(disp_t *d, double now_ms, bool hotplug)
     if (r == 0 && !strncmp(reply, "ok", 2)) {
         d->attached = true;
         d->status = DISP_ATTACHED;
+    } else if (r != 0) {
+        /* U4 R2 finding 2: unanswered: the gpu0r may have applied it.  A detach is owed (at the next pass while active,
+         * at once on deactivation); the lease stays, and after the detach's acknowledgement the probe and the attach
+         * run again */
+        DLOG(d, "attach unanswered: reconciled by a detach before anything else");
+        d->detach_owed = true;
+        d->probe_due = true;
+        d->status = DISP_IDLE;
     } else {
         close(d->lfd);
         d->lfd = -1;

@@ -16,12 +16,22 @@
  *     refusal: status attach-refused, the lease closed, retried at the next change or hotplug event;
  *   - inactive or disconnected: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is
  *     closed (status idle).  U4 lights nothing on the leased CRTC (the frames are U6), so there is no CRTC to put off.
+ *   U4 R2 (QMAC 20261207T163236Z):
+ *   - a held lease is checked at every active pass (GET_LEASE lists its objects; a revoked lease, or one whose owner is
+ *     no longer the device's master, does not): a lost lease is closed and acquired again, probed and attached again,
+ *     even though display-owner still names this VM (the gpu0r gave the panel up and took it again between passes,
+ *     restarted, or was replaced);
+ *   - a detach is owed until it is acknowledged ("ok ..." or "err not-attached"): a refused or unanswered one is retried
+ *     at every pass (the lease is closed at once all the same), and nothing is attached before it is acknowledged; an
+ *     attach that got no answer (the gpu0r may have applied it) and the attach of a lost lease owe one too.  At exit an
+ *     owed detach is retried for the fast window (20 ms for 3 s), then logged.
  *
  * The gpu0r side of "display <k> attach|detach" is U6; this file fixes the client's lines:
  *   display <k> attach <W>x<H>@<Hz>[,<W>x<H>@<Hz>...] [mm=<W>x<H>] [serial=<n>] [name=<percent-encoded>]
  *     the guest modes (refresh in Hz, "%.6f"), preferred first; mm from the connector; serial and name from the EDID
  *     (bytes 12..15 little-endian; the product name descriptor 0xFC); answered "ok ..." or "err <reason>"
- *   display <k> detach      answered "ok ..." or "err <reason>"
+ *   display <k> detach      answered "ok ..." or "err <reason>"; "err not-attached" (the slot holds no attach) counts
+ *     as acknowledged
  * The guest mode list: the connector's modes without interlace or doublescan, the preferred one first, entries equal
  * at the page's precision (w, h, floor(Hz * 65536 + 0.5)) dropped (transferred from the UD2-W7H kms-bind provider,
  * qdev-host 61b532e).
