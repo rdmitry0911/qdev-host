@@ -1010,8 +1010,9 @@ int main(int argc, char **argv)
             CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot operations");
 
             /* L118 U6b-1 DISP-SLOT-EXPORT-01: each slot's frames, exported per port (qdp v5 get_scanout_port /
-             * frame_ready_port) through QMetal's per-port display callbacks and owned frames (DISP-PORT-FRAMES-01
-             * U3/U3b, this libmlapi).  No guest presents here: the slot's display events are delivered through the
+             * frame_ready_port) through QMetal's per-port display callback record (qmu_display_port_callbacks given
+             * to qmu_create_extended_display_ports), per-port mode targets and owned frames (DISP-PORT-FRAMES-01 R2,
+             * U3 R2/U3b R2, this libmlapi).  No guest presents here: the slot's display events are delivered through the
              * plugin's test entry (uniq_vgpu_test_slot_event) the way QMetal delivers them, on the real Session; the
              * per-port routing with a guest's frames is covered by pvg_slot_export_test (QMetal doubles). */
             qdp_scanout so, s1o;
@@ -1037,7 +1038,8 @@ int main(int argc, char **argv)
                       "%ux%u stride %u fd %d, frame_ready_port(1) %d -> %d", e1, s1o.width, s1o.height, s1o.stride,
                       s1o.fd, fp1, get_int(&port_frames[1]));
                 CHECK(wait_slot_line("slot 1 mode 1280x720: its own target (status 0)", 2000),
-                      "slot 1 got its own QMetal mode target at 1280x720 (qmu_display_publish_mode_target, status 0)");
+                      "slot 1 got its own QMetal mode target at 1280x720 (qmu_display_publish_mode_target_port, "
+                      "status 0)");
                 ops->get_scanout(priv, &p0b);
                 CHECK(get_int(&frame_calls) == fr0 && p0b.fd == p0a.fd && p0b.width == p0a.width &&
                       p0b.offset == p0a.offset && s1o.fd != p0a.fd, "port 0 untouched by slot 1's mode (frame_ready "

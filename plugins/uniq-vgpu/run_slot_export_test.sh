@@ -2,7 +2,8 @@
 # L118 U6b-1 DISP-SLOT-EXPORT-01: the production uniq-vgpu.c as the per-port display client of QMetal (DISP-PORT-FRAMES-01
 # U3/U3b) and the producer of each slot's scanout (qdp v5 get_scanout_port / frame_ready_port).  QMetal's display calls
 # and the host's services are boundary doubles.  QMETAL_SOURCE is a QMetal tree whose include/ has the per-port
-# callbacks (QMU_EXTENDED_CALLBACKS_HAS_DISPLAY_PORT_CALLBACKS), e.g. origin/lane/l124-u3b-disp-port-current-20261207.
+# callback record (qmu_display_port_callbacks, QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC: L124 U3 R2), e.g.
+# origin/lane/l124-u3c-disp-port-wake-20261207.
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 qmetal_src=${QMETAL_SOURCE:?QMETAL_SOURCE=<QMetal tree with the DISP-PORT-FRAMES-01 header>}
