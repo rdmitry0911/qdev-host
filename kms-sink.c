@@ -71,6 +71,10 @@ struct kms {
     guint zc_park;                                 /* KMS-ZC-SCALE: both display exits refused, retried (zc_scaled_exit) */
     bool resume_copy;                              /* the CRTC was turned off by zc_scaled_exit: kms_update sets it again */
     unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
+    /* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a) (kms-sink.h kms_set_escalate): the mode set a refused flip escalates to
+     * (ZC_ESC_*), owed to the owner's thread; 0 none.  While owed the fetch gate stays shut (zc_fetch_blocked) */
+    int esc_step, esc_err; const char *esc_why;
+    void (*esc_ask)(void *); void *esc_ctx;
     void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
@@ -366,7 +370,7 @@ static bool zc_modeset(kms_t *k, int i, const drmModeModeInfo *mode, const fit_t
 
 static bool zc_fetch_blocked(const kms_t *k)
 {
-    return k->zc_pend || k->zc_want || k->zc_park;
+    return k->zc_pend || k->zc_want || k->zc_park || k->esc_step;
 }
 
 static gboolean zc_ready_cb(gpointer data)
@@ -440,14 +444,42 @@ static void zc_scaled_exit(kms_t *k, const char *why, int err)
     scanout_set(k, k->spix, k->sw, k->sh, k->sstride, true, -1, 0);         /* exit 1 */
     if (k->zero_copy) zc_off_or_park(k, why != NULL);                      /* exit 2 */
 }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode sets a refused flip escalates to - the SETCRTC (or scaled commit)
+ * after 3 refusals, the scaled exits (copied SETCRTC, CRTC off), their park retry - may wait in the kernel.  Reached on
+ * the owner's main loop (the retry timers, a flip event, the host's flip), the step is owed instead: no retry timer, the
+ * wanted slot latched (the fetch gate shut, zc_fetch_blocked), and the owner asked once to run it on its own thread
+ * (kms_escalate_snapshot, the sink held).  Held (already that thread) or with no owner hook: here, as before. */
+enum { ZC_ESC_FLIP = 1, ZC_ESC_EXIT, ZC_ESC_PARK };
+static bool zc_defer(kms_t *k, int step, const char *why, int err)
+{
+    if (k->held || !k->esc_ask) return false;
+    src_drop(&k->zc_retry);
+    zc_unpark(k);
+    if (!k->esc_step) {
+        k->esc_step = step; k->esc_why = why; k->esc_err = err;
+        k->esc_ask(k->esc_ctx);
+    }
+    return true;
+}
 static gboolean zc_park_cb(gpointer data)
 {
     kms_t *k = data;
     SLOW_NOTE(k, "zero-copy park retry");
     k->zc_park = 0;
-    if (k->zero_copy && !k->zc_pend) zc_scaled_exit(k, NULL, 0);
+    if (k->zero_copy && !k->zc_pend && !zc_defer(k, ZC_ESC_PARK, NULL, 0)) zc_scaled_exit(k, NULL, 0);
     zc_ready(k, true);
     return G_SOURCE_REMOVE;
+}
+
+/* after 3 refused flips (not EBUSY) of zc_want: the acknowledged placement; a scaled scanout is re-committed scaled
+ * (SETCRTC cannot scan a smaller fb), refused: the scaled exits; an unscaled one refused: the flip retried */
+static void zc_flip_escalate(kms_t *k, int e)
+{
+    fit_t f = { k->geo.dx, k->geo.dy, k->geo.dw, k->geo.dh };
+    const char *why = "page flip"; int err = e;
+    if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
+    if (k->geo.scaled) { zc_scaled_exit(k, why, err); return; }
+    if (!k->zc_retry) k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
 }
 
 /* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
@@ -466,13 +498,11 @@ static void zc_try_flip(kms_t *k)
     if (!k->flip_failed) LOG("zero-copy page flip: %s (the old frame stays; retried)", strerror(e));
     k->flip_failed = true;
     if (++k->zc_refusals >= 3 && e != EBUSY) {
-        /* the acknowledged placement: a scaled scanout is re-committed scaled (SETCRTC cannot scan a smaller fb) */
-        fit_t f = { k->geo.dx, k->geo.dy, k->geo.dw, k->geo.dh };
-        const char *why = "page flip"; int err = e;
-        if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
-        if (k->geo.scaled) { zc_scaled_exit(k, why, err); return; }
+        if (!zc_defer(k, ZC_ESC_FLIP, "page flip", e)) zc_flip_escalate(k, e);
+        return;
     } else if (k->geo.scaled && k->zc_refusals >= ZC_SCALED_RETRIES) {
-        zc_scaled_exit(k, "page flip", e);       /* a transient refusal is retried, but not without end */
+        /* a transient refusal is retried, but not without end */
+        if (!zc_defer(k, ZC_ESC_EXIT, "page flip", e)) zc_scaled_exit(k, "page flip", e);
         return;
     }
     if (!k->zc_retry) k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
@@ -1123,6 +1153,7 @@ int kms_release(kms_t *k)
         return -e;
     }
     k->resume_copy = false;
+    k->esc_step = 0;                               /* residual (a): nothing of ours left to escalate */
     zc_release(k);
     flip_abandon(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
@@ -1653,6 +1684,41 @@ void kms_update_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
     k->spix_in = pix;
     kms_update(k, g_bytes_get_data(pix, NULL), stride, 0, 0, (int)k->sw, (int)k->sh);
     k->spix_in = NULL;
+}
+
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a) (kms-sink.h) */
+void kms_set_escalate(kms_t *k, void (*ask)(void *), void *ctx) { if (k) { k->esc_ask = ask; k->esc_ctx = ctx; } }
+bool kms_escalation_owed(const kms_t *k) { return k && k->esc_step; }
+void kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
+{
+    if (!k || !k->esc_step) return;
+    const int step = k->esc_step, err = k->esc_err;
+    const char *why = k->esc_why;
+    k->esc_step = 0;
+    if (!k->standby && k->zero_copy) {
+        /* the scaled exits copy the wanted frame (spix): here the snapshot of it, never the plugin's mapping (R2) */
+        if (pix && k->sw && k->sh && g_bytes_get_size(pix) >= (size_t)(k->sh - 1) * stride + (size_t)k->sw * 4) {
+            k->spix_in = pix;
+            spix_assign(k, g_bytes_get_data(pix, NULL));
+            k->sstride = stride;
+        } else {
+            LOG("zero-copy: the refused flip's mode set: no snapshot of the %ux%u scanout: a copied exit shows black",
+                k->sw, k->sh);
+            spix_assign(k, NULL);
+        }
+        switch (step) {
+        case ZC_ESC_FLIP:                          /* zc_try_flip's escalation, its state checked again */
+            if (k->zc_want && !k->zc_pend) {
+                if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; }
+                else zc_flip_escalate(k, err);
+            }
+            break;
+        case ZC_ESC_EXIT: if (k->zc_want && !k->zc_pend) zc_scaled_exit(k, why, err); break;
+        case ZC_ESC_PARK: if (!k->zc_pend) zc_scaled_exit(k, NULL, 0); break;
+        }
+        k->spix_in = NULL;
+    }
+    zc_ready(k, false);                            /* held: queued for kms_unhold, on the owner's loop */
 }
 
 void kms_stats(kms_t *k, FILE *out, bool reset)
