@@ -74,7 +74,10 @@ static kms_t *kms;
  * owner record, the take's present (kms_scanout / kms_blank), the replies.
  * L118 D-KMS-OWNER-FRAME-IOCTLS (stand, SMOKE-22 runs B/C 2026-12-08: the guest's wake mode set held this loop 0.48 s
  * twice, its scanout off 0.16 s): the guest's scanout change (mode, on, off: disp_notify_scanout) is a transition too,
- * KX_SCANOUT - the owner's kms_scanout on that thread, of a snapshot of the scanout (kx.sc, kx.pix).  While it runs no
+ * KX_SCANOUT - the owner's kms_scanout on that thread, of the scanout (kx.sc) and (R2, audit HOLD 20261208T065545Z) a
+ * copy of its pixels made on this loop (kx.snap: qdp.h has the plugin's pixels read on the host main loop only; the sink
+ * holds the copy while it reads it, kx_done points it back at disp.pix); a thread that cannot be made is made again by
+ * a timer (kx_retry), the KX_SCANOUT staying begun - never its mode set on this loop.  While it runs no
  * frame is fetched (disp_fetch_shut: the copy path reads disp.pix there, zero-copy scans disp.cur's slot), so a newer
  * guest scanout waits in the plugin and the batched frame_ready() calls (newest seq, union of the damage); kx_done
  * fetches it - a newer mode is the next KX_SCANOUT.  A panel take, release or lease meanwhile waits for it (kx.waiters,
@@ -92,8 +95,15 @@ static struct {
     bool scanout_owed, cursor_owed;
     bool mode_owed;                /* of the owed scanout: a guest scanout change (not only a flip or damage) */
     int r;                         /* kms_take / kms_release result, or kms_lease's fd or -errno; KX_SCANOUT: kms_scanout's */
-    qdp_scanout sc;                /* KX_SCANOUT: the scanout presented, and its pixels (copy path) */
-    const uint8_t *pix;
+    qdp_scanout sc;                /* KX_SCANOUT: the scanout presented */
+    /* R2 (audit HOLD 20261208T065545Z finding 1): KX_SCANOUT's pixels, a snapshot of disp.pix made on this loop
+     * (qdp.h: the plugin's pixels are read on the host main loop); the thread hands it to the sink, which keeps its own
+     * reference while it reads it (kms_scanout_snapshot); kx_done drops this one */
+    GBytes *snap;
+    /* R2 finding 2: no thread could be made for a KX_SCANOUT: it stays begun (held, no fetch, panel requests wait) and
+     * the thread is made again by a timer, KX_RETRY_MS doubling up to KX_RETRY_MAX_MS; nothing of it runs on this loop */
+    guint retry_src;
+    unsigned retry_ms, retries;
     GPtrArray *waiters;            /* ctl_t whose panel transition waits for a KX_SCANOUT (their line kept queued) */
     char lease_name[64];
     kms_lease_info_t li;
@@ -795,7 +805,7 @@ static void kms_sink_scanout(sink_t *s)
     if (kx.held) { kx.mode_owed = true; kms_sink_present(s); return; }
     /* (a hand-back in flight holds no sink: on this loop, as before) */
     if (kms_is_owner(kms) && kx.kind == KX_NONE && kx_begin(KX_SCANOUT, NULL)) return;
-    kms_sink_present(s);       /* standby: recorded only; no thread (logged by kx_begin): on this loop, as before */
+    kms_sink_present(s);       /* standby: recorded only (no ioctl); a hand-back in flight: on this loop, as before */
 }
 static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
@@ -840,6 +850,7 @@ static void host_exit(int status)
         pthread_join(kx.thread, NULL);
         kx.threaded = false;
     }
+    if (kx.retry_src) { g_source_remove(kx.retry_src); kx.retry_src = 0; }   /* R2: a KX_SCANOUT still without a thread */
     if (kx.held) { kms_unhold(kms); kx.held = false; }
     kx.kind = KX_NONE;
     print_stats(false);    /* L93: irqs / irqs dropped of this instance reach the journal at every orderly exit */
@@ -1296,8 +1307,9 @@ static void *kx_thread(void *data)
         LOG("kms: the panel back to %s (%s): panel take: %s", kx.prev, kx.prev_sock, hr ? strerror(-hr) : rep);
         break;
     }
-    case KX_SCANOUT:
-        kx.r = kms_scanout(kms, kx.pix, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd, kx.sc.offset);
+    case KX_SCANOUT:               /* R2: the snapshot, never the plugin's mapping */
+        kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
+                                    kx.sc.offset);
         break;
     case KX_NONE: break;
     }
@@ -1305,14 +1317,44 @@ static void *kx_thread(void *data)
     g_idle_add_full(G_PRIORITY_DEFAULT, kx_done, NULL, NULL);   /* the main loop's part: kx_done */
     return NULL;
 }
+/* R2 finding 2: a KX_SCANOUT whose thread could not be made: made again, backing off; the last scanout fetched is still
+ * the current one (no fetch while it waits), so the newest is what the thread presents */
+#define KX_RETRY_MS 50
+#define KX_RETRY_MAX_MS 1000
+static gboolean kx_retry(gpointer data)
+{
+    (void)data;
+    kx.retry_src = 0;
+    kx.retries++;
+    int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
+    kx.threaded = e == 0;
+    if (kx.threaded) {
+        LOG("kms: panel %s: thread started (retry %u)", kx_name(kx.kind), kx.retries);
+        return G_SOURCE_REMOVE;
+    }
+    kx.retry_ms = MIN(kx.retry_ms * 2, KX_RETRY_MAX_MS);
+    if (kx.retries <= 3 || (kx.retry_ms == KX_RETRY_MAX_MS && kx.retries % 60 == 0))   /* then once a minute */
+        LOG("kms: panel %s: cannot start thread (%s, retry %u): again in %u ms", kx_name(kx.kind), strerror(e),
+            kx.retries, kx.retry_ms);
+    kx.retry_src = g_timeout_add(kx.retry_ms, kx_retry, NULL);
+    return G_SOURCE_REMOVE;
+}
 /* on the main loop: hold the sink (but for the hand-back), defer the client's later lines, start the thread; false:
- * no thread (logged, the client answered), nothing started */
+ * no thread (logged, the client answered), nothing started.  R2: a KX_SCANOUT without a thread is not refused: it
+ * waits for kx_retry (true) */
 static bool kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
     kx.t_thread = 0;
     kx.scanout_owed = kx.cursor_owed = kx.mode_owed = false;
-    if (kind == KX_SCANOUT) { kx.sc = disp.cur; kx.pix = disp.pix; }   /* kept while it runs: no fetch (disp_fetch_shut) */
+    if (kind == KX_SCANOUT) {      /* kept while it runs: no fetch (disp_fetch_shut) */
+        kx.sc = disp.cur;
+        g_clear_pointer(&kx.snap, g_bytes_unref);
+        /* R2 finding 1: the pixels copied here, on this loop; zero-copy reads none, but a refused zero-copy falls back
+         * to copying them inside the very call */
+        if (disp.cur.enabled && disp.pix && disp.cur.width && disp.cur.height)
+            kx.snap = g_bytes_new(disp.pix, (size_t)(disp.cur.height - 1) * disp.cur.stride + (size_t)disp.cur.width * 4);
+    }
     kx.held = kind != KX_HANDBACK;
     if (kx.held) {
         kx.zc = kms_zero_copy(kms);
@@ -1324,6 +1366,17 @@ static bool kx_begin(kx_kind_t kind, void *client)
     if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
     kx.threaded = e == 0;
+    if (!kx.threaded && kind == KX_SCANOUT) {
+        /* R2 (audit HOLD 20261208T065545Z finding 2): never the guest's mode set on this loop.  The KX_SCANOUT stays
+         * begun - the sink held, no frame fetched (its snapshot and the plugin's buffers kept), a newer scanout owed,
+         * panel requests queued - and its thread is made again by a timer (kx_retry) */
+        kx.retries = 0;
+        kx.retry_ms = KX_RETRY_MS;
+        LOG("kms: panel %s: cannot start thread (%s): retried in %u ms (the guest's scanout change waits, nothing of "
+            "it on the main loop)", kx_name(kind), strerror(e), kx.retry_ms);
+        kx.retry_src = g_timeout_add(kx.retry_ms, kx_retry, NULL);
+        return true;
+    }
     if (!kx.threaded) {
         /* No callback can run on this loop between the hold and this failed create, so no sink work is owed yet.
          * Undo the hold and fail in place: the caller's control loop continues with any queued commands. */
@@ -1331,8 +1384,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
         kx.kind = KX_NONE; kx.client = NULL;
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
-            kind == KX_HANDBACK ? ": the panel not asked back to " :
-            kind == KX_SCANOUT ? ": the guest's scanout presented on the main loop" : "",
+            kind == KX_HANDBACK ? ": the panel not asked back to " : "",
             kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
         if (client) {
             ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
@@ -1405,6 +1457,13 @@ static gboolean kx_done(gpointer data)
         /* as kms_sink_present: a zero-copy slot not yet on screen keeps the host from fetching (KMS-ZC-FLIP-01) */
         if (kms_zero_copy(kms)) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
         if (kx.r) disp.zc_wait = true;
+        /* R2 finding 1: the sink is this loop's again: it reads the same scanout's pixels from the plugin's mapping
+         * here, on the main loop (nothing was fetched meanwhile: disp.cur is still kx.sc); its snapshot goes */
+        if (kx.sc.enabled && disp.cur.enabled && disp.pix && disp.cur.fd == kx.sc.fd &&
+            disp.cur.offset == kx.sc.offset && disp.cur.width == kx.sc.width && disp.cur.height == kx.sc.height &&
+            disp.cur.stride == kx.sc.stride)
+            kms_set_source(kms, disp.pix, disp.cur.stride);
+        g_clear_pointer(&kx.snap, g_bytes_unref);
         break;
     case KX_HANDBACK: case KX_NONE: break;
     }
