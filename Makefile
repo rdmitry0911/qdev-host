@@ -264,14 +264,31 @@ plugins/%.so: plugins/%.c qdp.h $(VFU_DEP)
 plugins/test-v2/test-v2-reload.so: plugins/test-v2/test-v2.c qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -fPIC -shared -I. $(VFU_CFLAGS) -DTEST_V2_RELOAD -o $@ $< $(VFU_LIBS) -lpthread
 
-plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
+# $(1): extra compiler flags (the test-only variant's -DUNIQ_VGPU_TEST_HOOKS)
+define uniq_vgpu_link
 	@test -n "$(QMETAL_INCLUDE)" -a -n "$(QMETAL_LIBDIR)" || \
 	    { echo "uniq-vgpu needs QMETAL_INCLUDE and QMETAL_LIBDIR" >&2; exit 1; }
-	$(CC) $(CFLAGS) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
+	$(CC) $(CFLAGS) $(1) -fPIC -shared -pthread -fvisibility=hidden -I. -Iplugins/uniq-vgpu \
 	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -o $@ $(UNIQ_VGPU_SRC) \
 	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
 	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) \
 	    $(GLIB_ONLY_LIBS) -ldl -lm
+endef
+plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
+	$(call uniq_vgpu_link,)
+
+# L124 D-UV-TEST-HOOKS-IN-PROD: the test-only plugin - the same sources with the selftest's hooks (uniq_vgpu_test_*,
+# -DUNIQ_VGPU_TEST_HOOKS).  Never in PLUGINS or a package: run selftest --display-ports against it.
+plugins/uniq-vgpu/uniq-vgpu-test.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
+	$(call uniq_vgpu_link,-DUNIQ_VGPU_TEST_HOOKS)
+
+# Native check of both plugins' ELF dynamic exports (pvg_export_test.c EXP-01..05): the production .so exports only
+# qdp_plugin_v1 (qdp.h QDP_PLUGIN_SYMBOL), the test .so only adds the hooks.  No dlopen: no libmlapi, Vulkan or GPU.
+plugins/uniq-vgpu/pvg_export_test: plugins/uniq-vgpu/pvg_export_test.c
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: uniq-vgpu-export-test
+uniq-vgpu-export-test: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-test.so plugins/uniq-vgpu/pvg_export_test
+	plugins/uniq-vgpu/pvg_export_test plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/uniq-vgpu-test.so
 
 # Warm-swap VARIABLE backings (increment 2): tiny backend-identity .so's the
 # plugin dlopen-swaps under a live guest (quiesce -> swap -> resume). The frozen

@@ -4,6 +4,7 @@ plugins/*/*.so
 plugins/uniq-vgpu/selftest
 plugins/uniq-vgpu/pvg_process_vm_test
 plugins/uniq-vgpu/pvg_display_size_test
+plugins/uniq-vgpu/pvg_export_test
 dbus/dbus-display1.c
 dbus/dbus-display1.h
 results/
