@@ -126,6 +126,7 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (vo
 /* L124 D-U6B-ORPHAN-TERMINAL: qdev-host.c's grant record and orphan terminal link these; never leased here */
 bool kms_lease_recorded(const kms_t *k, uint32_t lessee) { (void)k; (void)lessee; return false; }
 int kms_lease_held(kms_t *k, uint32_t lessee) { (void)k; (void)lessee; return 0; }
+void kms_lease_reconcile(kms_t *k) { (void)k; }   /* R4: the orphan terminal's owed off (never owed here) */
 bool kms_blank(kms_t *k) { (void)k; return false; }
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
 const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }

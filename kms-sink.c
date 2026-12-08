@@ -1288,6 +1288,7 @@ out:
     return r;
 }
 int kms_leases(const kms_t *k) { return k->nlease; }
+void kms_lease_reconcile(kms_t *k) { if (k && !k->standby && !k->lessee) lease_reconcile(k); }
 /* L124 D-U6B-ORPHAN-TERMINAL (kms-sink.h kms_lease_held, kms_lease_recorded) */
 bool kms_lease_recorded(const kms_t *k, uint32_t lessee)
 {
