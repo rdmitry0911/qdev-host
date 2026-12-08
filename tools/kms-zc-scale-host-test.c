@@ -693,6 +693,117 @@ static void sh_poll_fallback_sentinel(void)
     p_poll_retain2 = false;
     fixture_finish();
 }
+/* L118 R4 SH-17 (audit HOLD 20261208T114832Z): a polled RETAIN2 producer (no plugin damage) scanned zero-copy, its
+ * shadow stale.  The guest changes its scanout (a KX_SCANOUT): the zero-copy replacement and the copied mode set are
+ * refused, the CRTC off is acknowledged - dark, the copied mode owed to the next update (resume_copy).  The next poll of
+ * the unchanged all-white source is R3's forced full-frame refresh, so an update: that copied mode set's SETCRTC is
+ * latched in the kernel double.  The poll must return at once (the main loop that serves BAR0 and the control socket
+ * goes on), and once the latch opens the white frame is on the copied screen.  On RED a guard thread opens the latch
+ * after 1.5 s, so the poll's duration is measured, not hung. */
+static void sh_poll_resume_latched(void)
+{
+    p_poll_retain2 = true;
+    fixture_init();
+    kzs_fire_idle();
+    bool zc0 = kms_zero_copy(kms) && on_screen() == 0;
+    disp_tick(NULL);                               /* zero-copy, nobody else: the shadow goes stale */
+    bool stale = disp.shadow_stale;
+    kzs_refuse(EINVAL, EINVAL, EINVAL, 0);         /* zero-copy and copied mode sets refused; the CRTC off not */
+    p_width = 48;
+    p_no_pump = true;
+    produce_poll(0xffffffffu);                     /* the guest's scanout change, all white: a KX_SCANOUT */
+    p_no_pump = false;
+    bool kx_began = kx.kind == KX_SCANOUT;
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    const int scr_dark = on_screen();
+    bool dark = kx.kind == KX_NONE && !kms_zero_copy(kms) && scr_dark == -1 && disp.cur.width == 48;
+    kzs_refuse(0, 0, 0, 0);
+    kzs_latch_op("setcrtc");
+    __atomic_store_n(&guard_stop, 0, __ATOMIC_SEQ_CST);
+    pthread_t guard;
+    pthread_create(&guard, NULL, latch_guard, NULL);
+    double t0 = now_s();
+    disp_tick(NULL);                               /* the unchanged white source: R3's forced refresh */
+    double took_ms = (now_s() - t0) * 1e3;
+    const double lim = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < lim) usleep(1000);
+    bool entered = kzs_latch_entered();
+    bool off_loop = kx.kind == KX_SCANOUT;
+    check(zc0 && stale && kx_began && dark && entered && took_ms <= 250 && off_loop,
+          "SH-17 zero-copy (%d), a stale shadow (%d); the scanout change (KX_SCANOUT %d) refused to dark (%d, screen %d); "
+          "the next poll's copied mode set latched (entered %d): the poll returned in %.0f ms (bound 250), the mode set "
+          "on a transition's thread (%d)", zc0, stale, kx_began, dark, scr_dark, entered, took_ms, off_loop);
+    kzs_latch_open();
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    __atomic_store_n(&guard_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(guard, NULL);
+    disp_tick(NULL);
+    scanout_settle();
+    kzs_events();
+    uint32_t actual = on_screen() == -2 ? kzs_front_pixel(48, 32) : 0;
+    check(kx.kind == KX_NONE && on_screen() == -2 && actual == 0xffffffffu && write_violations == 0,
+          "SH-17 once the latch opened: the copied mode set (screen %d), the white frame on it (pixel %08x), %d write "
+          "violations", on_screen(), actual, write_violations);
+    p_poll_retain2 = false;
+    fixture_finish();
+}
+/* SH-17b: the same dark state; the owed copied mode set refused again: it stays owed (dark, nothing fetched beyond the
+ * current frame), it is not retried by every poll of an unchanged source, and the producer's next write sets it (the
+ * whole new frame on the copied screen).  The refusal/retry outcome of kms_update's resume, now off the loop. */
+static void sh_poll_resume_refused(void)
+{
+    p_poll_retain2 = true;
+    fixture_init();
+    kzs_fire_idle();
+    disp_tick(NULL);
+    kzs_refuse(EINVAL, EINVAL, EINVAL, 0);
+    p_width = 48;
+    produce_poll(0xffffffffu);
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    bool dark = kx.kind == KX_NONE && !kms_zero_copy(kms) && on_screen() == -1;
+    disp_tick(NULL);                               /* the forced refresh: the copied mode set, refused again */
+    int set1 = kx.kind == KX_SCANOUT;              /* begun on a transition's thread */
+    for (int i = 0; i < 4 && kx.kind != KX_NONE; i++) { kx_pump(2.0); g_main_context_iteration(NULL, FALSE); }
+    bool still_dark = kx.kind == KX_NONE && on_screen() == -1;
+    int set2 = 0;
+    for (int i = 0; i < 3; i++) { disp_tick(NULL); if (kx.kind != KX_NONE) { set2++; kx_pump(2.0); } }
+    bool no_kx = kx.kind == KX_NONE;           /* the unchanged source: no retry per poll */
+    kzs_refuse(0, 0, 0, 0);
+    produce_poll(0x55667788u);                     /* the producer's next write: the update sets the mode */
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    disp_tick(NULL);
+    scanout_settle();
+    kzs_events();
+    uint32_t actual = on_screen() == -2 ? kzs_front_pixel(48, 32) : 0;
+    check(dark && set1 >= 1 && still_dark && no_kx && set2 == 0 && kx.kind == KX_NONE && on_screen() == -2 &&
+          actual == 0x55667788u && write_violations == 0,
+          "SH-17b dark (%d); the owed copied mode set refused again (on a transition %d, still dark %d); unchanged polls "
+          "retry nothing (%d, %d transitions); the next write sets it (screen %d, pixel %08x), %d write violations", dark,
+          set1, still_dark, no_kx, set2, on_screen(), actual, write_violations);
+    p_poll_retain2 = false;
+    fixture_finish();
+}
 static void sh_off_latched(bool fail_create)
 {
     const char *id = fail_create ? "SH-14b" : "SH-14";
@@ -761,6 +872,8 @@ int main(void)
     sh_poll_snapshot_change(0xeeeeeeeeu, "SH-15");
     sh_poll_snapshot_change(0xffffffffu, "SH-15 white");
     sh_poll_fallback_sentinel();                   /* R3 */
+    sh_poll_resume_latched();                      /* R4 */
+    sh_poll_resume_refused();
     sh_off_latched(false);                         /* R2 */
     sh_off_latched(true);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
