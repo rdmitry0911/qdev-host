@@ -119,6 +119,11 @@ const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
  * the cases observe its outcome as before */
 void kms_hold(kms_t *k) { (void)k; }
 void kms_unhold(kms_t *k) { (void)k; }
+/* L124 D-KMS-OPEN-BEFORE-VFU: qdev-host.c's KX_PROBE (kx_thread) and its failed-probe degrade (panel_probe_finish) link
+ * these; this fixture's sink is open from the start and never probed or closed */
+int kms_probe(kms_t *k) { (void)k; return 0; }
+const char *kms_probe_failed(kms_t *k) { (void)k; return NULL; }
+void kms_close(kms_t *k) { (void)k; }
 static void kx_settle(void)
 {
     for (int i = 0; i < 2000 && kx.kind != KX_NONE; i++) { g_main_context_iteration(NULL, FALSE); usleep(1000); }
