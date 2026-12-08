@@ -419,6 +419,12 @@ uniq-vgpu-slot-export-test: $(VFU_DEP)
 uniq-vgpu-log-admission-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-log-admission-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_log_admission_test.sh
+# D-QMU-LOG-DUAL-SINK-MACROS: production uniq-vgpu.c declares QMetal's shared log destination (an optional export)
+# only when its bridge lines reach the ML fallback's stream (log=stderr on fd 2).  No VM, GPU or libmlapi.
+.PHONY: uniq-vgpu-log-shared-sink-test
+uniq-vgpu-log-shared-sink-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-log-shared-sink-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_log_shared_sink_test.sh
 
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.

@@ -486,7 +486,9 @@ static bool pvg_log_shares_ml_fallback(const PvgState *s)
 static void pvg_qmu_log_attach(PvgState *s)
 {
     qmu_log_set_callback(pvg_qmu_log_callback, s);
-    (void)pvg_log_shares_ml_fallback;
+    if (pvg_qvt->log_declare_shared_sink && pvg_log_shares_ml_fallback(s)) {
+        pvg_qvt->log_declare_shared_sink(PVG_QMU_LOG_SHARED_WITH_ML_FALLBACK);
+    }
 }
 
 /* =========================================================== host work
