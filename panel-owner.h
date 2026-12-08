@@ -88,4 +88,46 @@ enum { PANEL_SWITCH_OK = 0, PANEL_SWITCH_FAILED = 1, PANEL_SWITCH_ROLLBACK_FAILE
 #define PANEL_TRANSITION_MS 60000
 int panel_switch(const char *owner_file, const char *tmpl, const char *target, int timeout_ms, int transition_ms,
                  char *msg, size_t n);
+
+/* L124 PANEL-FAILOVER-01 (owner decision 2026-12-08): when the instance that holds the panel goes away, the panel goes to
+ * another running guest of the v-aux seat ring instead of to nobody; everything that follows display-owner (camera,
+ * v-aux-seat) follows it.
+ *   History: every write naming an id also puts that id first in "<file>.history" (one id a line, most recent first,
+ *   at most PANEL_HISTORY_MAX, under the record's lock; written atomically).  It only orders the candidates.
+ *   Ring: the guests v-aux-seat switches between - its "status" verb's "guests:" line (QDEV_PANEL_RING_CMD overrides the
+ *   command; empty, missing or unanswered: no ring, no candidate).  No second list is kept here.
+ *   Target: (a) the most recent history id, other than `from`, that is in the ring and whose panel instance answers;
+ *   (b) else the ring's next guest after `from` (the order v-aux-seat's "next" uses), skipping those that do not answer;
+ *   (c) else none.  The target is asked to "panel take" (bounded by take_ms; its take runs on its own transition
+ *   thread and completes even when this caller has stopped waiting); a refusal tries the next candidate.
+ * panel_failover's callers:
+ *   - the exiting owner (host_exit), after it closed its card and cleared its record: orphan_only false; it does
+ *     nothing when the record already names a newer owner;
+ *   - "qdev-panelctl failover ID" (the device units' ExecStopPost, after a crash): orphan_only true: only while the
+ *     record still names `from` and no panel instance of `from` answers nor is alive (panel_owner_alive); the stale
+ *     record is cleared first.  After an orderly exit that handed off, the record no longer names `from`: nothing.
+ * Bounds (coordinator 2026-12-08): the first step is one read of the record - when it does not name `from`
+ * (orphan_only), nothing else is done (no lock, no pid, no socket; PH-47 < 50 ms).  Concurrent callers for the same
+ * `from` serialise on the record's lock in panel_owner_clear_if: exactly one goes on to a take (PH-46).  The whole call,
+ * ring, probes and the take's wait included, ends within total_ms (PANEL_FAILOVER_TOTAL_MS < 5 s; the units'
+ * TimeoutStopSec is 10 s): a probe gets at most PANEL_FAILOVER_PROBE_MS and starts only while PANEL_FAILOVER_TAKE_MIN_MS
+ * would be left for the take; the take gets what is left.
+ * Returns PANEL_FAILOVER_HANDED (a target took it, or was asked and its take is under way), PANEL_FAILOVER_NONE (no
+ * candidate: the record stays "none"), PANEL_FAILOVER_SKIPPED (not orphaned: nothing done), PANEL_FAILOVER_FAILED;
+ * msg names the outcome. */
+#define PANEL_HISTORY_MAX       16
+#define PANEL_RING_CMD_DEFAULT  "v-aux-seat status"
+#define PANEL_RING_MS           2000
+#define PANEL_FAILOVER_TOTAL_MS 4000
+#define PANEL_FAILOVER_PROBE_MS 500
+#define PANEL_FAILOVER_TAKE_MIN_MS 1000
+enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPED = 2, PANEL_FAILOVER_FAILED = 3 };
+const char *panel_ring_command(void);
+/* the history, most recent first: the number of ids (0: none or no file), or -errno */
+int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max);
+/* the ring: the number of ids of cmd's "guests:" line in their order (0: no such line), -ETIMEDOUT when cmd does not
+ * end within timeout_ms (it is killed), else -errno */
+int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_ms);
+int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
+                   int total_ms, char *msg, size_t n);
 #endif

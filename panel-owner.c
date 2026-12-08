@@ -429,3 +429,19 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
     snprintf(msg, n, "err %s did not take the panel: %s; %s did not take it back: %s", target, got, cur, back);
     return PANEL_SWITCH_ROLLBACK_FAILED;
 }
+
+/* L124 PANEL-FAILOVER-01 RED: the interface of panel-owner.h, not implemented (the tests link and fail) */
+const char *panel_ring_command(void) { return PANEL_RING_CMD_DEFAULT; }
+int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max) { (void)file; (void)ids; (void)max; return -ENOSYS; }
+int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_ms)
+{
+    (void)cmd; (void)ids; (void)max; (void)timeout_ms;
+    return -ENOSYS;
+}
+int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
+                   int total_ms, char *msg, size_t n)
+{
+    (void)owner_file; (void)tmpl; (void)ring_cmd; (void)from; (void)orphan_only; (void)total_ms;
+    snprintf(msg, n, "err not implemented");
+    return PANEL_FAILOVER_FAILED;
+}

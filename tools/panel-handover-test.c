@@ -96,6 +96,23 @@
  *         the instance waits for the transition, exits 0, master dropped with the close, display-owner not naming it
  *   PH-39 one failed pthread_create for a panel transition: do not run the transition on the BAR0-serving loop; reply
  *         with an error or log startup/hand-back failure, unhold the sink and retain the actual owner state.
+ *   L124 PANEL-FAILOVER-01 (owner decision 2026-12-08, coordinator design and conditions; panel-owner.h): the panel of
+ *   an owner that goes away goes to (a) the most recent previous owner that runs and is in v-aux-seat's ring, else (b)
+ *   the ring's next guest (its ascending order; a crashed owner has left the ring: its place in that order), else (c)
+ *   none.  The ring double: QDEV_PANEL_RING_CMD prints <dir>/ring in v-aux-seat's "status" format.
+ *   PH-40 SIGTERM of the owner 140 (ring 140 141 142, history 140 142 140): 142 takes the panel, not 141; exit < 5 s
+ *   PH-44 then the device unit's ExecStopPost (the line of pve/qdev-host-device@.service, run as systemd would) is a
+ *         no-op: exit 2 "skipped" in < 50 ms, display-owner unchanged (host_exit and ExecStopPost idempotent)
+ *   PH-41 a running previous owner outside the ring is passed over; the ring's next after the owner wraps around
+ *   PH-42 no ring ("guests:" missing): display-owner none, nobody takes, exit < 5 s
+ *   PH-43 the target's SET_MASTER waits in the kernel: the owner's exit still ends < 5 s; the take completes later
+ *   PH-45 SIGKILL of the owner (no host_exit): the unit's ExecStopPost clears the stale record and hands the panel to
+ *         the next guest after the dead owner's place; a non-running history+ring id is skipped
+ *   PH-46 6 concurrent "failover ID" (all units of a stopping VM): one exits 0, five exit 2; one take, one owner write
+ *   PH-47 the no-op paths (another VM; the owner's VM alive; already handed off): < 50 ms each, no socket connected
+ *         (deaf listeners), no ring command run (it would sleep 3 s)
+ *   PH-48 the bound: slow ring (1.5 s), a deaf first candidate, a target whose take waits in SET_MASTER: the verb
+ *         ends < 5 s with "asked to take"; the take completes on its own
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -103,6 +120,8 @@
 #undef main
 #include <sys/wait.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -565,6 +584,96 @@ static int ev_find(int from, char op, int id)
     for (int i = from; i < M->nev; i++) if (M->ev[i].op == op && M->ev[i].id == id) at = i;
     return at;
 }
+/* ------------------------------------------------------------------ L124 PANEL-FAILOVER-01 (PH-40..PH-48) */
+static int ev_count(int from, char op, int id)
+{
+    int n = 0;
+    for (int i = from; i < M->nev; i++) n += M->ev[i].op == op && M->ev[i].id == id;
+    return n;
+}
+static void put_text(const char *path, const char *text)    /* the test's own files: the ring double's output */
+{
+    FILE *f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f) != 0) { perror(path); exit(2); }
+}
+/* qdev-panelctl with up to three arguments (NULL ends), its exit status, its output and its wall time */
+static int panelctl_run3(char *out, size_t n, double *ms, const char *a1, const char *a2, const char *a3)
+{
+    int p[2];
+    if (pipe(p) < 0) { perror("pipe"); exit(2); }
+    fflush(NULL);
+    double t0 = now_ms();
+    pid_t c = fork();
+    if (c == 0) {
+        dup2(p[1], 1); dup2(p[1], 2); close(p[0]); close(p[1]);
+        execl(panelctl, panelctl, a1, a2, a3, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    size_t got = 0;
+    for (ssize_t r; got + 1 < n && (r = read(p[0], out + got, n - 1 - got)) > 0;) got += (size_t)r;
+    out[got] = 0;
+    close(p[0]);
+    int st;
+    waitpid(c, &st, 0);
+    if (ms) *ms = now_ms() - t0;
+    if (got && out[got - 1] == '\n') out[got - 1] = 0;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+/* a control socket nobody answers: bound and listening, never accepted; POLLIN on it = somebody connected */
+static int deaf_listener(const char *path)
+{
+    char d[400];
+    snprintf(d, sizeof(d), "%s", path);
+    char *slash = strrchr(d, '/');
+    if (slash) { *slash = 0; mkdir(d, 0750); }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) { perror(path); exit(2); }
+    return fd;
+}
+static bool deaf_touched(int fd) { struct pollfd p = { .fd = fd, .events = POLLIN }; return poll(&p, 1, 0) > 0; }
+/* the device units' ExecStopPost (pve/qdev-host-device@.service) as systemd would run it for instance inst: the "-"
+ * prefix dropped, the bare qdev-panelctl replaced by the built one, %i by inst; -1 when the template has no such line */
+static int unit_stop_post(const char *tmplpath, const char *inst, char *out, size_t n, double *ms)
+{
+    char line[512], a[3][64] = { "", "", "" };
+    FILE *f = fopen(tmplpath, "r");
+    if (!f) return -1;
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f))
+        found = !strncmp(line, "ExecStopPost=", 13);
+    fclose(f);
+    if (!found) return -1;
+    char *s = line + 13, *save = NULL;
+    if (*s == '-') s++;
+    char *cmd = strtok_r(s, " \t\n", &save);
+    if (!cmd || strcmp(strrchr(cmd, '/') ? strrchr(cmd, '/') + 1 : cmd, "qdev-panelctl")) return -1;
+    for (int i = 0; i < 3; i++) {
+        char *t = strtok_r(NULL, " \t\n", &save);
+        if (!t) break;
+        snprintf(a[i], sizeof(a[i]), "%s", strcmp(t, "%i") ? t : inst);
+    }
+    return panelctl_run3(out, n, ms, a[0], a[1][0] ? a[1] : NULL, a[2][0] ? a[2] : NULL);
+}
+static int log_count(const char *path, const char *needle)
+{
+    static char buf[65536];
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    int c = 0;
+    for (const char *s = buf; (s = strstr(s, needle)); s += strlen(needle)) c++;
+    return c;
+}
+static bool wait_owner(const char *want, int ms)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (!strcmp(owner(), want)) return true;
+    return false;
+}
+
 static void reap(pid_t p, bool killed_model)
 {
     int st;
@@ -591,6 +700,9 @@ int main(int argc, char **argv)
     snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
     setenv("QDEV_PANEL_OWNER_FILE", owner_file, 1);
     setenv("QDEV_PANEL_SOCKETS", tmpl, 1);
+    char ring_cmd[500];                            /* PANEL-FAILOVER-01: v-aux-seat's double; no <dir>/ring: no ring */
+    snprintf(ring_cmd, sizeof(ring_cmd), "cat %s/ring 2>/dev/null", dir);
+    setenv("QDEV_PANEL_RING_CMD", ring_cmd, 1);
     M = kpt_shared_init();
     thread_failure = mmap(NULL, sizeof(*thread_failure), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (thread_failure == MAP_FAILED) { perror("mmap thread failure"); return 2; }
@@ -1074,6 +1186,217 @@ int main(int argc, char **argv)
     kill(p107, SIGTERM); reap(p107, false);
     kill(p104, SIGTERM); reap(p104, false);
     kill(p102kb, SIGTERM); reap(p102kb, false);
+
+    /* L124 PANEL-FAILOVER-01 (owner decision 2026-12-08, coordinator design + conditions): the panel of an owner that
+     * goes away goes to (a) the most recent previous owner that runs and is in the seat ring, else (b) the ring's next
+     * guest, else (c) none.  The ring is v-aux-seat's "guests:" line; here its double prints <dir>/ring
+     * (QDEV_PANEL_RING_CMD, set before every spawn; no file: no ring, as for PH-01..39). */
+    {
+        char ring[400], unit_tmpl[400], o2[1024];
+        double ms;
+        snprintf(ring, sizeof(ring), "%s/ring", dir);
+        const char *ut = getenv("QDEV_TEST_UNIT_TEMPLATE");
+        snprintf(unit_tmpl, sizeof(unit_tmpl), "%s", ut && *ut ? ut : "pve/qdev-host-device@.service");
+        M->nev = 0;                                /* the model's event list (128) is this section's */
+        log_to[0] = 0;
+
+        /* PH-40/44 SIGTERM of the owner: the previous owner (142), not the ring's next (141), takes it */
+        pid_t p140 = spawn("140", "gpu0r", 1, true);
+        bool up40 = wait_answer("140", "gpu0r");
+        pid_t p141 = spawn("141", "gpu0r", 2, true);
+        pid_t p142 = spawn("142", "gpu0r", 2, true);
+        up40 = up40 && wait_answer("141", "gpu0r") && wait_answer("142", "gpu0r");
+        int rc1 = panelctl_run(out, sizeof(out), "switch", "142");
+        int rc2 = panelctl_run(out, sizeof(out), "switch", "140");
+        put_text(ring, "active guest: 140\nmode: auto\ndisplay owner: 140 (display-owner)\nguests: 140 141 142 \n");
+        int ev0 = M->nev;
+        double t0 = now_ms();
+        kill(p140, SIGTERM);
+        int st140 = 0;
+        bool exited = wait_exit(p140, 6000, &st140);
+        double dt = now_ms() - t0;
+        if (!exited) { kill(p140, SIGKILL); waitpid(p140, NULL, 0); }
+        check(up40 && rc1 == 0 && rc2 == 0 && exited && dt < 5000 && wait_owner("142\n", 3000) && M->holder == p142 &&
+              M->scan == p142 && ev_count(ev0, 'S', p142) == 1 && ev_count(ev0, 'S', p141) == 0 &&
+              !strcmp(status("142"), "owner") && !strcmp(status("141"), "standby"),
+              "PH-40 SIGTERM of the owner 140: the previous owner 142 takes the panel (display-owner '%s', master %d, 142 "
+              "is %d, takes 142 %d 141 %d; exit after %.0f ms, exited %d)", owner(), M->holder, p142,
+              ev_count(ev0, 'S', p142), ev_count(ev0, 'S', p141), dt, exited);
+        /* PH-44 idempotent with the units' ExecStopPost: after the orderly hand-off it finds the record naming 142 */
+        int rs = unit_stop_post(unit_tmpl, "140-gpu0r", o2, sizeof(o2), &ms);
+        check(rs == PANEL_FAILOVER_SKIPPED && strstr(o2, "failover 140: skipped") && ms < 50 && !strcmp(owner(), "142\n") &&
+              M->holder == p142, "PH-44 the unit's ExecStopPost (%s) after 140's orderly exit: exit %d '%s' in %.1f ms; "
+              "display-owner '%s'", unit_tmpl, rs, o2, ms, owner());
+
+        /* PH-41 a previous owner outside the ring (143, running) is passed over; the ring's next after 142 wraps: 141 */
+        pid_t p143 = spawn("143", "gpu0r", 2, true);
+        bool up41 = wait_answer("143", "gpu0r");
+        rc1 = panelctl_run(out, sizeof(out), "switch", "143");
+        rc2 = panelctl_run(out, sizeof(out), "switch", "142");
+        put_text(ring, "guests: 141 142\n");
+        ev0 = M->nev;
+        kill(p142, SIGTERM);
+        exited = wait_exit(p142, 6000, &st140);
+        if (!exited) { kill(p142, SIGKILL); waitpid(p142, NULL, 0); }
+        check(up41 && rc1 == 0 && rc2 == 0 && exited && wait_owner("141\n", 3000) && M->holder == p141 &&
+              ev_count(ev0, 'S', p143) == 0 && !strcmp(status("143"), "standby"),
+              "PH-41 the previous owner 143 is not in the ring: the ring's next after 142 (141) takes it (display-owner "
+              "'%s', master %d, 141 is %d, takes by 143 %d)", owner(), M->holder, p141, ev_count(ev0, 'S', p143));
+
+        /* PH-42 no ring (v-aux-seat answers without a guests line): none; 143 stays standby */
+        put_text(ring, "active guest: 141\nmode: auto\n");
+        ev0 = M->nev;
+        t0 = now_ms();
+        kill(p141, SIGTERM);
+        exited = wait_exit(p141, 6000, &st140);
+        dt = now_ms() - t0;
+        if (!exited) { kill(p141, SIGKILL); waitpid(p141, NULL, 0); }
+        check(exited && dt < 5000 && !strcmp(owner(), "none\n") && M->holder == -1 && ev_count(ev0, 'S', p143) == 0 &&
+              !strcmp(status("143"), "standby"), "PH-42 no ring: display-owner '%s', master %d, 143 %s, exit after %.0f ms",
+              owner(), M->holder, status("143"), dt);
+
+        /* PH-43 the target's SET_MASTER latched: the owner's exit stays bounded; the take completes on its own */
+        pid_t p144 = spawn("144", "gpu0r", 1, true);
+        bool up43 = wait_answer("144", "gpu0r") && wait_owner("144\n", 3000);
+        put_text(ring, "guests: 143 144\n");
+        latch_arm(p143, KP_LATCH_SET_MASTER);
+        t0 = now_ms();
+        kill(p144, SIGTERM);
+        exited = wait_exit(p144, 8000, &st140);
+        dt = now_ms() - t0;
+        bool entered = latch_wait_entered(100);
+        if (!exited) { kill(p144, SIGKILL); waitpid(p144, NULL, 0); }
+        latch_open();
+        check(up43 && exited && dt < 5000 && entered && wait_owner("143\n", 3000) && M->holder == p143 &&
+              !strcmp(status("143"), "owner"), "PH-43 SIGTERM of 144 while 143's take waits in SET_MASTER: exit after %.0f "
+              "ms (bound 5000, latch entered %d); then display-owner '%s', master %d (143 is %d)", dt, entered, owner(),
+              M->holder, p143);
+        latch_arm(-1, KP_LATCH_NONE);
+
+        /* PH-45 SIGKILL of the owner 143 (no host_exit): the unit's ExecStopPost hands the panel on.  143 has left
+         * v-aux-seat's ring (its --kms process is gone); 142 (in the history and the ring) does not run; the next
+         * after 143's place in the ascending ring: 145 */
+        pid_t p145 = spawn("145", "gpu0r", 2, true);
+        bool up45 = wait_answer("145", "gpu0r");
+        put_text(ring, "guests: 142 145 146\n");
+        ev0 = M->nev;
+        kill(p143, SIGKILL);
+        reap(p143, true);
+        bool stale = !strcmp(owner(), "143\n");
+        rs = unit_stop_post(unit_tmpl, "143-gpu0r", o2, sizeof(o2), &ms);
+        check(up45 && stale && rs == PANEL_FAILOVER_HANDED && strstr(o2, "failover 143: ok 145 has the panel") &&
+              ms < 5000 && !strcmp(owner(), "145\n") && M->holder == p145 && ev_count(ev0, 'S', p145) == 1,
+              "PH-45 SIGKILL of 143, then the unit's ExecStopPost: exit %d '%s' in %.0f ms; display-owner '%s' (stale "
+              "before: %d), master %d (145 is %d)", rs, o2, ms, owner(), stale, M->holder, p145);
+
+        /* PH-46 every unit of a stopping VM runs the ExecStopPost at once: 6 concurrent "failover 145" after 145's
+         * SIGKILL - exactly one take, one owner write; the others do nothing */
+        char log146[400];
+        snprintf(log146, sizeof(log146), "%s/146.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log146);
+        pid_t p146 = spawn("146", "gpu0r", 2, true);
+        log_to[0] = 0;
+        bool up46 = wait_answer("146", "gpu0r");
+        put_text(ring, "guests: 146\n");
+        char hist0[PANEL_HISTORY_MAX][PANEL_ID_MAX];
+        ev0 = M->nev;
+        kill(p145, SIGKILL);
+        reap(p145, true);
+        pid_t vp[6];
+        int vrc[6], handed = 0, skipped = 0;
+        char vout[6][300];
+        int vfd[6];
+        fflush(NULL);
+        for (int i = 0; i < 6; i++) {
+            int p[2];
+            if (pipe(p) < 0) { perror("pipe"); exit(2); }
+            vp[i] = fork();
+            if (vp[i] == 0) {
+                dup2(p[1], 1); dup2(p[1], 2); close(p[0]); close(p[1]);
+                execl(panelctl, panelctl, "failover", "145", (char *)NULL);
+                _exit(127);
+            }
+            close(p[1]);
+            vfd[i] = p[0];
+        }
+        t0 = now_ms();
+        for (int i = 0; i < 6; i++) {
+            ssize_t k = read(vfd[i], vout[i], sizeof(vout[i]) - 1);
+            vout[i][k > 0 ? k : 0] = 0;
+            close(vfd[i]);
+            int st;
+            waitpid(vp[i], &st, 0);
+            vrc[i] = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+            handed += vrc[i] == PANEL_FAILOVER_HANDED;
+            skipped += vrc[i] == PANEL_FAILOVER_SKIPPED;
+        }
+        dt = now_ms() - t0;
+        int nh = panel_owner_history(owner_file, hist0, PANEL_HISTORY_MAX);
+        log_has(log146, "display-owner", 1000);    /* the log is written by a thread */
+        int writes = log_count(log146, "display-owner ");
+        check(up46 && handed == 1 && skipped == 5 && ev_count(ev0, 'S', p146) == 1 && !strcmp(owner(), "146\n") &&
+              M->holder == p146 && dt < 5000 && writes == 1 && nh > 0 && !strcmp(hist0[0], "146"),
+              "PH-46 6 concurrent failover 145: handed %d, skipped %d (exits %d %d %d %d %d %d), takes by 146 %d, owner "
+              "writes by 146 %d, display-owner '%s', history first '%s', %.0f ms", handed, skipped, vrc[0], vrc[1], vrc[2],
+              vrc[3], vrc[4], vrc[5], ev_count(ev0, 'S', p146), writes, owner(), nh > 0 ? hist0[0] : "-", dt);
+
+        /* PH-47 the no-op path is one read of display-owner: under 50 ms, no socket, no ring command.  Every socket a
+         * probe could reach is deaf (a connection shows as POLLIN) and the ring double sleeps 3 s first */
+        char deaf_tmpl[400], dpath[400], ring_slow[500];
+        int deaf[3];
+        const char *dids[3] = { "145", "146", "147" };
+        for (int i = 0; i < 3; i++) {
+            snprintf(dpath, sizeof(dpath), "%s/deaf-%s/control.sock", dir, dids[i]);
+            deaf[i] = deaf_listener(dpath);
+        }
+        snprintf(deaf_tmpl, sizeof(deaf_tmpl), "%s/deaf-%%v/control.sock", dir);
+        snprintf(ring_slow, sizeof(ring_slow), "sleep 3; cat %s", ring);
+        setenv("QDEV_PANEL_SOCKETS", deaf_tmpl, 1);
+        setenv("QDEV_PANEL_RING_CMD", ring_slow, 1);
+        double m1, m2, m3;
+        char o1[300], o3[300];
+        int r1 = panelctl_run3(o1, sizeof(o1), &m1, "failover", "147", NULL);              /* not the owner's VM */
+        int r2 = panelctl_run3(o2, sizeof(o2), &m2, "failover", "--instance", "146-kb0"); /* the owner's VM, alive */
+        int r3 = panelctl_run3(o3, sizeof(o3), &m3, "failover", "145", NULL);              /* handed off already */
+        setenv("QDEV_PANEL_SOCKETS", tmpl, 1);
+        snprintf(ring_slow, sizeof(ring_slow), "cat %s 2>/dev/null", ring);
+        setenv("QDEV_PANEL_RING_CMD", ring_slow, 1);
+        bool touched = deaf_touched(deaf[0]) || deaf_touched(deaf[1]) || deaf_touched(deaf[2]);
+        check(r1 == PANEL_FAILOVER_SKIPPED && r2 == PANEL_FAILOVER_SKIPPED && r3 == PANEL_FAILOVER_SKIPPED && m1 < 50 &&
+              m2 < 50 && m3 < 50 && !touched && !strcmp(owner(), "146\n") && M->holder == p146,
+              "PH-47 no-op: failover 147 %d %.1f ms '%s'; --instance 146-kb0 %d %.1f ms '%s'; failover 145 %d %.1f ms "
+              "'%s'; a deaf socket touched %d", r1, m1, o1, r2, m2, o2, r3, m3, o3, touched);
+        for (int i = 0; i < 3; i++) close(deaf[i]);
+
+        /* PH-48 the bound of the whole verb (< 5 s, TimeoutStopSec 10 s): a slow ring (1.5 s), a deaf candidate (147,
+         * first in ring order), then 149 whose take waits in SET_MASTER: the verb ends within the budget naming its
+         * outcome; 149's take completes on its own */
+        pid_t p149 = spawn("149", "gpu0r", 2, true);
+        bool up48 = wait_answer("149", "gpu0r");
+        snprintf(dpath, sizeof(dpath), "%s/147-deaf/control.sock", dir);
+        int deaf147 = deaf_listener(dpath);
+        put_text(ring, "guests: 147 149\n");
+        snprintf(ring_slow, sizeof(ring_slow), "sleep 1.5; cat %s", ring);
+        setenv("QDEV_PANEL_RING_CMD", ring_slow, 1);
+        kill(p146, SIGKILL);
+        reap(p146, true);
+        latch_arm(p149, KP_LATCH_SET_MASTER);
+        int r48 = panelctl_run3(o2, sizeof(o2), &ms, "failover", "146", NULL);
+        entered = latch_wait_entered(100);
+        latch_open();
+        snprintf(ring_slow, sizeof(ring_slow), "cat %s 2>/dev/null", ring);
+        setenv("QDEV_PANEL_RING_CMD", ring_slow, 1);
+        check(up48 && r48 == PANEL_FAILOVER_HANDED && strstr(o2, "149 asked to take the panel") && ms < 5000 && entered &&
+              deaf_touched(deaf147) && wait_owner("149\n", 3000) && M->holder == p149,
+              "PH-48 bounded: exit %d '%s' after %.0f ms (bound 5000; latch entered %d, deaf 147 probed %d); then "
+              "display-owner '%s', master %d (149 is %d)", r48, o2, ms, entered, deaf_touched(deaf147), owner(), M->holder,
+              p149);
+        latch_arm(-1, KP_LATCH_NONE);
+        close(deaf147);
+        put_text(ring, "");
+        kill(p149, SIGTERM); reap(p149, false);
+        (void)p140;
+    }
 
     /* L124 QDEVHOST-PANEL-BAR0-01: the panel's transitions never hold the main loop that serves the guest's BAR0.
      * Stand evidence (VM 102, boot series 02-05, 2026-12-08): "panel take" left the main loop in drm_modeset_lock (GETCRTC,

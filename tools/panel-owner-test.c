@@ -26,6 +26,9 @@
  *   PO-12 (R3, audit HOLD 20261206T102321Z: the start's wait has one bound) a writer that finds the lock held elsewhere
  *         gives up after its bound (about 1 s, -ETIMEDOUT), the record untouched; it writes once the lock is free
  *   PO-13 (R3) resolve's timeout bounds the whole resolution: two silent sockets of one VM share it
+ *   PO-14 (L124 PANEL-FAILOVER-01) the history "<file>.history": most recent owner first, each once, capped
+ *   PO-15 the ring: the ids of v-aux-seat status's "guests:" line in order; none without it; a hanging command is
+ *         killed at the bound (-ETIMEDOUT)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -348,6 +351,42 @@ int main(void)
     dt = now_ms() - t0;
     check(r < 0 && dt >= 450 && dt < 800, "PO-13 two silent sockets: resolve gives up after %.0f ms (%d; bound 500 ms for "
           "the whole resolution)", dt, r);
+
+    /* PO-14 (L124 PANEL-FAILOVER-01) the history: every write naming an id puts it first, once; "none" adds nothing;
+     * at most PANEL_HISTORY_MAX, the oldest dropped */
+    char hf[300], hist[PANEL_HISTORY_MAX][PANEL_ID_MAX];
+    snprintf(hf, sizeof(hf), "%s/hist-owner", dir);
+    int hn0 = panel_owner_history(hf, hist, PANEL_HISTORY_MAX);
+    panel_owner_write(hf, "201"); panel_owner_write(hf, "202"); panel_owner_write(hf, NULL);
+    panel_owner_write(hf, "201"); panel_owner_write(hf, "203");
+    int hn = panel_owner_history(hf, hist, PANEL_HISTORY_MAX);
+    check(hn0 == 0 && hn == 3 && !strcmp(hist[0], "203") && !strcmp(hist[1], "201") && !strcmp(hist[2], "202") &&
+          tmp_files(dir) == 0, "PO-14 history after 201 202 none 201 203: %d ids '%s %s %s' (none before: %d)", hn,
+          hn > 0 ? hist[0] : "", hn > 1 ? hist[1] : "", hn > 2 ? hist[2] : "", hn0);
+    for (int i = 0; i < PANEL_HISTORY_MAX + 4; i++) {
+        char idn[16];
+        snprintf(idn, sizeof(idn), "%d", 300 + i);
+        panel_owner_write(hf, idn);
+    }
+    hn = panel_owner_history(hf, hist, PANEL_HISTORY_MAX);
+    check(hn == PANEL_HISTORY_MAX && !strcmp(hist[0], "319") && !strcmp(hist[PANEL_HISTORY_MAX - 1], "304"),
+          "PO-14 history capped at %d: %d ids, first '%s', last '%s'", PANEL_HISTORY_MAX, hn, hn ? hist[0] : "",
+          hn ? hist[hn - 1] : "");
+
+    /* PO-15 the ring: v-aux-seat status's "guests:" line, in its order (its trailing space included); no such line or
+     * no command: 0; a command that does not end within the bound: -ETIMEDOUT at the bound (killed) */
+    char ring[8][PANEL_ID_MAX];
+    int rn = panel_ring("printf 'active guest: 102\\nmode: auto\\nguests: 102 104 \\nswitch command: x\\n'", ring, 8, 2000);
+    check(rn == 2 && !strcmp(ring[0], "102") && !strcmp(ring[1], "104"), "PO-15 ring of v-aux-seat status: %d '%s %s'", rn,
+          rn > 0 ? ring[0] : "", rn > 1 ? ring[1] : "");
+    int rn2 = panel_ring("printf 'mode: auto\\n'", ring, 8, 2000), rn3 = panel_ring("", ring, 8, 2000),
+        rn4 = panel_ring("exit 3", ring, 8, 2000), rn5 = panel_ring("printf 'guests: \\n'", ring, 8, 2000);
+    check(rn2 == 0 && rn3 == 0 && rn4 == 0 && rn5 == 0, "PO-15 no guests line %d, no command %d, a failing command %d, "
+          "an empty line %d", rn2, rn3, rn4, rn5);
+    t0 = now_ms();
+    int rn6 = panel_ring("sleep 5; echo 'guests: 1'", ring, 8, 300);
+    dt = now_ms() - t0;
+    check(rn6 == -ETIMEDOUT && dt >= 290 && dt < 800, "PO-15 a ring command that hangs: %d after %.0f ms (bound 300)", rn6, dt);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
