@@ -141,12 +141,13 @@ static struct {
     double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
     int handback_ms;               /* KX_HANDBACK: its bound */
     char reoffer_msg[1024];        /* KX_REOFFER: the failover's outcome (panel_failover's message), for kx_done */
-    /* KX_REOFFER R2 (audit HOLD 20261208T165520Z finding 1): the candidates proven free so far in this re-offer (in) and
-     * the accepted, unfinished take whose outcome this instance awaits (out: cont.fd; reoffer_watch) */
+    /* KX_REOFFER R2 (audit HOLD 20261208T165520Z finding 1): the candidates passed so far in this re-offer (in/out; R3:
+     * every one a call passed) and the take request whose answer this instance awaits (out: cont.fd, cont.stage - R3
+     * finding 2: its first answer, or after "accepted" its terminal; reoffer_watch) */
     panel_failover_cont_t cont;
     guint ro_watch;                /* the awaited take's socket (cont.fd) on this loop; 0: none */
     bool ro_owed;                  /* that take ended proven free: the re-offer goes on once no transition runs */
-    char ro_line[PANEL_REPLY_MAX]; /* its terminal line so far */
+    char ro_line[PANEL_REPLY_MAX]; /* its current answer line so far */
     size_t ro_n;
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
     char start_why[640];           /* KX_START, take-present R8: why the start ended with no take (-EINPROGRESS) */
@@ -2005,7 +2006,10 @@ static void kx_snap_end(void)
  * take's terminal: "ok taken" ends the re-offer; "err clean:" (the target proven free: no master, no record naming it)
  * lets it go on to the next candidate, the target not asked again; anything else, or a close before a terminal, ends
  * it with nobody else asked (L124 R2: the take may still hold the panel).  The target replies to this open request, so
- * it does not go on itself (kx_done KX_TAKE).  At most one re-offer of this instance runs or waits at a time. */
+ * it does not go on itself (kx_done KX_TAKE).  At most one re-offer of this instance runs or waits at a time.
+ * R3 (audit HOLD 20261208T174321Z): finding 2 - also when the whole request went and its first answer did not come
+ * within the bound (stage 0: "accepted" then the terminal are read here, coalesced or not); finding 1 - the resumed
+ * failover skips every candidate the re-offer passed (kx.cont.skip, filled by panel_failover_ex), not only targets. */
 static void reoffer_cont_end(const char *what, const char *detail)
 {
     if (kx.ro_watch) { g_source_remove(kx.ro_watch); kx.ro_watch = 0; }
@@ -2030,26 +2034,43 @@ static void reoffer_cont_resume(void)
     kx.reoffer_msg[0] = 0;
     if (!kx_begin(KX_REOFFER, NULL)) kx.cont.nskip = 0;   /* not begun: logged by kx_begin */
 }
-static void reoffer_cont_line(void)
+/* one whole line of the awaited request's answer (kx.ro_line, kx.ro_n; without its newline).  R3 (audit HOLD
+ * 20261208T174321Z finding 2): stage 0, its first answer - "accepted" reads on to the terminal (true: the line after it,
+ * possibly in the same bytes, is read next); otherwise classified as panel_take_notify does (panel_take_first: "ok
+ * taken" ends the re-offer, an "err" that shows this request did not begin and names no take that may go on proves the
+ * target free, anything else ends it with nobody else asked).  Stage 1, the terminal (panel_take_terminal).  false:
+ * the continuation ended or went on (reoffer_cont_end / reoffer_cont_resume) */
+static bool reoffer_cont_line(void)
 {
     kx.ro_line[kx.ro_n < sizeof(kx.ro_line) ? kx.ro_n : sizeof(kx.ro_line) - 1] = 0;
     char line[PANEL_REPLY_MAX];
     snprintf(line, sizeof(line), "%s", kx.ro_line);
-    const int q = kx.ro_n >= sizeof(kx.ro_line) ? PANEL_TAKE_PENDING : panel_take_terminal(line);
-    if (q == PANEL_TAKE_TAKEN) { reoffer_cont_end("took the panel", line); return; }
-    if (q != PANEL_TAKE_FAILED) {
+    const bool whole = kx.ro_n < sizeof(kx.ro_line);
+    kx.ro_n = 0;
+    kx.ro_line[0] = 0;
+    if (kx.cont.stage == 0 && whole && !strcmp(line, "accepted")) {
+        kx.cont.stage = 1;
+        LOG("kms: panel re-offer from %s: %s accepted the take (its answer came after the bound): awaiting its outcome; "
+            "nobody else is asked meanwhile", panel.id, kx.cont.target);
+        return true;
+    }
+    const int q = !whole ? PANEL_TAKE_PENDING : kx.cont.stage == 0 ? panel_take_first(line) : panel_take_terminal(line);
+    if (q == PANEL_TAKE_TAKEN) { reoffer_cont_end("took the panel", line); return false; }
+    if (q != PANEL_TAKE_FAILED && q != PANEL_TAKE_REFUSED) {
         reoffer_cont_end("answered without proving the panel free (it may hold it): nobody else is asked", line);
-        return;
+        return false;
     }
     const bool room = kx.cont.nskip < PANEL_FAILOVER_SKIP_MAX;
     if (room) memcpy(kx.cont.skip[kx.cont.nskip++], kx.cont.target, PANEL_ID_MAX);
-    LOG("kms: panel re-offer from %s: %s's take ended proven free (%s): %s", panel.id, kx.cont.target, line,
+    LOG("kms: panel re-offer from %s: %s%s (%s): %s", panel.id, kx.cont.target,
+        q == PANEL_TAKE_REFUSED ? " refused the take (it did not begin)" : "'s take ended proven free", line,
         room ? "the re-offer goes on" : "too many candidates tried: the re-offer ends");
     const int nskip = kx.cont.nskip;
     reoffer_cont_end(NULL, NULL);
-    if (!room) return;
+    if (!room) return false;
     kx.cont.nskip = nskip;
     reoffer_cont_resume();
+    return false;
 }
 static gboolean reoffer_watch(gint fd, GIOCondition cond, gpointer data)
 {
@@ -2059,7 +2080,14 @@ static gboolean reoffer_watch(gint fd, GIOCondition cond, gpointer data)
         ssize_t r = recv(fd, b, sizeof(b), MSG_DONTWAIT);
         if (r > 0) {
             for (ssize_t i = 0; i < r; i++) {
-                if (b[i] == '\n') { kx.ro_watch = 0; reoffer_cont_line(); return G_SOURCE_REMOVE; }
+                if (b[i] == '\n') {
+                    /* R3: the bytes after this newline (a coalesced terminal after "accepted") are read on below */
+                    const guint w = kx.ro_watch;
+                    kx.ro_watch = 0;                   /* a line that ends the continuation does not remove this source */
+                    if (!reoffer_cont_line()) return G_SOURCE_REMOVE;
+                    kx.ro_watch = w;
+                    continue;
+                }
                 if (kx.ro_n < sizeof(kx.ro_line)) kx.ro_line[kx.ro_n] = b[i];
                 kx.ro_n++;
             }
@@ -2068,7 +2096,10 @@ static gboolean reoffer_watch(gint fd, GIOCondition cond, gpointer data)
         if (r < 0 && errno == EINTR) continue;
         if (r < 0 && errno == EAGAIN) return G_SOURCE_CONTINUE;
         kx.ro_watch = 0;
-        reoffer_cont_end("closed its request before the take's outcome (it may hold the panel): nobody else is asked",
+        reoffer_cont_end(kx.cont.stage == 0 ? "closed its request before its first answer (the take may have begun and "
+                                              "hold the panel): nobody else is asked"
+                                            : "closed its request before the take's outcome (it may hold the panel): "
+                                              "nobody else is asked",
                          r < 0 ? strerror(errno) : NULL);
         return G_SOURCE_REMOVE;
     }
@@ -2078,8 +2109,13 @@ static void reoffer_cont_watch(void)
     snprintf(kx.ro_line, sizeof(kx.ro_line), "%s", kx.cont.part);
     kx.ro_n = strlen(kx.ro_line);
     kx.ro_watch = g_unix_fd_add(kx.cont.fd, G_IO_IN | G_IO_HUP | G_IO_ERR, reoffer_watch, NULL);
-    LOG("kms: panel re-offer from %s: awaiting %s's take (accepted, not finished): this instance goes on once it ends "
-        "proven free; nobody else is asked meanwhile", panel.id, kx.cont.target);
+    if (kx.cont.stage == 0)
+        LOG("kms: panel re-offer from %s: awaiting %s's answer (its take request was sent; no answer within the bound): "
+            "this instance goes on once it proves %s free; nobody else is asked meanwhile", panel.id, kx.cont.target,
+            kx.cont.target);
+    else
+        LOG("kms: panel re-offer from %s: awaiting %s's take (accepted, not finished): this instance goes on once it "
+            "ends proven free; nobody else is asked meanwhile", panel.id, kx.cont.target);
 }
 
 /* on the main loop once the thread is done: the sink is this loop's again; the loop's part of the transition and its

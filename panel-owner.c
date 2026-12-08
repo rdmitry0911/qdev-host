@@ -660,6 +660,11 @@ int panel_take_terminal(const char *line)
     return !strncmp(line, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(line, "err clean:", 10) ? PANEL_TAKE_FAILED
                                                                                            : PANEL_TAKE_PENDING;
 }
+int panel_take_first(const char *line)
+{
+    return !strncmp(line, "ok taken", 8) ? PANEL_TAKE_TAKEN
+         : !strncmp(line, "err", 3) && !busy_may_take(line) ? PANEL_TAKE_REFUSED : PANEL_TAKE_PENDING;
+}
 /* legacy: "panel take", whose one reply comes when the take ended (accept_ms is timeout_ms).  keep (R2 finding 1): an
  * accepted take whose terminal did not come in time leaves its socket open in keep->fd, the line's bytes in keep->part */
 static int take_ex(const char *socket_path, bool legacy, int accept_ms, int timeout_ms, char *reply, size_t n,
@@ -714,7 +719,15 @@ static int take_ex(const char *socket_path, bool legacy, int accept_ms, int time
     char got[PANEL_REPLY_MAX];
     int r = read_line(fd, got, sizeof(got), first);
     if (r) {
-        close(fd);
+        /* R3 (audit HOLD 20261208T174321Z finding 2): the whole notify request went; its first answer did not come in
+         * time (or this thread came late to it): the request stays the caller's - its socket and the line's bytes in
+         * keep, its answer still to be read */
+        const bool kept = r == -ETIMEDOUT && keep && !legacy;
+        if (kept) {
+            keep->fd = fd;
+            keep->stage = 0;
+            snprintf(keep->part, sizeof(keep->part), "%s", got);
+        } else close(fd);
         snprintf(reply, n, "sent; %s before its first answer (%.0f ms)", line_err(r), mono_ms() - t0);
         return PANEL_TAKE_PENDING;
     }
@@ -727,13 +740,13 @@ static int take_ex(const char *socket_path, bool legacy, int accept_ms, int time
     if (strcmp(got, "accepted")) {
         close(fd);
         snprintf(reply, n, "%s", got);
-        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN
-             : !strncmp(got, "err", 3) && !busy_may_take(got) ? PANEL_TAKE_REFUSED : PANEL_TAKE_PENDING;
+        return panel_take_first(got);
     }
     if (accepted) *accepted = true;
     r = read_line(fd, got, sizeof(got), end);
     if (r == -ETIMEDOUT && keep) {                 /* its terminal still to come: the caller reads it */
         keep->fd = fd;
+        keep->stage = 1;
         snprintf(keep->part, sizeof(keep->part), "%s", got);
     } else close(fd);
     if (r) {
@@ -769,10 +782,20 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
 {
     return panel_failover_ex(owner_file, tmpl, ring_cmd, from, orphan_only, total_ms, NULL, msg, n);
 }
+/* R3 (audit HOLD 20261208T174321Z finding 1): a candidate this continuation passed, recorded in its skip list (once);
+ * false: the list is full (the candidate is not recorded) */
+static bool cont_pass(panel_failover_cont_t *cont, const char *id)
+{
+    if (!cont) return true;
+    for (int k = 0; k < cont->nskip; k++) if (!strcmp(cont->skip[k], id)) return true;
+    if (cont->nskip >= PANEL_FAILOVER_SKIP_MAX) return false;
+    memcpy(cont->skip[cont->nskip++], id, PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
+    return true;
+}
 int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                       int total_ms, panel_failover_cont_t *cont, char *msg, size_t n)
 {
-    if (cont) { cont->fd = -1; cont->target[0] = cont->part[0] = 0; }
+    if (cont) { cont->fd = -1; cont->stage = 0; cont->target[0] = cont->part[0] = 0; }
     char cur[PANEL_ID_MAX], ring[PANEL_HISTORY_MAX * 4][PANEL_ID_MAX], hist[PANEL_HISTORY_MAX][PANEL_ID_MAX];
     char cand[PANEL_HISTORY_MAX * 5][PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
     const double deadline = mono_ms() + (total_ms > 0 ? total_ms : 0);
@@ -859,8 +882,11 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
     char tried[1024] = "";
     size_t tu = 0;
     const char *spent = "";
+    /* R3 (audit HOLD 20261208T174321Z finding 1): every candidate passed below is recorded in cont (PASSED), so a
+     * resumed call goes on after it in this order - the candidates before a pending target are not asked again */
+#define PASSED() { if (!cont_pass(cont, cand[i])) goto skip_full; continue; }   /* the for loop's next candidate */
     for (int i = 0; i < nc; i++) {
-        /* R2 finding 1: a candidate this continuation already proved free (its take failed clean) is not asked again */
+        /* R2 finding 1: a candidate this continuation already passed is not asked again */
         bool skipped = false;
         for (int k = 0; cont && k < cont->nskip && !skipped; k++) skipped = !strcmp(cont->skip[k], cand[i]);
         if (skipped) continue;
@@ -877,19 +903,19 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
             int again = at_most(budget_left(cdl), budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS);
             if (again > 0) {
                 panel_probe_t q = panel_probe(tmpl, cand[i], again);
-                if (q.seen == PANEL_SEEN_GONE) continue;
+                if (q.seen == PANEL_SEEN_GONE) PASSED();
             }                                      /* anything else: p stays WAITING (held) */
         }
         char ptext[400];
         switch (panel_decide(&p)) {
         case PANEL_GONE:
         case PANEL_SILENT:                         /* no instance answers: skipped (PH-48) */
-            continue;
+            PASSED();
         case PANEL_ERROR:                          /* LOW-4: this candidate cannot be probed: skipped, named */
             if (tu < sizeof(tried))
                 tu += (size_t)snprintf(tried + tu, sizeof(tried) - tu, "; %s: skipped: %s", cand[i],
                                        panel_probe_text(&p, ptext, sizeof(ptext)));
-            continue;
+            PASSED();
         case PANEL_HOLD:
             /* take-present R7 (L124 review F1), R8: a waiting candidate (its status waits for its panel transition), two
              * answering instances of which one is the owner, or sockets not all probed: it may hold the panel - not a
@@ -902,7 +928,7 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
                          panel_probe_text(&p, ptext, sizeof(ptext)), tried);
             return PANEL_FAILOVER_PENDING;
         case PANEL_LIVE:
-            if (p.answered >= 2) continue;         /* LOW-5: every answer standby - proven free, and no single socket */
+            if (p.answered >= 2) PASSED();         /* LOW-5: every answer standby - proven free, and no single socket */
             break;
         }
         snprintf(sock, sizeof(sock), "%s", p.path);
@@ -940,8 +966,8 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
                 snprintf(msg, n, "pending: %s has a panel transition that may take the panel (%s); nobody else is asked%s",
                          cand[i], rep, tried);
             else
-                snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s); nobody else is asked%s",
-                         cand[i], rep, tried);
+                snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s%s); nobody else is asked%s",
+                         cand[i], rep, cont && cont->fd >= 0 ? "; its answer is awaited" : "", tried);
             if (cont && cont->fd >= 0) memcpy(cont->target, cand[i], PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
             return PANEL_FAILOVER_PENDING;
         }
@@ -949,8 +975,14 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
         if (tu < sizeof(tried))
             tu += (size_t)snprintf(tried + tu, sizeof(tried) - tu, "; %s: %s%s", cand[i], legacy ? "legacy take: " : "",
                                    q < 0 ? strerror(-q) : rep);
+        PASSED();
     }
+#undef PASSED
     snprintf(msg, n, "none: no ring guest took the panel%s%s", tried, spent);
+    return PANEL_FAILOVER_NONE;
+skip_full:                                         /* R3: a passed candidate not recorded: a resumed call would ask it */
+    snprintf(msg, n, "none: the re-offer's list of candidates passed is full (%d): nobody else is asked%s",
+             PANEL_FAILOVER_SKIP_MAX, tried);
     return PANEL_FAILOVER_NONE;
 }
 
