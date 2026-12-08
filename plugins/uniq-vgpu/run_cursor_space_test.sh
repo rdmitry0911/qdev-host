@@ -2,7 +2,9 @@
 # UVG-CURSOR-SPACE-01 (apple-virgl L61, D-CURSOR-1X-EDGE): production uniq-vgpu get_cursor, the PG cursor position in
 # scanout pixels. QMetal's cursor-position read is the one boundary double. No GPU, guest or host process.
 set -euo pipefail
-qmetal_include=${QMETAL_INCLUDE:-/srv/project/_l61_qinc/include}
+# QMETAL_INCLUDE (required): a QMetal include directory that matches this tree's plugin (e.g. QMetal main's include/).
+# There is no default: the old one (/srv/project/_l61_qinc/include) no longer exists.
+qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory matching this plugin, e.g. QMetal main include/> is required}
 # the vendored libvfio-user's headers of this tree (vfu_irq_trigger_index); only declarations are used
 vfu_include=${VFU_INCLUDE:-third_party/libvfio-user/include}
 output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
