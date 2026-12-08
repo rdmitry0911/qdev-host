@@ -4,7 +4,8 @@
 # tools/kms-panel-test.c (-DKPT_LIB), moved by the qdev-panelctl binary (built first).
 set -euo pipefail
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}
-output_dir=${OUTPUT_DIR:-/tmp/panel-handover-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/panel-handover-out.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cflags="-std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread -I. ${EXTRA_CFLAGS:-}"
 cc $cflags -o "$output_dir/qdev-panelctl" tools/qdev-panelctl.c panel-owner.c

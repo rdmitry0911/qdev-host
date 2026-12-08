@@ -2,7 +2,8 @@
 # KMS-ZC-FLIP-01 revision 2: production qdev-host zero-copy negotiation, KMS allow-switch double.
 set -euo pipefail
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}   # the in-tree libvfio-user (the Makefile's VFU_PREFIX), as the other runners
-output_dir=${OUTPUT_DIR:-/tmp/kms-zc-negotiation-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/kms-zc-negotiation.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
   -I. -I"$vfu_prefix/include/vfio-user" $(pkg-config --cflags gio-unix-2.0 glib-2.0 libdrm) \

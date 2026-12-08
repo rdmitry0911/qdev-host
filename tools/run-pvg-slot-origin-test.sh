@@ -2,7 +2,8 @@
 # CPU-only production slot controls with a capturing QMetal boundary double.
 set -euo pipefail
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}
-out=${OUTPUT_DIR:-/tmp/pvg-slot-origin-test}
+out=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$out" ] || { out=$(mktemp -d /tmp/pvg-slot-origin.XXXXXX); trap 'rm -rf -- "${out:?}"' EXIT; }
 : "${QMETAL_INCLUDE:?set QMETAL_INCLUDE to the reviewed QMetal headers}"
 mkdir -p "$out"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \

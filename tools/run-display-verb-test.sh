@@ -4,7 +4,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}
-output_dir=${OUTPUT_DIR:-/tmp/display-verb-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/display-verb.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cflags="-std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread -I. ${EXTRA_CFLAGS:-}"
 cc $cflags -I"$vfu_prefix/include/vfio-user" $(pkg-config --cflags gio-unix-2.0 glib-2.0 libdrm) \
