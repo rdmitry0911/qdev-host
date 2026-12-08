@@ -136,6 +136,14 @@
  *         latched: the guest's BAR0, "panel status" and "frame" answer within 250 ms, no frame fetched, no master-only
  *         ioctl; a "panel release" sent meanwhile waits for the mode set (no "err busy"); then the mode set, the
  *         release answered, the frames going on
+ *   L124 D-KMS-OPEN-BEFORE-VFU (laptop journal 2026-12-07/08: the --kms open's connector probe waited 16-27 s in the
+ *   kernel before the vfio-user socket was made; the VM's start waited for it):
+ *   PH-51 main's start (host_start, the production order) with --kms-standby while the card's open (kms_probe) waits in
+ *         the kernel model: the vfio-user and control sockets exist within 250 ms, "panel status" answers "standby" within
+ *         1 s of the latch (the plugin's setup waits at most 500 ms for the EDID), then a guest's 5 BAR0 reads are
+ *         answered within 250 ms each, no master-only ioctl; a "panel take" sent
+ *         meanwhile waits for the open, then takes; the plugin was set up without the EDID (bound 0.5 s), the card opened
+ *   PH-51b the same start with --kms: once its card is open it takes the panel from the recorded owner
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -170,11 +178,13 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int slow_id, slow_set_master_ms;                                        /* L124 PANEL-BAR0-01 */
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
+       KP_LATCH_PROBE };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
 void kpt_mode(int w, int h);
+void kpt_device(const char *card);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...) __attribute__((format(printf, 2, 3)));
@@ -215,6 +225,7 @@ static char log_to[320];                           /* PH-25/26: the instance's l
 static char vfu_plugin[512], vfu_client[512];      /* PH-32..: the test-v2 plugin and tools/vfu-test-client */
 static bool with_vfu;                              /* PH-32..: the instance serves a guest's BAR0 (setup_vfu) */
 static bool with_mode64;                           /* PH-50: the connector also lists 64x64 (kpt_mode) */
+static bool real_start;                            /* PH-51: the instance starts as main does (host_start) */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -231,6 +242,17 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
     host_log_activate();
     opt.control = ctl; opt.vm_name = name;
     kpt_ctl_probe(ctl);                            /* PH-20: a master granted before the socket exists is recorded */
+    if (real_start) {                              /* PH-51: main's own start (host_start); its card opened by kms_probe */
+        static char vsock[400];
+        snprintf(vsock, sizeof(vsock), "%s/%s-%s/dev.sock", dir, id, dev);
+        opt.kms = "/dev/dri/test-card:eDP-1"; opt.kms_standby = kms_mode_arg == 2;
+        opt.plugin = vfu_plugin; opt.plugin_args = "fps=30,mode=128x128"; opt.socket = vsock;
+        kpt_device("/dev/dri/test-card");
+        host_start();
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        g_main_loop_run(loop);
+        _exit(4);
+    }
     listeners = g_ptr_array_new(); exports = g_ptr_array_new(); disp.sinks = g_ptr_array_new();
     if (kms_mode_arg) {                            /* 1: --kms; 2: --kms --kms-standby */
         opt.kms = "/dev/dri/test-card:Test-1";
@@ -1986,6 +2008,68 @@ int main(int argc, char **argv)
         latch_arm(-1, KP_LATCH_NONE);
         kill(p122, SIGTERM); reap(p122, false);
         kill(p121, SIGTERM); reap(p121, false);
+
+        /* PH-51 L124 D-KMS-OPEN-BEFORE-VFU: main's start (host_start) while the card's open waits in the kernel */
+        {
+            char log151[400], g51[400], st51[PANEL_REPLY_MAX], take51[PANEL_REPLY_MAX];
+            snprintf(log151, sizeof(log151), "%s/151.log", dir);
+            snprintf(g51, sizeof(g51), "%s/151.guest", dir);
+            snprintf(vs, sizeof(vs), "%s/151-gpu0r/dev.sock", dir);
+            int holder0 = M->holder;
+            latch_arm(-2, KP_LATCH_PROBE);
+            snprintf(log_to, sizeof(log_to), "%s", log151);
+            real_start = true;
+            pid_t p151 = spawn("151", "gpu0r", 2, false);
+            real_start = false; log_to[0] = 0;
+            bool entered = latch_wait_entered(5000);
+            t0 = now_ms();
+            char cs[400];
+            snprintf(cs, sizeof(cs), "%s/151-gpu0r/control.sock", dir);
+            bool socks = wait_path(vs, 1000) && wait_path(cs, 1000);
+            double sock_ms = now_ms() - t0;
+            /* the main loop serves both once the plugin is set up: at most the EDID bound (500 ms) after the latch */
+            bool st_ok = request_within("151", "panel status", st51, sizeof(st51), 1000);
+            double st_ms = now_ms() - t0;
+            areq_t take = async_request("151", "panel take", 0, 10000);
+            pid_t gp = bar0_guest("151", 0, 5, 250, 20, g51);
+            guest_t g = bar0_result(gp, g51);
+            bool still = !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST);
+            while (now_ms() - t0 < 1600) usleep(10000);   /* past the plugin setup's EDID bound (500 ms) */
+            int during = __atomic_load_n(&M->during_latch, __ATOMIC_SEQ_CST);
+            check(entered && socks && sock_ms <= 250 && st_ok && !strcmp(st51, "standby") && st_ms <= 1000 &&
+                  g.rc == 0 && g.reads == 5 && g.max_ms <= 250 && still && during == 0 && M->holder == holder0,
+                  "PH-51 the card's open latched (entered %d): the vfio-user and control sockets within %.0f ms (bound "
+                  "250; made %d), panel status '%s' %.0f ms after the latch (bound 1000: the EDID's 500), the guest's "
+                  "BAR0 %d of 5 reads (slowest %.1f ms, exit %d), master-only ioctls meanwhile %d, master %d (before %d)",
+                  entered, sock_ms, socks, st_ok ? st51 : "(no answer)", st_ms, g.reads, g.max_ms, g.rc, during,
+                  M->holder, holder0);
+            latch_open();
+            double take_ms = async_result(take, take51, sizeof(take51));
+            /* the latched open has seen the release (it polls every 10 ms) before the latch is re-armed below: once
+             * 151's control socket answers, its start went on */
+            char st51b[PANEL_REPLY_MAX];
+            for (double t1 = now_ms(); now_ms() - t1 < 5000 && !request_within("151", "panel status", st51b,
+                                                                              sizeof(st51b), 250);) usleep(20000);
+            check(!strncmp(take51, "ok taken", 8) && M->holder == p151 && !strcmp(owner(), "151\n") &&
+                  !strcmp(status("151"), "owner") && log_has(log151, "the panel's EDID is not known", 1000) &&
+                  log_has(log151, "eDP-1: crtc 37", 1000),
+                  "PH-51 then: the \"panel take\" sent meanwhile waited for the open: '%s' after %.0f ms; master %d (151 "
+                  "is %d), display-owner '%s'; the plugin set up without the EDID and the card opened (log %s)", take51,
+                  take_ms, M->holder, p151, owner(), log151);
+            latch_arm(-1, KP_LATCH_NONE);
+            /* PH-51b the same start with --kms (no latch): once open, it takes the panel from the recorded owner */
+            real_start = true;
+            pid_t p152 = spawn("152", "gpu0r", 1, false);
+            real_start = false;
+            bool took = false;
+            for (double t1 = now_ms(); now_ms() - t1 < 5000 && !took; usleep(20000))
+                took = M->holder == p152 && !strcmp(owner(), "152\n");
+            check(took && !strcmp(status("152"), "owner") && !strcmp(status("151"), "standby"),
+                  "PH-51b the start with --kms takes the panel once its card is open: master %d (152 is %d), display-owner "
+                  "'%s', 151 %s", M->holder, p152, owner(), status("151"));
+            kill(p152, SIGTERM); reap(p152, false);
+            kill(p151, SIGTERM); reap(p151, false);
+        }
         check(M->denied == 0, "PH-32..38 no master-only ioctl by a process without master (%d)", M->denied);
     }
     printf("%u checks, %u failed\n", checks, failures);
