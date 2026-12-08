@@ -24,6 +24,9 @@ kms_t *kms_open_standby(const char *spec, bool verbose);
 kms_t *kms_new(const char *spec, bool verbose);
 int kms_probe(kms_t *k);
 bool kms_opened(kms_t *k);                         /* its card is open (kms_probe, kms_open_standby) */
+/* why kms_probe refused ("no card: open PATH: ERRNO", "no KMS device: ...", "no connector: NAME not found on PATH",
+ * "no CRTC: ...", or the DRM master drop), NULL when it did not */
+const char *kms_probe_failed(kms_t *k);
 /* PANEL-HANDOVER-01: several instances may open one connector; the one holding DRM master shows its scanout.
  *   kms_take: drmSetMaster (0, or -errno: -EBUSY while another process holds it), DPMS on.  The CRTC as found at the
  *     first take is what kms_close restores.  Nothing is presented yet: the caller hands the current scanout to
