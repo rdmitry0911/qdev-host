@@ -571,6 +571,68 @@ static void sh_copy_main_thread(void)
     fixture_finish();
 }
 
+/* L118 KMS-OWNER-FRAME-IOCTLS R2 (audit HOLD 20261208T065545Z: "exercise creation failure with the modeled ioctl held
+ * ... also exercise a held KX_SCANOUT off as well as wake-on").  The guest's display sleeps (scanout off) while the
+ * zero-copy CRTC off waits in the kernel double: SH-14 with its KX_SCANOUT thread, SH-14b with the first creation of
+ * that thread refused (EAGAIN, -Wl,--wrap=pthread_create, one-shot).  The frame's dispatch returns within 250 ms, the
+ * CRTC off is entered off the dispatching thread (SH-14b: after a retry), the slot stays scanned and nothing is fetched
+ * while it is held; once the latch opens the off is applied.  On RED a guard thread opens the latch after 1.5 s. */
+static int fail_create_once;
+int __real_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
+int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
+{
+    if (__atomic_exchange_n(&fail_create_once, 0, __ATOMIC_SEQ_CST)) return EAGAIN;
+    return __real_pthread_create(t, a, fn, arg);
+}
+static void sh_off_latched(bool fail_create)
+{
+    const char *id = fail_create ? "SH-14b" : "SH-14";
+    fixture_init_mode(true);
+    kzs_fire_idle();
+    check(on_screen() == 0 && kms_zero_copy(kms) && fetches == 1, "%s precondition: slot 0 scanned zero-copy", id);
+    kzs_latch_op("crtc-off");
+    __atomic_store_n(&guard_stop, 0, __ATOMIC_SEQ_CST);
+    pthread_t guard;
+    pthread_create(&guard, NULL, latch_guard, NULL);
+    p_no_pump = true;
+    __atomic_store_n(&fail_create_once, fail_create ? 1 : 0, __ATOMIC_SEQ_CST);
+    p_off_once = true;
+    double t0 = now_s();
+    produce();                                     /* the guest's display sleeps: its CRTC off latched */
+    double took_ms = (now_s() - t0) * 1e3;
+    bool refused = fail_create && !__atomic_load_n(&fail_create_once, __ATOMIC_SEQ_CST);
+    const double lim = now_s() + 2.0;              /* this loop goes on (a retry is its timer) */
+    while (!kzs_latch_entered() && now_s() < lim) { g_main_context_iteration(NULL, FALSE); usleep(1000); }
+    bool entered = kzs_latch_entered();
+    bool held_on = kx.kind == KX_SCANOUT && on_screen() == 0;
+    int f_off = fetches;
+    produce();                                     /* a frame meanwhile: batched, not fetched */
+    check((!fail_create || refused) && entered && took_ms <= 250 && held_on && fetches == f_off && f_off == 2 &&
+          fetch_violations == 0 && write_violations == 0,
+          "%s while the guest's scanout off is latched%s: the dispatch returned in %.0f ms (bound 250), the CRTC off "
+          "entered %d, slot 0 still scanned %d, nothing fetched (%d -> %d), violations %d/%d", id,
+          fail_create ? " and its first thread refused" : "", took_ms, entered, held_on, f_off, fetches,
+          fetch_violations, write_violations);
+    kzs_latch_open();
+    p_no_pump = false;
+    bool done = false;
+    for (int i = 0; i < 8; i++) {                  /* the off, then the batched frame (a wake), until quiet */
+        done = kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    __atomic_store_n(&guard_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(guard, NULL);
+    check(done && fetches == f_off + 1 && disp.cur.enabled && on_screen() == front && front != 0 &&
+          fetch_violations == 0 && write_violations == 0,
+          "%s once the latch opened: the off applied, then one fetch of the batched frame (fetches %d -> %d), it is on "
+          "screen (slot %d, front %d), violations %d/%d", id, f_off, fetches, on_screen(), front, fetch_violations,
+          write_violations);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -587,6 +649,8 @@ int main(void)
     sh_wake_latched(false);
     sh_wake_latched(true);
     sh_copy_main_thread();
+    sh_off_latched(false);                         /* R2 */
+    sh_off_latched(true);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
