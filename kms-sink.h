@@ -105,6 +105,20 @@ void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int
  * memfd).  A refused mode set leaves it owed, as kms_update does (tried again by the next update). */
 bool kms_update_owes_mode(const kms_t *k);
 void kms_update_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride);
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode sets the sink's own zero-copy flip refusals escalate to - the
+ * SETCRTC (or scaled commit) after 3 refused flips, the scaled exits (copied SETCRTC, then CRTC off) after a refused
+ * scaled re-commit or ZC_SCALED_RETRIES transient refusals, and their park retry - may wait in the kernel.  With an
+ * owner hook (kms_set_escalate) such a step reached while the sink is not held (the owner's loop: its retry timers, a
+ * flip event, the owner's flip) is not run there: it is owed (kms_escalation_owed), the wanted slot stays latched (the
+ * fetch gate shut, as while a flip is refused), no retry timer runs, and ask(ctx) is called once - it must not call
+ * into the sink; the owner then holds the sink and calls kms_escalate_snapshot on its own thread, pix a snapshot of the
+ * current scanout as kms_scanout_snapshot's (read by a copied exit instead of the plugin's mapping; none or too small:
+ * that exit shows black).  It runs the owed step with its state checked again; the fetch_ready callback, when the gate
+ * opens, is queued for kms_unhold.  A sink held (the owner's thread) or without a hook runs the step at once, as before.
+ * kms_release ends an owed step (nothing of ours is scanned any more). */
+void kms_set_escalate(kms_t *k, void (*ask)(void *), void *ctx);
+bool kms_escalation_owed(const kms_t *k);
+void kms_escalate_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride);
 void kms_stats(kms_t *k, FILE *out, bool reset);
 /* Capture the currently scanned-out buffer for asynchronous PPM output. The
  * optional callback reports the completed output, including any I/O failure. */
