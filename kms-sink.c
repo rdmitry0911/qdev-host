@@ -73,7 +73,13 @@ struct kms {
     unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
     unsigned zc_retry_ms;                          /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: the interval zc_retry was armed
                                                     * with (16, or ZC_PARK_RETRY_MS after a refused escalation): what
-                                                    * kms_unhold arms it with again */
+                                                    * kms_unhold arms it with again; set only by zc_retry_set (R2) */
+    /* R2 (QMAC 20261208T150215Z finding 2): the unscaled refusals other than EBUSY of the wanted slot zc_hard_slot (a
+     * zc_want; another wanted slot counts afresh) - the slow retry's entry (the third) and its one notice
+     * (zc_slow_noted); zc_refusals (all refusals, EBUSY too) still decides the escalation itself, as before */
+    unsigned zc_hard;
+    int zc_hard_slot;
+    bool zc_slow_noted;
     void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
@@ -173,15 +179,31 @@ static void zc_slot_free(kms_t *k, int i)
     memset(z, 0, sizeof(*z));
 }
 
+/* L124 D-KX-REFUSED-FLIP-RETRY-RATE R2 (QMAC 20261208T150215Z finding 1): the one place the refused-flip retry is
+ * armed or dropped.  ms > 0: a retry of zc_want wanted every ms - an armed one of that interval is kept (its deadline
+ * not postponed by another attempt), one of another interval replaced; ms 0: none wanted (the wanted slot shown, in
+ * flight, or no longer wanted) - dropped.  On a held sink (a transition's thread) zc_retry is only 0 or SRC_HELD (kms_hold
+ * took every source off the loop): only the interval is recorded, kms_unhold arms it; no GLib call. */
+static gboolean zc_retry_cb(gpointer data);
+static void zc_retry_set(kms_t *k, unsigned ms)
+{
+    if (ms && k->zc_retry && k->zc_retry_ms == ms) return;
+    src_drop(&k->zc_retry);                        /* SRC_HELD: forgotten only */
+    k->zc_retry_ms = ms;
+    if (ms) k->zc_retry = SRC_ARM(k, g_timeout_add(ms, zc_retry_cb, k));
+}
+static void zc_hard_reset(kms_t *k) { k->zc_hard = 0; k->zc_hard_slot = 0; k->zc_slow_noted = false; }
+
 /* only once nothing of ours scans the imports (after SETCRTC to another fb or off, or at close) */
 static void zc_release(kms_t *k)
 {
-    src_drop(&k->zc_retry);
+    zc_retry_set(k, 0);
     src_drop(&k->zc_park);
     if (k->zc_pend) flip_abandon(k);              /* the commit that replaced it completed it; its event is swallowed */
     for (int i = 0; i < ZC_N; i++) zc_slot_free(k, i);
     k->zc_scan = k->zc_pend = k->zc_want = 0;
     k->zc_refusals = 0;
+    zc_hard_reset(k);
     k->zero_copy = false;
     k->geo.scaled = false;
 }
@@ -349,6 +371,7 @@ static bool zc_modeset(kms_t *k, int i, const drmModeModeInfo *mode, const fit_t
     }
     flip_abandon(k);                               /* any flip in flight (copied or ours) is completed by this commit */
     k->zc_scan = i + 1; k->zc_pend = k->zc_want = 0; k->zc_refusals = 0;
+    zc_hard_reset(k); zc_retry_set(k, 0);          /* R2: the wanted slot is shown: no retry of it */
     k->zero_copy = true; k->mode_set = true;
     k->geo.scaled = f != NULL;                     /* SETCRTC puts the primary plane back to the whole mode */
     if (f) {
@@ -414,6 +437,7 @@ static void zc_off_or_park(kms_t *k, bool report)
     if (report) LOG("zero-copy: the copied mode set and CRTC off both refused (%s): the device memfd stays on screen, no new "
                     "frame is fetched; retried every %d ms", strerror(drm_err(r)), ZC_PARK_RETRY_MS);
     k->zc_refusals = 0;
+    zc_hard_reset(k);
     k->zc_park = SRC_ARM(k, g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k));
 }
 
@@ -431,7 +455,7 @@ static void zc_off_or_park(kms_t *k, bool report)
  * acknowledged.  One line for the transition (per geometry), one when parked. */
 static void zc_scaled_exit(kms_t *k, const char *why, int err)
 {
-    src_drop(&k->zc_retry);
+    zc_retry_set(k, 0);
     zc_unpark(k);
     if (why) {
         if (!(k->scale_refused.w == k->sw && k->scale_refused.h == k->sh && k->scale_refused.mw == k->mode.hdisplay &&
@@ -453,50 +477,60 @@ static gboolean zc_park_cb(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* R2 (QMAC 20261208T150215Z findings 2, 3): the retry interval once an unscaled flip and its SETCRTC were both refused.
+ * The first two refusals other than EBUSY of the wanted slot keep the flip rate (16 ms); from the third (zc_hard) the
+ * retry is ZC_PARK_RETRY_MS, the scaled exits' accepted park interval - an owner choice that bounds the modeset retries
+ * of a refusal that persists, not a kernel property: a refusal other than EBUSY can be transient (drm_plane.c
+ * drm_mode_page_flip_ioctl: ENOMEM allocating the event; drm_atomic_helper.c: ENOMEM allocating the state), and such a
+ * transient refusal is then retried up to one nominal interval later (a held sink starts the interval afresh at
+ * kms_unhold; the loop and the ioctls add their own time).  A new scanout or a flip event still tries at once.  One line
+ * when the slow retry is entered for that slot, naming the refusals seen. */
+static unsigned zc_refused_retry_ms(kms_t *k, int flip_err)
+{
+    if (k->zc_hard < 3) return 16;
+    if (!k->zc_slow_noted)
+        LOG("zero-copy: the flip to the wanted slot (%s; %u refusals other than EBUSY of it) and the mode set to it (its "
+            "error above) refused: the old frame stays; retried every %d ms (nominal), or at once on a new scanout or "
+            "flip event", strerror(flip_err), k->zc_hard, ZC_PARK_RETRY_MS);
+    k->zc_slow_noted = true;
+    return ZC_PARK_RETRY_MS;
+}
 /* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
  * after 3 refusals by a SETCRTC to it - still no dark frame, the old fb is removed only after the switch; that SETCRTC
- * refused too: retried every ZC_PARK_RETRY_MS, not at the flip rate) */
+ * refused too: retried at zc_refused_retry_ms).  R2: the retry's interval through zc_retry_set only */
 static void zc_try_flip(kms_t *k)
 {
     if (k->zc_pend || !k->zc_want) return;
-    if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; return; }
+    if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; zc_hard_reset(k); zc_retry_set(k, 0); return; }
     int r = drmModePageFlip(k->fd, k->crtc_id, k->zc[k->zc_want - 1].fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r == 0) {
         k->zc_pend = k->zc_want; k->zc_want = 0; k->zc_refusals = 0;
+        zc_hard_reset(k); zc_retry_set(k, 0);      /* R2: in flight: its event, not a timer, goes on */
         k->flip_pending = true; k->flip_failed = false;
         return;
     }
     int e = drm_err(r);
     if (!k->flip_failed) LOG("zero-copy page flip: %s (the old frame stays; retried)", strerror(e));
     k->flip_failed = true;
+    if (e != EBUSY && !k->geo.scaled) {            /* R2: counted for the slot it was for */
+        if (k->zc_hard_slot != k->zc_want) { zc_hard_reset(k); k->zc_hard_slot = k->zc_want; }
+        k->zc_hard++;
+    }
     if (++k->zc_refusals >= 3 && e != EBUSY) {
         /* the acknowledged placement: a scaled scanout is re-committed scaled (SETCRTC cannot scan a smaller fb) */
         fit_t f = { k->geo.dx, k->geo.dy, k->geo.dw, k->geo.dh };
         const char *why = "page flip"; int err = e;
         if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
         if (k->geo.scaled) { zc_scaled_exit(k, why, err); return; }
-        /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: the flip (not EBUSY) and its SETCRTC are both refused - by the kernel's checks
-         * of this request against the current state (drm_plane.c drm_mode_page_flip_ioctl; SETCRTC is a blocking commit,
-         * no "not now"), so retrying it unchanged at the flip rate cannot pass: no compositor re-issues a refused modeset
-         * on a timer (mutter: one mode-set fallback on EINVAL; Xorg modesetting, wlroots: none).  The old frame stays and
-         * the slot latched; the retry is the slow safety one, ZC_PARK_RETRY_MS as the scaled exits' park.  A new scanout
-         * (kms_scanout) or a flip event still tries at once; EBUSY keeps the flip rate */
-        if (k->zc_refusals == 3)
-            LOG("zero-copy: the mode set to the refused slot was refused too: the old frame stays; retried every %d ms (a "
-                "refusal other than EBUSY does not pass by itself)", ZC_PARK_RETRY_MS);
-        if (!k->zc_retry) {
-            k->zc_retry_ms = ZC_PARK_RETRY_MS;
-            k->zc_retry = SRC_ARM(k, g_timeout_add(ZC_PARK_RETRY_MS, zc_retry_cb, k));
-        }
+        /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: the flip (not EBUSY) and its SETCRTC both refused: the old frame stays and
+         * the slot latched; the retry's interval: zc_refused_retry_ms */
+        zc_retry_set(k, zc_refused_retry_ms(k, e));
         return;
     } else if (k->geo.scaled && k->zc_refusals >= ZC_SCALED_RETRIES) {
         zc_scaled_exit(k, "page flip", e);       /* a transient refusal is retried, but not without end */
         return;
     }
-    if (!k->zc_retry) {
-        k->zc_retry_ms = 16;
-        k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
-    }
+    zc_retry_set(k, 16);
 }
 static gboolean zc_retry_cb(gpointer data)
 {
@@ -1722,7 +1756,8 @@ void kms_unhold(kms_t *k)
     if (!k || !k->held) return;
     k->held = false;
     if (k->ev_watch == SRC_HELD) k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
-    if (k->zc_retry == SRC_HELD)                   /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: at the interval it was armed with */
+    if (k->zc_retry == SRC_HELD)                   /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: at the interval last wanted
+                                                    * (zc_retry_set, R2: also while held); a fresh nominal interval */
         k->zc_retry = g_timeout_add(k->zc_retry_ms ? k->zc_retry_ms : 16, zc_retry_cb, k);
     if (k->zc_park == SRC_HELD) k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
     if (k->zc_ready_idle == SRC_HELD) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
