@@ -69,9 +69,34 @@ static void s_prime(int prime, uint32_t handle);
 #define KCT_ADDFB2_HOOK(id, w, h) s_addfb2(id, w, h)
 #define KCT_UDMABUF_HOOK(fd, c) s_udmabuf(fd, c)
 #define KCT_PRIME_HOOK(prime, h) s_prime(prime, h)
+#ifdef KZS_LIB
+/* Test-only: stop the production release at its CRTC-off ioctl, before the kernel changes scanout. */
+static int s_master_hook(int fd, const char *op);
+#define KCT_MASTER_HOOK(fd, op) s_master_hook(fd, op)
+#endif
 #define main kms_cursor_test_main_unused
 #include "kms-cursor-test.c"
 #undef main
+#ifdef KZS_LIB
+static int s_latch_arm, s_latch_entered, s_latch_release;
+static int s_master_hook(int fd, const char *op)
+{
+    (void)fd;
+    if (!strcmp(op, "crtc-off") && __atomic_exchange_n(&s_latch_arm, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&s_latch_entered, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 500 && !__atomic_load_n(&s_latch_release, __ATOMIC_SEQ_CST); ++i) usleep(10000);
+    }
+    return 0;
+}
+void kzs_latch_crtc_off(void)
+{
+    __atomic_store_n(&s_latch_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s_latch_release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s_latch_arm, 1, __ATOMIC_SEQ_CST);
+}
+bool kzs_latch_entered(void) { return __atomic_load_n(&s_latch_entered, __ATOMIC_SEQ_CST); }
+void kzs_latch_open(void) { __atomic_store_n(&s_latch_release, 1, __ATOMIC_SEQ_CST); }
+#endif
 /* which memfd range each import holds, as the kernel was told (UDMABUF_CREATE offset -> dma-buf fd -> PRIME handle ->
  * AddFB2 fb 2000 + handle): the oracle for "which producer slot is on screen" (kms-zc-scale-host-test.c) */
 static int64_t fd_off[1024], h_off[NSLOT];
