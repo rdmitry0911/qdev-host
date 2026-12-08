@@ -226,7 +226,28 @@ static void fixture_finish(void)
     disp_unmap(); g_ptr_array_free(disp.sinks, TRUE); g_ptr_array_free(listeners, TRUE);
     close(wake_fd); close(pfd); wake_fd = pfd = -1; kms = NULL;
 }
-static int fire_timers(int max) { int n = 0; while (n < max && kzs_fire_timers()) n++; return n; }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the owner's main-loop callbacks queued by the sink's own timers (its ask
+ * to begin a transition, when it has one), run with the sink's loop sources off the loop - held, as kx_pump's: its
+ * DRM-fd watch would read the memfd double and its timers are fired by hand.  A transition begun there holds the sink
+ * itself (its kx_done releases it); true then.  No owner callback queued: nothing runs, the sink as it was. */
+static bool owner_idle(void)
+{
+    if (kx.kind != KX_NONE) return false;
+    kms_hold(kms);
+    for (int i = 0; i < 4 && kx.kind == KX_NONE; i++) g_main_context_iteration(NULL, FALSE);
+    bool began = kx.kind != KX_NONE;
+    if (!began) kms_unhold(kms);
+    return began;
+}
+/* the sink's timer fired on this loop, then what the owner began from it - its thread, its loop part (kx_done), the
+ * fetch callback the sink queued for kms_unhold - as a real main loop would run them next */
+static void owner_settle(void)
+{
+    if (!owner_idle()) return;
+    kx_pump(2.0);
+    if (kzs_idle_queued()) kzs_fire_idle();
+}
+static int fire_timers(int max) { int n = 0; while (n < max && kzs_fire_timers()) { n++; owner_settle(); } return n; }
 
 /* SH-01/02: both display exits refused (parked), then acknowledged; SH-03: the copied mode set refused, the CRTC off
  * acknowledged */
@@ -804,6 +825,88 @@ static void sh_poll_resume_refused(void)
     p_poll_retain2 = false;
     fixture_finish();
 }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode sets the sink's own zero-copy flip refusals escalate to, each
+ * latched in the kernel double while the sink's timer fires on this (the BAR0 and control) loop:
+ *   SH-18  an exact (unscaled) scanout: its 3rd refused flip's SETCRTC to the wanted slot;
+ *   SH-18b a scaled scanout: the 3rd refused flip's scaled re-commit refused, the scaled exit's copied SETCRTC;
+ *   SH-18c both exits refused (parked): the park retry, the copied mode set refused again, its CRTC off.
+ * Each timer callback must return within 250 ms with that step on a transition's thread (kx.kind KX_SCANOUT; the
+ * fetch gate shut meanwhile: nothing fetched), and once the latch opens: SH-18 the wanted slot scanned, SH-18b the
+ * wanted frame on the copied screen, SH-18c dark; then the waiting frame fetched, no slot on screen written.  On RED a
+ * guard thread opens the latch after 1.5 s, so the callback's duration is measured, not hung. */
+static void sh_flip_escalation_latched(int variant)
+{
+    static const char *ids[] = { "SH-18", "SH-18b", "SH-18c" };
+    const char *id = ids[variant];
+    fixture_init_mode(variant == 0);
+    kzs_fire_idle();
+    bool pre = kms_zero_copy(kms) && on_screen() == 0 && kzs_scaled() == (variant != 0) && fetches == 1;
+    if (variant == 0) kzs_refuse(EINVAL, 0, 0, 0);          /* flips refused; the SETCRTC acknowledged */
+    else if (variant == 1) kzs_refuse(EINVAL, EINVAL, 0, 0); /* flips and the scaled re-commit refused */
+    else kzs_refuse(EINVAL, EINVAL, EINVAL, EINVAL);       /* both exits refused too: parked */
+    produce();                                     /* slot 1 fetched, its flip refused (the retry armed) */
+    int f1 = fetches;
+    if (variant == 2) {
+        fire_timers(3);                            /* the flip retries, the escalation, the exits: parked */
+        pre = pre && kzs_parked() && on_screen() == 0 && kx.kind == KX_NONE;
+        kzs_refuse(EINVAL, EINVAL, EINVAL, 0);     /* the copied mode set still refused; the CRTC off not */
+    }
+    kzs_latch_op(variant == 2 ? "crtc-off" : "setcrtc");
+    __atomic_store_n(&guard_stop, 0, __ATOMIC_SEQ_CST);
+    pthread_t guard;
+    pthread_create(&guard, NULL, latch_guard, NULL);
+    double worst = 0;
+    int fired = 0;
+    for (int i = 0; i < 4 && kx.kind == KX_NONE && !kzs_latch_entered(); i++) {
+        double t0 = now_s();
+        int f = kzs_fire_timers();                 /* the sink's retry (or park) timer on this loop */
+        double ms = (now_s() - t0) * 1e3;
+        if (!f) break;
+        fired++;
+        if (ms > worst) worst = ms;
+        t0 = now_s();
+        owner_idle();                              /* the owner's callback it queued, on this loop */
+        ms = (now_s() - t0) * 1e3;
+        if (ms > worst) worst = ms;
+    }
+    const double lim = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < lim) usleep(1000);
+    bool entered = kzs_latch_entered();
+    bool off_loop = kx.kind == KX_SCANOUT;
+    bool gate = disp.zc_wait && fetches == f1;
+    check(pre && entered && worst <= 250 && off_loop && gate,
+          "%s zero-copy %s (%d); %s latched (entered %d): the sink's timer callbacks (%d) returned within %.0f ms "
+          "(bound 250), the step on a transition's thread (%d), nothing fetched meanwhile (%d)", id,
+          variant ? "scaled" : "exact", pre, variant == 0 ? "the 3rd refused flip's SETCRTC" : variant == 1 ?
+          "the scaled exit's copied SETCRTC" : "the park retry's CRTC off", entered, fired, worst, off_loop, gate);
+    kzs_latch_open();
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    __atomic_store_n(&guard_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(guard, NULL);
+    uint32_t mw = 0, mh = 0, hz = 0;
+    kms_mode(kms, &mw, &mh, &hz);
+    uint32_t px = on_screen() == -2 ? kzs_front_pixel(mw / 2, mh / 2) : 0;
+    bool shown = variant == 0 ? on_screen() == 1 && kms_zero_copy(kms) :
+                 variant == 1 ? on_screen() == -2 && px == 0x11111111u && kzs_imports_live() == 0 :
+                                on_screen() == -1 && kzs_imports_live() == 0 && !kzs_parked();
+    check(kx.kind == KX_NONE && shown && !disp.zc_wait && fetch_violations == 0 && write_violations == 0,
+          "%s once the latch opened: on screen %d (pixel %08x, imports %d), the gate open (%d), %d fetch / %d write "
+          "violations", id, on_screen(), px, kzs_imports_live(), !disp.zc_wait, fetch_violations, write_violations);
+    kzs_refuse(0, 0, 0, 0);
+    produce();                                     /* the producer goes on */
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    check(disp.seq == pseq && fetch_violations == 0 && write_violations == 0 && kx.kind == KX_NONE,
+          "%s the next frame fetched (seq %llu of %llu, screen %d), no violation", id, (unsigned long long)disp.seq,
+          (unsigned long long)pseq, on_screen());
+    fixture_finish();
+}
 static void sh_off_latched(bool fail_create)
 {
     const char *id = fail_create ? "SH-14b" : "SH-14";
@@ -876,6 +979,7 @@ int main(void)
     sh_poll_resume_refused();
     sh_off_latched(false);                         /* R2 */
     sh_off_latched(true);
+    for (int v = 0; v < 3; v++) sh_flip_escalation_latched(v);   /* residual (a) */
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
