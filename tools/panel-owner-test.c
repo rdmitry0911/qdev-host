@@ -38,6 +38,8 @@
  *         the failover asks the ring's next only after unsent, refused or failed clean; pending ends it, nobody else asked
  *   PO-19 (R2, mixed versions) an instance without the verb ("err usage") is asked once more with the legacy "panel
  *         take": taken; refused only for an "err" that shows no take began (then the next); else pending
+ *   PO-18m..o and PO-18/19 failover controls: an already-running take, startup take or hand-back is pending in both
+ *         protocols; failover never asks the next candidate merely because its own take was refused as busy
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -522,6 +524,9 @@ int main(void)
             { "g", "accepted", 0, PANEL_TAKE_PENDING, true },                  /* closed before its terminal */
             { "h", "accepted", 1500, PANEL_TAKE_PENDING, true },               /* no terminal in time */
             { "i", "standby", 0, PANEL_TAKE_PENDING, false },                  /* not a take's answer */
+            { "m", "err busy: a panel take is under way", 0, PANEL_TAKE_PENDING, false },
+            { "n", "err busy: a panel take at start is under way", 0, PANEL_TAKE_PENDING, false },
+            { "o", "err busy: a panel hand-back is under way", 0, PANEL_TAKE_PENDING, false },
         };
         int takes18[sizeof(cases) / sizeof(cases[0])] = { 0 };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -576,6 +581,11 @@ int main(void)
               4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },                                      /* not clean */
             { "138", "139", "accepted", false, 3000, 2000, PANEL_FAILOVER_PENDING, "pending: 138 accepted the take",
               0 },                                                                                 /* no terminal */
+            { "180", "181", "err busy: a panel take is under way", false, 0, 4000, PANEL_FAILOVER_PENDING, "pending:", 0 },
+            { "182", "183", "err busy: a panel take at start is under way", false, 0, 4000, PANEL_FAILOVER_PENDING,
+              "pending:", 0 },
+            { "184", "185", "err busy: a panel hand-back is under way", false, 0, 4000, PANEL_FAILOVER_PENDING,
+              "pending:", 0 },
         };
         for (size_t i = 0; i < sizeof(fo) / sizeof(fo[0]); i++) {
             int ta = 0, tb = 0;
@@ -617,6 +627,9 @@ int main(void)
               PANEL_FAILOVER_PENDING, "pending: ", 0 },
             { "176", "177", "err drmSetMaster: Permission denied", 4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },
             { "178", "179", "", 1500, PANEL_FAILOVER_PENDING, "pending: ", 0 },   /* no answer in time */
+            { "186", "187", "err busy: a panel take is under way", 4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },
+            { "188", "189", "err busy: a panel take at start is under way", 4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },
+            { "190", "191", "err busy: a panel hand-back is under way", 4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },
         };
         for (size_t i = 0; i < sizeof(lg) / sizeof(lg[0]); i++) {
             int na = 0, la = 0, tb = 0;
