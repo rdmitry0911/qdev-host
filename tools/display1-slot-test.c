@@ -112,7 +112,14 @@ static bool p_out(const pport_t *p, qdp_scanout *out)
                           .height = p->h, .stride = p->w * 4, .pixman_format = FMT };
     return true;
 }
-static bool d_get_scanout(void *c, qdp_scanout *out) { (void)c; get0_calls++; return p_out(&pp[0], out); }
+static bool d_get_scanout(void *c, qdp_scanout *out)
+{
+    (void)c;
+    get0_calls++;
+    pport_t *p = &pp[0];               /* D-PORT0-SYNC-SCANOUTMAP: port 0 with the RETAIN2 rule too (p_r2) */
+    if (p->r2 && p->enabled && p->front != p->held) { p->prev = p->held; p->held = p->front; }
+    return p_out(p, out);
+}
 static bool d_get_scanout_port(void *c, uint32_t port, qdp_scanout *out)
 {
     (void)c;
@@ -291,13 +298,14 @@ static void cli_props(cli_t *c, const char *verb)
               qemu_dbus_display1_console_get_width(con), qemu_dbus_display1_console_get_height(con), ifj);
     g_object_unref(con);
 }
-static void cli_connect(const char *label, const char *addr, bool custody, bool stall)
+static void cli_connect(const char *label, const char *addr, bool custody, bool stall, bool latch)
 {
     g_autoptr(GError) err = NULL;
     if (ncl >= (int)G_N_ELEMENTS(cl)) { cli_reply("connect %s err too many clients", label); return; }
     cli_t *c = &cl[ncl];
     snprintf(c->label, sizeof(c->label), "%s", label);
     c->custody = custody;
+    c->latch = latch;                  /* D-PORT0-SYNC-SCANOUTMAP: its first ScanoutMap held too ("latch L off") */
     c->held = g_ptr_array_new();
     c->stall_fd = -1;
     c->c = g_dbus_connection_new_for_address_sync(addr, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &err);
@@ -345,7 +353,8 @@ static void cli_command(char *line)
     int n = 0;
     for (char *t = strtok(line, " "); t && n < 6; t = strtok(NULL, " ")) argv[n++] = t;
     if ((n == 3 || n == 4) && !strcmp(argv[0], "connect")) {
-        cli_connect(argv[1], argv[2], n == 4 && !strcmp(argv[3], "custody"), n == 4 && !strcmp(argv[3], "stall"));
+        cli_connect(argv[1], argv[2], n == 4 && !strcmp(argv[3], "custody"), n == 4 && !strcmp(argv[3], "stall"),
+                    n == 4 && !strcmp(argv[3], "latch"));
     } else if (n == 3 && (!strcmp(argv[0], "latch") || !strcmp(argv[0], "fail")) && cli_find(argv[1])) {
         cli_t *c = cli_find(argv[1]);
         bool on = !strcmp(argv[2], "on");
@@ -1453,6 +1462,128 @@ static int scenario_orphan_lease(void)
     return failures ? 1 : 0;
 }
 
+/* D-PORT0-SYNC-SCANOUTMAP (L118, coordinator 2026-12-08: a PVE web console's QSM attaches to port 0's display.sock):
+ * port 0's listeners as the slots' (U6b-1 R4/R5): nothing on the main loop waits for one, newest scanout after the
+ * one in flight, and a plain listener's buffer stays its own until the reply to its re-pointing ScanoutMap (port 0
+ * fetches nothing meanwhile).  P0-01..03 with the plugin double (port 0 with the RETAIN2 rule); P0-04..06 with test-v2
+ * serving the guest's BAR0 on this main loop (setup_vfu), bounds as SC-02. */
+static int scenario_port0(void)
+{
+    alarm(60);
+    plugin_init();
+    p_r2(&pp[0]);
+    host_start(&dplugin, true);
+    client_start();
+    g_autofree char *c0 = ask("\n", "connect p0 unix:path=%s/port0.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    check(has(d0, "p0 ScanoutMap off=0 w=32 h=24") && has(d0, "px=00a00000"),
+          "P0-01 port 0's listener mapped its buffer 0 (A, 00a00000)");
+    /* P0-01: its re-point to B held; C, D, E produced */
+    g_autofree char *l1 = ask("\n", "latch p0 on");
+    unsigned g0 = get0_calls;
+    double t0 = now_ms();
+    produce(0, 0x00a00101, 0, 0, 0, 0);
+    double took = now_ms() - t0;
+    produce(0, 0x00a00102, 0, 0, 0, 0);
+    produce(0, 0x00a00103, 0, 0, 0, 0);
+    produce(0, 0x00a00104, 0, 0, 0, 0);
+    double took4 = now_ms() - t0;
+    g_autofree char *p1 = ask("\n", "probe p0");
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("port 0: B's re-point held, C D E produced", d1);
+    check(took < 250 && took4 < 1000, "P0-01 frame_ready with the listener's ScanoutMap held: taken without waiting "
+          "for its reply (first %.0f ms, four %.0f ms)", took, took4);
+    check(has(d1, "p0 ScanoutMap off=16384") && has(d1, "px=00a00101"), "P0-02 B (buffer 1) re-pointed, reply held");
+    check(has(p1, "px=00a00000"), "P0-02 while B's reply is held the listener's buffer A keeps its bytes (%s)", p1);
+    check(get0_calls == g0 + 1, "P0-02 nothing fetched after B until its reply (get_scanout %u -> %u)", g0, get0_calls);
+    g_autofree char *l0 = ask("\n", "latch p0 off");
+    pump(200);
+    g_autofree char *p2 = ask("\n", "probe p0");
+    g_autofree char *d2 = ask("end\n", "dump");
+    info("port 0: B's reply", d2);
+    check(has(l0, "released=1") && get0_calls == g0 + 2 && occurrences(d2, "p0 ScanoutMap") == 1 &&
+          has(d2, "px=00a00104") && !has(d2, "px=00a00102") && !has(d2, "px=00a00103") && has(p2, "px=00a00104"),
+          "P0-03 B's reply (%s): one fetch, only the newest (00a00104) re-pointed and read (%s) (%u -> %u)", l0, p2,
+          g0, get0_calls);
+    unsigned g1 = get0_calls;
+    produce(0, 0x00a00105, 0, 0, 0, 0);
+    g_autofree char *d3 = ask("end\n", "dump");
+    check(get0_calls == g1 + 1 && has(d3, "px=00a00105"), "P0-03 an answering listener waits for nothing more: the "
+          "next frame fetched and sent at once");
+    client_stop();
+    printf("SUMMARY port0: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+static int scenario_port0_liveness(void)
+{
+    if (!vfu_client[0] || !vfu_plugin[0]) {
+        check(false, "P0-04 needs tools/vfu-test-client and the test-v2 plugin (arguments 1 and 2)");
+        return 1;
+    }
+    alarm(60);                         /* a host loop held for good ends the scenario (a FAIL by signal) */
+    plugin_init();
+    static char p0[300], vs[300], cs[300], out[300];
+    snprintf(p0, sizeof(p0), "%s/port0.sock", dir);
+    snprintf(vs, sizeof(vs), "%s/dev.sock", dir);
+    snprintf(cs, sizeof(cs), "%s/control.sock", dir);
+    opt.display_p2p = p0; opt.display_slot_p2p = NULL; opt.vm_name = "display1-slot-test";
+    opt.plugin = vfu_plugin; opt.plugin_args = "fps=30,mode=128x128"; opt.socket = vs; opt.control = cs;
+    display_init();
+    dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+    load_plugin();                     /* test-v2: port 0 (frames at 30/s) and the guest's BAR0 on this main loop */
+    setup_vfu();
+    disp_initial();
+    setup_display1();
+    setup_control();
+    client_start();
+
+    /* P0-04: a listener that holds its first ScanoutMap's reply (a slow console) while the guest reads BAR0 */
+    snprintf(out, sizeof(out), "%s/guest-a.out", dir);
+    pid_t g = bar0_guest(vs, 400, 10, 250, 40, out);
+    pump(200);
+    int cfd;
+    pid_t cr = ctl_request(cs, "frame", 300, 1500, &cfd);
+    g_autofree char *c1 = ask("\n", "connect q0 unix:path=%s latch", p0);
+    info("port 0 listener, first ScanoutMap held", c1);
+    pump(900);
+    guest_t ga = bar0_result(g, out);
+    char rep[256];
+    double cms = ctl_result(cr, cfd, rep, sizeof(rep));
+    check(ga.rc == 0 && ga.reads == 10 && ga.fails == 0 && ga.max_ms < 250, "P0-04 while port 0's listener holds its "
+          "ScanoutMap: the guest's 10 BAR0 reads answered within 250 ms each (rc %d, %d in time, %d failed, slowest "
+          "%.1f ms)", ga.rc, ga.reads, ga.fails, ga.max_ms);
+    check(cms >= 0 && cms < 1000 && !strncmp(rep, "ok", 2), "P0-04 the control socket answers meanwhile (%.0f ms: %s)",
+          cms, rep);
+    g_autofree char *l0 = ask("\n", "latch q0 off");
+    pump(300);
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("released", d1);
+    check(has(l0, "released=1") && has(d1, "q0 ScanoutMap") && has(d1, "q0 UpdateMap"),
+          "P0-05 released (%s): its ScanoutMap completes and port 0's frames follow (UpdateMap)", l0);
+
+    /* P0-06: a RegisterListener on port 0 whose peer never authenticates */
+    snprintf(out, sizeof(out), "%s/guest-b.out", dir);
+    g = bar0_guest(vs, 400, 10, 250, 40, out);
+    pump(200);
+    cr = ctl_request(cs, "frame", 300, 1500, &cfd);
+    g_autofree char *st = ask("\n", "connect q0x unix:path=%s stall", p0);
+    info("stalled port 0 registration", st);
+    pump(900);
+    guest_t gb = bar0_result(g, out);
+    cms = ctl_result(cr, cfd, rep, sizeof(rep));
+    check(gb.rc == 0 && gb.reads == 10 && gb.fails == 0 && gb.max_ms < 250, "P0-06 a port 0 listener registration "
+          "whose peer never authenticates: the guest's 10 BAR0 reads answered within 250 ms each (rc %d, %d in time, %d "
+          "failed, slowest %.1f ms)", gb.rc, gb.reads, gb.fails, gb.max_ms);
+    check(cms >= 0 && cms < 1000 && !strncmp(rep, "ok", 2), "P0-06 the control socket answers meanwhile (%.0f ms: %s)",
+          cms, rep);
+    g_autofree char *d2 = ask("end\n", "dump");
+    check(has(d2, "q0 UpdateMap"), "P0-06 port 0's other listener still served");
+    client_stop();
+    printf("SUMMARY port0-liveness: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 static int scenario_no_option(void)
 {
     plugin_init();
@@ -1521,6 +1652,7 @@ int main(int argc, char **argv)
         { "custody", scenario_custody }, { "liveness", scenario_liveness },
         { "plain-reply", scenario_plain_reply }, { "terminal", scenario_terminal },
         { "orphan-lease", scenario_orphan_lease },
+        { "port0", scenario_port0 }, { "port0-liveness", scenario_port0_liveness },
     };
     const char *only_one = getenv("DISPLAY1_SLOT_TEST_ONLY");   /* one scenario by name (local reruns) */
     int r = 0;
