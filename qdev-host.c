@@ -1383,7 +1383,8 @@ static void panel_probe_finish(int r)
 {
     if (r < 0) {
         const char *why = kms_probe_failed(kms);
-        snprintf(kms_probe_why, sizeof(kms_probe_why), "%s", why ? why : strerror(-r));
+        if (!kms_probe_why[0])                     /* set already: no probe worker (kx_probe_create_failed) */
+            snprintf(kms_probe_why, sizeof(kms_probe_why), "%s", why ? why : strerror(-r));
         LOG_ERROR("kms: --kms %s: probe failed: %s: no panel for this instance (the guest keeps its device; it takes "
                   "no panel and never writes display-owner)", opt.kms, kms_probe_why);
         g_ptr_array_remove(disp.sinks, &kms_sink);
@@ -1409,11 +1410,7 @@ static void kms_attach(void)
     g_timeout_add(1000, kms_hotplug_poll, NULL);
     panel_start();
     if (kms_opened(kms)) { kprobe_mark(0); panel_probe_finish(0); return; }   /* opened by the caller already */
-    if (!kx_begin(KX_PROBE, NULL)) {       /* no thread (logged): opened here, before the device, as before */
-        int r = kms_probe(kms);
-        kprobe_mark(r);
-        panel_probe_finish(r);
-    }
+    kx_begin(KX_PROBE, NULL);              /* never false: a worker that cannot be created is tried again */
 }
 
 /* ------------------------------------------------------- UI size requests
@@ -1591,10 +1588,46 @@ static gboolean kx_retry(gpointer data)
     kx.retry_src = g_timeout_add(kx.retry_ms, kx_retry, NULL);
     return G_SOURCE_REMOVE;
 }
+/* L124 D-KMS-OPEN-BEFORE-VFU (the KX_SCANOUT HOLD 20261208T065545Z, finding 2: no slow DRM call on the device loop
+ * when a worker cannot be created): the card is never opened on the main loop.  A KX_PROBE whose worker cannot be
+ * created stays the transition - its sink held (the guest's scanout and cursor owed), panel take/release/lease
+ * waiting, status "standby" - and the worker is tried again, KMS_PROBE_TRIES creations KMS_PROBE_RETRY_MS apart;
+ * then the probe ends as one that failed (kx_done: panel_probe_finish, decision (b): no panel, the guest keeps its
+ * device), its reason "no probe thread: ...". */
+#define KMS_PROBE_TRIES 10
+#define KMS_PROBE_RETRY_MS 100
+static int kprobe_tries;
+static gboolean kx_probe_retry(gpointer data);
+static void kx_probe_create_failed(int e)
+{
+    if (kprobe_tries < KMS_PROBE_TRIES) {
+        LOG("kms: panel open: cannot start thread (%s); tried again in %d ms (%d of %d tries; the card is not opened "
+            "on the main loop)", strerror(e), KMS_PROBE_RETRY_MS, kprobe_tries, KMS_PROBE_TRIES);
+        g_timeout_add(KMS_PROBE_RETRY_MS, kx_probe_retry, NULL);
+        return;
+    }
+    LOG("kms: panel open: cannot start thread (%s); %d tries: the card not opened", strerror(e), kprobe_tries);
+    snprintf(kms_probe_why, sizeof(kms_probe_why), "no probe thread: cannot start thread (%s) in %d tries",
+             strerror(e), kprobe_tries);
+    kx.r = -e;
+    kprobe_mark(kx.r);
+    g_idle_add_full(G_PRIORITY_DEFAULT, kx_done, NULL, NULL);   /* ends as the worker's would */
+}
+static gboolean kx_probe_retry(gpointer data)
+{
+    (void)data;
+    if (kx.kind != KX_PROBE || kx.threaded) return G_SOURCE_REMOVE;
+    kprobe_tries++;
+    int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
+    kx.threaded = e == 0;
+    if (!kx.threaded) kx_probe_create_failed(e);
+    return G_SOURCE_REMOVE;
+}
 /* on the main loop: hold the sink (but for the hand-back), defer the client's later lines, start the thread; false:
  * no thread (logged, the client answered), nothing started.  R2: a KX_SCANOUT without a thread is not refused: it
  * waits for kx_retry (true).  Residual part 1: a take (KX_TAKE, KX_START) without a thread is refused (PH-39a/c), its
- * present with it: nothing of it runs on this loop */
+ * present with it: nothing of it runs on this loop.  L124: nor is a KX_PROBE refused: its worker is tried again
+ * (kx_probe_create_failed) */
 static bool kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
@@ -1634,6 +1667,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
         kx.retry_src = g_timeout_add(kx.retry_ms, kx_retry, NULL);
         return true;
     }
+    if (!kx.threaded && kind == KX_PROBE) { kprobe_tries = 1; kx_probe_create_failed(e); return true; }   /* L124 */
     if (!kx.threaded) {
         /* No callback can run on this loop between the hold and this failed create, so no sink work is owed yet.
          * Undo the hold and fail in place: the caller's control loop continues with any queued commands. */
@@ -1644,8 +1678,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
         kx.kind = KX_NONE; kx.client = NULL;
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
-            kind == KX_HANDBACK ? ": the panel not asked back to " :
-            kind == KX_PROBE ? ": the card is opened on the main loop" : "",
+            kind == KX_HANDBACK ? ": the panel not asked back to " : "",
             kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
         if (client) {
             ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
