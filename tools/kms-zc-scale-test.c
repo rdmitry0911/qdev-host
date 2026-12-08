@@ -738,6 +738,108 @@ static void sc_transient(void)
     done(k);
 }
 
+/* L124 D-KX-REFUSED-FLIP-RETRY-RATE (FIX_CANDIDATE in /srv/project/_l124_products/kx-refused-flip-retry-rate/).
+ * Oracle (not kms-sink.c): Linux v7.0 drivers/gpu/drm/drm_plane.c drm_mode_page_flip_ioctl - a refused flip other than
+ * EBUSY is a check of the request against the current plane state, the same for an unchanged request; EBUSY is the "not
+ * now" answer (an unbound old fb, drm_atomic_helper.c stall_checks: a nonblocking commit behind an uncompleted one).
+ * SETCRTC is a blocking commit (stall_checks waits; no EBUSY).  mutter retries EBUSY after one refresh period and, on
+ * EINVAL, makes one mode-set fallback and no timed retry of it; Xorg modesetting and wlroots retry no refused modeset on a
+ * timer.  So a refused escalation of an unchanged request is not retried at frame rate: at most the sink's slow safety
+ * retry (ZC_PARK_RETRY_MS, the scaled exits' accepted park).  The ready time of the retry's GLib source is observed. */
+static long retry_due_ms(kms_t *k)
+{
+    if (!k->zc_retry || k->zc_retry == G_MAXUINT) return -1;
+    GSource *s = g_main_context_find_source_by_id(NULL, k->zc_retry);
+    if (!s) return -1;
+    return (long)((g_source_get_ready_time(s) - g_get_monotonic_time()) / 1000);
+}
+static kms_t *mk_exact_zc(void)
+{
+    kms_t *k = mkp(PW, PH);
+    kms_set_fetch_ready(k, count_ready, NULL);
+    gscan(k, PW, PH, 0); settle(k); fire_idle(k);
+    return k;
+}
+static void sc_refused_rate(void)
+{
+    kms_t *k = mk_exact_zc();
+    const uint32_t old = T.scan_fb, oldh = old >= 2000 && old - 2000 < 1024 ? old - 2000 : 0;
+    CHECK(kms_zero_copy(k) && zc_scanned() && !s_scaled(), "SC-31 precondition: exact-mode zero-copy (fb %u)", old);
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;      /* every flip and the escalation's SETCRTC refused */
+    const int ready0 = ready_calls;
+    log_begin();
+    gscan(k, PW, PH, 1);                               /* the next slot: refused flip 1 */
+    const long d1 = retry_due_ms(k);
+    fire_retry(k);                                     /* refused flip 2 */
+    const long d2 = retry_due_ms(k);
+    fire_retry(k);                                     /* refused flip 3: the escalation, refused */
+    const long d3 = retry_due_ms(k);
+    const char *lg = log_end();
+    const int esc3 = count_of(lg, "zero-copy: drmModeSetCrtc:"), said3 = count_of(lg, "retried every");
+    CHECK(d1 >= 0 && d1 <= 16 && d2 >= 0 && d2 <= 16, "SC-31 the first two refused flips are retried at the flip rate "
+          "(%ld, %ld ms ahead)", d1, d2);
+    CHECK(esc3 == 1 && d3 > 500 && d3 <= 1000 && said3 == 1, "SC-31 the escalation's SETCRTC refused too (%d attempt): the "
+          "retry is the slow one, %ld ms ahead (expected about %d, not the 16 ms flip rate), said once (%d)", esc3, d3, 1000,
+          said3);
+    CHECK(T.scan_fb == old && oldh && T.zc_handle[oldh] && k->zc_want == 2 && ready_calls == ready0,
+          "SC-31 meanwhile the old frame stays scanned and imported (fb %u), the slot latched (%u), the gate shut (%d)",
+          T.scan_fb, k->zc_want, ready_calls - ready0);
+    log_begin();
+    fire_retry(k);                                     /* still refused */
+    const long d4 = retry_due_ms(k);
+    lg = log_end();
+    const int esc4 = count_of(lg, "zero-copy: drmModeSetCrtc:"), said4 = count_of(lg, "retried every");
+    CHECK(esc4 == 1 && d4 > 500 && said4 == 0 && T.scan_fb == old, "SC-31 the slow retry, still refused: one SETCRTC "
+          "attempt (%d), again %ld ms ahead, no new line (%d), the old frame scanned", esc4, d4, said4);
+    kms_hold(k); kms_unhold(k);                        /* a panel transition held the sink meanwhile */
+    const long d5 = retry_due_ms(k);
+    CHECK(d5 > 500, "SC-31d a hold and unhold meanwhile keep the slow retry (%ld ms ahead)", d5);
+    T.flip_errno = 0; T.crtc_errno = 0;                /* the refusal ends */
+    fire_retry(k); settle(k); fire_idle(k);
+    CHECK(zc_scanned() && T.scan_fb != old && T.scan_fb != 0 && k->zc_want == 0 && ready_calls > ready0,
+          "SC-31b once it is no longer refused the slow retry shows the wanted slot (fb %u -> %u), no dark frame; the gate "
+          "opened (%d)", old, T.scan_fb, ready_calls - ready0);
+    done(k);
+
+    /* SC-31c: while slowed, a new scanout (a state change) is tried at once, not at the timer */
+    k = mk_exact_zc();
+    const uint32_t old_c = T.scan_fb;
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    gscan(k, PW, PH, 1);
+    fire_retry(k); fire_retry(k);
+    const long dc = retry_due_ms(k);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    gscan(k, PW, PH, 2);                               /* the producer's next slot */
+    settle(k);
+    CHECK(dc > 500 && zc_scanned() && T.scan_fb != old_c && k->zc_want == 0,
+          "SC-31c slowed (%ld ms ahead), a new scanout is flipped in at once (fb %u -> %u)", dc, old_c, T.scan_fb);
+    done(k);
+}
+/* SC-32 control: EBUSY is "not now" - it keeps the flip-rate retry and never escalates (mutter: one refresh period) */
+static void sc_busy_rate(void)
+{
+    kms_t *k = mk_exact_zc();
+    const uint32_t old = T.scan_fb;
+    T.flip_errno = EBUSY;
+    log_begin();
+    gscan(k, PW, PH, 1);
+    long dmax = retry_due_ms(k);
+    for (int i = 0; i < 10; i++) {
+        fire_retry(k);
+        long d = retry_due_ms(k);
+        if (d < 0) d = 9999;                           /* no retry armed: not the flip rate either */
+        if (d > dmax) dmax = d;
+    }
+    const char *lg = log_end();
+    CHECK(dmax >= 0 && dmax <= 16 && count_of(lg, "zero-copy: drmModeSetCrtc:") == 0 && !strstr(lg, "retried every") &&
+          T.scan_fb == old, "SC-32 control: EBUSY 11 times: retried at the flip rate (at most %ld ms ahead), no escalation, "
+          "the old frame scanned", dmax);
+    T.flip_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(zc_scanned() && T.scan_fb != old, "SC-32 the EBUSY passes: the slot flips in (fb %u)", T.scan_fb);
+    done(k);
+}
+
 /* item 3: the scaled glyph always fits the cursor plane whole, with its hotspot */
 static uint32_t H17[17 * 17], W168[16 * 8];
 static void sc_cursor_fit(void)
@@ -892,6 +994,8 @@ int main(void)
     sc_terminal(2);
     sc_stale_ready();
     sc_cursor_reverse_rescale();
+    sc_refused_rate();
+    sc_busy_rate();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
