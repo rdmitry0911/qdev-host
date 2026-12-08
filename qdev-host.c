@@ -150,6 +150,7 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 static struct { pthread_mutex_t m; pthread_cond_t c; bool done; int r; } kprobe = {
     .m = PTHREAD_MUTEX_INITIALIZER };              /* c: kprobe_init (pthread_once), before any use */
 static pthread_once_t kprobe_once = PTHREAD_ONCE_INIT;
+static guint kprobe_retry_src;                     /* a KX_PROBE worker's pending retry (kx_probe_retry; host_exit) */
 /* the wait's clock is CLOCK_MONOTONIC (L118 review F4: a wall-clock step does not stretch or cut the bound) */
 static void kprobe_init(void)
 {
@@ -1029,6 +1030,7 @@ static void host_exit(int status)
     }
     if (kx.retry_src) { g_source_remove(kx.retry_src); kx.retry_src = 0; }   /* R2: a KX_SCANOUT still without a thread */
     if (kx.esc_src) { g_source_remove(kx.esc_src); kx.esc_src = 0; }       /* residual (a): not begun any more */
+    if (kprobe_retry_src) { g_source_remove(kprobe_retry_src); kprobe_retry_src = 0; }   /* L124: no probe retry */
     if (kx.held) { kms_unhold(kms); kx.held = false; }
     kx.kind = KX_NONE;
     print_stats(false);    /* L93: irqs / irqs dropped of this instance reach the journal at every orderly exit */
@@ -1603,7 +1605,7 @@ static void kx_probe_create_failed(int e)
     if (kprobe_tries < KMS_PROBE_TRIES) {
         LOG("kms: panel open: cannot start thread (%s); tried again in %d ms (%d of %d tries; the card is not opened "
             "on the main loop)", strerror(e), KMS_PROBE_RETRY_MS, kprobe_tries, KMS_PROBE_TRIES);
-        g_timeout_add(KMS_PROBE_RETRY_MS, kx_probe_retry, NULL);
+        kprobe_retry_src = g_timeout_add(KMS_PROBE_RETRY_MS, kx_probe_retry, NULL);
         return;
     }
     LOG("kms: panel open: cannot start thread (%s); %d tries: the card not opened", strerror(e), kprobe_tries);
@@ -1616,6 +1618,7 @@ static void kx_probe_create_failed(int e)
 static gboolean kx_probe_retry(gpointer data)
 {
     (void)data;
+    kprobe_retry_src = 0;
     if (kx.kind != KX_PROBE || kx.threaded) return G_SOURCE_REMOVE;
     kprobe_tries++;
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
