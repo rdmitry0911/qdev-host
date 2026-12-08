@@ -91,7 +91,7 @@ struct kp_model {
     int slow_id, slow_set_master_ms;
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
@@ -128,6 +128,7 @@ static int kp_master_hook(int fd, const char *op)
     if (kp_latched(id)) __atomic_fetch_add(&M->during_latch, 1, __ATOMIC_SEQ_CST);
     if (M->holder != id) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); return EACCES; }
     if (!strcmp(op, "crtc-off")) kp_latch(id, KP_LATCH_CRTC_OFF);
+    if (!strcmp(op, "setcrtc")) kp_latch(id, KP_LATCH_SETCRTC);   /* L118: a mode set waiting in drm_modeset_lock */
     if (!strcmp(op, "setcrtc") && M->slow_setcrtc == id) usleep((useconds_t)M->slow_setcrtc_ms * 1000);
     if (!strcmp(op, "setcrtc") && M->refuse_setcrtc == id) return EIO;
     if (!strcmp(op, "crtc-off") && M->refuse_crtc_off == id) return EIO;
@@ -923,6 +924,9 @@ struct kp_model *kpt_shared_init(void)
 }
 /* R2: the path of this process's control socket; a SET_MASTER granted while it does not exist records 'x' */
 void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS: this process's connector lists its preferred mode and w x h (after kpt_sink), so a
+ * guest scanout of w x h is an exact mode: a mode set (SETCRTC) */
+void kpt_mode(int w, int h) { t_modes[0] = mode_of(MW, MH, true); t_modes[1] = mode_of(w, h, false); t_nmodes = 2; }
 /* a sink opened standby, in this process: the device memory is a memfd of its own, the sink's file a pipe that never
  * polls readable (so a real main loop never reads the memfd as DRM events; no flip completion is ever delivered) */
 kms_t *kpt_sink(void)
