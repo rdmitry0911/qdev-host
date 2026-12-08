@@ -108,6 +108,16 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (vo
 bool kms_blank(kms_t *k) { (void)k; return false; }
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
 const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS: a guest scanout change runs on the transition thread with the sink held (KX_SCANOUT);
+ * this double has no loop sources to hold.  kx_settle: the main loop's part (kx_done) right after the dispatch, so
+ * the cases observe its outcome as before */
+void kms_hold(kms_t *k) { (void)k; }
+void kms_unhold(kms_t *k) { (void)k; }
+static void kx_settle(void)
+{
+    for (int i = 0; i < 2000 && kx.kind != KX_NONE; i++) { g_main_context_iteration(NULL, FALSE); usleep(1000); }
+    if (kx.kind != KX_NONE) { fprintf(stderr, "invalid test: a transition did not end\n"); exit(2); }
+}
 static void test_complete_flip(void)
 {
     if (!fake.pending) { fprintf(stderr, "invalid test: no pending flip\n"); exit(2); }
@@ -129,7 +139,7 @@ static void announce(uint64_t seq, unsigned x, unsigned y, unsigned w, unsigned 
     qdp_frame_info f = { .seq=seq, .x=x, .y=y, .w=w, .h=h };
     host_frame_ready(NULL, &f);
 }
-static void run_wake(void) { wake_cb(wake_fd, G_IO_IN, NULL); }
+static void run_wake(void) { wake_cb(wake_fd, G_IO_IN, NULL); kx_settle(); }
 static void fixture_init(bool with_kms, bool zc, bool plugin_damage)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat));
@@ -146,7 +156,7 @@ static void fixture_init(bool with_kms, bool zc, bool plugin_damage)
     opt.idle_fps=0; opt.fps=30; listeners=g_ptr_array_new();
     disp.sinks=g_ptr_array_new(); g_ptr_array_add(disp.sinks, &observer);
     if (with_kms) g_ptr_array_add(disp.sinks, &test_kms_sink);
-    write_frame(0, 0x10); disp_initial();
+    write_frame(0, 0x10); disp_initial(); kx_settle();
 }
 static void fixture_finish(void)
 {

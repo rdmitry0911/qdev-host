@@ -42,6 +42,7 @@ const char *kzs_log_end(void);
 int kzs_count(const char *s, const char *what);
 void kzs_done(void);
 void kzs_latch_crtc_off(void);
+void kzs_latch_op(const char *op);
 bool kzs_latch_entered(void);
 void kzs_latch_open(void);
 
@@ -93,6 +94,27 @@ static const qdp_device_ops p_plugin = {
     .get_scanout = p_get_scanout, .get_cursor = p_get_cursor,
     .flags = QDP_F_PLUGIN_DAMAGE | QDP_F_SCANOUT_RETAIN2,
 };
+/* the main loop's part of the transitions (kx_done), for up to s seconds; false: a transition still ran (joined).  Only
+ * while one runs is the loop iterated: the sink is held then, so its DRM-fd watch (the memfd double) is not on it. */
+static bool kx_pump(double s)
+{
+    const double end = now_s() + s;
+    while (kx.kind != KX_NONE && now_s() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        usleep(1000);
+    }
+    if (kx.kind != KX_NONE && kx.threaded) {
+        pthread_join(kx.thread, NULL);
+        kx.threaded = false;
+        return false;
+    }
+    return kx.kind == KX_NONE;
+}
+/* L118 D-KMS-OWNER-FRAME-IOCTLS: a guest scanout change (mode, on, off) is presented on the KX_SCANOUT thread; the cases
+ * observe its outcome, so the main loop's part runs right after the frame's dispatch - but for SH-11/12 (p_no_pump),
+ * which observe the dispatch while that mode set waits in the kernel, and while another transition holds the sink */
+static bool p_no_pump;
+static void scanout_settle(void) { if (!p_no_pump && kx.kind != KX_NONE) kx_pump(2.0); }
 /* the producer renders its next frame into a slot it may write (not one of the last two fetched) and announces it */
 static int produce(void)
 {
@@ -108,6 +130,7 @@ static int produce(void)
     qdp_frame_info f = { .seq = pseq, .x = 0, .y = 0, .w = p_width, .h = GH };
     host_frame_ready(NULL, &f);
     wake_cb(wake_fd, G_IO_IN, NULL);               /* the main loop's wake */
+    scanout_settle();
     return s;
 }
 
@@ -131,6 +154,7 @@ static void fixture_init_mode(bool exact)
     kms_negotiate_zero_copy();                     /* RETAIN2: zero-copy allowed */
     disp.sinks = g_ptr_array_new(); g_ptr_array_add(disp.sinks, &kms_sink_under_test);
     disp_initial();                                /* slot 0 fetched: an exact or scaled zero-copy mode set */
+    scanout_settle();
 }
 static void fixture_init(void) { fixture_init_mode(false); }
 static void fixture_finish(void)
@@ -315,6 +339,7 @@ static void sh_panel_hold(bool refuse_off, bool resize)
     if (refuse_off) kzs_refuse(0, 0, 0, EIO);
     kzs_latch_crtc_off();
     kx_begin(KX_RELEASE, NULL);
+    p_no_pump = true;                              /* the frames below arrive while the release holds the sink */
     const double limit = now_s() + 2.0;
     while (!kzs_latch_entered() && now_s() < limit) usleep(1000);
     bool entered = kzs_latch_entered();
@@ -328,6 +353,7 @@ static void sh_panel_hold(bool refuse_off, bool resize)
           "fetches %d, pair %d/%d, wait %d, violations %d/%d)", id, entered, on_screen(),
           fetches, prev, held, disp.zc_wait, fetch_violations, write_violations);
     kzs_latch_open();                              /* always release and join, including on RED */
+    p_no_pump = false;
     const double done = now_s() + 2.0;
     while (kx.kind != KX_NONE && now_s() < done) {
         g_main_context_iteration(NULL, FALSE);
@@ -361,6 +387,7 @@ static void sh_panel_exact_refused(void)
     kzs_refuse(0, EINVAL, EINVAL, EIO);             /* release off, scaled replacement and copied replacement refuse */
     kzs_latch_crtc_off();
     kx_begin(KX_RELEASE, NULL);
+    p_no_pump = true;                              /* the frames below arrive while the release holds the sink */
     const double limit = now_s() + 2.0;
     while (!kzs_latch_entered() && now_s() < limit) usleep(1000);
     bool entered = kzs_latch_entered();
@@ -371,6 +398,7 @@ static void sh_panel_exact_refused(void)
           fetch_violations == 0 && write_violations == 0,
           "SH-10 while held: A stays scanned and in the retained pair");
     kzs_latch_open();
+    p_no_pump = false;
     const double done = now_s() + 2.0;
     while (kx.kind != KX_NONE && now_s() < done) {
         g_main_context_iteration(NULL, FALSE);
@@ -398,6 +426,75 @@ static void sh_panel_exact_refused(void)
     fixture_finish();
 }
 
+/* L118 D-KMS-OWNER-FRAME-IOCTLS (stand SMOKE-22 runs B/C, 2026-12-08: the guest's wake mode set held the BAR0 loop
+ * 0.48 s, twice; its scanout off 0.16 s).  The guest's display sleeps (scanout off: the CRTC off) and wakes (scanout on:
+ * a zero-copy mode set - an atomic commit when scaled (SH-11), a SETCRTC in an exact mode (SH-12)), that mode set waiting
+ * in the kernel double.  Meanwhile the host's dispatch of the guest's frame returns at once (the main loop that serves
+ * BAR0 goes on), it fetches nothing (the snapshot the mode set presents stays mapped and the producer's pair stays
+ * intact) and the guest goes on: a 48-wide and then a 40-wide scanout.  Once the mode set ends, only the newest one is
+ * fetched (the 48-wide never: newest wins), set, and on screen, with the last frame's seq (no completion lost).  On RED
+ * a guard thread opens the latch after 1.5 s, so the dispatch's duration is measured, not hung. */
+static int guard_stop;
+static void *latch_guard(void *a)
+{
+    (void)a;
+    for (int i = 0; i < 150 && !__atomic_load_n(&guard_stop, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    kzs_latch_open();
+    return NULL;
+}
+static void sh_wake_latched(bool exact)
+{
+    const char *id = exact ? "SH-12" : "SH-11";
+    fixture_init_mode(exact);
+    kzs_fire_idle();
+    check(on_screen() == 0 && kms_zero_copy(kms) && fetches == 1 && kzs_scaled() == !exact,
+          "%s precondition: slot 0 scanned zero-copy (%s)", id, exact ? "exact" : "scaled");
+    p_off_once = true;
+    produce();                                     /* the guest's display sleeps: scanout off, the CRTC off */
+    bool off_done = kx_pump(2.0);
+    if (kzs_idle_queued()) kzs_fire_idle();
+    check(off_done && on_screen() == -1 && !disp.cur.enabled && fetches == 2,
+          "%s the scanout off: the CRTC off (screen %d, fetches %d)", id, on_screen(), fetches);
+    kzs_latch_op(exact ? "setcrtc" : "modeset-commit");
+    __atomic_store_n(&guard_stop, 0, __ATOMIC_SEQ_CST);
+    pthread_t guard;
+    pthread_create(&guard, NULL, latch_guard, NULL);
+    p_no_pump = true;
+    double t0 = now_s();
+    produce();                                     /* the wake: the next slot fetched, its mode set latched */
+    double took_ms = (now_s() - t0) * 1e3;
+    const double lim = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < lim) usleep(1000);
+    bool entered = kzs_latch_entered();
+    int f_wake = fetches, s_wake = held;
+    p_width = 48; produce();                       /* the guest goes on: another geometry */
+    p_width = 40; produce();                       /* and a newer one: only this one is to be shown */
+    check(entered && took_ms <= 250 && fetches == f_wake && f_wake == 3 && on_screen() == -1 &&
+          fetch_violations == 0 && write_violations == 0 && (held == s_wake || prev == s_wake),
+          "%s while the wake's mode set is latched: the frame's dispatch returned in %.0f ms (bound 250), no further "
+          "fetch (%d -> %d), the screen dark (%d), the presented slot %d retained (pair %d,%d), violations %d/%d", id,
+          took_ms, f_wake, fetches, on_screen(), s_wake, prev, held, fetch_violations, write_violations);
+    kzs_latch_open();
+    p_no_pump = false;
+    bool done = false;
+    for (int i = 0; i < 8; i++) {                  /* the transitions, the sink's callbacks and vblanks, until quiet */
+        done = kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    __atomic_store_n(&guard_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(guard, NULL);
+    check(done && fetches == f_wake + 1 && disp.cur.enabled && disp.cur.width == 40 && held == front &&
+          on_screen() == front && disp.seq == pseq && !hs.frame && fetch_violations == 0 && write_violations == 0,
+          "%s after the mode set: one fetch of the newest scanout (fetches %d, width %u), it is set and on screen (slot "
+          "%d, front %d), the last frame's seq %llu of %llu, nothing left batched (%d), violations %d/%d", id, fetches,
+          disp.cur.width, on_screen(), front, (unsigned long long)disp.seq, (unsigned long long)pseq, hs.frame,
+          fetch_violations, write_violations);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -411,6 +508,8 @@ int main(void)
     sh_panel_hold(true, true);
     sh_panel_hold(false, false);                   /* first FLIP after first modeset; release must wake the fetch gate */
     sh_panel_exact_refused();
+    sh_wake_latched(false);
+    sh_wake_latched(true);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

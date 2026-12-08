@@ -78,22 +78,32 @@ static int s_master_hook(int fd, const char *op);
 #include "kms-cursor-test.c"
 #undef main
 #ifdef KZS_LIB
+/* one-shot: the armed op ("crtc-off", "setcrtc": a SETCRTC with a frame buffer, "modeset-commit": an atomic commit with
+ * ALLOW_MODESET) waits until opened (5 s cap) */
 static int s_latch_arm, s_latch_entered, s_latch_release;
-static int s_master_hook(int fd, const char *op)
+static const char *s_latch_op = "crtc-off";
+static void s_latch(const char *op)
 {
-    (void)fd;
-    if (!strcmp(op, "crtc-off") && __atomic_exchange_n(&s_latch_arm, 0, __ATOMIC_SEQ_CST)) {
+    if (!strcmp(op, s_latch_op) && __atomic_exchange_n(&s_latch_arm, 0, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&s_latch_entered, 1, __ATOMIC_SEQ_CST);
         for (int i = 0; i < 500 && !__atomic_load_n(&s_latch_release, __ATOMIC_SEQ_CST); ++i) usleep(10000);
     }
+}
+static int s_master_hook(int fd, const char *op)
+{
+    (void)fd;
+    s_latch(op);
     return 0;
 }
-void kzs_latch_crtc_off(void)
+void kzs_latch_op(const char *op)
 {
+    __atomic_store_n(&s_latch_arm, 0, __ATOMIC_SEQ_CST);
+    s_latch_op = op;
     __atomic_store_n(&s_latch_entered, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s_latch_release, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s_latch_arm, 1, __ATOMIC_SEQ_CST);
 }
+void kzs_latch_crtc_off(void) { kzs_latch_op("crtc-off"); }
 bool kzs_latch_entered(void) { return __atomic_load_n(&s_latch_entered, __ATOMIC_SEQ_CST); }
 void kzs_latch_open(void) { __atomic_store_n(&s_latch_release, 1, __ATOMIC_SEQ_CST); }
 #endif
@@ -252,6 +262,9 @@ static struct { uint32_t plane, fb, mw, mh; uint64_t sx, sy, sw, sh; int64_t cx,
 int t_drmModeAtomicCommit(int fd, drmModeAtomicReqPtr rq, uint32_t flags, void *ud)
 {
     const struct t_req *r = (const struct t_req *)rq;
+#ifdef KZS_LIB
+    if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) s_latch("modeset-commit");   /* L118: a mode set waiting in the kernel */
+#endif
     S.n_commit++;
     if (T.k && (T.k->mode.hdisplay != T.ack_w || T.k->mode.vdisplay != T.ack_h)) T.early_commit++;   /* I10 */
     if (!S.atomic) return -EINVAL;                       /* drm_mode_atomic_ioctl without the client cap */

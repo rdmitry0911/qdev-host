@@ -38,6 +38,9 @@
  *   0x3c REGIONS     RO regions currently registered
  *   0x40 IRQ_NS_AVG, 0x44 IRQ_NS_MAX  RO duration of the irq_trigger() call
  *   0x48 COMPARES    RO region words compared equal through vaddr and fd
+ *   0x4c SCANOUT     RW the scanout the guest shows: (W << 16) | H, at most the mode= size (the frame buffer's
+ *                    top-left part, its stride kept); 0 = scanout off.  A write announces a full frame.  Default
+ *                    the mode= size.  (L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's own mode set / sleep / wake.)
  *
  * Plugin args: "irq_hz=N,fps=N,mode=WxH,exit_on_disconnect=1" (defaults 0, 0,
  * 640x480, 0). With exit_on_disconnect reset(LOST_CONN) returns QDP_RESET_EXIT.
@@ -100,6 +103,7 @@ typedef struct t2 {
 
     /* scanout + cursor */
     uint32_t w, h;
+    uint32_t sw, sh;                  /* the scanout (BAR0 0x4c; main loop only): 0 = off */
     int fb_fd;
     uint32_t *fb;
     pthread_mutex_t cm;
@@ -366,6 +370,15 @@ static ssize_t bar0_cb(vfu_ctx_t *c, char *buf, size_t n, loff_t off, bool w)
             TLOG(2, "probe 0x%llx: 0x%016llx status %u", (unsigned long long)d->probe, (unsigned long long)d->probe_val, d->probe_status);
             break;
         case 0x2c: ST(d->fps, v); TLOG(2, "rendering at %u fps", v); break;
+        case 0x4c: {
+            uint32_t sw = v >> 16, sh = v & 0xffff;
+            if (sw > d->w || sh > d->h || !sw != !sh) break;            /* not a scanout of this frame buffer */
+            d->sw = sw; d->sh = sh;
+            TLOG(2, "scanout %ux%u", sw, sh);
+            qdp_frame_info f = { .seq = LD(d->frames) };                 /* w = h = 0: the whole frame */
+            d->host->frame_ready(d->host->host, &f);
+            break;
+        }
         }
         return n;
     }
@@ -389,6 +402,7 @@ static ssize_t bar0_cb(vfu_ctx_t *c, char *buf, size_t n, loff_t off, bool w)
     case 0x40: { uint64_t n = LD(d->irqs_ok); v = n ? LD(d->irq_ns_sum) / n : 0; break; }
     case 0x44: v = LD(d->irq_ns_max); break;
     case 0x48: v = d->compares; break;
+    case 0x4c: v = d->sw << 16 | d->sh; break;
     }
     memcpy(buf, &v, 4);
     return n;
@@ -399,7 +413,8 @@ static bool t2_get_scanout(void *priv, qdp_scanout *out)
 {
     t2 *d = priv;
     check_main_thread("get_scanout off the main loop");
-    *out = (qdp_scanout){ .enabled = true, .fd = d->fb_fd, .width = d->w, .height = d->h, .stride = d->w * 4,
+    if (!d->sw) { *out = (qdp_scanout){ .enabled = false }; return true; }
+    *out = (qdp_scanout){ .enabled = true, .fd = d->fb_fd, .width = d->sw, .height = d->sh, .stride = d->w * 4,
                           .pixman_format = PIXMAN_x8r8g8b8 };
     return true;
 }
@@ -464,6 +479,7 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
         free(copy);
     }
     if (d->w < 128 || d->h < 128 || d->w > 8192 || d->h > 8192) { free(d); return -EINVAL; }
+    d->sw = d->w; d->sh = d->h;
     pthread_mutex_init(&d->m, NULL); pthread_cond_init(&d->cv, NULL);
     pthread_mutex_init(&d->rm, NULL); pthread_mutex_init(&d->cm, NULL);
     size_t fb_len = (size_t)d->w * d->h * 4;
