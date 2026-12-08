@@ -122,6 +122,13 @@ void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx);
 void kms_set_allow_zero_copy(kms_t *k, bool allow);
 /* damage in scanout coordinates; pix is the current scanout base pointer */
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h);
+/* L118 KMS-OWNER-FRAME-IOCTLS R4 (audit HOLD 20261208T114832Z): a zero-copy exit turned the CRTC off (the copied mode
+ * set refused, the off acknowledged): the next kms_update sets the copied mode (a SETCRTC) instead of copying damage.
+ * kms_update_owes_mode says so; kms_update_snapshot is that update for a call off the main loop, its pixels a snapshot
+ * as kms_scanout_snapshot's (the whole recorded scanout: at least (sh - 1) * stride + sw * 4 bytes), copy only (no
+ * memfd).  A refused mode set leaves it owed, as kms_update does (tried again by the next update). */
+bool kms_update_owes_mode(const kms_t *k);
+void kms_update_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride);
 void kms_stats(kms_t *k, FILE *out, bool reset);
 /* Capture the currently scanned-out buffer for asynchronous PPM output. The
  * optional callback reports the completed output, including any I/O failure. */
