@@ -100,9 +100,11 @@ struct kp_model {
     int idr_ids;
     uint32_t gone_in_create;
 };
-/* KP_LATCH_DROP_DONE (take-present R7): right after DROP_MASTER's outcome - dropped (the holder changed) or refused */
+/* KP_LATCH_DROP_DONE (take-present R7): right after DROP_MASTER's outcome - dropped (the holder changed) or refused.
+ * L124 D-KMS-OPEN-BEFORE-VFU R8: KP_LATCH_PROBE in the card's open (after the open's implicit master, before the
+ * caller's drop); KP_LATCH_PROBE_CONN in the probe's first GETCONNECTOR (after the drop: the laptop's 16-27 s wait) */
 enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
-       KP_LATCH_DROP_DONE, KP_LATCH_PROBE };
+       KP_LATCH_DROP_DONE, KP_LATCH_PROBE, KP_LATCH_PROBE_CONN };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
@@ -221,19 +223,30 @@ static void kp_connector(void *c);
 #undef main
 #ifdef KPT_LIB
 static int kp_card_errno;                          /* PH-58c: the card's open fails with this (after the latch) */
+static bool kp_card_opened;                        /* this process opened the card (kp_open): its probe's GETCONNECTOR */
+/* R8 (OBV audit HOLD 20261208T172240Z finding 2).  Oracle: Linux drivers/gpu/drm/drm_auth.c (torvalds master, read
+ * 2026-12-08) drm_master_open: "if there is no current master make this fd it" (if (!dev->master)
+ * drm_new_set_master(dev, file_priv): is_master = 1, drm_set_master), called for a primary node's open
+ * (drm_file.c drm_open_helper); drm_dropmaster_ioctl: -EINVAL unless drm_is_current_master_locked.  So the first open
+ * of the card while no file holds master is master (event 'O') until its DROP_MASTER (kp_drop_master) or close; the
+ * latch KP_LATCH_PROBE comes after that acquisition, before the caller's drop.  A refused open acquires nothing. */
 static int kp_open(const char *path)
 {
     (void)path;
+    if (!kp_card_errno && M->holder == -1) { M->holder = (int)getpid(); kp_ev('O', (int)getpid()); }
     kp_latch((int)getpid(), KP_LATCH_PROBE);
     if (kp_card_errno) { errno = kp_card_errno; return -1; }
     int p[2];
     if (pipe2(p, O_CLOEXEC) < 0) return -1;
+    kp_card_opened = true;
     return p[0];                                   /* p[1] stays open: never readable */
 }
 static void kp_connector(void *cv)
 {
     static const uint32_t type[] = { 0, DRM_MODE_CONNECTOR_eDP, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_DisplayPort };
     drmModeConnectorPtr c = cv;
+    /* R8: the probe's GETCONNECTOR waits for a modeset lock (laptop 2026-12-07/08: 16-27 s), after its drop */
+    if (kp_card_opened) kp_latch((int)getpid(), KP_LATCH_PROBE_CONN);
     if (c->connector_id < 1 || c->connector_id > 3) return;
     c->connector_type = type[c->connector_id]; c->connector_type_id = 1;
     c->count_encoders = 1; c->encoders = calloc(1, sizeof(uint32_t)); c->encoders[0] = 100u + c->connector_id;
