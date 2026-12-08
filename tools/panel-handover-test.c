@@ -168,6 +168,7 @@
 #define main qdev_host_unused_main
 #include "qdev-host.c"
 #undef main
+#include <ftw.h>
 #include <sys/wait.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -301,6 +302,22 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
     g_main_loop_run(loop);
     _exit(4);
 }
+/* the test's mkdtemp directory (tmpfs: RAM) is removed at the end, failed runs included; QDEV_TEST_KEEP_DIR=1 keeps it
+ * for a post-mortem.  Only a /tmp/panel-handover-XXXXXX path is ever removed */
+static int rm_entry(const char *p, const struct stat *s, int t, struct FTW *f)
+{
+    (void)s; (void)t; (void)f;
+    remove(p);
+    return 0;
+}
+static void rm_test_dir(void)
+{
+    const char *keep = getenv("QDEV_TEST_KEEP_DIR");
+    if (keep && *keep && strcmp(keep, "0")) { printf("test directory kept: %s\n", dir); return; }
+    if (strncmp(dir, "/tmp/panel-handover-", 20) || strlen(dir) != 26) return;
+    nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
 static pid_t spawn(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     fflush(NULL);
@@ -2454,5 +2471,6 @@ int main(int argc, char **argv)
         check(M->denied == 0, "PH-32..38 no master-only ioctl by a process without master (%d)", M->denied);
     }
     printf("%u checks, %u failed\n", checks, failures);
+    rm_test_dir();
     return failures ? 1 : 0;
 }
