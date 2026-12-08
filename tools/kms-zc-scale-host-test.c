@@ -382,6 +382,7 @@ static void sh_cursor_geometry(void)
     disp_fetch_ready(NULL);
     check(cur.x == 40 && p_cursor_reads == 3,
           "SH-07 the deferred fetch refreshes the stationary cursor (x %d, reads %u)", cur.x, p_cursor_reads);
+    scanout_settle();                              /* R2 fixture fix: that fetch's geometry change is a KX_SCANOUT */
 
     p_cursor_available = false;
     fixture_finish();
