@@ -41,10 +41,18 @@
  *         take": taken; refused only for an "err" that shows no take began (then the next); else pending
  *   PO-18m..o and PO-18/19 failover controls: an already-running take, startup take or hand-back is pending in both
  *         protocols; failover never asks the next candidate merely because its own take was refused as busy
+ *   PO-20 (take-present R7, L124 review F1) resolve: a peer that answers "panel status" only with the interim
+ *         "waiting: ..." line is -ETIMEDOUT (live, in a transition); a socket nobody listens on and a silent peer stay
+ *         -ENOENT (absent, PH-48); "waiting: ..." then "standby" resolves, and panel_request returns the final line.
+ *         PO-20c: several interim lines, then the final: all skipped
+ *   PO-21 failover: the first candidate waiting: pending, the next never asked.  PO-21b control: the first deaf:
+ *         skipped, the next takes (handed)
+ *   PO-22 switch: the recorded owner waiting: refused, nothing changed, the target never asked to take
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <dirent.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -133,7 +141,8 @@ static void race_join(void)
 }
 
 /* ------------------------------------------------------------------ peers */
-/* no answer: read the line, never reply.  takes: a panel instance ("standby"; its takes counted); notify: its lines to
+/* no answer: read the line, never reply (an answer that is only a "waiting: " interim line: that line, then nothing
+ * more for 1.5 s, as no answer).  takes: a panel instance ("standby"; its takes counted); notify: its lines to
  * "panel take notify" (default "accepted", "ok taken ..."); hold_ms: the connection kept open that long after the
  * answer; fill: after its first answer the peer stops accepting and fills its own backlog (a connect then waits) */
 typedef struct {
@@ -176,7 +185,8 @@ static void *peer_main(void *arg)
         }
         if (p->fill) fill_backlog(p->path);        /* before its answer: the next connect finds the backlog full */
         if (answer) { char line[300]; int len = snprintf(line, sizeof(line), "%s\n", answer); (void)!write(c, line, (size_t)len); }
-        else usleep(1500 * 1000);
+        if (!answer || (!strncmp(answer, "waiting: ", 9) && !strchr(answer, '\n')))
+            usleep(1500 * 1000);                   /* silent, or the interim line only: no final line in time */
         if (take && p->hold_ms) usleep((useconds_t)p->hold_ms * 1000);   /* the take's connection held open */
         close(c);
         if (p->fill) for (;;) pause();             /* never accepts again */
@@ -656,6 +666,110 @@ int main(void)
                   *lg[i].legacy ? lg[i].legacy : "(nothing)", r19, lg[i].want, m19, t19, na, la, lg[i].b, tb,
                   lg[i].btakes);
         }
+    }
+
+    /* PO-20..22 (take-present R7, L124 review F1; coordinator 2026-12-08: the deferral is signalled, not inferred).
+     * qdev-host defers "panel status" while the owner's master may be going and says so at once with the interim line
+     * "waiting: ..." (panel-owner.h PANEL_STATUS_WAITING, the exact prefix), then the final owner|standby.  WAITING is a
+     * peer that sends that line and nothing more in time: a live instance in a transition.  A deaf or silent socket
+     * (no line at all) stays absent, as PH-48 requires */
+    {
+        char a[300], ft[300], fmsg[1024], rid[PANEL_ID_MAX] = "", rep20[PANEL_REPLY_MAX] = "";
+        const char *WAITING = "waiting: a panel take is under way: the panel's master may be going";
+        snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+        snprintf(a, sizeof(a), "%s/350-gpu0r/control.sock", dir);
+        peer(a, WAITING);                          /* the interim line, then no final line within 1.5 s */
+        char b[300], c20[300], d20[300];
+        snprintf(b, sizeof(b), "%s/351-gpu0r/control.sock", dir);
+        dead_socket(b);
+        snprintf(c20, sizeof(c20), "%s/356-gpu0r/control.sock", dir);
+        peer(c20, NULL);                           /* silent: reads the line, never answers */
+        snprintf(d20, sizeof(d20), "%s/357-gpu0r/control.sock", dir);
+        peer(d20, "waiting: a panel release is under way: the panel's master may be going\nstandby");
+        double t20 = now_ms();
+        int ra = panel_resolve(tmpl, "350", path, sizeof(path), 500);
+        double dt20 = now_ms() - t20;
+        int rb = panel_resolve(tmpl, "351", path, sizeof(path), 500);
+        int rc = panel_resolve(tmpl, "356", path, sizeof(path), 500);
+        int rd = panel_resolve(tmpl, "357", path, sizeof(path), 500);
+        bool pd = rd == 0 && !strcmp(path, d20);
+        int qd = panel_request(d20, "panel status", rep20, sizeof(rep20), 500);
+        check(ra == -ETIMEDOUT && dt20 < 900 && rb == -ENOENT && rc == -ENOENT && pd && qd == 0 &&
+              !strcmp(rep20, "standby"),
+              "PO-20 resolve: a peer that answers only 'waiting: ...' %d after %.0f ms (expected -ETIMEDOUT, %d: live, in a "
+              "transition); a socket file nobody listens on %d and a silent peer %d (expected -ENOENT, %d each: absent, "
+              "as PH-48); 'waiting: ...' then 'standby' %d (expected 0, its socket) and panel_request '%s' %d (the final "
+              "line)", ra, dt20, -ETIMEDOUT, rb, rc, -ENOENT, rd, rep20, qd);
+        /* PO-20c (L124 delta review disclosure 1, coordinator 2026-12-08): qdev-host may send more than one interim
+         * line (a queued status re-queued across a new owner transition); a status reader skips every one of them and
+         * returns the final line - panel_request and panel_resolve.  The server's repeat itself is not reproduced in
+         * panel-handover: kx_resume_waiters re-processes the status on the loop before a new transition's thread can
+         * publish owner_changing, so the repeat needs a thread/loop interleaving the model cannot pin */
+        char e20[300], rep20c[PANEL_REPLY_MAX] = "";
+        snprintf(e20, sizeof(e20), "%s/360-gpu0r/control.sock", dir);
+        peer(e20, "waiting: a panel take is under way\nwaiting: a panel release is under way\n"
+                  "waiting: a panel release is under way\nowner");
+        int qe = panel_request(e20, "panel status", rep20c, sizeof(rep20c), 500);
+        int re = panel_resolve(tmpl, "360", path, sizeof(path), 500);
+        check(qe == 0 && !strcmp(rep20c, "owner") && re == 0 && !strcmp(path, e20),
+              "PO-20c three interim 'waiting: ' lines, then 'owner': panel_request %d '%s' (expected 0, 'owner'); "
+              "panel_resolve %d (expected 0, its socket)", qe, rep20c, re);
+        /* PO-21 failover (record none, from 349): the first candidate 352 answers only 'waiting: ...', the second 353
+         * a live standby that would take: pending, 353 never asked */
+        int take353 = 0;
+        snprintf(a, sizeof(a), "%s/352-gpu0r/control.sock", dir);
+        peer(a, WAITING);
+        snprintf(a, sizeof(a), "%s/353-gpu0r/control.sock", dir);
+        peer_start(a, NULL, &take353);
+        snprintf(ft, sizeof(ft), "%s/failover-r7", dir);
+        int setup = panel_owner_write(ft, NULL);
+        int fr = panel_failover(ft, tmpl, "printf 'guests: 352 353\\n'", "349", false, 4000, fmsg, sizeof(fmsg));
+        check(setup == 0 && fr == PANEL_FAILOVER_PENDING && strstr(fmsg, "pending: 352") && !strstr(fmsg, "353") &&
+              __atomic_load_n(&take353, __ATOMIC_SEQ_CST) == 0, "PO-21 failover, the first candidate waiting: %d (pending "
+              "is %d) '%s'; takes by 353 %d (expected 0)", fr, PANEL_FAILOVER_PENDING, fmsg,
+              __atomic_load_n(&take353, __ATOMIC_SEQ_CST));
+        /* PO-21b control (PH-48's contract kept): the first candidate 358 deaf (listens, never accepts), the second 359
+         * a live standby: 358 skipped, 359 takes - handed */
+        int take359 = 0, deaf358 = -1;
+        snprintf(a, sizeof(a), "%s/358-gpu0r/control.sock", dir);
+        {
+            struct sockaddr_un da = { .sun_family = AF_UNIX };
+            memcpy(da.sun_path, a, strlen(a) + 1);
+            deaf358 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            char dd[300];
+            snprintf(dd, sizeof(dd), "%s/358-gpu0r", dir);
+            mkdir(dd, 0750);
+            if (deaf358 < 0 || bind(deaf358, (struct sockaddr *)&da, sizeof(da)) < 0 || listen(deaf358, 8) < 0) {
+                perror(a); exit(2);
+            }
+        }
+        snprintf(a, sizeof(a), "%s/359-gpu0r/control.sock", dir);
+        peer_start(a, NULL, &take359);
+        snprintf(ft, sizeof(ft), "%s/failover-r7b", dir);
+        setup = panel_owner_write(ft, NULL);
+        fr = panel_failover(ft, tmpl, "printf 'guests: 358 359\\n'", "349", false, 4000, fmsg, sizeof(fmsg));
+        struct pollfd dp = { .fd = deaf358, .events = POLLIN };
+        bool probed358 = poll(&dp, 1, 0) > 0;
+        check(setup == 0 && fr == PANEL_FAILOVER_HANDED && strstr(fmsg, "359") && probed358 &&
+              __atomic_load_n(&take359, __ATOMIC_SEQ_CST) == 1, "PO-21b failover, the first candidate deaf (probed %d): %d "
+              "(handed is %d) '%s'; takes by 359 %d (expected 1)", probed358, fr, PANEL_FAILOVER_HANDED, fmsg,
+              __atomic_load_n(&take359, __ATOMIC_SEQ_CST));
+        close(deaf358);
+        /* PO-22 switch to 355 while the recorded owner 354 answers only 'waiting: ...': refused, nothing changed, 355
+         * never asked to take */
+        int take355 = 0;
+        snprintf(a, sizeof(a), "%s/354-gpu0r/control.sock", dir);
+        peer(a, WAITING);
+        snprintf(a, sizeof(a), "%s/355-gpu0r/control.sock", dir);
+        peer_start(a, NULL, &take355);
+        snprintf(ft, sizeof(ft), "%s/switch-r7", dir);
+        setup = panel_owner_write(ft, "354");
+        int sr = panel_switch(ft, tmpl, "355", 500, 2000, fmsg, sizeof(fmsg));
+        int rr22 = panel_owner_read(ft, rid, sizeof(rid));
+        check(setup == 0 && sr == PANEL_SWITCH_FAILED && strstr(fmsg, "nothing changed") && strstr(fmsg, "354") &&
+              __atomic_load_n(&take355, __ATOMIC_SEQ_CST) == 0 && rr22 == 0 && !strcmp(rid, "354"),
+              "PO-22 switch 355, the recorded owner 354 waiting: %d (failed is %d) '%s'; takes by 355 %d (expected 0); "
+              "record '%s'", sr, PANEL_SWITCH_FAILED, fmsg, __atomic_load_n(&take355, __ATOMIC_SEQ_CST), rid);
     }
 
     printf("%d checks, %d failed\n", checks, failures);
