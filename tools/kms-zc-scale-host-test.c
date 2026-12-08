@@ -198,8 +198,27 @@ static void fixture_init_mode(bool exact)
     scanout_settle();
 }
 static void fixture_init(void) { fixture_init_mode(false); }
+/* R2 fixture fix (L124's crash after SH-07 once struct kms grew a field): a case must end with no panel transition in
+ * flight.  One left running (SH-07's deferred fetch began a KX_SCANOUT and the case ended) keeps its thread on the sink
+ * that kzs_done frees, and that thread then reaches the next fixture's kernel double (its memfd number reused): a use
+ * after free.  Reported as a failure, then the transition is ended (joined, its loop part run) before the sink goes. */
+static unsigned fixture_no;
 static void fixture_finish(void)
 {
+    fixture_no++;
+    if (kx.kind != KX_NONE || kx.retry_src) {
+        check(false, "fixture %u ends with a panel transition in flight (kind %d, thread %d, retry %u): the case must "
+              "run its loop part first", fixture_no, (int)kx.kind, (int)kx.threaded, kx.retry_src);
+        if (kx.retry_src) {                        /* as host_exit: no thread to wait for */
+            g_source_remove(kx.retry_src); kx.retry_src = 0;
+            if (kx.held) { kms_unhold(kms); kx.held = false; }
+            g_clear_pointer(&kx.snap, g_bytes_unref);
+            kx.kind = KX_NONE;
+        }
+        kx_pump(2.0);
+        for (int i = 0; i < 100 && kx.kind != KX_NONE; i++) g_main_context_iteration(NULL, FALSE);   /* its kx_done */
+        if (kx.kind != KX_NONE) { fprintf(stderr, "transition not ended\n"); exit(2); }
+    }
     kzs_done();
     disp_unmap(); g_ptr_array_free(disp.sinks, TRUE); g_ptr_array_free(listeners, TRUE);
     close(wake_fd); close(pfd); wake_fd = pfd = -1; kms = NULL;
