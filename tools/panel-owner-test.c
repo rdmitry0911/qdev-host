@@ -52,6 +52,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -230,6 +231,22 @@ static void dead_socket(const char *path)        /* a socket file nobody listens
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { perror(path); exit(2); }
     close(fd);
+}
+
+/* the test's mkdtemp directory (tmpfs: RAM) is removed at the end, failed runs included; QDEV_TEST_KEEP_DIR=1 keeps it
+ * for a post-mortem.  Only a /tmp/panel-owner-test-XXXXXX path is ever removed (the peers' threads only hold sockets) */
+static int rm_entry(const char *p, const struct stat *s, int t, struct FTW *f)
+{
+    (void)s; (void)t; (void)f;
+    remove(p);
+    return 0;
+}
+static void rm_test_dir(void)
+{
+    const char *keep = getenv("QDEV_TEST_KEEP_DIR");
+    if (keep && *keep && strcmp(keep, "0")) { printf("test directory kept: %s\n", dir); return; }
+    if (strncmp(dir, "/tmp/panel-owner-test-", 22) || strlen(dir) != 28) return;
+    nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
 int main(void)
@@ -773,5 +790,6 @@ int main(void)
     }
 
     printf("%d checks, %d failed\n", checks, failures);
+    rm_test_dir();
     return failures ? 1 : 0;
 }
