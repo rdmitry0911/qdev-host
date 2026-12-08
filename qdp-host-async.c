@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "qdp-host-async.h"
 #include "qdp-log-frame.h"
+#include "qdp-log-format.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -720,6 +721,53 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
     pthread_mutex_unlock(&logger->lock);
     wake_consumer(logger);
     return QDP_HOST_LOG_QUEUED;
+}
+
+/* D-W6-NATIVE-TEST-EXIT1: the header's host-global entry points, ported from qdev-host.c host_log_record (the bounded
+ * formatter qdp_format_v1, then a v2 record whose provenance is the formatter's outcome) onto the logger's host-global
+ * status page.  A format outside the bounded domain is counted (domain_dropped) and dropped; unlike host_log_record no
+ * marker is queued, as the logger has no separate marker page.  No QDP_HOST_LOG_ADMIT_WAIT: these callers' threads
+ * are not known to be the owner's own. */
+static int host_vsubmit(HostLogger *logger, int level, const char *fmt, va_list ap)
+{
+    char body[QDP_FORMAT_INPUT_MAX + 1];
+    qdp_format_result formatted;
+    qdp_host_sink_status_v1 *status = logger ? logger->global_status : NULL;
+    if (!status || !fmt || level < 0 || level > 3) return QDP_HOST_LOG_DROPPED;
+    qdp_format_v1(body, &formatted, fmt, ap);
+    if (formatted.status == QDP_FORMAT_DOMAIN) {
+        count_inc(&status->domain_dropped[level]);
+        return QDP_HOST_LOG_DROPPED;
+    }
+    qdp_host_async_record_v2 record = {
+        .base = { .size = sizeof(record), .version = QDP_HOST_ASYNC_RECORD_V2, .status = status, .level = level,
+                  .body = body, .body_len = formatted.kept_len, .total_len = formatted.total_len },
+        .provenance = formatted.status == QDP_FORMAT_OVERSIZE_EXACT ? QDP_HOST_LOG_OVERSIZE_EXACT :
+                      formatted.status == QDP_FORMAT_OVERSIZE_UNKNOWN ? QDP_HOST_LOG_OVERSIZE_UNKNOWN :
+                      QDP_HOST_LOG_COMPLETE,
+    };
+    return qdp_host_async_submit_v1(logger, &record.base);
+}
+
+int qdp_host_async_logf_v1(void *opaque, int level, const char *fmt, ...)
+{
+    int saved_errno = errno, r;
+    va_list ap;
+    va_start(ap, fmt);
+    r = host_vsubmit(opaque, level, fmt, ap);
+    va_end(ap);
+    errno = saved_errno;
+    return r;
+}
+
+void qdp_host_async_legacy_log_v1(void *opaque, int level, const char *fmt, ...)
+{
+    int saved_errno = errno;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)host_vsubmit(opaque, level, fmt, ap);
+    va_end(ap);
+    errno = saved_errno;
 }
 
 void qdp_host_async_shutdown_hint_v1(void *opaque)
