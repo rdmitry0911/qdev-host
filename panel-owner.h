@@ -48,6 +48,12 @@ int panel_owner_write_within(const char *file, const char *id, int lock_ms);
  * names another owner or none (left alone), -errno.  Under the lock above. */
 int panel_owner_clear_if(const char *file, const char *id);
 int panel_owner_clear_if_within(const char *file, const char *id, int lock_ms);
+/* D-PANEL-REOFFER R2 (audit HOLD 20261208T165520Z finding 2): the clear of an ownership the caller itself held and
+ * relinquished - two instances may share one id (the default "%v-*" template).  Under the lock above: "none" only while
+ * the record names id AND its pid sidecar names id with pid (the process that wrote it).  0: the record is "none" (written
+ * now, or it already was); 1: left alone - it names another id, or id written by another process, or id without a
+ * readable matching sidecar (not provably pid's: never guessed); -errno (-ETIMEDOUT: the lock). */
+int panel_owner_clear_own_within(const char *file, const char *id, long pid, int lock_ms);
 /* True when "<file>.pid" names id and that process exists (kill 0: 0 or EPERM).  False: no sidecar, another id, or
  * the process is gone (the record is stale). */
 bool panel_owner_alive(const char *file, const char *id);
@@ -231,4 +237,23 @@ int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max);
 int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_ms);
 int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                    int total_ms, char *msg, size_t n);
+/* D-PANEL-REOFFER R2 (audit HOLD 20261208T165520Z finding 1): a failover whose caller outlives its bound (qdev-host's
+ * re-offer) and owns the continuation.  In: skip - the candidates already proven free in this continuation (not asked
+ * again).  Out: when the result is PANEL_FAILOVER_PENDING because target accepted "panel take notify" and its terminal
+ * line did not come within the bound, fd is that request's socket (non-blocking, not closed: the caller reads the
+ * terminal from it and closes it) and part the bytes of that line already read; else fd is -1.  The caller goes on only
+ * after a terminal that proves the target free (panel_take_terminal: PANEL_TAKE_FAILED), with the target in skip. */
+#define PANEL_FAILOVER_SKIP_MAX 16
+typedef struct {
+    char skip[PANEL_FAILOVER_SKIP_MAX][PANEL_ID_MAX];
+    int nskip;
+    int fd;
+    char target[PANEL_ID_MAX];
+    char part[PANEL_REPLY_MAX];
+} panel_failover_cont_t;
+int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
+                      int total_ms, panel_failover_cont_t *cont, char *msg, size_t n);
+/* the terminal line of an accepted "panel take notify" (the line after "accepted", without its newline), classified as
+ * panel_take_notify does: PANEL_TAKE_TAKEN "ok taken ...", PANEL_TAKE_FAILED "err clean: ...", else PANEL_TAKE_PENDING */
+int panel_take_terminal(const char *line);
 #endif

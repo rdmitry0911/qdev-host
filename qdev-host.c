@@ -133,6 +133,13 @@ static struct {
     double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
     int handback_ms;               /* KX_HANDBACK: its bound */
     char reoffer_msg[1024];        /* KX_REOFFER: the failover's outcome (panel_failover's message), for kx_done */
+    /* KX_REOFFER R2 (audit HOLD 20261208T165520Z finding 1): the candidates proven free so far in this re-offer (in) and
+     * the accepted, unfinished take whose outcome this instance awaits (out: cont.fd; reoffer_watch) */
+    panel_failover_cont_t cont;
+    guint ro_watch;                /* the awaited take's socket (cont.fd) on this loop; 0: none */
+    bool ro_owed;                  /* that take ended proven free: the re-offer goes on once no transition runs */
+    char ro_line[PANEL_REPLY_MAX]; /* its terminal line so far */
+    size_t ro_n;
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
     char start_why[640];           /* KX_START, take-present R8: why the start ended with no take (-EINPROGRESS) */
     bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
@@ -1433,14 +1440,17 @@ struct ctl_shot_job { ctl_t *client; uint64_t seq; uint32_t width, height; int e
 static GPtrArray *ctls;
 static double last_present_t;
 
-static void ctl_reply(ctl_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void ctl_reply(ctl_t *c, const char *fmt, ...)
+/* true: the whole line was sent (D-PANEL-REOFFER R2: a notified take's terminal; other callers ignore it) */
+static bool ctl_reply(ctl_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static bool ctl_reply(ctl_t *c, const char *fmt, ...)
 {
     va_list ap; va_start(ap, fmt);
     g_autofree char *body = g_strdup_vprintf(fmt, ap);
     va_end(ap);
     g_autofree char *line = g_strconcat(body, "\n", NULL);
-    if (send(c->fd, line, strlen(line), MSG_NOSIGNAL) < 0) DBG("control: send: %s", strerror(errno));
+    const ssize_t w = send(c->fd, line, strlen(line), MSG_NOSIGNAL);
+    if (w < 0) DBG("control: send: %s", strerror(errno));
+    return w == (ssize_t)strlen(line);
 }
 /* L118 U5: a reply line with one file descriptor attached (SCM_RIGHTS on the line's first byte; panel_request_fd).
  * The descriptor is the caller's: it closes its copy after this. */
@@ -1550,14 +1560,33 @@ static void *kx_thread(void *data)
                                     kx.sc.offset);
         break;
     case KX_LEASE_OFF: kms_lease_reconcile(kms); kx.r = 0; break;   /* R4: each owed off; a refused one keeps its record */
-    case KX_REOFFER:
+    case KX_REOFFER: {
         /* D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE: the record no longer names this instance (it holds no master),
          * then the exit's failover (L124 PANEL-FAILOVER-01): the previous owner if in the ring, else the ring after
-         * this one; never this one; bounded by PANEL_FAILOVER_TOTAL_MS.  Only sockets and the record: no DRM */
-        panel_publish(false, PANEL_OWNER_LOCK_MS);
-        kx.r = panel_failover(panel_owner_file(), panel_sockets_template(), panel_ring_command(), panel.id, false,
-                              PANEL_FAILOVER_TOTAL_MS, kx.reoffer_msg, sizeof(kx.reoffer_msg));
+         * this one; never this one; bounded by PANEL_FAILOVER_TOTAL_MS.  Only sockets and the record: no DRM.
+         * R2 finding 2: the record is cleared only while it is this process's own (id and the pid sidecar, under the
+         * record's lock): an instance of the same id (another socket) that took the panel meanwhile keeps its record,
+         * and nobody is asked.  Finding 1: kx.cont carries the candidates proven free and returns an accepted,
+         * unfinished take's socket (kx_done: reoffer_watch) */
+        kx.cont.fd = -1;
+        const char *file = panel_owner_file();
+        int cr = panel_owner_clear_own_within(file, panel.id, (long)getpid(), PANEL_OWNER_LOCK_MS);
+        if (cr == 1) {
+            snprintf(kx.reoffer_msg, sizeof(kx.reoffer_msg), "skipped: display-owner does not name this process's "
+                     "ownership of %s (a newer owner, or another instance's record): kept, nobody is asked", panel.id);
+            kx.r = PANEL_FAILOVER_SKIPPED;
+            break;
+        }
+        if (cr < 0) {
+            snprintf(kx.reoffer_msg, sizeof(kx.reoffer_msg), "err display-owner %s: %s: the record kept, nobody is asked",
+                     file, strerror(-cr));
+            kx.r = PANEL_FAILOVER_FAILED;
+            break;
+        }
+        kx.r = panel_failover_ex(file, panel_sockets_template(), panel_ring_command(), panel.id, false,
+                                 PANEL_FAILOVER_TOTAL_MS, &kx.cont, kx.reoffer_msg, sizeof(kx.reoffer_msg));
         break;
+    }
     case KX_NONE: break;
     }
     kx.t_thread = now_s() - t0;
@@ -1759,10 +1788,12 @@ static bool panel_take_clean(void)
     if (panel_owner_read(panel_owner_file(), cur, sizeof(cur)) < 0) return false;
     return !panel.have_id || strcmp(cur, panel.id) != 0;
 }
-/* the reply of a failed "panel take" / "panel take notify" (only the latter marks a proven clean end) */
-static void panel_take_err_reply(ctl_t *c, bool notify, const char *why)
+/* the reply of a failed "panel take" / "panel take notify" (only the latter marks a proven clean end: clean is
+ * notify && panel_take_clean()).  R2: whether the whole line went to a requester still connected (false: no client,
+ * or the send failed - a requester that closed its socket gets EPIPE) */
+static bool panel_take_err_reply(ctl_t *c, bool clean, const char *why)
 {
-    if (c) ctl_reply(c, "err %s%s", notify && panel_take_clean() ? "clean: " : "", why);
+    return c && ctl_reply(c, "err %s%s", clean ? "clean: " : "", why);
 }
 /* R2 finding 1 (KX_SCANOUT; residual part 1: a take's present too): the sink is this loop's again: it reads the same
  * scanout's pixels from the plugin's mapping here, on the main loop (nothing was fetched meanwhile: disp.cur is still
@@ -1783,6 +1814,89 @@ static void kx_snap_end(void)
      * kms_update's resume), not every tick; once set, the next tick's refresh is an ordinary copy */
     if (disp.shadow && !(kx.resume && kms_update_owes_mode(kms))) disp.shadow_stale = true;
 }
+/* D-PANEL-REOFFER R2 (audit HOLD 20261208T165520Z finding 1): this instance's re-offer is the one durable owner of its
+ * continuation.  When its bounded failover ended PENDING because the target accepted "panel take notify" and has not
+ * finished, the request's socket stays open on this loop (reading a line, non-blocking: nothing here waits) for the
+ * take's terminal: "ok taken" ends the re-offer; "err clean:" (the target proven free: no master, no record naming it)
+ * lets it go on to the next candidate, the target not asked again; anything else, or a close before a terminal, ends
+ * it with nobody else asked (L124 R2: the take may still hold the panel).  The target replies to this open request, so
+ * it does not go on itself (kx_done KX_TAKE).  At most one re-offer of this instance runs or waits at a time. */
+static void reoffer_cont_end(const char *what, const char *detail)
+{
+    if (kx.ro_watch) { g_source_remove(kx.ro_watch); kx.ro_watch = 0; }
+    if (kx.cont.fd >= 0) { close(kx.cont.fd); kx.cont.fd = -1; }
+    if (what) LOG("kms: panel re-offer from %s: %s %s%s%s", panel.id, kx.cont.target, what, detail ? ": " : "",
+                  detail ? detail : "");
+    kx.ro_owed = false;
+    kx.ro_n = 0;
+    kx.cont.nskip = 0;
+}
+static bool reoffer_cont_active(void) { return kx.ro_watch || kx.ro_owed; }
+/* the re-offer goes on (its candidates proven free skipped) - now, or once the transition under way ended (kx_done) */
+static void reoffer_cont_resume(void)
+{
+    kx.ro_owed = false;
+    if (kms && kms_is_owner(kms)) {               /* this instance took the panel again meanwhile */
+        LOG("kms: panel re-offer from %s: this instance holds the panel again: the re-offer ends", panel.id);
+        kx.cont.nskip = 0;
+        return;
+    }
+    if (kx.kind != KX_NONE) { kx.ro_owed = true; return; }
+    kx.reoffer_msg[0] = 0;
+    if (!kx_begin(KX_REOFFER, NULL)) kx.cont.nskip = 0;   /* not begun: logged by kx_begin */
+}
+static void reoffer_cont_line(void)
+{
+    kx.ro_line[kx.ro_n < sizeof(kx.ro_line) ? kx.ro_n : sizeof(kx.ro_line) - 1] = 0;
+    char line[PANEL_REPLY_MAX];
+    snprintf(line, sizeof(line), "%s", kx.ro_line);
+    const int q = kx.ro_n >= sizeof(kx.ro_line) ? PANEL_TAKE_PENDING : panel_take_terminal(line);
+    if (q == PANEL_TAKE_TAKEN) { reoffer_cont_end("took the panel", line); return; }
+    if (q != PANEL_TAKE_FAILED) {
+        reoffer_cont_end("answered without proving the panel free (it may hold it): nobody else is asked", line);
+        return;
+    }
+    const bool room = kx.cont.nskip < PANEL_FAILOVER_SKIP_MAX;
+    if (room) memcpy(kx.cont.skip[kx.cont.nskip++], kx.cont.target, PANEL_ID_MAX);
+    LOG("kms: panel re-offer from %s: %s's take ended proven free (%s): %s", panel.id, kx.cont.target, line,
+        room ? "the re-offer goes on" : "too many candidates tried: the re-offer ends");
+    const int nskip = kx.cont.nskip;
+    reoffer_cont_end(NULL, NULL);
+    if (!room) return;
+    kx.cont.nskip = nskip;
+    reoffer_cont_resume();
+}
+static gboolean reoffer_watch(gint fd, GIOCondition cond, gpointer data)
+{
+    (void)cond; (void)data;
+    char b[256];
+    for (;;) {
+        ssize_t r = recv(fd, b, sizeof(b), MSG_DONTWAIT);
+        if (r > 0) {
+            for (ssize_t i = 0; i < r; i++) {
+                if (b[i] == '\n') { kx.ro_watch = 0; reoffer_cont_line(); return G_SOURCE_REMOVE; }
+                if (kx.ro_n < sizeof(kx.ro_line)) kx.ro_line[kx.ro_n] = b[i];
+                kx.ro_n++;
+            }
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == EAGAIN) return G_SOURCE_CONTINUE;
+        kx.ro_watch = 0;
+        reoffer_cont_end("closed its request before the take's outcome (it may hold the panel): nobody else is asked",
+                         r < 0 ? strerror(errno) : NULL);
+        return G_SOURCE_REMOVE;
+    }
+}
+static void reoffer_cont_watch(void)
+{
+    snprintf(kx.ro_line, sizeof(kx.ro_line), "%s", kx.cont.part);
+    kx.ro_n = strlen(kx.ro_line);
+    kx.ro_watch = g_unix_fd_add(kx.cont.fd, G_IO_IN | G_IO_HUP | G_IO_ERR, reoffer_watch, NULL);
+    LOG("kms: panel re-offer from %s: awaiting %s's take (accepted, not finished): this instance goes on once it ends "
+        "proven free; nobody else is asked meanwhile", panel.id, kx.cont.target);
+}
+
 /* on the main loop once the thread is done: the sink is this loop's again; the loop's part of the transition and its
  * reply; then the sink calls owed meanwhile (the current scanout and cursor), the client's queued lines */
 static gboolean kx_done(gpointer data)
@@ -1810,18 +1924,31 @@ static gboolean kx_done(gpointer data)
     case KX_TAKE: {
         /* R6: was_owner false even for an owner-origin take: its thread set a mode, whose result (kx.tp, the zero-copy
          * wait included) panel_take_finish must consume; the owner bit served status and the failure reply only */
-        const bool origin = kx.owner_origin;
+        const bool origin = kx.owner_origin, notify = kx.notify;
         kx.owner_origin = false;
+        kx.notify = false;
         int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* own bound */
         kx_snap_end();
-        if (r < 0) panel_take_err_reply(c, kx.notify, why);
-        else if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
-        /* D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE (owner rule 2026-12-08: never none while a ring VM runs): the owner's
-         * own take failed and released the panel (its present refused: kx_take_present's release dropped master) -
-         * the owner failed, not a requested release: the panel is offered to the ring as at this instance's exit.  Not
-         * for "take notify": its requester is a failover that goes on to its next candidate itself (L124 R2) */
-        reoffer = origin && r < 0 && !kms_is_owner(kms) && !kx.notify && panel.have_id;
-        kx.notify = false;
+        const bool freed = r < 0 && !kms_is_owner(kms) && panel.have_id;
+        if (r >= 0) { if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz); }
+        else if (origin && freed) {
+            /* D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE (owner rule 2026-12-08: never none while a ring VM runs): the
+             * owner's own take failed and released the panel (its present refused: kx_take_present's release dropped
+             * master) - the owner failed, not a requested release: the panel is offered to the ring as at this
+             * instance's exit.  R2 (audit HOLD 20261208T165520Z finding 1): also for "take notify" - its requester may
+             * have returned PENDING already; this instance is the one party that goes on: its reply is never "clean"
+             * (a requester that reads it does not go on as well, L124 R2) */
+            reoffer = true;
+            panel_take_err_reply(c, false, why);
+        } else {
+            /* R2 finding 1: a notified take that ended proven free whose terminal no requester received (it went after
+             * "accepted", as a failover that returned PENDING: the send fails) - nobody would go on: this instance
+             * re-offers.  A requester that receives "err clean:" goes on itself (L124 R2), so this one does not */
+            const bool clean = notify && panel_take_clean();
+            const bool sent = panel_take_err_reply(c, clean, why);
+            reoffer = clean && !sent && freed;
+            if (reoffer) LOG("kms: panel take notify: ended proven free; its requester went before the outcome");
+        }
         break;
     }
     case KX_RELEASE: {
@@ -1842,6 +1969,8 @@ static gboolean kx_done(gpointer data)
         break;
     case KX_REOFFER:
         LOG("kms: panel re-offer from %s: %s (%d)", panel.id, kx.reoffer_msg, kx.r);
+        if (kx.r == PANEL_FAILOVER_PENDING && kx.cont.fd >= 0) reoffer_cont_watch();   /* R2: its continuation */
+        else { kx.cont.fd = -1; reoffer_cont_end(NULL, NULL); }                  /* this re-offer ended */
         break;
     case KX_LEASE_OFF: case KX_HANDBACK: case KX_NONE: break;   /* R4: the orphans' next check reads the records */
     }
@@ -1861,9 +1990,14 @@ static gboolean kx_done(gpointer data)
         else kms_cursor_owed();
     }
     /* the re-offer begins before the client's or anyone's queued lines run: a panel request meanwhile waits for it */
-    if (reoffer && kx.kind == KX_NONE) {
-        LOG("kms: panel take: the owner's take released the panel: re-offer to the seat ring (as at exit)");
+    if (kx.ro_owed && kx.kind == KX_NONE) reoffer_cont_resume();   /* R2: owed while a transition ran */
+    if (reoffer && (reoffer_cont_active() || kx.kind == KX_REOFFER))   /* R2: one re-offer of this instance at a time */
+        LOG("kms: panel take: the panel was released: this instance's re-offer is already under way (%s)",
+            kx.ro_watch ? "awaiting its target's take" : "going on");
+    else if (reoffer && kx.kind == KX_NONE) {
+        LOG("kms: panel take: the take released the panel: re-offer to the seat ring (as at exit)");
         kx.reoffer_msg[0] = 0;
+        kx.cont.nskip = 0;
         kx_begin(KX_REOFFER, NULL);
     }
     if (c) { c->busy = false; ctl_resume(c); }
@@ -2371,7 +2505,8 @@ static void ctl_command(ctl_t *c, char *line)
                 return;
             }
             if (notify) ctl_reply(c, "accepted");
-            if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) panel_take_err_reply(c, notify, why);   /* own bound */
+            if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0)   /* own bound */
+                panel_take_err_reply(c, notify && panel_take_clean(), why);
             else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
         } else if (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0)) {
             /* L118 U5 PANEL-LEASE-01: another connector of the panel's card for this VM's display process */
