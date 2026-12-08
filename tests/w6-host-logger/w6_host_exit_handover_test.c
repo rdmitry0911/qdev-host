@@ -15,7 +15,16 @@
  *   H5 the consumer holds the queue lock (inside its pop) while the owner submits its next record: an owner
  *      (host-global) record flagged QDP_HOST_LOG_ADMIT_WAIT waits for the lock at most 2 ms (refused and counted at
  *      the bound) and is admitted once the lock is free; unflagged records and per-core pages keep the single
- *      try-lock; the waits are measured. */
+ *      try-lock; the waits are measured.
+ * R3 (audit HOLD 20261208T115947Z findings 2 and 3): the handover's own waits are bounded by its deadline.
+ *   H6 the consumer holds the queue lock inside its pop through the exit drain and past the handover deadline (safety
+ *      release at 1 s): the exit frontier returns within its bound, incomplete, and writes nothing; once the consumer
+ *      is released every record is delivered once (the handover took nothing over);
+ *   H7 the consumer is parked before its pop and the exit-owned first sink call is held past the deadline (safety
+ *      release at 1 s): the frontier returns within its bound, incomplete, and claims no delivery; after the release
+ *      no record is written twice and every accepted record is accounted delivered or dropped;
+ *   H8 the sink answers EINTR to every attempt (until 1 s): the frontier returns within its bound, and no write is
+ *      retried after it has returned. */
 #define main w6_host_async_full_fixture_main
 #include "w6_host_async_native_test.c"
 #undef main
@@ -268,6 +277,142 @@ static int admission_scenario(void)           /* H5 */
     return failures ? 1 : 0;
 }
 
+/* the frontier's budget: the 60 ms drain + the 200 ms handover, and scheduling slack */
+static const double FRONTIER_MS = 60.0 + 200.0 + 50.0;
+
+/* the consumer has run once, then parks at its gate; the three exit records are queued behind it */
+static bool park_consumer_and_queue(void)
+{
+    if (!submit_text("before-exit-0") || !wait_terminal(&core_a, 2)) return false;
+    gate_set(1);
+    (void)submit_text("wake-1");
+    if (!wait_flag(&gate_parked, WAIT_MS)) { check(false, "fixture: the consumer parks at its gate"); return false; }
+    for (int i = 0; i < 3; i++) if (!submit_text(stats3[i])) return false;
+    return true;
+}
+static bool each_at_most_once(const char *text)
+{
+    for (int i = 0; i < 3; i++) if (count_of(text, stats3[i]) > 1) return false;
+    return count_of(text, "wake-1") <= 1;
+}
+static void *release_pop_after(void *ms)
+{
+    usleep((useconds_t)(intptr_t)ms * 1000);
+    pop_hold_set(0);
+    return NULL;
+}
+static int held_pop_scenario(void)            /* H6 */
+{
+    char text[8192];
+    pthread_t t;
+    if (!start_logger_with_limits(false, 16, 32768)) return 1;
+    sink_release(1);
+    if (!park_consumer_and_queue()) return 1;
+    pop_hold_set(1);
+    gate_set(0);                                   /* the consumer pops and parks inside its pop, the lock held */
+    if (!wait_flag(&pop_parked, WAIT_MS)) { check(false, "H6 fixture: the consumer parks inside its pop"); return 1; }
+    int calls0 = get_int(&sink.calls);
+    if (pthread_create(&t, NULL, release_pop_after, (void *)(intptr_t)1000)) return 1;   /* safety release */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = exit_frontier(60);
+    double ms = ms_since(t0);
+    int calls1 = get_int(&sink.calls);
+    printf("held pop: exit frontier %d after %.1f ms, sink calls %d -> %d\n", r, ms, calls0, calls1);
+    check(r == -ETIMEDOUT && ms <= FRONTIER_MS && calls1 == calls0,
+          "H6 the consumer holds the queue lock past the handover deadline: the exit frontier returns within its "
+          "bound, incomplete, and writes nothing");
+    pthread_join(t, NULL);
+    bool settled = wait_terminal(&core_a, 2);
+    sink_text(text, sizeof(text));
+    check(settled && once_in_order(text, stats3, 3) && get_u64(&core_a.delivered[2]) == get_u64(&core_a.accepted[2]),
+          "H6b released afterwards, the consumer delivers every record once (the handover took none over)");
+    return failures ? 1 : 0;
+}
+
+static int exit_sink_held_scenario(void)      /* H7 */
+{
+    char text[8192];
+    pthread_t t;
+    if (!start_logger_with_limits(false, 16, 32768)) return 1;
+    sink_release(1);
+    if (!park_consumer_and_queue()) return 1;
+    sink_release(0);                               /* the consumer is parked: the next sink call is the exit's own */
+    __atomic_store_n(&sink.entered, 0, __ATOMIC_RELEASE);
+    uint64_t delivered0 = get_u64(&core_a.delivered[2]);
+    if (pthread_create(&t, NULL, release_after, (void *)(intptr_t)1000)) return 1;       /* safety release */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = exit_frontier(60);
+    double ms = ms_since(t0);
+    bool entered = get_int(&sink.entered);
+    uint64_t delivered1 = get_u64(&core_a.delivered[2]);
+    printf("exit-owned sink call held: exit frontier %d after %.1f ms, entered %d, delivered %llu -> %llu\n", r, ms,
+           entered, (unsigned long long)delivered0, (unsigned long long)delivered1);
+    check(r == -ETIMEDOUT && ms <= FRONTIER_MS && entered && delivered1 == delivered0,
+          "H7 the exit-owned first sink call is held past the deadline: the exit frontier returns within its bound, "
+          "incomplete, claiming no delivery");
+    pthread_join(t, NULL);
+    gate_set(0);
+    bool settled = wait_terminal(&core_a, 2);
+    usleep(100000);
+    sink_text(text, sizeof(text));
+    check(settled && each_at_most_once(text) &&
+              get_u64(&core_a.delivered[2]) + get_u64(&core_a.sink_dropped[2]) == get_u64(&core_a.accepted[2]),
+          "H7b after the held write completes, no record is written twice and every accepted record is accounted "
+          "delivered or dropped");
+    return failures ? 1 : 0;
+}
+
+static int eintr_open, eintr_calls;                /* H8's sink: EINTR to every attempt while eintr_open is 0 */
+static ssize_t eintr_sink_write(void *opaque, int fd, const void *bytes, size_t len)
+{
+    (void)opaque;
+    __atomic_fetch_add(&eintr_calls, 1, __ATOMIC_RELAXED);
+    if (!get_int(&eintr_open)) { errno = EINTR; return -1; }
+    return write(fd, bytes, len);
+}
+static void *eintr_open_after(void *ms)
+{
+    usleep((useconds_t)(intptr_t)ms * 1000);
+    __atomic_store_n(&eintr_open, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static int eintr_scenario(void)               /* H8 */
+{
+    char path[] = "/tmp/w6-host-eintr-XXXXXX";
+    int fd = mkstemp(path);
+    pthread_t t;
+    if (fd < 0) return 1;
+    unlink(path);
+    init_page(&global_status, 0);
+    init_page(&core_a, 7);
+    __atomic_store_n(&eintr_open, 1, __ATOMIC_RELEASE);
+    qdp_host_async_config_v1 config = {
+        .size = sizeof(config), .version = QDP_HOST_ASYNC_V1, .sink_fd = fd, .max_records = 16, .max_bytes = 32768,
+        .global_status = &global_status, .sink_write = eintr_sink_write, .sink_cookie = NULL,
+    };
+    if (qdp_host_async_create_v1(&config, &logger) != 0 || !logger) return 1;
+    if (!park_consumer_and_queue()) return 1;
+    __atomic_store_n(&eintr_open, 0, __ATOMIC_RELEASE);
+    if (pthread_create(&t, NULL, eintr_open_after, (void *)(intptr_t)1000)) return 1;     /* safety */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = exit_frontier(60);
+    double ms = ms_since(t0);
+    usleep(50000);
+    int calls_a = get_int(&eintr_calls);
+    usleep(100000);
+    int calls_b = get_int(&eintr_calls);
+    printf("EINTR sink: exit frontier %d after %.1f ms, sink calls %d -> %d after it returned\n", r, ms, calls_a,
+           calls_b);
+    check(r == -ETIMEDOUT && ms <= FRONTIER_MS,
+          "H8 a sink that answers EINTR to every attempt: the exit frontier returns within its bound, incomplete");
+    check(calls_a == calls_b, "H8b no write is retried once the deadline has passed");
+    pthread_join(t, NULL);
+    return failures ? 1 : 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -279,5 +424,9 @@ int main(void)
     bool b = run_child("stuck sink at the exit frontier (H2)", stuck_sink_scenario, SCENARIO_MS);
     bool c = run_child("in-flight record at the exit frontier (H3)", inflight_scenario, SCENARIO_MS);
     bool d = run_child("owner record admission against a held queue lock (H5)", admission_scenario, SCENARIO_MS);
-    return a && b && c && d ? 0 : 1;
+    bool e = run_child("consumer holding the queue lock past the handover deadline (H6)", held_pop_scenario,
+                       SCENARIO_MS);
+    bool f = run_child("exit-owned sink call held past the deadline (H7)", exit_sink_held_scenario, SCENARIO_MS);
+    bool g = run_child("EINTR through the handover deadline (H8)", eintr_scenario, SCENARIO_MS);
+    return a && b && c && d && e && f && g ? 0 : 1;
 }
