@@ -46,8 +46,10 @@
 #define _GNU_SOURCE
 #include <stdbool.h>
 #include <sys/socket.h>
-/* L124 D-U6B-ORPHAN-TERMINAL SC-14: a kernel without SO_PEERPIDFD (before Linux 6.5: getsockopt ENOPROTOOPT) */
+/* L124 D-U6B-ORPHAN-TERMINAL SC-14: a kernel without SO_PEERPIDFD (before Linux 6.5: getsockopt ENOPROTOOPT).  R4
+ * SC-15: SO_PEERCRED of this one socket refused (the control connection a lease is granted over; -1: none) */
 static bool d1s_no_peerpidfd;
+static int d1s_peercred_fail_fd = -1;
 static int d1s_getsockopt(int fd, int level, int name, void *val, socklen_t *len);
 #define getsockopt d1s_getsockopt
 #define main qdev_host_unused_main
@@ -57,6 +59,7 @@ static int d1s_getsockopt(int fd, int level, int name, void *val, socklen_t *len
 static int d1s_getsockopt(int fd, int level, int name, void *val, socklen_t *len)
 {
     if (d1s_no_peerpidfd && level == SOL_SOCKET && name == SO_PEERPIDFD) { errno = ENOPROTOOPT; return -1; }
+    if (fd == d1s_peercred_fail_fd && level == SOL_SOCKET && name == SO_PEERCRED) { errno = ENOTCONN; return -1; }
     return getsockopt(fd, level, name, val, len);
 }
 #include <sys/stat.h>
@@ -1139,12 +1142,28 @@ static int scenario_terminal(void)
  * process); the listener's process is the client (its socketpair's creator and the registrant).
  *  SC-11 a custody listener closes with its output not acknowledged off (an orphan); its process is SIGKILLed while
  *        the lease granted to it is still listed: the slot stays held (300 ms, frames written, none fetched)
- *  SC-12 that lessee's file closes (no longer listed): the orphan is released within a check and the slot's frames
- *        are fetched
+ *  SC-12 (R4, QMAC 20261208T144226Z finding 1) that lessee's file closes (no longer listed) while CRTC 39 still scans
+ *        its fb and the lessor's off of CRTC 39 is refused: the orphan stays counted, nothing fetched, the record and
+ *        the lit CRTC kept; then the off is acknowledged: the orphan released, the slot's frames fetched, CRTC 39 dark,
+ *        the record dropped, and that off issued by another thread than the main loop's (the KX transition thread)
+ *  SC-15 (R4 finding 2) a third client's lease granted by the real lease_reply over a control socket whose SO_PEERCRED
+ *        read fails after the descriptor went out (the grant's process unknown, pid -1) while the listener's pidfd
+ *        is valid: its orphan, its process killed, stays counted and the slot held while that lease is listed; then the
+ *        lessee goes with CRTC 39 lit and the off is acknowledged: released, fetched, dark, record dropped
  *  SC-13 the bound: a second client's orphan, its process killed, its lease still listed past PEER_LEASE_BOUND_MS: the
  *        orphan stays counted and the slot held, also after its lessee goes */
 kms_t *kpt_owner_lease(const char *name, kms_lease_info_t *li, int *lfd);
 void kpt_lessee_gone(uint32_t lessee);
+void kpt_lit(uint32_t crtc, uint32_t fb);
+uint32_t kpt_lit_fb(uint32_t crtc);
+void kpt_refuse_off(uint32_t crtc);
+pid_t kpt_off_tid(void);
+/* pump until the slot's orphans are none (or ms): R4 - the owed off runs on the KX thread, retried at most every
+ * PEER_LEASE_OFF_RETRY_MS, the orphan checked every PEER_LEASE_RETRY_MS */
+static void pump_released(const slot_disp_t *sd, int ms)
+{
+    for (int t = 0; t < ms && sd->custody_orphans; t += 10) pump(10);
+}
 static void client_kill(void)
 {
     kill(client_pid, SIGKILL);
@@ -1174,6 +1193,9 @@ static int scenario_orphan_lease(void)
     const int pctlB = pctl; const pid_t cB = client_pid; GString *inB = pin;
     client_start();
     const int pctlC = pctl; const pid_t cC = client_pid; GString *inC = pin;
+    client_start();
+    const int pctlD = pctl; const pid_t cD = client_pid; GString *inD = pin;
+    const pid_t main_tid = gettid();
     pctl = pctlA; client_pid = cA; pin = inA;
     g_autofree char *c1 = ask("\n", "connect o1c unix:path=%s/display1.sock custody", dir);
     g_autofree char *f1 = ask("\n", "fetchready o1c");
@@ -1192,11 +1214,74 @@ static int scenario_orphan_lease(void)
     check(has(c1, "connect o1c") && has(f1, "sent") && orph0 == 1 && sd->custody_orphans == 1 && asked[1] == a1,
           "SC-11 the orphan (%u) whose process was killed while its lease is listed: still counted (%u), nothing "
           "fetched in 300 ms (%u -> %u)", orph0, sd->custody_orphans, a1, asked[1]);
+    /* SC-12 (R4): the lessee gone, its CRTC still lit, the off refused; then acknowledged */
+    kpt_lit(39, 9000);
+    kpt_refuse_off(39);
     kpt_lessee_gone(li.lessee_id);
     close(lfd);
-    pump(100);
-    check(sd->custody_orphans == 0 && asked[1] > a1, "SC-12 its lessee gone (no longer listed): the orphan released (%u) "
-          "and the slot's frames fetched (%u -> %u)", sd->custody_orphans, a1, asked[1]);
+    pump(200);
+    check(sd->custody_orphans == 1 && asked[1] == a1 && kpt_lit_fb(39) == 9000 && kms_leases(owner) == 1,
+          "SC-12 its lessee gone (no longer listed), CRTC 39 still lit (fb %u), the off refused: the orphan kept (%u), "
+          "nothing fetched (%u -> %u), the record kept (%d)", kpt_lit_fb(39), sd->custody_orphans, a1, asked[1],
+          kms_leases(owner));
+    kpt_refuse_off(0);
+    pump_released(sd, 350);
+    pump(20);
+    const pid_t off_tid = kpt_off_tid();
+    check(sd->custody_orphans == 0 && asked[1] > a1 && kpt_lit_fb(39) == 0 && kms_leases(owner) == 0 && off_tid > 0 &&
+          off_tid != main_tid, "SC-12 the off acknowledged (CRTC 39 dark: fb %u, record dropped: %d): the orphan released "
+          "(%u) and the slot's frames fetched (%u -> %u); the off issued on thread %d, not the main loop's %d",
+          kpt_lit_fb(39), kms_leases(owner), sd->custody_orphans, a1, asked[1], (int)off_tid, (int)main_tid);
+
+    /* SC-15 (R4 finding 2): a grant whose process is unknown, made by the real lease_reply */
+    pctl = pctlD; client_pid = cD; pin = inD;
+    g_autofree char *c4 = ask("\n", "connect o4c unix:path=%s/display1.sock custody", dir);
+    g_autofree char *f4 = ask("\n", "fetchready o4c");
+    pump(150);
+    kms_lease_info_t li4 = {0};
+    int lfd4 = kms_lease(owner, "DP-1", &li4);
+    int cs[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cs) < 0) { perror("socketpair"); exit(2); }
+    ctl_t ctl4 = { .fd = cs[0] };
+    d1s_peercred_fail_fd = cs[0];
+    lease_reply(&ctl4, lfd4, "DP-1", &li4);        /* sends the lessee fd, closes lfd4, then reads SO_PEERCRED */
+    d1s_peercred_fail_fd = -1;
+    char rl[128] = "";
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u4;
+    struct iovec iov4 = { .iov_base = rl, .iov_len = sizeof(rl) - 1 };
+    struct msghdr m4 = { .msg_iov = &iov4, .msg_iovlen = 1, .msg_control = u4.buf, .msg_controllen = sizeof(u4.buf) };
+    ssize_t rn = recvmsg(cs[1], &m4, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    int rfd4 = -1;
+    struct cmsghdr *h4 = rn > 0 ? CMSG_FIRSTHDR(&m4) : NULL;
+    if (h4 && h4->cmsg_level == SOL_SOCKET && h4->cmsg_type == SCM_RIGHTS) memcpy(&rfd4, CMSG_DATA(h4), sizeof(int));
+    if (rn > 0) rl[rn] = 0;
+    const lease_grant_t *g4 = NULL;                /* its record (lease_grant_note prunes grants no longer recorded) */
+    for (guint i = 0; lease_grants && i < lease_grants->len; i++)
+        if (g_array_index(lease_grants, lease_grant_t, i).lessee == li4.lessee_id) g4 = &g_array_index(lease_grants, lease_grant_t, i);
+    check(lfd4 >= 0 && rfd4 >= 0 && has(rl, "ok lease") && g4 && g4->lessee == li4.lessee_id && g4->pid == -1 &&
+          kms_lease_held(owner, li4.lessee_id) == KMS_LEASE_LISTED, "SC-15 fixture: lease %u of DP-1 sent by lease_reply "
+          "(the lessee fd received: %d; \"%.*s\"), its SO_PEERCRED read refused after: the grant's process unknown (pid "
+          "%d)", li4.lessee_id, rfd4, (int)strcspn(rl, "\n"), rl, g4 ? (int)g4->pid : 0);
+    g_autofree char *x4 = ask("\n", "close o4c");
+    pump(200);
+    const unsigned orph4 = sd->custody_orphans;
+    client_kill();
+    const unsigned e1 = asked[1];
+    produce(1, 0x0000e401, 0, 0, 0, 0);
+    produce(1, 0x0000e402, 0, 0, 0, 0);
+    pump(300);
+    check(has(c4, "connect o4c") && has(f4, "sent") && orph4 == 1 && sd->custody_orphans == 1 && asked[1] == e1,
+          "SC-15 the orphan (%u) whose process was killed while a lease of unknown process is listed: still counted "
+          "(%u), nothing fetched in 300 ms (%u -> %u)", orph4, sd->custody_orphans, e1, asked[1]);
+    kpt_lit(39, 9001);
+    kpt_lessee_gone(li4.lessee_id);
+    if (rfd4 >= 0) close(rfd4);
+    pump_released(sd, 350);
+    pump(20);
+    check(sd->custody_orphans == 0 && asked[1] > e1 && kpt_lit_fb(39) == 0 && kms_leases(owner) == 0,
+          "SC-15 that lessee gone with CRTC 39 lit, the off acknowledged (fb %u, records %d): the orphan released (%u), "
+          "the slot's frames fetched (%u -> %u)", kpt_lit_fb(39), kms_leases(owner), sd->custody_orphans, e1, asked[1]);
+    close(cs[0]); close(cs[1]);
 
     /* SC-13 */
     pctl = pctlB; client_pid = cB; pin = inB;

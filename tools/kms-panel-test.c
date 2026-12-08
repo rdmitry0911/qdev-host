@@ -90,6 +90,9 @@ struct kp_model {
      * during_latch */
     int slow_id, slow_set_master_ms;
     int latch_op, latch_entered, latch_release, during_latch;
+    /* L124 D-U6B-ORPHAN-TERMINAL R4: the thread that issued the last leased-CRTC off.  Last: tools/panel-handover-test.c
+     * mirrors the fields above (its shared model) */
+    pid_t off_tid;
 };
 /* KP_LATCH_DROP_DONE (take-present R7): right after DROP_MASTER's outcome - dropped (the holder changed) or refused */
 enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
@@ -176,6 +179,7 @@ static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
 {
     if (crtc != 39 && crtc != 41) { errno = EINVAL; return -EINVAL; }
     if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
+    if (!fb) M->off_tid = gettid();
     if (!fb && M->refuse_off_crtc == crtc) { errno = EIO; return -EIO; }
     M->lit[crtc == 39 ? 0 : 1] = fb;
     if (!fb) kp_lev('O', crtc);
@@ -857,25 +861,40 @@ static void ls13(bool closed)
 }
 /* LS-16 (L124 D-U6B-ORPHAN-TERMINAL, kms-sink.h kms_lease_held).  Oracle: drm_lease.c drm_mode_list_lessees_ioctl
  * lists the un-revoked lessees of the caller's master (DRM_MASTER: drm_ioctl.c); drm_lease_destroy takes a lessee off
- * that list when its master is destroyed, which drm_file_free (drm_file.c) does after drm_fb_release; this sink drops a
- * record only once the CRTC of the lease is off (kms-sink.h U5, U5 R2, U5 R3). */
+ * that list when its master is destroyed, which drm_file_free (drm_file.c) does after drm_fb_release, whose
+ * drm_framebuffer_remove does not prove the plane went off (atomic_remove_fb may fail: drm_framebuffer.c v7.0); this
+ * sink drops a record only once the CRTC of the lease is off (kms-sink.h U5, U5 R2, U5 R3), so a record not listed
+ * owes that off until it is acknowledged (R4, QMAC 20261208T144226Z finding 1). */
 static void test_lease_held(void)
 {
     kms_lease_info_t li = {0};
     int lfd = -1;
     kms_t *a = mk_leased(&lfd, &li);
     int listed = kms_lease_held(a, li.lessee_id), other = kms_lease_held(a, li.lessee_id + 100);
-    CHECK(lfd >= 0 && listed == 1 && other == 0, "LS-16 a live lease (its lessee file open) is held (%d); a lessee this "
+    CHECK(lfd >= 0 && listed == KMS_LEASE_LISTED && other == 0, "LS-16 a live lease (its lessee file open) is held (%d); a lessee this "
           "sink has no record of is not (%d)", listed, other);
     M->holder = -1;                                /* master gone: LIST_LESSEES refused */
     int refused = kms_lease_held(a, li.lessee_id);
     M->holder = a->fd;
     CHECK(refused == -EACCES, "LS-16 the query refused (not master): %d (want -EACCES), nothing assumed", refused);
-    M->lease[M->nlease - 1].gone = true;           /* its lessee file closed: the kernel no longer lists it */
+    /* R4 (QMAC 20261208T144226Z finding 1): its lessee file closed - the kernel no longer lists it - while CRTC 39 still
+     * scans its fb (mk_leased lit it; drm_framebuffer_remove's atomic_remove_fb may fail, -ENOMEM or a refused commit,
+     * and only warns: drm_framebuffer.c v7.0), the lessor's off refused: off owed, not "not held" */
+    M->lease[M->nlease - 1].gone = true;
     close(lfd);
+    M->refuse_off_crtc = 39;
     int gone = kms_lease_held(a, li.lessee_id);
-    CHECK(gone == 0 && kms_leases(a) == 1, "LS-16 its lessee file closed (no longer listed): not held (%d), although "
-          "the record still owes the CRTC off (%d)", gone, kms_leases(a));
+    kms_lease_reconcile(a);
+    int still = kms_lease_held(a, li.lessee_id);
+    CHECK(gone == KMS_LEASE_OFF_OWED && still == KMS_LEASE_OFF_OWED && kms_leases(a) == 1 && M->lit[0] == 9000,
+          "LS-16 its lessee file closed (no longer listed), CRTC 39 still lit (fb %u), the off refused: off owed (%d; "
+          "after a reconcile whose off is refused %d, want %d), the record kept (%d)", M->lit[0], gone, still,
+          KMS_LEASE_OFF_OWED, kms_leases(a));
+    M->refuse_off_crtc = 0;
+    kms_lease_reconcile(a);
+    int acked = kms_lease_held(a, li.lessee_id);
+    CHECK(acked == 0 && kms_leases(a) == 0 && M->lit[0] == 0, "LS-16 the off acknowledged (CRTC 39 dark: fb %u): the "
+          "record dropped (%d), not held (%d)", M->lit[0], kms_leases(a), acked);
     done(a);
 
     a = mk_leased(&lfd, &li);
@@ -884,8 +903,9 @@ static void test_lease_held(void)
     int owed = kms_lease_held(a, li.lessee_id);
     M->refuse_off_after_revoke = 0;
     M->refuse_off_crtc = 0;
-    CHECK(r < 0 && kms_leases(a) == 1 && owed == 1, "LS-16 revoked with its final off refused (release %d): held (%d) - a "
-          "revoked lessee is not listed (drm_mode_list_lessees_ioctl), so the off owed decides", r, owed);
+    CHECK(r < 0 && kms_leases(a) == 1 && owed == KMS_LEASE_OFF_OWED, "LS-16 revoked with its final off refused (release "
+          "%d): off owed (%d, want %d) - a revoked lessee is not listed (drm_mode_list_lessees_ioctl), so the off owed "
+          "decides", r, owed, KMS_LEASE_OFF_OWED);
     r = kms_release(a);
     int ended = kms_lease_held(a, li.lessee_id);
     CHECK(r == 0 && kms_leases(a) == 0 && ended == 0, "LS-16 the lease ended (release %d, its off acknowledged, record "
@@ -980,6 +1000,12 @@ void kpt_lessee_gone(uint32_t lessee)
 {
     for (int i = 0; i < M->nlease; i++) if (M->lease[i].lessee == lessee) M->lease[i].gone = true;
 }
+/* L124 D-U6B-ORPHAN-TERMINAL R4: what CRTC 39 / 41 scans (kpt_lit: the lessee lit it; a gone lessee's fb may still be
+ * scanned: atomic_remove_fb may fail), the lessor's off of a CRTC refused (0: none), the thread of the last such off */
+void kpt_lit(uint32_t crtc, uint32_t fb) { M->lit[crtc == 39 ? 0 : 1] = fb; }
+uint32_t kpt_lit_fb(uint32_t crtc) { return M->lit[crtc == 39 ? 0 : 1]; }
+void kpt_refuse_off(uint32_t crtc) { M->refuse_off_crtc = crtc; }
+pid_t kpt_off_tid(void) { return M->off_tid; }
 /* R2: the path of this process's control socket; a SET_MASTER granted while it does not exist records 'x' */
 void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: this process's connector lists its preferred mode and w x h (after kpt_sink), so a
