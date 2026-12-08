@@ -26,6 +26,9 @@
 #include <time.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77                /* Linux 6.5 asm-generic/socket.h (L124 D-U6B-ORPHAN-TERMINAL) */
+#endif
 #include <sys/un.h>
 #include <sys/eventfd.h>
 #include <inttypes.h>
@@ -2222,6 +2225,17 @@ typedef struct {
     bool custody;
     guint custody_sub;
     uint32_t gen_sent, gen_released, gen_disable, gen_off;
+    /* L124 D-U6B-ORPHAN-TERMINAL: the listener's process (peer_pidfd, a pidfd of the listener socket's peer, -1: none
+     * known) - its exit is a terminal its close is not.  Linux (v6.18): do_exit closes the process's files before
+     * exit_notify (exit_files; the last thread's fput runs in its own exit_task_work), the DRM file's release removes
+     * every fb of the file and disables the planes scanning one by a blocking commit (drm_file_free -> drm_fb_release
+     * -> atomic_remove_fb), and a pidfd is readable only once the leader is a zombie with no thread left (pidfd_poll).
+     * So once it has exited, nothing it was sent is scanned or read any more.  orphan: it closed while its output was
+     * not acknowledged off (counted in custody_orphans); peer_watch: its pidfd watched since then */
+    int peer_pidfd;
+    pid_t peer_pid;
+    bool orphan;
+    guint peer_watch;
 } listener_t;
 static void slot_take_frame(slot_disp_t *sd);
 
@@ -2232,6 +2246,7 @@ static GPtrArray *listener_list(const listener_t *l) { return l->slot ? l->slot-
 
 static void listener_free(listener_t *l)
 {
+    if (l->peer_pidfd >= 0) close(l->peer_pidfd);
     if (l->conn) g_signal_handlers_disconnect_by_data(l->conn, l);
     g_clear_object(&l->map_proxy);
     g_clear_object(&l->proxy);
@@ -2264,6 +2279,48 @@ static void slot_custody_changed(slot_disp_t *sd)
     if (!slot_custody_held(sd)) slot_take_frame(sd);
 }
 
+/* L124 D-U6B-ORPHAN-TERMINAL: an orphan's process has exited (its pidfd readable): its exit is the terminal its close
+ * was not (listener_t peer_pidfd); the slot's frames are fetched again once nothing else holds them */
+static gboolean listener_peer_exit(gint fd, GIOCondition cond, gpointer data)
+{
+    (void)fd; (void)cond;
+    listener_t *l = data;
+    l->peer_watch = 0;
+    if (l->orphan) {
+        l->orphan = false;
+        l->slot->custody_orphans--;
+        LOG("slot %u: the custody listener's process (pid %d) exited: its terminal (scanout %u sent, %u released; its "
+            "outputs were put off by its exit)", l->slot->port, (int)l->peer_pid, l->gen_sent, l->gen_released);
+        slot_custody_changed(l->slot);
+    }
+    listener_unref(l);
+    return G_SOURCE_REMOVE;
+}
+/* L124 D-U6B-ORPHAN-TERMINAL: a pidfd of the process that made the listener socket fd (SO_PEERPIDFD: for a socketpair,
+ * its creator, a thread-group pidfd), only if that is the process that registered it over conn (SO_PEERCRED of both);
+ * -1 otherwise (logged): then no exit is its terminal, its orphan stays until restart, as before */
+static int listener_peer_pidfd(int fd, GDBusConnection *conn, uint32_t port, pid_t *pid)
+{
+    struct ucred lc, rc;
+    socklen_t ll = sizeof(lc), rl = sizeof(rc);
+    GIOStream *st = conn ? g_dbus_connection_get_stream(conn) : NULL;
+    GSocket *rs = st && G_IS_SOCKET_CONNECTION(st) ? g_socket_connection_get_socket(G_SOCKET_CONNECTION(st)) : NULL;
+    const char *why = NULL;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &lc, &ll) < 0 || lc.pid <= 0) why = "no peer credentials";
+    else if (!rs || getsockopt(g_socket_get_fd(rs), SOL_SOCKET, SO_PEERCRED, &rc, &rl) < 0) why = "no registrant";
+    else if (rc.pid != lc.pid) why = "made by another process than the one registering it";
+    int pfd = -1;
+    socklen_t pl = sizeof(pfd);
+    if (!why && (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pfd, &pl) < 0 || pfd < 0)) { why = strerror(errno); pfd = -1; }
+    if (why) {
+        LOG("slot %u: the listener's process is not known (%s): a close not acknowledged off would be released only "
+            "by a restart", port, why);
+        return -1;
+    }
+    *pid = lc.pid;
+    return pfd;
+}
+
 static void listener_closed(GDBusConnection *c, gboolean remote, GError *err, gpointer data)
 {
     listener_t *l = data;
@@ -2278,11 +2335,17 @@ static void listener_closed(GDBusConnection *c, gboolean remote, GError *err, gp
     l->listed = false;
     if (l->slot && l->custody && l->gen_off != l->gen_sent) {
         /* R5: whichever end closed it, what it was sent may still be mapped and scanned (descriptors outlive the
-         * socket): no release can come any more, the slot's frames stay owed */
+         * socket): no release can come over it any more, the slot's frames stay owed - L124 D-U6B-ORPHAN-TERMINAL:
+         * until its process has exited (listener_peer_exit) */
         l->slot->custody_orphans++;
+        l->orphan = true;
         LOG("slot %u: a custody listener's connection closed %s while its output was not acknowledged off (scanout %u "
-            "sent, %u released): the slot's frames stay owed", l->slot->port, remote ? "by it" : "here", l->gen_sent,
-            l->gen_released);
+            "sent, %u released): the slot's frames stay owed%s", l->slot->port, remote ? "by it" : "here", l->gen_sent,
+            l->gen_released, l->peer_pidfd >= 0 ? " until its process exits" : " (its process unknown: until restart)");
+        if (l->peer_pidfd >= 0) {
+            l->refs++;                 /* the watch's */
+            l->peer_watch = g_unix_fd_add(l->peer_pidfd, G_IO_IN, listener_peer_exit, l);
+        }
     }
     if (l->slot) slot_custody_changed(l->slot);
     listener_unref(l);
@@ -2460,11 +2523,13 @@ static void slot_listener_conn_ready(GObject *src, GAsyncResult *res, gpointer d
                                           DISPLAY1_ROOT "/Listener", l->cancel, slot_listener_proxy_ready, l);
 }
 /* RegisterListener on a slot's console: the listener's connection authenticated and its proxy made off this loop */
-static void slot_listener_connect(slot_disp_t *sd, GSocketConnection *sconn)
+static void slot_listener_connect(slot_disp_t *sd, GSocketConnection *sconn, int peer_pidfd, pid_t peer_pid)
 {
     listener_t *l = g_new0(listener_t, 1);
     l->refs = 1;                       /* the setup's */
     l->slot = sd;
+    l->peer_pidfd = peer_pidfd;        /* L124 D-U6B-ORPHAN-TERMINAL */
+    l->peer_pid = peer_pid;
     l->cancel = g_cancellable_new();
     g_autofree char *guid = g_dbus_generate_guid();
     g_dbus_connection_new(G_IO_STREAM(sconn), guid, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER, NULL, l->cancel,
@@ -2670,7 +2735,10 @@ static gboolean handle_register_listener(QemuDBusDisplay1Console *object, GDBusM
     g_autoptr(GSocketConnection) sconn = g_socket_connection_factory_create_connection(sock);
     qemu_dbus_display1_console_complete_register_listener(object, inv, NULL);
     if (data) {                        /* L118 U6b-1 R4: a slot's listener, set up without waiting for it */
-        slot_listener_connect(data, sconn);
+        pid_t pid = 0;                 /* L124 D-U6B-ORPHAN-TERMINAL: its process, whose exit is a terminal */
+        const int pfd = listener_peer_pidfd(g_socket_get_fd(sock), g_dbus_method_invocation_get_connection(inv),
+                                            ((slot_disp_t *)data)->port, &pid);
+        slot_listener_connect(data, sconn, pfd, pid);
         return TRUE;
     }
 
@@ -2681,6 +2749,7 @@ static gboolean handle_register_listener(QemuDBusDisplay1Console *object, GDBusM
 
     listener_t *l = g_new0(listener_t, 1);
     l->refs = 1;                       /* the list's (port 0: synchronous, D-PORT0-SYNC-SCANOUTMAP) */
+    l->peer_pidfd = -1;                /* L124 D-U6B-ORPHAN-TERMINAL: no custody on port 0 */
     l->listed = true;
     l->conn = conn;
     l->proxy = qemu_dbus_display1_listener_proxy_new_sync(conn, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
