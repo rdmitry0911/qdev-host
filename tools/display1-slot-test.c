@@ -50,6 +50,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <signal.h>
 
 static unsigned checks, failures;
 static void check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -69,7 +71,8 @@ static void check(bool ok, const char *fmt, ...)
 /* ------------------------------------------------------------------ the qdp v5 plugin double */
 #define PSLOT 16384u                       /* bytes per buffer (page aligned, >= every geometry here * 4) */
 #define FMT   0x20020888u
-typedef struct { int fd; uint32_t w, h; int front; bool enabled; uint32_t value; uint64_t seq; } pport_t;
+/* nbuf: the buffers it rotates through (2; R4 SC-01 uses 3, so a held buffer is not the next one written) */
+typedef struct { int fd; uint32_t w, h; int front, nbuf; bool enabled; uint32_t value; uint64_t seq; } pport_t;
 static pport_t pp[3];
 static unsigned asked[QDP_DISPLAY_PORTS_MAX + 4], get0_calls, ui_info_calls;
 
@@ -119,7 +122,7 @@ static void pump(int ms)
 static void produce(uint32_t port, uint32_t v, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     pport_t *p = &pp[port];
-    int buf = p->front ^ 1;
+    int buf = (p->front + 1) % p->nbuf;
     p_fill(p, buf, v);
     p->front = buf;
     qdp_frame_info f = { .seq = ++p->seq, .x = x, .y = y, .w = w, .h = h };
@@ -135,6 +138,14 @@ typedef struct {
     GDBusConnection *c, *lc;
     QemuDBusDisplay1Console *con;
     uint8_t *base; size_t len; uint32_t delta, stride;
+    /* R4 (SC-01..SC-05): custody: the listener names org.uniqvgpu.SlotCustody1 in its Interfaces and releases a
+     * scanout only with FetchReady(generation), generation = the ScanoutMap + Disable calls it received; latch: its
+     * ScanoutMap replies are held (a slow receiver or a DRM call in its handler); fail: ScanoutMap answered with an
+     * error; stall_fd: a RegisterListener whose peer never speaks */
+    bool custody, latch, fail;
+    GPtrArray *held;
+    uint32_t gen;
+    int stall_fd;
 } cli_t;
 static cli_t cl[4];
 static int ncl, cctl;
@@ -159,6 +170,7 @@ static void on_call(GDBusConnection *conn, const gchar *sender, const gchar *pat
                     const gchar *method, GVariant *p, GDBusMethodInvocation *inv, gpointer data)
 {
     cli_t *c = data;
+    if (!strcmp(method, "ScanoutMap") || !strcmp(method, "Disable")) c->gen++;
     if (!strcmp(method, "ScanoutMap")) {
         gint32 h; guint32 off, w, hh, stride, fmt;
         g_variant_get(p, "(huuuuu)", &h, &off, &w, &hh, &stride, &fmt);
@@ -195,13 +207,24 @@ static void on_call(GDBusConnection *conn, const gchar *sender, const gchar *pat
     } else {
         ev(c, "%s", method);
     }
+    if (!strcmp(method, "ScanoutMap") && c->fail) {
+        g_dbus_method_invocation_return_dbus_error(inv, "org.qemu.Display1.Error.Failed", "refused by the test");
+        return;
+    }
+    if (!strcmp(method, "ScanoutMap") && c->latch) {   /* answered by "latch LABEL off" */
+        g_ptr_array_add(c->held, inv);
+        return;
+    }
     g_dbus_method_invocation_return_value(inv, NULL);
 }
 static GVariant *on_get(GDBusConnection *conn, const gchar *sender, const gchar *path, const gchar *iface,
                         const gchar *prop, GError **err, gpointer data)
 {
     static const char *const map_iface[] = { "org.qemu.Display1.Listener.Unix.Map", NULL };
-    if (!strcmp(prop, "Interfaces")) return g_variant_new_strv(map_iface, -1);
+    static const char *const custody_iface[] = { "org.qemu.Display1.Listener.Unix.Map", "org.uniqvgpu.SlotCustody1",
+                                                 NULL };
+    const cli_t *c = data;
+    if (!strcmp(prop, "Interfaces")) return g_variant_new_strv(c->custody ? custody_iface : map_iface, -1);
     return NULL;
 }
 static const GDBusInterfaceVTable listener_vt = { on_call, on_get, NULL };
@@ -233,11 +256,14 @@ static void cli_props(cli_t *c, const char *verb)
               qemu_dbus_display1_console_get_width(con), qemu_dbus_display1_console_get_height(con), ifj);
     g_object_unref(con);
 }
-static void cli_connect(const char *label, const char *addr)
+static void cli_connect(const char *label, const char *addr, bool custody, bool stall)
 {
     g_autoptr(GError) err = NULL;
     cli_t *c = &cl[ncl];
     snprintf(c->label, sizeof(c->label), "%s", label);
+    c->custody = custody;
+    c->held = g_ptr_array_new();
+    c->stall_fd = -1;
     c->c = g_dbus_connection_new_for_address_sync(addr, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &err);
     if (!c->c) { cli_reply("connect %s err %s", label, err->message); return; }
     ncl++;
@@ -255,6 +281,11 @@ static void cli_connect(const char *label, const char *addr)
     if (!qemu_dbus_display1_console_call_register_listener_sync(c->con, g_variant_new_handle(0), G_DBUS_CALL_FLAGS_NONE,
                                                                 5000, fds, NULL, NULL, &err)) {
         cli_reply("connect %s err register %s", label, err->message);
+        return;
+    }
+    if (stall) {                       /* SC-05: the peer end stays silent (no D-Bus authentication, no reply) */
+        c->stall_fd = sv[0];
+        cli_reply("connect %s stalled", label);
         return;
     }
     g_autoptr(GSocket) sock = g_socket_new_from_fd(sv[0], &err);
@@ -277,8 +308,36 @@ static void cli_command(char *line)
     char *argv[6] = { 0 };
     int n = 0;
     for (char *t = strtok(line, " "); t && n < 6; t = strtok(NULL, " ")) argv[n++] = t;
-    if (n == 3 && !strcmp(argv[0], "connect")) {
-        cli_connect(argv[1], argv[2]);
+    if ((n == 3 || n == 4) && !strcmp(argv[0], "connect")) {
+        cli_connect(argv[1], argv[2], n == 4 && !strcmp(argv[3], "custody"), n == 4 && !strcmp(argv[3], "stall"));
+    } else if (n == 3 && (!strcmp(argv[0], "latch") || !strcmp(argv[0], "fail")) && cli_find(argv[1])) {
+        cli_t *c = cli_find(argv[1]);
+        bool on = !strcmp(argv[2], "on");
+        unsigned released = 0;
+        if (!strcmp(argv[0], "fail")) c->fail = on;
+        else {
+            c->latch = on;
+            for (; !on && c->held->len; released++) {
+                g_dbus_method_invocation_return_value(g_ptr_array_index(c->held, 0), NULL);
+                g_ptr_array_remove_index(c->held, 0);
+            }
+        }
+        cli_reply("%s %s %s released=%u", argv[0], argv[1], argv[2], released);
+    } else if ((n == 2 || n == 3) && !strcmp(argv[0], "fetchready") && cli_find(argv[1])) {
+        /* the receiver's release terminal: FetchReady(generation) on its listener connection */
+        cli_t *c = cli_find(argv[1]);
+        uint32_t g = n == 3 ? (uint32_t)strtoul(argv[2], NULL, 0) : c->gen;
+        g_autoptr(GError) err = NULL;
+        bool ok = c->lc && g_dbus_connection_emit_signal(c->lc, NULL, DISPLAY1_ROOT "/Listener",
+                                                         "org.uniqvgpu.SlotCustody1", "FetchReady",
+                                                         g_variant_new("(u)", g), &err);
+        cli_reply("fetchready %s g=%u %s", argv[1], g, ok ? "sent" : "err");
+    } else if (n == 2 && !strcmp(argv[0], "gen") && cli_find(argv[1])) {
+        cli_reply("gen %s %u", argv[1], cli_find(argv[1])->gen);
+    } else if (n == 2 && !strcmp(argv[0], "close") && cli_find(argv[1])) {
+        cli_t *c = cli_find(argv[1]);    /* the listener's end closed: its peer sees the connection gone */
+        if (c->lc) g_dbus_connection_close_sync(c->lc, NULL, NULL);
+        cli_reply("close %s ok", argv[1]);
     } else if (n == 2 && !strcmp(argv[0], "props") && cli_find(argv[1])) {
         cli_props(cli_find(argv[1]), "props");
     } else if (n == 4 && !strcmp(argv[0], "uiinfo") && cli_find(argv[1])) {
@@ -295,7 +354,7 @@ static void cli_command(char *line)
         /* let the calls already sent reach us before the report */
         gint64 end = g_get_monotonic_time() + 150 * 1000;
         while (g_get_monotonic_time() < end) {
-            while (g_main_context_iteration(NULL, FALSE)) {}
+            while (g_main_context_iteration(g_main_context_get_thread_default(), FALSE)) {}
             g_usleep(2000);
         }
         cli_reply("%send", events->str);
@@ -325,8 +384,14 @@ static G_GNUC_NORETURN void client_main(int fd)
     cctl = fd;
     events = g_string_new(NULL);
     cin = g_string_new(NULL);
-    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
-    g_unix_fd_add(fd, G_IO_IN | G_IO_HUP, cli_in, NULL);
+    /* R4: a context of its own.  The forked copy of the host's default context still holds the host's sources (its
+     * wake eventfd, the guest's vfio-user socket): run here, they would consume the host's wakes and messages */
+    GMainContext *ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+    GMainLoop *loop = g_main_loop_new(ctx, FALSE);
+    GSource *in = g_unix_fd_source_new(fd, G_IO_IN | G_IO_HUP);
+    g_source_set_callback(in, G_SOURCE_FUNC(cli_in), NULL, NULL);
+    g_source_attach(in, ctx);
     g_main_loop_run(loop);
     _exit(0);
 }
@@ -398,8 +463,8 @@ static void plugin_init(void)
     static const uint32_t W[3] = { 32, 40, 16 }, H[3] = { 24, 20, 12 }, V[3] = { 0x00a00000, 0x0000b100, 0x000000c2 };
     for (int k = 0; k < 3; k++) {
         pp[k].fd = memfd_create("display1-slot-test", MFD_CLOEXEC);
-        if (pp[k].fd < 0 || ftruncate(pp[k].fd, 2 * PSLOT) < 0) { perror("memfd"); exit(2); }
-        pp[k].w = W[k]; pp[k].h = H[k]; pp[k].front = 0; pp[k].enabled = true; pp[k].seq = 0;
+        if (pp[k].fd < 0 || ftruncate(pp[k].fd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
+        pp[k].w = W[k]; pp[k].h = H[k]; pp[k].front = 0; pp[k].nbuf = 2; pp[k].enabled = true; pp[k].seq = 0;
         p_fill(&pp[k], 0, V[k]);
     }
     pp[2].enabled = false;                      /* DS-07: slot 2 shows nothing at start-up */
@@ -540,6 +605,313 @@ static int scenario_slots(void)
     return failures ? 1 : 0;
 }
 
+/* ------------------------------------------------------------------ R4: zero-copy custody and the device loop
+ * Contract (U6b-1 R3 ruling 20261208T004852Z finding 3, U6b-2 R3 ruling 20261208T005440Z finding 2, the custody rule
+ * agreed with L124 PANEL-BAR0-01 R2 and approved by the coordinator 2026-12-08, design
+ * apple-virgl analysis/20261208-L118-U6B-R4-NONBLOCKING-CUSTODY-DESIGN.md):
+ *  - nothing on the main loop that serves the guest's BAR0 waits for a slot listener: not its ScanoutMap / Scanout
+ *    reply, not its connection's authentication or properties;
+ *  - a listener naming org.uniqvgpu.SlotCustody1 keeps each scanout it was sent (ScanoutMap / Disable, counted per
+ *    connection: its generation) until it sends FetchReady(generation) from its terminal (flip completed, output off
+ *    acknowledged) or its connection is closed by it; until then the host fetches no new frame of that slot (the
+ *    producer keeps only the last two fetched buffers, QDP_F_SCANOUT_RETAIN2), the frames stay owed and the newest is
+ *    taken after the release; a reply, an error reply, a stale or a future generation releases nothing;
+ *  - a listener without it holds nothing (the Display1 memfd contract): it never gates the slot's frames;
+ *  - while a ScanoutMap / Scanout is in flight newer scanouts of the slot are coalesced: the newest is sent after it.
+ *  SC-01 custody: the scanout held (A shown, B and C produced): no get_scanout_port(1) and nothing sent until
+ *        FetchReady(1); then one fetch, the newest frame (C) to both listeners, nothing of B
+ *  SC-02 a slot listener's ScanoutMap held: the guest's BAR0 reads (each within 250 ms) and a control request are
+ *        served meanwhile; released: the held one completes and only the newest scanout follows
+ *  SC-03 FetchReady for a stale or a future generation, an error reply: nothing fetched; the listener closing its
+ *        connection: the frame owed is fetched
+ *  SC-04 a plain listener (no SlotCustody1): every frame fetched and sent at once
+ *  SC-05 a RegisterListener whose peer never authenticates: BAR0 and control served; the slot's other listener too
+ * Boundary doubles: the slot plugin double, test-v2 (port 0, BAR0), tools/vfu-test-client (the guest) and the
+ * Display1 client process; no device, guest, QEMU, DRM or GPU: not E2E evidence. */
+static char vfu_client[512], vfu_plugin[512];
+static double now_ms(void) { return (double)g_get_monotonic_time() / 1000.0; }
+/* a guest on BAR0 (tools/vfu-test-client, output into out), as L124's PANEL-BAR0-01 PH-32: after start_ms, rounds of a
+ * read answered within bound_ms and a write, gap_ms apart; last, test-v2's host-rule violations (0x34) must be 0 */
+static pid_t bar0_guest(const char *sock, int start_ms, int rounds, int bound_ms, int gap_ms, const char *out)
+{
+    char s0[16], b[16], g[16];
+    snprintf(s0, sizeof(s0), "%d", start_ms); snprintf(b, sizeof(b), "%d", bound_ms); snprintf(g, sizeof(g), "%d", gap_ms);
+    char **av = calloc((size_t)(16 + rounds * 10), sizeof(char *));
+    int n = 0;
+    av[n++] = vfu_client; av[n++] = (char *)sock; av[n++] = "sleep"; av[n++] = s0;
+    for (int i = 0; i < rounds; i++) {
+        av[n++] = "r32max"; av[n++] = "bar0"; av[n++] = "0x0"; av[n++] = b;
+        av[n++] = "w32"; av[n++] = "bar0"; av[n++] = "0x4"; av[n++] = "0";
+        av[n++] = "sleep"; av[n++] = g;
+    }
+    av[n++] = "expect32"; av[n++] = "bar0"; av[n++] = "0x34"; av[n++] = "0";
+    av[n] = NULL;
+    fflush(NULL);
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+        if (fd < 0) _exit(3);
+        dup2(fd, 1); dup2(fd, 2);
+        execv(vfu_client, av);
+        _exit(127);
+    }
+    free(av);
+    return p;
+}
+typedef struct { int rc, reads, fails; double max_ms; } guest_t;
+/* the guest's exit status (waited for while this process's main loop keeps running), reads in time, the slowest */
+static guest_t bar0_result(pid_t p, const char *out)
+{
+    guest_t g = { -1, 0, 0, 0 };
+    int st = 0;
+    for (double t0 = now_ms(); now_ms() - t0 < 20000;) {
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == p) { g.rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128; break; }
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        g_usleep(2000);
+    }
+    if (g.rc < 0) { kill(p, SIGKILL); waitpid(p, NULL, 0); }
+    g_autofree char *text = NULL;
+    if (!g_file_get_contents(out, &text, NULL, NULL)) return g;
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        double ms;
+        const char *a = strstr(lines[i], "answered in ");
+        if (a && sscanf(a, "answered in %lf ms", &ms) == 1) {
+            if (ms > g.max_ms) g.max_ms = ms;
+            g.reads += !strncmp(lines[i], "PASS", 4);
+        }
+        g.fails += !strncmp(lines[i], "FAIL", 4);
+    }
+    return g;
+}
+/* a control request ("LINE\n", one answer line) from another process after delay_ms; its time and answer by pipe */
+static pid_t ctl_request(const char *path, const char *line, int delay_ms, int bound_ms, int *rfd)
+{
+    int pfd[2];
+    if (pipe(pfd) < 0) { perror("pipe"); exit(2); }
+    fflush(NULL);
+    pid_t c = fork();
+    if (c == 0) {
+        close(pfd[0]);
+        usleep((useconds_t)delay_ms * 1000);
+        double t0 = now_ms();
+        char rep[256] = "";
+        size_t got = 0;
+        struct sockaddr_un a = { .sun_family = AF_UNIX };
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+            write(fd, line, strlen(line)) == (ssize_t)strlen(line) && write(fd, "\n", 1) == 1) {
+            while (got + 1 < sizeof(rep) && now_ms() - t0 < bound_ms) {
+                struct pollfd pf = { .fd = fd, .events = POLLIN };
+                if (poll(&pf, 1, 20) <= 0) continue;
+                if (read(fd, rep + got, 1) <= 0 || rep[got] == '\n') break;
+                got++;
+            }
+        }
+        rep[got] = 0;
+        dprintf(pfd[1], "%.0f %s", got ? now_ms() - t0 : -1.0, got ? rep : "(no answer)");
+        _exit(0);
+    }
+    close(pfd[1]);
+    *rfd = pfd[0];
+    return c;
+}
+static double ctl_result(pid_t p, int fd, char *reply, size_t n)
+{
+    char buf[320] = "";
+    size_t got = 0;
+    for (double t0 = now_ms(); now_ms() - t0 < 20000;) {     /* this process's main loop keeps running meanwhile */
+        struct pollfd pf = { .fd = fd, .events = POLLIN };
+        if (poll(&pf, 1, 2) > 0) {
+            ssize_t r = read(fd, buf + got, sizeof(buf) - 1 - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        while (g_main_context_iteration(NULL, FALSE)) {}
+    }
+    buf[got] = 0;
+    close(fd);
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    double ms = -1;
+    int off = 0;
+    if (sscanf(buf, "%lf %n", &ms, &off) < 1) ms = -1;
+    snprintf(reply, n, "%s", buf + off);
+    return ms;
+}
+static unsigned occurrences(const char *s, const char *needle)
+{
+    unsigned k = 0;
+    for (const char *p = s ? strstr(s, needle) : NULL; p; p = strstr(p + 1, needle)) k++;
+    return k;
+}
+
+static int scenario_custody(void)
+{
+    alarm(60);
+    plugin_init();
+    pp[2].enabled = true;
+    pp[1].nbuf = 3;                    /* A, B, C in three buffers: the producer never writes the held one */
+    host_start(&dplugin, true);
+    client_start();
+    g_autofree char *cc = ask("\n", "connect s1c unix:path=%s/display1.sock custody", dir);
+    g_autofree char *cp = ask("\n", "connect s1p unix:path=%s/display1.sock", dir);
+    g_autofree char *c2 = ask("\n", "connect s2p unix:path=%s/display2.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    g_autofree char *e0c = only(d0, "s1c"), *e0p = only(d0, "s1p");
+    info("custody listener registered", e0c);
+    check(has(e0c, "ScanoutMap off=0 w=40 h=20") && has(e0p, "ScanoutMap off=0 w=40 h=20"),
+          "SC-01 slot 1's custody and plain listeners got its scanout (buffer 0)");
+
+    /* SC-01: buffer 0 (A) is the custody listener's, not released; B and C produced */
+    unsigned a1 = asked[1];
+    produce(1, 0x0000b301, 0, 0, 0, 0);
+    produce(1, 0x0000b302, 0, 0, 0, 0);
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("B, C produced, A held", d1);
+    check(asked[1] == a1 && !has(d1, "ScanoutMap") && !has(d1, "UpdateMap"),
+          "SC-01 A held by the custody listener: B and C not fetched (get_scanout_port(1) %u -> %u), nothing sent",
+          a1, asked[1]);
+    /* SC-03: a stale and a future generation release nothing */
+    g_autofree char *f0 = ask("\n", "fetchready s1c 0");
+    pump(100);
+    g_autofree char *f7 = ask("\n", "fetchready s1c 7");
+    pump(100);
+    check(asked[1] == a1, "SC-03 FetchReady(0) (stale) and FetchReady(7) (never sent): nothing fetched (%u -> %u)",
+          a1, asked[1]);
+    /* SC-01: the release */
+    g_autofree char *f1 = ask("\n", "fetchready s1c");
+    info("FetchReady", f1);
+    pump(150);
+    g_autofree char *d2 = ask("end\n", "dump");
+    g_autofree char *e2c = only(d2, "s1c"), *e2p = only(d2, "s1p");
+    info("after FetchReady(1) s1c", e2c);
+    check(has(f1, "g=1 sent") && asked[1] == a1 + 1, "SC-01 FetchReady(1): one fetch of slot 1 (%u -> %u)", a1,
+          asked[1]);
+    check(has(e2c, "px=0000b302") && has(e2p, "px=0000b302") && !has(d2, "px=0000b301") &&
+          occurrences(e2c, "ScanoutMap") == 1, "SC-01 the newest frame (C, 0000b302) to both listeners, nothing of B");
+
+    /* SC-03: an error reply releases nothing */
+    g_autofree char *x1 = ask("\n", "fail s1c on");
+    produce(1, 0x0000b303, 0, 0, 0, 0);
+    g_autofree char *f2 = ask("\n", "fetchready s1c");
+    pump(150);
+    unsigned a2 = asked[1];
+    produce(1, 0x0000b304, 0, 0, 0, 0);
+    g_autofree char *d3 = ask("end\n", "dump");
+    info("error reply", d3);
+    check(has(f2, "g=2 sent") && has(d3, "s1c ScanoutMap") && has(d3, "px=0000b303") && asked[1] == a2,
+          "SC-03 the custody listener's ScanoutMap of D answered with an error: E not fetched (%u -> %u)", a2,
+          asked[1]);
+    g_autofree char *x0 = ask("\n", "fail s1c off");
+    g_autofree char *cl1 = ask("\n", "close s1c");
+    pump(200);
+    g_autofree char *d4 = ask("end\n", "dump");
+    info("custody listener closed", d4);
+    check(asked[1] == a2 + 1 && has(d4, "s1p ") && has(d4, "px=0000b304"),
+          "SC-03 the custody listener closed its connection: the owed frame E fetched and sent (%u -> %u)", a2,
+          asked[1]);
+
+    /* SC-04: plain listeners only: no gate */
+    unsigned b1 = asked[1], b2 = asked[2];
+    produce(1, 0x0000b305, 0, 0, 0, 0);
+    produce(2, 0x000000c5, 0, 0, 0, 0);
+    produce(2, 0x000000c6, 0, 0, 0, 0);
+    g_autofree char *d5 = ask("end\n", "dump");
+    g_autofree char *e5p = only(d5, "s1p"), *e52 = only(d5, "s2p");
+    check(asked[1] == b1 + 1 && asked[2] == b2 + 2 && has(e5p, "px=0000b305") && has(e52, "px=000000c5") &&
+          has(e52, "px=000000c6"), "SC-04 plain listeners hold nothing: every frame fetched and sent at once (slot 1 "
+          "%u -> %u, slot 2 %u -> %u)", b1, asked[1], b2, asked[2]);
+    client_stop();
+    printf("SUMMARY custody: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+static int scenario_liveness(void)
+{
+    if (!vfu_client[0] || !vfu_plugin[0]) {
+        check(false, "SC-02 needs tools/vfu-test-client and the test-v2 plugin (arguments 1 and 2)");
+        return 1;
+    }
+    alarm(60);                         /* a host loop held for good ends the scenario (a FAIL by signal) */
+    plugin_init();
+    static char p0[300], vs[300], cs[300], out[300];
+    snprintf(p0, sizeof(p0), "%s/port0.sock", dir);
+    snprintf(vs, sizeof(vs), "%s/dev.sock", dir);
+    snprintf(cs, sizeof(cs), "%s/control.sock", dir);
+    opt.display_p2p = p0; opt.display_slot_p2p = dir; opt.vm_name = "display1-slot-test";
+    opt.plugin = vfu_plugin; opt.plugin_args = "fps=30,mode=128x128"; opt.socket = vs; opt.control = cs;
+    display_init();
+    dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+    load_plugin();                     /* test-v2: port 0 and the guest's BAR0 on this main loop */
+    setup_vfu();
+    disp_initial();
+    v5.get_scanout_port = d_get_scanout_port;   /* the slots: the plugin double's slots 1 and 2 */
+    slots_initial();
+    setup_display1();
+    setup_control();
+    client_start();
+    g_autofree char *c1 = ask("\n", "connect s1 unix:path=%s/display1.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    check(has(d0, "s1 ScanoutMap off=0 w=40 h=20"), "SC-02 slot 1's listener registered and got its scanout");
+
+    /* SC-02: its ScanoutMap held while new frames come */
+    g_autofree char *l1 = ask("\n", "latch s1 on");
+    snprintf(out, sizeof(out), "%s/guest-a.out", dir);
+    pid_t g = bar0_guest(vs, 400, 10, 250, 40, out);   /* attached first (this loop serves it), its reads later */
+    pump(200);
+    int cfd;
+    pid_t cr = ctl_request(cs, "frame", 200, 1500, &cfd);
+    double t0 = now_ms();
+    produce(1, 0x0000b401, 0, 0, 0, 0);
+    double took = now_ms() - t0;
+    produce(1, 0x0000b402, 0, 0, 0, 0);
+    produce(1, 0x0000b403, 0, 0, 0, 0);
+    pump(800);
+    printf("INFO slot 1 fetched %u times so far\n", asked[1]);
+    guest_t ga = bar0_result(g, out);
+    char rep[256];
+    double cms = ctl_result(cr, cfd, rep, sizeof(rep));
+    check(took < 250, "SC-02 frame_ready_port(1) taken without waiting for the listener's reply (%.0f ms)", took);
+    check(ga.rc == 0 && ga.reads == 10 && ga.fails == 0 && ga.max_ms < 250, "SC-02 while slot 1's listener holds its "
+          "ScanoutMap: the guest's 10 BAR0 reads answered within 250 ms each (rc %d, %d in time, %d failed, slowest "
+          "%.1f ms)", ga.rc, ga.reads, ga.fails, ga.max_ms);
+    check(cms >= 0 && cms < 1000 && !strncmp(rep, "ok", 2), "SC-02 the control socket answers meanwhile (%.0f ms: %s)",
+          cms, rep);
+    g_autofree char *l0 = ask("\n", "latch s1 off");
+    pump(200);
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("held, then released", d1);
+    g_autofree char *e1 = only(d1, "s1");
+    check(has(l0, "released=1") && occurrences(e1, "ScanoutMap") == 2 && has(e1, "px=0000b401") &&
+          has(e1, "px=0000b403") && !has(e1, "px=0000b402"),"SC-02 one ScanoutMap was in flight (released %s); after it only the newest "
+          "scanout (0000b403), nothing of 0000b402", l0);
+
+    /* SC-05: a RegisterListener whose peer never authenticates */
+    snprintf(out, sizeof(out), "%s/guest-b.out", dir);
+    g = bar0_guest(vs, 400, 10, 250, 40, out);         /* attached first, its reads after the registration */
+    pump(200);
+    cr = ctl_request(cs, "frame", 200, 1500, &cfd);
+    g_autofree char *st = ask("\n", "connect s1x unix:path=%s/display1.sock stall", dir);
+    info("stalled registration", st);
+    produce(1, 0x0000b404, 0, 0, 0, 0);
+    pump(800);
+    guest_t gb = bar0_result(g, out);
+    cms = ctl_result(cr, cfd, rep, sizeof(rep));
+    check(gb.rc == 0 && gb.reads == 10 && gb.fails == 0 && gb.max_ms < 250, "SC-05 a listener registration whose peer "
+          "never authenticates: the guest's 10 BAR0 reads answered within 250 ms each (rc %d, %d in time, %d failed, "
+          "slowest %.1f ms)", gb.rc, gb.reads, gb.fails, gb.max_ms);
+    check(cms >= 0 && cms < 1000 && !strncmp(rep, "ok", 2), "SC-05 the control socket answers meanwhile (%.0f ms: %s)",
+          cms, rep);
+    g_autofree char *d2 = ask("end\n", "dump");
+    check(has(d2, "s1 ScanoutMap") && has(d2, "px=0000b404"), "SC-05 slot 1's other listener still served (0000b404)");
+    client_stop();
+    printf("SUMMARY liveness: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 static int scenario_no_option(void)
 {
     plugin_init();
@@ -584,9 +956,11 @@ static int run(const char *name, int (*fn)(void))
     if (mkdir(dir, 0700) < 0) { perror("mkdir"); return 1; }
     fflush(stdout);
     pid_t p = fork();
-    if (p == 0) _exit(fn());
+    if (p == 0) { setpgid(0, 0); _exit(fn()); }
+    setpgid(p, p);
     int st = 0;
     waitpid(p, &st, 0);
+    kill(-p, SIGKILL);                 /* R4: what the scenario left (its client, a guest, a request) ends with it */
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd)) {}
@@ -594,13 +968,21 @@ static int run(const char *name, int (*fn)(void))
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 2) {                    /* R4 SC-02 / SC-05: tools/vfu-test-client and the test-v2 plugin */
+        snprintf(vfu_client, sizeof(vfu_client), "%s", argv[1]);
+        snprintf(vfu_plugin, sizeof(vfu_plugin), "%s", argv[2]);
+    }
+    static const struct { const char *name; int (*fn)(void); } sc[] = {
+        { "slots", scenario_slots }, { "no-option", scenario_no_option }, { "abi4", scenario_v4 },
+        { "custody", scenario_custody }, { "liveness", scenario_liveness },
+    };
+    const char *only_one = getenv("DISPLAY1_SLOT_TEST_ONLY");   /* one scenario by name (local reruns) */
     int r = 0;
-    r |= run("slots", scenario_slots);
-    r |= run("no-option", scenario_no_option);
-    r |= run("abi4", scenario_v4);
+    for (size_t i = 0; i < G_N_ELEMENTS(sc); i++)
+        if (!only_one || !strcmp(only_one, sc[i].name)) r |= run(sc[i].name, sc[i].fn);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }
