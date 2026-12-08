@@ -71,9 +71,16 @@ static void check(bool ok, const char *fmt, ...)
 /* ------------------------------------------------------------------ the qdp v5 plugin double */
 #define PSLOT 16384u                       /* bytes per buffer (page aligned, >= every geometry here * 4) */
 #define FMT   0x20020888u
-/* nbuf: the buffers it rotates through (2; R4 SC-01 uses 3, so a held buffer is not the next one written) */
-typedef struct { int fd; uint32_t w, h; int front, nbuf; bool enabled; uint32_t value; uint64_t seq; } pport_t;
+/* nbuf: the buffers it rotates through (2; R4 SC-01 uses 3, so a held buffer is not the next one written).
+ * R5 r2: the matched plugin's QDP_F_SCANOUT_RETAIN2 rule instead (plugins/uniq-vgpu/uniq-vgpu.c pvg_slot_back and
+ * pvg_get_scanout_port, PVG_SLOT_BUFFERS 4): the next frame goes into the lowest buffer that is neither the front nor
+ * one of the last two distinct buffers get_scanout_port returned (held, prev) */
+typedef struct {
+    int fd; uint32_t w, h; int front, nbuf; bool enabled; uint32_t value; uint64_t seq;
+    bool r2; int held, prev;
+} pport_t;
 static pport_t pp[3];
+static void p_r2(pport_t *p) { p->r2 = true; p->nbuf = 4; p->held = p->prev = -1; }
 static unsigned asked[QDP_DISPLAY_PORTS_MAX + 4], get0_calls, ui_info_calls;
 
 static void p_fill(pport_t *p, int buf, uint32_t v)
@@ -97,7 +104,9 @@ static bool d_get_scanout_port(void *c, uint32_t port, qdp_scanout *out)
     if (port < G_N_ELEMENTS(asked)) asked[port]++;
     memset(out, 0, sizeof(*out));
     if (port == 0 || port >= 3) return false;
-    return p_out(&pp[port], out);
+    pport_t *p = &pp[port];
+    if (p->r2 && p->enabled && p->front != p->held) { p->prev = p->held; p->held = p->front; }
+    return p_out(p, out);
 }
 static int d_ui_info(void *c, const qdp_ui_info *i) { (void)c; (void)i; ui_info_calls++; return 0; }
 static const qdp_device_ops dplugin = {
@@ -123,6 +132,7 @@ static void produce(uint32_t port, uint32_t v, uint32_t x, uint32_t y, uint32_t 
 {
     pport_t *p = &pp[port];
     int buf = (p->front + 1) % p->nbuf;
+    if (p->r2) for (buf = 0; buf == p->front || buf == p->held || buf == p->prev; buf++) {}
     p_fill(p, buf, v);
     p->front = buf;
     qdp_frame_info f = { .seq = ++p->seq, .x = x, .y = y, .w = w, .h = h };
@@ -138,6 +148,8 @@ typedef struct {
     GDBusConnection *c, *lc;
     QemuDBusDisplay1Console *con;
     uint8_t *base; size_t len; uint32_t delta, stride;
+    /* R5: a latched ScanoutMap's buffer, shown only when it is answered (until then it still shows the old one) */
+    uint8_t *pbase; size_t plen; uint32_t pdelta, pstride;
     /* R4 (SC-01..SC-05): custody: the listener names org.uniqvgpu.SlotCustody1 in its Interfaces and releases a
      * scanout only with FetchReady(generation), generation = the ScanoutMap + Disable calls it received; latch: its
      * ScanoutMap replies are held (a slow receiver or a DRM call in its handler); fail: ScanoutMap answered with an
@@ -147,7 +159,7 @@ typedef struct {
     uint32_t gen;
     int stall_fd;
 } cli_t;
-static cli_t cl[4];
+static cli_t cl[8];
 static int ncl, cctl;
 static GString *events, *cin;
 
@@ -176,16 +188,23 @@ static void on_call(GDBusConnection *conn, const gchar *sender, const gchar *pat
         g_variant_get(p, "(huuuuu)", &h, &off, &w, &hh, &stride, &fmt);
         GUnixFDList *fl = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(inv));
         int fd = fl ? g_unix_fd_list_get(fl, h, NULL) : -1;
-        if (c->base) munmap(c->base, c->len);
-        c->base = NULL;
+        uint8_t *nb = NULL; size_t nlen = 0; uint32_t nd = 0;
         if (fd >= 0) {
             size_t al = off & ~(size_t)(sysconf(_SC_PAGESIZE) - 1);
-            c->len = (off - al) + (size_t)stride * hh;
-            void *m = mmap(NULL, c->len, PROT_READ, MAP_SHARED, fd, (off_t)al);
-            if (m != MAP_FAILED) { c->base = m; c->delta = off - al; c->stride = stride; }
+            nlen = (off - al) + (size_t)stride * hh;
+            void *m = mmap(NULL, nlen, PROT_READ, MAP_SHARED, fd, (off_t)al);
+            if (m != MAP_FAILED) { nb = m; nd = off - al; }
             close(fd);
         }
-        ev(c, "ScanoutMap off=%u w=%u h=%u stride=%u fmt=0x%x px=%08x", off, w, hh, stride, fmt, px_at(c, 0, 0));
+        ev(c, "ScanoutMap off=%u w=%u h=%u stride=%u fmt=0x%x px=%08x", off, w, hh, stride, fmt,
+           nb ? *(const uint32_t *)(nb + nd) : 0xdeadbeef);
+        if (c->latch && !c->fail) {    /* R5: shown when answered ("latch LABEL off") */
+            if (c->pbase) munmap(c->pbase, c->plen);
+            c->pbase = nb; c->plen = nlen; c->pdelta = nd; c->pstride = stride;
+        } else {
+            if (c->base) munmap(c->base, c->len);
+            c->base = nb; c->len = nlen; c->delta = nd; c->stride = stride;
+        }
     } else if (!strcmp(method, "UpdateMap")) {
         gint32 x, y, w, hh;
         g_variant_get(p, "(iiii)", &x, &y, &w, &hh);
@@ -211,7 +230,8 @@ static void on_call(GDBusConnection *conn, const gchar *sender, const gchar *pat
         g_dbus_method_invocation_return_dbus_error(inv, "org.qemu.Display1.Error.Failed", "refused by the test");
         return;
     }
-    if (!strcmp(method, "ScanoutMap") && c->latch) {   /* answered by "latch LABEL off" */
+    /* answered by "latch LABEL off"; R5: a Disable too (the other re-pointing call) */
+    if ((!strcmp(method, "ScanoutMap") || !strcmp(method, "Disable")) && c->latch) {
         g_ptr_array_add(c->held, inv);
         return;
     }
@@ -259,6 +279,7 @@ static void cli_props(cli_t *c, const char *verb)
 static void cli_connect(const char *label, const char *addr, bool custody, bool stall)
 {
     g_autoptr(GError) err = NULL;
+    if (ncl >= (int)G_N_ELEMENTS(cl)) { cli_reply("connect %s err too many clients", label); return; }
     cli_t *c = &cl[ncl];
     snprintf(c->label, sizeof(c->label), "%s", label);
     c->custody = custody;
@@ -317,6 +338,11 @@ static void cli_command(char *line)
         if (!strcmp(argv[0], "fail")) c->fail = on;
         else {
             c->latch = on;
+            if (!on && c->pbase) {     /* R5: the latched ScanoutMap's buffer shown now, before its reply */
+                if (c->base) munmap(c->base, c->len);
+                c->base = c->pbase; c->len = c->plen; c->delta = c->pdelta; c->stride = c->pstride;
+                c->pbase = NULL;
+            }
             for (; !on && c->held->len; released++) {
                 g_dbus_method_invocation_return_value(g_ptr_array_index(c->held, 0), NULL);
                 g_ptr_array_remove_index(c->held, 0);
@@ -332,6 +358,18 @@ static void cli_command(char *line)
                                                          "org.uniqvgpu.SlotCustody1", "FetchReady",
                                                          g_variant_new("(u)", g), &err);
         cli_reply("fetchready %s g=%u %s", argv[1], g, ok ? "sent" : "err");
+    } else if ((n == 2 || n == 3) && !strcmp(argv[0], "off") && cli_find(argv[1])) {
+        /* R5: the receiver's acknowledged off: SlotCustody1.Off(generation), nothing it was sent is scanned any more */
+        cli_t *c = cli_find(argv[1]);
+        uint32_t g = n == 3 ? (uint32_t)strtoul(argv[2], NULL, 0) : c->gen;
+        g_autoptr(GError) err = NULL;
+        bool ok = c->lc && g_dbus_connection_emit_signal(c->lc, NULL, DISPLAY1_ROOT "/Listener",
+                                                         "org.uniqvgpu.SlotCustody1", "Off", g_variant_new("(u)", g),
+                                                         &err);
+        cli_reply("off %s g=%u %s", argv[1], g, ok ? "sent" : "err");
+    } else if (n == 2 && !strcmp(argv[0], "probe") && cli_find(argv[1])) {
+        /* R5: what the listener's mapping (kept after its connection closed: a scanout still live) reads now */
+        cli_reply("probe %s px=%08x", argv[1], px_at(cli_find(argv[1]), 0, 0));
     } else if (n == 2 && !strcmp(argv[0], "gen") && cli_find(argv[1])) {
         cli_reply("gen %s %u", argv[1], cli_find(argv[1])->gen);
     } else if (n == 2 && !strcmp(argv[0], "close") && cli_find(argv[1])) {
@@ -463,8 +501,9 @@ static void plugin_init(void)
     static const uint32_t W[3] = { 32, 40, 16 }, H[3] = { 24, 20, 12 }, V[3] = { 0x00a00000, 0x0000b100, 0x000000c2 };
     for (int k = 0; k < 3; k++) {
         pp[k].fd = memfd_create("display1-slot-test", MFD_CLOEXEC);
-        if (pp[k].fd < 0 || ftruncate(pp[k].fd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
+        if (pp[k].fd < 0 || ftruncate(pp[k].fd, 4 * PSLOT) < 0) { perror("memfd"); exit(2); }
         pp[k].w = W[k]; pp[k].h = H[k]; pp[k].front = 0; pp[k].nbuf = 2; pp[k].enabled = true; pp[k].seq = 0;
+        pp[k].r2 = false; pp[k].held = pp[k].prev = -1;
         p_fill(&pp[k], 0, V[k]);
     }
     pp[2].enabled = false;                      /* DS-07: slot 2 shows nothing at start-up */
@@ -613,19 +652,30 @@ static int scenario_slots(void)
  *    reply, not its connection's authentication or properties;
  *  - a listener naming org.uniqvgpu.SlotCustody1 keeps each scanout it was sent (ScanoutMap / Disable, counted per
  *    connection: its generation) until it sends FetchReady(generation) from its terminal (flip completed, output off
- *    acknowledged) or its connection is closed by it; until then the host fetches no new frame of that slot (the
- *    producer keeps only the last two fetched buffers, QDP_F_SCANOUT_RETAIN2), the frames stay owed and the newest is
- *    taken after the release; a reply, an error reply, a stale or a future generation releases nothing;
- *  - a listener without it holds nothing (the Display1 memfd contract): it never gates the slot's frames;
+ *    acknowledged); until then the host fetches no new frame of that slot (the producer keeps only the last two
+ *    fetched buffers, QDP_F_SCANOUT_RETAIN2), the frames stay owed and the newest is taken after the release; a reply,
+ *    an error reply, a stale or a future generation releases nothing;
+ *  - R5 (ruling 20261208T053729Z finding 2): its connection closing is no terminal (what it was sent outlives the
+ *    socket): unless its output was acknowledged off (FetchReady of a Disable's generation, or SlotCustody1.Off of the
+ *    current generation) the slot's frames stay owed;
+ *  - a listener without it waits for no KMS terminal (the Display1 memfd contract); R5 (finding 1): its buffer is still
+ *    its own until the reply to its next re-pointing ScanoutMap or Disable, so no frame is fetched meanwhile;
  *  - while a ScanoutMap / Scanout is in flight newer scanouts of the slot are coalesced: the newest is sent after it.
  *  SC-01 custody: the scanout held (A shown, B and C produced): no get_scanout_port(1) and nothing sent until
  *        FetchReady(1); then one fetch, the newest frame (C) to both listeners, nothing of B
  *  SC-02 a slot listener's ScanoutMap held: the guest's BAR0 reads (each within 250 ms) and a control request are
  *        served meanwhile; released: the held one completes and only the newest scanout follows
- *  SC-03 FetchReady for a stale or a future generation, an error reply: nothing fetched; the listener closing its
- *        connection: the frame owed is fetched
- *  SC-04 a plain listener (no SlotCustody1): every frame fetched and sent at once
+ *  SC-03 FetchReady for a stale or a future generation, an error reply: nothing fetched; R5: the listener closing its
+ *        connection without an acknowledged off: still nothing fetched
+ *  SC-04 a plain listener (no SlotCustody1) that answers: every frame fetched and sent at once
  *  SC-05 a RegisterListener whose peer never authenticates: BAR0 and control served; the slot's other listener too
+ *  SC-06 (R5) a plain listener's re-point held, RETAIN2 producer: its old buffer keeps its bytes, nothing fetched until
+ *        the reply; then the newest frame, and no wait afterwards
+ *  SC-07 (R5) a plain listener's Disable held: likewise
+ *  SC-08 (R5) a custody listener scanning A closes its connection, its mapping kept: nothing fetched, A unwritten
+ *  SC-09 (R5) a custody listener's acknowledged off (Off), then its close: the slot's frames fetched again; the other
+ *        slot's orphan does not hold this one
+ *  SC-10 (R5) a custody listener's Disable acknowledged (FetchReady of its generation), then its close: likewise
  * Boundary doubles: the slot plugin double, test-v2 (port 0, BAR0), tools/vfu-test-client (the guest) and the
  * Display1 client process; no device, guest, QEMU, DRM or GPU: not E2E evidence. */
 static char vfu_client[512], vfu_plugin[512];
@@ -810,20 +860,19 @@ static int scenario_custody(void)
     pump(200);
     g_autofree char *d4 = ask("end\n", "dump");
     info("custody listener closed", d4);
-    check(asked[1] == a2 + 1 && has(d4, "s1p ") && has(d4, "px=0000b304"),
-          "SC-03 the custody listener closed its connection: the owed frame E fetched and sent (%u -> %u)", a2,
-          asked[1]);
+    check(asked[1] == a2 && !has(d4, "px=0000b304"),
+          "SC-03 R5: the custody listener closed its connection without an acknowledged off: E still not fetched "
+          "(%u -> %u)", a2, asked[1]);
 
-    /* SC-04: plain listeners only: no gate */
-    unsigned b1 = asked[1], b2 = asked[2];
-    produce(1, 0x0000b305, 0, 0, 0, 0);
+    /* SC-04: a plain listener that answers: no wait for any terminal (slot 2; slot 1 stays held by the close above) */
+    unsigned b2 = asked[2];
     produce(2, 0x000000c5, 0, 0, 0, 0);
     produce(2, 0x000000c6, 0, 0, 0, 0);
     g_autofree char *d5 = ask("end\n", "dump");
-    g_autofree char *e5p = only(d5, "s1p"), *e52 = only(d5, "s2p");
-    check(asked[1] == b1 + 1 && asked[2] == b2 + 2 && has(e5p, "px=0000b305") && has(e52, "px=000000c5") &&
-          has(e52, "px=000000c6"), "SC-04 plain listeners hold nothing: every frame fetched and sent at once (slot 1 "
-          "%u -> %u, slot 2 %u -> %u)", b1, asked[1], b2, asked[2]);
+    g_autofree char *e52 = only(d5, "s2p");
+    check(asked[2] == b2 + 2 && has(e52, "px=000000c5") && has(e52, "px=000000c6"),
+          "SC-04 a plain listener that answers holds nothing beyond its reply: every frame fetched and sent at once "
+          "(slot 2 %u -> %u)", b2, asked[2]);
     client_stop();
     printf("SUMMARY custody: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
@@ -837,6 +886,7 @@ static int scenario_liveness(void)
     }
     alarm(60);                         /* a host loop held for good ends the scenario (a FAIL by signal) */
     plugin_init();
+    p_r2(&pp[1]);                      /* R5: the matched plugin's RETAIN2 rule, not a two-buffer rotation */
     static char p0[300], vs[300], cs[300], out[300];
     snprintf(p0, sizeof(p0), "%s/port0.sock", dir);
     snprintf(vs, sizeof(vs), "%s/dev.sock", dir);
@@ -912,6 +962,165 @@ static int scenario_liveness(void)
     return failures ? 1 : 0;
 }
 
+/* R5 SC-06 / SC-07 (ruling 20261208T053729Z finding 1; design producer item 3): a plain mapped listener, the matched
+ * plugin's RETAIN2 rule (p_r2), its re-pointing ScanoutMap and then its Disable held by the listener */
+static int scenario_plain_reply(void)
+{
+    alarm(60);
+    plugin_init();
+    p_r2(&pp[1]);
+    host_start(&dplugin, true);
+    client_start();
+    g_autofree char *c1 = ask("\n", "connect q1 unix:path=%s/display1.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    check(has(d0, "q1 ScanoutMap off=0 w=40 h=20") && has(d0, "px=0000b100"),
+          "SC-06 slot 1's plain listener mapped buffer 0 (A, 0000b100)");
+
+    /* SC-06: B fetched and re-pointed, its reply held; C, D, E produced */
+    g_autofree char *l1 = ask("\n", "latch q1 on");
+    unsigned a0 = asked[1];
+    produce(1, 0x0000b601, 0, 0, 0, 0);
+    produce(1, 0x0000b602, 0, 0, 0, 0);
+    produce(1, 0x0000b603, 0, 0, 0, 0);
+    produce(1, 0x0000b604, 0, 0, 0, 0);
+    g_autofree char *p1 = ask("\n", "probe q1");
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("B's re-point held, C D E produced", d1);
+    check(has(d1, "q1 ScanoutMap off=16384") && has(d1, "px=0000b601"), "SC-06 B (buffer 1) re-pointed, reply held");
+    check(has(p1, "px=0000b100"), "SC-06 while B's reply is held the listener's buffer A keeps its bytes (%s)", p1);
+    check(asked[1] == a0 + 1, "SC-06 nothing fetched after B until its reply (get_scanout_port(1) %u -> %u)", a0,
+          asked[1]);
+    g_autofree char *l0 = ask("\n", "latch q1 off");
+    pump(200);
+    g_autofree char *p2 = ask("\n", "probe q1");
+    g_autofree char *d2 = ask("end\n", "dump");
+    info("B's reply", d2);
+    check(has(l0, "released=1") && asked[1] == a0 + 2 && occurrences(d2, "q1 ScanoutMap") == 1 &&
+          has(d2, "px=0000b604") && !has(d2, "px=0000b602") && !has(d2, "px=0000b603"),
+          "SC-06 B's reply (%s): one fetch, the newest frame (0000b604) re-pointed, nothing of C or D (%u -> %u)",
+          l0, a0, asked[1]);
+    check(has(p2, "px=0000b604"), "SC-06 the listener reads the newest frame now (%s)", p2);
+    unsigned a1 = asked[1];
+    produce(1, 0x0000b605, 0, 0, 0, 0);
+    g_autofree char *d3 = ask("end\n", "dump");
+    check(asked[1] == a1 + 1 && has(d3, "q1 ScanoutMap") && has(d3, "px=0000b605"),
+          "SC-06 a plain listener that answered waits for nothing more: the next frame fetched and sent at once");
+
+    /* SC-07: the slot off, the listener's Disable held; the slot on again with four frames */
+    g_autofree char *l2 = ask("\n", "latch q1 on");
+    pp[1].enabled = false;
+    produce(1, 0x0000b700, 0, 0, 0, 0);
+    pp[1].enabled = true;
+    unsigned a2 = asked[1];
+    produce(1, 0x0000b701, 0, 0, 0, 0);
+    produce(1, 0x0000b702, 0, 0, 0, 0);
+    produce(1, 0x0000b703, 0, 0, 0, 0);
+    produce(1, 0x0000b704, 0, 0, 0, 0);
+    g_autofree char *p3 = ask("\n", "probe q1");
+    g_autofree char *d4 = ask("end\n", "dump");
+    info("Disable held, four frames", d4);
+    check(has(d4, "q1 Disable"), "SC-07 the slot off: Disable to the listener, its reply held");
+    check(has(p3, "px=0000b605"), "SC-07 while the Disable's reply is held the listener's last buffer keeps its "
+          "bytes (%s)", p3);
+    check(asked[1] == a2, "SC-07 nothing fetched until the Disable's reply (%u -> %u)", a2, asked[1]);
+    g_autofree char *l3 = ask("\n", "latch q1 off");
+    pump(200);
+    g_autofree char *d5 = ask("end\n", "dump");
+    info("Disable's reply", d5);
+    check(has(l3, "released=1") && asked[1] == a2 + 1 && has(d5, "q1 ScanoutMap") && has(d5, "px=0000b704") &&
+          !has(d5, "px=0000b701") && !has(d5, "px=0000b702") && !has(d5, "px=0000b703"),
+          "SC-07 the Disable's reply (%s): one fetch, the newest frame (0000b704), nothing of the others (%u -> %u)",
+          l3, a2, asked[1]);
+    client_stop();
+    printf("SUMMARY plain-reply: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+/* R5 SC-08 .. SC-10 (ruling 20261208T053729Z finding 2): a custody listener's connection closing is no terminal;
+ * an acknowledged off is.  The matched plugin's RETAIN2 rule on both slots */
+static int scenario_terminal(void)
+{
+    alarm(60);
+    plugin_init();
+    pp[2].enabled = true;
+    p_r2(&pp[1]);
+    p_r2(&pp[2]);
+    host_start(&dplugin, true);
+    client_start();
+    g_autofree char *c1 = ask("\n", "connect t1c unix:path=%s/display1.sock custody", dir);
+    g_autofree char *c2 = ask("\n", "connect t1p unix:path=%s/display1.sock", dir);
+    g_autofree char *c3 = ask("\n", "connect t2c unix:path=%s/display2.sock custody", dir);
+    g_autofree char *c4 = ask("\n", "connect t2p unix:path=%s/display2.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    check(has(d0, "t1c ScanoutMap off=0") && has(d0, "t2c ScanoutMap off=0"),
+          "SC-08 both slots' custody listeners got their scanout (buffer 0)");
+    g_autofree char *f1 = ask("\n", "fetchready t1c");
+    g_autofree char *f2 = ask("\n", "fetchready t2c");
+    pump(150);
+
+    /* SC-08: t1c scans A (its flip done) and its connection closes; its mapping stays */
+    g_autofree char *x1 = ask("\n", "close t1c");
+    pump(200);
+    unsigned a1 = asked[1];
+    produce(1, 0x0000b801, 0, 0, 0, 0);
+    produce(1, 0x0000b802, 0, 0, 0, 0);
+    produce(1, 0x0000b803, 0, 0, 0, 0);
+    g_autofree char *p1 = ask("\n", "probe t1c");
+    g_autofree char *d1 = ask("end\n", "dump");
+    info("t1c closed while scanning A", d1);
+    check(asked[1] == a1, "SC-08 the custody listener's connection closed while it scans A: nothing fetched "
+          "(get_scanout_port(1) %u -> %u)", a1, asked[1]);
+    check(has(p1, "px=0000b100"), "SC-08 A (its kept mapping) unwritten after three frames (%s)", p1);
+    check(!has(d1, "t1p ScanoutMap") && !has(d1, "t1p UpdateMap"), "SC-08 the slot's frames stay owed (its plain "
+          "listener gets nothing)");
+
+    /* SC-09: t2c's acknowledged off, then its close: slot 2 goes on (slot 1's hold is its own) */
+    g_autofree char *o2 = ask("\n", "off t2c");
+    pump(100);
+    g_autofree char *x2 = ask("\n", "close t2c");
+    pump(200);
+    unsigned b1 = asked[2];
+    produce(2, 0x000000c9, 0, 0, 0, 0);
+    produce(2, 0x000000ca, 0, 0, 0, 0);
+    produce(2, 0x000000cb, 0, 0, 0, 0);
+    g_autofree char *d2 = ask("end\n", "dump");
+    info("t2c off, then closed", d2);
+    check(has(o2, "g=1 sent") && asked[2] == b1 + 3 && has(d2, "t2p ScanoutMap") && has(d2, "px=000000cb"),
+          "SC-09 an acknowledged off (Off(1)) then the close: every frame of slot 2 fetched, the newest sent "
+          "(%u -> %u)", b1, asked[2]);
+
+    /* SC-10: a new custody listener on slot 2; the slot off, its Disable acknowledged by FetchReady, then its close */
+    g_autofree char *c5 = ask("\n", "connect t2d unix:path=%s/display2.sock custody", dir);
+    g_autofree char *d25 = ask("end\n", "dump");
+    g_autofree char *f3 = ask("\n", "fetchready t2d");
+    pump(100);
+    pp[2].enabled = false;
+    produce(2, 0x000000d0, 0, 0, 0, 0);
+    g_autofree char *d26 = ask("end\n", "dump");
+    info("t2d registered", d25);
+    info("t2d FetchReady", f3);
+    info("slot 2 off", d26);
+    g_autofree char *f4 = ask("\n", "fetchready t2d");
+    pump(100);
+    g_autofree char *x3 = ask("\n", "close t2d");
+    pump(200);
+    pp[2].enabled = true;
+    unsigned b2 = asked[2];
+    produce(2, 0x000000d1, 0, 0, 0, 0);
+    produce(2, 0x000000d2, 0, 0, 0, 0);
+    g_autofree char *d3 = ask("end\n", "dump");
+    info("t2d's Disable acknowledged, then closed", d3);
+    check(has(d25, "t2d ScanoutMap") && has(f3, "g=1 sent") && has(d26, "t2d Disable"), "SC-10 the custody listener "
+          "got the scanout, released it (FetchReady(1)), then Disable with the slot off (%s)", d26);
+    check(has(f4, "g=2 sent") && asked[2] == b2 + 2 && has(d3, "t2p ScanoutMap") && has(d3, "px=000000d2"),
+          "SC-10 its Disable acknowledged (FetchReady(2)) then the close: slot 2's frames fetched (%u -> %u)", b2,
+          asked[2]);
+    check(asked[1] == a1, "SC-10 slot 1 still held (%u -> %u)", a1, asked[1]);
+    client_stop();
+    printf("SUMMARY terminal: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 static int scenario_no_option(void)
 {
     plugin_init();
@@ -978,6 +1187,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; int (*fn)(void); } sc[] = {
         { "slots", scenario_slots }, { "no-option", scenario_no_option }, { "abi4", scenario_v4 },
         { "custody", scenario_custody }, { "liveness", scenario_liveness },
+        { "plain-reply", scenario_plain_reply }, { "terminal", scenario_terminal },
     };
     const char *only_one = getenv("DISPLAY1_SLOT_TEST_ONLY");   /* one scenario by name (local reruns) */
     int r = 0;
