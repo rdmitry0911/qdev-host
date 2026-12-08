@@ -25,6 +25,8 @@
 
 /* kms-zc-scale-test.c -DKZS_LIB */
 kms_t *kzs_sink(void);
+void kzs_exact_mode(uint32_t w, uint32_t h);
+bool kzs_scaled(void);
 void kzs_refuse(int flip, int commit, int crtc, int off);
 int64_t kzs_scanned_offset(void);
 void kzs_events(void);
@@ -111,7 +113,7 @@ static int produce(void)
 
 /* ------------------------------------------------------------------ the host fixture */
 static sink_t kms_sink_under_test = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
-static void fixture_init(void)
+static void fixture_init_mode(bool exact)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat)); memset(&v2, 0, sizeof(v2));
     memset(&kx, 0, sizeof(kx));
@@ -125,10 +127,12 @@ static void fixture_init(void)
     ops = &p_plugin; priv = NULL; abi = 4; v2.get_cursor = p_get_cursor; v2.flags = p_plugin.flags;
     opt.idle_fps = 0; opt.fps = 30; opt.kms_copy = false; listeners = g_ptr_array_new();
     kms = kzs_sink();
+    if (exact) kzs_exact_mode(GW, GH);
     kms_negotiate_zero_copy();                     /* RETAIN2: zero-copy allowed */
     disp.sinks = g_ptr_array_new(); g_ptr_array_add(disp.sinks, &kms_sink_under_test);
-    disp_initial();                                /* slot 0 fetched: the scaled mode set (64x48 in 96x64) */
+    disp_initial();                                /* slot 0 fetched: an exact or scaled zero-copy mode set */
 }
+static void fixture_init(void) { fixture_init_mode(false); }
 static void fixture_finish(void)
 {
     kzs_done();
@@ -346,6 +350,54 @@ static void sh_panel_hold(bool refuse_off, bool resize)
     fixture_finish();
 }
 
+/* A panel release and both replacement paths can be refused together.  The old exact-mode slot remains scanned until an
+ * acknowledged CRTC off or replacement; merely finishing the transition does not return the producer's custody. */
+static void sh_panel_exact_refused(void)
+{
+    fixture_init_mode(true);
+    kzs_fire_idle();
+    check(on_screen() == 0 && kms_zero_copy(kms) && !kzs_scaled() && fetches == 1,
+          "SH-10 precondition: slot A is scanned zero-copy in an exact mode");
+    kzs_refuse(0, EINVAL, EINVAL, EIO);             /* release off, scaled replacement and copied replacement refuse */
+    kzs_latch_crtc_off();
+    kx_begin(KX_RELEASE, NULL);
+    const double limit = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < limit) usleep(1000);
+    bool entered = kzs_latch_entered();
+    p_width = 48;                                  /* same allocation, new mode */
+    produce();                                     /* fetch B, still scanning A */
+    produce();                                     /* C is queued */
+    check(entered && on_screen() == 0 && fetches == 2 && disp.zc_wait &&
+          fetch_violations == 0 && write_violations == 0,
+          "SH-10 while held: A stays scanned and in the retained pair");
+    kzs_latch_open();
+    const double done = now_s() + 2.0;
+    while (kx.kind != KX_NONE && now_s() < done) {
+        g_main_context_iteration(NULL, FALSE);
+        usleep(1000);
+    }
+    if (kx.kind != KX_NONE && kx.threaded) {
+        pthread_join(kx.thread, NULL);
+        kx.threaded = false;
+    }
+    if (kzs_idle_queued()) kzs_fire_idle();
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    produce(); produce();
+    check(kx.kind == KX_NONE && on_screen() == 0 && fetches == 2 && disp.zc_wait && kzs_parked() &&
+          fetch_violations == 0 && write_violations == 0,
+          "SH-10 refused off and replacements: keep A retained and unwritten (fetches %d, violations %d/%d)",
+          fetches, fetch_violations, write_violations);
+    kzs_refuse(0, EINVAL, 0, EIO);                 /* copied replacement is now acknowledged */
+    fire_timers(1);
+    kzs_events();
+    check(on_screen() == -2 && fetches >= 3 && !disp.zc_wait && !kzs_parked() &&
+          fetch_violations == 0 && write_violations == 0,
+          "SH-10 acknowledged replacement releases custody and fetches the queued frame");
+    kzs_refuse(0, 0, 0, 0);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -358,6 +410,7 @@ int main(void)
     sh_panel_hold(false, true);
     sh_panel_hold(true, true);
     sh_panel_hold(false, false);                   /* first FLIP after first modeset; release must wake the fetch gate */
+    sh_panel_exact_refused();
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

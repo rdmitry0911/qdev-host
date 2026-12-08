@@ -825,6 +825,9 @@ static void sc_cursor_reverse_rescale(void)
  * and kernel model): this file's own cases are not run there; the functions below are its view of the model. */
 #define main kzs_scale_main_unused
 kms_t *kzs_sink(void) { return mkp(MW, MH); }      /* the copied 96x64 scanout of the fixture; zero-copy allowed */
+/* Add a real connector mode matching the host fixture's initial producer size. */
+void kzs_exact_mode(uint32_t w, uint32_t h) { t_modes[1] = mode_of((int)w, (int)h, false); t_nmodes = 2; }
+bool kzs_scaled(void) { return T.k && T.k->geo.scaled; }
 void kzs_refuse(int flip, int commit, int crtc, int off) { T.flip_errno = flip; S.commit_errno = commit; T.crtc_errno = crtc; T.crtc_off_errno = off; }
 /* the CRTC as the kernel holds it: the memfd offset of the scanned import; -1 dark; -2 a dumb buffer (the copy path) */
 int64_t kzs_scanned_offset(void)
