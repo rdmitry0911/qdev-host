@@ -112,6 +112,10 @@
  *         answered within 250 ms each, no master-only ioctl; a "panel take" sent
  *         meanwhile waits for the open, then takes; the plugin was set up without the EDID (bound 0.5 s), the card opened
  *   PH-51b the same start with --kms: once its card is open it takes the panel from the recorded owner
+ *   PH-51c (coordinator 2026-12-08, decision (b)) the same start whose card's open fails after its sockets exist: the
+ *         instance serves its guest without a panel - one error record (level 0) naming the target and the refusal,
+ *         "panel status"/"panel take" answer "err no kms output: probe failed: REASON", BAR0 served, no SET_MASTER,
+ *         display-owner and master unchanged
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -151,6 +155,7 @@ kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
 void kpt_mode(int w, int h);
 void kpt_device(const char *card);
+void kpt_card_fail(int e);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...) __attribute__((format(printf, 2, 3)));
@@ -192,6 +197,7 @@ static char vfu_plugin[512], vfu_client[512];      /* PH-32..: the test-v2 plugi
 static bool with_vfu;                              /* PH-32..: the instance serves a guest's BAR0 (setup_vfu) */
 static bool with_mode64;                           /* PH-50: the connector also lists 64x64 (kpt_mode) */
 static bool real_start;                            /* PH-51: the instance starts as main does (host_start) */
+static int real_start_fail;                        /* PH-51c: its card's open fails with this errno */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -214,6 +220,7 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
         opt.kms = "/dev/dri/test-card:eDP-1"; opt.kms_standby = kms_mode_arg == 2;
         opt.plugin = vfu_plugin; opt.plugin_args = "fps=30,mode=128x128"; opt.socket = vsock;
         kpt_device("/dev/dri/test-card");
+        if (real_start_fail) kpt_card_fail(real_start_fail);
         host_start();
         GMainLoop *loop = g_main_loop_new(NULL, FALSE);
         g_main_loop_run(loop);
@@ -354,6 +361,25 @@ static bool wait_path(const char *path, int ms)
 {
     for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (access(path, F_OK) == 0) return true;
     return false;
+}
+/* PH-51c: the model's events op by id from index `from` on */
+static int ev_count(int from, char op, int id)
+{
+    int n = 0;
+    for (int i = from; i < M->nev; i++) n += M->ev[i].op == op && M->ev[i].id == id;
+    return n;
+}
+/* PH-51c: how often needle occurs in an instance's log */
+static int log_count(const char *path, const char *needle)
+{
+    static char buf[65536];
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    int k = 0;
+    for (const char *p = buf; (p = strstr(p, needle)); p += strlen(needle)) k++;
+    return k;
 }
 /* a guest on the instance's BAR0 (tools/vfu-test-client, its output into out): after start_ms, rounds of a read that
  * must be answered within bound_ms and a write, gap_ms apart; last, the plugin's host-rule violations (0x34) must be 0 */
@@ -1517,6 +1543,53 @@ int main(int argc, char **argv)
             check(took && !strcmp(status("152"), "owner") && !strcmp(status("151"), "standby"),
                   "PH-51b the start with --kms takes the panel once its card is open: master %d (152 is %d), display-owner "
                   "'%s', 151 %s", M->holder, p152, owner(), status("151"));
+
+            /* PH-51c (coordinator 2026-12-08, decision (b): a panel fault never costs the guest its device) the start
+             * with --kms whose card's open fails (ENOENT) after its sockets exist: the instance goes on without a
+             * panel - one error record naming the target and the refusal; "panel status" and "panel take" answer
+             * "err no kms output: probe failed: ..."; the guest's BAR0 is served; no SET_MASTER, no record write:
+             * display-owner and master stay 152's */
+            {
+                static const char want53[] = "no card: open /dev/dri/test-card: No such file or directory";
+                char log153[400], g53[400], cs53[400], own53[64], st53[PANEL_REPLY_MAX] = "", tk53[PANEL_REPLY_MAX] = "";
+                char want_st[200];
+                snprintf(want_st, sizeof(want_st), "err no kms output: probe failed: %s", want53);
+                snprintf(log153, sizeof(log153), "%s/153.log", dir);
+                snprintf(g53, sizeof(g53), "%s/153.guest", dir);
+                snprintf(vs, sizeof(vs), "%s/153-gpu0r/dev.sock", dir);
+                snprintf(cs53, sizeof(cs53), "%s/153-gpu0r/control.sock", dir);
+                snprintf(own53, sizeof(own53), "%s", owner());
+                int holder53 = M->holder, ev53 = M->nev;
+                latch_arm(-2, KP_LATCH_PROBE);
+                snprintf(log_to, sizeof(log_to), "%s", log153);
+                real_start = true; real_start_fail = ENOENT;
+                pid_t p153 = spawn("153", "gpu0r", 1, false);
+                real_start = false; real_start_fail = 0; log_to[0] = 0;
+                bool ent53 = latch_wait_entered(5000);
+                bool socks53 = wait_path(vs, 1000) && wait_path(cs53, 1000);
+                latch_open();
+                for (double t1 = now_ms(); now_ms() - t1 < 3000 && strcmp(st53, want_st); usleep(20000))
+                    if (!request_within("153", "panel status", st53, sizeof(st53), 250)) st53[0] = 0;
+                latch_arm(-1, KP_LATCH_NONE);
+                request_within("153", "panel take", tk53, sizeof(tk53), 1000);
+                pid_t gp53 = bar0_guest("153", 0, 5, 250, 20, g53);
+                guest_t g3 = bar0_result(gp53, g53);
+                char errline[300];
+                snprintf(errline, sizeof(errline), "qdev-host: error: kms: --kms /dev/dri/test-card:eDP-1: probe failed: %s",
+                         want53);
+                bool logged = log_has(log153, errline, 1000) && log_has(log153, "[W6 host level=0", 0);
+                bool alive = waitpid(p153, NULL, WNOHANG) == 0;
+                check(ent53 && socks53 && !strcmp(st53, want_st) && !strcmp(tk53, want_st) && g3.rc == 0 &&
+                      g3.reads == 5 && g3.max_ms <= 250 && logged && alive && !strcmp(owner(), own53) &&
+                      M->holder == holder53 && ev_count(ev53, 'S', p153) == 0 &&
+                      log_count(log153, "kms: display-owner ") == 0,   /* panel_publish's line (a record write) */
+                      "PH-51c the card's open failed after the sockets (entered %d, sockets %d): panel status '%s', panel "
+                      "take '%s'; the guest's BAR0 %d of 5 (slowest %.1f ms, exit %d); the error record %d; alive %d; "
+                      "display-owner '%s' (was '%s'), master %d (was %d), SET_MASTER by 153 %d, record writes %d (log %s)",
+                      ent53, socks53, st53, tk53, g3.reads, g3.max_ms, g3.rc, logged, alive, owner(), own53, M->holder,
+                      holder53, ev_count(ev53, 'S', p153), log_count(log153, "kms: display-owner "), log153);
+                kill(p153, SIGTERM); reap(p153, false);
+            }
             kill(p152, SIGTERM); reap(p152, false);
             kill(p151, SIGTERM); reap(p151, false);
         }
