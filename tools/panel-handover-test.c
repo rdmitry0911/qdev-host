@@ -128,6 +128,12 @@
  *         one legacy "panel take"; exactly one take, the ring's next not asked (PO-19: the legacy outcomes)
  *   PH-56 a target already taking the panel answers busy: failover stays pending and does not ask the next target,
  *         with both the current protocol and the previous-protocol proxy
+ *   L118 D-KMS-OWNER-FRAME-IOCTLS (stand SMOKE-22 runs B/C, 2026-12-08: the guest's wake mode set held the main loop
+ *   0.48 s, twice):
+ *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
+ *         latched: the guest's BAR0, "panel status" and "frame" answer within 250 ms, no frame fetched, no master-only
+ *         ioctl; a "panel release" sent meanwhile waits for the mode set (no "err busy"); then the mode set, the
+ *         release answered, the frames going on
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -162,10 +168,11 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int slow_id, slow_set_master_ms;                                        /* L124 PANEL-BAR0-01 */
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
+void kpt_mode(int w, int h);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...) __attribute__((format(printf, 2, 3)));
@@ -205,6 +212,7 @@ static uint32_t glyph[8 * 8];
 static char log_to[320];                           /* PH-25/26: the instance's log (stderr) into this file */
 static char vfu_plugin[512], vfu_client[512];      /* PH-32..: the test-v2 plugin and tools/vfu-test-client */
 static bool with_vfu;                              /* PH-32..: the instance serves a guest's BAR0 (setup_vfu) */
+static bool with_mode64;                           /* PH-50: the connector also lists 64x64 (kpt_mode) */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -226,6 +234,7 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
         opt.kms = "/dev/dri/test-card:Test-1";
         opt.kms_standby = kms_mode_arg == 2;
         kms = kpt_sink();
+        if (with_mode64) kpt_mode(64, 64);
         kms_attach();
     }
     if (with_vfu) {                                /* PH-32..: as main: the plugin, its BAR0 on this main loop, frames */
@@ -384,6 +393,33 @@ static pid_t bar0_guest(const char *id, int start_ms, int rounds, int bound_ms, 
     }
     free(av);
     return p;
+}
+/* PH-50: the guest sets its scanout (test-v2 BAR0 0x4c: W << 16 | H) through tools/vfu-test-client; its exit status */
+static int guest_scanout(const char *id, uint32_t w, uint32_t h, const char *out)
+{
+    char sock[400], val[24];
+    snprintf(sock, sizeof(sock), "%s/%s-gpu0r/dev.sock", dir, id);
+    snprintf(val, sizeof(val), "%#x", w << 16 | h);
+    char *av[] = { vfu_client, sock, "w32", "bar0", "0x4c", val, NULL };
+    fflush(NULL);
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+        if (fd < 0) _exit(3);
+        dup2(fd, 1); dup2(fd, 2);
+        execv(vfu_client, av);
+        _exit(127);
+    }
+    int st = 0;
+    bool done = false;
+    for (int i = 0; i < 300 && !(done = waitpid(p, &st, WNOHANG) == p); i++) usleep(10000);
+    if (!done) { kill(p, SIGKILL); waitpid(p, &st, 0); return 128; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+static unsigned long long frame_seq(const char *reply)   /* "ok SEQ ..." of "frame" */
+{
+    unsigned long long s = 0;
+    return sscanf(reply, "ok %llu", &s) == 1 ? s : 0;
 }
 /* the guest's result: its exit status, reads answered in time, failed checks, the slowest read */
 typedef struct { int rc, reads, fails; double max_ms; } guest_t;
@@ -1836,6 +1872,66 @@ int main(int argc, char **argv)
               strcmp(owner(), "120\n"), "PH-38c SIGTERM during the take: exited %d (status %#x), master %d (120 was %d), "
               "display-owner '%s', the client got '%s'", exited, st120, M->holder, p120, owner(), term_r);
         if (M->holder == p120) M->holder = -1;
+
+        /* PH-50 (L118 D-KMS-OWNER-FRAME-IOCTLS; stand SMOKE-22 runs B/C 2026-12-08: the guest's wake mode set held the
+         * main loop 0.48 s, twice): the owner's guest sets a 64x64 scanout - an exact mode of the connector, so a mode
+         * set - whose SETCRTC waits in the kernel (the model's latch).  Meanwhile the guest's BAR0 (10 reads, each within
+         * 250 ms), "panel status" and "frame" answer within 250 ms, no frame is fetched (the frame's seq stays: display
+         * frames wait, the device does not) and the instance issues no master-only ioctl; a "panel release" sent
+         * meanwhile waits for the mode set (no "err busy") and is answered after it.  Then the mode is the guest's and
+         * the frames go on. */
+        with_mode64 = true;
+        char log125[sizeof(log_to)], wlog[400], glog[400];
+        snprintf(log125, sizeof(log125), "%s/125.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log125);
+        pid_t p125 = spawn("125", "gpu0r", 1, false);
+        log_to[0] = 0;
+        with_mode64 = false;
+        snprintf(vs, sizeof(vs), "%s/125-gpu0r/dev.sock", dir);
+        bool up125 = wait_answer("125", "gpu0r") && wait_path(vs, 3000);
+        for (double tw = now_ms(); M->holder != p125 && now_ms() - tw < 3000;) usleep(20000);
+        bool held125 = M->holder == p125;
+        latch_arm(p125, KP_LATCH_SETCRTC);
+        snprintf(wlog, sizeof(wlog), "%s/ph50-scanout.log", dir);
+        int wrc = guest_scanout("125", 64, 64, wlog);
+        bool ent50 = latch_wait_entered(3000);
+        double t_rel = now_ms();
+        areq_t rel = async_request("125", "panel release", 0, 20000);
+        snprintf(glog, sizeof(glog), "%s/ph50-guest.log", dir);
+        pid_t g50 = bar0_guest("125", 0, 10, 250, 30, glog);
+        areq_t st50 = async_request("125", "panel status", 0, 1000);
+        areq_t fa50 = async_request("125", "frame", 0, 1000);
+        int gst50 = 0;
+        bool gdone50 = wait_exit(g50, 3000, &gst50);
+        areq_t fb50 = async_request("125", "frame", 0, 1000);
+        char s50[PANEL_REPLY_MAX] = "", fa[PANEL_REPLY_MAX] = "", fb[PANEL_REPLY_MAX] = "", rel_r[PANEL_REPLY_MAX] = "";
+        double st50_ms = async_result(st50, s50, sizeof(s50));
+        double fa_ms = async_result(fa50, fa, sizeof(fa)), fb_ms = async_result(fb50, fb, sizeof(fb));
+        int during50 = __atomic_load_n(&M->during_latch, __ATOMIC_SEQ_CST);
+        double open_ms = now_ms() - t_rel;
+        latch_open();
+        if (!gdone50) waitpid(g50, &gst50, 0);
+        guest_t g50r = bar0_result(-1, glog);
+        g50r.rc = WIFEXITED(gst50) ? WEXITSTATUS(gst50) : 128;
+        double rel_ms = async_result(rel, rel_r, sizeof(rel_r));
+        check(up125 && held125 && wrc == 0 && ent50 && gdone50 && g50r.rc == 0 && g50r.fails == 0 && g50r.reads == 10 &&
+              g50r.max_ms <= 250, "PH-50 the guest's BAR0 while its 64x64 mode set is latched in the kernel (owner %d, "
+              "scanout write exit %d, entered %d): done in time %d, %d of 10 reads answered (slowest %.1f ms, bound 250), "
+              "%d failed checks, exit %d", held125, wrc, ent50, gdone50, g50r.reads, g50r.max_ms, g50r.fails, g50r.rc);
+        check(st50_ms >= 0 && st50_ms <= 250 && !strcmp(s50, "owner") && fa_ms >= 0 && fa_ms <= 250 && fb_ms >= 0 &&
+              fb_ms <= 250 && !strncmp(fa, "ok ", 3) && frame_seq(fa) == frame_seq(fb) && during50 == 0,
+              "PH-50 meanwhile: panel status '%s' in %.0f ms; frame '%s' / '%s' in %.0f / %.0f ms (the same seq: no fetch "
+              "while the mode set runs); master-only ioctls of the instance %d", s50, st50_ms, fa, fb, fa_ms, fb_ms,
+              during50);
+        char fc[PANEL_REPLY_MAX] = "";
+        for (double tw = now_ms(); now_ms() - tw < 2000; usleep(50000))
+            if (request("125", "gpu0r", "frame", fc, sizeof(fc)) && frame_seq(fc) > frame_seq(fb)) break;
+        check(!strcmp(rel_r, "ok released") && rel_ms >= open_ms - 50 && M->holder != p125 &&
+              log_has(log125, "mode 64x64@60 on Test-1 (exact", 2000) && strstr(fc, " 64x64 ") &&
+              frame_seq(fc) > frame_seq(fb), "PH-50 the \"panel release\" sent meanwhile waited for the mode set: '%s' "
+              "after %.0f ms (the latch opened at %.0f ms); master %d (125 is %d); the guest's 64x64 mode set (log %s); "
+              "then the frames went on: '%s'", rel_r, rel_ms, open_ms, M->holder, p125, log125, fc);
+        kill(p125, SIGTERM); reap(p125, false);
 
         latch_arm(-1, KP_LATCH_NONE);
         kill(p122, SIGTERM); reap(p122, false);
