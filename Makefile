@@ -351,6 +351,12 @@ uniq-vgpu-slot-origin-test:
 uniq-vgpu-slot-export-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-slot-export-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_SOURCE=$(QMETAL_INCLUDE)/.. VFU_PREFIX=$(VFU_PREFIX) plugins/uniq-vgpu/run_slot_export_test.sh
+# D-PLUGIN-LOG-WARN-ADMIT: production uniq-vgpu.c's device log queue under a burst (WARN/ERROR admitted past the limit,
+# to a hard bound, a drop past it reported), before a host log double.  No VM or GPU; QMetal headers only.
+.PHONY: uniq-vgpu-log-admission-test
+uniq-vgpu-log-admission-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-log-admission-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_log_admission_test.sh
 
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
