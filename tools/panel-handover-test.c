@@ -130,6 +130,8 @@
  *         with both the current protocol and the previous-protocol proxy
  *   L118 D-KMS-OWNER-FRAME-IOCTLS (stand SMOKE-22 runs B/C, 2026-12-08: the guest's wake mode set held the main loop
  *   0.48 s, twice):
+ *   PH-50n (R4 coverage) "panel take notify" while that mode set is latched: no line meanwhile; a 500 ms first-line
+ *         bound ends PENDING (not refused); a waiting caller gets "accepted", then "ok taken" once the latch opened
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -1934,6 +1936,75 @@ int main(int argc, char **argv)
               "after %.0f ms (the latch opened at %.0f ms); master %d (125 is %d); the guest's 64x64 mode set (log %s); "
               "then the frames went on: '%s'", rel_r, rel_ms, open_ms, M->holder, p125, log125, fc);
         kill(p125, SIGTERM); reap(p125, false);
+
+        /* PH-50n (L118 R4; audit HOLD 20261208T114832Z coverage note): "panel take notify" (L124 failover R2) arriving
+         * while the guest's mode set (a KX_SCANOUT) is latched in the kernel waits behind it like "panel take": no
+         * line meanwhile (no "err busy"); a caller whose first-line bound (500 ms) ends first gets PANEL_TAKE_PENDING,
+         * not a refusal (so a failover caller asks no other target); a caller that waits gets "accepted", then
+         * "ok taken" (the owner's own mode, the 64x64 the transition set) once the latch opened. */
+        latch_arm(-1, KP_LATCH_NONE);
+        with_mode64 = true;
+        char log128[sizeof(log_to)], wlog128[400];
+        snprintf(log128, sizeof(log128), "%s/128.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log128);
+        pid_t p128 = spawn("128", "gpu0r", 1, false);
+        log_to[0] = 0;
+        with_mode64 = false;
+        snprintf(vs, sizeof(vs), "%s/128-gpu0r/dev.sock", dir);
+        bool up128 = wait_answer("128", "gpu0r") && wait_path(vs, 3000);
+        for (double tw = now_ms(); M->holder != p128 && now_ms() - tw < 3000;) usleep(20000);
+        bool held128 = M->holder == p128;
+        latch_arm(p128, KP_LATCH_SETCRTC);
+        snprintf(wlog128, sizeof(wlog128), "%s/ph50n-scanout.log", dir);
+        int wrc128 = guest_scanout("128", 64, 64, wlog128);
+        bool ent128 = latch_wait_entered(3000);
+        char sock128[400];
+        snprintf(sock128, sizeof(sock128), "%s/128-gpu0r/control.sock", dir);
+        int pn[2][2];
+        pid_t nc[2];
+        const int accept_ms[2] = { 500, 20000 };
+        for (int i = 0; i < 2; i++) {               /* 0: a short first-line bound; 1: one that waits */
+            if (pipe(pn[i]) < 0) { perror("pipe"); exit(2); }
+            fflush(NULL);
+            nc[i] = fork();
+            if (nc[i] == 0) {
+                close(pn[i][0]);
+                char r[PANEL_REPLY_MAX] = "";
+                bool acc = false;
+                double t0 = now_ms();
+                int rc = panel_take_notify(sock128, accept_ms[i], 20000, r, sizeof(r), &acc);
+                dprintf(pn[i][1], "%d %d %.0f %s", rc, acc, now_ms() - t0, r);
+                _exit(0);
+            }
+            close(pn[i][1]);
+        }
+        usleep(1500 * 1000);                        /* the short bound has ended; the latch still holds */
+        int st_n = 0;
+        bool waiting = waitpid(nc[1], &st_n, WNOHANG) == 0;
+        latch_open();
+        int rc_n[2] = { -99, -99 }, acc_n[2] = { 0, 0 };
+        double ms_n[2] = { -1, -1 };
+        char rep_n[2][PANEL_REPLY_MAX];
+        for (int i = 0; i < 2; i++) {
+            char buf[PANEL_REPLY_MAX + 64] = "";
+            size_t got = 0;
+            for (ssize_t r; got + 1 < sizeof(buf) && (r = read(pn[i][0], buf + got, sizeof(buf) - 1 - got)) > 0;)
+                got += (size_t)r;
+            close(pn[i][0]);
+            waitpid(nc[i], NULL, 0);
+            int off = 0;
+            rep_n[i][0] = 0;
+            if (sscanf(buf, "%d %d %lf %n", &rc_n[i], &acc_n[i], &ms_n[i], &off) >= 3)
+                snprintf(rep_n[i], sizeof(rep_n[i]), "%s", buf + off);
+        }
+        check(up128 && held128 && wrc128 == 0 && ent128 && rc_n[0] == PANEL_TAKE_PENDING && !acc_n[0] && waiting,
+              "PH-50n \"panel take notify\" while the guest's mode set is latched (owner %d, entered %d): the 500 ms "
+              "caller got PENDING (%d, accepted %d, '%s' after %.0f ms), not a refusal; the waiting caller had no "
+              "line after 1.5 s (%d)", held128, ent128, rc_n[0], acc_n[0], rep_n[0], ms_n[0], waiting);
+        check(rc_n[1] == PANEL_TAKE_TAKEN && acc_n[1] && !strcmp(rep_n[1], "ok taken 64x64@60") && M->holder == p128,
+              "PH-50n then, the latch opened: the waiting caller got \"accepted\" and '%s' (%d, accepted %d, after %.0f "
+              "ms); master %d (128 is %d)", rep_n[1], rc_n[1], acc_n[1], ms_n[1], M->holder, p128);
+        kill(p128, SIGTERM); reap(p128, false);
 
         /* PH-51: the same guest-driven mode set with the first KX_SCANOUT pthread_create refused.  The modeled
          * SETCRTC remains latched while the guest and control client run.  On RED the latch is also opened and the
