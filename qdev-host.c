@@ -3053,6 +3053,45 @@ static void ensure_reload_safe_allocator_env(char **argv)
             KEY, strerror(errno));
 }
 
+/* the start, after the options: the sinks, the --kms panel, the plugin, the guest's device (vfio-user socket), the
+ * display services and the control socket; then main runs the loop.  (L124 D-KMS-OPEN-BEFORE-VFU: one function, so
+ * tools/panel-handover-test.c starts an instance in this very order.) */
+static void host_start(void)
+{
+    listeners = g_ptr_array_new();
+    exports = g_ptr_array_new();
+    disp.sinks = g_ptr_array_new();
+    static sink_t display1_sink = { "display1", display1_sink_scanout, display1_sink_update, NULL, display1_sink_flip };
+    static sink_t console_props_sink = { "console-props", exports_sink_scanout, NULL };
+    g_ptr_array_add(disp.sinks, &console_props_sink);
+    g_ptr_array_add(disp.sinks, &display1_sink);
+
+    if (opt.kms) {
+        kms = kms_open_standby(opt.kms, opt.verbose);
+        if (!kms) host_log_exit(1);
+        kms_attach();                          /* PANEL-HANDOVER-01: takes the panel unless --kms-standby */
+    }
+    dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); host_log_exit(1); }
+    g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
+    load_plugin();
+    kms_negotiate_zero_copy();
+    setup_vfu();
+    disp_initial();
+    setup_input_forwarding();
+    setup_qmp();
+    setup_display1();
+    setup_control();
+    if (!PLUGIN_DAMAGE) g_timeout_add(1000 / opt.fps, disp_tick, NULL);   /* else frame_ready() drives the sinks */
+    if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
+    g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);
+    g_unix_signal_add(SIGUSR2, on_sigusr2, NULL);
+    g_unix_signal_add(SIGTERM, on_term, NULL);
+    g_unix_signal_add(SIGINT, on_term, NULL);
+    if (opt.stats_interval > 0) g_timeout_add_seconds(opt.stats_interval, on_stats_timer, NULL);
+}
+
 int main(int argc, char **argv)
 {
     ensure_reload_safe_allocator_env(argv);
@@ -3093,40 +3132,7 @@ int main(int argc, char **argv)
         }
     }
     if (!opt.plugin || !opt.socket || opt.fps < 1 || opt.fps > 240) usage();
-
-    listeners = g_ptr_array_new();
-    exports = g_ptr_array_new();
-    disp.sinks = g_ptr_array_new();
-    static sink_t display1_sink = { "display1", display1_sink_scanout, display1_sink_update, NULL, display1_sink_flip };
-    static sink_t console_props_sink = { "console-props", exports_sink_scanout, NULL };
-    g_ptr_array_add(disp.sinks, &console_props_sink);
-    g_ptr_array_add(disp.sinks, &display1_sink);
-
-    if (opt.kms) {
-        kms = kms_open_standby(opt.kms, opt.verbose);
-        if (!kms) host_log_exit(1);
-        kms_attach();                          /* PANEL-HANDOVER-01: takes the panel unless --kms-standby */
-    }
-    dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
-    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake_fd < 0) { LOG("eventfd: %s", strerror(errno)); host_log_exit(1); }
-    g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
-    load_plugin();
-    kms_negotiate_zero_copy();
-    setup_vfu();
-    disp_initial();
-    setup_input_forwarding();
-    setup_qmp();
-    setup_display1();
-    setup_control();
-    if (!PLUGIN_DAMAGE) g_timeout_add(1000 / opt.fps, disp_tick, NULL);   /* else frame_ready() drives the sinks */
-    if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
-    g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);
-    g_unix_signal_add(SIGUSR2, on_sigusr2, NULL);
-    g_unix_signal_add(SIGTERM, on_term, NULL);
-    g_unix_signal_add(SIGINT, on_term, NULL);
-    if (opt.stats_interval > 0) g_timeout_add_seconds(opt.stats_interval, on_stats_timer, NULL);
-
+    host_start();
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(loop);
     host_log_finish();
