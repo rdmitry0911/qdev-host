@@ -40,6 +40,27 @@
  *   DR-07 an unsupported format, a slot beyond its memfd: org.qemu.Display1.Error.Invalid, the output off
  *   DR-08 the listener connection closed by the server, then the server gone and back: registered again, paced
  *   DR-09 dframes_free: the listener connection closed; free during a pending attempt is safe; no master calls
+ *
+ * L118 U6b-2 R4 (the U6b-2 R3 HOLD ruling, finding 2; design analysis/20261208-L118-U6B-R4-NONBLOCKING-CUSTODY-DESIGN.md,
+ * GO by the coordinator; the custody rule agreed with L124's panel R2/R3): the receiver's half of the slot custody.  The
+ * producer (U6b-1 R4, qdev-host.c slot_custody_fetch_ready / listener_closed) keeps every scanout it sent to a listener
+ * that names org.uniqvgpu.SlotCustody1 until FetchReady(generation) - generation = the ScanoutMap and Disable calls sent
+ * on that listener connection - or until the listener closes the connection itself.  Oracle (not derived from
+ * disp-frames.c): the release is the sink's acknowledged terminal only (kms-sink.c zc_ready -> fetch_ready: a later
+ * flip completed, a CRTC off acknowledged, a display exit acknowledged, nothing in flight), never the ScanoutMap reply,
+ * an error or a refused off; a connection closed by the receiver releases, so the receiver closes it only once its sink
+ * scans nothing of the producer's.
+ *   DC-01 the Listener's Interfaces name org.uniqvgpu.SlotCustody1 (with Unix.Map)
+ *   DC-02 the ruling's counterexample: A scanned, B's flip pending, C sent while B is pending: no FetchReady for B or C
+ *         while either flip is in flight; once C is on screen, FetchReady(C's generation), and only that one
+ *   DC-03 the copy path: FetchReady(generation) for a ScanoutMap without a flip to wait for
+ *   DC-04 Disable with the zero-copy CRTC off refused: no FetchReady; the off retried (DFRAMES_RETRY_SLOW_MS); once it is
+ *         acknowledged, FetchReady(Disable's generation)
+ *   DC-05 the console connection lost while a slot of that registration is scanned: the listener connection stays open
+ *         (no release) until the next registration's frame is on screen, then it is closed by the receiver
+ *   DC-06 dframes_free with the off acknowledged: FetchReady(the last generation) reaches the producer before the close
+ *   DC-07 dframes_free with the off refused: no FetchReady and the listener connection is not closed before the caller's
+ *         kms_close (the sink's imports and frame buffers removed); closed after it
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -65,10 +86,16 @@ static struct {
     QemuDBusDisplay1Listener *proxy;
     QemuDBusDisplay1ListenerUnixMap *map;
     gint registered, can_map, closed;     /* atomics read by the main thread */
+    /* U6b-2 R4: the custody side as the producer sees it (atomics read by the main thread) */
+    GPtrArray *old;                       /* earlier listener connections, kept open on this side */
+    gint custody;                         /* the last registration's Interfaces name SlotCustody1 */
+    gint sent_gen;                        /* ScanoutMap + Disable calls sent on the current listener connection */
+    gint fr_count, fr_last;               /* FetchReady signals received (any connection), the last generation */
+    gint closed_remote;                   /* listener connections closed by the receiver */
 } S;
 /* one action at a time, run on the server thread; the main thread iterates its own context until done */
 typedef enum { A_START, A_STOP, A_SCANOUT_MAP, A_UPDATE_MAP, A_SCANOUT, A_UPDATE, A_DISABLE, A_CURSOR, A_MOUSE,
-               A_CLOSE_LISTENER } act_kind_t;
+               A_CLOSE_LISTENER, A_CLOSE_CONSOLE } act_kind_t;
 static struct {
     act_kind_t kind;
     int fd; uint32_t off, w, h, stride, fmt; int x, y, on;
@@ -80,7 +107,18 @@ static struct {
 
 static void s_listener_closed(GDBusConnection *c, gboolean remote, GError *err, gpointer data)
 {
+    if (remote) g_atomic_int_inc(&S.closed_remote);
     g_atomic_int_inc(&S.closed);
+}
+/* U6b-2 R4: org.uniqvgpu.SlotCustody1.FetchReady(u) from the receiver, as U6b-1 R4's producer subscribes to it */
+static void s_fetch_ready(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
+                          const gchar *sig, GVariant *p, gpointer data)
+{
+    if (!g_variant_is_of_type(p, G_VARIANT_TYPE("(u)"))) return;
+    guint32 g;
+    g_variant_get(p, "(u)", &g);
+    g_atomic_int_set(&S.fr_last, (gint)g);
+    g_atomic_int_inc(&S.fr_count);
 }
 static gboolean s_register(QemuDBusDisplay1Console *o, GDBusMethodInvocation *inv, GUnixFDList *fdl, GVariant *h,
                            gpointer data)
@@ -109,8 +147,13 @@ static gboolean s_register(QemuDBusDisplay1Console *o, GDBusMethodInvocation *in
                                                                    LISTENER_PATH, NULL, &err);
     if (err) { g_error_free(err); err = NULL; }
     g_signal_connect(conn, "closed", G_CALLBACK(s_listener_closed), NULL);
-    g_clear_object(&S.map); g_clear_object(&S.proxy); g_clear_object(&S.lconn);
+    g_dbus_connection_signal_subscribe(conn, NULL, "org.uniqvgpu.SlotCustody1", "FetchReady", LISTENER_PATH, NULL,
+                                       G_DBUS_SIGNAL_FLAGS_NONE, s_fetch_ready, NULL, NULL);
+    g_clear_object(&S.map); g_clear_object(&S.proxy);
+    if (S.lconn) g_ptr_array_add(S.old, S.lconn);   /* not closed from this side: only the receiver closes it */
     S.lconn = conn; S.proxy = proxy; S.map = map;
+    g_atomic_int_set(&S.custody, ifaces && g_strv_contains(ifaces, "org.uniqvgpu.SlotCustody1"));
+    g_atomic_int_set(&S.sent_gen, 0);
     g_atomic_int_set(&S.can_map, map != NULL);
     g_atomic_int_inc(&S.registered);
     return TRUE;
@@ -149,13 +192,20 @@ static gboolean s_act(gpointer data)
         g_ptr_array_set_size(S.conns, 0);
         if (S.lconn) g_dbus_connection_close_sync(S.lconn, NULL, NULL);
         g_clear_object(&S.map); g_clear_object(&S.proxy); g_clear_object(&S.lconn);
+        for (guint i = 0; i < S.old->len; i++) g_dbus_connection_close_sync(g_ptr_array_index(S.old, i), NULL, NULL);
+        g_ptr_array_set_size(S.old, 0);
         unlink(S.path);
+        break;
+    case A_CLOSE_CONSOLE:                 /* U6b-2 R4 DC-05: the console connections only; the listener's stays */
+        for (guint i = 0; i < S.conns->len; i += 2) g_dbus_connection_close_sync(g_ptr_array_index(S.conns, i), NULL, NULL);
+        g_ptr_array_set_size(S.conns, 0);
         break;
     case A_CLOSE_LISTENER:
         if (S.lconn) g_dbus_connection_close_sync(S.lconn, NULL, NULL);
         g_clear_object(&S.map); g_clear_object(&S.proxy); g_clear_object(&S.lconn);
         break;
     case A_SCANOUT_MAP: {
+        if (S.map) g_atomic_int_inc(&S.sent_gen);      /* the producer's count: every call sent */
         GUnixFDList *fds = g_unix_fd_list_new();
         g_unix_fd_list_append(fds, ACT.fd, NULL);
         if (!S.map || !qemu_dbus_display1_listener_unix_map_call_scanout_map_sync(S.map, g_variant_new_handle(0), ACT.off,
@@ -181,6 +231,7 @@ static gboolean s_act(gpointer data)
             s_fail(err);
         break;
     case A_DISABLE:
+        if (S.proxy) g_atomic_int_inc(&S.sent_gen);
         if (!S.proxy || !qemu_dbus_display1_listener_call_disable_sync(S.proxy, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err))
             s_fail(err);
         break;
@@ -253,6 +304,14 @@ static bool reg_reached(void) { return i_registered() >= reg_target; }
 static bool wait_registered(int n, double ms) { reg_target = n; return run_until(reg_reached, ms); }
 static int closed_target;
 static bool closed_reached(void) { return g_atomic_int_get(&S.closed) >= closed_target; }
+/* U6b-2 R4: the FetchReady signals the fake producer received */
+static int fr_count(void) { return g_atomic_int_get(&S.fr_count); }
+static int fr_last(void) { return g_atomic_int_get(&S.fr_last); }
+static int sent_gen(void) { return g_atomic_int_get(&S.sent_gen); }
+static int fr_want, fr_after;
+static bool fr_reached(void) { return fr_count() > fr_after && fr_last() == fr_want; }
+/* FetchReady(want) received after the count was `after` */
+static bool wait_fr(int want, int after, double ms) { fr_want = want; fr_after = after; return run_until(fr_reached, ms); }
 
 /* the guest frames: a memfd the producer writes through its own mapping (sealable, as the plugin's) */
 static int fmem = -1;
@@ -278,6 +337,7 @@ int main(void)
     S.ctx = g_main_context_new();
     S.loop = g_main_loop_new(S.ctx, FALSE);
     S.conns = g_ptr_array_new_with_free_func(g_object_unref);
+    S.old = g_ptr_array_new_with_free_func(g_object_unref);
     S.th = g_thread_new("fake-gpu0r", s_thread, NULL);
     fmem = memfd_create("disp-frames-test-guest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fmem < 0 || ftruncate(fmem, 1 << 20) < 0) { perror("frames memfd"); return 2; }
@@ -385,6 +445,82 @@ int main(void)
           strstr(ACT.err, "org.qemu.Display1.Error.Invalid") && T.scan_fb == 0, "DR-07 an unsupported format (%s) and a "
           "slot beyond its memfd (%s): Invalid, the output off (%d, %d)", err1, ACT.err, off7, T.scan_fb == 0);
 
+    /* ---- U6b-2 R4: the receiver's half of the slot custody (DC-01 .. DC-05; DC-06/07 at the teardown) */
+    CHECK(g_atomic_int_get(&S.custody), "DC-01 the Listener's Interfaces name org.uniqvgpu.SlotCustody1 (%d)",
+          g_atomic_int_get(&S.custody));
+
+    /* DC-02: A scanned; B sent, its flip pending; C sent while B is pending */
+    bool a2 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
+    settle(k);
+    const int gA = sent_gen();
+    bool frA = wait_fr(gA, 0, 1000);
+    const int c2 = fr_count();
+    bool b2 = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
+    run_for(100);
+    bool noB = fr_count() == c2 && T.nq > 0 && scanned_offset() == 0;
+    bool cc2 = scanout_map(fmem, 196608, 48, 32, 48 * 4, X8R8G8B8);
+    const int gC = sent_gen();
+    run_for(100);
+    bool noC = fr_count() == c2;
+    deliver_one(k);                       /* B on screen; C's flip is requested */
+    run_for(100);
+    bool noBC = fr_count() == c2 && scanned_offset() == 65536;
+    deliver_one(k);                       /* C on screen */
+    bool frC = wait_fr(gC, c2, 1000);
+    run_for(50);
+    CHECK(a2 && frA && b2 && noB && cc2 && noC && noBC && frC && fr_count() == c2 + 1 && scanned_offset() == 196608,
+          "DC-02 A on screen: FetchReady(%d) (%d); B pending: none (%d); C sent while B pending: none (%d); B on screen, "
+          "C pending: none (%d); C on screen: FetchReady(%d) (%d, last %d), %d signal(s) after A, offset %lld", gA, frA,
+          noB, noC, noBC, gC, frC, fr_last(), fr_count() - c2, (long long)scanned_offset());
+
+    /* DC-03: the copy path */
+    kms_set_allow_zero_copy(k, false);
+    const int c3 = fr_count();
+    bool m3c = scanout_map(fmem, 131072, 64, 48, 64 * 4, X8R8G8B8);
+    const int g3 = sent_gen();
+    bool fr3 = wait_fr(g3, c3, 1000);
+    CHECK(m3c && fr3 && !kms_zero_copy(k), "DC-03 copy path: FetchReady(%d) (%d, last %d)", g3, fr3, fr_last());
+    kms_set_allow_zero_copy(k, true);
+
+    /* DC-04: Disable with the zero-copy CRTC off refused, then acknowledged */
+    bool m4 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
+    settle(k);
+    bool zc4 = kms_zero_copy(k) && wait_fr(sent_gen(), 0, 1000);
+    const int c4 = fr_count();
+    T.crtc_off_errno = EACCES;
+    bool d4 = act(A_DISABLE);
+    const int g4 = sent_gen();
+    run_for(300);
+    bool held4 = fr_count() == c4 && kms_zero_copy(k) && T.scan_fb != 0;
+    T.crtc_off_errno = 0;
+    bool fr4 = wait_fr(g4, c4, DFRAMES_RETRY_SLOW_MS + 1000);
+    CHECK(m4 && zc4 && d4 && held4 && fr4 && T.scan_fb == 0 && !kms_zero_copy(k) && fr_count() == c4 + 1,
+          "DC-04 Disable, off refused: no FetchReady, the import scanned (%d); off acknowledged on a retry: "
+          "FetchReady(%d) (%d, last %d), CRTC fb %u", held4, g4, fr4, fr_last(), T.scan_fb);
+
+    /* DC-05: the console connection lost while a slot of that registration is scanned */
+    bool m5 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
+    settle(k);
+    bool fr5a = wait_fr(sent_gen(), 0, 1000);
+    const int reg5 = i_registered(), cl5 = g_atomic_int_get(&S.closed), rem5 = g_atomic_int_get(&S.closed_remote);
+    act(A_CLOSE_CONSOLE);
+    bool again5 = wait_registered(reg5 + 1, 2000);
+    run_for(100);
+    bool kept5 = g_atomic_int_get(&S.closed) == cl5 && scanned_offset() == 0;
+    const int fc5 = fr_count();
+    bool m5b = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
+    run_for(100);
+    bool kept5b = g_atomic_int_get(&S.closed) == cl5;
+    deliver_one(k);
+    closed_target = cl5 + 1;
+    bool closed5 = run_until(closed_reached, 1000);
+    bool fr5 = wait_fr(1, fc5, 1000);
+    CHECK(m5 && fr5a && again5 && kept5 && m5b && kept5b && closed5 &&
+          g_atomic_int_get(&S.closed_remote) == rem5 + 1 && fr5, "DC-05 console lost while slot 0 scanned: registered "
+          "again (%d); the old listener connection kept open (%d), also with the new slot's flip pending (%d); closed "
+          "by the receiver once it is on screen (%d, by the receiver %d); FetchReady(1) on the new one (%d)", again5,
+          kept5, kept5b, closed5, g_atomic_int_get(&S.closed_remote) - rem5, fr5);
+
     /* DR-08 */
     int before = i_registered();
     act(A_CLOSE_LISTENER);
@@ -401,11 +537,19 @@ int main(void)
           "registered again (%d); the server gone (%d) and back: registered again (%d), %u attempts", again, lost, back,
           tries8);
 
-    /* DR-09 */
+    /* DR-09, with DC-06: a slot on screen, the next one's flip pending, then dframes_free (the off acknowledged) */
+    bool m6c = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
+    settle(k);
+    bool fr6a = wait_fr(sent_gen(), 0, 1000);
+    bool m6d = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
+    const int g6 = sent_gen(), c6 = fr_count();
     int closed0 = g_atomic_int_get(&S.closed);
     dframes_free(f);
     closed_target = closed0 + 1;
     bool closed = run_until(closed_reached, 1000);
+    CHECK(m6c && fr6a && m6d && closed && fr_count() == c6 + 1 && fr_last() == g6 && T.scan_fb == 0 && T.zc_live == 0,
+          "DC-06 dframes_free, off acknowledged: FetchReady(%d) before the close (%d signal(s), last %d), CRTC fb %u, "
+          "%d imports live", g6, fr_count() - c6, fr_last(), T.scan_fb, T.zc_live);
     dframes_t *g = dframes_new(S.path, k, "test-free");
     dframes_free(g);                       /* an attempt in flight */
     act(A_STOP);
@@ -417,7 +561,28 @@ int main(void)
           "connection closed (%d); free during an attempt and with no server: no crash; no master calls (%d, %d), "
           "other files %d", closed, L.set_master, L.drop_master, L.foreign);
 
-    kl_done(k);
+    /* DC-07: dframes_free with the off refused; the caller's kms_close then removes the sink's imports */
+    act(A_START);
+    const int r7 = i_registered();
+    dframes_t *g7 = dframes_new(S.path, k, "test-held");
+    bool reg7 = wait_registered(r7 + 1, 2000);
+    bool m7 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
+    settle(k);
+    bool fr7a = wait_fr(sent_gen(), 0, 1000);
+    const int c7 = fr_count(), cl7 = g_atomic_int_get(&S.closed);
+    T.crtc_off_errno = EACCES;
+    dframes_free(g7);
+    g_usleep(300 * 1000);                 /* the producer's thread runs; the receiver's context is not iterated */
+    bool kept7 = g_atomic_int_get(&S.closed) == cl7 && fr_count() == c7 && T.zc_live > 0;
+    kl_done(k);                           /* the caller's kms_close: its off refused (logged), imports and fbs removed */
+    T.crtc_off_errno = 0;
+    closed_target = cl7 + 1;
+    bool closed7 = run_until(closed_reached, 1000);
+    CHECK(reg7 && m7 && fr7a && kept7 && closed7 && fr_count() == c7, "DC-07 dframes_free, off refused: no FetchReady "
+          "and the listener connection open until the caller's kms_close (%d); closed after it (%d); %d signal(s)",
+          kept7, closed7, fr_count() - c7);
+    act(A_STOP);
+
     g_main_loop_quit(S.loop);
     g_thread_join(S.th);
     unlink(S.path);
