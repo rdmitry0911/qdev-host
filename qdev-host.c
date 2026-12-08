@@ -105,9 +105,14 @@ static qdp_host_sink_status_v1 host_log_marker_status = {
 };
 static void *host_logger;
 static int host_log_worker, host_log_finished;
+/* D9 R3 (audit HOLD 20261208T115947Z finding 1): the main thread (the owner's main loop), marked by
+ * host_log_bootstrap.  Only its records may wait for the queue lock: host services (host_irq_trigger, wake_main) and
+ * libvfio-user's log callback run LOG synchronously on plugin (IRQ, RT) threads, where it stays a single try-lock. */
+static __thread bool host_log_owner_thread;
 
 static void host_log_bootstrap(void)
 {
+    host_log_owner_thread = true;
     (void)qdp_host_async_bootstrap_v1(&host_log_status, &host_logger);
 }
 
@@ -125,23 +130,18 @@ static void host_log_activate(void)
         host_log_worker = 1;
 }
 
-static void host_log_record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void host_log_record(const char *fmt, ...)
+static void host_log_vrecord(uint32_t flags, const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
+static void host_log_vrecord(uint32_t flags, const char *fmt, va_list ap)
 {
     static const char domain_marker[] = "qdev-host: [format outside bounded domain]";
     char body[QDP_FORMAT_INPUT_MAX + 1];
     qdp_format_result formatted;
     qdp_host_async_record_v2 record = {
-        /* qdev-host's own threads only (the plugin's log goes to stderr directly): a record that meets the consumer's
-         * pop waits for the queue lock (<= 2 ms) instead of being refused, e.g. print_stats' back-to-back lines (D9). */
         .base = { .size = sizeof(record), .version = QDP_HOST_ASYNC_RECORD_V2,
-                  .status = &host_log_status, .level = 2, .flags = QDP_HOST_LOG_ADMIT_WAIT },
+                  .status = &host_log_status, .level = 2, .flags = flags },
     };
     int saved_errno = errno;
-    va_list ap;
-    va_start(ap, fmt);
     qdp_format_v1(body, &formatted, fmt, ap);
-    va_end(ap);
     if (formatted.status == QDP_FORMAT_DOMAIN) {
         __atomic_fetch_add(&host_log_status.domain_dropped[2], 1, __ATOMIC_RELAXED);
         /* Marker delivery/accounting is independent of the dropped original. */
@@ -163,6 +163,29 @@ static void host_log_record(const char *fmt, ...)
     errno = saved_errno;
 }
 
+/* D9: a main-thread record that meets the consumer's pop waits for the queue lock (<= 2 ms) instead of being
+ * refused, e.g. print_stats' back-to-back lines at the exit; on any other thread it keeps the single try-lock. */
+static void host_log_record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void host_log_record(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    host_log_vrecord(host_log_owner_thread ? QDP_HOST_LOG_ADMIT_WAIT : 0, fmt, ap);
+    va_end(ap);
+}
+
+/* A record of a host service the plugin calls (wake_main via frame_ready / cursor_changed, libvfio-user's log
+ * callback via irq_trigger): never waits, on any thread - the plugin may call it from the main loop as well, holding
+ * its own (IRQ) lock. */
+static void host_log_service_record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void host_log_service_record(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    host_log_vrecord(0, fmt, ap);
+    va_end(ap);
+}
+
 /* Every qdev-owned ordinary exit calls this once. A failed worker activation
  * leaves the bootstrap ring available for the pre-worker exit policy. */
 static void host_log_finish(void)
@@ -180,6 +203,7 @@ static _Noreturn void host_log_exit(int status)
 }
 
 #define LOG(...) host_log_record("qdev-host: " __VA_ARGS__)
+#define LOG_SERVICE(...) host_log_service_record("qdev-host: " __VA_ARGS__)
 #define DBG(...) do { if (opt.verbose) LOG(__VA_ARGS__); } while (0)
 
 /* ------------------------------------------------------- plugin + vfio-user */
@@ -305,7 +329,7 @@ static struct {                     /* under hs_lock */
     uint32_t x0, y0, x1, y1;        /* union of the damage since the last batch */
 } hs;
 
-static void wake_main(void) { uint64_t one = 1; if (write(wake_fd, &one, sizeof(one)) < 0 && errno != EAGAIN) LOG("wake: %s", strerror(errno)); }
+static void wake_main(void) { uint64_t one = 1; if (write(wake_fd, &one, sizeof(one)) < 0 && errno != EAGAIN) LOG_SERVICE("wake: %s", strerror(errno)); }
 
 static int host_irq_trigger(void *h, uint32_t subindex)
 {
@@ -486,8 +510,8 @@ static void vfu_log_cb(vfu_ctx_t *c, int level, const char *msg)
         }
     }
     uint64_t sup = __atomic_exchange_n(&vfu_log_suppressed, 0, __ATOMIC_RELAXED);
-    if (sup) LOG("libvfio-user %s: %s (%" PRIu64 " earlier messages suppressed)", level <= LOG_ERR ? "error" : "warning", msg, sup);
-    else LOG("libvfio-user %s: %s", level <= LOG_ERR ? "error" : "warning", msg);
+    if (sup) LOG_SERVICE("libvfio-user %s: %s (%" PRIu64 " earlier messages suppressed)", level <= LOG_ERR ? "error" : "warning", msg, sup);
+    else LOG_SERVICE("libvfio-user %s: %s", level <= LOG_ERR ? "error" : "warning", msg);
 }
 
 static void setup_vfu(void)

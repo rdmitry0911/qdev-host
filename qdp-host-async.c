@@ -113,13 +113,9 @@ static void arena_copy_in(HostLogger *logger, const void *input, size_t length)
 
 /* A NULL body removes only bounded metadata, used after the exit deadline.  The consumer pops with consumer set: it
  * then takes nothing after an exit handover, and is marked in_emit until consumer_done. */
-static bool queue_pop_as(HostLogger *logger, HostRecord *record, unsigned char *body, bool consumer)
+static void queue_take_locked(HostLogger *logger, HostRecord *record, unsigned char *body)
 {
     size_t first;
-    pthread_mutex_lock(&logger->lock);
-    if (!logger->count || (consumer && logger->handover)) { pthread_mutex_unlock(&logger->lock); return false; }
-    if (consumer) QDP_HOST_ASYNC_TEST_POP_LOCKED();
-    if (consumer) __atomic_store_n(&logger->in_emit, true, __ATOMIC_SEQ_CST);
     *record = logger->records[logger->head];
     first = logger->max_bytes - record->offset;
     if (first > record->length) first = record->length;
@@ -129,8 +125,33 @@ static bool queue_pop_as(HostLogger *logger, HostRecord *record, unsigned char *
     logger->count--;
     logger->bytes -= record->length;
     logger->byte_head = (logger->byte_head + record->length) % logger->max_bytes;
+}
+
+static bool queue_pop_as(HostLogger *logger, HostRecord *record, unsigned char *body, bool consumer)
+{
+    pthread_mutex_lock(&logger->lock);
+    if (!logger->count || (consumer && logger->handover)) { pthread_mutex_unlock(&logger->lock); return false; }
+    if (consumer) QDP_HOST_ASYNC_TEST_POP_LOCKED();
+    if (consumer) __atomic_store_n(&logger->in_emit, true, __ATOMIC_SEQ_CST);
+    queue_take_locked(logger, record, body);
     pthread_mutex_unlock(&logger->lock);
     return true;
+}
+
+/* The queue lock by a monotonic deadline, or not at all (a deadline already past: only a free lock is taken). */
+static bool lock_by(HostLogger *logger, const struct timespec *deadline)
+{
+    return pthread_mutex_clocklock(&logger->lock, CLOCK_MONOTONIC, deadline) == 0;
+}
+
+/* The exit handover's pop: 1 popped, 0 the queue is empty, -1 the lock was not had by the deadline. */
+static int queue_pop_by(HostLogger *logger, HostRecord *record, unsigned char *body, const struct timespec *deadline)
+{
+    if (!lock_by(logger, deadline)) return -1;
+    if (!logger->count) { pthread_mutex_unlock(&logger->lock); return 0; }
+    queue_take_locked(logger, record, body);
+    pthread_mutex_unlock(&logger->lock);
+    return 1;
 }
 
 static bool queue_pop(HostLogger *logger, HostRecord *record, unsigned char *body)
@@ -396,11 +417,25 @@ int qdp_host_async_preworker_flush_v1(void *opaque, int sink_fd)
     return 0;
 }
 
-/* The exit handover's deadline, checked before every frame chunk the exit thread writes. */
+/* The exit handover (D9; R3: audit HOLD 20261208T115947Z findings 2 and 3).  Its writer thread does the handover;
+ * the exit thread only waits, at most to the deadline, for that thread's result.  Every wait of the writer is bounded
+ * by the same deadline (the queue lock, the consumer's in-flight record, each write attempt) except a sink call that
+ * blocks after it has begun (a regular file's write(2)): that one holds only the writer, never the exit thread.  The
+ * job is owned by both threads and freed by the last; its body buffer is the writer's alone. */
 typedef struct ExitHandover {
     HostLogger *logger;
     struct timespec deadline;
+    int done_fd;                       /* eventfd: the writer's result is published */
+    int result, refs;                  /* atomics */
+    unsigned char body[QDP_LOG_RECORD_MAX];
 } ExitHandover;
+
+static void handover_unref(ExitHandover *h)
+{
+    if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
+    close(h->done_fd);
+    free(h);
+}
 
 static long ms_until(const struct timespec *deadline)
 {
@@ -418,33 +453,33 @@ static bool handover_can_start(void *opaque)
     return false;
 }
 
+/* every attempt, so also each EINTR retry of a chunk (qdp_log_frame_emit_controlled), starts only before the deadline */
 static ssize_t handover_write(void *opaque, const void *bytes, size_t len)
 {
     ExitHandover *h = opaque;
+    if (!handover_can_start(h)) return -1;
     return write_frame(h->logger, bytes, len);
 }
 
-int qdp_host_async_handover_v1(void *opaque)
+/* The writer thread's handover: 0 every remaining record delivered; -ETIMEDOUT incomplete at the deadline (the queue
+ * not taken over, the consumer's record still in flight, or records dropped and counted sink_dropped).  A record
+ * left queued stays accepted and undelivered; none is counted delivered unless its every chunk was written. */
+static int handover_run(ExitHandover *h)
 {
-    HostLogger *logger = opaque;
-    ExitHandover h = { .logger = logger };
+    HostLogger *logger = h->logger;
     HostRecord record;
-    unsigned char body[QDP_LOG_RECORD_MAX];
     bool busy, lost = false;
-    if (!logger || logger->drain_fd < 0) return -EINVAL;
-    /* The consumer is late or stuck.  Take the queue over from it: it pops nothing more; the exit thread writes only
-     * once no record of the consumer's is in flight, so every record is written once, in sequence order. */
-    if (clock_gettime(CLOCK_MONOTONIC, &h.deadline) != 0) return -errno;
-    h.deadline.tv_nsec += 200000000L;
-    if (h.deadline.tv_nsec >= 1000000000L) { h.deadline.tv_sec++; h.deadline.tv_nsec -= 1000000000L; }
-    pthread_mutex_lock(&logger->lock);            /* after this the consumer's pop sees handover */
-    __atomic_store_n(&logger->handover, true, __ATOMIC_SEQ_CST);
+    /* The consumer is late or stuck.  Take the queue over from it: it pops nothing more; the writer writes only once
+     * no record of the consumer's is in flight, so every record is written once, in sequence order.  A consumer that
+     * holds the queue lock past the deadline keeps the queue: nothing is taken over. */
+    if (!lock_by(logger, &h->deadline)) return -ETIMEDOUT;
+    __atomic_store_n(&logger->handover, true, __ATOMIC_SEQ_CST);   /* after this the consumer's pop sees handover */
     pthread_mutex_unlock(&logger->lock);
     busy = __atomic_load_n(&logger->in_emit, __ATOMIC_SEQ_CST);
     while (busy) {
         struct pollfd done = { .fd = logger->drain_fd, .events = POLLIN };
-        long left = ms_until(&h.deadline);
-        if (!left) return -ETIMEDOUT; /* a stuck sink: the exit never writes beside it */
+        long left = ms_until(&h->deadline);
+        if (!left) return -ETIMEDOUT; /* a stuck sink: the handover never writes beside it */
         if (poll(&done, 1, (int)left) > 0) {
             uint64_t ignored;
             (void)read(logger->drain_fd, &ignored, sizeof(ignored));
@@ -452,8 +487,10 @@ int qdp_host_async_handover_v1(void *opaque)
         busy = __atomic_load_n(&logger->in_emit, __ATOMIC_SEQ_CST);
     }
     for (;;) {
-        bool open = handover_can_start(&h);
-        if (!queue_pop(logger, &record, open ? body : NULL)) break;
+        bool open = handover_can_start(h);
+        int got = queue_pop_by(logger, &record, open ? h->body : NULL, &h->deadline);
+        if (got < 0) return -ETIMEDOUT;   /* the lock not had by the deadline: the rest stays accepted, undelivered */
+        if (!got) break;
         if (!open) {
             count_inc(&record.status->sink_dropped[record.level]);
             lost = true;
@@ -464,9 +501,9 @@ int qdp_host_async_handover_v1(void *opaque)
             snprintf(identity, sizeof(identity), "core #%llu level=%d",
                      (unsigned long long)record.status->owner_id, record.level);
         else snprintf(identity, sizeof(identity), "host level=%d", record.level);
-        qdp_log_frame_result result = qdp_log_frame_emit_controlled(handover_write, &h, handover_can_start,
+        qdp_log_frame_result result = qdp_log_frame_emit_controlled(handover_write, h, handover_can_start,
                                                                      logger->frame_bound, identity,
-                                                                     record.sequence, body, record.length);
+                                                                     record.sequence, h->body, record.length);
         if (result.dropped) {
             __atomic_fetch_add(&record.status->sink_fragments_dropped[record.level],
                                result.positive_short, __ATOMIC_RELAXED);
@@ -476,6 +513,48 @@ int qdp_host_async_handover_v1(void *opaque)
         __atomic_store_n(&logger->completed_sequence, record.sequence, __ATOMIC_RELEASE);
     }
     return lost ? -ETIMEDOUT : 0;
+}
+
+static void *handover_main(void *opaque)
+{
+    ExitHandover *h = opaque;
+    uint64_t one = 1;
+    __atomic_store_n(&h->result, handover_run(h), __ATOMIC_RELEASE);
+    (void)write(h->done_fd, &one, sizeof(one));
+    handover_unref(h);
+    return NULL;
+}
+
+int qdp_host_async_handover_v1(void *opaque)
+{
+    HostLogger *logger = opaque;
+    ExitHandover *h;
+    pthread_t thread;
+    int error, result = -ETIMEDOUT;
+    if (!logger || logger->drain_fd < 0) return -EINVAL;
+    h = calloc(1, sizeof(*h));
+    if (!h) return -ENOMEM;
+    h->logger = logger;
+    h->refs = 2;
+    if (clock_gettime(CLOCK_MONOTONIC, &h->deadline) != 0) { error = errno; free(h); return -error; }
+    h->deadline.tv_nsec += 200000000L;
+    if (h->deadline.tv_nsec >= 1000000000L) { h->deadline.tv_sec++; h->deadline.tv_nsec -= 1000000000L; }
+    h->done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (h->done_fd < 0) { error = errno; free(h); return -error; }
+    /* no writer: nothing is attempted, the queued records stay accepted and undelivered */
+    error = pthread_create(&thread, NULL, handover_main, h);
+    if (error) { close(h->done_fd); free(h); return -error; }
+    pthread_detach(thread);
+    for (;;) {                                     /* the exit thread's only wait: to the deadline */
+        struct pollfd done = { .fd = h->done_fd, .events = POLLIN };
+        if (poll(&done, 1, (int)ms_until(&h->deadline)) > 0) {
+            result = __atomic_load_n(&h->result, __ATOMIC_ACQUIRE);
+            break;
+        }
+        if (!ms_until(&h->deadline)) break;        /* not done by the deadline: incomplete (EINTR: wait the rest) */
+    }
+    handover_unref(h);
+    return result;
 }
 
 int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
