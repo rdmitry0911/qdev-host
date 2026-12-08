@@ -33,7 +33,8 @@
  *   PO-17 the immediately previous owner has priority only while it is in the ring and answers; otherwise the next
  *         ring guest wins, even when an older previous owner is in the ring and answers.
  *   PO-18 (R2, audit HOLD 20261208T062222Z finding 3) "panel take notify": taken / not sent (no listener, a full
- *         backlog) / refused (a first "err") / failed clean ("accepted", "err clean:") / pending (sent and unanswered,
+ *         backlog) / refused (a first "err" without a possible active take) / failed clean ("accepted", "err clean:") /
+ *         pending (an active take, sent and unanswered,
  *         "accepted" without a terminal in time or closed, an unproven "err", an unknown line), each within its bound;
  *         the failover asks the ring's next only after unsent, refused or failed clean; pending ends it, nobody else asked
  *   PO-19 (R2, mixed versions) an instance without the verb ("err usage") is asked once more with the legacy "panel
@@ -527,6 +528,7 @@ int main(void)
             { "m", "err busy: a panel take is under way", 0, PANEL_TAKE_PENDING, false },
             { "n", "err busy: a panel take at start is under way", 0, PANEL_TAKE_PENDING, false },
             { "o", "err busy: a panel hand-back is under way", 0, PANEL_TAKE_PENDING, false },
+            { "p", "err busy: a panel lease is under way", 0, PANEL_TAKE_REFUSED, false },
         };
         int takes18[sizeof(cases) / sizeof(cases[0])] = { 0 };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -615,8 +617,8 @@ int main(void)
     /* PO-19 (coordinator 2026-12-08, mixed versions: the owner's VM moves to a new package only when the owner allows):
      * an instance without "panel take notify" answers it "err usage"; the same instance is then asked once with the
      * legacy "panel take" within the budget.  Legacy outcomes: "ok taken" taken; an "err" that shows no take began
-     * (busy with another transition, no --kms, no thread, usage) refused - the next candidate; any other "err" (the take
-     * began: it may hold the panel) or no answer in time: pending - nobody else asked */
+     * (busy with a release or lease, no --kms, no thread, usage) refused - the next candidate; a busy take/hand-back,
+     * any other "err" (the take began: it may hold the panel), or no answer in time: pending - nobody else asked */
     {
         static const char *usage = "err usage: panel take | panel release | panel status | panel lease CONNECTOR";
         static const struct { const char *a, *b, *legacy; int total, want; const char *msg; int btakes; } lg[] = {
