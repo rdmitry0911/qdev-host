@@ -238,16 +238,21 @@ int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_m
 int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                    int total_ms, char *msg, size_t n);
 /* D-PANEL-REOFFER R2 (audit HOLD 20261208T165520Z finding 1): a failover whose caller outlives its bound (qdev-host's
- * re-offer) and owns the continuation.  In: skip - the candidates already proven free in this continuation (not asked
- * again).  Out: when the result is PANEL_FAILOVER_PENDING because target accepted "panel take notify" and its terminal
- * line did not come within the bound, fd is that request's socket (non-blocking, not closed: the caller reads the
- * terminal from it and closes it) and part the bytes of that line already read; else fd is -1.  The caller goes on only
- * after a terminal that proves the target free (panel_take_terminal: PANEL_TAKE_FAILED), with the target in skip. */
-#define PANEL_FAILOVER_SKIP_MAX 16
+ * re-offer) and owns the continuation.  In/out: skip - the candidates this continuation has passed (R3, audit HOLD
+ * 20261208T174321Z finding 1: every candidate a call passed - gone, silent, unprobeable, all standby, or its take proven
+ * free - is added, so a resumed call goes on after them in the same order instead of asking them again).  Out: when the
+ * result is PANEL_FAILOVER_PENDING because the whole "panel take notify" went to target and its first answer (R3
+ * finding 2: stage 0) or, after "accepted", its terminal (stage 1) did not come within the bound, fd is that request's
+ * socket (non-blocking, not closed: the caller reads on from it and closes it) and part the bytes of the line already
+ * read; else fd is -1.  The caller goes on only after an answer that proves the target free (a first answer
+ * panel_take_first PANEL_TAKE_REFUSED, or after "accepted" a terminal panel_take_terminal PANEL_TAKE_FAILED), with the
+ * target in skip.  A call that cannot record a candidate it passed (skip full) ends NONE without asking further. */
+#define PANEL_FAILOVER_SKIP_MAX (PANEL_HISTORY_MAX * 5)   /* panel_failover_ex's candidate list */
 typedef struct {
     char skip[PANEL_FAILOVER_SKIP_MAX][PANEL_ID_MAX];
     int nskip;
     int fd;
+    int stage;                                     /* fd's request: 0 its first answer awaited, 1 accepted: its terminal */
     char target[PANEL_ID_MAX];
     char part[PANEL_REPLY_MAX];
 } panel_failover_cont_t;
@@ -256,4 +261,8 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
 /* the terminal line of an accepted "panel take notify" (the line after "accepted", without its newline), classified as
  * panel_take_notify does: PANEL_TAKE_TAKEN "ok taken ...", PANEL_TAKE_FAILED "err clean: ...", else PANEL_TAKE_PENDING */
 int panel_take_terminal(const char *line);
+/* R3: the first answer to "panel take notify" other than "accepted" (without its newline), classified as
+ * panel_take_notify does: PANEL_TAKE_TAKEN "ok taken ...", PANEL_TAKE_REFUSED an "err ..." that shows this request did
+ * not begin and names no take that may go on, else PANEL_TAKE_PENDING (a busy transition that may take, unknown) */
+int panel_take_first(const char *line);
 #endif
