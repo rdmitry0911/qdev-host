@@ -166,6 +166,12 @@ void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx);
  * other release step held and immediately before drmDropMaster (whatever it then returns); NULL: none.  Set and cleared
  * by the sink's user while no kms_release runs (qdev-host: around a KX_RELEASE's thread) */
 void kms_set_before_drop(kms_t *k, void (*hook)(void *), void *ctx);
+/* L124 D-KMS-OPEN-BEFORE-VFU R8 (OBV audit HOLD 20261208T172240Z finding 2): the first open of a primary node while no
+ * file holds DRM master makes the opener master (Linux drm_auth.c drm_master_open) until kms_probe's drmDropMaster.
+ * hook(ctx) runs in kms_probe, on the probing thread, once this file holds no master the open may have given: right
+ * after the drop's outcome (dropped, or EINVAL: the open gave none), or after the failed probe closed the card, or
+ * when the open itself failed; NULL: none.  Set by the sink's user before kms_probe runs */
+void kms_set_probe_settled(kms_t *k, void (*hook)(void *), void *ctx);
 void kms_set_allow_zero_copy(kms_t *k, bool allow);
 /* damage in scanout coordinates; pix is the current scanout base pointer */
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h);

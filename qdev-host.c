@@ -162,6 +162,15 @@ static struct {
      * (never from inside the sink's call); esc_owed: asked while another transition ran: begun by kx_done */
     bool escalate, esc_owed;
     guint esc_src;
+    /* L124 D-KMS-OPEN-BEFORE-VFU R8 (OBV audit HOLD 20261208T172240Z finding 2): a KX_PROBE's worker exists and its
+     * open may hold the master the first open of an unowned primary node gets (Linux drm_master_open) - from its
+     * creation on this loop until kms_probe's drop or close (kms_set_probe_settled, on the worker).  Meanwhile "panel
+     * status" is no proof of free: it waits (the interim PANEL_STATUS_WAITING line, then the outcome) */
+    int probe_unsettled;
+    /* R8 finding 1: the start chain - a non-standby --kms start whose probe ended until its KX_START ended (or could
+     * not begin).  Panel commands queued meanwhile (kx.waiters) run after the start's take, against its outcome; a
+     * transition sent in the gap before the KX_START begins is queued too (as during the probe) */
+    bool start_chain;
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -985,6 +994,7 @@ static void kms_sink_present(sink_t *s)
         disp.zc_wait = true;
 }
 static bool kx_begin(kx_kind_t kind, void *client);
+static void kx_resume_waiters(void);
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change (disp_notify_scanout).  The owner's mode set or CRTC off
  * may wait in the kernel (modeset lock, the commit itself): a KX_SCANOUT.  A standby sink only records it (no ioctl). */
 static void kms_sink_scanout(sink_t *s)
@@ -1292,11 +1302,16 @@ static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(fal
 static gboolean panel_start_cb(gpointer data)
 {
     (void)data;
-    /* L124 D-KMS-OPEN-BEFORE-VFU: a take or lease that waited for the probe may have begun first: the start's take
-     * follows it (its outcome decides nothing the start's own would not) */
+    /* L124 D-KMS-OPEN-BEFORE-VFU R8 (OBV audit HOLD 20261208T172240Z finding 1): the start chain (kx.start_chain) runs
+     * the start's take before every panel command queued during the probe or sent since: those run against its outcome
+     * (kx_done, after KX_START).  Another transition under way here can only be one no panel command began (a
+     * KX_SCANOUT, a KX_LEASE_OFF): the start follows it */
     if (kx.kind) { g_timeout_add(50, panel_start_cb, NULL); return G_SOURCE_REMOVE; }
     kx.deadline = now_s() + PANEL_START_BUDGET_MS / 1e3;
-    kx_begin(KX_START, NULL);
+    if (!kx_begin(KX_START, NULL)) {               /* R8: no start (logged: standby); the queued commands run now */
+        kx.start_chain = false;
+        kx_resume_waiters();
+    }
     return G_SOURCE_REMOVE;
 }
 /* take-present R8 (R7 audit HOLD 20261208T145402Z finding 2; design rev 2 matrix row C7): each iteration probes the
@@ -1456,6 +1471,7 @@ static void panel_probe_finish(int r)
         LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
         return;
     }
+    kx.start_chain = true;                         /* R8: the commands queued meanwhile run after the start's take */
     g_idle_add_full(G_PRIORITY_DEFAULT, panel_start_cb, NULL, NULL);   /* once the main loop serves the control socket */
 }
 
@@ -1594,8 +1610,33 @@ static void kx_owner_changing(void *ctx)
 }
 static bool kx_status_waits(void)
 {
+    /* R8 finding 2: while the probe's open may hold the implicit master, "standby" would be read as proof of free */
+    if (kx.kind == KX_PROBE && __atomic_load_n(&kx.probe_unsettled, __ATOMIC_SEQ_CST)) return true;
     return kx.held && (kx.kind == KX_RELEASE || (kx.kind == KX_TAKE && kx.owner_origin)) &&
            __atomic_load_n(&kx.owner_changing, __ATOMIC_SEQ_CST);
+}
+/* R8 finding 2: the probe's open holds no master any more (kms_set_probe_settled; the probe's worker): the status
+ * requests waiting for it are answered (from the main loop) - the transitions among the waiters queue again behind the
+ * probe, in their order */
+static gboolean kx_probe_settled_idle(gpointer data)
+{
+    (void)data;
+    if (kx.kind != KX_PROBE || !kx.waiters) return G_SOURCE_REMOVE;
+    GPtrArray *w = kx.waiters;
+    kx.waiters = NULL;
+    for (guint i = 0; i < w->len; i++) {
+        ctl_t *c = g_ptr_array_index(w, i);
+        c->busy = false;
+        ctl_resume(c);
+    }
+    g_ptr_array_free(w, TRUE);
+    return G_SOURCE_REMOVE;
+}
+static void kx_probe_settled(void *ctx)
+{
+    (void)ctx;
+    __atomic_store_n(&kx.probe_unsettled, 0, __ATOMIC_SEQ_CST);
+    g_idle_add(kx_probe_settled_idle, NULL);
 }
 static void kx_take_present(void)
 {
@@ -1703,8 +1744,10 @@ static gboolean kx_probe_retry(gpointer data)
     kprobe_retry_src = 0;
     if (kx.kind != KX_PROBE || kx.threaded) return G_SOURCE_REMOVE;
     kprobe_tries++;
+    __atomic_store_n(&kx.probe_unsettled, 1, __ATOMIC_SEQ_CST);   /* R8: as kx_begin */
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
     kx.threaded = e == 0;
+    if (!kx.threaded) __atomic_store_n(&kx.probe_unsettled, 0, __ATOMIC_SEQ_CST);
     if (!kx.threaded) kx_probe_create_failed(e);
     return G_SOURCE_REMOVE;
 }
@@ -1743,8 +1786,13 @@ static bool kx_begin(kx_kind_t kind, void *client)
         kms_hold(kms);
     }
     if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
+    if (kind == KX_PROBE) {                        /* R8: its worker's open may get master from here on */
+        kms_set_probe_settled(kms, kx_probe_settled, NULL);
+        __atomic_store_n(&kx.probe_unsettled, 1, __ATOMIC_SEQ_CST);
+    }
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
     kx.threaded = e == 0;
+    if (!kx.threaded && kind == KX_PROBE) __atomic_store_n(&kx.probe_unsettled, 0, __ATOMIC_SEQ_CST);   /* no open */
     if (!kx.threaded && kind == KX_SCANOUT) {
         /* R2 (audit HOLD 20261208T065545Z finding 2): never the guest's mode set on this loop.  The KX_SCANOUT stays
          * begun - the sink held, no frame fetched (its snapshot and the plugin's buffers kept), a newer scanout owed,
@@ -1815,6 +1863,7 @@ static void kms_escalate_ask(void *ctx)
 static void kx_resume_waiters(void)
 {
     if (!kx.waiters || kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF || kx.kind == KX_PROBE) return;
+    if (kx.start_chain) return;                    /* R8 finding 1: after the start's take (kx_done, KX_START) */
     GPtrArray *w = kx.waiters;
     kx.waiters = NULL;
     for (guint i = 0; i < w->len; i++) {
@@ -1916,6 +1965,10 @@ static gboolean kx_done(gpointer data)
      * (the deferred ones are resumed below, kx_resume_waiters, after the transition's own part) */
     kms_set_before_drop(kms, NULL, NULL);
     __atomic_store_n(&kx.owner_changing, 0, __ATOMIC_SEQ_CST);
+    if (kx.kind == KX_PROBE) {                     /* R8: the probe's worker is joined: its open holds nothing unsaid */
+        kms_set_probe_settled(kms, NULL, NULL);
+        __atomic_store_n(&kx.probe_unsettled, 0, __ATOMIC_SEQ_CST);
+    }
     kx_kind_t kind = kx.kind;
     ctl_t *c = kx.client;
     bool was_held = kx.held, scanout_owed = kx.scanout_owed, cursor_owed = kx.cursor_owed, mode_owed = kx.mode_owed;
@@ -1946,7 +1999,10 @@ static gboolean kx_done(gpointer data)
         break;
     }
     case KX_LEASE: lease_reply(c, kx.r, kx.lease_name, &kx.li); break;
-    case KX_START: panel_start_finish(kx.r); kx_snap_end(); break;
+    case KX_START:
+        panel_start_finish(kx.r); kx_snap_end();
+        kx.start_chain = false;                    /* R8: the queued commands run below, against the start's outcome */
+        break;
     case KX_SCANOUT:
         /* as kms_sink_present: a zero-copy slot not yet on screen keeps the host from fetching (KMS-ZC-FLIP-01) */
         if (kms_zero_copy(kms)) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
@@ -2424,7 +2480,8 @@ static void ctl_command(ctl_t *c, char *line)
         bool transition = !strcmp(arg, "take") || !strcmp(arg, "take notify") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
         const bool status_waits = !strcmp(arg, "status") && kx_status_waits();
-        if ((transition && (kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF || kx.kind == KX_PROBE)) ||   /* L124: the card's open too */
+        if ((transition && (kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF || kx.kind == KX_PROBE ||   /* L124: the card's open too */
+                            (kx.start_chain && kx.kind != KX_START))) ||   /* R8: and the start chain's gap */
             status_waits) {
             /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change is being presented: this request waits for it
              * (its line queued again; kx_done resumes this client).  L124 R4: as for an orphan's owed lease off.

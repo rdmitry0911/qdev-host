@@ -50,6 +50,7 @@ struct kms {
     const char *release_failed;    /* R3: the step the last kms_release was refused at ("cursor-clear", "crtc-off",
                                     * "drop-master"), NULL after one that held */
     void (*before_drop)(void *); void *before_drop_ctx;   /* take-present R7: kms_set_before_drop */
+    void (*probe_settled)(void *); void *probe_settled_ctx;   /* L124 OBV R8: kms_set_probe_settled */
     char card[32], conn_name[32];
     uint32_t conn_id, crtc_id;
     drmModeModeInfo mode;
@@ -736,6 +737,7 @@ int kms_probe(kms_t *k)
     /* L124 D-KMS-OPEN-BEFORE-VFU (coordinator 2026-12-08): each refusal is logged and kept (kms_probe_failed) */
 #define PROBE_FAIL(...) do { snprintf(k->probe_why, sizeof(k->probe_why), __VA_ARGS__); LOG("%s", k->probe_why); } while (0)
     k->probe_why[0] = 0;
+    bool settled = false;                          /* R8: kms_set_probe_settled's hook has run */
     k->fd = open(path, O_RDWR | O_CLOEXEC);
     if (k->fd < 0) { err = errno; PROBE_FAIL("no card: open %s: %s", path, strerror(err)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
@@ -747,6 +749,9 @@ int kms_probe(kms_t *k)
         PROBE_FAIL("%s: dropping the DRM master the open gave: %s; not opened standby", path, strerror(err));
         goto fail;
     }
+    /* R8: the open's implicit master (if any) is gone - before the slow examination (GETCONNECTOR, 16-27 s) */
+    settled = true;
+    if (k->probe_settled) k->probe_settled(k->probe_settled_ctx);
     drmModeRes *res = drmModeGetResources(k->fd);
     if (!res) { PROBE_FAIL("no KMS device: %s has no mode resources", path); goto fail; }
     drmModeConnector *conn = NULL;
@@ -795,8 +800,9 @@ int kms_probe(kms_t *k)
     return 0;
 fail:
 #undef PROBE_FAIL
-    if (k->fd >= 0) close(k->fd);
+    if (k->fd >= 0) close(k->fd);                  /* the kernel releases a closed file's master */
     k->fd = -1;
+    if (!settled && k->probe_settled) k->probe_settled(k->probe_settled_ctx);   /* R8 */
     return -err;
 }
 const char *kms_probe_failed(kms_t *k) { return k && k->probe_why[0] ? k->probe_why : NULL; }
@@ -1179,6 +1185,10 @@ void kms_set_source(kms_t *k, const uint8_t *pix, uint32_t stride)
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
 {
     k->fetch_ready = ready; k->fetch_ready_ctx = ctx;
+}
+void kms_set_probe_settled(kms_t *k, void (*hook)(void *), void *ctx)
+{
+    k->probe_settled = hook; k->probe_settled_ctx = ctx;
 }
 void kms_set_before_drop(kms_t *k, void (*hook)(void *), void *ctx)
 {
