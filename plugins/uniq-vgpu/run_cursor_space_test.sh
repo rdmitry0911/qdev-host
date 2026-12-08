@@ -5,7 +5,8 @@ set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:-/srv/project/_l61_qinc/include}
 # the vendored libvfio-user's headers of this tree (vfu_irq_trigger_index); only declarations are used
 vfu_include=${VFU_INCLUDE:-third_party/libvfio-user/include}
-output_dir=${OUTPUT_DIR:-/tmp/pvg-cursor-space-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/pvg-cursor-space.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
   -I. -Iplugins/uniq-vgpu -I"$qmetal_include" -I"$vfu_include" \

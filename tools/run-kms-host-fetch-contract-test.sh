@@ -2,7 +2,8 @@
 # Production qdev-host display callbacks with test-owned KMS/plugin boundaries.
 set -euo pipefail
 vfu_prefix=${VFU_PREFIX:-/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/main-v83-prep/qdev-build/src/build/vfu}
-output_dir=${OUTPUT_DIR:-/tmp/kms-host-fetch-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/kms-host-fetch.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
   -I. -I"$vfu_prefix/include/vfio-user" $(pkg-config --cflags gio-unix-2.0 glib-2.0 libdrm) \
