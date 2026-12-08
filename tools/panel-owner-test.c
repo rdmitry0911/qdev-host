@@ -249,6 +249,132 @@ static void rm_test_dir(void)
     nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
+/* ------------------------------------------------------------------ take-present R8 peers (PO-23..32)
+ * A scripted panel instance: its i-th "panel status" gets ans[i] (the last one repeats) written exactly as given (the
+ * script's own newlines; none added; NULL: nothing).  Unless SP_CLOSE, a connection whose answer has no final line (no
+ * answer, only interim "waiting: " lines, or bytes without a newline) stays open 1.5 s, as an instance whose status
+ * waits; with a final line it is closed at once.  SP_GONE: after its first connection the listener is closed and the
+ * socket file removed (a crash right after its interim line).  "panel take"/"panel take notify" are counted in *takes
+ * and answered as a standby that takes; "panel release": "ok released".  Each connection runs on its own thread, so a
+ * held one never delays the next probe.  conns counts accepted connections, statuses the status requests. */
+enum { SP_CLOSE = 1, SP_GONE = 2 };
+typedef struct { int fd; const char *ans[4]; int nans; unsigned flags; int *takes; int conns, statuses; char path[300]; } sp_t;
+typedef struct { sp_t *p; int c; } sp_conn_t;
+static bool sp_final(const char *a)                /* the answer ends with a complete line that is not interim */
+{
+    if (!a || !*a || a[strlen(a) - 1] != '\n') return false;
+    const char *last = a;
+    for (const char *s = a; *s && s[1]; s++) if (*s == '\n') last = s + 1;
+    return strncmp(last, "waiting: ", 9) != 0;
+}
+static void *sp_conn(void *arg)
+{
+    sp_conn_t *k = arg;
+    sp_t *p = k->p;
+    char buf[256]; size_t n = 0;
+    while (n < sizeof(buf) - 1) {
+        ssize_t r = read(k->c, buf + n, 1);
+        if (r <= 0 || buf[n] == '\n') break;
+        n++;
+    }
+    buf[n] = 0;
+    const char *a = NULL;
+    if (!strcmp(buf, "panel status")) {
+        int i = __atomic_fetch_add(&p->statuses, 1, __ATOMIC_SEQ_CST);
+        a = p->ans[i < p->nans ? i : p->nans - 1];
+    } else if (!strcmp(buf, "panel take notify") || !strcmp(buf, "panel take")) {
+        if (p->takes) __atomic_add_fetch(p->takes, 1, __ATOMIC_SEQ_CST);
+        a = !strcmp(buf, "panel take") ? "ok taken 64x48@60\n" : "accepted\nok taken 64x48@60\n";
+    } else if (!strcmp(buf, "panel release")) {
+        a = "ok released\n";
+    }
+    if (a) (void)!write(k->c, a, strlen(a));
+    if (!(p->flags & SP_CLOSE) && !sp_final(a)) usleep(1500 * 1000);
+    close(k->c);
+    free(k);
+    return NULL;
+}
+static void *sp_main(void *arg)
+{
+    sp_t *p = arg;
+    for (;;) {
+        int c = accept(p->fd, NULL, NULL);
+        if (c < 0) return NULL;
+        __atomic_add_fetch(&p->conns, 1, __ATOMIC_SEQ_CST);
+        sp_conn_t *k = calloc(1, sizeof(*k));
+        k->p = p; k->c = c;
+        if (p->flags & SP_GONE) { unlink(p->path); close(p->fd); sp_conn(k); return NULL; }
+        pthread_t t;
+        pthread_create(&t, NULL, sp_conn, k);
+        pthread_detach(t);
+    }
+}
+/* the peer at path (its directory made); takes may be NULL; up to four answers */
+static sp_t *sp_start(const char *path, unsigned flags, int *takes, const char *a0, const char *a1)
+{
+    char d[300];
+    snprintf(d, sizeof(d), "%s", path);
+    *strrchr(d, '/') = 0;
+    mkdir(d, 0750);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(path) >= sizeof(a.sun_path)) { fprintf(stderr, "%s: too long\n", path); exit(2); }
+    memcpy(a.sun_path, path, strlen(path) + 1);
+    sp_t *p = calloc(1, sizeof(*p));
+    p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    unlink(path);
+    if (p->fd < 0 || bind(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(p->fd, 8) < 0) { perror(path); exit(2); }
+    p->ans[0] = a0; p->ans[1] = a1; p->nans = a1 ? 2 : 1;
+    p->flags = flags; p->takes = takes;
+    snprintf(p->path, sizeof(p->path), "%s", path);
+    pthread_t t;
+    pthread_create(&t, NULL, sp_main, p);
+    pthread_detach(t);
+    return p;
+}
+/* a listener that never accepts (deaf; its fd returned: POLLIN = somebody connected).  backlog 0 with park: one
+ * connection is parked in it, so a further non-blocking connect gets EAGAIN (a full backlog) */
+static int sp_deaf(const char *path, bool full)
+{
+    char d[300];
+    snprintf(d, sizeof(d), "%s", path);
+    *strrchr(d, '/') = 0;
+    mkdir(d, 0750);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    memcpy(a.sun_path, path, strlen(path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    unlink(path);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, full ? 0 : 8) < 0) { perror(path); exit(2); }
+    if (full)
+        for (int i = 0; i < 8; i++) {              /* park until the next connect is refused for the backlog */
+            int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (s < 0) break;
+            if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) { close(s); break; }
+        }
+    return fd;
+}
+/* the record's pid sidecar: absent (pid 0), or naming id with pid */
+static void sidecar(const char *file, const char *id, pid_t pid)
+{
+    char sc[320], line[64];
+    snprintf(sc, sizeof(sc), "%s.pid", file);
+    unlink(sc);
+    if (!pid) return;
+    snprintf(line, sizeof(line), "%s %d\n", id, (int)pid);
+    put(sc, line);
+}
+static pid_t dead_pid(void)                        /* a pid that existed and is gone (reaped) */
+{
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    waitpid(c, NULL, 0);
+    return c;
+}
+static const char *seen_name(panel_seen_t s)
+{
+    static const char *n[] = { "GONE", "SILENT", "ANSWERED", "WAITING", "AMBIGUOUS", "UNKNOWN", "ERROR" };
+    return (unsigned)s < sizeof(n) / sizeof(n[0]) ? n[s] : "?";
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -787,6 +913,297 @@ int main(void)
               __atomic_load_n(&take355, __ATOMIC_SEQ_CST) == 0 && rr22 == 0 && !strcmp(rid, "354"),
               "PO-22 switch 355, the recorded owner 354 waiting: %d (failed is %d) '%s'; takes by 355 %d (expected 0); "
               "record '%s'", sr, PANEL_SWITCH_FAILED, fmsg, __atomic_load_n(&take355, __ATOMIC_SEQ_CST), rid);
+    }
+
+    /* PO-23..32 (take-present R8; R7 audit HOLD 20261208T145402Z; design rev 2 matrix, L119 review): one probe and one
+     * decision per caller.  Every case's peers are this test's own sockets; the R7 column of the design says which
+     * cases discriminate (RED at the R7 head) and which are controls */
+    {
+        const char *W = "waiting: a panel take is under way: the panel's master may be going\n";
+        char s[300], f[300], m[1024], rec[PANEL_ID_MAX];
+        snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+#define SOCK(id, dev) (snprintf(s, sizeof(s), "%s/%s-%s/control.sock", dir, id, dev), s)
+#define REC(name, id) (snprintf(f, sizeof(f), "%s/%s", dir, name), panel_owner_write(f, id))
+#define RECORD() (rec[0] = '?', rec[1] = 0, panel_owner_read(f, rec, sizeof(rec)), rec)
+        /* PO-23 C1: the recorded owner 361 waiting (its status signalled), sidecar missing / stale: pending, the record
+         * kept, the ring's 363 never asked */
+        int t363 = 0;
+        sp_start(SOCK("361", "gpu0r"), 0, NULL, W, NULL);
+        sp_start(SOCK("363", "gpu0r"), 0, &t363, "standby\n", NULL);
+        for (int v = 0; v < 2; v++) {
+            int su = REC(v ? "fo23s" : "fo23m", "361");
+            sidecar(f, "361", v ? dead_pid() : 0);
+            int r = panel_failover(f, tmpl, "printf 'guests: 361 363\\n'", "361", true, 4000, m, sizeof(m));
+            check(su == 0 && r == PANEL_FAILOVER_PENDING && !strcmp(RECORD(), "361") &&
+                  __atomic_load_n(&t363, __ATOMIC_SEQ_CST) == 0,
+                  "PO-23 C1 the recorded owner 361 waiting, sidecar %s: %d (pending is %d) '%s'; record '%s' (kept); "
+                  "takes by 363 %d (want 0)", v ? "stale" : "missing", r, PANEL_FAILOVER_PENDING, m, rec, t363);
+        }
+        /* PO-23b C1: 362 two sockets owner + standby (A+A(o)); 372 standby + waiting (A+W): pending, record kept */
+        sp_start(SOCK("362", "gpu0r"), 0, NULL, "owner\n", NULL);
+        sp_start(SOCK("362", "gpu1r"), 0, NULL, "standby\n", NULL);
+        sp_start(SOCK("372", "gpu0r"), 0, NULL, "standby\n", NULL);
+        sp_start(SOCK("372", "gpu1r"), 0, NULL, W, NULL);
+        static const char *const ids23b[] = { "362", "372" };
+        for (int v = 0; v < 2; v++) {
+            int su = REC("fo23b", ids23b[v]);
+            sidecar(f, ids23b[v], 0);
+            char ring[64];
+            snprintf(ring, sizeof(ring), "printf 'guests: %s 363\\n'", ids23b[v]);
+            int r = panel_failover(f, tmpl, ring, ids23b[v], true, 4000, m, sizeof(m));
+            check(su == 0 && r == PANEL_FAILOVER_PENDING && !strcmp(RECORD(), ids23b[v]) &&
+                  __atomic_load_n(&t363, __ATOMIC_SEQ_CST) == 0,
+                  "PO-23b C1 the recorded owner %s %s: %d (pending is %d) '%s'; record '%s' (kept); takes by 363 %d", ids23b[v],
+                  v ? "answered + waiting (A+W)" : "owner + standby (A+A)", r, PANEL_FAILOVER_PENDING, m, rec, t363);
+        }
+        /* PO-23c C1 at budget exactly 0: not probed - failed, the record kept, the peer saw no connect */
+        sp_t *p374 = sp_start(SOCK("374", "gpu0r"), 0, NULL, "standby\n", NULL);
+        int su = REC("fo23c", "374");
+        sidecar(f, "374", 0);
+        int r = panel_failover(f, tmpl, "printf 'guests: 374 363\\n'", "374", true, 0, m, sizeof(m));
+        usleep(50 * 1000);
+        check(su == 0 && r == PANEL_FAILOVER_FAILED && !strcmp(RECORD(), "374") &&
+              __atomic_load_n(&p374->conns, __ATOMIC_SEQ_CST) == 0,
+              "PO-23c C1 total_ms 0: %d (failed is %d) '%s'; record '%s' (kept); connects to 374 %d (want 0)", r,
+              PANEL_FAILOVER_FAILED, m, rec, __atomic_load_n(&p374->conns, __ATOMIC_SEQ_CST));
+        /* PO-23d control C1: 375 gone (no socket), stale sidecar: cleared, the ring's 376 takes */
+        int t376 = 0;
+        sp_start(SOCK("376", "gpu0r"), 0, &t376, "standby\n", NULL);
+        su = REC("fo23d", "375");
+        sidecar(f, "375", dead_pid());
+        r = panel_failover(f, tmpl, "printf 'guests: 375 376\\n'", "375", true, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && strstr(m, "376") && __atomic_load_n(&t376, __ATOMIC_SEQ_CST) == 1,
+              "PO-23d control C1 gone + stale sidecar: %d (handed is %d) '%s'; takes by 376 %d (want 1)", r,
+              PANEL_FAILOVER_HANDED, m, t376);
+
+        /* PO-24 C4 (finding 3): the target 377 is the recorded owner; it answers "owner" to its first status and
+         * "waiting: " to any later one: OK "already has", one status request, no take */
+        int t377 = 0;
+        sp_t *p377 = sp_start(SOCK("377", "gpu0r"), 0, &t377, "owner\n", W);
+        su = REC("sw24", "377");
+        r = panel_switch(f, tmpl, "377", 500, 2000, m, sizeof(m));
+        check(su == 0 && r == PANEL_SWITCH_OK && strstr(m, "already has") &&
+              __atomic_load_n(&p377->statuses, __ATOMIC_SEQ_CST) == 1 && __atomic_load_n(&t377, __ATOMIC_SEQ_CST) == 0,
+              "PO-24 C4 switch to the recorded owner 377 (owner, then waiting): %d '%s'; status requests %d (want 1), "
+              "takes %d (want 0)", r, m, p377->statuses, t377);
+        /* PO-24b control C4: the same with "standby" first: the record is stale for it: one take, OK */
+        int t378 = 0;
+        sp_start(SOCK("378", "gpu0r"), 0, &t378, "standby\n", W);
+        su = REC("sw24b", "378");
+        r = panel_switch(f, tmpl, "378", 500, 2000, m, sizeof(m));
+        check(su == 0 && r == PANEL_SWITCH_OK && __atomic_load_n(&t378, __ATOMIC_SEQ_CST) == 1,
+              "PO-24b control C4 the recorded owner 378 answers standby: %d '%s'; takes %d (want 1)", r, m, t378);
+
+        /* PO-25 (finding 4): 379 answers on its first socket (glob order) and waits on its second (A+W): WAITING;
+         * the wrapper -ETIMEDOUT */
+        int t379 = 0;
+        sp_start(SOCK("379", "gpu0r"), 0, &t379, "standby\n", NULL);
+        sp_start(SOCK("379", "gpu1r"), 0, &t379, W, NULL);
+        panel_probe_t p = panel_probe(tmpl, "379", 500);
+        r = panel_resolve(tmpl, "379", path, sizeof(path), 500);
+        check(p.seen == PANEL_SEEN_WAITING && p.sockets == 2 && p.answered == 1 && p.waiting == 1 &&
+              panel_decide(&p) == PANEL_HOLD && r == -ETIMEDOUT,
+              "PO-25 A+W: probe %s (sockets %d, answered %d, waiting %d), decision %d (hold is %d); resolve %d (want %d)",
+              seen_name(p.seen), p.sockets, p.answered, p.waiting, (int)panel_decide(&p), PANEL_HOLD, r, -ETIMEDOUT);
+        /* PO-25w control: W+A (waiting first): resolve -ETIMEDOUT */
+        sp_start(SOCK("380", "gpu0r"), 0, NULL, W, NULL);
+        sp_start(SOCK("380", "gpu1r"), 0, NULL, "standby\n", NULL);
+        r = panel_resolve(tmpl, "380", path, sizeof(path), 500);
+        check(r == -ETIMEDOUT, "PO-25w control W+A: resolve %d (want %d)", r, -ETIMEDOUT);
+        /* PO-25b C3: a switch to 379 (A+W): failed, nothing changed, no take */
+        su = REC("sw25b", NULL);
+        r = panel_switch(f, tmpl, "379", 500, 2000, m, sizeof(m));
+        check(su == 0 && r == PANEL_SWITCH_FAILED && strstr(m, "nothing changed") && strstr(m, "timed out") &&
+              __atomic_load_n(&t379, __ATOMIC_SEQ_CST) == 0,
+              "PO-25b C3 switch to 379 (A+W): %d (failed is %d) '%s'; takes %d (want 0)", r, PANEL_SWITCH_FAILED, m, t379);
+        /* PO-25c C2: the candidate 382 answers standby first and waits on its second socket, then 383: pending, no
+         * take anywhere */
+        int t382 = 0, t383 = 0;
+        sp_start(SOCK("382", "gpu0r"), 0, &t382, "standby\n", NULL);
+        sp_start(SOCK("382", "gpu1r"), 0, &t382, W, NULL);
+        sp_start(SOCK("383", "gpu0r"), 0, &t383, "standby\n", NULL);
+        su = REC("fo25c", NULL);
+        r = panel_failover(f, tmpl, "printf 'guests: 382 383\\n'", "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_PENDING && __atomic_load_n(&t382, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&t383, __ATOMIC_SEQ_CST) == 0,
+              "PO-25c C2 the candidate 382 A+W: %d (pending is %d) '%s'; takes by 382 %d, 383 %d (want 0, 0)", r,
+              PANEL_FAILOVER_PENDING, m, t382, t383);
+        /* PO-25d control C2: 384 two standby sockets (proven free): skipped, 385 takes */
+        int t384 = 0, t385 = 0;
+        sp_start(SOCK("384", "gpu0r"), 0, &t384, "standby\n", NULL);
+        sp_start(SOCK("384", "gpu1r"), 0, &t384, "standby\n", NULL);
+        sp_start(SOCK("385", "gpu0r"), 0, &t385, "standby\n", NULL);
+        su = REC("fo25d", NULL);
+        r = panel_failover(f, tmpl, "printf 'guests: 384 385\\n'", "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && strstr(m, "385") && __atomic_load_n(&t384, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&t385, __ATOMIC_SEQ_CST) == 1,
+              "PO-25d control C2 the candidate 384 A+A(standby): %d (handed is %d) '%s'; takes by 384 %d, 385 %d (want 0, "
+              "1)", r, PANEL_FAILOVER_HANDED, m, t384, t385);
+        /* PO-25e C2: 386 owner + standby (A+A(o)): pending, 387 never asked */
+        int t386 = 0, t387 = 0;
+        sp_start(SOCK("386", "gpu0r"), 0, &t386, "owner\n", NULL);
+        sp_start(SOCK("386", "gpu1r"), 0, &t386, "standby\n", NULL);
+        sp_start(SOCK("387", "gpu0r"), 0, &t387, "standby\n", NULL);
+        su = REC("fo25e", NULL);
+        r = panel_failover(f, tmpl, "printf 'guests: 386 387\\n'", "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_PENDING && __atomic_load_n(&t386, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&t387, __ATOMIC_SEQ_CST) == 0,
+              "PO-25e C2 the candidate 386 A+A(owner): %d (pending is %d) '%s'; takes by 386 %d, 387 %d (want 0, 0)", r,
+              PANEL_FAILOVER_PENDING, m, t386, t387);
+
+        /* PO-26: the interim prefix with a reply buffer of 8 (shorter than the prefix): panel_request skips the
+         * interim line and returns the final one; the probe of a peer that only signals is WAITING */
+        char rep8[8] = "";
+        sp_start(SOCK("388", "gpu0r"), 0, NULL, "waiting: a panel take is under way\nowner\n", NULL);
+        r = panel_request(s, "panel status", rep8, sizeof(rep8), 500);
+        sp_start(SOCK("389", "gpu0r"), 0, NULL, W, NULL);
+        p = panel_probe(tmpl, "389", 500);
+        check(r == 0 && !strcmp(rep8, "owner") && p.seen == PANEL_SEEN_WAITING,
+              "PO-26 n = 8: panel_request %d '%s' (want 0, 'owner'); the waiting-only peer's probe %s (want WAITING)", r,
+              rep8, seen_name(p.seen));
+        /* PO-26b (L119 note 1): partial and overlong lines are never an answer */
+        char longline[400];
+        snprintf(longline, sizeof(longline), "owner%0300d\n", 0);
+        sp_start(SOCK("390", "gpu0r"), 0, NULL, "owner", NULL);                 /* no newline, held */
+        sp_start(SOCK("391", "gpu0r"), 0, NULL, longline, NULL);                /* 306 bytes, then newline */
+        sp_start(SOCK("392", "gpu0r"), 0, NULL, "waiting: a panel take is under way\nowne", NULL);
+        panel_probe_t pa = panel_probe(tmpl, "390", 500), pb = panel_probe(tmpl, "391", 500),
+                      pc = panel_probe(tmpl, "392", 500);
+        check(pa.seen == PANEL_SEEN_SILENT && pa.deaf == 1 && pb.seen == PANEL_SEEN_GONE && pb.gone == 1 &&
+              pc.seen == PANEL_SEEN_WAITING && !pa.answered && !pb.answered && !pc.answered,
+              "PO-26b 'owner' without its newline %s (want SILENT); an overlong 'owner...' line %s (want GONE); "
+              "'waiting: ...' then 'owne' %s (want WAITING)", seen_name(pa.seen), seen_name(pb.seen), seen_name(pc.seen));
+
+        /* PO-27: waiting, then the connection closed (the listener stays): WAITING (reset), resolve -ETIMEDOUT */
+        sp_start(SOCK("393", "gpu0r"), SP_CLOSE, NULL, W, NULL);
+        p = panel_probe(tmpl, "393", 500);
+        r = panel_resolve(tmpl, "393", path, sizeof(path), 500);
+        check(p.seen == PANEL_SEEN_WAITING && p.reset && r == -ETIMEDOUT,
+              "PO-27 waiting then reset: probe %s (reset %d), resolve %d (want WAITING, 1, %d)", seen_name(p.seen),
+              p.reset, r, -ETIMEDOUT);
+        /* PO-27b control C2 (Q4): the candidate 394 says waiting, closes and is gone (its socket removed): the one
+         * re-probe finds it gone - skipped, 395 takes */
+        int t395 = 0;
+        sp_start(SOCK("394", "gpu0r"), SP_CLOSE | SP_GONE, NULL, W, NULL);
+        sp_start(SOCK("395", "gpu0r"), 0, &t395, "standby\n", NULL);
+        su = REC("fo27b", NULL);
+        r = panel_failover(f, tmpl, "printf 'guests: 394 395\\n'", "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && __atomic_load_n(&t395, __ATOMIC_SEQ_CST) == 1,
+              "PO-27b control C2 waiting, reset, then gone: %d (handed is %d) '%s'; takes by 395 %d (want 1)", r,
+              PANEL_FAILOVER_HANDED, m, t395);
+        /* PO-27c C2 (Q4): 396 says waiting and closes, and its listener says it again: pending, 397 never asked */
+        int t397 = 0;
+        sp_start(SOCK("396", "gpu0r"), SP_CLOSE, NULL, W, NULL);
+        sp_start(SOCK("397", "gpu0r"), 0, &t397, "standby\n", NULL);
+        su = REC("fo27c", NULL);
+        r = panel_failover(f, tmpl, "printf 'guests: 396 397\\n'", "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_PENDING && __atomic_load_n(&t397, __ATOMIC_SEQ_CST) == 0,
+              "PO-27c C2 waiting, reset, waiting again: %d (pending is %d) '%s'; takes by 397 %d (want 0)", r,
+              PANEL_FAILOVER_PENDING, m, t397);
+
+        /* PO-29 C2 (HIGH-1): the candidate 398's first socket (glob order) is deaf, its panel socket a standby: 398
+         * takes within the failover's bound */
+        int t398 = 0;
+        int deaf398 = sp_deaf(SOCK("398", "aaa"), false);
+        sp_start(SOCK("398", "gpu0r"), 0, &t398, "standby\n", NULL);
+        su = REC("fo29", NULL);
+        double t0 = now_ms();
+        r = panel_failover(f, tmpl, "printf 'guests: 398\\n'", "349", false, 4000, m, sizeof(m));
+        double dt = now_ms() - t0;
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && __atomic_load_n(&t398, __ATOMIC_SEQ_CST) == 1 && dt < 5000,
+              "PO-29 C2 a deaf sibling socket before the panel socket: %d (handed is %d) '%s' in %.0f ms; takes by 398 %d "
+              "(want 1)", r, PANEL_FAILOVER_HANDED, m, dt, t398);
+        close(deaf398);
+        /* PO-29b control C1 (HIGH-1): the recorded owner 399 has a deaf sibling and no panel socket (a crash), stale
+         * sidecar: cleared, the ring's 400 takes */
+        int t400 = 0;
+        int deaf399 = sp_deaf(SOCK("399", "aaa"), false);
+        dead_socket(SOCK("399", "gpu0r"));
+        sp_start(SOCK("400", "gpu0r"), 0, &t400, "standby\n", NULL);
+        su = REC("fo29b", "399");
+        sidecar(f, "399", dead_pid());
+        r = panel_failover(f, tmpl, "printf 'guests: 399 400\\n'", "399", true, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && __atomic_load_n(&t400, __ATOMIC_SEQ_CST) == 1,
+              "PO-29b control C1 a deaf sibling and a gone panel socket: %d (handed is %d) '%s'; takes by 400 %d (want 1)",
+              r, PANEL_FAILOVER_HANDED, m, t400);
+        close(deaf399);
+        /* PO-29c: a full backlog (the connect refused with EAGAIN) is DEAF, not GONE; a sibling still gets its window */
+        int full401 = sp_deaf(SOCK("401", "aaa"), true);
+        sp_start(SOCK("401", "gpu0r"), 0, NULL, "standby\n", NULL);
+        int full402 = sp_deaf(SOCK("402", "aaa"), true);
+        panel_probe_t pf = panel_probe(tmpl, "401", 500), pg = panel_probe(tmpl, "402", 500);
+        check(pf.seen == PANEL_SEEN_ANSWERED && pf.answered == 1 && pf.deaf == 1 && pg.seen == PANEL_SEEN_SILENT &&
+              pg.deaf == 1 && pg.gone == 0,
+              "PO-29c a full backlog: with a standby sibling %s (answered %d, deaf %d; want ANSWERED 1 1); alone %s (deaf "
+              "%d, gone %d; want SILENT 1 0)", seen_name(pf.seen), pf.answered, pf.deaf, seen_name(pg.seen), pg.deaf,
+              pg.gone);
+        close(full401); close(full402);
+
+        /* PO-31 C7 (panel_start_step, a pure step): MED-2, MED-3, the floor and the other rows */
+        panel_probe_t pw = { .seen = PANEL_SEEN_WAITING, .waiting = 1, .sockets = 1 };
+        panel_probe_t ps = { .seen = PANEL_SEEN_SILENT, .deaf = 1, .sockets = 1 };
+        panel_probe_t pl = { .seen = PANEL_SEEN_ANSWERED, .answered = 1, .sockets = 1 };
+        panel_probe_t pl2 = { .seen = PANEL_SEEN_ANSWERED, .answered = 2, .sockets = 2 };
+        panel_probe_t pn = { .seen = PANEL_SEEN_GONE, .gone = 1, .sockets = 1 };
+        panel_probe_t pe = { .seen = PANEL_SEEN_ERROR, .cfg = true, .err = -ENAMETOOLONG };
+        panel_start_state_t st = { 0 };
+        panel_start_action_t a = panel_start_step(&st, NULL, false, 0);
+        check(a == PANEL_START_UNRESOLVED, "PO-31a C7 no probe ever made, no budget: action %d (unresolved is %d)", (int)a,
+              PANEL_START_UNRESOLVED);
+        st = (panel_start_state_t){ 0 };
+        panel_start_action_t a1 = panel_start_step(&st, &pw, true, 3000), a2 = panel_start_step(&st, &ps, true, 1500),
+                             a3 = panel_start_step(&st, NULL, true, 0);
+        check(a1 == PANEL_START_WAIT && a2 == PANEL_START_WAIT && a3 == PANEL_START_UNRESOLVED && st.saw_hold,
+              "PO-31b C7 waiting, then silent (live), then no budget: %d %d %d (want wait %d, wait, unresolved %d); "
+              "saw_hold %d", (int)a1, (int)a2, (int)a3, PANEL_START_WAIT, PANEL_START_UNRESOLVED, st.saw_hold);
+        st = (panel_start_state_t){ 0 };
+        a1 = panel_start_step(&st, &pw, false, 3000);
+        a2 = panel_start_step(&st, &ps, false, 2000);
+        check(a1 == PANEL_START_WAIT && a2 == PANEL_START_UNRESOLVED,
+              "PO-31b C7 waiting, then silent (stale sidecar): %d %d (want wait, unresolved)", (int)a1, (int)a2);
+        int c31[6];
+        st = (panel_start_state_t){ 0 }; c31[0] = panel_start_step(&st, &pl, false, 3000);
+        st = (panel_start_state_t){ 0 }; c31[1] = panel_start_step(&st, &pl2, false, 3000);
+        st = (panel_start_state_t){ 0 }; panel_start_step(&st, &pw, false, 3000); c31[2] = panel_start_step(&st, &pn, false, 2000);
+        st = (panel_start_state_t){ 0 }; c31[3] = panel_start_step(&st, &ps, false, 3000);
+        st = (panel_start_state_t){ 0 }; c31[4] = panel_start_step(&st, &pe, false, 3000);
+        st = (panel_start_state_t){ 0 }; c31[5] = panel_start_step(&st, &pn, true, 3000);
+        check(c31[0] == PANEL_START_RELEASE_TAKE && c31[1] == PANEL_START_TAKE && c31[2] == PANEL_START_TAKE &&
+              c31[3] == PANEL_START_TAKE && c31[4] == PANEL_START_CONFIG && c31[5] == PANEL_START_WAIT,
+              "PO-31c C7 rows: one answer %d (release-take %d), two standby %d (take %d), gone after a hold %d (take), "
+              "silent stale without a hold %d (take), a template error %d (config %d), gone with a live sidecar %d (wait "
+              "%d)", c31[0], PANEL_START_RELEASE_TAKE, c31[1], PANEL_START_TAKE, c31[2], c31[3], c31[4], PANEL_START_CONFIG,
+              c31[5], PANEL_START_WAIT);
+        st = (panel_start_state_t){ 0 };
+        a1 = panel_start_step(&st, &ps, true, 1000);
+        a2 = panel_start_step(&st, NULL, true, 50);
+        panel_start_state_t sh = { .probed = true, .saw_hold = true };
+        a3 = panel_start_step(&sh, NULL, true, 50);
+        check(a1 == PANEL_START_WAIT && a2 == PANEL_START_TAKE && a3 == PANEL_START_UNRESOLVED,
+              "PO-31d C7 floor: silent (live) then %d ms left, no probe: %d (want take %d: the unchanged expiry); with a "
+              "hold seen: %d (want unresolved %d); first %d", 50, (int)a2, PANEL_START_TAKE, (int)a3,
+              PANEL_START_UNRESOLVED, (int)a1);
+
+        /* PO-32 C2 (LOW-4): a candidate whose socket pattern cannot be formed (the template expanded with its 31-digit
+         * id is too long) is skipped with its reason in the outcome; the next candidate takes */
+        static char ltmpl[1400];
+        int lo = snprintf(ltmpl, sizeof(ltmpl), "%s/%%v-gpu0[r", dir);
+        for (int i = 0; i < 200 && lo + 3 < (int)sizeof(ltmpl); i++) lo += snprintf(ltmpl + lo, sizeof(ltmpl) - lo, "%%v");
+        snprintf(ltmpl + lo, sizeof(ltmpl) - lo, "]/control.sock");
+        const char *longid = "4030000000000000000000000000000";
+        int t404 = 0;
+        sp_start(SOCK("404", "gpu0r"), 0, &t404, "standby\n", NULL);
+        su = REC("fo32", NULL);
+        char ring32[100];
+        snprintf(ring32, sizeof(ring32), "printf 'guests: %s 404\\n'", longid);
+        r = panel_failover(f, ltmpl, ring32, "349", false, 4000, m, sizeof(m));
+        check(su == 0 && r == PANEL_FAILOVER_HANDED && __atomic_load_n(&t404, __ATOMIC_SEQ_CST) == 1 && strstr(m, longid) &&
+              strstr(m, "skipped"),
+              "PO-32 C2 a candidate whose socket pattern is invalid: %d (handed is %d) '%s'; takes by 404 %d (want 1); its "
+              "skip named", r, PANEL_FAILOVER_HANDED, m, t404);
+#undef SOCK
+#undef REC
+#undef RECORD
     }
 
     printf("%d checks, %d failed\n", checks, failures);

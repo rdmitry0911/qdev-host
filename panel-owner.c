@@ -841,3 +841,22 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
     snprintf(msg, n, "none: no ring guest took the panel%s%s", tried, spent);
     return PANEL_FAILOVER_NONE;
 }
+
+/* take-present R8 RED scaffold: the R8 API (panel-owner.h) declared so its tests build at the R7 head; NOT
+ * implemented here (replaced by the R8 fix commit) */
+panel_probe_t panel_probe(const char *tmpl, const char *id, int timeout_ms)
+{
+    (void)tmpl; (void)id; (void)timeout_ms;
+    panel_probe_t p;
+    memset(&p, 0, sizeof(p));
+    p.seen = PANEL_SEEN_ERROR;
+    p.err = -ENOSYS;
+    return p;
+}
+panel_decision_t panel_decide(const panel_probe_t *p) { (void)p; return PANEL_ERROR; }
+const char *panel_probe_text(const panel_probe_t *p, char *buf, size_t n) { (void)p; snprintf(buf, n, "not implemented"); return buf; }
+panel_start_action_t panel_start_step(panel_start_state_t *s, const panel_probe_t *p, bool sidecar_live, int left_ms)
+{
+    (void)s; (void)p; (void)sidecar_live; (void)left_ms;
+    return PANEL_START_TAKE;
+}
