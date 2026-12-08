@@ -759,11 +759,11 @@ static void disp_fetch_ready(void *ctx)
     disp_take_frame();
 }
 /* L124 QDEVHOST-PANEL-BAR0-01: while a transition holds the sink, its scanout, damage and (zero-copy) flips are owed:
- * the whole current scanout goes to the sink once the transition ended (kx_done).  A zero-copy flip keeps the host from
- * fetching a newer slot until then (disp.zc_wait, as a flip in flight does: the producer keeps the scanned slot). */
+ * the whole current scanout goes to the sink once the transition ended (kx_done).  A deferred mode or flip keeps the
+ * host from fetching a newer slot until the old scanout is replaced or stopped, so the producer retains it. */
 static void kms_sink_scanout(sink_t *s)
 {
-    if (kx.held) { kx.scanout_owed = true; return; }
+    if (kx.held) { kx.scanout_owed = true; if (kx.zc) disp.zc_wait = true; return; }
     if (kms_zero_copy(kms))
         kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
     if (kms_scanout(kms, disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
@@ -1280,18 +1280,32 @@ static void *kx_thread(void *data)
 static void kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
+    kx.t_thread = 0;
     kx.scanout_owed = kx.cursor_owed = false;
     kx.held = kind != KX_HANDBACK;
     if (kx.held) {
         kx.zc = kms_zero_copy(kms);
+        /* A first modeset may already scan zero-copy before a normal flip has registered this callback.  The held
+         * transition can defer that first flip; release must then be able to wake the host after the CRTC is off. */
+        if (kx.zc) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
         kms_hold(kms);
     }
     if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
     kx.threaded = e == 0;
-    if (!kx.threaded) {                            /* no thread: as before, on this loop */
-        LOG("kms: panel %s: no thread (%s): on the main loop", kx_name(kind), strerror(e));
-        kx_thread(NULL);
+    if (!kx.threaded) {
+        /* No callback can run on this loop between the hold and this failed create, so no sink work is owed yet.
+         * Undo the hold and fail in place: the caller's control loop continues with any queued commands. */
+        if (kx.held) { kms_unhold(kms); kx.held = false; }
+        kx.kind = KX_NONE; kx.client = NULL;
+        LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
+            kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
+            kind == KX_HANDBACK ? ": the panel not asked back to " : "",
+            kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
+        if (client) {
+            ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
+            ((ctl_t *)client)->busy = false;
+        }
     }
 }
 /* L118 U5: the reply to "panel lease NAME" (lfd: kms_lease's result; closed here) */
