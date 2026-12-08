@@ -279,6 +279,10 @@ static void mark_ev(char op)
     M->ev[n].id = (int)getpid();
     __atomic_store_n(&M->ev[n].op, op, __ATOMIC_SEQ_CST);
 }
+/* R9: the logs are reset only while no instance acts; their entries are zeroed first, so a slot reserved (kp_ev,
+ * kp_lev, mark_ev: its count advanced) but not yet written reads op 0 - no event - never an earlier case's entry */
+static void ev_reset(void) { memset(M->ev, 0, sizeof(M->ev)); __atomic_store_n(&M->nev, 0, __ATOMIC_SEQ_CST); }
+static void lev_reset(void) { memset(M->lev, 0, sizeof(M->lev)); __atomic_store_n(&M->nlev, 0, __ATOMIC_SEQ_CST); }
 static bool has_prefix(const void *b, size_t n, const char *p) { size_t l = strlen(p); return n >= l && !memcmp(b, p, l); }
 ssize_t __real_send(int fd, const void *buf, size_t n, int flags);
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags)
@@ -1620,7 +1624,7 @@ int main(int argc, char **argv)
     char lpath[400], path[400];
     int lfd = -1, nfd = -1, ofd = -1;
     snprintf(lpath, sizeof(lpath), "%s/109-gpu0r/control.sock", dir);
-    M->nlev = 0;                                   /* the lease event log is read only from here on (no instance is busy) */
+    lev_reset();                                   /* the lease event log is read only from here on (no instance is busy) */
     int lr = panel_request_fd(lpath, "panel lease HDMI-A-1", r, sizeof(r), &lfd, 3000);
     struct stat lst;
     bool lfd_ok = lfd >= 0 && fstat(lfd, &lst) == 0;
@@ -1683,7 +1687,7 @@ int main(int argc, char **argv)
         snprintf(ring, sizeof(ring), "%s/ring", dir);
         const char *ut = getenv("QDEV_TEST_UNIT_TEMPLATE");
         snprintf(unit_tmpl, sizeof(unit_tmpl), "%s", ut && *ut ? ut : "pve/qdev-host-device@.service");
-        M->nev = 0;                                /* the model's event list (128) is this section's */
+        ev_reset();                                /* the model's event list (128) is this section's */
         log_to[0] = 0;
 
         /* PH-40/44 SIGTERM of the owner: the previous owner (142), not the ring's next (141), takes it */
@@ -1887,7 +1891,7 @@ int main(int argc, char **argv)
          * proven terminal outcome of the first.
          * PH-52 a take not sent: 155 answers its status probe, then its listener's backlog is full (a connect waits):
          * the take is not sent within its accept bound; 156 takes the panel; exactly one take */
-        M->nev = 0;
+        ev_reset();
         pid_t p154 = spawn("154", "gpu0r", 1, true);
         bool up52 = wait_answer("154", "gpu0r") && wait_owner("154\n", 3000);
         pid_t p156 = spawn("156", "gpu0r", 2, true);
@@ -3112,7 +3116,7 @@ int main(int argc, char **argv)
                 put_text(ringp, "guests: 201 205\n");
             }
             const bool pre = M->holder == -1;
-            M->nev = 0;                            /* R9: this case's log from here; nothing acts now (checked < 128) */
+            ev_reset();                            /* R9: this case's log from here; nothing acts now (checked < 128) */
             latch_arm(-2, KP_LATCH_PROBE_CONN);
             snprintf(log_to, sizeof(log_to), "%s", log64);
             real_start = true; ev_marks = true;
