@@ -1547,6 +1547,29 @@ static void kx_resume_waiters(void)
     }
     g_ptr_array_free(w, TRUE);
 }
+/* L124 D-U6B-ORPHAN-TERMINAL: the leases this instance's sink granted, by the requesting process (SO_PEERCRED of its
+ * control connection): a custody listener's exit is its terminal only once every lease granted to its process is
+ * no longer held (kms-sink.h kms_lease_held).  A grant the sink no longer records (ended, its off acknowledged) is
+ * dropped at the next grant. */
+typedef struct { pid_t pid; uint32_t lessee; } lease_grant_t;
+static GArray *lease_grants;
+static void lease_grant_note(int cfd, uint32_t lessee)
+{
+    struct ucred cr;
+    socklen_t cl = sizeof(cr);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) < 0 || cr.pid <= 0) {
+        LOG("lease %u: the requesting process is not known (%s)", lessee, strerror(errno));
+        cr.pid = -1;                   /* matches no listener: its exit waits for nothing of this lease */
+    }
+    if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
+    for (guint i = 0; i < lease_grants->len;) {
+        const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
+        if (!kms_lease_recorded(kms, g->lessee)) g_array_remove_index_fast(lease_grants, i);
+        else i++;
+    }
+    lease_grant_t g = { cr.pid, lessee };
+    g_array_append_val(lease_grants, g);
+}
 /* L118 U5: the reply to "panel lease NAME" (lfd: kms_lease's result; closed here) */
 static void lease_reply(ctl_t *c, int lfd, const char *name, const kms_lease_info_t *li)
 {
@@ -1554,6 +1577,7 @@ static void lease_reply(ctl_t *c, int lfd, const char *name, const kms_lease_inf
     if (lfd >= 0) {
         ctl_reply_fd(c, lfd, "ok lease %u connector %s crtc %u", li->lessee_id, name, li->crtc_id);
         close(lfd);                                /* the lessee's file lives on in the receiver */
+        lease_grant_note(c->fd, li->lessee_id);    /* L124 D-U6B-ORPHAN-TERMINAL */
     } else if (lfd == -EPERM) ctl_reply(c, "err not-master");
     else if (lfd == -ENOENT) ctl_reply(c, "err no-connector");
     else if (lfd == -EINVAL) ctl_reply(c, "err own-connector");
