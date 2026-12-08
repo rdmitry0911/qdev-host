@@ -126,6 +126,11 @@ static struct {
     int handback_ms;               /* KX_HANDBACK: its bound */
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
     bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
+    /* take-present R6 (audit HOLD 20261208T132555Z): a KX_TAKE begun by the owner - master held, no mode (a zero-copy
+     * display-off, or a release whose DROP_MASTER was refused).  Taken by kx_begin on this loop before the thread
+     * starts; while the take is held, "panel status" answers from it (owner), never from the sink the thread works on;
+     * a thread that cannot start leaves the panel held (no free-panel refusal) */
+    bool owner_origin;
     /* R4 (audit HOLD 20261208T114832Z): this KX_SCANOUT is the copied mode set an update owes (kms_update_owes_mode:
      * a zero-copy exit turned the CRTC off), presented from its snapshot, copy only (kms_update_snapshot); resume_owed:
      * an update owed it while a hand-back (no sink held) ran: begun by kx_done */
@@ -1493,6 +1498,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
     kx.t_thread = 0;
+    kx.owner_origin = kind == KX_TAKE && kms_is_owner(kms);   /* R6: on this loop, before the thread exists */
     kx.scanout_owed = kx.cursor_owed = kx.mode_owed = false;
     memset(&kx.tp, 0, sizeof(kx.tp));
     /* residual part 1: a take presents it too, on its thread */
@@ -1535,12 +1541,21 @@ static bool kx_begin(kx_kind_t kind, void *client)
          * here nor later; its snapshot goes and the fetch opens again (disp_fetch_shut) */
         if (kx.held) { kms_unhold(kms); kx.held = false; }
         g_clear_pointer(&kx.snap, g_bytes_unref);
-        kx.kind = KX_NONE; kx.client = NULL;
+        const bool owner_origin = kx.owner_origin;
+        kx.kind = KX_NONE; kx.client = NULL; kx.owner_origin = false;
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
-            kind == KX_HANDBACK ? ": the panel not asked back to " : "",
+            kind == KX_HANDBACK ? ": the panel not asked back to " :
+            owner_origin ? ": the panel stays held by this instance (DRM master), without a mode" : "",
             kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
-        if (client) {
+        if (client && owner_origin) {
+            /* R6 (audit HOLD 20261208T132555Z finding 2): the owner's take began ("accepted" already sent for notify):
+             * not a free-panel refusal - a terminal that names the panel held.  Neither "err clean:" (notify: pending)
+             * nor a not-begun prefix (panel-owner.c legacy_not_begun: pending) */
+            ctl_reply(client, "err panel take: held: the panel is still held by this instance (DRM master), without a "
+                      "mode: its mode set could not start (no thread: %s)", strerror(e));
+            ((ctl_t *)client)->busy = false;
+        } else if (client) {
             ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
             ((ctl_t *)client)->busy = false;
         }
@@ -1629,6 +1644,9 @@ static gboolean kx_done(gpointer data)
     uint32_t w = 0, h = 0, hz = 0;
     switch (kind) {
     case KX_TAKE: {
+        /* R6: was_owner false even for an owner-origin take: its thread set a mode, whose result (kx.tp, the zero-copy
+         * wait included) panel_take_finish must consume; the owner bit served status and the failure reply only */
+        kx.owner_origin = false;
         int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* own bound */
         kx_snap_end();
         if (r < 0) panel_take_err_reply(c, kx.notify, why);
@@ -2119,7 +2137,11 @@ static void ctl_command(ctl_t *c, char *line)
         }
         if (transition && kx.kind) { ctl_reply(c, "err busy: a panel %s is under way", kx_name(kx.kind)); return; }
         if (!strcmp(arg, "status"))
-            ctl_reply(c, "%s", kx.held ? (kx.kind == KX_TAKE || kx.kind == KX_START ? "standby" : "owner")
+            /* R6 (audit HOLD 20261208T132555Z finding 1): a held take answers its origin, snapshot on this loop at
+             * kx_begin (an owner-origin take: owner; from standby, and the start: standby); never the sink the thread
+             * works on */
+            ctl_reply(c, "%s", kx.held ? ((kx.kind == KX_TAKE && !kx.owner_origin) || kx.kind == KX_START ? "standby"
+                                                                                                         : "owner")
                                        : kms_is_owner(kms) ? "owner" : "standby");
         else if (!strcmp(arg, "release")) {
             if (kms_is_owner(kms)) { kx_begin(KX_RELEASE, c); return; }
@@ -2132,11 +2154,15 @@ static void ctl_command(ctl_t *c, char *line)
              * hand-back that is still in progress. */
             bool notify = arg[4] != 0;
             /* L118 residual part 1: an owner with no mode set presents too (its mode set): on the take's thread */
-            if (!kms_is_owner(kms) || !kms_mode(kms, &w, &h, &hz)) {
+            const bool was_owner = kms_is_owner(kms);
+            if (!was_owner || !kms_mode(kms, &w, &h, &hz)) {
+                /* R6 (audit HOLD 20261208T132555Z finding 2): the owner's take is accepted before its attempt, as the
+                 * owner's own check always was: its thread failing is then a terminal naming the panel held */
+                if (notify && was_owner) ctl_reply(c, "accepted");
                 kx_begin(KX_TAKE, c);
                 if (kx.kind == KX_TAKE) {          /* its thread runs; kx_done replies later, on this loop */
                     kx.notify = notify;
-                    if (notify) ctl_reply(c, "accepted");
+                    if (notify && !was_owner) ctl_reply(c, "accepted");
                 }
                 return;
             }
