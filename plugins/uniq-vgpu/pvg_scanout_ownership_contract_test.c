@@ -10,6 +10,21 @@
  * stopped using them, a mode generation cannot overwrite old backing, and
  * exhaustion returns refusal instead of asserting. Host fetch deferral is a
  * separately required integration contract, not exercised by this fixture.
+ *
+ * T-SCANOUT-3SLOT-FIXTURE (L124, 2026-12-08): the slot count is the accepted
+ * three-slot contract, not the four of the auditor's preserved branch
+ * (9eec422, carried by 86d9cbf).  Ruling 1055Z item 1 (KMS-ZC-FLIP-01): four
+ * whole-memfd 2880x1800 slots are 82,952,192 bytes, past the default 64 MiB
+ * udmabuf limit, so DISP-D1's direct path no longer fit (D-00b); f2eb1fa
+ * answered with PVG_SCANOUT_SLOTS 3 and delivers a frame that finds the front
+ * and the two fetched slots taking every buffer through the owed staging copy
+ * (pvg_scanout_owe_frame, published on the host's next freeing fetch; the
+ * owed-delivery fixture W-00..W-10 proves the eventual publication).  So:
+ * S-01/D-01 three slots (the front plus the two fetched); S-04/S-05 no back
+ * and no reservation may be the front or a fetched slot - with three slots
+ * there is none, and the frame goes to the staging copy (S-04b); D-02/D-03
+ * no fourth destination - the fourth frame gets none and is copied.  D-00,
+ * D-00b and every other case are unchanged.
  */
 #define _GNU_SOURCE
 #include <sys/wait.h>
@@ -97,7 +112,7 @@ static void destroy_state(PvgState *s)
 static void test_recent_slots(void)
 {
     PvgState *s = create_state(); qdp_scanout first, second;
-    check(s->scan.nslots >= 4, "S-01 four slots support front, two fetched, and a back");
+    check(s->scan.nslots == 3, "S-01 three slots: the front plus the two fetched (ruling 1055Z item 1, f2eb1fa)");
     s->scan.front = 0;
     check(pvg_get_scanout(s, &first) && first.enabled && first.offset == 0,
           "S-02 fetch first complete frame");
@@ -106,12 +121,35 @@ static void test_recent_slots(void)
           "S-03 fetch second complete frame");
     s->scan.front = 2;
     int back = pvg_scanout_back(s);
-    check(back >= 0 && back != 0 && back != 1 && back != 2,
-          "S-04 direct back excludes both fetched slots and current front");
+    check(back == -1 && s->scan.held == 1 && s->scan.prev_held == 0,
+          "S-04 no direct back may be the front (2) or a fetched slot (1, 0): none is left "
+          "(ruling 1055Z item 1, f2eb1fa)");
     int reserve = pvg_scanout_reserve(s);
-    check(reserve >= 0 && reserve != 0 && reserve != 1 && reserve != 2,
-          "S-05 DISP-D1 reservation excludes both fetched slots and current front");
+    check(reserve == -1 && s->scan.reserved == 0,
+          "S-05 no DISP-D1 reservation may be the front or a fetched slot: none is made, the frame stays on the staged "
+          "path (ruling 1055Z item 1, f2eb1fa)");
     if (reserve >= 0) pvg_scanout_unreserve(s, reserve);
+    /* S-04b: a completed frame then goes to the owed staging copy (f2eb1fa item 2): the front, the two fetched slots
+     * and their bytes stay as they are; the frame waits for the host's next freeing fetch (owed_wait) */
+    for (unsigned i = 0; i < s->scan.nslots; i++) memset(s->scan.map + i * s->scan.slot_size, 0xa0 + i, 4096);
+    s->display_published = true; s->fb_width = 32; s->fb_height = 32; s->fb_stride = 128;
+    s->rendering_frame_width = 32; s->rendering_frame_height = 32;
+    s->qmu_dev = (qmu_session *)(uintptr_t)1; /* compatibility payload does not call QMetal */
+    uint8_t pixels[4096]; memset(pixels, 0x11, sizeof(pixels));
+    PvgFrameJob job = { .state=s, .pixels=pixels, .width=32, .height=32, .stride=128 };
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (!pid) {
+        bool applied = pvg_apply_staged_frame(s, &job);
+        bool slots_kept = true;
+        for (unsigned i = 0; i < s->scan.nslots; i++) slots_kept &= s->scan.map[i * s->scan.slot_size] == 0xa0 + i;
+        _exit(applied && s->scan.owed_frame && s->scan.owed && s->scan.owed[0] == 0x11 && s->scan.owed_wait &&
+              s->scan.front == 2 && s->scan.held == 1 && s->scan.prev_held == 0 && slots_kept ? 0 : 3);
+    }
+    int status; if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "S-04b the completed frame goes to the owed staging copy; front, fetched slots and their bytes unchanged "
+          "(ruling 1055Z item 1, f2eb1fa)");
     destroy_state(s);
 }
 static void test_exhaustion(void)
@@ -386,9 +424,14 @@ static void test_d1_limit_child(void)
         pvg_attach_scanout_destination(s, (qmu_owned_display_frame *)(uintptr_t)1, &jobs[i]);
     check(attached >= 3 && attached == valid_attach,
           "D-00b three existing destinations remain within the modeled limit");
-    check(s->scan.nslots >= 4, "D-01 large direct-destination mode retains four producer slots");
-    check(attached == 4 && valid_attach == 4,
-          "D-02 all four destinations fit the modeled 64 MiB per-udmabuf limit");
+    check(s->scan.nslots == 3,
+          "D-01 the large direct-destination mode keeps the three producer slots (ruling 1055Z item 1, f2eb1fa)");
+    bool three = true;
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned j = 0; j < i; ++j) three &= jobs[i].dest_slot1 && jobs[i].dest_slot1 != jobs[j].dest_slot1;
+    check(attached == 3 && valid_attach == 3 && three && jobs[0].dest_slot1 && jobs[3].dest_slot1 == 0,
+          "D-02 no fourth destination: three frames get one each, the fourth gets none and is copied "
+          "(ruling 1055Z item 1, f2eb1fa)");
     for (unsigned i = 0; i < 4; ++i)
         if (jobs[i].dest_slot1) pvg_scanout_unreserve(s, jobs[i].dest_slot1 - 1);
     destroy_state(s);
@@ -401,7 +444,8 @@ static void test_d1_limit(void)
     if (!pid) test_d1_limit_child();
     int status; if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(2); }
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "D-03 large-mode four-slot direct destinations remain available");
+          "D-03 large mode: three direct destinations within the limit, no fourth, the fourth frame copied "
+          "(ruling 1055Z item 1, f2eb1fa)");
 }
 int main(void)
 {
