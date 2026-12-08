@@ -27,6 +27,7 @@
 kms_t *kzs_sink(void);
 void kzs_exact_mode(uint32_t w, uint32_t h);
 bool kzs_scaled(void);
+uint32_t kzs_front_pixel(unsigned x, unsigned y);
 void kzs_refuse(int flip, int commit, int crtc, int off);
 int64_t kzs_scanned_offset(void);
 void kzs_events(void);
@@ -120,6 +121,7 @@ static void scanout_settle(void) { if (!p_no_pump && kx.kind != KX_NONE) kx_pump
  * mapping, leaving the real host and sink code untouched.  A non-main read is paused just before memcpy, allowing a
  * modeled main-loop producer write to the same memfd; the 2s ceiling prevents an instrumentation-induced hang. */
 static bool p_copy_audit_mode;
+static bool p_poll_retain2;                     /* L118 R3 SH-16: a RETAIN2 producer without plugin damage (polled) */
 static pthread_t copy_main;
 static uintptr_t copy_base;
 static size_t copy_len;
@@ -186,7 +188,8 @@ static void fixture_init_mode(bool exact)
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd < 0) { perror("eventfd"); exit(2); }
     ops = &p_plugin; priv = NULL; abi = 4; v2.get_cursor = p_get_cursor;
-    v2.flags = p_copy_audit_mode ? 0 : p_plugin.flags; /* no RETAIN2 or damage, like tb-vga */
+    v2.flags = p_copy_audit_mode ? 0 : p_poll_retain2 ? QDP_F_SCANOUT_RETAIN2 : p_plugin.flags; /* no RETAIN2 or
+                                                                                    damage, like tb-vga; R3: polled */
     opt.idle_fps = 0; opt.fps = 30; opt.kms_copy = false; listeners = g_ptr_array_new();
     kms = kzs_sink();
     if (exact) kzs_exact_mode(GW, GH);
@@ -598,11 +601,97 @@ static void sh_copy_main_thread(void)
  * CRTC off is entered off the dispatching thread (SH-14b: after a retry), the slot stays scanned and nothing is fetched
  * while it is held; once the latch opens the off is applied.  On RED a guard thread opens the latch after 1.5 s. */
 static int fail_create_once;
+static int p_write_after_snapshot;
+static int p_write_after_snapshot_ok;
+static uint32_t p_after_snapshot_color;
 int __real_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
 int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
 {
+    if (p_write_after_snapshot) {
+        uint32_t pixels[GW * GH];
+        for (size_t i = 0; i < GW * GH; ++i) pixels[i] = p_after_snapshot_color;
+        p_write_after_snapshot = 0;
+        p_write_after_snapshot_ok = pwrite(pfd, pixels, sizeof(pixels), (off_t)front * PSLOT) == (ssize_t)sizeof(pixels);
+    }
     if (__atomic_exchange_n(&fail_create_once, 0, __ATOMIC_SEQ_CST)) return EAGAIN;
     return __real_pthread_create(t, a, fn, arg);
+}
+/* A polling producer can write through the shared BAR0 mapping while the host is in disp_tick.  Put the write
+ * deterministically after the main-loop snapshot but before that tick's comparison, then check the actual scanned
+ * dumb buffer after another polling tick.  Neither color may be lost, including the 0xff shadow sentinel value. */
+static void sh_poll_snapshot_change(uint32_t color, const char *id)
+{
+    p_copy_audit_mode = true;
+    fixture_init_mode(true);
+    p_off_once = true;
+    disp_tick(NULL);
+    scanout_settle();
+    kzs_events();                                 /* L118 R3: no flip left pending (its completion would redraw) */
+    uint32_t pixels[GW * GH] = {0};
+    bool black = pwrite(pfd, pixels, sizeof(pixels), (off_t)front * PSLOT) == (ssize_t)sizeof(pixels);
+    p_after_snapshot_color = color;
+    p_write_after_snapshot_ok = 0;
+    p_write_after_snapshot = 1;
+    disp_tick(NULL);                              /* off -> on: snapshot black, injected write follows */
+    bool injected = p_write_after_snapshot_ok && !p_write_after_snapshot;
+    scanout_settle();
+    kzs_events();
+    disp_tick(NULL);                              /* no further producer write */
+    scanout_settle();
+    kzs_events();
+    uint32_t actual = kzs_front_pixel(0, 0);
+    check(black && injected && actual == color,
+          "%s polling snapshot change reaches the scanned pixel: injected %d, actual %08x expected %08x",
+          id, injected, actual, color);
+    p_copy_audit_mode = false;
+    fixture_finish();
+}
+/* L118 R3 SH-16 (audit HOLD 20261208T082104Z: the zero-copy-to-copy fallback, the 0xff shadow sentinel and the
+ * shadow_stale path must not hide a change).  A polled RETAIN2 producer (no plugin damage) is scanned zero-copy: its
+ * ticks leave the shadow stale.  Its next slot's zero-copy flip is refused until the sink falls back to the copy path.
+ * Then the producer writes its next slot all 0xffffffff (the sentinel value) and the host polls it: the copy on screen
+ * must become that frame, by the following tick at the latest (no further producer write). */
+static void produce_poll(uint32_t color)
+{
+    int s = -1;
+    for (int i = 0; i < 3 && s < 0; i++) if (i != held && i != prev) s = i;
+    if (s == on_screen()) write_violations++;
+    static uint32_t px[GW * GH];
+    for (size_t i = 0; i < (size_t)p_width * GH; i++) px[i] = color;
+    size_t n = (size_t)p_width * 4 * GH;
+    if (pwrite(pfd, px, n, (off_t)s * PSLOT) != (ssize_t)n) { perror("pwrite"); exit(2); }
+    front = s; pseq++;
+    disp_tick(NULL);
+    scanout_settle();
+}
+static void sh_poll_fallback_sentinel(void)
+{
+    p_poll_retain2 = true;
+    fixture_init();                                /* scaled zero-copy; its copy path: the guest 1:1 at +16+8 */
+    kzs_fire_idle();
+    bool zc0 = kms_zero_copy(kms) && on_screen() == 0;
+    disp_tick(NULL);                               /* zero-copy, nobody else: the shadow goes stale */
+    bool stale = disp.shadow_stale;
+    kzs_refuse(EINVAL, EINVAL, 0, 0);              /* zero-copy flips and commits refused; the copied mode set not */
+    produce_poll(0x11223344u);                     /* the next slot: its zero-copy flip refused */
+    for (int i = 0; i < 8 && kms_zero_copy(kms); i++) { fire_timers(1); kzs_events(); }
+    kzs_refuse(0, 0, 0, 0);
+    kzs_events();
+    scanout_settle();
+    bool copy = !kms_zero_copy(kms) && on_screen() == -2;
+    uint32_t before = copy ? kzs_front_pixel(17, 9) : 0;  /* the guest's (1,1); zero-copy: no copy-path buffer */
+    produce_poll(0xffffffffu);                     /* the sentinel value */
+    kzs_events();
+    disp_tick(NULL);                               /* no further producer write */
+    scanout_settle();
+    kzs_events();
+    uint32_t actual = !kms_zero_copy(kms) ? kzs_front_pixel(17, 9) : 0;
+    check(zc0 && stale && copy && actual == 0xffffffffu && write_violations == 0,
+          "SH-16 zero-copy (%d), a stale shadow (%d), the fallback to the copy path (%d, screen %d): an all-0xffffffff "
+          "frame reaches the copied screen (pixel %08x before, %08x after; %d write violations)", zc0, stale, copy,
+          on_screen(), before, actual, write_violations);
+    p_poll_retain2 = false;
+    fixture_finish();
 }
 static void sh_off_latched(bool fail_create)
 {
@@ -669,6 +758,9 @@ int main(void)
     sh_wake_latched(false);
     sh_wake_latched(true);
     sh_copy_main_thread();
+    sh_poll_snapshot_change(0xeeeeeeeeu, "SH-15");
+    sh_poll_snapshot_change(0xffffffffu, "SH-15 white");
+    sh_poll_fallback_sentinel();                   /* R3 */
     sh_off_latched(false);                         /* R2 */
     sh_off_latched(true);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
