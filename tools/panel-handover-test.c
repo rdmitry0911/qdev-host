@@ -106,16 +106,19 @@
  *         release answered, the frames going on
  *   L124 D-KMS-OPEN-BEFORE-VFU (laptop journal 2026-12-07/08: the --kms open's connector probe waited 16-27 s in the
  *   kernel before the vfio-user socket was made; the VM's start waited for it):
- *   PH-51 main's start (host_start, the production order) with --kms-standby while the card's open (kms_probe) waits in
+ *   PH-56 main's start (host_start, the production order) with --kms-standby while the card's open (kms_probe) waits in
  *         the kernel model: the vfio-user and control sockets exist within 250 ms, "panel status" answers "standby" within
  *         1 s of the latch (the plugin's setup waits at most 500 ms for the EDID), then a guest's 5 BAR0 reads are
  *         answered within 250 ms each, no master-only ioctl; a "panel take" sent
  *         meanwhile waits for the open, then takes; the plugin was set up without the EDID (bound 0.5 s), the card opened
- *   PH-51b the same start with --kms: once its card is open it takes the panel from the recorded owner
- *   PH-51c (coordinator 2026-12-08, decision (b)) the same start whose card's open fails after its sockets exist: the
+ *   PH-56b the same start with --kms: once its card is open it takes the panel from the recorded owner
+ *   PH-56c (coordinator 2026-12-08, decision (b)) the same start whose card's open fails after its sockets exist: the
  *         instance serves its guest without a panel - one error record (level 0) naming the target and the refusal,
  *         "panel status"/"panel take" answer "err no kms output: probe failed: REASON", BAR0 served, no SET_MASTER,
  *         display-owner and master unchanged
+ *   PH-56d the same start whose probe worker cannot be created (3 times): the card is never opened on the BAR0-serving
+ *         loop - retried on a timer; meanwhile status "standby", BAR0 served, a "panel take" waits and ends "ok taken"
+ *   PH-56e no probe worker ever: after its bounded tries, degraded as PH-56c with "probe failed: no probe thread: ..."
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -170,16 +173,23 @@ static void check(bool ok, const char *what, ...)
 static char dir[256], owner_file[300], panelctl[512];
 static struct kp_model *M;
 
-/* Fault boundary for PH-39 only: fail exactly one transition worker creation in one child.  All other thread creation,
- * including the production host logger, goes to libc.  The shared latch lets the parent wait for the injected failure. */
+/* Fault boundary for PH-39 and PH-56d/e only: fail the next `armed` transition worker creations of one kind (PH-39: one)
+ * in one child.  All other thread creation, including the production host logger, goes to libc.  The shared latch lets
+ * the parent wait for the injected failure. */
 typedef struct { int target_pid, kind, armed, entered; } thread_failure_t;
 static thread_failure_t *thread_failure;
+static bool fail_worker_take(void)                 /* one of the armed failures, if any is left */
+{
+    int a = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+    while (a > 0 && !__atomic_compare_exchange_n(&thread_failure->armed, &a, a - 1, false, __ATOMIC_SEQ_CST,
+                                                 __ATOMIC_SEQ_CST)) {}
+    return a > 0;
+}
 int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
 {
     if (thread_failure && start == kx_thread && thread_failure->kind == (int)kx.kind &&
-        (thread_failure->target_pid == -2 || thread_failure->target_pid == getpid()) &&
-        __atomic_exchange_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST)) {
+        (thread_failure->target_pid == -2 || thread_failure->target_pid == getpid()) && fail_worker_take()) {
         __atomic_store_n(&thread_failure->entered, 1, __ATOMIC_SEQ_CST);
         return EAGAIN;
     }
@@ -196,8 +206,8 @@ static char log_to[320];                           /* PH-25/26: the instance's l
 static char vfu_plugin[512], vfu_client[512];      /* PH-32..: the test-v2 plugin and tools/vfu-test-client */
 static bool with_vfu;                              /* PH-32..: the instance serves a guest's BAR0 (setup_vfu) */
 static bool with_mode64;                           /* PH-50: the connector also lists 64x64 (kpt_mode) */
-static bool real_start;                            /* PH-51: the instance starts as main does (host_start) */
-static int real_start_fail;                        /* PH-51c: its card's open fails with this errno */
+static bool real_start;                            /* PH-56: the instance starts as main does (host_start) */
+static int real_start_fail;                        /* PH-56c: its card's open fails with this errno */
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
@@ -214,7 +224,7 @@ static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg
     host_log_activate();
     opt.control = ctl; opt.vm_name = name;
     kpt_ctl_probe(ctl);                            /* PH-20: a master granted before the socket exists is recorded */
-    if (real_start) {                              /* PH-51: main's own start (host_start); its card opened by kms_probe */
+    if (real_start) {                              /* PH-56: main's own start (host_start); its card opened by kms_probe */
         static char vsock[400];
         snprintf(vsock, sizeof(vsock), "%s/%s-%s/dev.sock", dir, id, dev);
         opt.kms = "/dev/dri/test-card:eDP-1"; opt.kms_standby = kms_mode_arg == 2;
@@ -362,14 +372,14 @@ static bool wait_path(const char *path, int ms)
     for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (access(path, F_OK) == 0) return true;
     return false;
 }
-/* PH-51c: the model's events op by id from index `from` on */
+/* PH-56c: the model's events op by id from index `from` on */
 static int ev_count(int from, char op, int id)
 {
     int n = 0;
     for (int i = from; i < M->nev; i++) n += M->ev[i].op == op && M->ev[i].id == id;
     return n;
 }
-/* PH-51c: how often needle occurs in an instance's log */
+/* PH-56c: how often needle occurs in an instance's log */
 static int log_count(const char *path, const char *needle)
 {
     static char buf[65536];
@@ -541,12 +551,14 @@ static bool latch_wait_entered(int ms)
     return false;
 }
 static void latch_open(void) { __atomic_store_n(&M->latch_release, 1, __ATOMIC_SEQ_CST); }
-static void fail_worker_arm(int pid, kx_kind_t kind)
+/* the next n creations of a `kind` worker fail (PH-39: 1) */
+static void fail_worker_arm_n(int pid, kx_kind_t kind, int n)
 {
     thread_failure->target_pid = pid; thread_failure->kind = kind;
     __atomic_store_n(&thread_failure->entered, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&thread_failure->armed, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&thread_failure->armed, n, __ATOMIC_SEQ_CST);
 }
+static void fail_worker_arm(int pid, kx_kind_t kind) { fail_worker_arm_n(pid, kind, 1); }
 static bool fail_worker_wait(int ms)
 {
     for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(5000))
@@ -1485,7 +1497,7 @@ int main(int argc, char **argv)
         kill(p122, SIGTERM); reap(p122, false);
         kill(p121, SIGTERM); reap(p121, false);
 
-        /* PH-51 L124 D-KMS-OPEN-BEFORE-VFU: main's start (host_start) while the card's open waits in the kernel */
+        /* PH-56 L124 D-KMS-OPEN-BEFORE-VFU: main's start (host_start) while the card's open waits in the kernel */
         {
             char log151[400], g51[400], st51[PANEL_REPLY_MAX], take51[PANEL_REPLY_MAX];
             snprintf(log151, sizeof(log151), "%s/151.log", dir);
@@ -1514,7 +1526,7 @@ int main(int argc, char **argv)
             int during = __atomic_load_n(&M->during_latch, __ATOMIC_SEQ_CST);
             check(entered && socks && sock_ms <= 250 && st_ok && !strcmp(st51, "standby") && st_ms <= 1000 &&
                   g.rc == 0 && g.reads == 5 && g.max_ms <= 250 && still && during == 0 && M->holder == holder0,
-                  "PH-51 the card's open latched (entered %d): the vfio-user and control sockets within %.0f ms (bound "
+                  "PH-56 the card's open latched (entered %d): the vfio-user and control sockets within %.0f ms (bound "
                   "250; made %d), panel status '%s' %.0f ms after the latch (bound 1000: the EDID's 500), the guest's "
                   "BAR0 %d of 5 reads (slowest %.1f ms, exit %d), master-only ioctls meanwhile %d, master %d (before %d)",
                   entered, sock_ms, socks, st_ok ? st51 : "(no answer)", st_ms, g.reads, g.max_ms, g.rc, during,
@@ -1529,11 +1541,11 @@ int main(int argc, char **argv)
             check(!strncmp(take51, "ok taken", 8) && M->holder == p151 && !strcmp(owner(), "151\n") &&
                   !strcmp(status("151"), "owner") && log_has(log151, "the panel's EDID is not known", 1000) &&
                   log_has(log151, "eDP-1: crtc 37", 1000),
-                  "PH-51 then: the \"panel take\" sent meanwhile waited for the open: '%s' after %.0f ms; master %d (151 "
+                  "PH-56 then: the \"panel take\" sent meanwhile waited for the open: '%s' after %.0f ms; master %d (151 "
                   "is %d), display-owner '%s'; the plugin set up without the EDID and the card opened (log %s)", take51,
                   take_ms, M->holder, p151, owner(), log151);
             latch_arm(-1, KP_LATCH_NONE);
-            /* PH-51b the same start with --kms (no latch): once open, it takes the panel from the recorded owner */
+            /* PH-56b the same start with --kms (no latch): once open, it takes the panel from the recorded owner */
             real_start = true;
             pid_t p152 = spawn("152", "gpu0r", 1, false);
             real_start = false;
@@ -1541,10 +1553,10 @@ int main(int argc, char **argv)
             for (double t1 = now_ms(); now_ms() - t1 < 5000 && !took; usleep(20000))
                 took = M->holder == p152 && !strcmp(owner(), "152\n");
             check(took && !strcmp(status("152"), "owner") && !strcmp(status("151"), "standby"),
-                  "PH-51b the start with --kms takes the panel once its card is open: master %d (152 is %d), display-owner "
+                  "PH-56b the start with --kms takes the panel once its card is open: master %d (152 is %d), display-owner "
                   "'%s', 151 %s", M->holder, p152, owner(), status("151"));
 
-            /* PH-51c (coordinator 2026-12-08, decision (b): a panel fault never costs the guest its device) the start
+            /* PH-56c (coordinator 2026-12-08, decision (b): a panel fault never costs the guest its device) the start
              * with --kms whose card's open fails (ENOENT) after its sockets exist: the instance goes on without a
              * panel - one error record naming the target and the refusal; "panel status" and "panel take" answer
              * "err no kms output: probe failed: ..."; the guest's BAR0 is served; no SET_MASTER, no record write:
@@ -1583,12 +1595,103 @@ int main(int argc, char **argv)
                       g3.reads == 5 && g3.max_ms <= 250 && logged && alive && !strcmp(owner(), own53) &&
                       M->holder == holder53 && ev_count(ev53, 'S', p153) == 0 &&
                       log_count(log153, "kms: display-owner ") == 0,   /* panel_publish's line (a record write) */
-                      "PH-51c the card's open failed after the sockets (entered %d, sockets %d): panel status '%s', panel "
+                      "PH-56c the card's open failed after the sockets (entered %d, sockets %d): panel status '%s', panel "
                       "take '%s'; the guest's BAR0 %d of 5 (slowest %.1f ms, exit %d); the error record %d; alive %d; "
                       "display-owner '%s' (was '%s'), master %d (was %d), SET_MASTER by 153 %d, record writes %d (log %s)",
                       ent53, socks53, st53, tk53, g3.reads, g3.max_ms, g3.rc, logged, alive, owner(), own53, M->holder,
                       holder53, ev_count(ev53, 'S', p153), log_count(log153, "kms: display-owner "), log153);
                 kill(p153, SIGTERM); reap(p153, false);
+            }
+
+            /* PH-56d (the KX_SCANOUT HOLD 20261208T065545Z finding 2, applied to KX_PROBE) the start whose probe
+             * worker cannot be created (3 creations fail): the card is never opened on the BAR0-serving loop - its
+             * open is tried again on a timer; meanwhile status answers "standby", the guest's BAR0 is served and a
+             * "panel take" waits for the open (not run on the unopened card); once the worker runs (its open latched,
+             * then released) the take ends "ok taken" */
+            {
+                char log154[400], g54[400], cs54[400], st54[PANEL_REPLY_MAX] = "", tk54[PANEL_REPLY_MAX] = "";
+                char rel54[PANEL_REPLY_MAX] = "";
+                request_within("152", "panel release", rel54, sizeof(rel54), 2000);   /* a free panel to take */
+                snprintf(log154, sizeof(log154), "%s/154.log", dir);
+                snprintf(g54, sizeof(g54), "%s/154.guest", dir);
+                snprintf(vs, sizeof(vs), "%s/154-gpu0r/dev.sock", dir);
+                snprintf(cs54, sizeof(cs54), "%s/154-gpu0r/control.sock", dir);
+                latch_arm(-2, KP_LATCH_PROBE);
+                fail_worker_arm_n(-2, KX_PROBE, 3);
+                snprintf(log_to, sizeof(log_to), "%s", log154);
+                real_start = true;
+                pid_t p154 = spawn("154", "gpu0r", 2, false);
+                real_start = false; log_to[0] = 0;
+                bool socks54 = wait_path(vs, 1000) && wait_path(cs54, 1000);
+                areq_t take54 = async_request("154", "panel take", 0, 10000);
+                bool failed54 = fail_worker_wait(3000);
+                bool ent54 = latch_wait_entered(5000);
+                bool st_ok54 = request_within("154", "panel status", st54, sizeof(st54), 1000);
+                pid_t gp54 = bar0_guest("154", 0, 5, 250, 20, g54);
+                guest_t g4 = bar0_result(gp54, g54);
+                bool still54 = !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST);
+                int left54 = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+                latch_open();
+                double tk54_ms = async_result(take54, tk54, sizeof(tk54));
+                char st54b[PANEL_REPLY_MAX];
+                for (double t1 = now_ms(); now_ms() - t1 < 5000 && !request_within("154", "panel status", st54b,
+                                                                                  sizeof(st54b), 250);) usleep(20000);
+                latch_arm(-1, KP_LATCH_NONE);
+                check(!strcmp(rel54, "ok released") && socks54 && failed54 && ent54 && left54 == 0 && st_ok54 &&
+                      !strcmp(st54, "standby") && still54 &&
+                      g4.rc == 0 && g4.reads == 5 && g4.max_ms <= 250 && !strncmp(tk54, "ok taken", 8) &&
+                      M->holder == p154 && !strcmp(owner(), "154\n") &&
+                      log_count(log154, "kms: panel open: cannot start thread") == 3 &&
+                      log_has(log154, "eDP-1: crtc 37", 1000),
+                      "PH-56d (152 released: '%s') the probe worker's creation failed 3 times (sockets %d, failed %d, "
+                      "armed left %d): its open "
+                      "on the worker after all (entered %d); meanwhile panel status '%s', the guest's BAR0 %d of 5 (slowest "
+                      "%.1f ms, exit %d), latch still held %d; the take sent meanwhile '%s' after %.0f ms; master %d (154 "
+                      "is %d), display-owner '%s'; creation failures logged %d (log %s)",
+                      rel54, socks54, failed54, left54, ent54, st_ok54 ? st54 : "(no answer)", g4.reads, g4.max_ms, g4.rc,
+                      still54, tk54, tk54_ms, M->holder, p154, owner(), log_count(log154, "kms: panel open: cannot start thread"),
+                      log154);
+                kill(p154, SIGTERM); reap(p154, false);
+            }
+
+            /* PH-56e the probe worker can never be created (every try fails): after its bounded tries the instance
+             * degrades as PH-56c (decision (b)) - the error record names the target and the reason, panel status
+             * answers "err no kms output: probe failed: no probe thread: ...", the guest's BAR0 is served, no
+             * SET_MASTER, display-owner and master unchanged */
+            {
+                char log155[400], g55[400], own55[64], st55[PANEL_REPLY_MAX] = "";
+                static const char want55[] = "err no kms output: probe failed: no probe thread: cannot start thread "
+                                             "(Resource temporarily unavailable) in ";
+                snprintf(log155, sizeof(log155), "%s/155.log", dir);
+                snprintf(g55, sizeof(g55), "%s/155.guest", dir);
+                snprintf(own55, sizeof(own55), "%s", owner());
+                int holder55 = M->holder, ev55 = M->nev;
+                fail_worker_arm_n(-2, KX_PROBE, 1000);
+                snprintf(log_to, sizeof(log_to), "%s", log155);
+                real_start = true;
+                pid_t p155 = spawn("155", "gpu0r", 1, false);
+                real_start = false; log_to[0] = 0;
+                for (double t1 = now_ms(); now_ms() - t1 < 5000 && strncmp(st55, want55, sizeof(want55) - 1);
+                     usleep(20000))
+                    if (!request_within("155", "panel status", st55, sizeof(st55), 250)) st55[0] = 0;
+                int left55 = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST);
+                pid_t gp55 = bar0_guest("155", 0, 5, 250, 20, g55);
+                guest_t g5 = bar0_result(gp55, g55);
+                bool logged55 = log_has(log155, "qdev-host: error: kms: --kms /dev/dri/test-card:eDP-1: probe failed: "
+                                                "no probe thread: cannot start thread", 1000);
+                bool alive55 = waitpid(p155, NULL, WNOHANG) == 0;
+                int tries55 = 1000 - left55;
+                check(!strncmp(st55, want55, sizeof(want55) - 1) && tries55 >= 2 && tries55 <= 20 && g5.rc == 0 &&
+                      g5.reads == 5 && g5.max_ms <= 250 && logged55 && alive55 && !strcmp(owner(), own55) &&
+                      M->holder == holder55 && ev_count(ev55, 'S', p155) == 0 &&
+                      log_count(log155, "kms: display-owner ") == 0,
+                      "PH-56e no probe worker ever (%d creations tried, bound 20): panel status '%s'; the guest's BAR0 %d "
+                      "of 5 (slowest %.1f ms, exit %d); the error record %d; alive %d; display-owner '%s' (was '%s'), "
+                      "master %d (was %d), SET_MASTER by 155 %d, record writes %d (log %s)",
+                      tries55, st55, g5.reads, g5.max_ms, g5.rc, logged55, alive55, owner(), own55, M->holder, holder55,
+                      ev_count(ev55, 'S', p155), log_count(log155, "kms: display-owner "), log155);
+                kill(p155, SIGTERM); reap(p155, false);
             }
             kill(p152, SIGTERM); reap(p152, false);
             kill(p151, SIGTERM); reap(p151, false);

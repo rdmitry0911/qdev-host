@@ -205,7 +205,7 @@ static void kp_connector(void *c);
 #include "kms-cursor-test.c"
 #undef main
 #ifdef KPT_LIB
-static int kp_card_errno;                          /* PH-51c: the card's open fails with this (after the latch) */
+static int kp_card_errno;                          /* PH-56c: the card's open fails with this (after the latch) */
 static int kp_open(const char *path)
 {
     (void)path;
@@ -977,7 +977,7 @@ void kpt_device(const char *card)
     t_modes[0] = mode_of(MW, MH, true); t_nmodes = 1;
     kp_card_path = card;
 }
-/* L124 D-KMS-OPEN-BEFORE-VFU PH-51c: this process's card open fails with e (0: opens) */
+/* L124 D-KMS-OPEN-BEFORE-VFU PH-56c: this process's card open fails with e (0: opens) */
 void kpt_card_fail(int e) { kp_card_errno = e; }
 kms_t *kpt_sink(void)
 {
