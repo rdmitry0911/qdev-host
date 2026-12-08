@@ -94,6 +94,17 @@ bool kms_scanout_snapshot(kms_t *k, struct _GBytes *pix, uint32_t w, uint32_t h,
 void kms_set_source(kms_t *k, const uint8_t *pix, uint32_t stride) { (void)k; (void)pix; (void)stride; }
 void kms_update(kms_t *k, const uint8_t *p, uint32_t st, int x, int y, int w, int h)
 { (void)k; (void)p; (void)st; (void)x; (void)y; (void)w; (void)h; }
+/* L118 KMS-OWNER-FRAME-IOCTLS R4 (kms-sink.h): this double never models a zero-copy exit that turned the CRTC off, so
+ * no update owes the copied mode set and the resume transition is unreachable here.  The real resume path (SETCRTC on
+ * a KX_SCANOUT thread) is kms-zc-scale-host-test's SH-17/17b, against the real sink; this is not that evidence. */
+bool kms_update_owes_mode(const kms_t *k) { (void)k; return false; }
+void kms_update_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride)
+{
+    (void)k; (void)pix; (void)stride;
+    fprintf(stderr, "kms-host-fetch-contract double: kms_update_snapshot reached, but kms_update_owes_mode is false "
+            "here: unreachable test-double operation\n");
+    abort();
+}
 void kms_cursor(kms_t *k, const uint32_t *p, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy,
                 bool d, bool v, int32_t x, int32_t y)
 { (void)k; (void)p; (void)w; (void)h; (void)hx; (void)hy; (void)d; (void)v; (void)x; (void)y; }

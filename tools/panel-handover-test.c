@@ -130,8 +130,9 @@
  *         with both the current protocol and the previous-protocol proxy
  *   L118 D-KMS-OWNER-FRAME-IOCTLS (stand SMOKE-22 runs B/C, 2026-12-08: the guest's wake mode set held the main loop
  *   0.48 s, twice):
- *   PH-50n (R4 coverage) "panel take notify" while that mode set is latched: no line meanwhile; a 500 ms first-line
- *         bound ends PENDING (not refused); a waiting caller gets "accepted", then "ok taken" once the latch opened
+ *   PH-50n (R4 coverage) "panel take notify" while that mode set is latched: a 500 ms first-line bound ends PENDING
+ *         (not refused); a waiting caller's call has not returned after 1.5 s (its helper still running), then it
+ *         gets "accepted" and "ok taken" once the latch opened
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -1938,10 +1939,11 @@ int main(int argc, char **argv)
         kill(p125, SIGTERM); reap(p125, false);
 
         /* PH-50n (L118 R4; audit HOLD 20261208T114832Z coverage note): "panel take notify" (L124 failover R2) arriving
-         * while the guest's mode set (a KX_SCANOUT) is latched in the kernel waits behind it like "panel take": no
-         * line meanwhile (no "err busy"); a caller whose first-line bound (500 ms) ends first gets PANEL_TAKE_PENDING,
-         * not a refusal (so a failover caller asks no other target); a caller that waits gets "accepted", then
-         * "ok taken" (the owner's own mode, the 64x64 the transition set) once the latch opened. */
+         * while the guest's mode set (a KX_SCANOUT) is latched in the kernel waits behind it like "panel take": a
+         * caller whose first-line bound (500 ms) ends first gets PANEL_TAKE_PENDING ("sent; no answer in time"), not a
+         * refusal (so a failover caller asks no other target); a caller that waits has not returned after 1.5 s (its
+         * helper process is still running: WNOHANG; this shows no completed call, not which lines it read), then
+         * gets "accepted" and "ok taken" (the owner's own mode, the 64x64 the transition set) once the latch opened. */
         latch_arm(-1, KP_LATCH_NONE);
         with_mode64 = true;
         char log128[sizeof(log_to)], wlog128[400];
@@ -1999,8 +2001,8 @@ int main(int argc, char **argv)
         }
         check(up128 && held128 && wrc128 == 0 && ent128 && rc_n[0] == PANEL_TAKE_PENDING && !acc_n[0] && waiting,
               "PH-50n \"panel take notify\" while the guest's mode set is latched (owner %d, entered %d): the 500 ms "
-              "caller got PENDING (%d, accepted %d, '%s' after %.0f ms), not a refusal; the waiting caller had no "
-              "line after 1.5 s (%d)", held128, ent128, rc_n[0], acc_n[0], rep_n[0], ms_n[0], waiting);
+              "caller got PENDING (%d, accepted %d, '%s' after %.0f ms), not a refusal; the waiting caller's call had "
+              "not returned after 1.5 s (%d)", held128, ent128, rc_n[0], acc_n[0], rep_n[0], ms_n[0], waiting);
         check(rc_n[1] == PANEL_TAKE_TAKEN && acc_n[1] && !strcmp(rep_n[1], "ok taken 64x64@60") && M->holder == p128,
               "PH-50n then, the latch opened: the waiting caller got \"accepted\" and '%s' (%d, accepted %d, after %.0f "
               "ms); master %d (128 is %d)", rep_n[1], rc_n[1], acc_n[1], ms_n[1], M->holder, p128);
