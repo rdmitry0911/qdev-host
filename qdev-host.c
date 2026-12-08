@@ -132,8 +132,10 @@ static void host_log_record(const char *fmt, ...)
     char body[QDP_FORMAT_INPUT_MAX + 1];
     qdp_format_result formatted;
     qdp_host_async_record_v2 record = {
+        /* qdev-host's own threads only (the plugin's log goes to stderr directly): a record that meets the consumer's
+         * pop waits for the queue lock (<= 2 ms) instead of being refused, e.g. print_stats' back-to-back lines (D9). */
         .base = { .size = sizeof(record), .version = QDP_HOST_ASYNC_RECORD_V2,
-                  .status = &host_log_status, .level = 2 },
+                  .status = &host_log_status, .level = 2, .flags = QDP_HOST_LOG_ADMIT_WAIT },
     };
     int saved_errno = errno;
     va_list ap;
@@ -785,6 +787,9 @@ static void print_stats(bool reset)
             g_hash_table_size(dma_map), dma_bytes >> 20, hstat.quiesce, hstat.cursor_sent, __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), disp.flips);
     char intx[1024];
     if (*plugin_intx_tokens(intx, sizeof(intx))) LOG("stats: plugin %s", intx);
+    uint64_t lw, lr, lmax;   /* D9: what the bounded admission wait of qdev-host's own records cost (process total) */
+    if (host_logger && qdp_host_async_admit_stats_v1(host_logger, &lw, &lr, &lmax) == 0)
+        LOG("stats: log admission: waits %" PRIu64 " refused %" PRIu64 " max %.3f ms", lw, lr, lmax / 1e6);
     if (kms && !kx.held) kms_stats(kms, stderr, reset);   /* L124: a held sink is the transition's */
     if (reset) memset(&tstat, 0, sizeof(tstat));
 }
