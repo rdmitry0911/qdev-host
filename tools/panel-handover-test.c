@@ -214,7 +214,8 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int latch_op, latch_entered, latch_release, during_latch;
 };
 enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
-       KP_LATCH_DROP_DONE, KP_LATCH_PROBE };   /* as tools/kms-panel-test.c (R7: right after DROP_MASTER's outcome) */
+       KP_LATCH_DROP_DONE, KP_LATCH_PROBE, KP_LATCH_PROBE_CONN };   /* as tools/kms-panel-test.c (R7: right after
+                                                                         * DROP_MASTER's outcome; R8: the probe's two) */
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
@@ -2545,14 +2546,16 @@ int main(int argc, char **argv)
         kill(p122, SIGTERM); reap(p122, false);
         kill(p121, SIGTERM); reap(p121, false);
 
-        /* PH-58 L124 D-KMS-OPEN-BEFORE-VFU: main's start (host_main_start) while the card's open waits in the kernel */
+        /* PH-58 L124 D-KMS-OPEN-BEFORE-VFU: main's start (host_main_start) while the card's probe waits in the kernel.
+         * R8: the wait is the probe's GETCONNECTOR (KP_LATCH_PROBE_CONN, after the open's master is dropped: the
+         * laptop's 16-27 s); the open's own window before that drop is PH-63 */
         {
             char log151[400], g51[400], st51[PANEL_REPLY_MAX], take51[PANEL_REPLY_MAX];
             snprintf(log151, sizeof(log151), "%s/151.log", dir);
             snprintf(g51, sizeof(g51), "%s/151.guest", dir);
             snprintf(vs, sizeof(vs), "%s/151-gpu0r/dev.sock", dir);
             int holder0 = M->holder;
-            latch_arm(-2, KP_LATCH_PROBE);
+            latch_arm(-2, KP_LATCH_PROBE_CONN);
             snprintf(log_to, sizeof(log_to), "%s", log151);
             real_start = true;
             pid_t p151 = spawn("151", "gpu0r", 2, false);
@@ -2654,8 +2657,9 @@ int main(int argc, char **argv)
             /* PH-58d (the KX_SCANOUT HOLD 20261208T065545Z finding 2, applied to KX_PROBE) the start whose probe
              * worker cannot be created (3 creations fail): the card is never opened on the BAR0-serving loop - its
              * open is tried again on a timer; meanwhile status answers "standby", the guest's BAR0 is served and a
-             * "panel take" waits for the open (not run on the unopened card); once the worker runs (its open latched,
-             * then released) the take ends "ok taken" */
+             * "panel take" waits for the open (not run on the unopened card); once the worker runs (its probe latched,
+             * then released) the take ends "ok taken".  R8: latched at the probe's GETCONNECTOR (after the open's
+             * implicit master on the free panel was dropped; the window before the drop is PH-63) */
             {
                 char log154[400], g54[400], cs54[400], st54[PANEL_REPLY_MAX] = "", tk54[PANEL_REPLY_MAX] = "";
                 char rel54[PANEL_REPLY_MAX] = "";
@@ -2664,7 +2668,7 @@ int main(int argc, char **argv)
                 snprintf(g54, sizeof(g54), "%s/154.guest", dir);
                 snprintf(vs, sizeof(vs), "%s/154-gpu0r/dev.sock", dir);
                 snprintf(cs54, sizeof(cs54), "%s/154-gpu0r/control.sock", dir);
-                latch_arm(-2, KP_LATCH_PROBE);
+                latch_arm(-2, KP_LATCH_PROBE_CONN);
                 fail_worker_arm_n(-2, KX_PROBE, 3);
                 snprintf(log_to, sizeof(log_to), "%s", log154);
                 real_start = true;
@@ -2867,6 +2871,128 @@ int main(int argc, char **argv)
                   "PH-62 C6 qdev-panelctl status: waiting exit %d '%s'; two answering exit %d '%s'; gone exit %d '%s'; an "
                   "unformable socket pattern exit %d '%.160s'", e1, o1, e2, o2, e3, o3, e4, o);
             panel_owner_write(owner_file, NULL);
+        }
+    }
+
+    /* L124 D-KMS-OPEN-BEFORE-VFU R8 (OBV audit HOLD 20261208T172240Z) PH-63/64: main's start (host_main_start) with
+     * its card's probe on the transition thread.  No instance holds master and no display-owner is recorded here */
+    if (vfu_plugin[0]) {
+        const char *WAITP = PANEL_STATUS_WAITING;
+        unlink(owner_file);
+        for (double t1 = now_ms(); now_ms() - t1 < 3000 && M->holder != -1;) usleep(20000);
+        /* PH-63 (finding 2): the first open of the card while no file holds master is master (the DRM double: Linux
+         * drm_master_open) until kms_probe's drop.  In that window (KP_LATCH_PROBE: after the acquisition, before the
+         * drop) "panel status" must not answer a proof of free: (a) 190's own status is the interim "waiting: " line,
+         * not "standby"; (b) with 190's two sockets (its gpu0r instance and a stand-in 190-gpu1r answering "standby")
+         * the take-present R8 decision of a starting --kms instance 191 must not conclude free (no SET_MASTER by 191
+         * while 190 holds master) */
+        {
+            char sp[400], st[PANEL_REPLY_MAX] = "", log190[400], log191[400];
+            const bool pre = M->holder == -1;
+            snprintf(sp, sizeof(sp), "%s/190-gpu1r/control.sock", dir);
+            snprintf(log190, sizeof(log190), "%s/190-ph63.log", dir);
+            snprintf(log191, sizeof(log191), "%s/191-ph63.log", dir);
+            int wr = panel_owner_write(owner_file, "190");
+            pid_t peer = script_peer(sp, "standby\n", "standby\n", 0, 0);
+            latch_arm(-2, KP_LATCH_PROBE);
+            snprintf(log_to, sizeof(log_to), "%s", log190);
+            int ev0 = M->nev;
+            real_start = true;
+            pid_t p190 = spawn("190", "gpu0r", 2, false);
+            real_start = false; log_to[0] = 0;
+            bool ent = latch_wait_entered(5000);
+            bool implicit = M->holder == p190 && ev_find(ev0, 'O', p190) >= 0;
+            char cs[400];
+            snprintf(cs, sizeof(cs), "%s/190-gpu0r/control.sock", dir);
+            bool sock = wait_path(cs, 1000);
+            /* the first line as sent (hc_request): panel_request reads on past the interim line to the final one */
+            bool st_ok = hc_request("190", "panel status", st, sizeof(st), 1000);
+            check(pre && wr == 0 && ent && implicit && sock && st_ok && !strncmp(st, WAITP, strlen(WAITP)),
+                  "PH-63a the card's open made 190 master (entered %d, master %d, 190 is %d, open event %d) and its drop "
+                  "is not done: panel status '%s' (want the interim \"%s\" line, never \"standby\"); no holder before %d",
+                  ent, M->holder, p190, ev_find(ev0, 'O', p190), st_ok ? st : "(no answer)", WAITP, pre);
+            int ev1 = M->nev;
+            snprintf(log_to, sizeof(log_to), "%s", log191);
+            pid_t p191 = spawn("191", "gpu0r", 1, true);
+            log_to[0] = 0;
+            for (double t1 = now_ms(); now_ms() - t1 < 1500;) usleep(20000);
+            int s191 = ev_find(ev1, 's', p191), S191 = ev_find(ev1, 'S', p191);
+            bool still = !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST) && M->holder == p190;
+            check(still && s191 < 0 && S191 < 0,
+                  "PH-63b with 190 master in its open (still %d) and 190's two sockets (gpu0r, gpu1r standby): 191's start "
+                  "made no SET_MASTER (refused event %d, granted event %d) - it did not conclude free (log %s)",
+                  still, s191, S191, log191);
+            latch_open();
+            latch_arm(-1, KP_LATCH_NONE);
+            kill(p191, SIGTERM); reap(p191, true);
+            kill(p190, SIGTERM); reap(p190, true);
+            kill(peer, SIGKILL); waitpid(peer, NULL, 0);
+            unlink(sp);
+            unlink(owner_file);
+            for (double t1 = now_ms(); now_ms() - t1 < 3000 && M->holder != -1;) usleep(20000);
+        }
+        /* PH-64 (finding 1): a --kms start (not standby) whose probe is under way (latched at its GETCONNECTOR, after
+         * the open's master was dropped) queues the panel commands sent meanwhile; once the card is open, the start's
+         * own take and those commands have one order: the startup take completes first, then each queued command runs
+         * against its outcome.  (a) a queued "panel release": its reply must be the final state - after "ok released"
+         * the instance never takes the panel again without a request; (b) a queued "panel take notify" whose own take
+         * worker cannot be created: a refusal must not be followed by this instance's own startup take (the failover
+         * that sent it would ask the next candidate while that take was still possible).  Controls: (c) a queued
+         * "panel take" ends "ok taken" with this instance master; (d) the start with no command takes the panel */
+        static const char *const what[] = { "release", "take notify", "take", NULL };
+        for (int v = 0; v < 4; v++) {
+            char id[8], log64[400], rep[PANEL_REPLY_MAX] = "", st[PANEL_REPLY_MAX] = "";
+            snprintf(id, sizeof(id), "%d", 200 + v);
+            snprintf(log64, sizeof(log64), "%s/%s-ph64.log", dir, id);
+            const bool pre = M->holder == -1;
+            latch_arm(-2, KP_LATCH_PROBE_CONN);
+            if (v == 1) fail_worker_arm(-2, KX_TAKE);
+            snprintf(log_to, sizeof(log_to), "%s", log64);
+            int ev0 = M->nev;
+            real_start = true;
+            pid_t p = spawn(id, "gpu0r", 1, false);
+            real_start = false; log_to[0] = 0;
+            bool ent = latch_wait_entered(5000);
+            char cs[400];
+            snprintf(cs, sizeof(cs), "%s/%s-gpu0r/control.sock", dir, id);
+            bool sock = wait_path(cs, 1000);
+            areq_t a = { -1, -1 };
+            if (what[v]) {
+                char line[64];
+                snprintf(line, sizeof(line), "panel %s", what[v]);
+                a = async_request(id, line, 0, 10000);
+                usleep(300 * 1000);                /* the line is read and queued behind the probe */
+            }
+            latch_open();
+            double ms = what[v] ? async_result(a, rep, sizeof(rep)) : 0;
+            /* events by the time the reply was read here: informative only (the reply may have been written earlier);
+             * the oracle is the final state 1.5 s later - a startup take after the reply would have left p master */
+            const int ev_rep = M->nev;
+            for (double t1 = now_ms(); now_ms() - t1 < 1500;) usleep(20000);   /* any later startup take */
+            latch_arm(-1, KP_LATCH_NONE);
+            int failed_left = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST);
+            snprintf(st, sizeof(st), "%s", status(id));
+            int set_after = ev_find(ev_rep, 'S', p), set_any = ev_find(ev0, 'S', p);
+            bool ok;
+            if (v == 0)
+                ok = !strcmp(rep, "ok released") && M->holder != p && !strcmp(st, "standby");
+            else if (v == 1)                       /* a refusal: never followed by this instance's own take */
+                ok = strncmp(rep, "err", 3) ? (!strcmp(rep, "accepted") || !strncmp(rep, "ok taken", 8)) && M->holder == p
+                                            : M->holder != p && !strcmp(st, "standby");
+            else
+                ok = (v == 3 || !strncmp(rep, "ok taken", 8)) && set_any >= 0 && M->holder == p && !strcmp(st, "owner");
+            check(pre && ent && sock && ok,
+                  "PH-64%c %s: queued '%s' replied '%s' after %.0f ms; SET_MASTER by %s after that reply: event %d (any: "
+                  "%d); master %d (%s is %d), panel status '%s'%s (entered %d, socket %d, no holder before %d; log %s)",
+                  'a' + v, v == 0 ? "a queued release is the final state" : v == 1 ? "a refused queued take is not "
+                  "followed by the startup take" : v == 2 ? "control: a queued take" : "control: the start alone",
+                  what[v] ? what[v] : "-", rep, ms, id, set_after, set_any, M->holder, id, p, st,
+                  v == 1 ? (failed_left ? " (the take worker's failure not used)" : " (the take worker failed)") : "",
+                  ent, sock, pre, log64);
+            kill(p, SIGTERM); reap(p, true);
+            unlink(owner_file);
+            for (double t1 = now_ms(); now_ms() - t1 < 3000 && M->holder != -1;) usleep(20000);
         }
     }
 
