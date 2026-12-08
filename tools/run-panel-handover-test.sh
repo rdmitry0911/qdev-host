@@ -18,7 +18,8 @@ cc $cflags -c qdp-log-format.c -o "$output_dir/fmt.o"
 cc $cflags -c screen-dump.c -o "$output_dir/dump.o"
 cc $cflags -c panel-owner.c -o "$output_dir/owner.o"
 # R9 (PH-64): --wrap of send, read, panel_owner_write_within and panel_owner_clear_if_within - pass-through, with the
-# test-only order markers of PH-64's instances (panel-handover-test.c mark_ev)
+# test-only order markers of PH-64's instances (panel-handover-test.c mark_ev); --wrap=send is also L118 PH-63j/k's gate
+# (one instance's "panel take notify" held after it was sent; every other send unchanged)
 cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -Wl,--wrap=pthread_create -Wl,--wrap=send \
   -Wl,--wrap=read -Wl,--wrap=panel_owner_write_within -Wl,--wrap=panel_owner_clear_if_within \
   -o "$output_dir/panel-handover-test" \
