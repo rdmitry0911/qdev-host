@@ -40,7 +40,13 @@
  *         than the hold and within 2.5 s; the producer's listener is gone, no orphan is reported, and the next frame is
  *         fetched (progress): the Off reached the producer before the process ended
  *   XP-05 control, bounded: the same with a hold (4 s) past any wait for it: the process still exits 0 within 2.5 s, and
- *         the producer reports the close as not acknowledged off and fetches nothing (no terminal fabricated)
+ *         the producer reports the close as not acknowledged off and fetches nothing (no terminal fabricated); the
+ *         exit reports that flush still pending: delivery and producer custody unknown
+ * L118 D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z: the drain counted flush callbacks, not deliveries):
+ *   XP-06 control: every send of the worker fails (EPIPE) from disp_free on: the process exits 0 within 2.5 s and the
+ *         producer reports the close as not acknowledged off and fetches nothing; the exit must not read as a completed
+ *         hand-over: it reports the failed Off/close flush, delivery and producer custody unknown
+ *   (XP-04 also: a delivered Off is reported neither failed nor pending)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -60,22 +66,31 @@
 static pthread_t xp_main_thread;
 static gint64 xp_hold_until;
 static int xp_hold_ms;
-static void xp_gate(void)
+static int xp_fail;                        /* D-U6B-ORDERLY-CUSTODY (drain accounting): sends refused (EPIPE) */
+/* false: this send fails (EPIPE), as a socket whose peer is gone */
+static bool xp_gate(void)
 {
+    if (pthread_equal(pthread_self(), xp_main_thread)) return true;
+    if (__atomic_load_n(&xp_fail, __ATOMIC_ACQUIRE)) {
+        static const char m[] = "xproc gate: a send failed (EPIPE)\n";
+        if (write(2, m, sizeof(m) - 1) < 0) {}
+        return false;
+    }
     const gint64 u = __atomic_load_n(&xp_hold_until, __ATOMIC_ACQUIRE);
-    if (!u || pthread_equal(pthread_self(), xp_main_thread)) return;
+    if (!u) return true;
     static const char m[] = "xproc gate: a send held\n";
     if (write(2, m, sizeof(m) - 1) < 0) {}
     for (gint64 n; (n = g_get_monotonic_time()) < u;) g_usleep((gulong)(u - n));
+    return true;
 }
 ssize_t send(int fd, const void *b, size_t n, int fl)
 {
-    xp_gate();
+    if (!xp_gate()) { errno = EPIPE; return -1; }
     return syscall(SYS_sendto, fd, b, n, fl, NULL, 0);
 }
 ssize_t sendmsg(int fd, const struct msghdr *m, int fl)
 {
-    xp_gate();
+    if (!xp_gate()) { errno = EPIPE; return -1; }
     return syscall(SYS_sendmsg, fd, m, fl);
 }
 /* the disp-follow double: the slot attached on the DRM double's lease; disp_free is the lease close (its hook first) */
@@ -85,7 +100,8 @@ static struct disp xp_d;
 disp_t *disp_new(const disp_cfg_t *cfg) { xp_d.cfg = *cfg; return &xp_d; }
 void disp_free(disp_t *d)
 {
-    __atomic_store_n(&xp_hold_until, g_get_monotonic_time() + (gint64)xp_hold_ms * 1000, __ATOMIC_RELEASE);
+    if (xp_hold_ms < 0) __atomic_store_n(&xp_fail, 1, __ATOMIC_RELEASE);   /* HOLD_MS -1: every send fails from here */
+    else __atomic_store_n(&xp_hold_until, g_get_monotonic_time() + (gint64)xp_hold_ms * 1000, __ATOMIC_RELEASE);
     if (d && d->cfg.lease_closing) d->cfg.lease_closing(d->cfg.lease_ctx, L.lfd, KL_CRTC);
 }
 bool disp_wakeup(disp_t *d, bool hotplug) { (void)d; (void)hotplug; return true; }
@@ -423,6 +439,9 @@ int main(int argc, char **argv)
     /* XP-04 */
     xp_exit_t e = recv_exit_case(300);
     bool exit0 = e.st >= 0 && WIFEXITED(e.st) && WEXITSTATUS(e.st) == 0;
+    /* D-U6B-DRAIN-ACCOUNTING: delivered, so the exit reports no failed or pending flush (no false alarm) */
+    const bool quiet4 = !dlog_has("flush(es) failed") && !dlog_has("still pending");
+    CHECK(quiet4, "XP-04 the exit reports no failed and no pending Off/close flush (%d)", quiet4);
     CHECK(e.setup && exit0 && e.held && e.ms >= 300 && e.ms < 2500 && e.gone && e.orphans == 0 && e.progress,
           "XP-04 orderly qdev-disp exit (SIGTERM) after an acknowledged off, its Off's send held 300 ms: setup %d; the "
           "process exits 0 (status 0x%x) in %.0f ms (no earlier than the hold, within 2.5 s), a send was held (%d); the "
@@ -437,7 +456,26 @@ int main(int argc, char **argv)
           "held 4 s, past any wait for it: setup %d; the process still exits 0 (status 0x%x) within 2.5 s (%.0f ms); the "
           "producer's listener gone (%d), reported as not acknowledged off (%d, expected 1), nothing fetched after it "
           "(%d): no terminal fabricated", b.setup, (unsigned)b.st, b.ms, b.gone, b.orphans, b.progress);
+    /* D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): the hold was entered, and a flush still pending at the deadline
+     * is reported as such - delivery and the producer's custody unknown, not asserted either way */
+    const bool pend5 = dlog_has("still pending") && dlog_has("delivery and producer custody unknown");
+    CHECK(b.held && pend5, "XP-05 the send was held (%d); the exit reports its flush still pending, delivery and producer "
+          "custody unknown (%d)", b.held, pend5);
     if (failures > fail4) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-05)\n%s----\n", ds); }
+    /* XP-06 */
+    const int fail5 = failures;
+    xp_exit_t c = recv_exit_case(-1);
+    exit0 = c.st >= 0 && WIFEXITED(c.st) && WEXITSTATUS(c.st) == 0;
+    const bool refused6 = dlog_has("xproc gate: a send failed (EPIPE)");
+    const bool said6 = dlog_has("flush(es) failed") && dlog_has("delivery and producer custody unknown");
+    CHECK(c.setup && exit0 && refused6 && c.ms < 2500 && c.gone && c.orphans == 1 && !c.progress,
+          "XP-06 control: the Off's send fails (EPIPE) from the exit on: setup %d; the process exits 0 (status 0x%x) "
+          "within 2.5 s (%.0f ms), a send refused (%d); the producer's listener gone (%d), reported as not acknowledged "
+          "off (%d, expected 1), nothing fetched after it (%d)", c.setup, (unsigned)c.st, c.ms, refused6, c.gone,
+          c.orphans, c.progress);
+    CHECK(said6, "XP-06 the exit does not report a completed custody hand-over: its failed Off/close flush is reported, "
+          "delivery and producer custody unknown (%d)", said6);
+    if (failures > fail5) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-06)\n%s----\n", ds); }
 
     if (failures) {
         g_autofree char *hs = slurp(hlog), *ps = slurp(plog);
