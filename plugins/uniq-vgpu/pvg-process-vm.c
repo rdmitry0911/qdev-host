@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/udmabuf.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1154,6 +1155,10 @@ typedef struct AgfxOrdinaryPhysicalSpan {
     uint32_t task_id, resource_id;
     uint64_t task_epoch, object_epoch, source_va;
     bool complete;
+    /* D-L125-SHARED-CAPTURE-LIST-ORDER9: a QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER request.  Its consumer imports
+     * the contiguous mapping by host pointer and never the dma-buf, so the span has no export (the reference wraps
+     * one virtual mapping with no copy and no dma-buf); describe reports dma_buf_fd = -1. */
+    bool host_pointer;
 } AgfxOrdinaryPhysicalSpan;
 
 /* Admitted inputs are guest-physical RAM addresses: without a vIOMMU the
@@ -1172,6 +1177,7 @@ static void agfx_ordinary_physical_capture(void *opaque,
     if (!output || *output || !request || !context ||
         request->version != QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION ||
         request->struct_size != sizeof(*request) || !page ||
+        (request->flags & ~(uint32_t)QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER) || request->reserved ||
         !request->pieces || !request->piece_count ||
         request->piece_count > G_MAXUINT ||
         request->piece_count > SIZE_MAX / sizeof(AgfxEeeeSourcePiece) ||
@@ -1222,6 +1228,7 @@ static void agfx_ordinary_physical_capture(void *opaque,
     span->task_epoch = request->task_epoch;
     span->object_epoch = request->object_epoch;
     span->source_va = request->source_va;   /* provenance only */
+    span->host_pointer = (request->flags & QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER) != 0;
     *output = span; /* SAME partial owner before the first fd/mapping effect */
 
     pvg_memory_read_enter(s);
@@ -1299,15 +1306,26 @@ static void agfx_ordinary_physical_capture(void *opaque,
         }
     }
     if (agfx_source_backing_map_pieces(source, request->allocation_alignment)) {
-        span->dma_export = agfx_eeee_source_dmabuf_create(source, &span->export_failure);
-        span->complete = span->dma_export &&
-            agfx_eeee_source_dmabuf_fd(span->dma_export) >= 0;
-        if (!span->complete) {
-            pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] udmabuf export failed stage=%d "
-                    "errno=%d interval=%u task=%u resource=%u length=0x%" PRIx64 "\n",
-                    (int)span->export_failure.stage, span->export_failure.error_no,
-                    span->export_failure.interval, span->task_id, span->resource_id,
-                    request->allocation_length);
+        if (span->host_pointer) {
+            /* No UDMABUF_CREATE_LIST: nothing imports it (D-L125-SHARED-CAPTURE-LIST-ORDER9). */
+            span->complete = true;
+        } else {
+            const unsigned items = agfx_eeee_source_backing_interval_count(source);
+
+            span->dma_export = agfx_eeee_source_dmabuf_create(source, &span->export_failure);
+            span->complete = span->dma_export &&
+                agfx_eeee_source_dmabuf_fd(span->dma_export) >= 0;
+            if (!span->complete) {
+                /* pieces / list_bytes: the CREATE_LIST items and the kernel's one-shot contiguous copy of them */
+                pvg_log(s, "[uniq-vgpu-ml][memory][ERROR] udmabuf export failed stage=%d "
+                        "errno=%d interval=%u task=%u resource=%u length=0x%" PRIx64
+                        " pieces=%u list_bytes=%" PRIu64 " \n",
+                        (int)span->export_failure.stage, span->export_failure.error_no,
+                        span->export_failure.interval, span->task_id, span->resource_id,
+                        request->allocation_length, items,
+                        (uint64_t)sizeof(struct udmabuf_create_list) +
+                        (uint64_t)items * sizeof(struct udmabuf_create_item));
+            }
         }
     }
     agfx_ordinary_physical_capture_leave(context);
@@ -1323,8 +1341,9 @@ static bool agfx_ordinary_physical_describe(const void *opaque,
 {
     const AgfxOrdinaryPhysicalSpan *span = opaque;
 
-    if (!span || !view || !span->complete || !span->dma_export ||
-        agfx_eeee_source_dmabuf_fd(span->dma_export) < 0) {
+    if (!span || !view || !span->complete ||
+        (!span->host_pointer && (!span->dma_export ||
+                                 agfx_eeee_source_dmabuf_fd(span->dma_export) < 0))) {
         return false;
     }
     *view = (struct qmu_ordinary_physical_view_v2) {
@@ -1333,7 +1352,7 @@ static bool agfx_ordinary_physical_describe(const void *opaque,
         .visible_pointer = agfx_eeee_source_backing_pointer(span->source),
         .visible_offset = agfx_eeee_source_backing_visible_offset(span->source),
         .visible_length = agfx_eeee_source_backing_length(span->source),
-        .dma_buf_fd = agfx_eeee_source_dmabuf_fd(span->dma_export),
+        .dma_buf_fd = span->host_pointer ? -1 : agfx_eeee_source_dmabuf_fd(span->dma_export),
         .reserved = 0,
     };
     return true;
