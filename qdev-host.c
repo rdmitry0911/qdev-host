@@ -90,8 +90,11 @@ static kms_t *kms;
  * does not wait for the modeset lock), the copy path's damage, a refused flip's SETCRTC, and the release that
  * compensates a take whose owner record could not be written (panel_take_finish).
  * L124 D-U6B-ORPHAN-TERMINAL R4: KX_LEASE_OFF - the off of a leased CRTC whose record owes it (kms_lease_reconcile), for
- * an exited custody listener's terminal (listener_exit_terminal); panel requests wait for it as for a KX_SCANOUT. */
-typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT, KX_LEASE_OFF } kx_kind_t;
+ * an exited custody listener's terminal (listener_exit_terminal); panel requests wait for it as for a KX_SCANOUT.
+ * L118 D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE: KX_REOFFER - the owner whose own take released the panel offers it
+ * to the ring (panel_failover; no DRM, not held, as KX_HANDBACK); panel requests wait for it as for a KX_SCANOUT. */
+typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT, KX_LEASE_OFF,
+               KX_REOFFER } kx_kind_t;
 /* L118 D-KMS-OWNER-FRAME-IOCTLS-RESIDUAL (part 1: the take's present; every Ctrl+Alt+Win panel switch ran its mode set
  * on the target VM's BAR0 loop): a KX_TAKE / KX_START whose kms_take succeeded presents the current scanout on its own
  * thread (kx_take_present: the scanout of kx.snap, or black; the mode checked; a refused mode set released again
@@ -105,7 +108,7 @@ typedef struct {
 } kx_present_t;
 static struct {
     kx_kind_t kind;
-    bool held;                     /* the sink is held (every kind but KX_HANDBACK, which touches no DRM) */
+    bool held;                     /* the sink is held (every kind but KX_HANDBACK / KX_REOFFER, which touch no DRM) */
     void *client;                  /* the ctl_t owed the reply; NULL: none (the start), or the client went away */
     pthread_t thread;
     bool threaded;
@@ -129,6 +132,7 @@ static struct {
     kms_lease_info_t li;
     double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
     int handback_ms;               /* KX_HANDBACK: its bound */
+    char reoffer_msg[1024];        /* KX_REOFFER: the failover's outcome (panel_failover's message), for kx_done */
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
     char start_why[640];           /* KX_START, take-present R8: why the start ended with no take (-EINPROGRESS) */
     bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
@@ -1482,7 +1486,7 @@ static const char *kx_name(kx_kind_t k)
 {
     return k == KX_TAKE ? "take" : k == KX_RELEASE ? "release" : k == KX_LEASE ? "lease" : k == KX_START ?
            "take at start" : k == KX_HANDBACK ? "hand-back" : k == KX_SCANOUT ? "scanout" : k == KX_LEASE_OFF ?
-           "lease off" : "none";
+           "lease off" : k == KX_REOFFER ? "re-offer" : "none";
 }
 static int panel_start_take(void);
 static void panel_start_finish(int r0);
@@ -1546,6 +1550,14 @@ static void *kx_thread(void *data)
                                     kx.sc.offset);
         break;
     case KX_LEASE_OFF: kms_lease_reconcile(kms); kx.r = 0; break;   /* R4: each owed off; a refused one keeps its record */
+    case KX_REOFFER:
+        /* D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE: the record no longer names this instance (it holds no master),
+         * then the exit's failover (L124 PANEL-FAILOVER-01): the previous owner if in the ring, else the ring after
+         * this one; never this one; bounded by PANEL_FAILOVER_TOTAL_MS.  Only sockets and the record: no DRM */
+        panel_publish(false, PANEL_OWNER_LOCK_MS);
+        kx.r = panel_failover(panel_owner_file(), panel_sockets_template(), panel_ring_command(), panel.id, false,
+                              PANEL_FAILOVER_TOTAL_MS, kx.reoffer_msg, sizeof(kx.reoffer_msg));
+        break;
     case KX_NONE: break;
     }
     kx.t_thread = now_s() - t0;
@@ -1597,7 +1609,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
         if (disp.cur.enabled && disp.pix && disp.cur.width && disp.cur.height)
             kx.snap = g_bytes_new(disp.pix, (size_t)(disp.cur.height - 1) * disp.cur.stride + (size_t)disp.cur.width * 4);
     }
-    kx.held = kind != KX_HANDBACK;
+    kx.held = kind != KX_HANDBACK && kind != KX_REOFFER;
     if (kx.held) {
         kx.zc = kms_zero_copy(kms);
         /* A first modeset may already scan zero-copy before a normal flip has registered this callback.  The held
@@ -1634,6 +1646,8 @@ static bool kx_begin(kx_kind_t kind, void *client)
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
             kind == KX_HANDBACK ? ": the panel not asked back to " :
+            kind == KX_REOFFER ? ": the panel is not re-offered (no instance holds it; qdev-panelctl switch gives it "
+                                 "to a guest)" :
             owner_origin ? ": the panel stays held by this instance (DRM master), without a mode" : "",
             kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
         if (client && owner_origin) {
@@ -1678,7 +1692,7 @@ static void kms_escalate_ask(void *ctx)
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the panel transitions that waited for a KX_SCANOUT, resumed once none runs */
 static void kx_resume_waiters(void)
 {
-    if (!kx.waiters || kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF) return;
+    if (!kx.waiters || kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF || kx.kind == KX_REOFFER) return;
     GPtrArray *w = kx.waiters;
     kx.waiters = NULL;
     for (guint i = 0; i < w->len; i++) {
@@ -1791,15 +1805,22 @@ static gboolean kx_done(gpointer data)
             kx_name(kind), kx.t_thread * 1e3);
     char why[400];
     uint32_t w = 0, h = 0, hz = 0;
+    bool reoffer = false;
     switch (kind) {
     case KX_TAKE: {
         /* R6: was_owner false even for an owner-origin take: its thread set a mode, whose result (kx.tp, the zero-copy
          * wait included) panel_take_finish must consume; the owner bit served status and the failure reply only */
+        const bool origin = kx.owner_origin;
         kx.owner_origin = false;
         int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* own bound */
         kx_snap_end();
         if (r < 0) panel_take_err_reply(c, kx.notify, why);
         else if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
+        /* D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE (owner rule 2026-12-08: never none while a ring VM runs): the owner's
+         * own take failed and released the panel (its present refused: kx_take_present's release dropped master) -
+         * the owner failed, not a requested release: the panel is offered to the ring as at this instance's exit.  Not
+         * for "take notify": its requester is a failover that goes on to its next candidate itself (L124 R2) */
+        reoffer = origin && r < 0 && !kms_is_owner(kms) && !kx.notify && panel.have_id;
         kx.notify = false;
         break;
     }
@@ -1819,6 +1840,9 @@ static gboolean kx_done(gpointer data)
         kx.resume = false;
         kx.escalate = false;
         break;
+    case KX_REOFFER:
+        LOG("kms: panel re-offer from %s: %s (%d)", panel.id, kx.reoffer_msg, kx.r);
+        break;
     case KX_LEASE_OFF: case KX_HANDBACK: case KX_NONE: break;   /* R4: the orphans' next check reads the records */
     }
     /* owed: a take that presented showed the current scanout already; a sink in standby only records it; a scanout
@@ -1835,6 +1859,12 @@ static gboolean kx_done(gpointer data)
     if (was_held && cursor_owed) {
         if (kx.held) kx.cursor_owed = true;
         else kms_cursor_owed();
+    }
+    /* the re-offer begins before the client's or anyone's queued lines run: a panel request meanwhile waits for it */
+    if (reoffer && kx.kind == KX_NONE) {
+        LOG("kms: panel take: the owner's take released the panel: re-offer to the seat ring (as at exit)");
+        kx.reoffer_msg[0] = 0;
+        kx_begin(KX_REOFFER, NULL);
     }
     if (c) { c->busy = false; ctl_resume(c); }
     /* R4: the copied mode set an update owed while a hand-back ran (the next update would owe it again; begun now so
@@ -2285,9 +2315,11 @@ static void ctl_command(ctl_t *c, char *line)
         bool transition = !strcmp(arg, "take") || !strcmp(arg, "take notify") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
         const bool status_waits = !strcmp(arg, "status") && kx_status_waits();
-        if ((transition && (kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF)) || status_waits) {
+        const bool waits_kx = kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF || kx.kind == KX_REOFFER;
+        if ((transition && waits_kx) || status_waits) {
             /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change is being presented: this request waits for it
              * (its line queued again; kx_done resumes this client).  L124 R4: as for an orphan's owed lease off.
+             * D-PANEL-REOFFER: and for a re-offer under way (the ring's take first; this one's after it).
              * Take-present R7 (audit HOLD 20261208T135224Z): "panel status" while the owner's transition may be
              * dropping master (kx.owner_changing) waits the same way, for the completed state - never the origin
              * snapshot, never the sink the thread works on */
