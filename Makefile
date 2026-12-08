@@ -366,12 +366,14 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
 # Native unit test of the process-VM provider and the ordinary physical capture
 # (production pvg-process-vm.c / pvg-memory.c / pvg-dmabuf.c; no VM, GPU or
 # libmlapi; QMetal headers only): descriptor ownership per mapped range
-# (PVM-RANGE-NOHANDLE-01), data identity, pin across the client's unregister.
+# (PVM-RANGE-NOHANDLE-01), data identity, pin across the client's unregister.  The test binary alone links with
+# -Wl,--wrap=ioctl (PVM-CAPTURE-HOSTPTR-01: a UDMABUF_CREATE_LIST item list above 1 MiB fails with ENOMEM, the
+# kernel's order-9 list copy on a fragmented host); no production object is built with it.
 PVM_TEST_SRC := $(addprefix plugins/uniq-vgpu/,pvg_process_vm_test.c pvg-process-vm.c pvg-memory.c pvg-dmabuf.c)
 plugins/uniq-vgpu/pvg_process_vm_test: $(PVM_TEST_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "pvg_process_vm_test needs QMETAL_INCLUDE" >&2; exit 1; }
 	$(CC) $(CFLAGS) -pthread -I. -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) \
-	    -o $@ $(PVM_TEST_SRC) $(GLIB_ONLY_LIBS)
+	    -o $@ $(PVM_TEST_SRC) $(GLIB_ONLY_LIBS) -Wl,--wrap=ioctl
 
 uniq-vgpu-pvm-test: plugins/uniq-vgpu/pvg_process_vm_test
 	plugins/uniq-vgpu/pvg_process_vm_test

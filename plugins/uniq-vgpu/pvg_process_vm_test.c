@@ -60,8 +60,30 @@
  *   qualification for guest Shared buffers, it needs ~1.3 GiB of shmem while the 1 GiB export pins it,
  *   and it must not change the default run's result on a builder.
  *
- * Boundary double: pvg_log/pvg_log_direct (the plugin's log sink in uniq-vgpu.c) print to
- * stderr. Everything else is production code.
+ * Contract PVM-CAPTURE-HOSTPTR-01 (D-L125-SHARED-CAPTURE-LIST-ORDER9; apple-virgl
+ * evidence/runs/l125-smoke26-20261208 on warm-tradebot, RTX 3080 / CT100: 7x "udmabuf export failed stage=8
+ * errno=12 ... resource=569 length=0x10009000", each a TERMINAL-FAULT of Shared buffer ref(569); FIX_CANDIDATE
+ * apple-virgl analysis/20261208-L125-FIX-CANDIDATE-SHARED-CAPTURE-NO-EXPORT-ON-HOSTPTR.md).
+ *   Reference: as PVM-CAPTURE-SIZE-01, ONE no-copy wrap of one virtual mapping of the task pages, with no failure
+ *   mode that depends on how scattered the guest pages are or on the host's free contiguous memory.  On NVIDIA the
+ *   consumer (QMetal 4d8916633, Buffer::importOrdinaryDmaBufAllocationOwned host-pointer branch) imports the
+ *   capture's contiguous mapping by host pointer and never the dma-buf.
+ *   Expected: a request version 4 with QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER is described from the mapping
+ *   alone: describe true, dma_buf_fd == -1, the view is the whole allocation, the bytes at every piece boundary are
+ *   the guest pages, NO UDMABUF_CREATE_LIST is issued and no ERROR line is logged, whatever the piece count; the
+ *   release returns every region reference and descriptor.  Without the flag (the DMA-BUF consumer: AMD/RADV,
+ *   lavapipe) the behaviour is byte-identical to version 3: exactly one CREATE_LIST whose items are the request's
+ *   pieces in order (same file, offsets, sizes), describe only with fd >= 0; a failed export keeps its ERROR level
+ *   and names pieces= and list_bytes= (8 + 24 x items, the kernel's one-shot item-list copy).  An unknown flag bit
+ *   or a nonzero reserved is refused with no effect; a version-3 request is refused (lockstep, fail closed).
+ *
+ * Boundary doubles: pvg_log/pvg_log_direct (the plugin's log sink in uniq-vgpu.c) print to
+ * stderr (and keep the last ERROR line).  ioctl is wrapped in this test binary only (-Wl,--wrap=ioctl; never in a
+ * production object): every call goes to the real ioctl, except a UDMABUF_CREATE_LIST whose item list is above
+ * 1 MiB (8 + 24 x count > 2^20, a kmalloc above order 8 on 4 KiB pages), which returns -1 / ENOMEM.  It models the
+ * kernel's __GFP_NOWARN contiguous list copy failing on a host with no free order-9 block (CT100's PVE host after
+ * SMOKE-26: Normal zone order 8 = 2, order 9 = 0, order 10 = 0); it is not real-kernel evidence.  It also records
+ * each CREATE_LIST's item list.  Everything else is production code.
  *
  * Build + run: make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-pvm-test
  *              make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-capture-size-test
@@ -73,6 +95,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <errno.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -85,15 +110,60 @@ static int failures, passes, skips;
 #define CHECK(c) do { if (c) { passes++; } else { failures++; \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-/* boundary double: the plugin's log sink */
+/* boundary double: the plugin's log sink (keeps the last ERROR line and counts them) */
+static char last_error_line[512];
+static unsigned error_lines;
+
 void pvg_log(PvgState *s, const char *fmt, ...)
 {
+    char line[512];
     va_list ap;
 
     (void)s;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
+    fputs(line, stderr);
+    if (strstr(line, "[ERROR]")) {
+        error_lines++;
+        g_strlcpy(last_error_line, line, sizeof(last_error_line));
+    }
+}
+
+/* boundary double: ioctl in this test binary only (-Wl,--wrap=ioctl).  A UDMABUF_CREATE_LIST whose item list is
+ * above 1 MiB fails with ENOMEM while the double is armed (the kernel's order-9+ NOWARN list copy on a host with no
+ * such free block); every CREATE_LIST is counted and its items recorded; everything else is the real ioctl. */
+int __real_ioctl(int fd, unsigned long request, ...);
+int __wrap_ioctl(int fd, unsigned long request, ...);
+
+static bool order9_double_armed;
+static unsigned create_list_calls, create_list_refused;
+static struct udmabuf_create_item *last_list_items;
+static uint32_t last_list_count;
+
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    void *arg;
+
+    va_start(ap, request);
+    arg = va_arg(ap, void *);
+    va_end(ap);
+    if (request == UDMABUF_CREATE_LIST && arg) {
+        const struct udmabuf_create_list *list = arg;
+        const uint64_t list_bytes = sizeof(*list) + (uint64_t)list->count * sizeof(list->list[0]);
+
+        create_list_calls++;
+        g_free(last_list_items);
+        last_list_count = list->count;
+        last_list_items = g_memdup2(list->list, (gsize)list->count * sizeof(list->list[0]));
+        if (order9_double_armed && list_bytes > (1u << 20)) {
+            create_list_refused++;
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    return __real_ioctl(fd, request, arg);
 }
 
 void pvg_log_direct(PvgState *s, const char *text)
@@ -604,6 +674,190 @@ static void test_capture_size(uint64_t length, unsigned n)
     g_free(pieces);
 }
 
+/* ---------------------------------------------- host-pointer capture (PVM-CAPTURE-HOSTPTR-01) */
+#define SCAT_NAME "pvm-test-scatter-ram"
+#define SCAT_IOVA 0x200000000ull
+
+enum { HP_EXPECT_DESCRIBED, HP_EXPECT_EXPORT_REFUSED, HP_EXPECT_REQUEST_REFUSED };
+
+/* One guest Shared buffer of `length` bytes in `n` discontiguous pieces (piece sizes differ by at most one page,
+ * one free page between pieces) of one sealed guest-RAM region, captured with request `version` / `flags` /
+ * `reserved`. */
+static void test_capture_hostptr(const char *name, uint64_t length, unsigned n, uint32_t version, uint32_t flags,
+                                 uint32_t reserved, int expect)
+{
+    const uint64_t page = pvg_page_size(), pages = length / page;
+    PvgState *s = g_new0(PvgState, 1);
+    AgfxOrdinaryPhysicalContext *context;
+    struct qmu_ordinary_physical_handoff_v2 h = { 0 };
+    struct qmu_ordinary_physical_view_v2 view = { 0 };
+    struct qmu_ordinary_physical_piece_v2 *pieces = g_new0(struct qmu_ordinary_physical_piece_v2, n);
+    uint64_t *file_offset = g_new0(uint64_t, n);
+    const uint64_t region_length = length + (uint64_t)n * page;
+    const uint64_t list_bytes = sizeof(struct udmabuf_create_list) + (uint64_t)n * sizeof(struct udmabuf_create_item);
+    const unsigned calls0 = create_list_calls, errors0 = error_lines;
+    const int fds0 = count_fds(NULL);
+    void *span = NULL;
+    PvgRegion *r;
+    int fd;
+
+    g_assert(n >= 1 && length % page == 0 && pages >= n);
+    fprintf(stderr, "== capture host-pointer %s: length=0x%" PRIx64 " pieces=%u list_bytes=%" PRIu64
+            " version=%u flags=0x%x reserved=%u (udmabuf %s)\n", name, length, n, list_bytes, version, flags,
+            reserved, udmabuf_available() ? "available" : "UNAVAILABLE");
+    last_error_line[0] = 0;
+    pvg_memory_init(&s->mem);
+    fd = memfd_create(SCAT_NAME, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || ftruncate(fd, (off_t)region_length) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        perror("scatter memfd fixture");
+        abort();
+    }
+    pvg_memory_dma_register(s, &(qdp_dma_region) {
+        .iova = SCAT_IOVA, .len = region_length, .vaddr = NULL,
+        .fd = fd, .fd_offset = 0, .prot = PROT_READ | PROT_WRITE,
+    });
+    close(fd);
+    pvg_memory_read_enter(s);
+    r = pvg_memory_lookup_locked(s, SCAT_IOVA);
+    pvg_memory_read_leave(s);
+    CHECK(r && r->map);
+    context = agfx_ordinary_physical_context_create(s);
+    CHECK(context && agfx_ordinary_physical_context_acquire(context, &h));
+    for (unsigned i = 0, logical = 0; r && i < n; i++) {
+        const uint64_t piece_pages = pages / n + (i < pages % n ? 1 : 0);
+
+        file_offset[i] = i ? file_offset[i - 1] + pieces[i - 1].length + page : 0;
+        pieces[i] = (struct qmu_ordinary_physical_piece_v2) {
+            .gpa = SCAT_IOVA + file_offset[i], .logical_offset = (uint64_t)logical * page,
+            .length = piece_pages * page, .mapped_pointer = r->map + file_offset[i],
+        };
+        logical += (unsigned)piece_pages;
+        /* a marker at the first and the last byte of every piece, in the guest pages */
+        r->map[file_offset[i]] = (uint8_t)(0x51 + i);
+        r->map[file_offset[i] + pieces[i].length - 1] = (uint8_t)(0x61 + i);
+    }
+    if (r) {
+        struct qmu_ordinary_physical_request_v2 request = {
+            .version = version,
+            .struct_size = sizeof(request),
+            .task_id = 3, .resource_id = 569,
+            .allocation_length = length, .visible_offset = 0, .literal_length = length,
+            .allocation_alignment = page, .piece_count = n, .pieces = pieces,
+            .flags = flags, .reserved = reserved,
+        };
+        bool described;
+
+        h.capture(h.acquired_context, &request, &span);
+        described = span && h.describe(span, &view);
+        fprintf(stderr, "   span=%d describe=%d dma_buf_fd=%d create_list_calls=%u error_lines=%u last_error: %s",
+                span != NULL, described, described ? view.dma_buf_fd : -2, create_list_calls - calls0,
+                error_lines - errors0, last_error_line[0] ? last_error_line : "(none)\n");
+        if (expect == HP_EXPECT_REQUEST_REFUSED) {
+            /* refused before any owner, fd, mapping or export effect */
+            CHECK(span == NULL);
+            CHECK(create_list_calls == calls0);
+        } else if (flags & QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER) {
+            unsigned mismatches = 0;
+
+            CHECK(span != NULL);
+            CHECK(described);
+            CHECK(create_list_calls == calls0);          /* no UDMABUF_CREATE_LIST at all */
+            CHECK(error_lines == errors0);
+            if (described) {
+                const uint8_t *bytes = view.visible_pointer;
+
+                CHECK(view.dma_buf_fd == -1);
+                CHECK(view.allocation_length == length && view.visible_length == length &&
+                      view.visible_offset == 0 && view.visible_pointer == view.allocation &&
+                      (uintptr_t)view.allocation % page == 0);
+                CHECK(count_fds(NULL) == fds0 + 1);      /* the region's descriptor only: no export */
+                for (unsigned i = 0; i < n; i++) {        /* data identity at every piece boundary */
+                    mismatches += bytes[pieces[i].logical_offset] != (uint8_t)(0x51 + i);
+                    mismatches += bytes[pieces[i].logical_offset + pieces[i].length - 1] != (uint8_t)(0x61 + i);
+                }
+                CHECK(mismatches == 0);
+                /* the mapping is the guest pages, not a copy */
+                ((uint8_t *)view.visible_pointer)[pieces[n - 1].logical_offset + 1] = 0x7e;
+                CHECK(r->map[file_offset[n - 1] + 1] == 0x7e);
+                CHECK(h.mark_dirty(span, 0, length));
+            }
+        } else {
+            unsigned item_mismatches = 0;
+
+            /* the DMA-BUF consumer: exactly one CREATE_LIST over the request's pieces, in order */
+            CHECK(span != NULL);
+            CHECK(create_list_calls == calls0 + 1);
+            CHECK(last_list_count == n);
+            for (unsigned i = 0; last_list_items && last_list_count == n && i < n; i++) {
+                item_mismatches += last_list_items[i].offset != file_offset[i];
+                item_mismatches += last_list_items[i].size != pieces[i].length;
+                item_mismatches += last_list_items[i].memfd != last_list_items[0].memfd;
+            }
+            CHECK(item_mismatches == 0);
+            if (expect == HP_EXPECT_EXPORT_REFUSED) {
+                char want[128];
+
+                CHECK(!described);
+                CHECK(error_lines == errors0 + 1);
+                CHECK(g_str_has_prefix(last_error_line, "[uniq-vgpu-ml][memory][ERROR] udmabuf export failed stage=8 "
+                                                        "errno=12 "));
+                snprintf(want, sizeof(want), " pieces=%u list_bytes=%" PRIu64 " ", n, list_bytes);
+                CHECK(strstr(last_error_line, want) != NULL);
+                CHECK(strstr(last_error_line, "resource=569 ") != NULL);
+            } else if (!udmabuf_available()) {
+                skips++;
+                fprintf(stderr, "SKIP capture host-pointer export control: /dev/udmabuf not openable\n");
+                CHECK(!described);
+            } else {
+                CHECK(described);
+                CHECK(described && view.dma_buf_fd >= 0);
+                CHECK(described && lseek(view.dma_buf_fd, 0, SEEK_END) == (off_t)length);
+                CHECK(error_lines == errors0);
+            }
+        }
+        if (span) {
+            h.release_span(span);
+        }
+    }
+    h.release_context(h.acquired_context);
+    agfx_ordinary_physical_context_retire(context);
+    pvg_memory_dma_unregister(s, &(qdp_dma_region) { .iova = SCAT_IOVA, .len = region_length, .fd = -1 });
+    CHECK(live_regions(s) == 0);
+    CHECK(count_fds(SCAT_NAME) == 0);
+    CHECK(count_fds(NULL) == fds0);
+    g_ptr_array_free(s->mem.live, true);
+    g_free(s->mem.tab);
+    g_free(s);
+    g_free(pieces);
+    g_free(file_offset);
+}
+
+/* ref 569 = 0x10009000 bytes = 65,545 pages.  43,691 pieces = the smallest item list above 1 MiB
+ * (8 + 24 x 43,691 = 1,048,592 bytes, order 9). */
+static void test_capture_hostptr_all(void)
+{
+    const uint64_t ref569 = 0x10009000ull;
+    const uint32_t v = QMU_PRIVATE_ORDINARY_PHYSICAL_REQUEST_VERSION, hp = QMU_ORDINARY_PHYSICAL_REQUEST_HOST_POINTER;
+
+    order9_double_armed = true;
+    /* RED-HP-1: scattered above order 8, host-pointer consumer: described from the mapping, no CREATE_LIST */
+    test_capture_hostptr("RED-HP-1 order9 host-pointer", ref569, 43691, v, hp, 0, HP_EXPECT_DESCRIBED);
+    /* RED-HP-2: the same capture for a DMA-BUF consumer: one CREATE_LIST, refused, ERROR names pieces/list_bytes */
+    test_capture_hostptr("RED-HP-2 order9 dma-buf", ref569, 43691, v, 0, 0, HP_EXPECT_EXPORT_REFUSED);
+    /* GREEN-control-1 (AMD/RADV, lavapipe path): 3 pieces, no flag: one exact CREATE_LIST, real export */
+    test_capture_hostptr("GREEN-control-1 3-piece dma-buf", ref569, 3, v, 0, 0, HP_EXPECT_DESCRIBED);
+    /* GREEN-control-2: 3 pieces, host-pointer consumer: no CREATE_LIST, fd -1 */
+    test_capture_hostptr("GREEN-control-2 3-piece host-pointer", ref569, 3, v, hp, 0, HP_EXPECT_DESCRIBED);
+    /* fail closed: an unknown flag bit, a nonzero reserved, the previous request version */
+    test_capture_hostptr("RED-HP-3 unknown flag bit", 16 * pvg_page_size(), 2, v, hp | 2u, 0, HP_EXPECT_REQUEST_REFUSED);
+    test_capture_hostptr("RED-HP-4 nonzero reserved", 16 * pvg_page_size(), 2, v, hp, 1, HP_EXPECT_REQUEST_REFUSED);
+    test_capture_hostptr("control version 3", 16 * pvg_page_size(), 2, 3, 0, 0, HP_EXPECT_REQUEST_REFUSED);
+    order9_double_armed = false;
+    g_free(last_list_items);
+    last_list_items = NULL;
+}
+
 /* ------------------------------------------------------------- task VA lazy (PVM-TASK-VA-LAZY-01) */
 static uint64_t meminfo_bytes(const char *key)
 {
@@ -821,6 +1075,7 @@ int main(int argc, char **argv)
     }
     test_capture_tail(1, 1);
     test_capture_tail(4, 2);
+    test_capture_hostptr_all();
     test_guest_ram_region();
     test_task_va_lazy();
     fprintf(stderr, "pvg_process_vm_test: %d checks passed, %d failed, %d skipped groups\n",
