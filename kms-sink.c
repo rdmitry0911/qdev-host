@@ -898,10 +898,10 @@ bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
         return false;
     }
-    bool was_scaled = k->zero_copy && k->geo.scaled;
+    bool was_zc = k->zero_copy;
     scanout_set(k, pix, w, h, stride, enabled, memfd, offset);
-    /* A refused replacement of a scaled mode can still scan the old slot without a pending flip. */
-    if (was_scaled && enabled && k->zero_copy && !k->mode_set && !k->zc_park)
+    /* A refused replacement can still scan the old slot without a pending flip, for exact and scaled modes alike. */
+    if (was_zc && enabled && k->zero_copy && !k->mode_set && !k->zc_park)
         zc_off_or_park(k, true);
     zc_ready(k, false);                            /* nothing in flight: the host may fetch again (deferred) */
     return zc_fetch_blocked(k);
