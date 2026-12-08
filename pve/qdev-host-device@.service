@@ -9,5 +9,10 @@ RuntimeDirectory=qdev-host/%i
 RuntimeDirectoryMode=0750
 WorkingDirectory=/var/lib/qdev-host
 ExecStart=/usr/bin/qdev-host $QDEV_ARGS
+# L124 PANEL-FAILOVER-01: after a crash of the instance that held the --kms panel, the panel goes to another running
+# guest of the seat ring.  A no-op (one read of display-owner) unless display-owner still names this VM and its panel
+# instance is gone; bounded to 4 s; "-": its outcome (or a node without qdev-panelctl) never fails the unit (it is
+# logged).  A bare name: systemd looks in /usr/local/bin and /usr/bin ("make install" and a local install).
+ExecStopPost=-qdev-panelctl failover --instance %i
 KillSignal=SIGTERM
 TimeoutStopSec=10

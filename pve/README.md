@@ -34,6 +34,14 @@ On every VM start the hookscript (post-start) starts the device processes and
 hot-plugs them; on post-stop it stops them (`--persistent` keeps a process, and
 its VRAM, across VM restarts).
 
+The panel (`--kms`) does not go dark when the VM that shows it stops: its device
+process hands it to another running guest of the v-aux seat ring on exit (the
+previous owner if it runs, else the ring's next guest), and every device unit's
+`ExecStopPost=-qdev-panelctl failover --instance %i` does the same after a crash.
+That ExecStopPost is a single read of `/run/qdev-host/display-owner` (well under
+50 ms) unless the record still names this VM and its panel process is gone; it
+is bounded to 4 s and never fails the unit.
+
 pre-start stops a device process that is still active while its VM is not running
 (left from the previous run: a stop that did not finish), so every start gets new
 device processes; `systemctl start` on an active unit would be a no-op.
