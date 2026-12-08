@@ -52,8 +52,19 @@ int panel_owner_clear_if_within(const char *file, const char *id, int lock_ms);
  * the process is gone (the record is stale). */
 bool panel_owner_alive(const char *file, const char *id);
 
+/* Take-present R7 (L124 review F1; coordinator 2026-12-08): the control protocol's interim status line.  qdev-host
+ * answers "panel status" with exactly one final line, "owner" or "standby".  While the owner's master may be going
+ * (a take's compensating release, or "panel release", past the point where DROP_MASTER may run: qdev-host
+ * kx.owner_changing) the final line waits for the transition's outcome; qdev-host then first sends, at once, one or
+ * more interim lines that begin with exactly this prefix (the rest is free text, e.g. "waiting: a panel take is under
+ * way: the panel's master may be going").  A status reader skips them and reads on to the final line; a one-line
+ * reader sees the interim line.  No final status line ever begins with this prefix; no other verb sends it. */
+#define PANEL_STATUS_WAITING "waiting: "
+
 /* One command line to a qdev-host control socket and its one reply line (without the newline), bounded by timeout_ms
- * for the whole exchange.  0; -ENOENT / -ECONNREFUSED: no instance listens there (gone); -ETIMEDOUT; else -errno. */
+ * for the whole exchange.  0; -ENOENT / -ECONNREFUSED: no instance listens there (gone); -ETIMEDOUT; else -errno.
+ * For "panel status", interim PANEL_STATUS_WAITING lines are skipped: the reply is the final line (within the same
+ * bound; -ETIMEDOUT when it does not come in time). */
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms);
 /* L118 U5: panel_request that also receives a file descriptor sent with the reply (SCM_RIGHTS, "panel lease"): *fd is
  * the received descriptor (O_CLOEXEC, the caller closes it) or -1 when the reply carried none; extra descriptors are
@@ -63,7 +74,10 @@ int panel_request_fd(const char *socket_path, const char *line, char *reply, siz
 /* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
  * answers "owner" or "standby" (no live panel instance of that id) within timeout_ms; -EEXIST: more than one does
  * (path holds the first); -EINVAL: a bad id or template; -ENAMETOOLONG.  R3: timeout_ms bounds the whole resolution
- * (each probe gets what is left; once it is spent the sockets left are not probed). */
+ * (each probe gets what is left; once it is spent the sockets left are not probed).  Take-present R7 (L124 review
+ * F1): -ETIMEDOUT instead of -ENOENT when none answered but a socket sent the interim PANEL_STATUS_WAITING line and no
+ * final line in time (a live instance whose status waits for a panel transition: it may hold the panel).  A socket that
+ * sends nothing (deaf, hung), a refused or reset connection or a non-panel answer stays -ENOENT (absent: PH-48). */
 int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
 
 /* This instance's id: explicit (--panel-id) if given; else the leading digits of the control socket's directory
