@@ -61,6 +61,15 @@
  *   DC-06 dframes_free with the off acknowledged: FetchReady(the last generation) reaches the producer before the close
  *   DC-07 dframes_free with the off refused: no FetchReady and the listener connection is not closed before the caller's
  *         kms_close (the sink's imports and frame buffers removed); closed after it
+ * L118 U6b-2 R5 (the U6b-2 R4 HOLD 20261208T060321Z finding 2; the producer is U6b-1 R5, qdev-host b4d0518): for the
+ * producer a connection's close is no terminal: it releases that connection's slot only when its output was
+ * acknowledged off first - SlotCustody1.Off(its last generation), or FetchReady of a Disable's generation - otherwise
+ * the slot stays held (an orphan).  The fake producer classifies each close by the receiver that way.  Oracle: the
+ * receiver says Off only from an acknowledged terminal of the sink for that connection (its frames no longer shown:
+ * the next registration's frame on screen, or the off acknowledged), never after a refused off.
+ *   DC-05 R5 the old listener connection: Off(its last generation), then the close: released, no orphan
+ *   DC-06 R5 dframes_free, off acknowledged: Off(the last generation) before the close: released
+ *   DC-07 R5 dframes_free, off refused: no Off either; the close leaves the slot held (an orphan)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -92,6 +101,12 @@ static struct {
     gint sent_gen;                        /* ScanoutMap + Disable calls sent on the current listener connection */
     gint fr_count, fr_last;               /* FetchReady signals received (any connection), the last generation */
     gint closed_remote;                   /* listener connections closed by the receiver */
+    /* U6b-2 R5: as U6b-1 R5's producer (qdev-host.c b4d0518 slot_custody_signal / listener_closed): a connection's close
+     * releases its slot only after its output was acknowledged off - Off(its last generation), or FetchReady of the
+     * generation of a Disable - else the slot stays held (an orphan).  Per connection (object data, server thread):
+     * "sent" its generation, "dis" the generation of its last Disable, "off" the generation acknowledged off */
+    gint off_count, off_last;             /* Off signals received (any connection), the last generation */
+    gint closed_released, closed_orphan;  /* receiver closes after an acknowledged off / without one */
 } S;
 /* one action at a time, run on the server thread; the main thread iterates its own context until done */
 typedef enum { A_START, A_STOP, A_SCANOUT_MAP, A_UPDATE_MAP, A_SCANOUT, A_UPDATE, A_DISABLE, A_CURSOR, A_MOUSE,
@@ -105,18 +120,41 @@ static struct {
     char err[256];
 } ACT;
 
+static gint c_get(GDBusConnection *c, const char *k) { return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(c), k)); }
+static void c_set(GDBusConnection *c, const char *k, gint v) { g_object_set_data(G_OBJECT(c), k, GINT_TO_POINTER(v)); }
+/* a ScanoutMap or Disable sent on the current listener connection: its generation */
+static void s_sent(bool disable)
+{
+    gint g = g_atomic_int_add(&S.sent_gen, 1) + 1;
+    c_set(S.lconn, "sent", g);
+    if (disable) c_set(S.lconn, "dis", g);
+}
 static void s_listener_closed(GDBusConnection *c, gboolean remote, GError *err, gpointer data)
 {
-    if (remote) g_atomic_int_inc(&S.closed_remote);
+    if (remote) {
+        g_atomic_int_inc(&S.closed_remote);
+        /* U6b-2 R5: the producer's view of this close (U6b-1 R5): released only after an acknowledged off */
+        if (c_get(c, "sent") == 0 || c_get(c, "off") == c_get(c, "sent")) g_atomic_int_inc(&S.closed_released);
+        else g_atomic_int_inc(&S.closed_orphan);
+    }
     g_atomic_int_inc(&S.closed);
 }
-/* U6b-2 R4: org.uniqvgpu.SlotCustody1.FetchReady(u) from the receiver, as U6b-1 R4's producer subscribes to it */
+/* U6b-2 R4: org.uniqvgpu.SlotCustody1.FetchReady(u) from the receiver, as U6b-1 R4's producer subscribes to it;
+ * R5: and Off(u) (U6b-1 R5): for the connection's current generation, its output acknowledged off */
 static void s_fetch_ready(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
                           const gchar *sig, GVariant *p, gpointer data)
 {
     if (!g_variant_is_of_type(p, G_VARIANT_TYPE("(u)"))) return;
     guint32 g;
     g_variant_get(p, "(u)", &g);
+    const bool cur = (gint)g == c_get(c, "sent");
+    if (!strcmp(sig, "Off")) {
+        if (cur) c_set(c, "off", (gint)g);
+        g_atomic_int_set(&S.off_last, (gint)g);
+        g_atomic_int_inc(&S.off_count);
+        return;
+    }
+    if (cur && (gint)g == c_get(c, "dis")) c_set(c, "off", (gint)g);
     g_atomic_int_set(&S.fr_last, (gint)g);
     g_atomic_int_inc(&S.fr_count);
 }
@@ -147,7 +185,7 @@ static gboolean s_register(QemuDBusDisplay1Console *o, GDBusMethodInvocation *in
                                                                    LISTENER_PATH, NULL, &err);
     if (err) { g_error_free(err); err = NULL; }
     g_signal_connect(conn, "closed", G_CALLBACK(s_listener_closed), NULL);
-    g_dbus_connection_signal_subscribe(conn, NULL, "org.uniqvgpu.SlotCustody1", "FetchReady", LISTENER_PATH, NULL,
+    g_dbus_connection_signal_subscribe(conn, NULL, "org.uniqvgpu.SlotCustody1", NULL, LISTENER_PATH, NULL,
                                        G_DBUS_SIGNAL_FLAGS_NONE, s_fetch_ready, NULL, NULL);
     g_clear_object(&S.map); g_clear_object(&S.proxy);
     if (S.lconn) g_ptr_array_add(S.old, S.lconn);   /* not closed from this side: only the receiver closes it */
@@ -205,7 +243,7 @@ static gboolean s_act(gpointer data)
         g_clear_object(&S.map); g_clear_object(&S.proxy); g_clear_object(&S.lconn);
         break;
     case A_SCANOUT_MAP: {
-        if (S.map) g_atomic_int_inc(&S.sent_gen);      /* the producer's count: every call sent */
+        if (S.map) s_sent(false);                       /* the producer's count: every call sent */
         GUnixFDList *fds = g_unix_fd_list_new();
         g_unix_fd_list_append(fds, ACT.fd, NULL);
         if (!S.map || !qemu_dbus_display1_listener_unix_map_call_scanout_map_sync(S.map, g_variant_new_handle(0), ACT.off,
@@ -231,7 +269,7 @@ static gboolean s_act(gpointer data)
             s_fail(err);
         break;
     case A_DISABLE:
-        if (S.proxy) g_atomic_int_inc(&S.sent_gen);
+        if (S.proxy) s_sent(true);
         if (!S.proxy || !qemu_dbus_display1_listener_call_disable_sync(S.proxy, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err))
             s_fail(err);
         break;
@@ -503,6 +541,7 @@ int main(void)
     settle(k);
     bool fr5a = wait_fr(sent_gen(), 0, 1000);
     const int reg5 = i_registered(), cl5 = g_atomic_int_get(&S.closed), rem5 = g_atomic_int_get(&S.closed_remote);
+    const int rel5 = g_atomic_int_get(&S.closed_released), orp5 = g_atomic_int_get(&S.closed_orphan);
     act(A_CLOSE_CONSOLE);
     bool again5 = wait_registered(reg5 + 1, 2000);
     run_for(100);
@@ -520,6 +559,10 @@ int main(void)
           "again (%d); the old listener connection kept open (%d), also with the new slot's flip pending (%d); closed "
           "by the receiver once it is on screen (%d, by the receiver %d); FetchReady(1) on the new one (%d)", again5,
           kept5, kept5b, closed5, g_atomic_int_get(&S.closed_remote) - rem5, fr5);
+    CHECK(closed5 && g_atomic_int_get(&S.closed_released) == rel5 + 1 && g_atomic_int_get(&S.closed_orphan) == orp5,
+          "DC-05 R5: the old listener connection got Off(its last generation) before the receiver closed it: the "
+          "producer releases it (released %d, orphaned %d)", g_atomic_int_get(&S.closed_released) - rel5,
+          g_atomic_int_get(&S.closed_orphan) - orp5);
 
     /* DR-08 */
     int before = i_registered();
@@ -542,14 +585,20 @@ int main(void)
     settle(k);
     bool fr6a = wait_fr(sent_gen(), 0, 1000);
     bool m6d = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
-    const int g6 = sent_gen(), c6 = fr_count();
+    const int g6 = sent_gen(), o6 = g_atomic_int_get(&S.off_count);
+    const int rel6 = g_atomic_int_get(&S.closed_released), orp6 = g_atomic_int_get(&S.closed_orphan);
     int closed0 = g_atomic_int_get(&S.closed);
     dframes_free(f);
     closed_target = closed0 + 1;
     bool closed = run_until(closed_reached, 1000);
-    CHECK(m6c && fr6a && m6d && closed && fr_count() == c6 + 1 && fr_last() == g6 && T.scan_fb == 0 && T.zc_live == 0,
-          "DC-06 dframes_free, off acknowledged: FetchReady(%d) before the close (%d signal(s), last %d), CRTC fb %u, "
-          "%d imports live", g6, fr_count() - c6, fr_last(), T.scan_fb, T.zc_live);
+    CHECK(m6c && fr6a && m6d && closed && g_atomic_int_get(&S.off_count) == o6 + 1 &&
+          g_atomic_int_get(&S.off_last) == g6 && g_atomic_int_get(&S.closed_released) == rel6 + 1 &&
+          g_atomic_int_get(&S.closed_orphan) == orp6 && T.scan_fb == 0 && T.zc_live == 0,
+          "DC-06 R5 dframes_free, off acknowledged: Off(%d) before the close (%d signal(s), last %d): the producer "
+          "releases it (released %d, orphaned %d); CRTC fb %u, %d imports live", g6,
+          g_atomic_int_get(&S.off_count) - o6, g_atomic_int_get(&S.off_last),
+          g_atomic_int_get(&S.closed_released) - rel6, g_atomic_int_get(&S.closed_orphan) - orp6, T.scan_fb,
+          T.zc_live);
     dframes_t *g = dframes_new(S.path, k, "test-free");
     dframes_free(g);                       /* an attempt in flight */
     act(A_STOP);
@@ -569,7 +618,8 @@ int main(void)
     bool m7 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     settle(k);
     bool fr7a = wait_fr(sent_gen(), 0, 1000);
-    const int c7 = fr_count(), cl7 = g_atomic_int_get(&S.closed);
+    const int c7 = fr_count(), cl7 = g_atomic_int_get(&S.closed), o7 = g_atomic_int_get(&S.off_count);
+    const int orp7 = g_atomic_int_get(&S.closed_orphan);
     T.crtc_off_errno = EACCES;
     dframes_free(g7);
     g_usleep(300 * 1000);                 /* the producer's thread runs; the receiver's context is not iterated */
@@ -581,6 +631,10 @@ int main(void)
     CHECK(reg7 && m7 && fr7a && kept7 && closed7 && fr_count() == c7, "DC-07 dframes_free, off refused: no FetchReady "
           "and the listener connection open until the caller's kms_close (%d); closed after it (%d); %d signal(s)",
           kept7, closed7, fr_count() - c7);
+    CHECK(closed7 && g_atomic_int_get(&S.off_count) == o7 && g_atomic_int_get(&S.closed_orphan) == orp7 + 1,
+          "DC-07 R5: no Off either: the producer keeps the slot held across that close (an orphan, the ruling's "
+          "terminal not established) (Off %d, orphaned %d)", g_atomic_int_get(&S.off_count) - o7,
+          g_atomic_int_get(&S.closed_orphan) - orp7);
     act(A_STOP);
 
     g_main_loop_quit(S.loop);
