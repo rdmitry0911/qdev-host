@@ -80,7 +80,15 @@ static kms_t *kms;
  * fetches it - a newer mode is the next KX_SCANOUT.  A panel take, release or lease meanwhile waits for it (kx.waiters,
  * queued as the client's own later lines) instead of "err busy".  Still on this loop: the zero-copy flips (a page flip
  * does not wait for the modeset lock), the copy path's damage, the take's present, and a refused flip's SETCRTC. */
-typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT } kx_kind_t;
+/* L124 D-KMS-OPEN-BEFORE-VFU (laptop journal 2026-12-07/08: the --kms open's connector probe waited 16-27 s in the
+ * kernel, and with it the vfio-user socket, the guest's device and the VM's start): the open and examination of the
+ * card (kms_probe) is a transition too, KX_PROBE, begun by the start before the plugin loads (kms_attach), so the
+ * device's sockets come first.  The sink is a standby sink until then (kms_new): what it is given is owed, a panel
+ * take or release meanwhile waits for it (kx.waiters, as for KX_SCANOUT), and once it is open the start continues as
+ * before (standby, or the take at start).  The plugin's setup gets the panel's EDID if the probe has ended within
+ * KMS_PROBE_EDID_WAIT_MS, else none (logged). */
+typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT, KX_PROBE } kx_kind_t;
+#define KMS_PROBE_EDID_WAIT_MS 500
 static struct {
     kx_kind_t kind;
     bool held;                     /* the sink is held (every kind but KX_HANDBACK, which touches no DRM) */
@@ -103,6 +111,29 @@ static struct {
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+/* L124 D-KMS-OPEN-BEFORE-VFU: the probe's end, for setup_vfu's bounded wait for the EDID (the probe's thread signals it) */
+static struct { pthread_mutex_t m; pthread_cond_t c; bool done; int r; } kprobe = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, 0 };
+static void kprobe_mark(int r)
+{
+    pthread_mutex_lock(&kprobe.m);
+    kprobe.done = true; kprobe.r = r;
+    pthread_cond_broadcast(&kprobe.c);
+    pthread_mutex_unlock(&kprobe.m);
+}
+/* whether the probe ended (opened) within ms */
+static bool kprobe_wait_ok(int ms)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&kprobe.m);
+    while (!kprobe.done && pthread_cond_timedwait(&kprobe.c, &kprobe.m, &t) == 0) {}
+    bool ok = kprobe.done && kprobe.r == 0;
+    pthread_mutex_unlock(&kprobe.m);
+    return ok;
+}
 
 /* LOG has its own process-lifetime status; legacy plugin callbacks keep their
  * existing, separate void-callback route. Bootstrap queues before affinity
@@ -488,7 +519,11 @@ static void setup_vfu(void)
     if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); host_log_exit(1); }
     if (vfu_setup_log(vfu, vfu_log_cb, LOG_WARNING) < 0) LOG("vfu_setup_log: %s", strerror(errno));
     qdp_host_env env = { .size = sizeof(env) };
-    if (kms) env.edid = kms_edid(kms, &env.edid_len);
+    if (kms && kprobe_wait_ok(KMS_PROBE_EDID_WAIT_MS))   /* L124 D-KMS-OPEN-BEFORE-VFU: the vfio-user socket exists */
+        env.edid = kms_edid(kms, &env.edid_len);
+    else if (kms)
+        LOG("kms: %s: the panel's EDID is not known (the card not opened within %d ms): the plugin is set up without it",
+            opt.kms, KMS_PROBE_EDID_WAIT_MS);
     if (abi >= 2) env.host_ops = &host_ops;
     int r = ops->setup(vfu, opt.plugin_args, &env, &priv);
     if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); host_log_exit(1); }
@@ -1059,6 +1094,9 @@ static void panel_atexit(void) { if (kms && kms_is_owner(kms)) panel_publish(fal
 static gboolean panel_start_cb(gpointer data)
 {
     (void)data;
+    /* L124 D-KMS-OPEN-BEFORE-VFU: a take or lease that waited for the probe may have begun first: the start's take
+     * follows it (its outcome decides nothing the start's own would not) */
+    if (kx.kind) { g_timeout_add(50, panel_start_cb, NULL); return G_SOURCE_REMOVE; }
     kx.deadline = now_s() + PANEL_START_BUDGET_MS / 1e3;
     kx_begin(KX_START, NULL);
     return G_SOURCE_REMOVE;
@@ -1154,6 +1192,13 @@ static void panel_start(void)
         LOG("kms: no panel id (--panel-id, or --control .../<vmid>-<dev>/control.sock, or --vm-name VM<vmid>-...): "
             "display-owner is not written");
     atexit(panel_atexit);
+}
+/* L124 D-KMS-OPEN-BEFORE-VFU: the card is open (KX_PROBE ended, r: kms_probe's): the start goes on as it did after a
+ * synchronous open - standby, or the take once the main loop serves the control socket.  A card that cannot be opened
+ * ends the instance, as before (kms_probe logged why). */
+static void panel_probe_finish(int r)
+{
+    if (r < 0) { LOG("kms: %s: cannot be used (%s): exiting", opt.kms, strerror(-r)); host_log_exit(1); }
     if (opt.kms_standby) {
         LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
         return;
@@ -1162,7 +1207,9 @@ static void panel_start(void)
 }
 
 static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
-/* the opened (standby) sink joins the display: then (from the main loop) the panel is taken, unless --kms-standby */
+/* the sink (kms_new: standby, not yet open) joins the display; its card is opened on the transition thread (KX_PROBE,
+ * now: while the plugin loads and the device's sockets are made); then (from the main loop) the panel is taken, unless
+ * --kms-standby */
 static void kms_attach(void)
 {
     kms_set_dump_done(kms, kms_dump_done, NULL);
@@ -1170,6 +1217,12 @@ static void kms_attach(void)
     g_ptr_array_add(disp.sinks, &kms_sink);
     g_timeout_add(1000, kms_hotplug_poll, NULL);
     panel_start();
+    if (kms_opened(kms)) { kprobe_mark(0); panel_probe_finish(0); return; }   /* opened by the caller already */
+    if (!kx_begin(KX_PROBE, NULL)) {       /* no thread (logged): opened here, before the device, as before */
+        int r = kms_probe(kms);
+        kprobe_mark(r);
+        panel_probe_finish(r);
+    }
 }
 
 /* ------------------------------------------------------- UI size requests
@@ -1274,7 +1327,7 @@ static void ctl_resume(ctl_t *c)
 static const char *kx_name(kx_kind_t k)
 {
     return k == KX_TAKE ? "take" : k == KX_RELEASE ? "release" : k == KX_LEASE ? "lease" : k == KX_START ?
-           "take at start" : k == KX_HANDBACK ? "hand-back" : k == KX_SCANOUT ? "scanout" : "none";
+           "take at start" : k == KX_HANDBACK ? "hand-back" : k == KX_SCANOUT ? "scanout" : k == KX_PROBE ? "open" : "none";
 }
 static int panel_start_take(void);
 static void panel_start_finish(int r0);
@@ -1298,6 +1351,10 @@ static void *kx_thread(void *data)
     }
     case KX_SCANOUT:
         kx.r = kms_scanout(kms, kx.pix, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd, kx.sc.offset);
+        break;
+    case KX_PROBE:                                 /* L124 D-KMS-OPEN-BEFORE-VFU */
+        kx.r = kms_probe(kms);
+        kprobe_mark(kx.r);
         break;
     case KX_NONE: break;
     }
@@ -1332,7 +1389,8 @@ static bool kx_begin(kx_kind_t kind, void *client)
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
             kind == KX_HANDBACK ? ": the panel not asked back to " :
-            kind == KX_SCANOUT ? ": the guest's scanout presented on the main loop" : "",
+            kind == KX_SCANOUT ? ": the guest's scanout presented on the main loop" :
+            kind == KX_PROBE ? ": the card is opened on the main loop" : "",
             kind == KX_HANDBACK ? kx.prev : "", kind == KX_HANDBACK ? " (qdev-panelctl switch restores it)" : "");
         if (client) {
             ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
@@ -1344,7 +1402,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the panel transitions that waited for a KX_SCANOUT, resumed once none runs */
 static void kx_resume_waiters(void)
 {
-    if (!kx.waiters || kx.kind == KX_SCANOUT) return;
+    if (!kx.waiters || kx.kind == KX_SCANOUT || kx.kind == KX_PROBE) return;
     GPtrArray *w = kx.waiters;
     kx.waiters = NULL;
     for (guint i = 0; i < w->len; i++) {
@@ -1406,6 +1464,7 @@ static gboolean kx_done(gpointer data)
         if (kms_zero_copy(kms)) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
         if (kx.r) disp.zc_wait = true;
         break;
+    case KX_PROBE: panel_probe_finish(kx.r); break;
     case KX_HANDBACK: case KX_NONE: break;
     }
     /* owed: a take that presented showed the current scanout already; a sink in standby only records it; a scanout
@@ -1855,7 +1914,7 @@ static void ctl_command(ctl_t *c, char *line)
          * A take by the owner and a release by a standby sink issue no DRM call: answered here as before. */
         bool transition = !strcmp(arg, "take") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
-        if (transition && kx.kind == KX_SCANOUT) {
+        if (transition && (kx.kind == KX_SCANOUT || kx.kind == KX_PROBE)) {   /* L124: the card's open too */
             /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change is being presented: this request waits for it
              * (its line queued again; kx_done resumes this client) */
             g_autofree char *again = g_strdup_printf("panel %s\n", arg);
@@ -1867,7 +1926,7 @@ static void ctl_command(ctl_t *c, char *line)
         }
         if (transition && kx.kind) { ctl_reply(c, "err busy: a panel %s is under way", kx_name(kx.kind)); return; }
         if (!strcmp(arg, "status"))
-            ctl_reply(c, "%s", kx.held ? (kx.kind == KX_TAKE || kx.kind == KX_START ? "standby" : "owner")
+            ctl_reply(c, "%s", kx.held ? (kx.kind == KX_TAKE || kx.kind == KX_START || kx.kind == KX_PROBE ? "standby" : "owner")
                                        : kms_is_owner(kms) ? "owner" : "standby");
         else if (!strcmp(arg, "release")) {
             if (kms_is_owner(kms)) { kx_begin(KX_RELEASE, c); return; }
@@ -3067,8 +3126,7 @@ static void host_start(void)
     g_ptr_array_add(disp.sinks, &display1_sink);
 
     if (opt.kms) {
-        kms = kms_open_standby(opt.kms, opt.verbose);
-        if (!kms) host_log_exit(1);
+        kms = kms_new(opt.kms, opt.verbose);   /* L124 D-KMS-OPEN-BEFORE-VFU: opened by kms_attach's KX_PROBE */
         kms_attach();                          /* PANEL-HANDOVER-01: takes the panel unless --kms-standby */
     }
     dma_map = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
@@ -3077,12 +3135,14 @@ static void host_start(void)
     g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
     load_plugin();
     kms_negotiate_zero_copy();
+    /* L124 D-KMS-OPEN-BEFORE-VFU: the control socket, then the vfio-user socket (vfu_create_ctx binds it before the
+     * plugin's setup waits, at most KMS_PROBE_EDID_WAIT_MS, for the card's EDID); clients are served from the main loop */
+    setup_control();
     setup_vfu();
     disp_initial();
     setup_input_forwarding();
     setup_qmp();
     setup_display1();
-    setup_control();
     if (!PLUGIN_DAMAGE) g_timeout_add(1000 / opt.fps, disp_tick, NULL);   /* else frame_ready() drives the sinks */
     if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
     g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);
