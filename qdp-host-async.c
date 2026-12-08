@@ -135,6 +135,15 @@ static void report_host_drops(HostLogger *logger, uint64_t sequence)
     if (!result.dropped) logger->reported_host_drops = dropped;
 }
 
+/* Native-test seam (tests/w6-host-logger, -DQDP_HOST_ASYNC_TEST_HOOKS): the consumer parks before its next pop, as a
+ * consumer thread that is not scheduled.  A no-op in every other build. */
+#ifdef QDP_HOST_ASYNC_TEST_HOOKS
+void qdp_host_async_test_consumer_gate(void);
+#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() qdp_host_async_test_consumer_gate()
+#else
+#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() ((void)0)
+#endif
+
 static void *consumer_main(void *opaque)
 {
     HostLogger *logger = opaque;
@@ -142,6 +151,7 @@ static void *consumer_main(void *opaque)
     unsigned char body[QDP_LOG_RECORD_MAX];
     HostRecord record;
     for (;;) {
+        QDP_HOST_ASYNC_TEST_CONSUMER_GATE();
         if (queue_pop(logger, &record, body)) {
             char identity[96];
             if (record.status->owner_id)
