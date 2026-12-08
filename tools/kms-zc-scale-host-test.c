@@ -20,8 +20,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
+/* L124 D-U6B-ORPHAN-TERMINAL R5 SH-17c: the KX_LEASE_OFF thread's reconciliation, latched by this test (sh_lease_off_
+ * damage) as a lessor's CRTC off waiting in the kernel would hold it; then the real one (kms-sink.c, in kzs.o) */
+#define kms_lease_reconcile sh_lease_reconcile
 #include "qdev-host.c"
+#undef kms_lease_reconcile
 #undef main
+void kms_lease_reconcile(kms_t *k);
 
 /* kms-zc-scale-test.c -DKZS_LIB */
 kms_t *kzs_sink(void);
@@ -782,6 +787,93 @@ static void sh_poll_resume_latched(void)
     p_poll_retain2 = false;
     fixture_finish();
 }
+/* L124 D-U6B-ORPHAN-TERMINAL R5 SH-17c (QMAC 20261208T151949Z finding 1): the same dark state (the copied mode owed:
+ * kms_update_owes_mode).  An orphan's owed lease off runs (lease_off_begin: a KX_LEASE_OFF), its reconciliation latched
+ * on the transition's thread; meanwhile the producer writes a new frame and the host polls it (port-0 damage: owed to
+ * the held sink).  Once the reconciliation ends, the owed scanout is the owed copied mode set - kms_update's resume, a
+ * KX_SCANOUT from the frame's snapshot, copy only - whose SETCRTC (latched) runs on the transition's thread: the loop's
+ * part of the lease off returns at once, no zero-copy mode set is tried, and once the latch opens the new frame is on
+ * the copied screen, no slot written while scanned.  The latch double: sh_lease_reconcile (the thread's duration only;
+ * the reconciliation itself: kms-panel-test.c LS-16/LS-17). */
+static int lo_arm, lo_entered, lo_open;
+static pid_t lo_tid;
+void sh_lease_reconcile(kms_t *k)
+{
+    if (__atomic_exchange_n(&lo_arm, 0, __ATOMIC_SEQ_CST)) {
+        lo_tid = gettid();
+        __atomic_store_n(&lo_entered, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 500 && !__atomic_load_n(&lo_open, __ATOMIC_SEQ_CST); ++i) usleep(10000);
+    }
+    kms_lease_reconcile(k);
+}
+static void sh_lease_off_damage(void)
+{
+    p_poll_retain2 = true;
+    fixture_init();
+    kzs_fire_idle();
+    disp_tick(NULL);
+    kzs_refuse(EINVAL, EINVAL, EINVAL, 0);         /* the scanout change refused to dark, as SH-17 */
+    p_width = 48;
+    produce_poll(0xffffffffu);
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    const bool dark = kx.kind == KX_NONE && !kms_zero_copy(kms) && on_screen() == -1 && kms_update_owes_mode(kms);
+    kzs_refuse(0, 0, 0, 0);
+    __atomic_store_n(&lo_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&lo_open, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&lo_arm, 1, __ATOMIC_SEQ_CST);
+    lease_off_begin();                             /* an orphan's owed lease off */
+    const bool began = kx.kind == KX_LEASE_OFF;
+    for (double lim = now_s() + 2.0; !__atomic_load_n(&lo_entered, __ATOMIC_SEQ_CST) && now_s() < lim;) usleep(1000);
+    const bool lo_in = __atomic_load_n(&lo_entered, __ATOMIC_SEQ_CST) && lo_tid != gettid();
+    p_no_pump = true;
+    produce_poll(0x13572468u);                     /* port-0 damage while the lease off holds the sink */
+    p_no_pump = false;
+    const bool owed = kx.kind == KX_LEASE_OFF && kx.scanout_owed;
+    kzs_latch_op("setcrtc");
+    __atomic_store_n(&guard_stop, 0, __ATOMIC_SEQ_CST);
+    pthread_t guard;
+    pthread_create(&guard, NULL, latch_guard, NULL);
+    __atomic_store_n(&lo_open, 1, __ATOMIC_SEQ_CST);
+    const double t0 = now_s();
+    double took_ms = -1;
+    while (now_s() < t0 + 2.0) {                   /* the loop's part of the lease off (kx_done) */
+        g_main_context_iteration(NULL, FALSE);
+        if (kx.kind != KX_LEASE_OFF) { took_ms = (now_s() - t0) * 1e3; break; }
+        usleep(1000);
+    }
+    for (double lim = now_s() + 2.0; !kzs_latch_entered() && now_s() < lim;) usleep(1000);
+    const bool entered = kzs_latch_entered(), off_loop = kx.kind == KX_SCANOUT && kx.threaded;
+    const bool zc_mid = kms_zero_copy(kms);
+    check(dark && began && lo_in && owed && took_ms >= 0 && took_ms <= 250 && entered && off_loop && !zc_mid,
+          "SH-17c the copied mode owed (dark %d); a lease off (KX_LEASE_OFF %d) latched on its thread (%d) while port-0 "
+          "damage came (owed %d): its end returned in %.0f ms (bound 250), the owed copied mode set latched (entered %d) "
+          "on a transition's thread (%d), no zero-copy (%d)", dark, began, lo_in, owed, took_ms, entered, off_loop,
+          zc_mid);
+    kzs_latch_open();
+    for (int i = 0; i < 8; i++) {
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    __atomic_store_n(&guard_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(guard, NULL);
+    disp_tick(NULL);
+    scanout_settle();
+    kzs_events();
+    const uint32_t actual = on_screen() == -2 ? kzs_front_pixel(48, 32) : 0;
+    check(kx.kind == KX_NONE && !kms_zero_copy(kms) && on_screen() == -2 && actual == 0x13572468u &&
+          write_violations == 0, "SH-17c once the latch opened: the copied screen (%d, zero-copy %d), the new frame on it "
+          "(pixel %08x), %d write violations", on_screen(), kms_zero_copy(kms), actual, write_violations);
+    p_poll_retain2 = false;
+    fixture_finish();
+}
 /* SH-17b: the same dark state; the owed copied mode set refused again: it stays owed (dark, nothing fetched beyond the
  * current frame), it is not retried by every poll of an unchanged source, and the producer's next write sets it (the
  * whole new frame on the copied screen).  The refusal/retry outcome of kms_update's resume, now off the loop. */
@@ -1147,7 +1239,8 @@ int main(void)
     sh_poll_fallback_sentinel();                   /* R3 */
     sh_poll_resume_latched();                      /* R4 */
     sh_poll_resume_refused();
-    sh_off_latched(false);                         /* R2 */
+    sh_lease_off_damage();                         /* L124 orphan R5 */
+    sh_off_latched(false);                        /* R2 */
     sh_off_latched(true);
     for (int v = 0; v < 3; v++) sh_flip_escalation_latched(v);   /* residual (a) */
     sh_escalation_during_release(false);           /* residual (a) R2 */
