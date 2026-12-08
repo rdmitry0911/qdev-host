@@ -44,9 +44,21 @@
  * Boundary doubles: the plugin and the Display1 client; no device, guest, QEMU, GPU or monitor: not E2E evidence.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
+#include <stdbool.h>
+#include <sys/socket.h>
+/* L124 D-U6B-ORPHAN-TERMINAL SC-14: a kernel without SO_PEERPIDFD (before Linux 6.5: getsockopt ENOPROTOOPT) */
+static bool d1s_no_peerpidfd;
+static int d1s_getsockopt(int fd, int level, int name, void *val, socklen_t *len);
+#define getsockopt d1s_getsockopt
 #define main qdev_host_unused_main
 #include "qdev-host.c"
 #undef main
+#undef getsockopt
+static int d1s_getsockopt(int fd, int level, int name, void *val, socklen_t *len)
+{
+    if (d1s_no_peerpidfd && level == SOL_SOCKET && name == SO_PEERPIDFD) { errno = ENOPROTOOPT; return -1; }
+    return getsockopt(fd, level, name, val, len);
+}
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <poll.h>
@@ -1121,6 +1133,125 @@ static int scenario_terminal(void)
     return failures ? 1 : 0;
 }
 
+/* L124 D-U6B-ORPHAN-TERMINAL: an orphan's process exit is its slot's terminal once no lease this instance granted to
+ * that process is held (qdev-host.c listener_exit_terminal; kms-sink.h kms_lease_held on the DRM double of
+ * tools/kms-panel-test.c, KPT_LIB).  The grant is recorded as lease_reply records it (lease_grants, by the requesting
+ * process); the listener's process is the client (its socketpair's creator and the registrant).
+ *  SC-11 a custody listener closes with its output not acknowledged off (an orphan); its process is SIGKILLed while
+ *        the lease granted to it is still listed: the slot stays held (300 ms, frames written, none fetched)
+ *  SC-12 that lessee's file closes (no longer listed): the orphan is released within a check and the slot's frames
+ *        are fetched
+ *  SC-13 the bound: a second client's orphan, its process killed, its lease still listed past PEER_LEASE_BOUND_MS: the
+ *        orphan stays counted and the slot held, also after its lessee goes */
+kms_t *kpt_owner_lease(const char *name, kms_lease_info_t *li, int *lfd);
+void kpt_lessee_gone(uint32_t lessee);
+static void client_kill(void)
+{
+    kill(client_pid, SIGKILL);
+    waitpid(client_pid, NULL, 0);
+    close(pctl); pctl = -1; client_pid = 0;
+}
+static int scenario_orphan_lease(void)
+{
+    alarm(60);
+    plugin_init();
+    pp[2].enabled = true;
+    p_r2(&pp[1]);
+    p_r2(&pp[2]);
+    host_start(&dplugin, true);
+    kms_lease_info_t li = {0}, li2 = {0};
+    int lfd = -1;
+    kms_t *owner = kpt_owner_lease("HDMI-A-1", &li, &lfd);
+    check(owner && lfd >= 0 && kms_lease_held(owner, li.lessee_id) == 1, "SC-11 fixture: lease %u of HDMI-A-1 made and "
+          "listed (fd %d)", li.lessee_id, lfd);
+    kms = owner;
+    slot_disp_t *sd = slot_disps[1];
+
+    /* both clients forked before this process has a GDBus connection (no worker thread to lose in a fork) */
+    client_start();
+    const int pctlA = pctl; const pid_t cA = client_pid; GString *inA = pin;
+    client_start();
+    const int pctlB = pctl; const pid_t cB = client_pid; GString *inB = pin;
+    client_start();
+    const int pctlC = pctl; const pid_t cC = client_pid; GString *inC = pin;
+    pctl = pctlA; client_pid = cA; pin = inA;
+    g_autofree char *c1 = ask("\n", "connect o1c unix:path=%s/display1.sock custody", dir);
+    g_autofree char *f1 = ask("\n", "fetchready o1c");
+    pump(150);
+    lease_grant_t g1 = { client_pid, li.lessee_id };          /* lease_reply's record of the grant to that process */
+    if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
+    g_array_append_val(lease_grants, g1);
+    g_autofree char *x1 = ask("\n", "close o1c");
+    pump(200);
+    const unsigned orph0 = sd->custody_orphans;
+    client_kill();
+    unsigned a1 = asked[1];
+    produce(1, 0x0000e101, 0, 0, 0, 0);
+    produce(1, 0x0000e102, 0, 0, 0, 0);
+    pump(300);
+    check(has(c1, "connect o1c") && has(f1, "sent") && orph0 == 1 && sd->custody_orphans == 1 && asked[1] == a1,
+          "SC-11 the orphan (%u) whose process was killed while its lease is listed: still counted (%u), nothing "
+          "fetched in 300 ms (%u -> %u)", orph0, sd->custody_orphans, a1, asked[1]);
+    kpt_lessee_gone(li.lessee_id);
+    close(lfd);
+    pump(100);
+    check(sd->custody_orphans == 0 && asked[1] > a1, "SC-12 its lessee gone (no longer listed): the orphan released (%u) "
+          "and the slot's frames fetched (%u -> %u)", sd->custody_orphans, a1, asked[1]);
+
+    /* SC-13 */
+    pctl = pctlB; client_pid = cB; pin = inB;
+    g_autofree char *c2 = ask("\n", "connect o2c unix:path=%s/display1.sock custody", dir);
+    g_autofree char *f2 = ask("\n", "fetchready o2c");
+    pump(150);
+    int lfd2 = kms_lease(owner, "DP-1", &li2);
+    check(lfd2 >= 0 && kms_lease_held(owner, li2.lessee_id) == 1, "SC-13 fixture: lease %u of DP-1 made and listed (fd "
+          "%d)", li2.lessee_id, lfd2);
+    lease_grant_t g2 = { client_pid, li2.lessee_id };
+    g_array_append_val(lease_grants, g2);
+    g_autofree char *x2 = ask("\n", "close o2c");
+    pump(200);
+    const unsigned orph2 = sd->custody_orphans;
+    info("o2c connect", c2);
+    client_kill();
+    unsigned b1 = asked[1];
+    produce(1, 0x0000e201, 0, 0, 0, 0);
+    pump(1300);
+    const unsigned kept = sd->custody_orphans, b2 = asked[1];
+    kpt_lessee_gone(li2.lessee_id);
+    if (lfd2 >= 0) close(lfd2);
+    produce(1, 0x0000e202, 0, 0, 0, 0);
+    pump(200);
+    check(has(c2, "connect o2c") && has(f2, "sent") && orph2 == 1 && kept == 1 && b2 == b1 &&
+          sd->custody_orphans == 1 && asked[1] == b1, "SC-13 the second orphan (%u), its process killed, its lease still "
+          "listed %d ms after the exit (bound %d ms): the orphan kept (%u), nothing fetched (%u -> %u); after its lessee "
+          "goes it stays kept (%u, fetches %u)", orph2, 1300, 1000 /* qdev-host.c PEER_LEASE_BOUND_MS */, kept, b1, b2,
+          sd->custody_orphans,
+          asked[1]);
+
+    /* SC-14: no SO_PEERPIDFD (a kernel before 6.5): the listener's process not known, so its exit is no terminal */
+    pctl = pctlC; client_pid = cC; pin = inC;
+    slot_disp_t *sd2 = slot_disps[2];
+    d1s_no_peerpidfd = true;
+    g_autofree char *c3 = ask("\n", "connect o3c unix:path=%s/display2.sock custody", dir);
+    g_autofree char *f3 = ask("\n", "fetchready o3c");
+    pump(150);
+    d1s_no_peerpidfd = false;
+    g_autofree char *x3 = ask("\n", "close o3c");
+    pump(200);
+    const unsigned orph3 = sd2->custody_orphans;
+    client_kill();
+    unsigned d1 = asked[2];
+    produce(2, 0x0000e301, 0, 0, 0, 0);
+    pump(1300);
+    check(has(c3, "connect o3c") && has(f3, "sent") && orph3 == 1 && sd2->custody_orphans == 1 && asked[2] == d1,
+          "SC-14 SO_PEERPIDFD refused (ENOPROTOOPT) at the registration: the orphan (%u), its process killed, stays "
+          "counted (%u) and slot 2 held for 1.3 s (%u -> %u): no terminal without a known process", orph3,
+          sd2->custody_orphans, d1, asked[2]);
+    kms = NULL;
+    printf("SUMMARY orphan-lease: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 static int scenario_no_option(void)
 {
     plugin_init();
@@ -1188,6 +1319,7 @@ int main(int argc, char **argv)
         { "slots", scenario_slots }, { "no-option", scenario_no_option }, { "abi4", scenario_v4 },
         { "custody", scenario_custody }, { "liveness", scenario_liveness },
         { "plain-reply", scenario_plain_reply }, { "terminal", scenario_terminal },
+        { "orphan-lease", scenario_orphan_lease },
     };
     const char *only_one = getenv("DISPLAY1_SLOT_TEST_ONLY");   /* one scenario by name (local reruns) */
     int r = 0;
