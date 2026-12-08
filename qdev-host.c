@@ -1511,11 +1511,13 @@ static bool kx_begin(kx_kind_t kind, void *client)
 }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode set the sink's refused zero-copy flips escalated to (kms-sink.h
  * kms_set_escalate) is a KX_SCANOUT: kx_begin's snapshot, no fetch meanwhile (the sink's gate is shut anyway), panel
- * requests queued, R2's thread retry - never on this loop.  Another transition running: begun by its kx_done */
+ * requests queued, R2's thread retry - never on this loop.  Another transition running: begun by its kx_done.
+ * R2 (audit HOLD 20261208T151004Z): that one's worker owns the sink (kms_release's accepted CRTC off cancels the step):
+ * the sink is not asked then, only once it is this loop's again (kx_done, after the join) */
 static void kx_escalate_begin(void)
 {
-    if (!kms_escalation_owed(kms)) return;
     if (kx.kind != KX_NONE) { kx.esc_owed = true; return; }
+    if (!kms_escalation_owed(kms)) return;
     kx.escalate = true;
     if (!kx_begin(KX_SCANOUT, NULL)) kx.escalate = false;             /* (a KX_SCANOUT always begins: R2 retry) */
 }
