@@ -140,9 +140,20 @@ static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 /* L124 D-KMS-OPEN-BEFORE-VFU: the probe's end, for setup_vfu's bounded wait for the EDID (the probe's thread signals it) */
 static struct { pthread_mutex_t m; pthread_cond_t c; bool done; int r; } kprobe = {
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, 0 };
+    .m = PTHREAD_MUTEX_INITIALIZER };              /* c: kprobe_init (pthread_once), before any use */
+static pthread_once_t kprobe_once = PTHREAD_ONCE_INIT;
+/* the wait's clock is CLOCK_MONOTONIC (L118 review F4: a wall-clock step does not stretch or cut the bound) */
+static void kprobe_init(void)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&kprobe.c, &a);
+    pthread_condattr_destroy(&a);
+}
 static void kprobe_mark(int r)
 {
+    pthread_once(&kprobe_once, kprobe_init);
     pthread_mutex_lock(&kprobe.m);
     kprobe.done = true; kprobe.r = r;
     pthread_cond_broadcast(&kprobe.c);
@@ -151,8 +162,9 @@ static void kprobe_mark(int r)
 /* whether the probe ended (opened) within ms */
 static bool kprobe_wait_ok(int ms)
 {
+    pthread_once(&kprobe_once, kprobe_init);
     struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
+    clock_gettime(CLOCK_MONOTONIC, &t);
     t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&kprobe.m);
@@ -198,20 +210,21 @@ static void host_log_activate(void)
         host_log_worker = 1;
 }
 
-static void host_log_vrecord(uint32_t flags, const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
-static void host_log_vrecord(uint32_t flags, const char *fmt, va_list ap)
+/* level (qdp.h: 0 error, 1 warning, 2 info, 3 debug): the record's level in its frame */
+static void host_log_vrecord(int level, uint32_t flags, const char *fmt, va_list ap) __attribute__((format(printf, 3, 0)));
+static void host_log_vrecord(int level, uint32_t flags, const char *fmt, va_list ap)
 {
     static const char domain_marker[] = "qdev-host: [format outside bounded domain]";
     char body[QDP_FORMAT_INPUT_MAX + 1];
     qdp_format_result formatted;
     qdp_host_async_record_v2 record = {
         .base = { .size = sizeof(record), .version = QDP_HOST_ASYNC_RECORD_V2,
-                  .status = &host_log_status, .level = 2, .flags = flags },
+                  .status = &host_log_status, .level = level, .flags = flags },
     };
     int saved_errno = errno;
     qdp_format_v1(body, &formatted, fmt, ap);
     if (formatted.status == QDP_FORMAT_DOMAIN) {
-        __atomic_fetch_add(&host_log_status.domain_dropped[2], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&host_log_status.domain_dropped[level], 1, __ATOMIC_RELAXED);
         /* Marker delivery/accounting is independent of the dropped original. */
         record.base.status = &host_log_marker_status;
         record.base.body = domain_marker;
@@ -227,7 +240,7 @@ static void host_log_vrecord(uint32_t flags, const char *fmt, va_list ap)
                             QDP_HOST_LOG_COMPLETE;
     }
     if (host_logger) (void)qdp_host_async_submit_v1(host_logger, &record.base);
-    else __atomic_fetch_add(&record.base.status->admission_dropped[2], 1, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&record.base.status->admission_dropped[level], 1, __ATOMIC_RELAXED);
     errno = saved_errno;
 }
 
@@ -238,7 +251,18 @@ static void host_log_record(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    host_log_vrecord(host_log_owner_thread ? QDP_HOST_LOG_ADMIT_WAIT : 0, fmt, ap);
+    host_log_vrecord(2, host_log_owner_thread ? QDP_HOST_LOG_ADMIT_WAIT : 0, fmt, ap);
+    va_end(ap);
+}
+
+/* L124 D-KMS-OPEN-BEFORE-VFU: an error record (level 0; its text "qdev-host: error: ...", as qdp.h's plugin lines);
+ * the same owner-thread admission as host_log_record */
+static void host_log_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void host_log_error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    host_log_vrecord(0, host_log_owner_thread ? QDP_HOST_LOG_ADMIT_WAIT : 0, fmt, ap);
     va_end(ap);
 }
 
@@ -250,7 +274,7 @@ static void host_log_service_record(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    host_log_vrecord(0, fmt, ap);
+    host_log_vrecord(2, 0, fmt, ap);
     va_end(ap);
 }
 
@@ -272,6 +296,7 @@ static _Noreturn void host_log_exit(int status)
 
 #define LOG(...) host_log_record("qdev-host: " __VA_ARGS__)
 #define LOG_SERVICE(...) host_log_service_record("qdev-host: " __VA_ARGS__)
+#define LOG_ERROR(...) host_log_error("qdev-host: error: " __VA_ARGS__)
 #define DBG(...) do { if (opt.verbose) LOG(__VA_ARGS__); } while (0)
 
 /* ------------------------------------------------------- plugin + vfio-user */
@@ -964,6 +989,7 @@ static void kms_sink_flip(sink_t *s)
 static gboolean kms_hotplug_poll(gpointer data)
 {
     static char last[32];
+    if (!kms) return G_SOURCE_REMOVE;              /* L124 D-KMS-OPEN-BEFORE-VFU: a failed probe left no panel */
     if (kx.held) return G_SOURCE_CONTINUE;         /* L124: a held sink is the transition's; the next poll looks */
     const char *st = kms_connector_status(kms);
     if (last[0] && strcmp(last, st) != 0) {
@@ -1324,12 +1350,28 @@ static void panel_start(void)
             "display-owner is not written");
     atexit(panel_atexit);
 }
+static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
+/* L124 D-KMS-OPEN-BEFORE-VFU: why this instance has no panel after its --kms probe failed ("" when it did not) */
+static char kms_probe_why[300];
 /* L124 D-KMS-OPEN-BEFORE-VFU: the card is open (KX_PROBE ended, r: kms_probe's): the start goes on as it did after a
- * synchronous open - standby, or the take once the main loop serves the control socket.  A card that cannot be opened
- * ends the instance, as before (kms_probe logged why). */
+ * synchronous open - standby, or the take once the main loop serves the control socket.
+ * A card that cannot be used (coordinator 2026-12-08, decision (b)): the guest keeps its device (the probe may end
+ * after the plugin's setup and the guest's attach) - the instance goes on without a panel, as one started without
+ * --kms: the sink leaves the display and closes, kms is NULL.  Loud: one error record naming the target and the
+ * probe's refusal; "panel status" (every panel verb) answers "err no kms output: probe failed: REASON"; it never
+ * held master and never writes display-owner. */
 static void panel_probe_finish(int r)
 {
-    if (r < 0) { LOG("kms: %s: cannot be used (%s): exiting", opt.kms, strerror(-r)); host_log_exit(1); }
+    if (r < 0) {
+        const char *why = kms_probe_failed(kms);
+        snprintf(kms_probe_why, sizeof(kms_probe_why), "%s", why ? why : strerror(-r));
+        LOG_ERROR("kms: --kms %s: probe failed: %s: no panel for this instance (the guest keeps its device; it takes "
+                  "no panel and never writes display-owner)", opt.kms, kms_probe_why);
+        g_ptr_array_remove(disp.sinks, &kms_sink);
+        kms_close(kms);
+        kms = NULL;
+        return;
+    }
     if (opt.kms_standby) {
         LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
         return;
@@ -1337,7 +1379,6 @@ static void panel_probe_finish(int r)
     g_idle_add_full(G_PRIORITY_DEFAULT, panel_start_cb, NULL, NULL);   /* once the main loop serves the control socket */
 }
 
-static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
 /* the sink (kms_new: standby, not yet open) joins the display; its card is opened on the transition thread (KX_PROBE,
  * now: while the plugin loads and the device's sockets are made); then (from the main loop) the panel is taken, unless
  * --kms-standby */
@@ -1735,7 +1776,8 @@ static gboolean kx_done(gpointer data)
     }
     /* owed: a take that presented showed the current scanout already; a sink in standby only records it; a scanout
      * change owed is the next KX_SCANOUT (then the owed cursor is that one's) */
-    if (was_held && scanout_owed && !((kind == KX_TAKE || kind == KX_START) && kms_is_owner(kms))) {
+    if (kms && was_held && scanout_owed && !((kind == KX_TAKE || kind == KX_START) && kms_is_owner(kms))) {   /* L124:
+         * kms NULL: a failed probe left no panel */
         if (mode_owed) kms_sink_scanout(NULL);
         /* L124 D-U6B-ORPHAN-TERMINAL R5 (QMAC 20261208T151949Z finding 1): a copied mode set still owed (a zero-copy
          * exit turned the CRTC off: kms_update_owes_mode) takes precedence over the owed damage - kms_sink_present would
@@ -2186,6 +2228,7 @@ static void ctl_command(ctl_t *c, char *line)
          * "panel status" -> "owner" | "standby" */
         char *arg = g_strstrip(line + 5), why[400];
         uint32_t w = 0, h = 0, hz = 0;
+        if (!kms && kms_probe_why[0]) { ctl_reply(c, "err no kms output: probe failed: %s", kms_probe_why); return; }
         if (!kms) { ctl_reply(c, "err no kms output (no --kms)"); return; }
         /* L124 QDEVHOST-PANEL-BAR0-01: take, release and lease whose DRM side may wait in the kernel run as a
          * transition (kx_begin): the reply comes when it ended, this loop serves the guest meanwhile; status answers at

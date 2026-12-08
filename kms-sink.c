@@ -39,6 +39,7 @@ enum { CUR_PROBE, CUR_PLANE, CUR_SW };
 struct kms {
     int fd;
     char *spec;                    /* L124 D-KMS-OPEN-BEFORE-VFU: "CARD[:CONNECTOR]" (kms_new), opened by kms_probe */
+    char probe_why[256];           /* kms_probe's refusal ("no card: ...", "no connector: ...", "no CRTC: ..."), or "" */
     bool verbose;
     /* PANEL-HANDOVER-01: standby = this file does not hold DRM master (opened standby, or released): the entry points only
      * record the scanout and the cursor.  took = a take has captured saved (the CRTC as found then, kms_close restores it). */
@@ -731,19 +732,22 @@ int kms_probe(kms_t *k)
     char *want = strchr(path, ':');
     if (want) *want++ = 0;
     int err = EINVAL;                              /* the probe's own refusals (no resources, connector or CRTC) */
+    /* L124 D-KMS-OPEN-BEFORE-VFU (coordinator 2026-12-08): each refusal is logged and kept (kms_probe_failed) */
+#define PROBE_FAIL(...) do { snprintf(k->probe_why, sizeof(k->probe_why), __VA_ARGS__); LOG("%s", k->probe_why); } while (0)
+    k->probe_why[0] = 0;
     k->fd = open(path, O_RDWR | O_CLOEXEC);
-    if (k->fd < 0) { err = errno; LOG("open %s: %s", path, strerror(errno)); goto fail; }
+    if (k->fd < 0) { err = errno; PROBE_FAIL("no card: open %s: %s", path, strerror(err)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
     /* EINVAL (drm_dropmaster_ioctl): the open did not make this file master - nothing to drop.  Any other refusal
      * (R2: qualified, not observed) may leave this file master: then it is not standby, and the open fails */
     int dr = drmDropMaster(k->fd);
     if (dr < 0 && drm_err(dr) != EINVAL) {
-        LOG("%s: dropping the DRM master the open gave: %s; not opened standby", path, strerror(drm_err(dr)));
         err = drm_err(dr);
+        PROBE_FAIL("%s: dropping the DRM master the open gave: %s; not opened standby", path, strerror(err));
         goto fail;
     }
     drmModeRes *res = drmModeGetResources(k->fd);
-    if (!res) { LOG("%s: no mode resources (not a KMS device?)", path); goto fail; }
+    if (!res) { PROBE_FAIL("no KMS device: %s has no mode resources", path); goto fail; }
     drmModeConnector *conn = NULL;
     for (int i = 0; i < res->count_connectors && !conn; i++) {
         drmModeConnector *c = drmModeGetConnector(k->fd, res->connectors[i]);
@@ -754,7 +758,11 @@ int kms_probe(kms_t *k)
         if (match) { conn = c; snprintf(k->conn_name, sizeof(k->conn_name), "%s", name); }
         else drmModeFreeConnector(c);
     }
-    if (!conn) { LOG("%s: connector %s not found", path, want ? want : "(any connected)"); drmModeFreeResources(res); goto fail; }
+    if (!conn) {
+        PROBE_FAIL("no connector: %s not found on %s", want ? want : "(any connected)", path);
+        drmModeFreeResources(res);
+        goto fail;
+    }
     if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) LOG("%s: %s is not connected (yet)", path, k->conn_name);
     k->conn_id = conn->connector_id;
     /* crtc: the connector's current encoder, else the first possible one */
@@ -769,7 +777,12 @@ int kms_probe(kms_t *k)
         }
     }
     if (enc) drmModeFreeEncoder(enc);
-    if (!k->crtc_id) { LOG("no CRTC for %s", k->conn_name); drmModeFreeConnector(conn); drmModeFreeResources(res); goto fail; }
+    if (!k->crtc_id) {
+        PROBE_FAIL("no CRTC: none for %s on %s", k->conn_name, path);
+        drmModeFreeConnector(conn);
+        drmModeFreeResources(res);
+        goto fail;
+    }
     for (int c = 0; c < res->count_crtcs; c++) if (res->crtcs[c] == k->crtc_id) k->crtc_index = (uint32_t)c;
     find_edid(k, conn);                            /* saved (the CRTC kms_close restores) is captured by the first take */
     if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
@@ -780,10 +793,12 @@ int kms_probe(kms_t *k)
     drmModeFreeResources(res);
     return 0;
 fail:
+#undef PROBE_FAIL
     if (k->fd >= 0) close(k->fd);
     k->fd = -1;
     return -err;
 }
+const char *kms_probe_failed(kms_t *k) { return k && k->probe_why[0] ? k->probe_why : NULL; }
 
 /* L118 U6b-2 DISP-SLOT-SCANOUT-01 (kms-sink.h): a sink on a DRM lessee's fd.  Only the leased objects exist for it
  * (drm_mode_getresources lists what drm_lease_held admits); its CRTC's index, the possible_crtcs bit of its planes, is
