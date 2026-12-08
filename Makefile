@@ -200,8 +200,8 @@ display1-slot-test: $(VFU_DEP) dbus/dbus-display1.h
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
 # D-W6-NATIVE-TEST-EXIT1: the W6 host-logger native suite (tests/w6-host-logger).  Every test links the production
-# qdp-host-async.c and qdp-log-format.c, with the --wrap set its file defines (__wrap_X); only the exit-handover test
-# enables the logger's test seams.  The production test runs a qdev-host linked with w6_host_start_probe.c's observers.
+# qdp-host-async.c and qdp-log-format.c, with the --wrap set its file defines (__wrap_X); only the exit-handover and
+# logf-domain tests enable the logger's test seams.  The production test runs a qdev-host linked with w6_host_start_probe.c's observers.
 # Binaries go to $(OUTPUT_DIR)/w6 when OUTPUT_DIR is set (concurrent runs), else build/w6.
 W6_DIR := tests/w6-host-logger
 W6_OUT ?= $(if $(OUTPUT_DIR),$(OUTPUT_DIR)/w6,build/w6)
@@ -236,12 +236,13 @@ $(W6_OUT)/w6_host_owner_admission_test: $(W6_DIR)/w6_host_owner_admission_test.c
 	$(CC) -std=gnu11 -O1 -g -Wall -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $<
 .PHONY: w6-tests
 w6-tests: $(addprefix $(W6_OUT)/,$(W6_TESTS) w6_host_production_test qdev-host-w6probe w6_host_owner_admission_test qdev-host-admitprobe) plugins/test-v2/test-v2.so
-	@fail=0; for t in $(W6_TESTS); do echo "== $$t"; timeout 120 $(W6_OUT)/$$t || { echo "FAILED $$t"; fail=1; }; done; \
+	@echo "== executables (sha256)"; sha256sum $(addprefix $(W6_OUT)/,$(W6_TESTS) w6_host_production_test qdev-host-w6probe w6_host_owner_admission_test qdev-host-admitprobe) plugins/test-v2/test-v2.so; \
+	fail=0; for t in $(W6_TESTS); do echo "== $$t"; timeout 120 $(W6_OUT)/$$t || { echo "FAILED $$t"; fail=$$((fail + 1)); }; done; \
 	echo "== w6_host_production_test"; \
-	timeout 120 $(W6_OUT)/w6_host_production_test $(W6_OUT)/qdev-host-w6probe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_production_test"; fail=1; }; \
+	timeout 120 $(W6_OUT)/w6_host_production_test $(W6_OUT)/qdev-host-w6probe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_production_test"; fail=$$((fail + 1)); }; \
 	echo "== w6_host_owner_admission_test"; \
-	timeout 60 $(W6_OUT)/w6_host_owner_admission_test $(W6_OUT)/qdev-host-admitprobe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_owner_admission_test"; fail=1; }; \
-	echo "w6-tests: $$fail failed suite(s)"; exit $$fail
+	timeout 60 $(W6_OUT)/w6_host_owner_admission_test $(W6_OUT)/qdev-host-admitprobe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_owner_admission_test"; fail=$$((fail + 1)); }; \
+	echo "w6-tests: $$fail failed suite(s)"; [ $$fail -eq 0 ]
 
 .PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
 kms-cursor-test: tools/kms-cursor-test
