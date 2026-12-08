@@ -78,6 +78,18 @@ const char *kms_connector_name(kms_t *k);
  * fetch_ready before taking another producer slot. */
 bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                  int memfd, uint32_t offset);
+/* L118 KMS-OWNER-FRAME-IOCTLS R2 (audit HOLD 20261208T065545Z finding 1; qdp.h: the plugin's pixels are read on the
+ * host main loop only): kms_scanout of a snapshot the caller made of them (a GBytes of at least (h - 1) * stride + w * 4
+ * bytes, or NULL when not enabled), for a call off the main loop.  The sink takes its own reference while its source
+ * points into the snapshot - every later copy, retry or fallback (the copy path's next flips, a refused zero-copy's
+ * copy fallback) reads that - and drops it when a later kms_scanout, kms_update, kms_set_source or kms_close gives it
+ * another source; the caller may drop its reference after the call.
+ * kms_set_source (main loop, sink not held): the same scanout's pixels, from now on read at pix (the caller's live
+ * mapping again, read on the main loop); the snapshot the sink held goes. */
+struct _GBytes;
+bool kms_scanout_snapshot(kms_t *k, struct _GBytes *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                          int memfd, uint32_t offset);
+void kms_set_source(kms_t *k, const uint8_t *pix, uint32_t stride);
 bool kms_zero_copy(kms_t *k);
 /* KMS-ZC-FLIP-01: zero-copy scans the slot the host fetched only from the vblank of its page flip; until then the
  * previously scanned slot must stay untouched.  ready(ctx) runs (on the main loop) once no flip of ours is in flight

@@ -86,6 +86,12 @@ bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
     fake.target = offset; fake.pending = true;
     return true;
 }
+/* L118 KMS-OWNER-FRAME-IOCTLS R2 (kms-sink.h): the snapshot form of the same call, and the source re-point (no pixels
+ * are read by this double) */
+bool kms_scanout_snapshot(kms_t *k, struct _GBytes *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
+                          int memfd, uint32_t offset)
+{ return kms_scanout(k, pix ? g_bytes_get_data(pix, NULL) : NULL, w, h, stride, enabled, memfd, offset); }
+void kms_set_source(kms_t *k, const uint8_t *pix, uint32_t stride) { (void)k; (void)pix; (void)stride; }
 void kms_update(kms_t *k, const uint8_t *p, uint32_t st, int x, int y, int w, int h)
 { (void)k; (void)p; (void)st; (void)x; (void)y; (void)w; (void)h; }
 void kms_cursor(kms_t *k, const uint32_t *p, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy,
