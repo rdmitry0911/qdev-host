@@ -1,7 +1,7 @@
 #!/bin/bash
 # KMS-ZC-FLIP-01 revision 2: production qdev-host zero-copy negotiation, KMS allow-switch double.
 set -euo pipefail
-vfu_prefix=${VFU_PREFIX:-/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/main-v83-prep/qdev-build/src/build/vfu}
+vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}   # the in-tree libvfio-user (the Makefile's VFU_PREFIX), as the other runners
 output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
 [ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/kms-zc-negotiation.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"

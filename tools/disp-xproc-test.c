@@ -1,0 +1,449 @@
+/* disp-xproc-test - L118 D-U6B-XPROC-TEST: the production slot producer against the production slot receiver, across
+ * processes.
+ *
+ * Producer: the production qdev-host binary, a separate process, with plugins/slot-test/slot-test.so (a minimal qdp
+ * ABI v5 test plugin: one slot, port 1, 4 buffers under the RETAIN2 rule of plugins/uniq-vgpu, driven over a FIFO,
+ * logging every fetch and write) and --display-slot-p2p DIR: its slot export (U6b-1 R5, qdev-host.c slot_*) serves
+ * DIR/display1.sock.  Receiver: the production disp-frames.c (U6b-2 R5, qdev-disp's receiver) in this process, on the
+ * production kms-sink.c opened by kms_open_lessee.  Scope (coordinator 2026-12-08, accepted limit (a)): the DRM device
+ * under the receiver's sink is the kms-lessee double of tools/kms-lessee-test.c (no DRM device may be used here: the
+ * local card is the wedged AMD iGPU); flip completions are delivered by the test (settle()).  No GPU, guest or panel:
+ * not E2E evidence.
+ *
+ * Oracle (not derived from qdev-host.c or disp-frames.c): the custody contract as agreed for U6b (apple-virgl
+ * analysis/20261208-L118-U6B-R4-NONBLOCKING-CUSTODY-DESIGN.md; disp-frames.h): the producer keeps every slot it sent
+ * to a SlotCustody1 listener unwritten until FetchReady names its generation, sent only from the sink's terminal (the
+ * slot on screen with nothing in flight, or a later flip completed); a listener connection's close releases nothing
+ * unless Off(its last generation) came first; the receiver sends Off only once its sink shows nothing of that
+ * registration (an acknowledged off), never after a refused off.  With RETAIN2 the plugin writes none of front, held,
+ * prev, so a fetch is what lets it reuse a buffer: "no fetch" is the producer's hold, observable in the plugin's log.
+ *
+ *   XP-01 ScanoutMap -> sink terminal -> FetchReady -> fetch: the receiver registers (Unix.Map, SlotCustody1) and scans
+ *         slot A zero-copy; frame B is fetched and its flip is pending; frames C, D, E meanwhile are not fetched (the
+ *         producer holds) and no write touches the scanned or pending buffer; once the flip completes (FetchReady),
+ *         exactly one fetch follows, of the newest frame E, and E goes on screen
+ *   XP-02 orderly close: dframes_free with the off acknowledged: the producer's listener is gone, no orphan is
+ *         reported, and the next frame is fetched (progress)
+ *   XP-03 refused off: a second receiver registers and shows the current frame; dframes_free with the CRTC off refused,
+ *         then the caller's kms_close: the producer reports the close as not acknowledged off and holds the slot - the
+ *         frames after it are not fetched and no write touches the buffer that was on screen
+ *
+ * L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the production qdev-disp exit.  The receiver is the production qdev-disp.c
+ * (its main, included as qdev_disp_main) in a child process (this binary re-executed with --xp-receiver: no further fork),
+ * on the same DRM double; disp-follow.c is replaced by a double that reports the slot attached on the double's lease and
+ * at disp_free calls the lease-closing hook, as disp-follow does at every lease close.  Flip completions are delivered by
+ * a 10 ms timer of the child (the kernel's events).  The hold: from disp_free on (the first step of the exit after the
+ * main loop quit), every send of the child's GDBus worker thread waits until HOLD ms after that step (send/sendmsg of this
+ * binary, which libgio binds to), so the Off the receiver emits is written no earlier than that.  Each case runs against
+ * a fresh producer (XP-03 leaves its slot held).
+ *   XP-04 orderly exit after an acknowledged off: SIGTERM to the receiver process (hold 300 ms): it exits 0, no earlier
+ *         than the hold and within 2.5 s; the producer's listener is gone, no orphan is reported, and the next frame is
+ *         fetched (progress): the Off reached the producer before the process ended
+ *   XP-05 control, bounded: the same with a hold (4 s) past any wait for it: the process still exits 0 within 2.5 s, and
+ *         the producer reports the close as not acknowledged off and fetches nothing (no terminal fabricated)
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#define KCT_DEVICE_MEMORY 1
+#define KL_LIB 1
+#include "kms-lessee-test.c"
+#include <gio/gio.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include "disp-frames.h"
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+
+/* ------------------------------------------------------------------ R6: the receiver process (--xp-receiver) */
+/* the hold: sends of any thread but the receiver's main thread wait until xp_hold_until (monotonic us, 0: none) */
+static pthread_t xp_main_thread;
+static gint64 xp_hold_until;
+static int xp_hold_ms;
+static void xp_gate(void)
+{
+    const gint64 u = __atomic_load_n(&xp_hold_until, __ATOMIC_ACQUIRE);
+    if (!u || pthread_equal(pthread_self(), xp_main_thread)) return;
+    static const char m[] = "xproc gate: a send held\n";
+    if (write(2, m, sizeof(m) - 1) < 0) {}
+    for (gint64 n; (n = g_get_monotonic_time()) < u;) g_usleep((gulong)(u - n));
+}
+ssize_t send(int fd, const void *b, size_t n, int fl)
+{
+    xp_gate();
+    return syscall(SYS_sendto, fd, b, n, fl, NULL, 0);
+}
+ssize_t sendmsg(int fd, const struct msghdr *m, int fl)
+{
+    xp_gate();
+    return syscall(SYS_sendmsg, fd, m, fl);
+}
+/* the disp-follow double: the slot attached on the DRM double's lease; disp_free is the lease close (its hook first) */
+#include "disp-follow.h"
+struct disp { disp_cfg_t cfg; };
+static struct disp xp_d;
+disp_t *disp_new(const disp_cfg_t *cfg) { xp_d.cfg = *cfg; return &xp_d; }
+void disp_free(disp_t *d)
+{
+    __atomic_store_n(&xp_hold_until, g_get_monotonic_time() + (gint64)xp_hold_ms * 1000, __ATOMIC_RELEASE);
+    if (d && d->cfg.lease_closing) d->cfg.lease_closing(d->cfg.lease_ctx, L.lfd, KL_CRTC);
+}
+bool disp_wakeup(disp_t *d, bool hotplug) { (void)d; (void)hotplug; return true; }
+int disp_next_ms(const disp_t *d) { (void)d; return 50; }
+disp_status_t disp_status(const disp_t *d) { (void)d; return DISP_ATTACHED; }
+const char *disp_status_name(disp_status_t s) { return s == DISP_ATTACHED ? "attached" : "not attached"; }
+int disp_lease_fd(const disp_t *d) { (void)d; return L.lfd; }
+uint32_t disp_lease_crtc(const disp_t *d) { (void)d; return KL_CRTC; }
+bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len) { (void)d; (void)msg; (void)len; return false; }
+/* the sink qdev-disp opens and closes: the flip-completion timer's (T.k) */
+static kms_t *xp_open_lessee(int fd, uint32_t conn, uint32_t crtc, bool v) { return T.k = kms_open_lessee(fd, conn, crtc, v); }
+static void xp_kms_close(kms_t *k) { if (T.k == k) T.k = NULL; kms_close(k); }
+static gboolean xp_settle_cb(gpointer data) { (void)data; if (T.k) settle(T.k); return G_SOURCE_CONTINUE; }
+#define kms_open_lessee xp_open_lessee
+#define kms_close xp_kms_close
+#define main qdev_disp_main
+#include "qdev-disp.c"
+#undef main
+#undef kms_close
+#undef kms_open_lessee
+/* argv: --xp-receiver SOCKET HOLD_MS DIR */
+static int xp_receiver(char **argv)
+{
+    xp_main_thread = pthread_self();
+    xp_hold_ms = atoi(argv[3]);
+    alarm(30);
+    kl_device(true);
+    g_timeout_add(10, xp_settle_cb, NULL);
+    g_autofree char *ctl = g_strdup_printf("%s/xp-control.sock", argv[4]);
+    g_autofree char *own = g_strdup_printf("%s/xp-display-owner", argv[4]);
+    char *args[] = { "qdev-disp", "--vmid", "xp1", "--connector", "HDMI-A-1", "--card", "card0", "--slot", "1",
+                     "--control", ctl, "--owner-file", own, "--sysfs-root", argv[4], "--display-socket", argv[2], NULL };
+    return qdev_disp_main((int)G_N_ELEMENTS(args) - 1, args);
+}
+
+#define SPACING 65536u                     /* plugins/slot-test/slot-test.c SLOT_SPACING */
+
+static char dir[] = "/tmp/disp-xproc-XXXXXX";
+static char sock[300], fifo[300], plog[300], hlog[300], devsock[300];
+static int cmd_fd = -1;
+static pid_t host = -1;
+static pid_t recv_pid = -1;                /* R6: the receiver process */
+static char dlog[300];                     /* its log */
+
+static double now_ms(void) { return g_get_monotonic_time() / 1000.0; }
+static bool run_until(bool (*cond)(void), double ms)
+{
+    for (double t0 = now_ms(); !cond(); ) {
+        if (now_ms() - t0 > ms) return false;
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    return true;
+}
+static void run_for(double ms) { for (double t0 = now_ms(); now_ms() - t0 < ms;) { g_main_context_iteration(NULL, FALSE); g_usleep(1000); } }
+
+/* ------------------------------------------------------------------ the plugin's and the host's logs */
+static char *slurp(const char *p) { char *s = NULL; if (!g_file_get_contents(p, &s, NULL, NULL)) s = g_strdup(""); return s; }
+static int fetches(void) { g_autofree char *s = slurp(plog); return count_of(s, "fetch buf="); }
+static int writes(void) { g_autofree char *s = slurp(plog); return count_of(s, "write buf="); }
+/* the n-th "fetch"/"write" line (0-based), its buf and seq; false if absent */
+static bool nth(const char *kind, int n, int *buf, unsigned long long *seq)
+{
+    g_autofree char *s = slurp(plog);
+    g_autofree char *key = g_strdup_printf("%s buf=", kind);
+    const char *q = s;
+    for (int i = 0; (q = strstr(q, key)); q++, i++)
+        if (i == n) return sscanf(q + strlen(key), "%d seq=%llu", buf, seq) == 2;
+    return false;
+}
+static bool host_has(const char *needle) { g_autofree char *s = slurp(hlog); return strstr(s, needle) != NULL; }
+static int host_count(const char *needle) { g_autofree char *s = slurp(hlog); return count_of(s, needle); }
+
+static void produce(void)
+{
+    if (write(cmd_fd, "produce\n", 8) != 8) perror("fifo");
+}
+static int want_fetches, want_writes;
+static bool fetched(void) { return fetches() >= want_fetches; }
+static bool written(void) { return writes() >= want_writes; }
+static bool produce_wait(void)          /* one frame written by the plugin */
+{
+    want_writes = writes() + 1;
+    produce();
+    return run_until(written, 2000);
+}
+
+/* which memfd buffer the scanned zero-copy fb imports (kms-lessee-test.c's model), -1 none */
+static int scanned_buf(void)
+{
+    if (T.scan_fb < 2000 || T.scan_fb >= 3000) return -1;
+    for (int g = L.ngem - 1; g >= 0; g--) if (L.gem[g].handle == T.scan_fb - 2000) return (int)(L.gem[g].off / SPACING);
+    return -1;
+}
+static int want_scan;
+static bool scanning(void) { return scanned_buf() == want_scan; }
+static dframes_t *reg_f;
+static bool reg_done(void) { return dframes_registered(reg_f); }
+static const char *host_want;
+static bool host_said(void) { return host_has(host_want); }
+static bool wait_host(const char *needle, double ms) { host_want = needle; return run_until(host_said, ms); }
+
+static void host_stop(void)
+{
+    if (host <= 0) return;
+    kill(host, SIGTERM);
+    int st;
+    for (int i = 0; i < 300 && waitpid(host, &st, WNOHANG) != host; i++) g_usleep(10000);
+    if (waitpid(host, &st, WNOHANG) == 0) { kill(host, SIGKILL); waitpid(host, &st, 0); }
+    host = -1;
+}
+static void cleanup(void)
+{
+    host_stop();
+    if (cmd_fd >= 0) close(cmd_fd);
+    if (recv_pid > 0) { kill(recv_pid, SIGKILL); waitpid(recv_pid, NULL, 0); recv_pid = -1; }
+    const char *f[] = { sock, fifo, plog, hlog, devsock, dlog };
+    for (size_t i = 0; i < G_N_ELEMENTS(f); i++) unlink(f[i]);
+    rmdir(dir);
+}
+static void on_alarm(int sig)
+{
+    (void)sig;
+    if (host > 0) kill(host, SIGKILL);
+    if (recv_pid > 0) kill(recv_pid, SIGKILL);
+    _exit(3);
+}
+
+/* the producer: the production qdev-host with the slot test plugin; true once it serves sock */
+static const char *qdev_path, *plugin_path;
+static bool host_start(void)
+{
+    g_autofree char *pargs = g_strdup_printf("fifo=%s,log=%s", fifo, plog);
+    unlink(sock);
+    fflush(NULL);
+    host = fork();
+    if (host == 0) {
+        setenv("DISP_XPROC_CHILD", "1", 1);
+        int fd = open(hlog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) _exit(126);
+        dup2(fd, 1); dup2(fd, 2);
+        execl(qdev_path, qdev_path, "--plugin", plugin_path, "--plugin-args", pargs, "--socket", devsock,
+              "--display-slot-p2p", dir, "-v", (char *)NULL);
+        _exit(127);
+    }
+    if (host < 0) { perror("fork"); return false; }
+    if (cmd_fd >= 0) close(cmd_fd);
+    cmd_fd = open(fifo, O_WRONLY | O_CLOEXEC);   /* the plugin holds it open read-write */
+    bool up = false;
+    for (double t0 = now_ms(); !(up = access(sock, F_OK) == 0) && now_ms() - t0 < 5000;) g_usleep(10000);
+    return up && cmd_fd >= 0 && host_has("plugin slot-test 0.1 (ABI 5");
+}
+
+/* R6: the receiver process (the production qdev-disp main), its log, its exit */
+static void recv_start(int hold_ms)
+{
+    char hold[16];
+    snprintf(hold, sizeof(hold), "%d", hold_ms);
+    fflush(NULL);
+    recv_pid = fork();
+    if (recv_pid == 0) {
+        setenv("DISP_XPROC_RECV", "1", 1);
+        int fd = open(dlog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) _exit(126);
+        dup2(fd, 1); dup2(fd, 2);
+        execl("/proc/self/exe", "disp-xproc-test", "--xp-receiver", sock, hold, dir, (char *)NULL);
+        _exit(127);
+    }
+}
+/* SIGTERM, then its exit: the wait status (-1: none within 5 s, killed) and the ms from the signal to the exit */
+static int recv_term(double *ms)
+{
+    int st = -1;
+    const double t0 = now_ms();
+    kill(recv_pid, SIGTERM);
+    while (waitpid(recv_pid, &st, WNOHANG) != recv_pid) {
+        if (now_ms() - t0 > 5000) { kill(recv_pid, SIGKILL); waitpid(recv_pid, NULL, 0); st = -1; break; }
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    *ms = now_ms() - t0;
+    recv_pid = -1;
+    return st;
+}
+static bool dlog_has(const char *needle) { g_autofree char *s = slurp(dlog); return strstr(s, needle) != NULL; }
+/* one R6 case: a fresh producer, the receiver process registered with a frame flipped and released, SIGTERM; the
+ * outcome: exit status, ms, a send held, listener gone, orphans reported, and whether the next frame is fetched */
+typedef struct { bool setup, held, gone, progress; int st, orphans; double ms; } xp_exit_t;
+static xp_exit_t recv_exit_case(int hold_ms)
+{
+    xp_exit_t r = { .st = -1 };
+    host_stop();
+    if (!host_start()) return r;
+    recv_start(hold_ms);
+    bool reg = wait_host("slot 1 listener registered (Unix.Map: yes, SlotCustody1: yes)", 5000);
+    run_for(300);                          /* the current frame scanned (a mode set: its terminal), FetchReady */
+    const int f0 = fetches();
+    bool p = produce_wait();
+    want_fetches = f0 + 1;
+    bool f = run_until(fetched, 2000);    /* released by the receiver's FetchReady */
+    run_for(300);                          /* that frame's flip completes in the receiver: FetchReady again */
+    r.setup = recv_pid > 0 && reg && p && f;
+    const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off");
+    r.st = recv_term(&r.ms);
+    r.gone = wait_host("slot 1 listener gone", 2000) && host_count("slot 1 listener gone") == gone0 + 1;
+    run_for(300);
+    r.orphans = host_count("not acknowledged off") - orph0;
+    r.held = dlog_has("xproc gate: a send held");
+    const int f1 = fetches();
+    bool p1 = produce_wait();
+    want_fetches = f1 + 1;
+    r.progress = p1 && run_until(fetched, 1000);
+    return r;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (getenv("DISP_XPROC_CHILD")) { fprintf(stderr, "disp-xproc-test: started as its own child\n"); return 2; }
+    if (getenv("DISP_XPROC_RECV")) {       /* the receiver process: runs qdev-disp's main, forks nothing */
+        if (argc == 5 && !strcmp(argv[1], "--xp-receiver")) return xp_receiver(argv);
+        fprintf(stderr, "disp-xproc-test: started as its own receiver child without --xp-receiver\n");
+        return 2;
+    }
+    qdev_path = argc > 1 ? argv[1] : "./qdev-host";
+    plugin_path = argc > 2 ? argv[2] : "plugins/slot-test/slot-test.so";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
+    snprintf(dlog, sizeof(dlog), "%s/disp.log", dir);
+    snprintf(sock, sizeof(sock), "%s/display1.sock", dir);
+    snprintf(fifo, sizeof(fifo), "%s/cmd", dir);
+    snprintf(plog, sizeof(plog), "%s/plugin.log", dir);
+    snprintf(hlog, sizeof(hlog), "%s/host.log", dir);
+    snprintf(devsock, sizeof(devsock), "%s/dev.sock", dir);
+    if (mkfifo(fifo, 0600) < 0) { perror("mkfifo"); rmdir(dir); return 2; }
+    signal(SIGALRM, on_alarm);
+    alarm(90);
+
+    /* the producer: the production qdev-host with the slot test plugin */
+    bool up = host_start();
+    CHECK(up, "XP-00 fixture: the production qdev-host (pid %d) with the slot test plugin serves %s (%d)", (int)host,
+          sock, up);
+    if (!up) { cleanup(); printf("%d checks, %d failed\n", checks, failures); return 1; }
+    kms_t *k = kl_open(true);
+    CHECK(k != NULL, "XP-00 fixture: the receiver's lessee sink on the DRM double (%s)", k ? "opened" : strerror(errno));
+    if (!k) { cleanup(); printf("%d checks, %d failed\n", checks, failures); return 1; }
+
+    /* XP-01 */
+    dframes_t *f = dframes_new(sock, k, "xproc");
+    reg_f = f;
+    bool reg = run_until(reg_done, 5000);
+    want_scan = 0;
+    bool a_on = run_until(scanning, 3000);
+    bool custody = wait_host("slot 1 listener registered (Unix.Map: yes, SlotCustody1: yes)", 2000);
+    run_for(200);                          /* A's terminal (nothing in flight): FetchReady(1) reaches the producer */
+    int f0 = fetches();
+    bool pb = produce_wait();              /* B: fetched (A released), its flip left pending */
+    want_fetches = f0 + 1;
+    bool fb = run_until(fetched, 2000);
+    int bbuf = -1; unsigned long long bseq = 0;
+    nth("fetch", f0, &bbuf, &bseq);
+    run_for(200);                          /* B's ScanoutMap reaches the receiver: a page flip, not yet completed */
+    bool b_pending = scanned_buf() == 0;
+    CHECK(reg && a_on && custody && pb && fb && bbuf > 0 && b_pending, "XP-01 setup: registered with SlotCustody1 (%d, "
+          "%d), slot A (buffer 0) scanned zero-copy (%d); frame B fetched (buffer %d, seq %llu), its flip pending (still "
+          "scanning %d)", reg, custody, a_on, bbuf, bseq, scanned_buf());
+    const int w0 = writes(), fh = fetches();
+    bool pc = produce_wait(), pd = produce_wait(), pe = produce_wait();
+    run_for(500);                          /* the producer had every chance to fetch */
+    int fh2 = fetches();
+    bool clean = true;
+    for (int i = w0; i < writes(); i++) {
+        int b; unsigned long long s;
+        if (nth("write", i, &b, &s) && (b == 0 || b == bbuf)) clean = false;
+    }
+    CHECK(pc && pd && pe && fh2 == fh && clean, "XP-01 while B's flip is pending: frames C, D, E written, none fetched "
+          "(fetches %d -> %d), no write into the scanned buffer 0 or the pending buffer %d (%d)", fh, fh2, bbuf, clean);
+    int ewbuf = -1; unsigned long long eseq = 0;
+    nth("write", writes() - 1, &ewbuf, &eseq);
+    settle(k);                             /* B's flip completes: the sink's terminal -> FetchReady(2) */
+    want_fetches = fh + 1;
+    bool fe = run_until(fetched, 2000);
+    run_for(300);
+    int febuf = -1; unsigned long long feseq = 0;
+    nth("fetch", fh, &febuf, &feseq);
+    settle(k);
+    want_scan = febuf;
+    bool e_on = run_until(scanning, 2000);
+    CHECK(fe && fetches() == fh + 1 && febuf == ewbuf && feseq == eseq && e_on, "XP-01 B on screen (FetchReady): "
+          "exactly one fetch followed (%d -> %d), of the newest frame E (buffer %d seq %llu; E was buffer %d seq %llu), "
+          "and E is scanned (%d)", fh, fetches(), febuf, feseq, ewbuf, eseq, e_on);
+
+    /* XP-02 */
+    const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off");
+    dframes_free(f);
+    bool gone = wait_host("slot 1 listener gone", 2000) && host_count("slot 1 listener gone") == gone0 + 1;
+    run_for(200);
+    const int f2 = fetches();
+    bool pf = produce_wait();
+    want_fetches = f2 + 1;
+    bool ff = run_until(fetched, 2000);
+    CHECK(gone && host_count("not acknowledged off") == orph0 && pf && ff, "XP-02 dframes_free with the off acknowledged: "
+          "the producer's listener gone (%d), no orphan reported (%d), and the next frame fetched (%d -> %d)", gone,
+          host_count("not acknowledged off") - orph0, f2, fetches());
+
+    /* XP-03 */
+    dframes_t *g = dframes_new(sock, k, "xproc-held");
+    reg_f = g;
+    bool reg3 = run_until(reg_done, 5000);
+    int fbuf = -1; unsigned long long fseq = 0;
+    nth("fetch", fetches() - 1, &fbuf, &fseq);
+    want_scan = fbuf;
+    bool f_on = run_until(scanning, 3000);
+    settle(k);
+    run_for(200);
+    T.crtc_off_errno = EACCES;
+    const int orph3 = host_count("not acknowledged off");
+    dframes_free(g);
+    kl_done(k);                            /* the caller's kms_close: its off refused, imports and fbs removed */
+    T.crtc_off_errno = 0;
+    run_for(300);                          /* the receiver closes its connections from the loop after the close */
+    bool orphan = wait_host("not acknowledged off", 2000) && host_count("not acknowledged off") == orph3 + 1;
+    const int f3 = fetches(), w3 = writes();
+    bool pg = produce_wait(), ph = produce_wait();
+    run_for(1000);
+    bool clean3 = true;
+    for (int i = w3; i < writes(); i++) {
+        int b; unsigned long long s;
+        if (nth("write", i, &b, &s) && b == fbuf) clean3 = false;
+    }
+    CHECK(reg3 && f_on && orphan && pg && ph && fetches() == f3 && clean3, "XP-03 refused off: the second receiver showed "
+          "the current frame (buffer %d, %d); after dframes_free and the caller's kms_close the producer reports the "
+          "close as not acknowledged off (%d) and holds the slot: frames G, H written, none fetched in 1 s (%d -> %d), "
+          "none into buffer %d (%d)", fbuf, f_on, orphan, f3, fetches(), fbuf, clean3);
+
+    /* XP-04 */
+    xp_exit_t e = recv_exit_case(300);
+    bool exit0 = e.st >= 0 && WIFEXITED(e.st) && WEXITSTATUS(e.st) == 0;
+    CHECK(e.setup && exit0 && e.held && e.ms >= 300 && e.ms < 2500 && e.gone && e.orphans == 0 && e.progress,
+          "XP-04 orderly qdev-disp exit (SIGTERM) after an acknowledged off, its Off's send held 300 ms: setup %d; the "
+          "process exits 0 (status 0x%x) in %.0f ms (no earlier than the hold, within 2.5 s), a send was held (%d); the "
+          "producer's listener gone (%d), orphans reported %d (expected 0), the next frame fetched (%d)", e.setup,
+          (unsigned)e.st, e.ms, e.held, e.gone, e.orphans, e.progress);
+    if (failures) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-04)\n%s----\n", ds); }
+    /* XP-05 */
+    const int fail4 = failures;
+    xp_exit_t b = recv_exit_case(4000);
+    exit0 = b.st >= 0 && WIFEXITED(b.st) && WEXITSTATUS(b.st) == 0;
+    CHECK(b.setup && exit0 && b.ms < 2500 && b.gone && b.orphans == 1 && !b.progress, "XP-05 control: the Off's send "
+          "held 4 s, past any wait for it: setup %d; the process still exits 0 (status 0x%x) within 2.5 s (%.0f ms); the "
+          "producer's listener gone (%d), reported as not acknowledged off (%d, expected 1), nothing fetched after it "
+          "(%d): no terminal fabricated", b.setup, (unsigned)b.st, b.ms, b.gone, b.orphans, b.progress);
+    if (failures > fail4) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-05)\n%s----\n", ds); }
+
+    if (failures) {
+        g_autofree char *hs = slurp(hlog), *ps = slurp(plog);
+        printf("---- host log\n%s---- plugin log\n%s----\n", hs, ps);
+    }
+    cleanup();
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

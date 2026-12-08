@@ -16,7 +16,8 @@
  *     status no-slot, the lease closed, logged once, nothing more until the owner or the connection changes; any other
  *     refusal: status attach-refused, the lease closed, retried at the next change or hotplug event;
  *   - inactive or disconnected: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is
- *     closed (status idle).  U4 lights nothing on the leased CRTC (the frames are U6), so there is no CRTC to put off.
+ *     closed (status idle).  U4 lit nothing on the leased CRTC; U6b-2's frames do, so every lease close puts it off
+ *     first (the lease close, below).
  *   U4 R2 (QMAC 20261207T163236Z):
  *   - a held lease is checked at every active pass (GET_LEASE lists its objects; a revoked lease, or one whose owner is
  *     no longer the device's master, does not): a lost lease is closed and acquired again, probed and attached again,
@@ -86,6 +87,16 @@
  *     other failed query (libdrm's allocation or ioctl failure) keeps the lease and asks again at the next pass.  At
  *     exit (disp_free) one monotonic deadline (exit_budget_ms, default DISP_EXIT_MS) bounds the first detach attempt and
  *     its retries, every request capped by what is left; an owed detach still unacknowledged then is logged.
+ *   L118 U6b-2 (DISP-SLOT-SCANOUT-01): the lease close.  qdev-disp scans its guest display slot's frames out on the
+ *     leased CRTC, so every close of the lessee's fd is, in this order:
+ *       1. cfg.lease_closing(ctx, lfd, crtc): whatever uses the fd stops (qdev-disp: the frames, then the lessee sink,
+ *          whose close puts the CRTC off itself when it lit it);
+ *       2. the leased CRTC off on the lessee's fd (SETCRTC fb 0 on the CRTC the grant named, "ok lease <lessee>
+ *          connector <name> crtc <id>", else the lessee's one CRTC); a refused off (EACCES: the lessee is no longer
+ *          current master; ENOENT: the lease was revoked) is logged and the close goes on: the lessor's lease end
+ *          (qdev-host U5 kms_release / lease_reconcile: off, revoke, off) owes its own off;
+ *       3. close(lfd).
+ *     The sites: deactivation, disconnection and exit (go_idle), a lost lease, the "err no-slot" and the refused attach.
  *
  * The gpu0r side of "display <k> attach|detach" is U6; this file fixes the client's lines:
  *   display <k> attach <W>x<H>@<Hz>[,<W>x<H>@<Hz>...] [mm=<W>x<H>] [serial=<n>] [name=<percent-encoded>]
@@ -97,7 +108,8 @@
  * at the page's precision (w, h, floor(Hz * 65536 + 0.5)) dropped (transferred from the UD2-W7H kms-bind provider,
  * qdev-host 61b532e).
  *
- * No GLib: the binary (qdev-disp.c) runs it from a poll loop.
+ * No GLib here: the binary (qdev-disp.c) runs it from its GLib main loop (L118 U6b-2), every wakeup through disp_wakeup
+ * (the next-pass timer at disp_next_ms(), a relevant hotplug event at once).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef DISP_FOLLOW_H
 #define DISP_FOLLOW_H
@@ -125,6 +137,10 @@ typedef struct {
      * CLOCK_MONOTONIC).  The request and exit bounds, which bound real waits, always use CLOCK_MONOTONIC. */
     double (*clock_ms)(void *ctx);
     void *clock_ctx;
+    /* L118 U6b-2: called at every lease close, first (see "the lease close" above): whatever uses the lessee's fd lfd
+     * (qdev-disp's frames and lessee sink) stops; crtc is the leased CRTC (0: none known).  NULL: nothing to stop. */
+    void (*lease_closing)(void *ctx, int lfd, uint32_t crtc);
+    void *lease_ctx;
 } disp_cfg_t;
 #define DISP_EXIT_MS 3000             /* U4 R3: the v-aux fast window, as one monotonic deadline at exit */
 #define DISP_REPROBE_MS 1000          /* U4 R5: probe-empty with a lease is probed again at this pace, event or not */
@@ -154,4 +170,5 @@ bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
 disp_status_t disp_status(const disp_t *d);
 const char *disp_status_name(disp_status_t s);
 int disp_lease_fd(const disp_t *d);   /* the lessee's DRM fd, -1 none */
+uint32_t disp_lease_crtc(const disp_t *d);   /* U6b-2: the leased CRTC of that fd, 0 none */
 #endif

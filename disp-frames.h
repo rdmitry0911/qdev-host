@@ -1,0 +1,83 @@
+/* disp-frames: the Display1 receiver of a display process's guest display slot (lane L118 U6b-2 DISP-SLOT-SCANOUT-01).
+ *
+ * The per-connector display process (qdev-disp, <vmid>-disp<k>) shows its guest display slot k on the connector it holds
+ * by a DRM lease from its VM's gpu0r (disp-follow.h).  The gpu0r exports each slot's frames as one org.qemu.Display1
+ * peer-to-peer server (U6b-1, DIR/display<k>.sock): one Console (/org/qemu/Display1/Console_0, head 0) whose
+ * RegisterListener takes the listener's end of a socket pair; the gpu0r is the authentication server on that connection
+ * and calls the Listener object /org/qemu/Display1/Listener (the protocol of qdev-host's --display-p2p server and of
+ * QEMU's dbus display; dbus/dbus-display1.xml).
+ *
+ * dframes_new connects to the socket (GDBus peer-to-peer, authentication client), registers a Listener (the socket pair:
+ * our end an authentication client exporting org.qemu.Display1.Listener and org.qemu.Display1.Listener.Unix.Map, the
+ * Listener's Interfaces property naming the latter), and hands the frames to the lessee sink k (kms-sink.h
+ * kms_open_lessee):
+ *   ScanoutMap(memfd, offset, w, h, stride, format)  the slot mapped read-only from the memfd (one mapping per memfd
+ *       identity, kept until a newer scanout replaced it in the sink) and kms_scanout(pixels, memfd, offset): the copy
+ *       path reads the mapping, zero-copy imports the memfd range (kms-sink.c zc_slot_get);
+ *   UpdateMap(x, y, w, h)          kms_update of that rectangle of the mapped slot (zero-copy: nothing to copy);
+ *   Scanout(w, h, stride, format, bytes)  the pixels copied into the receiver's buffer, kms_scanout (copy path);
+ *   Update(x, y, w, h, stride, format, bytes)  the rectangle copied into that buffer, kms_update;
+ *   Disable                        kms_scanout(enabled false): the scanout off (the sink's off);
+ *   CursorDefine / MouseSet        kms_cursor (the image's top-left = the pointer minus the hotspot).
+ * Accepted formats: PIXMAN_x8r8g8b8 and PIXMAN_a8r8g8b8 (the sink's XRGB8888); any other format, a geometry that does not
+ * fit its data or memfd, or an unreadable descriptor is answered org.qemu.Display1.Error.Invalid and turns the scanout
+ * off.  Every method is answered at once: a reply means received and latched, never released.
+ *
+ * Slot custody (L118 U6b-2 R4; the producer half is U6b-1 R4, qdev-host.c slot_custody_*; the rule agreed with L124's
+ * panel): the Listener's Interfaces also name org.uniqvgpu.SlotCustody1 (object LISTENER path, signal FetchReady(u
+ * generation), property Version = 1).  generation = the ScanoutMap and Disable calls received on this listener
+ * connection (each one, also a refused one).  The producer keeps every slot it sent unwritten until FetchReady names its
+ * generation.  R5 (U6b-1 R5 producer): our closing a listener connection is no terminal for it; it releases that
+ * connection's slots only if Off(u generation) - nothing of this connection is scanned any more - came first for its
+ * last generation (or FetchReady of a Disable's), else it keeps them held.  We send Off, then close (flushed), only once
+ * the sink shows nothing of that registration: the next registration's frame on screen, or the off acknowledged; never
+ * after a refused off.  FetchReady is sent only from the sink's terminal (kms-sink.h
+ * kms_set_fetch_ready: a later flip completed, the CRTC off acknowledged, a display exit acknowledged, or nothing in
+ * flight), once per generation; never for a reply, an error or a refused off.  A refused zero-copy off sends nothing and
+ * is retried every DFRAMES_RETRY_SLOW_MS (no further call can come: the producer fetches nothing meanwhile).  A listener
+ * connection is closed by us only when the sink shows nothing of its registration: one still open while its slot is
+ * scanned when the console connection is lost is kept (no exports) until the next registration's frame or an
+ * acknowledged off is on screen; dframes_free sends Off after an acknowledged off, then closes; after a refused off it
+ * sends nothing and closes the connections from the loop after it returns, i.e. after the caller's kms_close removed the
+ * sink's imports and frame buffers (qdev-disp.c frames_stop): the producer keeps that slot held (an orphan).
+ *
+ * Connection: an absent socket, a refused connection, a failed or unanswered (DFRAMES_ATTEMPT_MS) connect or
+ * RegisterListener, and a closed connection are retried, paced: every DFRAMES_RETRY_FAST_MS for DFRAMES_RETRY_FAST_FOR_MS
+ * from the first failure of a streak, then every DFRAMES_RETRY_SLOW_MS; one log line per streak.  A lost connection
+ * changes nothing on the output: the next registration's first scanout (the server sends the current one at once)
+ * replaces it.  dframes_free closes both connections and cancels any attempt; when it gave the sink frames it turns the
+ * sink's scanout off first (kms_scanout enabled false: the sink then holds no pointer into the receiver's mapping or
+ * buffer, which go); the sink stays the caller's and is not touched after dframes_free returns.
+ * KMS-ZC-CACHE-01 R2 (lane L123, qdev-host 67e0b33: the writer brackets its CPU writes): the receiver writes no scanout
+ * buffer - the slot mapping is read-only, the inline copy is only the sink's source - so it issues no DMA_BUF_IOCTL_SYNC;
+ * a received slot was bracketed by its producer before it was published, and the sink brackets its own buffers.
+ * GLib: runs on the thread-default main context of the caller of dframes_new.
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef DISP_FRAMES_H
+#define DISP_FRAMES_H
+#include <stdbool.h>
+#include "kms-sink.h"
+
+#define DFRAMES_RETRY_FAST_MS 250
+#define DFRAMES_RETRY_FAST_FOR_MS 3000
+#define DFRAMES_RETRY_SLOW_MS 1000
+#define DFRAMES_ATTEMPT_MS 5000
+#define DFRAMES_PIXMAN_X8R8G8B8 0x20020888u
+#define DFRAMES_PIXMAN_A8R8G8B8 0x20028888u
+
+typedef struct dframes dframes_t;
+/* socket: the slot's Display1 p2p socket path; sink: the lessee sink (borrowed); tag: the log prefix */
+dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag);
+void dframes_free(dframes_t *f);
+/* the Listener is registered and its connection open */
+bool dframes_registered(const dframes_t *f);
+/* connection attempts made so far (the first included) */
+unsigned dframes_attempts(const dframes_t *f);
+/* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the Off and the close dframes_free (and a retired connection) sends are
+ * flushed asynchronously; the flush completes on the thread-default main context.  A process that exits after
+ * dframes_free first runs that context until every such flush (of any receiver) has completed, at most ms: returns how
+ * many have not (0: every Off sent reached the kernel's socket buffer).  Those not completed are no terminal: the producer
+ * then sees a close alone and keeps the slot held (an orphan), as after a refused off; nothing is assumed sent. */
+#define DFRAMES_EXIT_DRAIN_MS 1000
+unsigned dframes_drain(unsigned ms);
+#endif

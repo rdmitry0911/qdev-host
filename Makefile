@@ -101,15 +101,45 @@ tools/qdev-panelctl: tools/qdev-panelctl.c panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. -o $@ tools/qdev-panelctl.c panel-owner.c
 
 # L118 U4: the per-connector display process (<vmid>-disp<k>): follow display-owner and the connector's hotplug, lease
-# the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  No GLib.
-qdev-disp: qdev-disp.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
-	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c panel-owner.c $(DRM_LIBS) -lm
+# the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  disp-follow.c has
+# no GLib; U6b-2: the binary runs a GLib main loop for the slot's Display1 receiver (disp-frames.c) and the lessee sink
+# (kms-sink.c kms_open_lessee) that scans the slot out on the leased CRTC.
+qdev-disp: qdev-disp.c disp-follow.c disp-follow.h disp-frames.c disp-frames.h kms-sink.c kms-sink.h panel-owner.c \
+           panel-owner.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c disp-frames.c kms-sink.c panel-owner.c \
+	    screen-dump.c dbus/dbus-display1.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread
 # disp-follow-test: production disp-follow.c against a stand-in gpu0r (a control-socket thread) and DRM probe doubles
 tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ tools/disp-follow-test.c panel-owner.c $(DRM_LIBS) -lm -pthread
 .PHONY: disp-follow-test
 disp-follow-test: tools/disp-follow-test
 	tools/disp-follow-test
+# L118 U6b-2 DISP-SLOT-SCANOUT-01.  kms-lessee-test: the production kms-sink.c opened on a DRM lessee's fd
+# (kms_open_lessee) against the cursor test's doubles plus a model of the lessee's view, master and dma-buf syncs;
+# disp-frames-test: the production Display1 receiver (disp-frames.c) fed by a fake gpu0r slot export (GDBus p2p on its
+# own thread) into that lessee sink.  No DRM device, GPU or guest.
+tools/kms-lessee-test: tools/kms-lessee-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+tools/disp-frames-test: tools/disp-frames-test.c tools/kms-lessee-test.c tools/kms-cursor-test.c disp-frames.c disp-frames.h \
+                        kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
+	    $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+.PHONY: kms-lessee-test disp-frames-test
+kms-lessee-test: tools/kms-lessee-test
+	tools/kms-lessee-test
+disp-frames-test: tools/disp-frames-test
+	tools/disp-frames-test
+# L118 D-U6B-XPROC-TEST: the production qdev-host (a separate process, with the slot test plugin
+# plugins/slot-test/slot-test.so) against the production receiver disp-frames.c on the lessee sink of the DRM double;
+# R6: also the production qdev-disp.c main (included) as the receiver process, on a disp-follow double
+tools/disp-xproc-test: tools/disp-xproc-test.c tools/kms-lessee-test.c tools/kms-cursor-test.c disp-frames.c disp-frames.h \
+                       kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h \
+                       qdev-disp.c disp-follow.h panel-owner.c panel-owner.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
+	    panel-owner.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+.PHONY: disp-xproc-test
+disp-xproc-test: qdev-host plugins/slot-test/slot-test.so tools/disp-xproc-test
+	timeout 120 tools/disp-xproc-test ./qdev-host plugins/slot-test/slot-test.so
 
 tools/display1-input-bench: tools/display1-input-bench.c
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< $(GLIB_LIBS)
@@ -355,6 +385,7 @@ clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
+	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so
 	rm -rf $(VT_DIR)/build
 
 distclean: clean
