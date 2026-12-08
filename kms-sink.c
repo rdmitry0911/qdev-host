@@ -47,6 +47,7 @@ struct kms {
     bool sync_said;                /* L118 U6b-2: a refused export or bracket was reported once */
     const char *release_failed;    /* R3: the step the last kms_release was refused at ("cursor-clear", "crtc-off",
                                     * "drop-master"), NULL after one that held */
+    void (*before_drop)(void *); void *before_drop_ctx;   /* take-present R7: kms_set_before_drop */
     char card[32], conn_name[32];
     uint32_t conn_id, crtc_id;
     drmModeModeInfo mode;
@@ -1143,6 +1144,11 @@ void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
 {
     k->fetch_ready = ready; k->fetch_ready_ctx = ctx;
 }
+void kms_set_before_drop(kms_t *k, void (*hook)(void *), void *ctx)
+{
+    if (!k) return;
+    k->before_drop = hook; k->before_drop_ctx = ctx;
+}
 
 /* ---------------------------------------------------------- PANEL-HANDOVER-01: take / release (kms-sink.h) */
 bool kms_is_owner(kms_t *k) { return k && !k->standby; }
@@ -1220,6 +1226,7 @@ int kms_release(kms_t *k)
     k->crtc_epoch++; k->scan_epoch++;
     k->off_failed = false; k->setup_failed = false; k->flip_failed = false;
     zc_ready(k, false);                            /* a fetch that waited for a flip of ours goes on (deferred) */
+    if (k->before_drop) k->before_drop(k->before_drop_ctx);   /* R7: published before the master may go */
     int dr = drmDropMaster(k->fd);
     if (dr < 0) {
         k->release_failed = "drop-master";

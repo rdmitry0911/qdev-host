@@ -132,6 +132,7 @@ bool kms_is_owner(kms_t *k) { (void)k; return true; }
 int kms_take(kms_t *k) { (void)k; return 0; }
 int kms_release(kms_t *k) { (void)k; return -ENOTSUP; }
 const char *kms_release_failed(const kms_t *k) { (void)k; return NULL; }
+void kms_set_before_drop(kms_t *k, void (*hook)(void *), void *ctx) { (void)k; (void)hook; (void)ctx; }
 /* L118 U5: qdev-host.c's "panel lease" links this; the fetch contract never leases */
 int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info) { (void)k; (void)name; (void)info; return -ENOTSUP; }
 /* L124 D-U6B-ORPHAN-TERMINAL: qdev-host.c's grant record and orphan terminal link these; never leased here */

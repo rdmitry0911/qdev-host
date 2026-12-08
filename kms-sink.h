@@ -149,6 +149,10 @@ bool kms_zero_copy(kms_t *k);
  * previously scanned slot must stay untouched.  ready(ctx) runs (on the main loop) once no flip of ours is in flight
  * any more, i.e. the last slot handed to kms_scanout is on screen or zero-copy ended: then the host may fetch again. */
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx);
+/* take-present R7 (audit HOLD 20261208T135224Z): hook(ctx) runs in kms_release, on the releasing thread, after every
+ * other release step held and immediately before drmDropMaster (whatever it then returns); NULL: none.  Set and cleared
+ * by the sink's user while no kms_release runs (qdev-host: around a KX_RELEASE's thread) */
+void kms_set_before_drop(kms_t *k, void (*hook)(void *), void *ctx);
 void kms_set_allow_zero_copy(kms_t *k, bool allow);
 /* damage in scanout coordinates; pix is the current scanout base pointer */
 void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int w, int h);
