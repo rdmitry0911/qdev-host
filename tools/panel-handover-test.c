@@ -97,22 +97,33 @@
  *   PH-39 one failed pthread_create for a panel transition: do not run the transition on the BAR0-serving loop; reply
  *         with an error or log startup/hand-back failure, unhold the sink and retain the actual owner state.
  *   L124 PANEL-FAILOVER-01 (owner decision 2026-12-08, coordinator design and conditions; panel-owner.h): the panel of
- *   an owner that goes away goes to (a) the most recent previous owner that runs and is in v-aux-seat's ring, else (b)
- *   the ring's next guest (its ascending order; a crashed owner has left the ring: its place in that order), else (c)
- *   none.  The ring double: QDEV_PANEL_RING_CMD prints <dir>/ring in v-aux-seat's "status" format.
+ *   an owner that goes away goes to (a) the immediate previous owner, if it runs and is in v-aux-seat's ring (R2, audit
+ *   finding 1: an older owner is never considered), else (b) the ring's next guest (its ascending order; a crashed
+ *   owner has left the ring: its place in that order), else (c) none.  The ring double: QDEV_PANEL_RING_CMD prints
+ *   <dir>/ring in v-aux-seat's "status" format.
  *   PH-40 SIGTERM of the owner 140 (ring 140 141 142, history 140 142 140): 142 takes the panel, not 141; exit < 5 s
  *   PH-44 then the device unit's ExecStopPost (the line of pve/qdev-host-device@.service, run as systemd would) is a
  *         no-op: exit 2 "skipped" in < 50 ms, display-owner unchanged (host_exit and ExecStopPost idempotent)
- *   PH-41 a running previous owner outside the ring is passed over; the ring's next after the owner wraps around
+ *   PH-41 the immediate previous owner, running but outside the ring, is passed over; the ring's next after the owner
+ *         wraps around
  *   PH-42 no ring ("guests:" missing): display-owner none, nobody takes, exit < 5 s
  *   PH-43 the target's SET_MASTER waits in the kernel: the owner's exit still ends < 5 s; the take completes later
  *   PH-45 SIGKILL of the owner (no host_exit): the unit's ExecStopPost clears the stale record and hands the panel to
- *         the next guest after the dead owner's place; a non-running history+ring id is skipped
+ *         the next guest after the dead owner's place (its immediate predecessor 144 has exited; the older owner 142,
+ *         in the ring, is not considered)
  *   PH-46 6 concurrent "failover ID" (all units of a stopping VM): one exits 0, five exit 2; one take, one owner write
  *   PH-47 the no-op paths (another VM; the owner's VM alive; already handed off): < 50 ms each, no socket connected
  *         (deaf listeners), no ring command run (it would sleep 3 s)
  *   PH-48 the bound: slow ring (1.5 s), a deaf first candidate, a target whose take waits in SET_MASTER: the verb
- *         ends < 5 s with "asked to take"; the take completes on its own
+ *         ends < 5 s; R2: its outcome is "pending: 149 accepted the take" (exit 4), not "handed"; the take completes on
+ *         its own
+ *   R2 (audit HOLD 20261208T062222Z finding 3; coordinator 2026-12-08): "panel take notify" - the next candidate is
+ *   asked only after a proven terminal outcome; a take that may go on ends the search (no competing take)
+ *   PH-52 a take not sent (the candidate answered its probe, then its listener's backlog is full): the next takes it
+ *   PH-54 a take that failed clean ("accepted", mode set refused, master dropped, no record; "err clean:"): the first
+ *         candidate's DROP precedes the second's SET_MASTER; it never wrote the record nor entered the history
+ *   PH-54b a take that failed unproven (its release refused: it holds the panel): pending, the next is not asked
+ *   (the refused-before-start case, a first "err" with no take begun, is PO-18's: socket peers)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -634,6 +645,36 @@ static int deaf_listener(const char *path)
     return fd;
 }
 static bool deaf_touched(int fd) { struct pollfd p = { .fd = fd, .events = POLLIN }; return poll(&p, 1, 0) > 0; }
+/* R2 PH-52: a panel instance whose control socket answers one "panel status" ("standby", as a live instance) and then
+ * stops accepting: it fills its own backlog, so a later connect waits (as a stuck instance's listener does).  A child
+ * process (killed by the caller); it reports each line it read on its stdout pipe (*rd: the read end). */
+static pid_t fill_peer(const char *path, int *rd)
+{
+    int fd = deaf_listener(path), p[2];
+    if (pipe(p) < 0) { perror("pipe"); exit(2); }
+    fflush(NULL);
+    pid_t c = fork();
+    if (c < 0) { perror("fork"); exit(2); }
+    if (c == 0) {
+        close(p[0]);
+        int s = accept(fd, NULL, NULL);
+        char line[128]; size_t n = 0;
+        while (s >= 0 && n + 1 < sizeof(line) && read(s, line + n, 1) == 1 && line[n] != '\n') n++;
+        line[n] = 0;
+        (void)!write(p[1], line, n); (void)!write(p[1], "\n", 1);
+        struct sockaddr_un a = { .sun_family = AF_UNIX };
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+        for (int i = 0; i < 64; i++) {             /* before the answer: listen(8), 9 pending fill it; never accepted */
+            int k = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (k < 0 || (connect(k, (struct sockaddr *)&a, sizeof(a)) < 0 && errno == EAGAIN)) break;
+        }
+        if (s >= 0) { (void)!write(s, "standby\n", 8); close(s); }
+        for (;;) pause();
+    }
+    close(p[1]); close(fd);
+    *rd = p[0];
+    return c;
+}
 /* the device units' ExecStopPost (pve/qdev-host-device@.service) as systemd would run it for instance inst: the "-"
  * prefix dropped, the bare qdev-panelctl replaced by the built one, %i by inst; -1 when the template has no such line */
 static int unit_stop_post(const char *tmplpath, const char *inst, char *out, size_t n, double *ms)
@@ -1386,8 +1427,9 @@ int main(int argc, char **argv)
         latch_open();
         snprintf(ring_slow, sizeof(ring_slow), "cat %s 2>/dev/null", ring);
         setenv("QDEV_PANEL_RING_CMD", ring_slow, 1);
-        check(up48 && r48 == PANEL_FAILOVER_HANDED && strstr(o2, "149 asked to take the panel") && ms < 5000 && entered &&
-              deaf_touched(deaf147) && wait_owner("149\n", 3000) && M->holder == p149,
+        /* R2 (audit finding 3): 149 accepted the take and has not finished it: pending, not "handed" */
+        check(up48 && r48 == PANEL_FAILOVER_PENDING && strstr(o2, "pending: 149 accepted the take") && ms < 5000 &&
+              entered && deaf_touched(deaf147) && wait_owner("149\n", 3000) && M->holder == p149,
               "PH-48 bounded: exit %d '%s' after %.0f ms (bound 5000; latch entered %d, deaf 147 probed %d); then "
               "display-owner '%s', master %d (149 is %d)", r48, o2, ms, entered, deaf_touched(deaf147), owner(), M->holder,
               p149);
@@ -1395,6 +1437,85 @@ int main(int argc, char **argv)
         close(deaf147);
         put_text(ring, "");
         kill(p149, SIGTERM); reap(p149, false);
+
+        /* R2 (audit HOLD 20261208T062222Z finding 3; coordinator 2026-12-08): the next candidate is asked only after a
+         * proven terminal outcome of the first.
+         * PH-52 a take not sent: 155 answers its status probe, then its listener's backlog is full (a connect waits):
+         * the take is not sent within its accept bound; 156 takes the panel; exactly one take */
+        M->nev = 0;
+        pid_t p154 = spawn("154", "gpu0r", 1, true);
+        bool up52 = wait_answer("154", "gpu0r") && wait_owner("154\n", 3000);
+        pid_t p156 = spawn("156", "gpu0r", 2, true);
+        up52 = up52 && wait_answer("156", "gpu0r");
+        int prd = -1;
+        snprintf(dpath, sizeof(dpath), "%s/155-peer/control.sock", dir);
+        pid_t pp155 = fill_peer(dpath, &prd);
+        put_text(ring, "guests: 155 156\n");
+        ev0 = M->nev;
+        kill(p154, SIGKILL);
+        reap(p154, true);
+        int r52 = panelctl_run3(o2, sizeof(o2), &ms, "failover", "154", NULL);
+        char pl[128] = "";
+        struct pollfd pfd = { .fd = prd, .events = POLLIN };
+        if (poll(&pfd, 1, 0) > 0) { ssize_t k = read(prd, pl, sizeof(pl) - 1); pl[k > 0 ? k : 0] = 0; }
+        check(up52 && r52 == PANEL_FAILOVER_HANDED && strstr(o2, "ok 156 has the panel") && strstr(o2, "155: not sent") &&
+              !strcmp(pl, "panel status\n") && ms < 5000 && M->holder == p156 && ev_count(ev0, 'S', p156) == 1 &&
+              wait_owner("156\n", 1000) && !strcmp(status("156"), "owner"),
+              "PH-52 155's take not sent (its backlog full; it read '%.*s'): exit %d '%s' in %.0f ms; master %d (156 is %d, "
+              "its takes %d), display-owner '%s'", (int)strcspn(pl, "\n"), pl, r52, o2, ms, M->holder, p156,
+              ev_count(ev0, 'S', p156), owner());
+        kill(pp155, SIGKILL); waitpid(pp155, NULL, 0); close(prd);
+
+        /* PH-54 a take that failed clean: 157 accepted it, its mode set was refused, it dropped master again and wrote
+         * no record ("err clean:"); only then is 158 asked, and takes it */
+        char log157[400], hist54[PANEL_HISTORY_MAX][PANEL_ID_MAX];
+        snprintf(log157, sizeof(log157), "%s/157.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log157);
+        pid_t p157 = spawn("157", "gpu0r", 2, true);
+        log_to[0] = 0;
+        pid_t p158 = spawn("158", "gpu0r", 2, true);
+        bool up54 = wait_answer("157", "gpu0r") && wait_answer("158", "gpu0r");
+        put_text(ring, "guests: 157 158\n");
+        M->refuse_setcrtc = p157;
+        ev0 = M->nev;
+        kill(p156, SIGKILL);
+        reap(p156, true);
+        int r54 = panelctl_run3(o2, sizeof(o2), &ms, "failover", "156", NULL);
+        M->refuse_setcrtc = -1;
+        int s157 = ev_find(ev0, 'S', p157), d157 = ev_find(ev0, 'D', p157), s158 = ev_find(ev0, 'S', p158);
+        int nh54 = panel_owner_history(owner_file, hist54, PANEL_HISTORY_MAX);
+        bool hist157 = false;
+        for (int i = 0; i < nh54; i++) hist157 |= !strcmp(hist54[i], "157");
+        check(up54 && r54 == PANEL_FAILOVER_HANDED && strstr(o2, "ok 158 has the panel") && strstr(o2, "157: err clean:") &&
+              ms < 5000 && s157 >= 0 && d157 > s157 && s158 > d157 && ev_count(ev0, 'S', p157) == 1 &&
+              M->holder == p158 && log_count(log157, "display-owner ") == 0 && !hist157 && wait_owner("158\n", 1000) &&
+              !strcmp(status("157"), "standby"),
+              "PH-54 157's take failed clean, then 158 took it: exit %d '%s' in %.0f ms; events 157 set %d, dropped %d, "
+              "then 158 set %d; master %d (158 is %d); 157's record writes %d, in the history %d; display-owner '%s', 157 "
+              "%s", r54, o2, ms, s157, d157, s158, M->holder, p158, log_count(log157, "display-owner "), hist157, owner(),
+              status("157"));
+
+        /* PH-54b a take that failed unproven: 159's mode set refused and its release refused (DROP_MASTER): it holds
+         * the panel ("err ... releasing it again failed"): pending; 160 is not asked */
+        pid_t p159 = spawn("159", "gpu0r", 2, true);
+        pid_t p160 = spawn("160", "gpu0r", 2, true);
+        bool up54b = wait_answer("159", "gpu0r") && wait_answer("160", "gpu0r");
+        put_text(ring, "guests: 157 159 160\n");       /* after 158's place: 159, 160, then 157 */
+        M->refuse_setcrtc = p159; M->refuse_drop = p159; M->refuse_drop_errno = EACCES;
+        ev0 = M->nev;
+        kill(p158, SIGKILL);
+        reap(p158, true);
+        int r54b = panelctl_run3(o2, sizeof(o2), &ms, "failover", "158", NULL);
+        M->refuse_setcrtc = -1; M->refuse_drop = -1;
+        check(up54b && r54b == PANEL_FAILOVER_PENDING && strstr(o2, "pending: 159") && ms < 5000 &&
+              ev_count(ev0, 'S', p160) == 0 && ev_count(ev0, 'S', p157) == 0 && M->holder == p159,
+              "PH-54b 159's take failed unproven (it holds the panel): exit %d '%s' in %.0f ms; takes by 160 %d, by 157 "
+              "%d; master %d (159 is %d)", r54b, o2, ms, ev_count(ev0, 'S', p160), ev_count(ev0, 'S', p157), M->holder,
+              p159);
+        put_text(ring, "");
+        kill(p160, SIGTERM); reap(p160, false);
+        kill(p159, SIGTERM); reap(p159, false);
+        kill(p157, SIGTERM); reap(p157, false);
         (void)p140;
     }
 

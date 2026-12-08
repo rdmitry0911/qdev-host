@@ -532,6 +532,14 @@ int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_m
     return n;
 }
 
+int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted)
+{
+    (void)socket_path; (void)accept_ms; (void)timeout_ms;
+    if (accepted) *accepted = false;
+    if (n) snprintf(reply, n, "not implemented");
+    return -ENOSYS;                                /* RED: R2's interface only */
+}
+
 /* what is left of the budget, in whole ms (0: spent) */
 static int budget_left(double deadline)
 {

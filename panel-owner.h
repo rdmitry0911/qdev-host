@@ -98,8 +98,12 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
  *   command; empty, missing or unanswered: no ring, no candidate).  No second list is kept here.
  *   Target: (a) the immediately previous owner, other than `from`, if it is in the ring and its panel instance answers;
  *   (b) else the ring's next guest after `from` (the order v-aux-seat's "next" uses), skipping those that do not answer;
- *   (c) else none.  The target is asked to "panel take" (bounded by take_ms; its take runs on its own transition
- *   thread and completes even when this caller has stopped waiting); a refusal tries the next candidate.
+ *   (c) else none.  The target is asked to "panel take notify" (panel_take_notify; its take runs on its own transition
+ *   thread and completes even when this caller has stopped waiting).  R2 (audit HOLD 20261208T062222Z finding 3): only
+ *   an attempt with a proven terminal outcome lets the next candidate be asked - not sent (UNSENT), refused before any
+ *   take began (REFUSED), or failed with the target proven clean (FAILED: "err clean:", no master, the record not
+ *   naming it).  A take that may still go on (PENDING: sent, unanswered or unproven) ends the search: no competing
+ *   take is started.
  * panel_failover's callers:
  *   - the exiting owner (host_exit), after it closed its card and cleared its record: orphan_only false; it does
  *     nothing when the record already names a newer owner;
@@ -112,16 +116,36 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
  * ring, probes and the take's wait included, ends within total_ms (PANEL_FAILOVER_TOTAL_MS < 5 s; the units'
  * TimeoutStopSec is 10 s): a probe gets at most PANEL_FAILOVER_PROBE_MS and starts only while PANEL_FAILOVER_TAKE_MIN_MS
  * would be left for the take; the take gets what is left.
- * Returns PANEL_FAILOVER_HANDED (a target took it, or was asked and its take is under way), PANEL_FAILOVER_NONE (no
- * candidate: the record stays "none"), PANEL_FAILOVER_SKIPPED (not orphaned: nothing done), PANEL_FAILOVER_FAILED;
- * msg names the outcome. */
+ * Returns PANEL_FAILOVER_HANDED (a target took it), PANEL_FAILOVER_PENDING (a target's take may still go on: it accepted
+ * and did not finish in time, or the request reached it unanswered), PANEL_FAILOVER_NONE (no candidate took it: the
+ * record stays "none"), PANEL_FAILOVER_SKIPPED (not orphaned: nothing done), PANEL_FAILOVER_FAILED; msg names the
+ * outcome ("ok X has the panel", "pending: ...", "none: ..."). */
 #define PANEL_HISTORY_MAX       16
 #define PANEL_RING_CMD_DEFAULT  "v-aux-seat status"
 #define PANEL_RING_MS           2000
 #define PANEL_FAILOVER_TOTAL_MS 4000
 #define PANEL_FAILOVER_PROBE_MS 500
 #define PANEL_FAILOVER_TAKE_MIN_MS 1000
-enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPED = 2, PANEL_FAILOVER_FAILED = 3 };
+#define PANEL_FAILOVER_ACCEPT_MS 500
+enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPED = 2, PANEL_FAILOVER_FAILED = 3,
+       PANEL_FAILOVER_PENDING = 4 };
+/* L124 PANEL-FAILOVER-01 R2: "panel take notify" to a qdev-host control socket.  The instance answers "accepted" once
+ * its take's transition thread runs (before any DRM call of the take), then the take's terminal line: "ok taken
+ * WxH@Hz", "err clean: REASON" (it ended without the panel: no DRM master, display-owner not naming it), or "err
+ * REASON" (anything it cannot prove clean).  A first line "err ..." means no take began (busy, no --kms, no thread, an
+ * instance without the verb).  accept_ms bounds the connect, the send and the first line; timeout_ms the whole call.
+ * Returns:
+ *   PANEL_TAKE_TAKEN   "ok taken ..." (first line, or after "accepted");
+ *   PANEL_TAKE_UNSENT  not one byte of the request reached the socket (no listener, connect timed out on a full backlog,
+ *                      a send that wrote nothing in time);
+ *   PANEL_TAKE_REFUSED a first line "err ...": no take began;
+ *   PANEL_TAKE_FAILED  "accepted", then "err clean: ...";
+ *   PANEL_TAKE_PENDING any other case once a byte was sent: no line in time, "accepted" and no terminal in time, a
+ *                      close, a terminal it cannot prove clean, an unknown line (a partial send counts here too);
+ *   or -errno for a bad argument.  reply receives the last line, or what happened; *accepted (may be NULL) whether
+ *   "accepted" came. */
+enum { PANEL_TAKE_TAKEN = 0, PANEL_TAKE_UNSENT = 1, PANEL_TAKE_REFUSED = 2, PANEL_TAKE_FAILED = 3, PANEL_TAKE_PENDING = 4 };
+int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted);
 const char *panel_ring_command(void);
 /* the history, most recent first: the number of ids (0: none or no file), or -errno */
 int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max);
