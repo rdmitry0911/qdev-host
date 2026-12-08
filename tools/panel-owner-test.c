@@ -32,6 +32,10 @@
  *   PO-16 the ring command remains bounded and is reaped after it closes stdout or fills the output buffer and hangs
  *   PO-17 the immediately previous owner has priority only while it is in the ring and answers; otherwise the next
  *         ring guest wins, even when an older previous owner is in the ring and answers.
+ *   PO-18 (R2, audit HOLD 20261208T062222Z finding 3) "panel take notify": taken / not sent (no listener, a full
+ *         backlog) / refused (a first "err") / failed clean ("accepted", "err clean:") / pending (sent and unanswered,
+ *         "accepted" without a terminal in time or closed, an unproven "err", an unknown line), each within its bound;
+ *         the failover asks the ring's next only after unsent, refused or failed clean; pending ends it, nobody else asked
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -124,7 +128,20 @@ static void race_join(void)
 }
 
 /* ------------------------------------------------------------------ peers */
-typedef struct { int fd; const char *answer; int *takes; } peer_t; /* no answer: read the line, never reply */
+/* no answer: read the line, never reply.  takes: a panel instance ("standby"; its takes counted); notify: its lines to
+ * "panel take notify" (default "accepted", "ok taken ..."); hold_ms: the connection kept open that long after the
+ * answer; fill: after its first answer the peer stops accepting and fills its own backlog (a connect then waits) */
+typedef struct { int fd; const char *answer; int *takes; const char *notify; int hold_ms; bool fill; char path[300]; } peer_t;
+static void fill_backlog(const char *path)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    memcpy(a.sun_path, path, strlen(path) + 1);
+    for (int i = 0; i < 64; i++) {                 /* listen(8): 9 pending fill it; the descriptors stay open */
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (s < 0) return;
+        if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0 && errno == EAGAIN) { close(s); return; }
+    }
+}
 static void *peer_main(void *arg)
 {
     peer_t *p = arg;
@@ -144,12 +161,22 @@ static void *peer_main(void *arg)
             __atomic_add_fetch(p->takes, 1, __ATOMIC_SEQ_CST);
             answer = "ok taken 64x48@60";
         }
+        bool take = p->takes && !strcmp(buf, "panel take notify");
+        if (take) {                                /* R2: the failover's verb (qdev-host's answer) */
+            __atomic_add_fetch(p->takes, 1, __ATOMIC_SEQ_CST);
+            answer = p->notify ? p->notify : "accepted\nok taken 64x48@60";
+        }
+        if (p->fill) fill_backlog(p->path);        /* before its answer: the next connect finds the backlog full */
         if (answer) { char line[300]; int len = snprintf(line, sizeof(line), "%s\n", answer); (void)!write(c, line, (size_t)len); }
         else usleep(1500 * 1000);
+        if (take && p->hold_ms) usleep((useconds_t)p->hold_ms * 1000);   /* the take's connection held open */
         close(c);
+        if (p->fill) for (;;) pause();             /* never accepts again */
     }
 }
-static void peer_start(const char *path, const char *answer, int *takes)
+static void peer_start2(const char *path, const char *answer, int *takes, const char *notify, int hold_ms, bool fill);
+static void peer_start(const char *path, const char *answer, int *takes) { peer_start2(path, answer, takes, NULL, 0, false); }
+static void peer_start2(const char *path, const char *answer, int *takes, const char *notify, int hold_ms, bool fill)
 {
     char d[300];
     snprintf(d, sizeof(d), "%s", path);
@@ -162,7 +189,8 @@ static void peer_start(const char *path, const char *answer, int *takes)
     p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     unlink(path);
     if (p->fd < 0 || bind(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(p->fd, 8) < 0) { perror(path); exit(2); }
-    p->answer = answer; p->takes = takes;
+    p->answer = answer; p->takes = takes; p->notify = notify; p->hold_ms = hold_ms; p->fill = fill;
+    snprintf(p->path, sizeof(p->path), "%s", path);
     pthread_t t;
     pthread_create(&t, NULL, peer_main, p);
     pthread_detach(t);
@@ -464,6 +492,106 @@ int main(void)
           __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == before104 &&
           __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105 + 1, "PO-17 eligible immediate predecessor 105 "
           "takes before ring successor 104 (setup %d, result %d '%s')", setup, r, msg16);
+
+    /* PO-18 (L124 PANEL-FAILOVER-01 R2, audit HOLD 20261208T062222Z finding 3): panel_take_notify tells a take that
+     * was not sent, refused, taken, failed clean, or that may still go on; the failover asks the next candidate only
+     * after a proven terminal outcome.  The peers are socket servers that answer as qdev-host's control socket does. */
+    {
+        char s18[300], rep18[PANEL_REPLY_MAX], m18[1024];
+        bool acc = false;
+        double t18;
+        static const struct { const char *name, *lines; int hold, want; bool acc; } cases[] = {
+            { "a", "accepted\nok taken 64x48@60", 0, PANEL_TAKE_TAKEN, true },
+            { "b", "ok taken 64x48@60", 0, PANEL_TAKE_TAKEN, false },          /* the owner already: no transition */
+            { "c", "err usage: panel take | panel release | panel status | panel lease CONNECTOR", 0, PANEL_TAKE_REFUSED,
+              false },                                                         /* an instance without the verb */
+            { "d", "err busy: a panel release is under way", 0, PANEL_TAKE_REFUSED, false },
+            { "e", "accepted\nerr clean: mode set refused on eDP-1 (see the kms log); the panel is released", 0,
+              PANEL_TAKE_FAILED, true },
+            { "f", "accepted\nerr mode set refused on eDP-1 (see the kms log); releasing it again failed: crtc-off", 0,
+              PANEL_TAKE_PENDING, true },                                      /* not proven clean */
+            { "g", "accepted", 0, PANEL_TAKE_PENDING, true },                  /* closed before its terminal */
+            { "h", "accepted", 1500, PANEL_TAKE_PENDING, true },               /* no terminal in time */
+            { "i", "standby", 0, PANEL_TAKE_PENDING, false },                  /* not a take's answer */
+        };
+        int takes18[sizeof(cases) / sizeof(cases[0])] = { 0 };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            snprintf(s18, sizeof(s18), "%s/n18%s/control.sock", dir, cases[i].name);
+            peer_start2(s18, NULL, &takes18[i], cases[i].lines, cases[i].hold, false);
+            t18 = now_ms();
+            r = panel_take_notify(s18, 300, 600, rep18, sizeof(rep18), &acc);
+            t18 = now_ms() - t18;
+            check(r == cases[i].want && acc == cases[i].acc && t18 < 700 && takes18[i] == 1,
+                  "PO-18%s take notify answered '%s': %d (want %d), accepted %d, reply '%s', %.0f ms (bound 600)",
+                  cases[i].name, cases[i].lines, r, cases[i].want, acc, rep18, t18);
+        }
+        snprintf(s18, sizeof(s18), "%s/n18j/control.sock", dir);
+        peer(s18, NULL);                               /* reads the request, never answers */
+        t18 = now_ms();
+        r = panel_take_notify(s18, 300, 600, rep18, sizeof(rep18), &acc);
+        t18 = now_ms() - t18;
+        check(r == PANEL_TAKE_PENDING && !acc && t18 >= 290 && t18 < 700, "PO-18j a request sent and not answered: %d "
+              "(want pending), '%s', %.0f ms", r, rep18, t18);
+        snprintf(s18, sizeof(s18), "%s/n18k/control.sock", dir);
+        dead_socket(s18);
+        r = panel_take_notify(s18, 300, 600, rep18, sizeof(rep18), &acc);
+        int r2 = panel_take_notify("/nonexistent-l124/control.sock", 300, 600, rep18, sizeof(rep18), &acc);
+        check(r == PANEL_TAKE_UNSENT && r2 == PANEL_TAKE_UNSENT, "PO-18k no listener %d, no socket %d (want unsent)", r,
+              r2);
+        snprintf(s18, sizeof(s18), "%s/n18l/control.sock", dir);
+        {
+            char d18[300];
+            snprintf(d18, sizeof(d18), "%s/n18l", dir);
+            mkdir(d18, 0750);
+            struct sockaddr_un a18 = { .sun_family = AF_UNIX };
+            memcpy(a18.sun_path, s18, strlen(s18) + 1);
+            int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (lfd < 0 || bind(lfd, (struct sockaddr *)&a18, sizeof(a18)) < 0 || listen(lfd, 8) < 0) { perror(s18); exit(2); }
+            fill_backlog(s18);                         /* never accepted: a connect waits */
+        }
+        t18 = now_ms();
+        r = panel_take_notify(s18, 300, 600, rep18, sizeof(rep18), &acc);
+        t18 = now_ms() - t18;
+        check(r == PANEL_TAKE_UNSENT && t18 >= 290 && t18 < 700, "PO-18l a full backlog: %d (want unsent) '%s', %.0f ms",
+              r, rep18, t18);
+
+        /* the failover's decisions: ring "guests: A B", the first candidate's outcome, the second's takes */
+        static const struct { const char *a, *b, *lines; bool fill; int hold, total, want; const char *msg; int btakes; }
+        fo[] = {
+            { "130", "131", NULL, true, 0, 4000, PANEL_FAILOVER_HANDED, "ok 131 has the panel", 1 },   /* unsent */
+            { "132", "133", "err usage: panel take | panel release", false, 0, 4000, PANEL_FAILOVER_HANDED,
+              "ok 133 has the panel", 1 },                                                         /* refused */
+            { "134", "135", "accepted\nerr clean: mode set refused on eDP-1; the panel is released", false, 0, 4000,
+              PANEL_FAILOVER_HANDED, "ok 135 has the panel", 1 },                                  /* failed clean */
+            { "136", "137", "accepted\nerr mode set refused on eDP-1; releasing it again failed: crtc-off", false, 0,
+              4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },                                      /* not clean */
+            { "138", "139", "accepted", false, 3000, 2000, PANEL_FAILOVER_PENDING, "pending: 138 accepted the take",
+              0 },                                                                                 /* no terminal */
+        };
+        for (size_t i = 0; i < sizeof(fo) / sizeof(fo[0]); i++) {
+            int ta = 0, tb = 0;
+            char fa[300], ring18[100], from18[8];
+            snprintf(s18, sizeof(s18), "%s/%s-gpu0r/control.sock", dir, fo[i].a);
+            peer_start2(s18, NULL, &ta, fo[i].lines, fo[i].hold, fo[i].fill);
+            snprintf(s18, sizeof(s18), "%s/%s-gpu0r/control.sock", dir, fo[i].b);
+            peer_start(s18, NULL, &tb);
+            snprintf(fa, sizeof(fa), "%s/failover-18-%zu", dir, i);
+            snprintf(from18, sizeof(from18), "%d", atoi(fo[i].a) - 1);   /* not in the ring: A is its next */
+            int su = panel_owner_write(fa, from18) | panel_owner_clear_if(fa, from18);
+            snprintf(ring18, sizeof(ring18), "printf 'guests: %s %s\\n'", fo[i].a, fo[i].b);
+            t18 = now_ms();
+            r = panel_failover(fa, tmpl, ring18, from18, false, fo[i].total, m18, sizeof(m18));
+            t18 = now_ms() - t18;
+            char rec[PANEL_ID_MAX] = "?";
+            panel_owner_read(fa, rec, sizeof(rec));
+            check(su == 0 && r == fo[i].want && strstr(m18, fo[i].msg) && __atomic_load_n(&tb, __ATOMIC_SEQ_CST) ==
+                  fo[i].btakes && __atomic_load_n(&ta, __ATOMIC_SEQ_CST) == (fo[i].fill ? 0 : 1) &&
+                  t18 < fo[i].total + 100 && !rec[0],
+                  "PO-18 failover, %s %s: %d (want %d) '%s' in %.0f ms; takes by %s %d, by %s %d (want %d); the record "
+                  "'%s' (none: the takers' own)", fo[i].a, fo[i].lines ? fo[i].lines : "(full backlog after its status)",
+                  r, fo[i].want, m18, t18, fo[i].a, ta, fo[i].b, tb, fo[i].btakes, rec);
+        }
+    }
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
