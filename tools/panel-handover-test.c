@@ -157,6 +157,9 @@
  *          interim "waiting: " line at once (the deferral is signalled; a deaf socket stays skipped, PH-48)
  *   PH-59c an explicit "panel release" paused right after its successful DROP_MASTER: the same as PH-59a meanwhile;
  *          then "ok released", the deferred status "standby" (PH-33 keeps "owner" while its CRTC off is latched)
+ *   PH-63 (D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE) the owner's owner-origin take whose present is refused releases
+ *          master: the panel is re-offered (ring 180 181: 181 takes, display-owner 181).  PH-63b/c controls: the same
+ *          take as "take notify" (its failover requester goes on itself), and a requested release: no re-offer
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -2628,6 +2631,70 @@ int main(int argc, char **argv)
                   "unformable socket pattern exit %d '%.160s'", e1, o1, e2, o2, e3, o3, e4, o);
             panel_owner_write(owner_file, NULL);
         }
+    }
+
+    /* PH-63 (D-PANEL-REOFFER-AFTER-REFUSED-OWNER-TAKE; owner rule 2026-12-08: the panel's owner failing moves the panel
+     * to the previous owner if running, else another running VM of the ring - never none): the owner 180 (ring
+     * "180 181", 181 a live standby) is in the owner-origin state (master held and recorded, no mode: its release's
+     * DROP_MASTER refused); its next "panel take" has its present refused, so its compensating release drops master.
+     * The panel must be re-offered: 181 takes (master 181, display-owner 181), 180's log names the re-offer.
+     * PH-63b control: the same take as "panel take notify" (a failover requester goes on to its next candidate
+     * itself): no re-offer.  PH-63c control: a requested "panel release" (its requester takes next): no re-offer */
+    {
+        char ringf[320], log180[400], r63[PANEL_REPLY_MAX];
+        snprintf(ringf, sizeof(ringf), "%s/ring", dir);
+        const bool pre = M->holder == -1;
+        panel_owner_write(owner_file, NULL);
+        put_text(ringf, "guests: 180 181\n");
+        static const char *const how[] = { "panel take", "panel take notify", "panel release" };
+        static const char *const name[] = { "PH-63", "PH-63b control", "PH-63c control" };
+        for (int v = 0; v < 3; v++) {
+            snprintf(log180, sizeof(log180), "%s/180-ph63-%d.log", dir, v);
+            snprintf(log_to, sizeof(log_to), "%s", log180);
+            pid_t p180 = spawn("180", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool up = wait_answer("180", "gpu0r") && wait_owner("180\n", 5000) && M->holder == p180;
+            pid_t p181 = spawn("181", "gpu0r", 2, false);
+            up = wait_answer("181", "gpu0r") && up;
+            char rel[PANEL_REPLY_MAX] = "";
+            bool origin = true;
+            if (v < 2) {                           /* the owner-origin state: master held and recorded, no mode */
+                M->refuse_drop = p180; M->refuse_drop_errno = EACCES;
+                request_within("180", "panel release", rel, sizeof(rel), 5000);
+                M->refuse_drop = -1;
+                origin = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p180 && !strcmp(owner(), "180\n");
+            }
+            const int ev0 = M->nev;
+            if (v < 2) M->refuse_setcrtc = p180;   /* the take's present refused: its compensating release drops master */
+            r63[0] = 0;
+            request_within("180", how[v], r63, sizeof(r63), 8000);
+            for (double t0 = now_ms(); now_ms() - t0 < 5000 && M->holder == p180; usleep(10000)) {}
+            M->refuse_setcrtc = -1;
+            const bool freed = M->holder != p180;
+            /* the re-offer: within the failover's bound (PANEL_FAILOVER_TOTAL_MS); a control waits 2 s for none */
+            for (double t0 = now_ms(); now_ms() - t0 < (v ? 2000 : 6000) && M->holder != p181; usleep(20000)) {}
+            const bool took181 = M->holder == p181 && ev_find(ev0, 'S', p181) >= 0;
+            const bool said = log_has(log180, "re-offer", 0);
+            char rec[64];
+            snprintf(rec, sizeof(rec), "%s", owner());
+            if (v == 0)
+                check(pre && up && origin && freed && !strncmp(r63, "err ", 4) && strstr(r63, "the panel is released") &&
+                      took181 && wait_owner("181\n", 2000) && said,
+                      "%s the owner 180's refused take released the panel (setup %d, owner-origin %d '%s'; take '%s', "
+                      "master freed %d): re-offered - 181 took %d (master %d, 181 is %d), display-owner '%s', 180's log "
+                      "names the re-offer %d", name[v], up, origin, rel, r63, freed, took181, M->holder, p181, owner(), said);
+            else
+                check(up && origin && freed && !strcmp(r63, v == 1 ? "accepted" : "ok released") && !took181 && !said &&
+                      M->holder == -1,
+                      "%s %s: '%s' (setup %d, owner-origin %d; master freed %d): no re-offer - 181 took %d, master %d, "
+                      "display-owner '%s', 180's log names a re-offer %d", name[v], how[v], r63, up, origin, freed, took181,
+                      M->holder, rec, said);
+            kill(p180, SIGTERM); reap(p180, false);    /* first: 181's exit (an owner) asks the ring, 180 gone */
+            kill(p181, SIGTERM); reap(p181, false);
+            if (v != 1) wait_owner("none\n", 6000);   /* PH-63b leaves the stale record naming 180 (not re-offered) */
+            panel_owner_write(owner_file, NULL);
+        }
+        unlink(ringf);
     }
 
     printf("%u checks, %u failed\n", checks, failures);
