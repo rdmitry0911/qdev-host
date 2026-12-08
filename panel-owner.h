@@ -146,6 +146,12 @@ enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPE
  *   "accepted" came. */
 enum { PANEL_TAKE_TAKEN = 0, PANEL_TAKE_UNSENT = 1, PANEL_TAKE_REFUSED = 2, PANEL_TAKE_FAILED = 3, PANEL_TAKE_PENDING = 4 };
 int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted);
+/* R2, mixed versions (coordinator 2026-12-08): the previous protocol's "panel take" (an instance that answered the
+ * notify verb with its usage line); its one reply comes when the take ended, within timeout_ms.  PANEL_TAKE_TAKEN
+ * "ok taken"; PANEL_TAKE_REFUSED an "err" that shows no take began (another transition under way, no --kms, no thread,
+ * usage); PANEL_TAKE_UNSENT as above; PANEL_TAKE_PENDING any other "err" (the take began: it may hold the panel), no
+ * answer in time, a close, an unknown line, a partial send. */
+int panel_take_legacy(const char *socket_path, int timeout_ms, char *reply, size_t n);
 const char *panel_ring_command(void);
 /* the history, most recent first: the number of ids (0: none or no file), or -errno */
 int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max);
