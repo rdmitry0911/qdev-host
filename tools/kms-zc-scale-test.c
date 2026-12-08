@@ -739,13 +739,15 @@ static void sc_transient(void)
 }
 
 /* L124 D-KX-REFUSED-FLIP-RETRY-RATE (FIX_CANDIDATE in /srv/project/_l124_products/kx-refused-flip-retry-rate/).
- * Oracle (not kms-sink.c): Linux v7.0 drivers/gpu/drm/drm_plane.c drm_mode_page_flip_ioctl - a refused flip other than
- * EBUSY is a check of the request against the current plane state, the same for an unchanged request; EBUSY is the "not
- * now" answer (an unbound old fb, drm_atomic_helper.c stall_checks: a nonblocking commit behind an uncompleted one).
- * SETCRTC is a blocking commit (stall_checks waits; no EBUSY).  mutter retries EBUSY after one refresh period and, on
- * EINVAL, makes one mode-set fallback and no timed retry of it; Xorg modesetting and wlroots retry no refused modeset on a
- * timer.  So a refused escalation of an unchanged request is not retried at frame rate: at most the sink's slow safety
- * retry (ZC_PARK_RETRY_MS, the scaled exits' accepted park).  The ready time of the retry's GLib source is observed. */
+ * Oracle (not kms-sink.c): Linux v7.0 drivers/gpu/drm/drm_plane.c drm_mode_page_flip_ioctl - EBUSY is the "not now"
+ * answer (drm_atomic_helper.c stall_checks: a nonblocking commit behind an uncompleted one); a refusal other than EBUSY
+ * may be a check of the request against the current state, or transient (R2, QMAC 20261208T150215Z finding 3: ENOMEM
+ * allocating the flip's event or the atomic state).  SETCRTC is a blocking commit.  mutter retries EBUSY after one
+ * refresh period and, on EINVAL, makes one mode-set fallback and no timed retry of it; Xorg modesetting and wlroots
+ * retry no refused modeset on a timer.  The owner's choice (not a kernel property): from the third refusal other than
+ * EBUSY of the wanted slot whose escalation is refused too, the retry is the slow safety one (ZC_PARK_RETRY_MS, the
+ * scaled exits' accepted park) - a transient refusal is then retried up to one nominal interval later.  The ready time
+ * of the retry's GLib source is observed; a nominal timer, no wall-clock measurement. */
 static long retry_due_ms(kms_t *k)
 {
     if (!k->zc_retry || k->zc_retry == G_MAXUINT) return -1;
@@ -837,6 +839,164 @@ static void sc_busy_rate(void)
     T.flip_errno = 0;
     fire_retry(k); settle(k);
     CHECK(zc_scanned() && T.scan_fb != old, "SC-32 the EBUSY passes: the slot flips in (fb %u)", T.scan_fb);
+    done(k);
+}
+
+/* R2 (QMAC 20261208T150215Z finding 1): the armed retry follows the interval the current result wants - a pending slow
+ * or fast source does not outlive a change of it, also across a hold (the owner's thread) - and no retry outlives the
+ * wanted slot shown or in flight.  slow_zc: the SC-31 state (three refused flips of slot 1, the escalation refused). */
+static kms_t *slow_zc(uint32_t *old)
+{
+    kms_t *k = mk_exact_zc();
+    *old = T.scan_fb;
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    gscan(k, PW, PH, 1);
+    fire_retry(k); fire_retry(k);
+    return k;
+}
+static void sc_retry_transitions(void)
+{
+    /* SC-33 slow -> a new scanout whose flip is EBUSY: the flip rate, then recovery */
+    uint32_t old = 0;
+    kms_t *k = slow_zc(&old);
+    const long ds = retry_due_ms(k);
+    const int ready0 = ready_calls;
+    T.flip_errno = EBUSY; T.crtc_errno = 0;
+    gscan(k, PW, PH, 2);
+    const long d1 = retry_due_ms(k);
+    CHECK(ds > 500 && d1 >= 0 && d1 <= 16 && k->zc_retry_ms == 16 && k->zc_want == 3 && T.scan_fb == old &&
+          ready_calls == ready0, "SC-33 slowed (%ld ms ahead), a new scanout's flip EBUSY: retried at the flip rate (%ld ms "
+          "ahead, interval %u), slot 2 latched (%d), the old frame scanned, the gate shut", ds, d1, k->zc_retry_ms,
+          k->zc_want);
+    T.flip_errno = 0;
+    fire_retry(k); settle(k); fire_idle(k);
+    CHECK(zc_scanned() && T.scan_fb != old && k->zc_want == 0 && k->zc_retry == 0 && ready_calls > ready0,
+          "SC-33 the EBUSY passes: slot 2 flips in (fb %u -> %u), no retry left (%u), the gate opened (%d)", old, T.scan_fb,
+          k->zc_retry, ready_calls - ready0);
+    done(k);
+
+    /* SC-34 slow -> a new scanout flipped at once: the slow retry dropped; after its event a later EBUSY: the flip rate */
+    k = slow_zc(&old);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    gscan(k, PW, PH, 2);
+    const unsigned left = k->zc_retry;
+    settle(k); fire_idle(k);
+    const uint32_t mid = T.scan_fb;
+    T.flip_errno = EBUSY;
+    gscan(k, PW, PH, 1);                               /* slot 1 again (no longer scanned; the guest memfd has 3) */
+    const long d2 = retry_due_ms(k);
+    CHECK(left == 0 && mid != old && d2 >= 0 && d2 <= 16 && k->zc_retry_ms == 16 && k->zc_want == 2,
+          "SC-34 slowed, a new scanout flipped at once: no retry left (%u); after its event a new scanout's EBUSY is "
+          "retried at the flip rate (%ld ms ahead, interval %u)", left, d2, k->zc_retry_ms);
+    T.flip_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(zc_scanned() && T.scan_fb != mid && k->zc_want == 0 && k->zc_retry == 0, "SC-34 then slot 1 flips in (fb %u -> "
+          "%u)", mid, T.scan_fb);
+    done(k);
+
+    /* SC-35 fast -> a refused escalation reached by an immediate attempt (the same slot scanned out again): slow */
+    k = mk_exact_zc();
+    old = T.scan_fb;
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    gscan(k, PW, PH, 1);
+    fire_retry(k);                                     /* refusal 2: the fast retry armed */
+    const long df = retry_due_ms(k);
+    log_begin();
+    gscan(k, PW, PH, 1);                               /* refusal 3 at once, its escalation refused */
+    const long d3 = retry_due_ms(k);
+    const char *lg = log_end();
+    CHECK(df >= 0 && df <= 16 && d3 > 500 && k->zc_retry_ms == 1000 && count_of(lg, "retried every") == 1 &&
+          T.scan_fb == old, "SC-35 a fast retry pending (%ld ms ahead), the third refusal reached at once with its "
+          "escalation refused: the slow retry replaces it (%ld ms ahead, interval %u), said once", df, d3, k->zc_retry_ms);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(zc_scanned() && T.scan_fb != old && k->zc_want == 0 && k->zc_retry == 0, "SC-35 then it passes (fb %u)",
+          T.scan_fb);
+    done(k);
+
+    /* SC-36 held: the interval wanted while held is the one kms_unhold arms (slow -> EBUSY; fast -> refused escalation) */
+    k = slow_zc(&old);
+    kms_hold(k);
+    T.flip_errno = EBUSY; T.crtc_errno = 0;
+    gscan(k, PW, PH, 2);                               /* on the transition's thread (the sink held) */
+    const unsigned held_ms = k->zc_retry_ms, held_src = k->zc_retry;
+    kms_unhold(k);
+    const long d4 = retry_due_ms(k);
+    CHECK(held_src == G_MAXUINT && held_ms == 16 && d4 >= 0 && d4 <= 16, "SC-36 slowed, then while held a new scanout's "
+          "EBUSY: held at %u ms (source %s), armed at unhold %ld ms ahead", held_ms, held_src == G_MAXUINT ? "held" : "?",
+          d4);
+    T.flip_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(T.scan_fb != old && k->zc_want == 0 && k->zc_retry == 0, "SC-36 then slot 2 flips in (fb %u)", T.scan_fb);
+    done(k);
+    k = mk_exact_zc();
+    old = T.scan_fb;
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    gscan(k, PW, PH, 1);
+    fire_retry(k);                                     /* a fast retry pending */
+    kms_hold(k);
+    gscan(k, PW, PH, 1);                               /* while held: refusal 3, its escalation refused */
+    const unsigned held2 = k->zc_retry_ms;
+    kms_unhold(k);
+    const long d5 = retry_due_ms(k);
+    CHECK(held2 == 1000 && d5 > 500, "SC-36 fast, then while held the escalation refused: held at %u ms, armed at unhold "
+          "%ld ms ahead", held2, d5);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(T.scan_fb != old && k->zc_want == 0, "SC-36 then it passes (fb %u)", T.scan_fb);
+    done(k);
+}
+/* R2 (QMAC 20261208T150215Z finding 2): EBUSY is not counted toward the slow retry: the first two refusals other than
+ * EBUSY of the wanted slot stay at the flip rate (16 / 16 / 1000 ms on the first three), its one notice comes at the
+ * third, also after more than three EBUSYs; another wanted slot counts afresh; then it passes */
+static void mixed_case(int busy, const char *tag)
+{
+    kms_t *k = mk_exact_zc();
+    const uint32_t old = T.scan_fb;
+    T.flip_errno = EBUSY;
+    gscan(k, PW, PH, 1);
+    for (int i = 1; i < busy; i++) fire_retry(k);
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    long d[3]; int said[3];
+    for (int i = 0; i < 3; i++) {
+        log_begin();
+        fire_retry(k);
+        d[i] = retry_due_ms(k);
+        said[i] = count_of(log_end(), "retried every");
+    }
+    CHECK(d[0] >= 0 && d[0] <= 16 && d[1] >= 0 && d[1] <= 16 && d[2] > 500 && said[0] == 0 && said[1] == 0 &&
+          said[2] == 1 && T.scan_fb == old, "SC-37%s %d EBUSY, then refusals other than EBUSY with the escalation refused: "
+          "%ld / %ld / %ld ms ahead (want 16 / 16 / 1000), the notice at the third only (%d %d %d)", tag, busy, d[0], d[1],
+          d[2], said[0], said[1], said[2]);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(zc_scanned() && T.scan_fb != old && k->zc_want == 0 && k->zc_retry == 0, "SC-37%s then it passes (fb %u)", tag,
+          T.scan_fb);
+    done(k);
+}
+static void sc_mixed_refusals(void)
+{
+    mixed_case(2, "a");
+    mixed_case(5, "b");                                /* the total refusal count already above three */
+    /* SC-37c another wanted slot: two refusals of slot 1, then slot 2: it counts afresh (16 / 16 / 1000) */
+    kms_t *k = mk_exact_zc();
+    const uint32_t old = T.scan_fb;
+    T.flip_errno = EINVAL; T.crtc_errno = EINVAL;
+    gscan(k, PW, PH, 1);
+    fire_retry(k);
+    long d[3]; int said = 0;
+    for (int i = 0; i < 3; i++) {
+        log_begin();
+        if (i == 0) gscan(k, PW, PH, 2); else fire_retry(k);
+        d[i] = retry_due_ms(k);
+        said += count_of(log_end(), "retried every");
+    }
+    CHECK(d[0] >= 0 && d[0] <= 16 && d[1] >= 0 && d[1] <= 16 && d[2] > 500 && said == 1 && k->zc_want == 3,
+          "SC-37c two refusals of slot 1, then slot 2 wanted: %ld / %ld / %ld ms ahead (want 16 / 16 / 1000), one notice "
+          "(%d)", d[0], d[1], d[2], said);
+    T.flip_errno = 0; T.crtc_errno = 0;
+    fire_retry(k); settle(k);
+    CHECK(zc_scanned() && T.scan_fb != old && k->zc_want == 0, "SC-37c then slot 2 passes (fb %u)", T.scan_fb);
     done(k);
 }
 
@@ -996,6 +1156,8 @@ int main(void)
     sc_cursor_reverse_rescale();
     sc_refused_rate();
     sc_busy_rate();
+    sc_retry_transitions();
+    sc_mixed_refusals();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
