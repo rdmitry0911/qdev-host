@@ -85,6 +85,9 @@ static int failures, checks;
     if (cond) { printf("PASS "); } else { printf("FAIL "); failures++; } \
     printf(__VA_ARGS__); putchar('\n'); fflush(stdout); \
 } while (0)
+/* L124 D-UV-TEST-HOOKS-IN-PROD: the uniq_vgpu_test_* hooks exist only in the test-only plugin */
+#define TEST_HOOKS_HINT " (none: a production plugin, built without UNIQ_VGPU_TEST_HOOKS; run --display-ports against " \
+    "plugins/uniq-vgpu/uniq-vgpu-test.so, built by make plugins/uniq-vgpu/uniq-vgpu-test.so)"
 
 /* ------------------------------------------- BAR0 callback interposition */
 static vfu_region_access_cb_t *bar0_cb;
@@ -1079,7 +1082,8 @@ int main(int argc, char **argv)
             }
             int (*slot_event)(unsigned, unsigned, uint32_t, uint32_t) = slots_unexported ? NULL :
                 (int (*)(unsigned, unsigned, uint32_t, uint32_t))dlsym(h, "uniq_vgpu_test_slot_event");
-            CHECK(slots_unexported || slot_event != NULL, "the plugin exports uniq_vgpu_test_slot_event");
+            CHECK(slots_unexported || slot_event != NULL, "the plugin exports uniq_vgpu_test_slot_event%s",
+                  slots_unexported || slot_event ? "" : TEST_HOOKS_HINT);
             if (ops->get_scanout_port && slot_event) {
                 bool g0 = ops->get_scanout_port(priv, 0, &so), gn = ops->get_scanout_port(priv, display_ports, &so);
                 bool g16 = ops->get_scanout_port(priv, 16, &so), gx = ops->get_scanout_port(priv, UINT32_MAX, &so);
@@ -1198,7 +1202,8 @@ int main(int argc, char **argv)
 
             /* item 2: a successor whose slot replay fails: rolled back, the accepted slots kept */
             void (*fail_replays)(unsigned) = (void (*)(unsigned))dlsym(h, "uniq_vgpu_test_fail_slot_replays");
-            CHECK(fail_replays != NULL, "the plugin exports uniq_vgpu_test_fail_slot_replays");
+            CHECK(fail_replays != NULL, "the plugin exports uniq_vgpu_test_fail_slot_replays%s",
+                  fail_replays ? "" : TEST_HOOKS_HINT);
             if (fail_replays) {
                 /* the plugin reports the failed re-creation; recovery is the host's reload of the previous backend
                  * (qdp.h v4 reload: "the caller should reload the previous backend (auto-rollback)") */

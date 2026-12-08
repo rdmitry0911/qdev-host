@@ -36,6 +36,11 @@ Build (QMetal headers and the libmlapi to link against):
 
     make QMETAL_INCLUDE=<qmetal>/include QMETAL_LIBDIR=<dir of libmlapi.so> plugins/uniq-vgpu/uniq-vgpu.so
 
+The production plugin exports only `qdp_plugin_v1`. The selftest's hooks (`uniq_vgpu_test_*`: a slot's display
+events, failed slot replays) are compiled only into the test-only plugin `plugins/uniq-vgpu/uniq-vgpu-test.so`, which is
+the same sources with `-DUNIQ_VGPU_TEST_HOOKS`. Run `selftest … --display-ports N` against that one, and never package
+it. `make uniq-vgpu-export-test` checks both plugins' ELF exports (D-UV-TEST-HOOKS-IN-PROD).
+
 The plugin was called `apple-pvg` before. The one-release compatibility alias
 `apple-pvg.so` was removed on 2026-11-19 (RENAME-UNIQ-VGPU): load `uniq-vgpu.so`.
 Old package directories may still hold the symlink; nothing loads it.

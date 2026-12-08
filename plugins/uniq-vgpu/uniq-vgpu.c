@@ -4681,12 +4681,15 @@ static int pvg_slot_empty(PvgState *s, uint32_t port, bool *was)
 }
 
 /* L118 U6a R2 test support (selftest --display-ports, via dlsym): the next n slot replays fail at their attach, as a
- * QMetal refusal would (QMAC 20261207T181846Z item 2). */
+ * QMetal refusal would (QMAC 20261207T181846Z item 2).  L124 D-UV-TEST-HOOKS-IN-PROD: only in the test-only plugin
+ * (uniq-vgpu-test.so, -DUNIQ_VGPU_TEST_HOOKS); the production .so exports qdp_plugin_v1 alone (pvg_export_test). */
+#ifdef UNIQ_VGPU_TEST_HOOKS
 static unsigned pvg_test_slot_replay_failures;
 __attribute__((visibility("default"))) void uniq_vgpu_test_fail_slot_replays(unsigned n)
 {
     pvg_test_slot_replay_failures = n;
 }
+#endif
 
 /* Every slot of the current Session made the plugin's: empty, or its last attach again.  0, or -EIO. */
 static int pvg_slots_apply(PvgState *s, const char *who)
@@ -4701,8 +4704,12 @@ static int pvg_slots_apply(PvgState *s, const char *who)
             return -EIO;
         }
         if (s->slots[k].attached) {
+#ifdef UNIQ_VGPU_TEST_HOOKS
             const bool injected = pvg_test_slot_replay_failures > 0;
             if (injected) pvg_test_slot_replay_failures--;
+#else
+            const bool injected = false;           /* L124: no fault injection in the production plugin */
+#endif
             if (injected || pvg_slot_invoke(s, &at) != QMU_OK) {
                 pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: its display (%u mode(s)) could not be "
                         "attached again: status %d%s\n", who, k, s->slots[k].nmodes, (int)at.status,
@@ -5527,6 +5534,7 @@ static void pvg_slots_restart_call(void *opaque)
     }
 }
 
+#ifdef UNIQ_VGPU_TEST_HOOKS   /* L124 D-UV-TEST-HOOKS-IN-PROD: the test-only plugin's (uniq-vgpu-test.so) */
 /* L118 U6b-1 test support (selftest --display-ports, via dlsym): deliver one of slot `port`'s display events the way
  * QMetal does, on the real Session: what 0 = mode_change_port(port, width, height) as a client-queue job on the device
  * loop; 1 = new_frame_signal_port(port) from this thread inside the Session's host work.  Returns 0 once the device
@@ -5582,6 +5590,7 @@ __attribute__((visibility("default"))) int uniq_vgpu_test_slot_event(unsigned po
     pvg_loop_run_sync(s, pvg_test_noop, NULL);
     return 0;
 }
+#endif /* UNIQ_VGPU_TEST_HOOKS */
 
 /* =================================================== in-process renderer reload
  * (L-WARMSWAP-INPROC-RELOAD) Reload the REAL renderer (libmlapi/QMetal) under a
