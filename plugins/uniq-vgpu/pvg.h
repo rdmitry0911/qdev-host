@@ -545,7 +545,8 @@ typedef struct PvgState {
     pthread_cond_t log_cond;
     PvgLogEntry *log_head, *log_tail;
     uint32_t log_depth;
-    uint64_t log_dropped;
+    uint64_t log_dropped;          /* below WARN, refused at AGFX_LOG_QUEUE_LIMIT */
+    uint64_t log_dropped_severe;   /* WARN/ERROR, refused at AGFX_LOG_QUEUE_HARD_LIMIT (reported as [ERROR]) */
     bool log_stop;
     bool log_started;
 
