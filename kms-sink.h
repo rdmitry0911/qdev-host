@@ -82,16 +82,21 @@ typedef struct { uint32_t lessee_id, connector_id, crtc_id; } kms_lease_info_t;
 int  kms_lease(kms_t *k, const char *name, kms_lease_info_t *info);
 int  kms_leases(const kms_t *k);
 /* L124 D-U6B-ORPHAN-TERMINAL: whether lease `lessee` of this sink may still hold what its lessee put on screen.
- *   0: no record (this sink ended it - CRTC off acknowledged, revoked, off again - and dropped the record; records are
- *      dropped only so), or an unrevoked record whose lessee the kernel no longer lists: its master is destroyed
- *      (drm_lease.c drm_lease_destroy: list_del from the lessor's lessees, under idr_mutex), which drm_file_free does in
- *      drm_master_release after drm_fb_release removed every fb of the lessee file (drm_file.c), in whichever task
- *      dropped the file's last reference;
- *   1: the kernel lists it (its lessee file open, not revoked: drm_mode_list_lessees_ioctl lists un-revoked lessees),
- *      or its record is revoked with the final off of its CRTC owed;
+ *   0: no record (this sink ended it - CRTC off acknowledged, revoked, off again - or kms_lease_reconcile put its CRTC
+ *      off, and dropped the record; records are dropped only so);
+ *   KMS_LEASE_LISTED: the kernel lists it (its lessee file open, not revoked: drm_mode_list_lessees_ioctl lists
+ *      un-revoked lessees);
+ *   KMS_LEASE_OFF_OWED (R4, QMAC 20261208T144226Z finding 1): its record owes the off of its CRTC - revoked with the
+ *      final off owed, or a lessee the kernel no longer lists: its master is destroyed (drm_lease.c drm_lease_destroy,
+ *      which drm_file_free does in drm_master_release after drm_fb_release), but drm_fb_release's
+ *      drm_framebuffer_remove does not prove the plane went off (atomic_remove_fb may fail, -ENOMEM or a refused
+ *      commit, and is only warned about: drm_framebuffer.c v7.0), so what its lessee put on screen may still be
+ *      scanned until kms_lease_reconcile has the off acknowledged;
  *   -errno: the query failed (e.g. -EACCES: not master).
- * One DRM_IOCTL_MODE_LIST_LESSEES at most (idr_mutex only, no modeset lock).  Main loop only, not between kms_hold
- * and kms_unhold.  kms_lease_recorded: the sink still keeps a record of that lease (no ioctl). */
+ * No ioctl for a missing or revoked record; else one drmModeListLessees call (libdrm: normally two
+ * DRM_IOCTL_MODE_LIST_LESSEES, the count and then the list; no modeset lock acquisition established for them).  Main
+ * loop only, not between kms_hold and kms_unhold.  kms_lease_recorded: the sink still keeps a record of that lease (no
+ * ioctl). */
 int  kms_lease_held(kms_t *k, uint32_t lessee);
 bool kms_lease_recorded(const kms_t *k, uint32_t lessee);
 #define KMS_LEASE_LISTED 1

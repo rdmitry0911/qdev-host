@@ -86,8 +86,10 @@ static kms_t *kms;
  * guest scanout waits in the plugin and the batched frame_ready() calls (newest seq, union of the damage); kx_done
  * fetches it - a newer mode is the next KX_SCANOUT.  A panel take, release or lease meanwhile waits for it (kx.waiters,
  * queued as the client's own later lines) instead of "err busy".  Still on this loop: the zero-copy flips (a page flip
- * does not wait for the modeset lock), the copy path's damage, the take's present, and a refused flip's SETCRTC. */
-typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT } kx_kind_t;
+ * does not wait for the modeset lock), the copy path's damage, the take's present, and a refused flip's SETCRTC.
+ * L124 D-U6B-ORPHAN-TERMINAL R4: KX_LEASE_OFF - the off of a leased CRTC whose record owes it (kms_lease_reconcile), for
+ * an exited custody listener's terminal (listener_exit_terminal); panel requests wait for it as for a KX_SCANOUT. */
+typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT, KX_LEASE_OFF } kx_kind_t;
 static struct {
     kx_kind_t kind;
     bool held;                     /* the sink is held (every kind but KX_HANDBACK, which touches no DRM) */
@@ -1402,7 +1404,8 @@ static void ctl_resume(ctl_t *c)
 static const char *kx_name(kx_kind_t k)
 {
     return k == KX_TAKE ? "take" : k == KX_RELEASE ? "release" : k == KX_LEASE ? "lease" : k == KX_START ?
-           "take at start" : k == KX_HANDBACK ? "hand-back" : k == KX_SCANOUT ? "scanout" : "none";
+           "take at start" : k == KX_HANDBACK ? "hand-back" : k == KX_SCANOUT ? "scanout" : k == KX_LEASE_OFF ?
+           "lease off" : "none";
 }
 static int panel_start_take(void);
 static void panel_start_finish(int r0);
@@ -1430,6 +1433,7 @@ static void *kx_thread(void *data)
         kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
                                     kx.sc.offset);
         break;
+    case KX_LEASE_OFF: kms_lease_reconcile(kms); kx.r = 0; break;   /* R4: each owed off; a refused one keeps its record */
     case KX_NONE: break;
     }
     kx.t_thread = now_s() - t0;
@@ -1540,7 +1544,7 @@ static void kms_escalate_ask(void *ctx)
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the panel transitions that waited for a KX_SCANOUT, resumed once none runs */
 static void kx_resume_waiters(void)
 {
-    if (!kx.waiters || kx.kind == KX_SCANOUT) return;
+    if (!kx.waiters || kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF) return;
     GPtrArray *w = kx.waiters;
     kx.waiters = NULL;
     for (guint i = 0; i < w->len; i++) {
@@ -1551,9 +1555,9 @@ static void kx_resume_waiters(void)
     g_ptr_array_free(w, TRUE);
 }
 /* L124 D-U6B-ORPHAN-TERMINAL: the leases this instance's sink granted, by the requesting process (SO_PEERCRED of its
- * control connection): a custody listener's exit is its terminal only once every lease granted to its process is
- * no longer held (kms-sink.h kms_lease_held).  A grant the sink no longer records (ended, its off acknowledged) is
- * dropped at the next grant. */
+ * control connection; pid -1: not known, R4: counted as every listener's): a custody listener's exit is its terminal
+ * only once every lease granted to its process is no longer held (kms-sink.h kms_lease_held 0: its record dropped,
+ * its CRTC off acknowledged).  A grant the sink no longer records is dropped at the next grant. */
 typedef struct { pid_t pid; uint32_t lessee; } lease_grant_t;
 static GArray *lease_grants;
 static void lease_grant_note(int cfd, uint32_t lessee)
@@ -1561,8 +1565,11 @@ static void lease_grant_note(int cfd, uint32_t lessee)
     struct ucred cr;
     socklen_t cl = sizeof(cr);
     if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) < 0 || cr.pid <= 0) {
-        LOG("lease %u: the requesting process is not known (%s)", lessee, strerror(errno));
-        cr.pid = -1;                   /* matches no listener: its exit waits for nothing of this lease */
+        /* R4 (QMAC 20261208T144226Z finding 2): the descriptor is out already; whose it is is unknown, so it may be any
+         * custody listener's: every orphan's terminal waits for it (listener_leases_held) */
+        LOG("lease %u: the requesting process is not known (%s): every orphaned slot's terminal waits for this lease",
+            lessee, strerror(errno));
+        cr.pid = -1;
     }
     if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
     for (guint i = 0; i < lease_grants->len;) {
@@ -1659,7 +1666,7 @@ static gboolean kx_done(gpointer data)
         kx.resume = false;
         kx.escalate = false;
         break;
-    case KX_HANDBACK: case KX_NONE: break;
+    case KX_LEASE_OFF: case KX_HANDBACK: case KX_NONE: break;   /* R4: the orphans' next check reads the records */
     }
     /* owed: a take that presented showed the current scanout already; a sink in standby only records it; a scanout
      * change owed is the next KX_SCANOUT (then the owed cursor is that one's) */
@@ -2116,9 +2123,9 @@ static void ctl_command(ctl_t *c, char *line)
          * A take by the owner and a release by a standby sink issue no DRM call: answered here as before. */
         bool transition = !strcmp(arg, "take") || !strcmp(arg, "take notify") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
-        if (transition && kx.kind == KX_SCANOUT) {
+        if (transition && (kx.kind == KX_SCANOUT || kx.kind == KX_LEASE_OFF)) {
             /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change is being presented: this request waits for it
-             * (its line queued again; kx_done resumes this client) */
+             * (its line queued again; kx_done resumes this client).  L124 R4: as for an orphan's owed lease off */
             g_autofree char *again = g_strdup_printf("panel %s\n", arg);
             g_string_prepend(c->in, again);
             c->busy = true;
@@ -2298,8 +2305,10 @@ typedef struct {
      * every fb of the file and disables the planes scanning one by a blocking commit (drm_file_free -> drm_fb_release
      * -> atomic_remove_fb), and a pidfd is readable only once the leader is a zombie with no thread left (pidfd_poll).
      * So once it has exited, nothing it was sent is scanned or read any more - provided its DRM file had no reference
-     * but its fd table: so the terminal also waits until no lease this instance granted to that process is held
-     * (kms-sink.h kms_lease_held: the lessee's master destroyed, after its fbs; bounded, PEER_LEASE_BOUND_MS).  orphan:
+     * but its fd table: so the terminal also waits until no lease this instance granted to that process (or to one
+     * not known) is held (kms-sink.h kms_lease_held 0: R4, not merely unlisted - the fb removal may have failed - but
+     * its CRTC off acknowledged and the record dropped, the off put on the KX thread; bounded, PEER_LEASE_BOUND_MS: a
+     * refused, unobservable or timed-out off keeps the orphan).  orphan:
      * it closed while its output was not acknowledged off (counted in custody_orphans); peer_watch: its pidfd watched
      * since then; exit_ms / lease_timer: its exit seen, its leases checked again until the bound */
     int peer_pidfd;
@@ -2355,31 +2364,51 @@ static void slot_custody_changed(slot_disp_t *sd)
  * was not (listener_t peer_pidfd); the slot's frames are fetched again once nothing else holds them */
 #define PEER_LEASE_RETRY_MS 16             /* an exited listener's leases still held: checked again this often */
 #define PEER_LEASE_BOUND_MS 1000           /* ... until this long after its exit was seen */
-/* every lease this instance granted to the listener's process no longer held (kms_lease_held 0): 0; one still held: 1
- * (*lessee); not observable now (the sink held by a transition's thread: 1; the query refused: -errno, *lessee) */
+#define PEER_LEASE_OFF_RETRY_MS 100        /* R4: an owed lease off begun (KX_LEASE_OFF) at most this often */
+/* every lease this instance granted to the listener's process - or to a process not known (pid -1, R4 finding 2) - no
+ * longer held (kms_lease_held 0: its record dropped once its CRTC off was acknowledged): 0; else, *lessee one not:
+ * KMS_LEASE_OFF_OWED if any owes its off (R4 finding 1), else KMS_LEASE_LISTED (also: not observable now, the sink held
+ * by a transition's thread) or -errno (the query refused) */
 static int listener_leases_held(const listener_t *l, uint32_t *lessee)
 {
+    int held = 0;
     for (guint i = 0; lease_grants && i < lease_grants->len; i++) {
         const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
-        if (g->pid != l->peer_pid) continue;
-        *lessee = g->lessee;
-        if (kx.held) return 1;         /* another thread runs the sink's ioctls: asked again at the next check */
+        if (g->pid > 0 && g->pid != l->peer_pid) continue;
+        if (kx.held) { *lessee = g->lessee; return KMS_LEASE_LISTED; }   /* asked again at the next check */
         int r = kms_lease_held(kms, g->lessee);
-        if (r) return r;
+        if (r && (!held || r == KMS_LEASE_OFF_OWED)) { held = r; *lessee = g->lessee; }
     }
-    return 0;
+    return held;
+}
+/* R4 (QMAC 20261208T144226Z finding 1): an owed off is put on the transition thread (a SETCRTC may wait in the
+ * kernel), never on this loop: only while no transition runs and this instance holds master, at most every
+ * PEER_LEASE_OFF_RETRY_MS; its result is read at the next check (a refused off keeps the record: still owed) */
+static void lease_off_begin(void)
+{
+    static double last_ms = -1e9;
+    const double now = g_get_monotonic_time() / 1000.0;
+    if (kx.kind != KX_NONE || !kms_is_owner(kms) || now - last_ms < PEER_LEASE_OFF_RETRY_MS) return;
+    last_ms = now;
+    kx_begin(KX_LEASE_OFF, NULL);
 }
 static gboolean listener_lease_check(gpointer data);
-/* the release, once its process exited and nothing of its leases is held: L124 D-U6B-ORPHAN-TERMINAL (listener_t) */
+/* the release, once its process exited and nothing of its leases is held: L124 D-U6B-ORPHAN-TERMINAL (listener_t).
+ * R4: a lease whose CRTC off is owed is held until that off is acknowledged (KX_LEASE_OFF); a refused, unobservable
+ * or still-owed off at the bound keeps the orphan */
 static bool listener_exit_terminal(listener_t *l)
 {
     uint32_t lessee = 0;
     const int r = listener_leases_held(l, &lessee);
     const double waited = g_get_monotonic_time() / 1000.0 - l->exit_ms;
+    if (r == KMS_LEASE_OFF_OWED && waited < PEER_LEASE_BOUND_MS) lease_off_begin();
     if (r && waited < PEER_LEASE_BOUND_MS) return false;
     l->orphan = false;
     if (r) {                           /* bounded: the orphan stays counted, as before this terminal existed */
-        if (r > 0)
+        if (r == KMS_LEASE_OFF_OWED)
+            LOG("slot %u: the custody listener's process (pid %d) exited, the off of lease %u's CRTC not acknowledged "
+                "after %.0f ms: the slot's frames stay owed", l->slot->port, (int)l->peer_pid, lessee, waited);
+        else if (r > 0)
             LOG("slot %u: the custody listener's process (pid %d) exited, lease %u still held after %.0f ms: the slot's "
                 "frames stay owed", l->slot->port, (int)l->peer_pid, lessee, waited);
         else
@@ -2389,7 +2418,7 @@ static bool listener_exit_terminal(listener_t *l)
     }
     l->slot->custody_orphans--;
     LOG("slot %u: the custody listener's process (pid %d) exited: its terminal (scanout %u sent, %u released; no lease "
-        "granted to it held, after %.0f ms)", l->slot->port, (int)l->peer_pid, l->gen_sent, l->gen_released, waited);
+        "granted to it or to a process not known held or owing its off, after %.0f ms)", l->slot->port, (int)l->peer_pid, l->gen_sent, l->gen_released, waited);
     slot_custody_changed(l->slot);
     return true;
 }
@@ -2876,11 +2905,13 @@ static gboolean handle_register_listener(QemuDBusDisplay1Console *object, GDBusM
         return TRUE;
     }
     g_autoptr(GSocketConnection) sconn = g_socket_connection_factory_create_connection(sock);
+    /* L124 D-U6B-ORPHAN-TERMINAL: its process, whose exit is a terminal - R4 (QMAC 20261208T144226Z): read through the
+     * invocation's connection before the completion consumes the invocation */
+    pid_t pid = 0;
+    const int pfd = data ? listener_peer_pidfd(g_socket_get_fd(sock), g_dbus_method_invocation_get_connection(inv),
+                                               ((slot_disp_t *)data)->port, &pid) : -1;
     qemu_dbus_display1_console_complete_register_listener(object, inv, NULL);
     if (data) {                        /* L118 U6b-1 R4: a slot's listener, set up without waiting for it */
-        pid_t pid = 0;                 /* L124 D-U6B-ORPHAN-TERMINAL: its process, whose exit is a terminal */
-        const int pfd = listener_peer_pidfd(g_socket_get_fd(sock), g_dbus_method_invocation_get_connection(inv),
-                                            ((slot_disp_t *)data)->port, &pid);
         slot_listener_connect(data, sconn, pfd, pid);
         return TRUE;
     }
