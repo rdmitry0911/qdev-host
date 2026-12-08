@@ -29,7 +29,7 @@
  *   PO-14 (L124 PANEL-FAILOVER-01) the history "<file>.history": most recent owner first, each once, capped
  *   PO-15 the ring: the ids of v-aux-seat status's "guests:" line in order; none without it; a hanging command is
  *         killed at the bound (-ETIMEDOUT)
- *   PO-16 the immediately previous owner has priority only while it is in the ring and answers; otherwise the next
+ *   PO-17 the immediately previous owner has priority only while it is in the ring and answers; otherwise the next
  *         ring guest wins, even when an older previous owner is in the ring and answers.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
@@ -398,7 +398,7 @@ int main(void)
     dt = now_ms() - t0;
     check(rn6 == -ETIMEDOUT && dt >= 290 && dt < 800, "PO-15 a ring command that hangs: %d after %.0f ms (bound 300)", rn6, dt);
 
-    /* PO-16: the owner decision specifies the immediate predecessor, not the most recent eligible history entry.
+    /* PO-17: the owner decision specifies the immediate predecessor, not the most recent eligible history entry.
      * The peers answer real control sockets; their take counts observe the selected guest. */
     char f16[3][300], sock16[300], msg16[1024];
     int take104 = 0, take105 = 0, take120 = 0;
@@ -415,7 +415,7 @@ int main(void)
     r = panel_failover(f16[0], tmpl, "printf 'guests: 104 105\\n'", "103", false, 4000, msg16, sizeof(msg16));
     check(setup == 0 && online120 == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 104 has the panel") &&
           __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == 1 && __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == 0 &&
-          __atomic_load_n(&take120, __ATOMIC_SEQ_CST) == 0, "PO-16 immediate predecessor 120 is outside the ring: 104, "
+          __atomic_load_n(&take120, __ATOMIC_SEQ_CST) == 0, "PO-17 immediate predecessor 120 is outside the ring: 104, "
           "not older owner 105, takes (setup %d, 120 online %d, result %d '%s')", setup, online120, r, msg16);
 
     int before104 = __atomic_load_n(&take104, __ATOMIC_SEQ_CST), before105 = __atomic_load_n(&take105, __ATOMIC_SEQ_CST);
@@ -426,7 +426,7 @@ int main(void)
     r = panel_failover(f16[1], tmpl, "printf 'guests: 104 105 121\\n'", "103", false, 4000, msg16, sizeof(msg16));
     check(setup == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 104 has the panel") &&
           __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == before104 + 1 &&
-          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105, "PO-16 immediate predecessor 121 is in the ring but "
+          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105, "PO-17 immediate predecessor 121 is in the ring but "
           "offline: 104, not older owner 105, takes (setup %d, result %d '%s')", setup, r, msg16);
 
     before104 = __atomic_load_n(&take104, __ATOMIC_SEQ_CST); before105 = __atomic_load_n(&take105, __ATOMIC_SEQ_CST);
@@ -436,7 +436,7 @@ int main(void)
     r = panel_failover(f16[2], tmpl, "printf 'guests: 104 105\\n'", "103", false, 4000, msg16, sizeof(msg16));
     check(setup == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 105 has the panel") &&
           __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == before104 &&
-          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105 + 1, "PO-16 eligible immediate predecessor 105 "
+          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105 + 1, "PO-17 eligible immediate predecessor 105 "
           "takes before ring successor 104 (setup %d, result %d '%s')", setup, r, msg16);
 
     printf("%d checks, %d failed\n", checks, failures);
