@@ -1358,6 +1358,16 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
                         k->card, strerror(drm_err(cr)));
     }
     if (lfd < 0) { r = lfd; goto out; }
+    /* R5 (QMAC 20261208T151949Z finding 2): the kernel granted an id an older record still has - that lessee was
+     * destroyed (drm_lease.c: the id leaves the lessor's IDR at drm_lease_destroy and idr_alloc reuses the lowest free
+     * one), whatever the liveness query before said: the older record holds no lease any more but still owes its
+     * CRTC's off (lease_reconcile), and is never revoked by that id again (a revoked record only gets its off) */
+    for (int j = 0; j < k->nlease; j++)
+        if (k->lease[j].lessee == lessee && !k->lease[j].revoked) {
+            LOG("%s: lease %u of %s: its id granted again (its lessee gone): the off of CRTC %u is owed", k->card,
+                lessee, k->lease[j].name, k->lease[j].crtc);
+            k->lease[j].revoked = true;
+        }
     int i = k->nlease++;
     k->lease[i].lessee = lessee; k->lease[i].conn = c->connector_id; k->lease[i].crtc = crtc;
     k->lease[i].revoked = false;

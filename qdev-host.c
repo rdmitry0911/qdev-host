@@ -1562,19 +1562,24 @@ typedef struct { pid_t pid; uint32_t lessee; uint64_t gen; } lease_grant_t;   /*
 static GArray *lease_grants;
 static void lease_grant_note(int cfd, uint32_t lessee, uint64_t gen)
 {
-    struct ucred cr;
+    struct ucred cr = { .pid = 0 };
     socklen_t cl = sizeof(cr);
-    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) < 0 || cr.pid <= 0) {
+    const int gr = getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cr, &cl), ge = errno;
+    if (gr < 0 || cr.pid <= 0) {
         /* R4 (QMAC 20261208T144226Z finding 2): the descriptor is out already; whose it is is unknown, so it may be any
-         * custody listener's: every orphan's terminal waits for it (listener_leases_held) */
+         * custody listener's: every orphan's terminal waits for it (listener_leases_held).  R5: the read's own error,
+         * or the pid it gave */
+        char why[48];
+        if (gr < 0) snprintf(why, sizeof(why), "%s", strerror(ge));
+        else snprintf(why, sizeof(why), "SO_PEERCRED pid %d", (int)cr.pid);
         LOG("lease %u: the requesting process is not known (%s): every orphaned slot's terminal waits for this lease",
-            lessee, strerror(errno));
+            lessee, why);
         cr.pid = -1;
     }
     if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
-    for (guint i = 0; i < lease_grants->len;) {
+    for (guint i = 0; i < lease_grants->len;) {    /* R5: by the record (lessee, gen): ids are reused */
         const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
-        if (!kms_lease_recorded(kms, g->lessee, 0)) g_array_remove_index_fast(lease_grants, i);
+        if (!kms_lease_recorded(kms, g->lessee, g->gen)) g_array_remove_index_fast(lease_grants, i);
         else i++;
     }
     lease_grant_t g = { cr.pid, lessee, gen };
@@ -1672,6 +1677,11 @@ static gboolean kx_done(gpointer data)
      * change owed is the next KX_SCANOUT (then the owed cursor is that one's) */
     if (was_held && scanout_owed && !((kind == KX_TAKE || kind == KX_START) && kms_is_owner(kms))) {
         if (mode_owed) kms_sink_scanout(NULL);
+        /* L124 D-U6B-ORPHAN-TERMINAL R5 (QMAC 20261208T151949Z finding 1): a copied mode set still owed (a zero-copy
+         * exit turned the CRTC off: kms_update_owes_mode) takes precedence over the owed damage - kms_sink_present would
+         * set the mode on this loop (zero-copy or copied) and drop the owed resume.  It is kms_sink_update's resume: a
+         * KX_SCANOUT from the frame's snapshot, copy only, begun below once nothing else runs */
+        else if (kms_update_owes_mode(kms)) kx.resume_owed = true;
         else kms_sink_present(NULL);
     }
     if (was_held && cursor_owed) {
@@ -2367,16 +2377,17 @@ static void slot_custody_changed(slot_disp_t *sd)
 #define PEER_LEASE_OFF_RETRY_MS 100        /* R4: an owed lease off begun (KX_LEASE_OFF) at most this often */
 /* every lease this instance granted to the listener's process - or to a process not known (pid -1, R4 finding 2) - no
  * longer held (kms_lease_held 0: its record dropped once its CRTC off was acknowledged): 0; else, *lessee one not:
- * KMS_LEASE_OFF_OWED if any owes its off (R4 finding 1), else KMS_LEASE_LISTED (also: not observable now, the sink held
- * by a transition's thread) or -errno (the query refused) */
+ * KMS_LEASE_OFF_OWED if any owes its off (R4 finding 1), else KMS_LEASE_LISTED, -EBUSY (R5: not observable now, the
+ * sink held by a transition's thread; nothing queried) or -errno (the query refused).  R5 (QMAC 20261208T151949Z
+ * finding 2): a grant is its record's (lessee, gen) - a later lease with a reused id is another record */
 static int listener_leases_held(const listener_t *l, uint32_t *lessee)
 {
     int held = 0;
     for (guint i = 0; lease_grants && i < lease_grants->len; i++) {
         const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
         if (g->pid > 0 && g->pid != l->peer_pid) continue;
-        if (kx.held) { *lessee = g->lessee; return KMS_LEASE_LISTED; }   /* asked again at the next check */
-        int r = kms_lease_held(kms, g->lessee, 0);
+        if (kx.held) { *lessee = g->lessee; return -EBUSY; }   /* asked again at the next check */
+        int r = kms_lease_held(kms, g->lessee, g->gen);
         if (r && (!held || r == KMS_LEASE_OFF_OWED)) { held = r; *lessee = g->lessee; }
     }
     return held;
