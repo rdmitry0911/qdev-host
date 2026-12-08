@@ -2232,7 +2232,8 @@ static void ctl_command(ctl_t *c, char *line)
     } else if (!strncmp(line, "panel", 5) && (line[5] == ' ' || line[5] == 0)) {
         /* PANEL-HANDOVER-01: "panel take" -> "ok taken WxH@Hz" | "err REASON" ("panel take notify": "accepted" first
          * once the take began, then that line; "err clean: REASON" when proven, R2); "panel release" -> "ok released";
-         * "panel status" -> "owner" | "standby" */
+         * "panel status" -> "owner" | "standby" (R7: while the owner's master may be going, first one interim
+         * PANEL_STATUS_WAITING line at once, the final line after the transition; panel-owner.h) */
         char *arg = g_strstrip(line + 5), why[400];
         uint32_t w = 0, h = 0, hz = 0;
         if (!kms) { ctl_reply(c, "err no kms output (no --kms)"); return; }
@@ -2251,8 +2252,15 @@ static void ctl_command(ctl_t *c, char *line)
              * Take-present R7 (audit HOLD 20261208T135224Z): "panel status" while the owner's transition may be
              * dropping master (kx.owner_changing) waits the same way, for the completed state - never the origin
              * snapshot, never the sink the thread works on */
-            if (status_waits) LOG("control: panel status waits for the %s under way: the panel's master may be going",
-                                  kx_name(kx.kind));
+            if (status_waits) {
+                LOG("control: panel status waits for the %s under way: the panel's master may be going",
+                    kx_name(kx.kind));
+                /* L124 review F1 (coordinator 2026-12-08): the wait is signalled at once with the interim line
+                 * (panel-owner.h PANEL_STATUS_WAITING): a status reader reads on to the final line, and panel_resolve
+                 * tells this live instance from a deaf socket (skipped, PH-48) */
+                ctl_reply(c, PANEL_STATUS_WAITING "a panel %s is under way: the panel's master may be going",
+                          kx_name(kx.kind));
+            }
             g_autofree char *again = g_strdup_printf("panel %s\n", arg);
             g_string_prepend(c->in, again);
             c->busy = true;

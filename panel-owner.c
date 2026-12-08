@@ -253,20 +253,26 @@ static ssize_t recv_byte(int fd, char *c, int *rfd)
     }
     return r;
 }
-static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms);
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms,
+                      bool *waited);
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms)
 {
-    return request_ex(socket_path, line, reply, n, NULL, timeout_ms);
+    return request_ex(socket_path, line, reply, n, NULL, timeout_ms, NULL);
 }
 int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms)
 {
     if (fd) *fd = -1;
-    int r = request_ex(socket_path, line, reply, n, fd, timeout_ms);
+    int r = request_ex(socket_path, line, reply, n, fd, timeout_ms, NULL);
     if (r && fd && *fd >= 0) { close(*fd); *fd = -1; }
     return r;
 }
-static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms)
+/* waited (may be NULL): set when "panel status" got an interim PANEL_STATUS_WAITING line (skipped; panel-owner.h) */
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms,
+                      bool *waited)
 {
+    const bool status = !strcmp(line, "panel status");
+    const size_t wl = strlen(PANEL_STATUS_WAITING);
+    if (waited) *waited = false;
     double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);
     if (n) reply[0] = 0;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -301,7 +307,15 @@ static int request_ex(const char *socket_path, const char *line, char *reply, si
         char c;
         ssize_t rd = recv_byte(fd, &c, rfd);
         if (rd == 1) {
-            if (c == '\n') break;
+            if (c == '\n') {
+                /* take-present R7 (L124 review F1): the status's interim line: read on to the final line */
+                if (status && got >= wl && n > wl && !strncmp(reply, PANEL_STATUS_WAITING, wl)) {
+                    if (waited) *waited = true;
+                    got = 0;
+                    continue;
+                }
+                break;
+            }
             if (got + 1 < n) reply[got++] = c;
             continue;
         }
@@ -341,12 +355,16 @@ int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int ti
     if (gr == GLOB_NOMATCH) return -ENOENT;
     if (gr != 0) return gr == GLOB_NOSPACE ? -ENOMEM : -EIO;
     int found = 0, r = -ENOENT;
+    bool waiting = false;                          /* take-present R7 (L124 review F1): a live instance in a transition */
     double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);   /* R3: one budget for the whole resolution */
     for (size_t i = 0; i < g.gl_pathc; i++) {
         char rep[PANEL_REPLY_MAX];
         int left = (int)(deadline - mono_ms());
         if (left <= 0) break;                      /* spent: the sockets left are not probed */
-        if (panel_request(g.gl_pathv[i], "panel status", rep, sizeof(rep), left) != 0) continue;
+        bool w = false;
+        int q = request_ex(g.gl_pathv[i], "panel status", rep, sizeof(rep), NULL, left, &w);
+        if (q == -ETIMEDOUT && w) waiting = true;  /* it said "waiting: ", then no final line in time */
+        if (q != 0) continue;
         if (strcmp(rep, "owner") && strcmp(rep, "standby")) continue;   /* not a panel instance */
         if (found++ == 0) {
             if (strlen(g.gl_pathv[i]) >= n) { r = -ENAMETOOLONG; break; }
@@ -357,6 +375,11 @@ int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int ti
         }
     }
     globfree(&g);
+    /* take-present R7 (L124 review F1): no panel instance answered, but one said its status waits for a panel transition
+     * (PANEL_STATUS_WAITING: its master may be going, qdev-host kx.owner_changing) and gave no final line in time: live
+     * and possibly holding the panel, so not -ENOENT (no caller may treat its record as stale or skip it as absent).  A
+     * socket that sends nothing at all stays absent (-ENOENT; PH-48: a deaf candidate is skipped) */
+    if (r == -ENOENT && waiting) r = -ETIMEDOUT;
     return r;
 }
 
@@ -760,9 +783,18 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
     for (int i = 0; i < nc; i++) {
         /* a probe is started only while a take could still be sent after it */
         if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) { spent = "; the budget is spent"; break; }
-        if (panel_resolve(tmpl, cand[i], sock, sizeof(sock),
-                          at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS)) != 0)
-            continue;
+        const int pr = panel_resolve(tmpl, cand[i], sock, sizeof(sock),
+                                     at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS));
+        if (pr == -ETIMEDOUT) {
+            /* take-present R7 (L124 review F1): a live candidate whose status waits for its panel transition (it said
+             * PANEL_STATUS_WAITING) may hold the panel (its master going, or kept after a refused drop): not a
+             * proven-free terminal (R2), so nobody else is asked.  A deaf or hung socket (nothing sent) is -ENOENT:
+             * skipped as before (PH-48) */
+            snprintf(msg, n, "pending: %s's panel transition is under way (its status waits for the outcome; it may hold "
+                     "the panel); nobody else is asked%s", cand[i], tried);
+            return PANEL_FAILOVER_PENDING;
+        }
+        if (pr != 0) continue;
         const int take_ms = budget_left(deadline);
         if (take_ms <= 0) break;
         bool acc = false;
