@@ -167,6 +167,13 @@
  *          f, the target fails clean within the bound: the re-offer's own call goes on, the target does not; h, a
  *          same-id instance took the panel while the owner's failed take was dropping master: its record stays, no
  *          ring guest is asked
+ *   PH-63i..k (R3, audit HOLD 20261208T174321Z): i (finding 1), ring 180 181 182 183: 181 fails clean within the
+ *          re-offer's first call, 182 accepts and is still in its mode set past the bound, then fails clean: 183 is not
+ *          asked meanwhile; then 183 is asked and takes, 181 asked once only.  j, k (finding 2), ring 180 181 182: the
+ *          re-offer's thread is held after its whole "panel take notify" went to 181, before its first read, past the
+ *          first answer's deadline (the main loop answers meanwhile); j: 181 fails clean meanwhile ("accepted" and its
+ *          terminal coalesced in the socket), k: 181 is still in its mode set when the thread goes on (the lines split),
+ *          then fails clean: 182 takes once, 181 does not re-offer as well
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -242,6 +249,23 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
         return EAGAIN;
     }
     return __real_pthread_create(thread, attr, start, arg);
+}
+/* Fault boundary for PH-63j/k only (R3 finding 2): one instance's "panel take notify" request, sent whole, then its
+ * sending thread held (one-shot) before it reads the first answer, until the test releases it (20 s cap).  Every other
+ * send, and every other process's, goes to libc unchanged. */
+typedef struct { int target_pid, armed, entered, release; } send_gate_t;
+static send_gate_t *send_gate;
+ssize_t __real_send(int fd, const void *buf, size_t len, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
+{
+    static const char req[] = "panel take notify\n";
+    const ssize_t w = __real_send(fd, buf, len, flags);
+    if (send_gate && w == (ssize_t)len && len == sizeof(req) - 1 && !memcmp(buf, req, len) &&
+        send_gate->target_pid == getpid() && __atomic_exchange_n(&send_gate->armed, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&send_gate->entered, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 2000 && !__atomic_load_n(&send_gate->release, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    }
+    return w;
 }
 
 /* ------------------------------------------------------------------ an instance (child process) */
@@ -1077,6 +1101,8 @@ int main(int argc, char **argv)
     M = kpt_shared_init();
     thread_failure = mmap(NULL, sizeof(*thread_failure), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (thread_failure == MAP_FAILED) { perror("mmap thread failure"); return 2; }
+    send_gate = mmap(NULL, sizeof(*send_gate), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (send_gate == MAP_FAILED) { perror("mmap send gate"); return 2; }
     char r[PANEL_REPLY_MAX], out[1024];
 
     /* PH-01 */
@@ -2869,6 +2895,127 @@ int main(int argc, char **argv)
             M->refuse_setcrtc = -1;
             /* the instances without the panel first, its holder last (its exit's failover finds nobody else) */
             pid_t all[] = { p180, p181, p182, pa2 };
+            for (int pass = 0; pass < 2; pass++)
+                for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+                    if (all[i] > 0 && (pass == 1) == (M->holder == all[i])) { kill(all[i], SIGTERM); reap(all[i], false); all[i] = -1; }
+            wait_owner("none\n", 6000);
+            panel_owner_write(owner_file, NULL);
+        }
+        unlink(ringf);
+    }
+
+    /* PH-63i..k (D-PANEL-REOFFER R3, audit HOLD 20261208T174321Z).  Finding 1: a resumed re-offer must not ask again a
+     * candidate its first bounded call already passed (181 failed clean there), nor ask the next one (183) while the
+     * pending target (182) may still take.  Finding 2: a re-offer whose first answer did not come in time (its thread
+     * delayed across the deadline after the whole request was sent) still owns the request: the target's "accepted" and
+     * terminal, coalesced (j) or split (k), are read and the re-offer goes on (182 takes); the target, whose terminal
+     * reached a connected requester, does not re-offer as well.  180 in PH-63's owner-origin state, its take's present
+     * refused; no previous owner (the history removed): the candidates are the ring's order after 180 */
+    {
+        char ringf[320], l180[400], l181[400], rep[PANEL_REPLY_MAX], st[PANEL_REPLY_MAX];
+        snprintf(ringf, sizeof(ringf), "%s/ring", dir);
+        panel_owner_write(owner_file, NULL);
+        for (int v = 0; v < 3; v++) {
+            static const char *const name[] = { "PH-63i", "PH-63j", "PH-63k" };
+            put_text(ringf, v == 0 ? "guests: 180 181 182 183\n" : "guests: 180 181 182\n");
+            char hist[400];
+            snprintf(hist, sizeof(hist), "%s.history", owner_file);
+            unlink(hist);
+            M->nev = 0;
+            snprintf(l180, sizeof(l180), "%s/180-ph63%c.log", dir, "ijk"[v]);
+            snprintf(l181, sizeof(l181), "%s/181-ph63%c.log", dir, "ijk"[v]);
+            snprintf(log_to, sizeof(log_to), "%s", l180);
+            pid_t p180 = spawn("180", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool up = wait_answer("180", "gpu0r") && wait_owner("180\n", 5000) && M->holder == p180;
+            snprintf(log_to, sizeof(log_to), "%s", l181);
+            pid_t p181 = spawn("181", "gpu0r", 2, false);
+            log_to[0] = 0;
+            up = wait_answer("181", "gpu0r") && up;
+            pid_t p182 = spawn("182", "gpu0r", 2, false), p183 = -1;
+            up = wait_answer("182", "gpu0r") && up;
+            if (v == 0) { p183 = spawn("183", "gpu0r", 2, false); up = wait_answer("183", "gpu0r") && up; }
+            const bool origin = owner_origin_state("180", p180);
+            rep[0] = st[0] = 0;
+            if (v == 0) {
+                /* 181's SET_MASTER refused (its take fails clean at once, within the first call); 182 accepts and stays
+                 * in its mode set (latched) past the bound; then its mode set is refused, its DROP_MASTER succeeds */
+                M->refuse_set = p181; M->refuse_set_errno = EACCES;
+                latch_arm(p182, KP_LATCH_SETCRTC);
+                M->refuse_setcrtc = p180;
+                request_within("180", "panel take", rep, sizeof(rep), 8000);
+                const bool entered = latch_wait_entered(8000);
+                const bool pending = log_has(l180, "re-offer from 180: pending", 8000);
+                const bool b_once = ev_count(0, 's', p181) == 1;
+                const bool quiet183 = ev_find(0, 'S', p183) < 0 && ev_find(0, 's', p183) < 0 && M->holder == p182;
+                M->refuse_setcrtc = p182;
+                latch_open();
+                for (double t0 = now_ms(); now_ms() - t0 < 8000 && M->holder != p183; usleep(20000)) {}
+                const bool took183 = M->holder == p183 && ev_count(0, 'S', p183) == 1 && wait_owner("183\n", 2000);
+                const bool freed182 = ev_find(0, 'D', p182) >= 0;
+                const int asked181 = ev_count(0, 's', p181) + ev_count(0, 'S', p181);
+                check(up && origin && !strncmp(rep, "err ", 4) && b_once && entered && pending && quiet183 && freed182 &&
+                      took183 && asked181 == 1,
+                      "%s 181 failed clean within the re-offer's first call (%d), 182 accepted and was still in its mode "
+                      "set at the bound (latched %d, 180's log: pending %d), 183 not asked meanwhile %d; 182 then failed "
+                      "clean (dropped %d): 183 took %d (master %d, 183 is %d, display-owner '%s') and 181 was asked "
+                      "%d time(s) in all (1: the resumed re-offer did not ask it again) (setup %d, owner-origin %d, 180's "
+                      "take '%s')", name[v], b_once, entered, pending, quiet183, freed182, took183, M->holder, p183,
+                      owner(), asked181, up, origin, rep);
+                latch_arm(-1, KP_LATCH_NONE);
+                M->refuse_set = -1;
+            } else {
+                /* 180's re-offer thread held after its whole "take notify" to 181 went, before its first read.  j: 181's
+                 * SET_MASTER refused (it answers "accepted" and "err clean:" at once, both waiting in the socket); k:
+                 * 181 accepts and stays in its mode set (latched) until after 180's thread went on, then fails clean */
+                __atomic_store_n(&send_gate->release, 0, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&send_gate->entered, 0, __ATOMIC_SEQ_CST);
+                send_gate->target_pid = p180;
+                __atomic_store_n(&send_gate->armed, 1, __ATOMIC_SEQ_CST);
+                if (v == 1) { M->refuse_set = p181; M->refuse_set_errno = EACCES; }
+                else latch_arm(p181, KP_LATCH_SETCRTC);
+                M->refuse_setcrtc = p180;
+                request_within("180", "panel take", rep, sizeof(rep), 8000);
+                bool gated = false;
+                for (double t0 = now_ms(); now_ms() - t0 < 8000 && !gated; usleep(5000))
+                    gated = __atomic_load_n(&send_gate->entered, __ATOMIC_SEQ_CST);
+                const double tg = now_ms();
+                /* 180's main loop answers while its re-offer's thread is held */
+                const double ts = now_ms();
+                const bool answered = request_within("180", "panel status", st, sizeof(st), 1000) && now_ms() - ts < 1000;
+                bool b_state = false;
+                if (v == 1)
+                    for (double t0 = now_ms(); now_ms() - t0 < 3000 && !b_state; usleep(5000)) b_state = ev_find(0, 's', p181) >= 0;
+                else b_state = latch_wait_entered(3000);
+                while (now_ms() - tg < PANEL_FAILOVER_ACCEPT_MS + 500) usleep(10000);   /* past the first deadline */
+                M->refuse_setcrtc = v == 2 ? p181 : -1;
+                __atomic_store_n(&send_gate->release, 1, __ATOMIC_SEQ_CST);
+                if (v == 2) {
+                    usleep(300000);                 /* 180's thread has gone on and returned while 181 still takes */
+                    latch_open();
+                }
+                for (double t0 = now_ms(); now_ms() - t0 < 8000 && M->holder != p182; usleep(20000)) {}
+                const bool took182 = M->holder == p182 && ev_count(0, 'S', p182) == 1 && wait_owner("182\n", 2000);
+                const bool free181 = v == 1 ? ev_count(0, 's', p181) == 1 && ev_find(0, 'S', p181) < 0
+                                            : ev_count(0, 'S', p181) == 1 && ev_find(0, 'D', p181) >= 0;
+                const bool one = !log_has(l181, "re-offer to the seat ring", 500) &&
+                                 !log_has(l181, "its requester went before the outcome", 0);
+                check(up && origin && !strncmp(rep, "err ", 4) && gated && answered && b_state && took182 && free181 &&
+                      one,
+                      "%s 180's re-offer held after its whole take request to 181, past the first answer's deadline "
+                      "(held %d; 180's main loop answered '%s' %d); 181 %s meanwhile %d; then: 182 took %d (master %d, "
+                      "182 is %d, display-owner '%s'), 181 ended free %d, 181 did not re-offer as well %d (setup %d, "
+                      "owner-origin %d, 180's take '%s')", name[v], gated, st, answered,
+                      v == 1 ? "failed clean (its lines coalesced)" : "was in its mode set (its lines split)", b_state,
+                      took182, M->holder, p182, owner(), free181, one, up, origin, rep);
+                send_gate->target_pid = 0;
+                __atomic_store_n(&send_gate->armed, 0, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&send_gate->release, 1, __ATOMIC_SEQ_CST);
+                latch_arm(-1, KP_LATCH_NONE);
+                M->refuse_set = -1;
+            }
+            M->refuse_setcrtc = -1;
+            pid_t all[] = { p180, p181, p182, p183 };
             for (int pass = 0; pass < 2; pass++)
                 for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
                     if (all[i] > 0 && (pass == 1) == (M->holder == all[i])) { kill(all[i], SIGTERM); reap(all[i], false); all[i] = -1; }
