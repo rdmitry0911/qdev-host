@@ -91,7 +91,9 @@ struct kp_model {
     int slow_id, slow_set_master_ms;
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
+/* KP_LATCH_DROP_DONE (take-present R7): right after DROP_MASTER's outcome - dropped (the holder changed) or refused */
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
+       KP_LATCH_DROP_DONE };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
@@ -154,10 +156,14 @@ static int kp_drop_master(int fd)
     int id = kp_ident(fd);
     if (kp_latched(id)) __atomic_fetch_add(&M->during_latch, 1, __ATOMIC_SEQ_CST);
     if (M->holder != id) return EINVAL;
-    if (M->refuse_drop == id) return M->refuse_drop_errno;   /* refused: the file still holds master */
+    if (M->refuse_drop == id) {                /* refused: the file still holds master */
+        kp_latch(id, KP_LATCH_DROP_DONE);
+        return M->refuse_drop_errno;
+    }
     M->holder = -1;
     kp_ev('D', id);
     kp_lev('D', (uint32_t)id);
+    kp_latch(id, KP_LATCH_DROP_DONE);          /* R7: master gone, the caller not yet returned */
     return 0;
 }
 static void kp_setcrtc(uint32_t fb)
