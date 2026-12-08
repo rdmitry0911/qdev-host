@@ -71,6 +71,9 @@ struct kms {
     guint zc_park;                                 /* KMS-ZC-SCALE: both display exits refused, retried (zc_scaled_exit) */
     bool resume_copy;                              /* the CRTC was turned off by zc_scaled_exit: kms_update sets it again */
     unsigned zc_refusals;                          /* consecutive refused flips of zc_want */
+    unsigned zc_retry_ms;                          /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: the interval zc_retry was armed
+                                                    * with (16, or ZC_PARK_RETRY_MS after a refused escalation): what
+                                                    * kms_unhold arms it with again */
     void (*fetch_ready)(void *); void *fetch_ready_ctx;
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
@@ -451,7 +454,8 @@ static gboolean zc_park_cb(gpointer data)
 }
 
 /* flip to zc_want when nothing is in flight; a refusal keeps the old fb scanned and zc_want latched (retried by a timer,
- * after 3 refusals by a SETCRTC to it - still no dark frame, the old fb is removed only after the switch) */
+ * after 3 refusals by a SETCRTC to it - still no dark frame, the old fb is removed only after the switch; that SETCRTC
+ * refused too: retried every ZC_PARK_RETRY_MS, not at the flip rate) */
 static void zc_try_flip(kms_t *k)
 {
     if (k->zc_pend || !k->zc_want) return;
@@ -471,11 +475,28 @@ static void zc_try_flip(kms_t *k)
         const char *why = "page flip"; int err = e;
         if (zc_modeset(k, k->zc_want - 1, &k->mode, k->geo.scaled ? &f : NULL, &why, &err)) { k->flip_failed = false; return; }
         if (k->geo.scaled) { zc_scaled_exit(k, why, err); return; }
+        /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: the flip (not EBUSY) and its SETCRTC are both refused - by the kernel's checks
+         * of this request against the current state (drm_plane.c drm_mode_page_flip_ioctl; SETCRTC is a blocking commit,
+         * no "not now"), so retrying it unchanged at the flip rate cannot pass: no compositor re-issues a refused modeset
+         * on a timer (mutter: one mode-set fallback on EINVAL; Xorg modesetting, wlroots: none).  The old frame stays and
+         * the slot latched; the retry is the slow safety one, ZC_PARK_RETRY_MS as the scaled exits' park.  A new scanout
+         * (kms_scanout) or a flip event still tries at once; EBUSY keeps the flip rate */
+        if (k->zc_refusals == 3)
+            LOG("zero-copy: the mode set to the refused slot was refused too: the old frame stays; retried every %d ms (a "
+                "refusal other than EBUSY does not pass by itself)", ZC_PARK_RETRY_MS);
+        if (!k->zc_retry) {
+            k->zc_retry_ms = ZC_PARK_RETRY_MS;
+            k->zc_retry = SRC_ARM(k, g_timeout_add(ZC_PARK_RETRY_MS, zc_retry_cb, k));
+        }
+        return;
     } else if (k->geo.scaled && k->zc_refusals >= ZC_SCALED_RETRIES) {
         zc_scaled_exit(k, "page flip", e);       /* a transient refusal is retried, but not without end */
         return;
     }
-    if (!k->zc_retry) k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
+    if (!k->zc_retry) {
+        k->zc_retry_ms = 16;
+        k->zc_retry = SRC_ARM(k, g_timeout_add(16, zc_retry_cb, k));
+    }
 }
 static gboolean zc_retry_cb(gpointer data)
 {
@@ -1701,7 +1722,8 @@ void kms_unhold(kms_t *k)
     if (!k || !k->held) return;
     k->held = false;
     if (k->ev_watch == SRC_HELD) k->ev_watch = g_unix_fd_add(k->fd, G_IO_IN, drm_event_cb, k);
-    if (k->zc_retry == SRC_HELD) k->zc_retry = g_timeout_add(16, zc_retry_cb, k);
+    if (k->zc_retry == SRC_HELD)                   /* L124 D-KX-REFUSED-FLIP-RETRY-RATE: at the interval it was armed with */
+        k->zc_retry = g_timeout_add(k->zc_retry_ms ? k->zc_retry_ms : 16, zc_retry_cb, k);
     if (k->zc_park == SRC_HELD) k->zc_park = g_timeout_add(ZC_PARK_RETRY_MS, zc_park_cb, k);
     if (k->zc_ready_idle == SRC_HELD) k->zc_ready_idle = g_idle_add(zc_ready_cb, k);
 }
