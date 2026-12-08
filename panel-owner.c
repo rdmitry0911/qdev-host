@@ -502,9 +502,23 @@ int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_m
         if (got + 1 >= sizeof(out)) break;
     }
     close(p[0]);
-    if (r == -ETIMEDOUT) { kill(-c, SIGKILL); kill(c, SIGKILL); }   /* our own child's group, by its pid */
     int st;
-    while (waitpid(c, &st, 0) < 0 && errno == EINTR) {}
+    /* EOF or a full output buffer does not mean the command has exited.  Reap it only within the same deadline as
+     * the read; otherwise a command that closes stdout and keeps running can hold the entire failover indefinitely. */
+    if (r != -ETIMEDOUT) {
+        for (;;) {
+            pid_t w = waitpid(c, &st, WNOHANG);
+            if (w == c || (w < 0 && errno != EINTR)) break;
+            double left = deadline - mono_ms();
+            if (left <= 0) { r = -ETIMEDOUT; break; }
+            useconds_t pause_us = left >= 5 ? 5000 : (useconds_t)(left * 1000);
+            usleep(pause_us ? pause_us : 1);
+        }
+    }
+    if (r == -ETIMEDOUT) {
+        kill(-c, SIGKILL); kill(c, SIGKILL);        /* our own child's group, by its pid */
+        while (waitpid(c, &st, 0) < 0 && errno == EINTR) {}
+    }
     if (r == -ETIMEDOUT) return r;
     out[got] = 0;
     int n = 0;
