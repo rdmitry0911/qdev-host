@@ -3,7 +3,8 @@
 set -euo pipefail
 qmetal_src=${QMETAL_SOURCE:-/srv/project/qmetal-wt-v49pkg-17f8d719e}
 vfu_prefix=${VFU_PREFIX:-/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/main-v83-prep/qdev-build/src/build/vfu}
-output_dir=${OUTPUT_DIR:-/tmp/pvg-scanout-owed-receipt}
+output_dir=${OUTPUT_DIR:-}   # default: a private directory, removed at exit (concurrent runs never share one)
+[ -n "$output_dir" ] || { output_dir=$(mktemp -d /tmp/pvg-scanout-owed.XXXXXX); trap 'rm -rf -- "${output_dir:?}"' EXIT; }
 mkdir -p "$output_dir"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
   -I. -Iplugins/uniq-vgpu -I"$qmetal_src/include" -I"$vfu_prefix/include/vfio-user" \
