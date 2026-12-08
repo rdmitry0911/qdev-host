@@ -39,6 +39,9 @@ void kzs_log_begin(void);
 const char *kzs_log_end(void);
 int kzs_count(const char *s, const char *what);
 void kzs_done(void);
+void kzs_latch_crtc_off(void);
+bool kzs_latch_entered(void);
+void kzs_latch_open(void);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...)
@@ -111,6 +114,7 @@ static sink_t kms_sink_under_test = { "kms", kms_sink_scanout, kms_sink_update, 
 static void fixture_init(void)
 {
     memset(&disp, 0, sizeof(disp)); memset(&hs, 0, sizeof(hs)); memset(&hstat, 0, sizeof(hstat)); memset(&v2, 0, sizeof(v2));
+    memset(&kx, 0, sizeof(kx));
     front = 0; held = prev = -1; fetches = fetch_violations = write_violations = 0; pseq = 0;
     p_cursor_available = false; p_cursor_reads = 0;
     p_width = GW;
@@ -295,6 +299,52 @@ static void sh_cursor_geometry(void)
     fixture_finish();
 }
 
+/* A real host transition runs against the production sink, with the CRTC-off ioctl latched in the kernel double.
+ * This checks the RETAIN2 producer's observable custody of the scanned slot, not a real GPU or guest. */
+static void sh_panel_hold(bool refuse_off)
+{
+    fixture_init();
+    kzs_fire_idle();
+    check(on_screen() == 0 && kms_zero_copy(kms) && fetches == 1,
+          "SH-08%s precondition: slot A is scanned zero-copy after its first modeset", refuse_off ? "R" : "S");
+    if (refuse_off) kzs_refuse(0, 0, 0, EIO);
+    kzs_latch_crtc_off();
+    kx_begin(KX_RELEASE, NULL);
+    const double limit = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < limit) usleep(1000);
+    bool entered = kzs_latch_entered();
+    p_width = 48;                                  /* one new MODE, same generation/allocation */
+    produce();                                     /* fetch B; A is still physically scanned */
+    produce();                                     /* C is announced and must stay queued */
+    produce();                                     /* the producer continues while the ioctl is latched */
+    check(entered && on_screen() == 0 && fetches == 2 && disp.zc_wait &&
+          fetch_violations == 0 && write_violations == 0 && (held == 0 || prev == 0),
+          "SH-08%s while release is latched: A stays in the retained pair and unwritten (entered %d, screen %d, "
+          "fetches %d, pair %d/%d, wait %d, violations %d/%d)", refuse_off ? "R" : "S", entered, on_screen(),
+          fetches, prev, held, disp.zc_wait, fetch_violations, write_violations);
+    kzs_latch_open();                              /* always release and join, including on RED */
+    const double done = now_s() + 2.0;
+    while (kx.kind != KX_NONE && now_s() < done) {
+        g_main_context_iteration(NULL, FALSE);
+        usleep(1000);
+    }
+    if (kx.kind != KX_NONE && kx.threaded) {
+        pthread_join(kx.thread, NULL);
+        kx.threaded = false;
+    }
+    if (kzs_idle_queued()) kzs_fire_idle();
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    check(kx.kind == KX_NONE && !disp.zc_wait && fetches >= 3 &&
+          fetch_violations == 0 && write_violations == 0 &&
+          (refuse_off ? on_screen() != 0 : on_screen() == -1),
+          "SH-08%s after %s: the acknowledged off/replacement releases the queued frame (screen %d, fetches %d, "
+          "wait %d, violations %d/%d)", refuse_off ? "R" : "S", refuse_off ? "off refusal" : "release",
+          on_screen(), fetches, disp.zc_wait, fetch_violations, write_violations);
+    if (refuse_off) kzs_refuse(0, 0, 0, 0);
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -304,6 +354,8 @@ int main(void)
     sh_mode_exit();
     sh_mode_off_refused();
     sh_cursor_geometry();
+    sh_panel_hold(false);
+    sh_panel_hold(true);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
