@@ -195,8 +195,15 @@ int main(int argc, char **argv)
     /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the receiver's Off after an acknowledged off is flushed
      * asynchronously; the process ends only once it reached the socket (the producer's terminal for the slot), bounded */
     const unsigned left = dframes_drain(DFRAMES_EXIT_DRAIN_MS);
-    if (left) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) not completed in %d ms: exiting; the producer keeps "
-                              "those slots held\n", a->tag, left, DFRAMES_EXIT_DRAIN_MS);
+    if (left) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) still pending after %d ms: exiting; delivery and "
+                              "producer custody unknown\n", a->tag, left, DFRAMES_EXIT_DRAIN_MS);
+    /* D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): a callback run is not a delivery - the failures are reported */
+    unsigned failed = 0, unsent = 0;
+    dframes_flush_failures(&failed, &unsent);
+    if (failed) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) failed: delivery and producer custody unknown\n",
+                        a->tag, failed);
+    if (unsent) fprintf(stderr, "qdev-disp %s: %u Off(s) not sent: the producer saw a close alone and keeps those slots "
+                        "held\n", a->tag, unsent);
     if (a->nl >= 0) close(a->nl);
     g_main_loop_unref(a->loop);
     return 0;
