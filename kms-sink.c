@@ -75,6 +75,9 @@ struct kms {
     /* current guest scanout geometry and placement in the mode */
     uint32_t sw, sh, sstride; int ox, oy;
     const uint8_t *spix;
+    /* L118 KMS-OWNER-FRAME-IOCTLS R2: spix points into spix_ref (a reference the sink holds) when it is a snapshot the
+     * caller handed over (kms_scanout_snapshot: spix_in during that call); NULL when spix is the caller's own pointer */
+    GBytes *spix_ref, *spix_in;
     /* KMS-ZC-SCALE: a zero-copy scanout of a size the connector has no mode for is scanned out by the CRTC's primary plane
      * scaled into the aspect-fit rectangle of the preferred mode (one atomic commit: src = the guest size, crtc = that
      * rectangle; the rest of the CRTC is background, black bars).  geo is the acknowledged placement: scaled only after
@@ -883,10 +886,24 @@ static void scanout_off(kms_t *k)
     }
 }
 
+/* L118 KMS-OWNER-FRAME-IOCTLS R2: the source pointer, and the snapshot it points into kept alive as long as it does: the
+ * sink's own reference follows spix (a later copy, retry or fallback - copy_dirty_at, zc_scaled_exit - reads it) */
+static void spix_assign(kms_t *k, const uint8_t *pix)
+{
+    GBytes *keep = NULL;
+    if (k->spix_ref && pix && pix == g_bytes_get_data(k->spix_ref, NULL)) keep = k->spix_ref;
+    else if (k->spix_in && pix && pix == g_bytes_get_data(k->spix_in, NULL)) keep = g_bytes_ref(k->spix_in);
+    if (keep != k->spix_ref) {
+        if (k->spix_ref) g_bytes_unref(k->spix_ref);
+        k->spix_ref = keep;
+    }
+    k->spix = pix;
+}
+
 static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled,
                         int memfd, uint32_t offset)
 {
-    k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride;
+    spix_assign(k, pix); k->sw = w; k->sh = h; k->sstride = stride;
     k->resume_copy = false;                        /* an explicit scanout supersedes it */
     if (!enabled) { scanout_off(k); return; }
     bool was_on = k->enabled && !k->off_failed;
@@ -1006,7 +1023,7 @@ bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
 {
     SLOW_NOTE(k, "scanout");
     if (k->standby) {                              /* PANEL-HANDOVER-01: recorded only; the take presents the current one */
-        k->spix = pix; k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
+        spix_assign(k, pix); k->sw = w; k->sh = h; k->sstride = stride; k->enabled = enabled;
         return false;
     }
     bool was_zc = k->zero_copy;
@@ -1016,6 +1033,21 @@ bool kms_scanout(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, uint32_t 
         zc_off_or_park(k, true);
     zc_ready(k, false);                            /* nothing in flight: the host may fetch again (deferred) */
     return zc_fetch_blocked(k);
+}
+
+/* L118 KMS-OWNER-FRAME-IOCTLS R2 (kms-sink.h) */
+bool kms_scanout_snapshot(kms_t *k, GBytes *pix, uint32_t w, uint32_t h, uint32_t stride, bool enabled, int memfd,
+                          uint32_t offset)
+{
+    k->spix_in = pix;
+    bool r = kms_scanout(k, pix ? g_bytes_get_data(pix, NULL) : NULL, w, h, stride, enabled, memfd, offset);
+    k->spix_in = NULL;
+    return r;
+}
+void kms_set_source(kms_t *k, const uint8_t *pix, uint32_t stride)
+{
+    spix_assign(k, pix);
+    k->sstride = stride;
 }
 
 void kms_set_fetch_ready(kms_t *k, void (*ready)(void *), void *ctx)
@@ -1600,7 +1632,7 @@ void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int
         return;
     }
     if (!k->mode_set || !k->enabled || k->zero_copy) return;   /* zero-copy: the panel reads the memfd itself */
-    k->spix = pix; k->sstride = stride;
+    spix_assign(k, pix); k->sstride = stride;
     rect_add(&k->buf[0].dirty, x, y, w, h);
     rect_add(&k->buf[1].dirty, x, y, w, h);
     flip_sync(k);
@@ -1721,5 +1753,6 @@ void kms_close(kms_t *k)
     if (!k->standby && !k->lessee) drmDropMaster(k->fd);
     if (!k->lessee) close(k->fd);                  /* L118 U6b-2: a lessee's fd is its holder's (closed after its off) */
     g_free(k->edid);
+    spix_assign(k, NULL);                          /* R2: a snapshot the sink still held */
     g_free(k);
 }
