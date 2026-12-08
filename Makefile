@@ -169,6 +169,37 @@ display1-slot-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-display1-slot-test.sh
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
+# D-W6-NATIVE-TEST-EXIT1: the W6 host-logger native suite (tests/w6-host-logger).  Every test links the production
+# qdp-host-async.c and qdp-log-format.c, with the --wrap set its file defines (__wrap_X); only the exit-handover test
+# enables the logger's test seams.  The production test runs a qdev-host linked with w6_host_start_probe.c's observers.
+# Binaries go to $(OUTPUT_DIR)/w6 when OUTPUT_DIR is set (concurrent runs), else build/w6.
+W6_DIR := tests/w6-host-logger
+W6_OUT ?= $(if $(OUTPUT_DIR),$(OUTPUT_DIR)/w6,build/w6)
+W6_TESTS := w6_format_domain_test w6_frame_codec_native_test w6_host_async_input_test w6_host_async_native_test \
+            w6_host_async_oversize_test w6_host_async_provenance_test w6_host_async_submit_test w6_host_bootstrap_test \
+            w6_host_drain_test w6_host_exit_handover_test w6_host_preworker_test w6_host_summary_test
+W6_LOGGER := qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h
+$(W6_OUT)/w6_format_domain_test: W6_FLAGS := -Wl,--wrap=strnlen
+$(W6_OUT)/w6_host_bootstrap_test: W6_FLAGS := -Wl,--wrap=pthread_create
+$(W6_OUT)/w6_host_preworker_test: W6_FLAGS := -Wl,--wrap=snprintf,--wrap=memcpy,--wrap=clock_gettime,--wrap=write
+$(W6_OUT)/w6_host_exit_handover_test: W6_FLAGS := -DQDP_HOST_ASYNC_TEST_HOOKS
+$(W6_OUT)/%: $(W6_DIR)/%.c $(W6_DIR)/w6_host_async_native_test.c $(W6_DIR)/w6_host_async_test_api.h $(W6_LOGGER)
+	@mkdir -p $(W6_OUT)
+	$(CC) -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -pthread -I. $(W6_FLAGS) -o $@ $< qdp-host-async.c qdp-log-format.c
+$(W6_OUT)/qdev-host-w6probe: qdev-host $(W6_DIR)/w6_host_start_probe.c
+	@mkdir -p $(W6_OUT)
+	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c qdp-host-async.c qdp-log-format.c kms-sink.c panel-owner.c screen-dump.c dbus/dbus-display1.c $(W6_DIR)/w6_host_start_probe.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread \
+	  -Wl,--wrap=qdp_host_async_bootstrap_v1,--wrap=qdp_host_async_activate_v1,--wrap=qdp_host_async_submit_v1,--wrap=qdp_host_async_drain_v1,--wrap=qdp_host_async_preworker_flush_v1
+$(W6_OUT)/w6_host_production_test: $(W6_DIR)/w6_host_production_test.c
+	@mkdir -p $(W6_OUT)
+	$(CC) -std=gnu11 -O1 -g -Wall -pthread -o $@ $< -ldl
+.PHONY: w6-tests
+w6-tests: $(addprefix $(W6_OUT)/,$(W6_TESTS) w6_host_production_test qdev-host-w6probe) plugins/test-v2/test-v2.so
+	@fail=0; for t in $(W6_TESTS); do echo "== $$t"; timeout 120 $(W6_OUT)/$$t || { echo "FAILED $$t"; fail=1; }; done; \
+	echo "== w6_host_production_test"; \
+	timeout 120 $(W6_OUT)/w6_host_production_test $(W6_OUT)/qdev-host-w6probe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_production_test"; fail=1; }; \
+	echo "w6-tests: $$fail failed suite(s)"; exit $$fail
+
 .PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
