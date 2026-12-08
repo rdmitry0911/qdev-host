@@ -2222,6 +2222,13 @@ typedef struct {
     bool custody;
     guint custody_sub;
     uint32_t gen_sent, gen_released, gen_disable, gen_off;
+    /* L118 D-U6B-ORDERLY-CUSTODY-RACE (ruling 20261208T121107Z lines 27-32): its Off came - final for this connection.
+     * The receiver (disp-frames.c off_close) emits Off(g) only after its exports on that connection are gone, g = the
+     * generations it handled; a call queued after that is answered with an error, never handled (GLib 2.84.4
+     * gdbusconnection.c call_in_idle_cb, has_object_been_unregistered).  So nothing it was sent is shown any more: every
+     * generation sent is terminated (gen_off = gen_released = gen_sent), nothing more is sent to it, and it holds no
+     * slot buffer (its close follows) */
+    bool retiring;
 } listener_t;
 static void slot_take_frame(slot_disp_t *sd);
 
@@ -2253,6 +2260,7 @@ static bool slot_custody_held(const slot_disp_t *sd)
     if (sd->custody_orphans) return true;
     for (guint i = 0; i < sd->listeners->len; i++) {
         const listener_t *l = g_ptr_array_index(sd->listeners, i);
+        if (l->retiring) continue;     /* its Off: it shows and reads nothing of the slot any more */
         if (l->custody && l->gen_released != l->gen_sent) return true;
         if (l->busy && l->map_held) return true;
     }
@@ -2313,6 +2321,14 @@ static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
         : qemu_dbus_display1_listener_call_scanout_finish(QEMU_DBUS_DISPLAY1_LISTENER(src), res, &err);
     l->busy = l->call_disable = false;
     if (l->gone) { listener_unref(l); return; }
+    if (l->retiring) {
+        /* its Off came while this was in flight: a refusal (the call unhandled after its Off) or a success alike shows
+         * nothing; no fallback, nothing owed is sent */
+        l->owe_scanout = l->owe_update = l->map_held = false;
+        slot_custody_changed(l->slot);
+        listener_unref(l);
+        return;
+    }
     if (ok) {
         l->scanout_sent = true;
         if (map) {
@@ -2355,6 +2371,7 @@ static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
 static void slot_listener_send(listener_t *l)
 {
     const qdp_scanout *s = listener_cur(l);
+    if (l->retiring) return;           /* D-U6B-ORDERLY-CUSTODY-RACE: nothing is sent after its Off */
     if (l->busy) { l->owe_scanout = true; return; }
     l->mapped = false;
     l->call_disable = false;
@@ -2403,6 +2420,19 @@ static void slot_custody_signal(GDBusConnection *c, const gchar *sender, const g
         !g_variant_is_of_type(p, G_VARIANT_TYPE("(u)"))) return;
     uint32_t g;
     g_variant_get(p, "(u)", &g);
+    if (l->retiring) return;           /* after its Off nothing more is released or terminated */
+    if (off && g <= l->gen_sent) {
+        /* L118 D-U6B-ORDERLY-CUSTODY-RACE: final (listener_t.retiring): the generations after g were sent but are never
+         * handled.  Nothing more is sent to it, so its close is no orphan; the slot's owed frame is fetched now */
+        if (g != l->gen_sent)
+            LOG("slot %u Off(%u) with scanout %u sent: final, the receiver handles nothing after it; %u generation(s) "
+                "in flight never shown", l->slot->port, g, l->gen_sent, l->gen_sent - g);
+        l->retiring = true;
+        l->gen_released = l->gen_off = l->gen_sent;
+        l->owe_scanout = l->owe_update = false;
+        slot_custody_changed(l->slot);
+        return;
+    }
     if (g != l->gen_sent) {            /* stale (an earlier scanout's) or never sent: releases nothing */
         DBG("slot %u %s(%u) ignored (scanout %u sent)", l->slot->port, sig, g, l->gen_sent);
         return;
@@ -2513,6 +2543,7 @@ static void listener_send_scanout(listener_t *l)
 
 static void listener_send_update(listener_t *l, int x, int y, int w, int h)
 {
+    if (l->retiring) return;           /* L118 D-U6B-ORDERLY-CUSTODY-RACE: a slot listener after its Off */
     if (l->busy) {                     /* L118 U6b-1 R4: a slot's scanout in flight: the damage after it, as a union */
         if (!l->owe_update) { l->ux0 = x; l->uy0 = y; l->ux1 = x + w; l->uy1 = y + h; }
         else {
