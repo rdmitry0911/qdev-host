@@ -864,11 +864,11 @@ static void test_lease_held(void)
     kms_lease_info_t li = {0};
     int lfd = -1;
     kms_t *a = mk_leased(&lfd, &li);
-    int listed = kms_lease_held(a, li.lessee_id), other = kms_lease_held(a, li.lessee_id + 100);
+    int listed = kms_lease_held(a, li.lessee_id, li.gen), other = kms_lease_held(a, li.lessee_id + 100, li.gen);
     CHECK(lfd >= 0 && listed == KMS_LEASE_LISTED && other == 0, "LS-16 a live lease (its lessee file open) is held (%d); a lessee this "
           "sink has no record of is not (%d)", listed, other);
     M->holder = -1;                                /* master gone: LIST_LESSEES refused */
-    int refused = kms_lease_held(a, li.lessee_id);
+    int refused = kms_lease_held(a, li.lessee_id, li.gen);
     M->holder = a->fd;
     CHECK(refused == -EACCES, "LS-16 the query refused (not master): %d (want -EACCES), nothing assumed", refused);
     /* R4 (QMAC 20261208T144226Z finding 1): its lessee file closed - the kernel no longer lists it - while CRTC 39 still
@@ -877,16 +877,16 @@ static void test_lease_held(void)
     M->lease[M->nlease - 1].gone = true;
     close(lfd);
     M->refuse_off_crtc = 39;
-    int gone = kms_lease_held(a, li.lessee_id);
+    int gone = kms_lease_held(a, li.lessee_id, li.gen);
     kms_lease_reconcile(a);
-    int still = kms_lease_held(a, li.lessee_id);
+    int still = kms_lease_held(a, li.lessee_id, li.gen);
     CHECK(gone == KMS_LEASE_OFF_OWED && still == KMS_LEASE_OFF_OWED && kms_leases(a) == 1 && M->lit[0] == 9000,
           "LS-16 its lessee file closed (no longer listed), CRTC 39 still lit (fb %u), the off refused: off owed (%d; "
           "after a reconcile whose off is refused %d, want %d), the record kept (%d)", M->lit[0], gone, still,
           KMS_LEASE_OFF_OWED, kms_leases(a));
     M->refuse_off_crtc = 0;
     kms_lease_reconcile(a);
-    int acked = kms_lease_held(a, li.lessee_id);
+    int acked = kms_lease_held(a, li.lessee_id, li.gen);
     CHECK(acked == 0 && kms_leases(a) == 0 && M->lit[0] == 0, "LS-16 the off acknowledged (CRTC 39 dark: fb %u): the "
           "record dropped (%d), not held (%d)", M->lit[0], kms_leases(a), acked);
     done(a);
@@ -894,14 +894,14 @@ static void test_lease_held(void)
     a = mk_leased(&lfd, &li);
     M->refuse_off_after_revoke = 39;               /* revoked, the final off refused: the record stays, revoked */
     int r = kms_release(a);
-    int owed = kms_lease_held(a, li.lessee_id);
+    int owed = kms_lease_held(a, li.lessee_id, li.gen);
     M->refuse_off_after_revoke = 0;
     M->refuse_off_crtc = 0;
     CHECK(r < 0 && kms_leases(a) == 1 && owed == KMS_LEASE_OFF_OWED, "LS-16 revoked with its final off refused (release "
           "%d): off owed (%d, want %d) - a revoked lessee is not listed (drm_mode_list_lessees_ioctl), so the off owed "
           "decides", r, owed, KMS_LEASE_OFF_OWED);
     r = kms_release(a);
-    int ended = kms_lease_held(a, li.lessee_id);
+    int ended = kms_lease_held(a, li.lessee_id, li.gen);
     CHECK(r == 0 && kms_leases(a) == 0 && ended == 0, "LS-16 the lease ended (release %d, its off acknowledged, record "
           "dropped): not held (%d)", r, ended);
     close(lfd);

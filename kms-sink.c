@@ -95,7 +95,12 @@ struct kms {
     bool atomic_cap;                               /* L118 U5: DRM_CLIENT_CAP_ATOMIC set (scaled_commit): universal planes on */
     /* L118 U5: the leases this file made (kms_lease), ended by lease_end before a release or close.  revoked (U5 R2): the
      * lease is revoked (or its lessee was already gone at the revoke) and only the final off of its CRTC is owed */
-    struct { uint32_t lessee, conn, crtc; char name[32]; bool revoked; } lease[4];
+    /* L124 D-U6B-ORPHAN-TERMINAL R5 (QMAC 20261208T151949Z finding 2): gen - this sink's own number of the record
+     * (lease_gen, never reused): the kernel's lessee ids are an IDR's, reused once a lessee is destroyed, so a record is
+     * named by (lessee, gen); of the records with one lessee id only the newest can be the kernel's current lessee (the
+     * older ones are marked revoked when the id is granted again: kms_lease) */
+    struct { uint32_t lessee, conn, crtc; char name[32]; bool revoked; uint64_t gen; } lease[4];
+    uint64_t lease_gen;
     int nlease;
     uint32_t crtc_index;                           /* the CRTC's index in drmModeRes.crtcs (possible_crtcs bit) */
     uint32_t primary_id;                           /* the primary plane last seen bound to this CRTC (0: never seen) */
@@ -1326,8 +1331,9 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
     int i = k->nlease++;
     k->lease[i].lessee = lessee; k->lease[i].conn = c->connector_id; k->lease[i].crtc = crtc;
     k->lease[i].revoked = false;
+    k->lease[i].gen = ++k->lease_gen;
     snprintf(k->lease[i].name, sizeof(k->lease[i].name), "%s", name);
-    if (info) { info->lessee_id = lessee; info->connector_id = c->connector_id; info->crtc_id = crtc; }
+    if (info) { info->lessee_id = lessee; info->connector_id = c->connector_id; info->crtc_id = crtc; info->gen = k->lease[i].gen; }
     LOG("%s: lease %u: %s with CRTC %u (and its own planes) for a display process", k->card, lessee, name, crtc);
     r = lfd;
 out:
@@ -1338,17 +1344,21 @@ out:
 int kms_leases(const kms_t *k) { return k->nlease; }
 void kms_lease_reconcile(kms_t *k) { if (k && !k->standby && !k->lessee) lease_reconcile(k); }
 /* L124 D-U6B-ORPHAN-TERMINAL (kms-sink.h kms_lease_held, kms_lease_recorded) */
-bool kms_lease_recorded(const kms_t *k, uint32_t lessee)
+/* R5: the record (lessee, gen); gen 0: the newest record with that id; -1: none */
+static int lease_find(const kms_t *k, uint32_t lessee, uint64_t gen)
 {
-    for (int i = 0; k && i < k->nlease; i++) if (k->lease[i].lessee == lessee) return true;
-    return false;
+    int f = -1;
+    for (int i = 0; k && i < k->nlease; i++)
+        if (k->lease[i].lessee == lessee && (gen ? k->lease[i].gen == gen : f < 0 || k->lease[i].gen > k->lease[f].gen))
+            f = i;
+    return f;
 }
-int kms_lease_held(kms_t *k, uint32_t lessee)
+bool kms_lease_recorded(const kms_t *k, uint32_t lessee, uint64_t gen) { return lease_find(k, lessee, gen) >= 0; }
+int kms_lease_held(kms_t *k, uint32_t lessee, uint64_t gen)
 {
     if (!k) return -EINVAL;
-    int i = 0;
-    while (i < k->nlease && k->lease[i].lessee != lessee) i++;
-    if (i == k->nlease) return 0;                  /* ended by this sink: its CRTC off acknowledged, record dropped */
+    const int i = lease_find(k, lessee, gen);
+    if (i < 0) return 0;                           /* ended by this sink: its CRTC off acknowledged, record dropped */
     if (k->lease[i].revoked) return KMS_LEASE_OFF_OWED;   /* its final off still owed */
     drmModeLesseeListPtr l = drmModeListLessees(k->fd);
     if (!l) return -(errno ? errno : EIO);

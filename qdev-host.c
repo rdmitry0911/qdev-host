@@ -1524,9 +1524,9 @@ static void kx_resume_waiters(void)
  * control connection; pid -1: not known, R4: counted as every listener's): a custody listener's exit is its terminal
  * only once every lease granted to its process is no longer held (kms-sink.h kms_lease_held 0: its record dropped,
  * its CRTC off acknowledged).  A grant the sink no longer records is dropped at the next grant. */
-typedef struct { pid_t pid; uint32_t lessee; } lease_grant_t;
+typedef struct { pid_t pid; uint32_t lessee; uint64_t gen; } lease_grant_t;   /* gen: R5, the sink record's own */
 static GArray *lease_grants;
-static void lease_grant_note(int cfd, uint32_t lessee)
+static void lease_grant_note(int cfd, uint32_t lessee, uint64_t gen)
 {
     struct ucred cr;
     socklen_t cl = sizeof(cr);
@@ -1540,10 +1540,10 @@ static void lease_grant_note(int cfd, uint32_t lessee)
     if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
     for (guint i = 0; i < lease_grants->len;) {
         const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
-        if (!kms_lease_recorded(kms, g->lessee)) g_array_remove_index_fast(lease_grants, i);
+        if (!kms_lease_recorded(kms, g->lessee, 0)) g_array_remove_index_fast(lease_grants, i);
         else i++;
     }
-    lease_grant_t g = { cr.pid, lessee };
+    lease_grant_t g = { cr.pid, lessee, gen };
     g_array_append_val(lease_grants, g);
 }
 /* L118 U5: the reply to "panel lease NAME" (lfd: kms_lease's result; closed here) */
@@ -1553,7 +1553,7 @@ static void lease_reply(ctl_t *c, int lfd, const char *name, const kms_lease_inf
     if (lfd >= 0) {
         ctl_reply_fd(c, lfd, "ok lease %u connector %s crtc %u", li->lessee_id, name, li->crtc_id);
         close(lfd);                                /* the lessee's file lives on in the receiver */
-        lease_grant_note(c->fd, li->lessee_id);    /* L124 D-U6B-ORPHAN-TERMINAL */
+        lease_grant_note(c->fd, li->lessee_id, li->gen);   /* L124 D-U6B-ORPHAN-TERMINAL */
     } else if (lfd == -EPERM) ctl_reply(c, "err not-master");
     else if (lfd == -ENOENT) ctl_reply(c, "err no-connector");
     else if (lfd == -EINVAL) ctl_reply(c, "err own-connector");
@@ -2340,7 +2340,7 @@ static int listener_leases_held(const listener_t *l, uint32_t *lessee)
         const lease_grant_t *g = &g_array_index(lease_grants, lease_grant_t, i);
         if (g->pid > 0 && g->pid != l->peer_pid) continue;
         if (kx.held) { *lessee = g->lessee; return KMS_LEASE_LISTED; }   /* asked again at the next check */
-        int r = kms_lease_held(kms, g->lessee);
+        int r = kms_lease_held(kms, g->lessee, 0);
         if (r && (!held || r == KMS_LEASE_OFF_OWED)) { held = r; *lessee = g->lessee; }
     }
     return held;
