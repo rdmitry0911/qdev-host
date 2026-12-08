@@ -115,6 +115,44 @@ static bool kx_pump(double s)
  * which observe the dispatch while that mode set waits in the kernel, and while another transition holds the sink */
 static bool p_no_pump;
 static void scanout_settle(void) { if (!p_no_pump && kx.kind != KX_NONE) kx_pump(2.0); }
+
+/* qdp.h's get_scanout contract: KMS copy reads of a plugin mapping are on the host main loop.  Watch only that
+ * mapping, leaving the real host and sink code untouched.  A non-main read is paused just before memcpy, allowing a
+ * modeled main-loop producer write to the same memfd; the 2s ceiling prevents an instrumentation-induced hang. */
+static bool p_copy_audit_mode;
+static pthread_t copy_main;
+static uintptr_t copy_base;
+static size_t copy_len;
+static int copy_active, copy_entered, copy_release, copy_main_reads, copy_worker_reads, copy_timed_out;
+void *__real_memcpy(void *dst, const void *src, size_t n);
+void *__wrap_memcpy(void *dst, const void *src, size_t n)
+{
+    uintptr_t p = (uintptr_t)src;
+    if (__atomic_load_n(&copy_active, __ATOMIC_ACQUIRE) && p >= copy_base && p - copy_base < copy_len) {
+        if (pthread_equal(pthread_self(), copy_main)) {
+            __atomic_add_fetch(&copy_main_reads, 1, __ATOMIC_RELAXED);
+        } else {
+            int count = __atomic_add_fetch(&copy_worker_reads, 1, __ATOMIC_RELAXED);
+            if (count == 1) {
+                __atomic_store_n(&copy_entered, 1, __ATOMIC_RELEASE);
+                double limit = now_s() + 2.0;
+                while (!__atomic_load_n(&copy_release, __ATOMIC_ACQUIRE) && now_s() < limit) usleep(1000);
+                if (!__atomic_load_n(&copy_release, __ATOMIC_ACQUIRE))
+                    __atomic_store_n(&copy_timed_out, 1, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    return __real_memcpy(dst, src, n);
+}
+static void copy_watch_scanout(sink_t *s)
+{
+    (void)s;
+    if (!disp.cur.enabled || !disp.pix) return;
+    copy_base = (uintptr_t)disp.pix;
+    copy_len = (size_t)disp.cur.stride * disp.cur.height;
+    __atomic_store_n(&copy_active, 1, __ATOMIC_RELEASE);
+}
+static sink_t copy_watch_sink = { "test-copy-watch", copy_watch_scanout, NULL, NULL, NULL };
 /* the producer renders its next frame into a slot it may write (not one of the last two fetched) and announces it */
 static int produce(void)
 {
@@ -147,13 +185,16 @@ static void fixture_init_mode(bool exact)
     if (pfd < 0 || ftruncate(pfd, 3 * PSLOT) < 0) { perror("memfd"); exit(2); }
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd < 0) { perror("eventfd"); exit(2); }
-    ops = &p_plugin; priv = NULL; abi = 4; v2.get_cursor = p_get_cursor; v2.flags = p_plugin.flags;
+    ops = &p_plugin; priv = NULL; abi = 4; v2.get_cursor = p_get_cursor;
+    v2.flags = p_copy_audit_mode ? 0 : p_plugin.flags; /* no RETAIN2 or damage, like tb-vga */
     opt.idle_fps = 0; opt.fps = 30; opt.kms_copy = false; listeners = g_ptr_array_new();
     kms = kzs_sink();
     if (exact) kzs_exact_mode(GW, GH);
-    kms_negotiate_zero_copy();                     /* RETAIN2: zero-copy allowed */
-    disp.sinks = g_ptr_array_new(); g_ptr_array_add(disp.sinks, &kms_sink_under_test);
-    disp_initial();                                /* slot 0 fetched: an exact or scaled zero-copy mode set */
+    kms_negotiate_zero_copy();                     /* RETAIN2 permits zero-copy; otherwise the copy path */
+    disp.sinks = g_ptr_array_new();
+    if (p_copy_audit_mode) g_ptr_array_add(disp.sinks, &copy_watch_sink);
+    g_ptr_array_add(disp.sinks, &kms_sink_under_test);
+    disp_initial();                                /* slot 0 fetched and the first mode set dispatched */
     scanout_settle();
 }
 static void fixture_init(void) { fixture_init_mode(false); }
@@ -495,6 +536,41 @@ static void sh_wake_latched(bool exact)
     fixture_finish();
 }
 
+/* A single-buffer producer without RETAIN2 may write from the host main loop, as tb-vga's BAR0 callback does.
+ * The host mapping aliases the producer memfd.  Hold the first off-main read of that mapping at the production
+ * sink's memcpy, then write the same byte from the dispatching thread before releasing it. */
+static void sh_copy_main_thread(void)
+{
+    p_copy_audit_mode = true; p_no_pump = true; copy_main = pthread_self();
+    copy_active = copy_entered = copy_release = copy_main_reads = copy_worker_reads = copy_timed_out = 0;
+    double start = now_s();
+    fixture_init_mode(true);
+    double dispatch_ms = (now_s() - start) * 1e3;
+    double limit = now_s() + 0.5;
+    while (!__atomic_load_n(&copy_entered, __ATOMIC_ACQUIRE) && now_s() < limit) usleep(1000);
+    bool entered = __atomic_load_n(&copy_entered, __ATOMIC_ACQUIRE);
+    bool held = kx.kind == KX_SCANOUT && kx.threaded;
+    uint8_t byte = 0x5a;
+    bool wrote = entered && held && pwrite(pfd, &byte, 1, 0) == 1;
+    bool aliased = wrote && disp.pix[0] == byte;
+    __atomic_store_n(&copy_release, 1, __ATOMIC_RELEASE);
+    p_no_pump = false;
+    bool done = kx_pump(2.0);
+    __atomic_store_n(&copy_active, 0, __ATOMIC_RELEASE);
+    int main_reads = __atomic_load_n(&copy_main_reads, __ATOMIC_RELAXED);
+    int worker_reads = __atomic_load_n(&copy_worker_reads, __ATOMIC_RELAXED);
+    int timed_out = __atomic_load_n(&copy_timed_out, __ATOMIC_RELAXED);
+    check(done && on_screen() == -2 && !kms_zero_copy(kms) && !(v2.flags & QDP_F_SCANOUT_RETAIN2),
+          "SH-13 precondition: a non-RETAIN2 scanout completed through the production KMS copy path (screen %d)", on_screen());
+    check(!entered || (held && wrote && aliased && !timed_out && dispatch_ms <= 250),
+          "SH-13 modeled main-loop write while a worker read was paused: entered %d, held %d, wrote %d, mapping sees "
+          "write %d, timed out %d, dispatch %.1f ms", entered, held, wrote, aliased, timed_out, dispatch_ms);
+    check(worker_reads == 0,
+          "SH-13 qdp.h main-loop read contract: plugin mapping reads on main %d, worker %d", main_reads, worker_reads);
+    p_copy_audit_mode = false;
+    fixture_finish();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -510,6 +586,7 @@ int main(void)
     sh_panel_exact_refused();
     sh_wake_latched(false);
     sh_wake_latched(true);
+    sh_copy_main_thread();
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
