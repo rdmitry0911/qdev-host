@@ -80,6 +80,61 @@ int panel_request_fd(const char *socket_path, const char *line, char *reply, siz
  * sends nothing (deaf, hung), a refused or reset connection or a non-panel answer stays -ENOENT (absent: PH-48). */
 int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
 
+/* take-present R8 (R7 audit HOLD 20261208T145402Z; design _l118_products/take-present-r8/R8-DESIGN-PANEL-PROBE-MATRIX.md
+ * rev 2, reviewed by L119): one probe of an id's panel instances that returns its evidence by value, and one decision
+ * every production caller switches on (no caller derives liveness from an int, a reply string or the sidecar alone).
+ *
+ * The probe: every socket matching the template (at most PANEL_PROBE_MAX; further matches are unprobed) is asked
+ * "panel status" concurrently - non-blocking connects, one poll - until one absolute deadline, timeout_ms from the
+ * call: each socket gets the whole window.  timeout_ms <= 0: no socket is opened (every match unprobed).  A socket is:
+ *   ANSWERED  a final line exactly "owner" or "standby" (after any number of PANEL_STATUS_WAITING lines);
+ *   WAITING   a PANEL_STATUS_WAITING line, then no final line by the deadline, or a close/reset (reset counted);
+ *   DEAF      no complete line: connect EAGAIN (a full backlog), still connecting/sending, connected and silent, a
+ *             partial line at the deadline, or a close/reset before any line - silent, not proof of absence;
+ *   GONE      no socket file (ENOENT), ECONNREFUSED, a final line other than owner/standby (not a panel instance),
+ *             or a line longer than PANEL_REPLY_MAX (read to its newline; never prefix-matched);
+ *   UNPROBED  not asked: no time, beyond PANEL_PROBE_MAX, or a local error before the request was sent.
+ * Per id, the first row that holds:
+ *   ERROR     bad id or template, expanded name too long (cfg: true), or a glob failure (cfg: false); err = -errno
+ *   WAITING   >= 1 socket WAITING (whatever else answered)
+ *   AMBIGUOUS >= 2 ANSWERED, >= 1 of them "owner"
+ *   UNKNOWN   >= 1 socket UNPROBED
+ *   ANSWERED  >= 1 ANSWERED (none "owner" when >= 2): owner, answered; path is the single socket when answered == 1
+ *             (the first answering one otherwise)
+ *   SILENT    >= 1 DEAF, the rest GONE
+ *   GONE      every socket GONE, or none matched */
+#define PANEL_PROBE_MAX 16
+typedef enum { PANEL_SEEN_GONE, PANEL_SEEN_SILENT, PANEL_SEEN_ANSWERED, PANEL_SEEN_WAITING, PANEL_SEEN_AMBIGUOUS,
+               PANEL_SEEN_UNKNOWN, PANEL_SEEN_ERROR } panel_seen_t;
+typedef struct {
+    panel_seen_t seen;
+    bool owner;          /* ANSWERED: an "owner" answer */
+    bool cfg;            /* ERROR: the id or template (not a transient glob failure) */
+    bool reset;          /* WAITING: every waiting socket closed after its interim line */
+    int err;             /* ERROR: -errno */
+    int sockets, answered, owners, waiting, deaf, gone, unprobed;
+    char path[4096];
+} panel_probe_t;
+panel_probe_t panel_probe(const char *tmpl, const char *id, int timeout_ms);
+/* LIVE: ANSWERED.  GONE: proven (every socket GONE, or none matched).  SILENT: no answer, not proven gone.  HOLD:
+ * WAITING, AMBIGUOUS, UNKNOWN - no take of or for it, no clear of its record.  ERROR: per caller (input/template). */
+typedef enum { PANEL_GONE, PANEL_SILENT, PANEL_LIVE, PANEL_HOLD, PANEL_ERROR } panel_decision_t;
+panel_decision_t panel_decide(const panel_probe_t *p);
+/* the reason, for messages and logs (WAITING includes strerror(ETIMEDOUT)); buf, or a constant string */
+const char *panel_probe_text(const panel_probe_t *p, char *buf, size_t n);
+
+/* The start's take (qdev-host panel_start_take, matrix row C7), as a pure step: one call per iteration with that
+ * iteration's probe of the recorded owner (NULL: no probe could start - less than PANEL_START_PROBE_FLOOR_MS left),
+ * whether its pid sidecar is live, and the budget left.  RELEASE_TAKE: ask it to release, then take; TAKE: take
+ * directly; WAIT: back off and probe again; UNRESOLVED: end standby without a take (a hold was seen and never resolved
+ * by an answer or proof of absence, or nothing could be probed); CONFIG: end standby without a take at once (the socket
+ * template or id is invalid: logged).  saw_hold is cleared only by LIVE or proven GONE, never by SILENT. */
+#define PANEL_START_PROBE_FLOOR_MS 100
+typedef struct { bool probed, saw_hold; } panel_start_state_t;
+typedef enum { PANEL_START_RELEASE_TAKE, PANEL_START_TAKE, PANEL_START_WAIT, PANEL_START_UNRESOLVED,
+               PANEL_START_CONFIG } panel_start_action_t;
+panel_start_action_t panel_start_step(panel_start_state_t *s, const panel_probe_t *p, bool sidecar_live, int left_ms);
+
 /* This instance's id: explicit (--panel-id) if given; else the leading digits of the control socket's directory
  * ("/run/qdev-host/102-gpu0r/control.sock" -> "102"); else the digits after "VM" in the VM name ("VM102-gpu0r").
  * 0 with the id, -ENOENT when none can be derived, -EINVAL for an invalid explicit id. */

@@ -945,6 +945,42 @@ static bool wait_owner(const char *want, int ms)
     return false;
 }
 
+/* take-present R8 (PH-60..62): a stand-in for another VM's panel instance at path, a child process (killed by the
+ * caller).  Its answer to "panel status" is `first` until it has accepted after_conns connections or after_ms passed
+ * (0: never), then `later`; written exactly (the script's own newlines; NULL: nothing).  A connection whose answer has
+ * no final line (none, or only an interim "waiting: " line) is held 1.5 s, as an instance whose status waits; each
+ * connection runs in its own process, so a held one never delays the next.  "panel release": "ok released". */
+static pid_t script_peer(const char *path, const char *first, const char *later, int after_conns, int after_ms)
+{
+    int fd = deaf_listener(path);
+    fflush(NULL);
+    pid_t c = fork();
+    if (c < 0) { perror("fork"); exit(2); }
+    if (c == 0) {
+        signal(SIGCHLD, SIG_IGN);                  /* the connections' processes are not waited for */
+        const double t0 = now_ms();
+        for (int n = 0;; n++) {
+            int s = accept(fd, NULL, NULL);
+            if (s < 0) _exit(0);
+            const bool switched = (after_conns && n >= after_conns) || (after_ms && now_ms() - t0 >= after_ms);
+            if (fork() == 0) {
+                char line[128];
+                size_t k = 0;
+                while (k + 1 < sizeof(line) && read(s, line + k, 1) == 1 && line[k] != '\n') k++;
+                line[k] = 0;
+                const char *a = !strcmp(line, "panel status") ? (switched ? later : first)
+                              : !strcmp(line, "panel release") ? "ok released\n" : "err usage: (test peer)\n";
+                if (a) (void)!write(s, a, strlen(a));
+                if (!a || !strncmp(a, "waiting: ", 9)) usleep(1500 * 1000);
+                close(s);
+                _exit(0);
+            }
+            close(s);
+        }
+    }
+    close(fd);
+    return c;
+}
 static void reap(pid_t p, bool killed_model)
 {
     int st;
@@ -2470,6 +2506,130 @@ int main(int argc, char **argv)
         kill(p121, SIGTERM); reap(p121, false);
         check(M->denied == 0, "PH-32..38 no master-only ioctl by a process without master (%d)", M->denied);
     }
+    /* PH-60..62 (take-present R8; R7 audit HOLD 20261208T145402Z finding 2; design rev 2 matrix rows C7 and C6): the
+     * recorded owner is a stand-in (script_peer) for another VM's panel instance, so whatever master event follows is
+     * the starting instance's own.  No instance holds master here (checked), so a take would succeed and be seen. */
+    {
+        const char *WAIT = "waiting: a panel take is under way: the panel's master may be going\n";
+        char ring_file[320], sp170[400], log171[400], sc[320];
+        snprintf(ring_file, sizeof(ring_file), "%s/ring", dir);
+        unlink(ring_file);                         /* no ring: an exit's failover asks nobody */
+        snprintf(sp170, sizeof(sp170), "%s/170-gpu0r/control.sock", dir);
+        snprintf(sc, sizeof(sc), "%s.pid", owner_file);
+        static const char *const side[] = { "missing", "stale", "live" };
+        for (int v = 0; v < 3; v++) {
+            /* PH-60a/b/c: the recorded owner 170 only says "waiting: " (its status never resolves); its pid sidecar
+             * missing / stale / live: the new --kms instance 171 must not set master; its start ends unresolved */
+            const bool pre = M->holder == -1;
+            int wr = panel_owner_write(owner_file, "170");
+            if (v == 0) unlink(sc);
+            if (v == 1) {
+                pid_t d = fork();
+                if (d == 0) _exit(0);
+                waitpid(d, NULL, 0);
+                char line[64];
+                snprintf(line, sizeof(line), "170 %d\n", (int)d);
+                put_text(sc, line);
+            }
+            pid_t peer = script_peer(sp170, WAIT, WAIT, 0, 0);
+            snprintf(log171, sizeof(log171), "%s/171-ph60-%d.log", dir, v);
+            snprintf(log_to, sizeof(log_to), "%s", log171);
+            int ev0 = M->nev;
+            pid_t p171 = spawn("171", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool ended = log_has(log171, "kms: panel take", 9000);   /* "taken at start" or "take at start: ..." */
+            bool unresolved = log_has(log171, "unresolved", 0);
+            int set171 = ev_find(ev0, 'S', p171);
+            const char *st171 = status("171");
+            char st[PANEL_REPLY_MAX];
+            snprintf(st, sizeof(st), "%s", st171);
+            check(wr == 0 && pre && ended && unresolved && set171 < 0 && !strcmp(st, "standby") && !strcmp(owner(), "170\n"),
+                  "PH-60%c C7 the recorded owner 170 waiting, sidecar %s: 171's start ended (%d), unresolved (%d); no "
+                  "SET_MASTER by 171 (event %d), status '%s', display-owner '%s' (want 170); no holder before (%d)",
+                  'a' + v, side[v], ended, unresolved, set171, st, owner(), pre);
+            kill(peer, SIGKILL); waitpid(peer, NULL, 0);
+            kill(p171, SIGTERM); reap(p171, false);
+            unlink(sp170);
+        }
+        /* PH-60b2 control: 170 answers "waiting: " for 1 s, then "standby" (its transition ended without master): 171
+         * asks it to release, then takes (SET_MASTER by 171, display-owner 171) */
+        {
+            const bool pre = M->holder == -1;
+            int wr = panel_owner_write(owner_file, "170");          /* sidecar live: this process */
+            pid_t peer = script_peer(sp170, WAIT, "standby\n", 0, 1000);
+            snprintf(log171, sizeof(log171), "%s/171-ph60b2.log", dir);
+            snprintf(log_to, sizeof(log_to), "%s", log171);
+            int ev0 = M->nev;
+            pid_t p171 = spawn("171", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool took = log_has(log171, "kms: panel taken at start", 9000) && wait_owner("171\n", 2000);
+            int set171 = ev_find(ev0, 'S', p171);
+            check(wr == 0 && pre && took && set171 >= 0 && M->holder == p171,
+                  "PH-60b2 control C7 170 waiting, then standby: 171 released it and took (%d): SET_MASTER event %d, "
+                  "master %d (171 is %d), display-owner '%s'", took, set171, M->holder, p171, owner());
+            kill(peer, SIGKILL); waitpid(peer, NULL, 0);
+            kill(p171, SIGTERM); reap(p171, false);
+            unlink(sp170);
+            wait_owner("none\n", 2000);
+        }
+        /* PH-61 C7 (MED-3): 170 says "waiting: " once, then accepts and stays silent (its loop stalled mid-transition);
+         * sidecar live: a silent answer never clears the hold - no SET_MASTER by 171, unresolved */
+        {
+            const bool pre = M->holder == -1;
+            int wr = panel_owner_write(owner_file, "170");
+            pid_t peer = script_peer(sp170, WAIT, NULL, 1, 0);
+            snprintf(log171, sizeof(log171), "%s/171-ph61.log", dir);
+            snprintf(log_to, sizeof(log_to), "%s", log171);
+            int ev0 = M->nev;
+            pid_t p171 = spawn("171", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool ended = log_has(log171, "kms: panel take", 9000);
+            bool unresolved = log_has(log171, "unresolved", 0);
+            int set171 = ev_find(ev0, 'S', p171);
+            check(wr == 0 && pre && ended && unresolved && set171 < 0 && !strcmp(owner(), "170\n"),
+                  "PH-61 C7 170 waiting once, then silent (live sidecar): 171's start ended (%d), unresolved (%d); no "
+                  "SET_MASTER by 171 (event %d); display-owner '%s'", ended, unresolved, set171, owner());
+            kill(peer, SIGKILL); waitpid(peer, NULL, 0);
+            kill(p171, SIGTERM); reap(p171, false);
+            unlink(sp170);
+        }
+        /* PH-62 C6 rows: qdev-panelctl status against a waiting owner, two answering sockets (owner + standby), a gone
+         * owner, and a socket template that cannot be formed for the id */
+        {
+            char o[1024], sa[400], sb[400];
+            snprintf(sa, sizeof(sa), "%s/196-gpu0r/control.sock", dir);
+            pid_t w196 = script_peer(sa, WAIT, WAIT, 0, 0);
+            panel_owner_write(owner_file, "196");
+            int e1 = panelctl_run(o, sizeof(o), "status", NULL);
+            bool c1 = e1 == 1 && strstr(o, "instance=waiting (") && strstr(o, "timed out");
+            char o1[1024]; snprintf(o1, sizeof(o1), "%s", o);
+            kill(w196, SIGKILL); waitpid(w196, NULL, 0);
+            snprintf(sa, sizeof(sa), "%s/197-gpu0r/control.sock", dir);
+            snprintf(sb, sizeof(sb), "%s/197-gpu1r/control.sock", dir);
+            pid_t a197 = script_peer(sa, "owner\n", "owner\n", 0, 0), b197 = script_peer(sb, "standby\n", "standby\n", 0, 0);
+            panel_owner_write(owner_file, "197");
+            int e2 = panelctl_run(o, sizeof(o), "status", NULL);
+            bool c2 = e2 == 1 && strstr(o, "instance=ambiguous");
+            char o2[1024]; snprintf(o2, sizeof(o2), "%s", o);
+            kill(a197, SIGKILL); waitpid(a197, NULL, 0);
+            kill(b197, SIGKILL); waitpid(b197, NULL, 0);
+            panel_owner_write(owner_file, "198");
+            int e3 = panelctl_run(o, sizeof(o), "status", NULL);
+            bool c3 = e3 == 1 && strstr(o, "instance=gone");
+            char o3[1024]; snprintf(o3, sizeof(o3), "%s", o);
+            static char ltmpl[1400];
+            int lo = snprintf(ltmpl, sizeof(ltmpl), "%s/", dir);
+            for (int i = 0; i < 400 && lo + 3 < (int)sizeof(ltmpl); i++) lo += snprintf(ltmpl + lo, sizeof(ltmpl) - lo, "%%v");
+            panel_owner_write(owner_file, "1990000000000000000000000000000");
+            int e4 = panelctl_run3(o, sizeof(o), NULL, "--sockets", ltmpl, "status");
+            bool c4 = e4 == 1 && strstr(o, "instance=error (");
+            check(c1 && c2 && c3 && c4,
+                  "PH-62 C6 qdev-panelctl status: waiting exit %d '%s'; two answering exit %d '%s'; gone exit %d '%s'; an "
+                  "unformable socket pattern exit %d '%.160s'", e1, o1, e2, o2, e3, o3, e4, o);
+            panel_owner_write(owner_file, NULL);
+        }
+    }
+
     printf("%u checks, %u failed\n", checks, failures);
     rm_test_dir();
     return failures ? 1 : 0;
