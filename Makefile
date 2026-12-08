@@ -136,7 +136,7 @@ tools/disp-xproc-test: tools/disp-xproc-test.c tools/kms-lessee-test.c tools/kms
                        kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h \
                        qdev-disp.c disp-follow.h panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
-	    panel-owner.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+	    panel-owner.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen -Wl,--wrap=g_dbus_connection_emit_signal
 .PHONY: disp-xproc-test
 disp-xproc-test: qdev-host plugins/slot-test/slot-test.so tools/disp-xproc-test
 	timeout 120 tools/disp-xproc-test ./qdev-host plugins/slot-test/slot-test.so
