@@ -1522,6 +1522,23 @@ void kms_update(kms_t *k, const uint8_t *pix, uint32_t stride, int x, int y, int
     rect_add(&k->buf[1].dirty, x, y, w, h);
     flip_sync(k);
 }
+/* L118 KMS-OWNER-FRAME-IOCTLS R4 (kms-sink.h) */
+bool kms_update_owes_mode(const kms_t *k)
+{
+    return k && !k->standby && k->resume_copy && !k->mode_set && k->enabled && !k->zero_copy;
+}
+void kms_update_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
+{
+    if (!kms_update_owes_mode(k) || !pix || !k->sw || !k->sh) return;
+    if (g_bytes_get_size(pix) < (size_t)(k->sh - 1) * stride + (size_t)k->sw * 4) {
+        LOG("zero-copy: the copied mode set owed: the snapshot is smaller than the %ux%u scanout (stride %u): not set "
+            "(owed to the next update)", k->sw, k->sh, stride);
+        return;
+    }
+    k->spix_in = pix;
+    kms_update(k, g_bytes_get_data(pix, NULL), stride, 0, 0, (int)k->sw, (int)k->sh);
+    k->spix_in = NULL;
+}
 
 void kms_stats(kms_t *k, FILE *out, bool reset)
 {

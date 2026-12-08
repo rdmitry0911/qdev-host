@@ -112,6 +112,10 @@ static struct {
     int handback_ms;               /* KX_HANDBACK: its bound */
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
     bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
+    /* R4 (audit HOLD 20261208T114832Z): this KX_SCANOUT is the copied mode set an update owes (kms_update_owes_mode:
+     * a zero-copy exit turned the CRTC off), presented from its snapshot, copy only (kms_update_snapshot); resume_owed:
+     * an update owed it while a hand-back (no sink held) ran: begun by kx_done */
+    bool resume, resume_owed;
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -858,6 +862,15 @@ static void kms_sink_update(sink_t *s, int x, int y, int w, int h)
 {
     /* a KX_SCANOUT presents this very frame whole (no other is fetched while it runs): no damage owed to it */
     if (kx.held) { if (kx.kind != KX_SCANOUT) kx.scanout_owed = true; return; }
+    /* R4 (audit HOLD 20261208T114832Z): after a zero-copy exit turned the CRTC off, this update is the copied mode set
+     * (kms_update's resume): a SETCRTC that may wait in the kernel.  A KX_SCANOUT presents it from a snapshot of this
+     * frame (kx_begin, on this loop), copy only; no frame is fetched meanwhile, panel requests wait for it */
+    if (kms_update_owes_mode(kms)) {
+        if (kx.kind != KX_NONE) { kx.resume_owed = true; return; }   /* a hand-back: kx_done begins it */
+        kx.resume = true;
+        if (!kx_begin(KX_SCANOUT, NULL)) kx.resume = false;           /* (a KX_SCANOUT always begins: R2 retry) */
+        return;
+    }
     kms_update(kms, disp.pix, disp.cur.stride, x, y, w, h);
 }
 /* IDLE-PATH-1a: zero-copy KMS scans the slot itself (fd + offset); copy mode reads disp.pix.  KMS-ZC-FLIP-01: the slot
@@ -1371,6 +1384,7 @@ static void *kx_thread(void *data)
         break;
     }
     case KX_SCANOUT:               /* R2: the snapshot, never the plugin's mapping */
+        if (kx.resume) { kms_update_snapshot(kms, kx.snap, kx.sc.stride); kx.r = 0; break; }   /* R4: copy only */
         kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
                                     kx.sc.offset);
         break;
@@ -1547,8 +1561,11 @@ static gboolean kx_done(gpointer data)
         /* R3 (audit HOLD 20261208T082104Z): the polling tick that began this KX_SCANOUT compared the live mapping
          * after the snapshot was made and fed what it found to a held sink, which drops it (kms_sink_update): a write
          * in between went into the shadow, never onto the screen.  The shadow no longer matches what the sink shows:
-         * stale - the next tick (fetch open again) feeds the whole frame from the live mapping, on this loop */
-        if (disp.shadow) disp.shadow_stale = true;
+         * stale - the next tick (fetch open again) feeds the whole frame from the live mapping, on this loop.
+         * R4: a copied mode set still owed (refused) shows nothing: not stale, the next update tries it again whole
+         * (as kms_update's resume), not every tick; once set, the next tick's refresh is an ordinary copy */
+        if (disp.shadow && !(kx.resume && kms_update_owes_mode(kms))) disp.shadow_stale = true;
+        kx.resume = false;
         break;
     case KX_HANDBACK: case KX_NONE: break;
     }
@@ -1563,6 +1580,12 @@ static gboolean kx_done(gpointer data)
         else kms_cursor_owed();
     }
     if (c) { c->busy = false; ctl_resume(c); }
+    /* R4: the copied mode set an update owed while a hand-back ran (the next update would owe it again; begun now so
+     * the frame it was for is not lost meanwhile) */
+    if (kx.resume_owed && kx.kind == KX_NONE) {
+        kx.resume_owed = false;
+        if (kms_update_owes_mode(kms)) { kx.resume = true; if (!kx_begin(KX_SCANOUT, NULL)) kx.resume = false; }
+    }
     kx_resume_waiters();
     disp_take_frame();             /* the frames batched while a KX_SCANOUT ran: the newest one (a newer mode: the next) */
     return G_SOURCE_REMOVE;
