@@ -71,6 +71,19 @@ static void count_inc(uint64_t *value)
     __atomic_fetch_add(value, 1, __ATOMIC_RELAXED);
 }
 
+/* Native-test seams (tests/w6-host-logger, -DQDP_HOST_ASYNC_TEST_HOOKS), no-ops in every other build: the consumer
+ * parks before its next pop (a consumer thread that is not scheduled), or inside its pop with the queue lock held (a
+ * producer's admission contends with it). */
+#ifdef QDP_HOST_ASYNC_TEST_HOOKS
+void qdp_host_async_test_consumer_gate(void);
+void qdp_host_async_test_pop_locked(void);
+#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() qdp_host_async_test_consumer_gate()
+#define QDP_HOST_ASYNC_TEST_POP_LOCKED() qdp_host_async_test_pop_locked()
+#else
+#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() ((void)0)
+#define QDP_HOST_ASYNC_TEST_POP_LOCKED() ((void)0)
+#endif
+
 static void wake_consumer(HostLogger *logger)
 {
     uint64_t one = 1;
@@ -97,6 +110,7 @@ static bool queue_pop_as(HostLogger *logger, HostRecord *record, unsigned char *
     size_t first;
     pthread_mutex_lock(&logger->lock);
     if (!logger->count || (consumer && logger->handover)) { pthread_mutex_unlock(&logger->lock); return false; }
+    if (consumer) QDP_HOST_ASYNC_TEST_POP_LOCKED();
     if (consumer) __atomic_store_n(&logger->in_emit, true, __ATOMIC_SEQ_CST);
     *record = logger->records[logger->head];
     first = logger->max_bytes - record->offset;
@@ -157,15 +171,6 @@ static void report_host_drops(HostLogger *logger, uint64_t sequence)
     }
     if (!result.dropped) logger->reported_host_drops = dropped;
 }
-
-/* Native-test seam (tests/w6-host-logger, -DQDP_HOST_ASYNC_TEST_HOOKS): the consumer parks before its next pop, as a
- * consumer thread that is not scheduled.  A no-op in every other build. */
-#ifdef QDP_HOST_ASYNC_TEST_HOOKS
-void qdp_host_async_test_consumer_gate(void);
-#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() qdp_host_async_test_consumer_gate()
-#else
-#define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() ((void)0)
-#endif
 
 static void *consumer_main(void *opaque)
 {

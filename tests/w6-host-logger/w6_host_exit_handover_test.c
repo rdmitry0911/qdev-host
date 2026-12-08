@@ -11,7 +11,11 @@
  *   H4 (H1 continued) the consumer, let go afterwards, writes none of them again;
  *   H2 consumer inside a held sink at the exit: the frontier returns within the bound and the caller writes nothing;
  *   H3 the consumer's in-flight record completes within the handover bound: then every record is delivered, in
- *      order, each once. */
+ *      order, each once;
+ *   H5 the consumer holds the queue lock (inside its pop) while the owner submits its next record: an owner
+ *      (host-global) record flagged QDP_HOST_LOG_ADMIT_WAIT waits for the lock at most 2 ms (refused and counted at
+ *      the bound) and is admitted once the lock is free; unflagged records and per-core pages keep the single
+ *      try-lock; the waits are measured. */
 #define main w6_host_async_full_fixture_main
 #include "w6_host_async_native_test.c"
 #undef main
@@ -31,6 +35,24 @@ void qdp_host_async_test_consumer_gate(void)
         pthread_cond_wait(&gate_cond, &gate_lock);
     }
     __atomic_store_n(&gate_parked, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&gate_lock);
+}
+/* the pop-locked seam: while pop_hold, the consumer parks inside its pop holding the queue lock */
+static int pop_hold, pop_parked;
+void qdp_host_async_test_pop_locked(void)
+{
+    pthread_mutex_lock(&gate_lock);
+    while (pop_hold) {
+        __atomic_store_n(&pop_parked, 1, __ATOMIC_RELEASE);
+        pthread_cond_wait(&gate_cond, &gate_lock);
+    }
+    pthread_mutex_unlock(&gate_lock);
+}
+static void pop_hold_set(int hold)
+{
+    pthread_mutex_lock(&gate_lock);
+    pop_hold = hold;
+    pthread_cond_broadcast(&gate_cond);
     pthread_mutex_unlock(&gate_lock);
 }
 static void gate_set(int closed)
@@ -171,6 +193,81 @@ static int inflight_scenario(void)            /* H3 */
     return failures ? 1 : 0;
 }
 
+/* H5: admission of the owner's own (host-global) records against a consumer holding the queue lock.  qdev-host's
+ * print_stats submits its stats records back to back; the consumer, woken by the first, holds the lock in its pop
+ * while the next is submitted, and a single try-lock refused it (vfu-log-diag D4/D7/D9/D11, no sink stall needed). */
+#ifndef QDP_HOST_LOG_ADMIT_WAIT
+#define QDP_HOST_LOG_ADMIT_WAIT 1u
+#endif
+extern int qdp_host_async_admit_stats_v1(void *, uint64_t *waits, uint64_t *refused, uint64_t *max_wait_ns)
+    __attribute__((weak));
+static uint64_t test_admit_ns;                     /* 0: the production bound */
+uint64_t qdp_host_async_test_admit_wait_ns(void) { return __atomic_load_n(&test_admit_ns, __ATOMIC_ACQUIRE); }
+
+static int submit_flagged(qdp_host_sink_status_v1 *page, uint32_t flags, const char *s)
+{
+    qdp_host_async_record_v1 record = {
+        .size = sizeof(record), .version = QDP_HOST_ASYNC_V1, .status = page, .level = 2, .flags = flags,
+        .body = s, .body_len = strlen(s), .total_len = strlen(s),
+    };
+    return qdp_host_async_submit_v1(logger, &record);
+}
+static int admitted_result;
+static double admitted_ms;
+static void *flagged_submitter(void *unused)
+{
+    (void)unused;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = submit_flagged(&global_status, QDP_HOST_LOG_ADMIT_WAIT, "host-admitted-after-wait");
+    admitted_ms = ms_since(t0);
+    __atomic_store_n(&admitted_result, r == QDP_HOST_LOG_QUEUED ? 1 : 2, __ATOMIC_RELEASE);
+    return NULL;
+}
+static int admission_scenario(void)           /* H5 */
+{
+    char text[8192];
+    pthread_t a;
+    uint64_t waits = 0, refused = 0, max_ns = 0;
+    if (!start_logger_with_limits(false, 16, 32768)) return 1;
+    sink_release(1);
+    pop_hold_set(1);
+    if (!submit_text("core-popped-0") || !wait_flag(&pop_parked, WAIT_MS)) {
+        check(false, "H5 fixture: the consumer parks inside its pop holding the queue lock");
+        return 1;
+    }
+    check(submit_flagged(&global_status, 0, "host-unflagged") == QDP_HOST_LOG_DROPPED,
+          "H5a an unflagged record is still refused at once while the queue lock is held (W6 try-lock unchanged)");
+    uint64_t core_drops = get_u64(&core_a.admission_dropped[2]);
+    check(submit_flagged(&core_a, QDP_HOST_LOG_ADMIT_WAIT, "core-flagged") == QDP_HOST_LOG_DROPPED &&
+              get_u64(&core_a.admission_dropped[2]) == core_drops + 1,
+          "H5b the admission wait is refused (and counted) for a per-core status page");
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int capped = submit_flagged(&global_status, QDP_HOST_LOG_ADMIT_WAIT, "host-capped");
+    double capped_ms = ms_since(t0);
+    printf("held lock: a flagged host record returned %d after %.3f ms (production bound 2 ms)\n", capped, capped_ms);
+    check(capped == QDP_HOST_LOG_DROPPED && capped_ms >= 1.9 && capped_ms <= 2.0 + 50.0,
+          "H5c a flagged host record waits for the queue lock at most the 2 ms bound, then is refused (counted)");
+    __atomic_store_n(&test_admit_ns, 2000000000ull, __ATOMIC_RELEASE);   /* a 2 s bound: scheduling-independent */
+    if (pthread_create(&a, NULL, flagged_submitter, NULL)) return 1;
+    usleep(20000);
+    bool still_waiting = get_int(&admitted_result) == 0;
+    pop_hold_set(0);
+    pthread_join(a, NULL);
+    printf("held lock 20 ms: a flagged host record admitted=%d after %.1f ms\n", get_int(&admitted_result), admitted_ms);
+    check(still_waiting && get_int(&admitted_result) == 1,
+          "H5d a flagged host record waits while the consumer holds the queue lock, and is admitted when it is released");
+    check(wait_terminal(&global_status, 2) && (sink_text(text, sizeof(text)), strstr(text, "host-admitted-after-wait")),
+          "H5e the admitted record is delivered");
+    check(qdp_host_async_admit_stats_v1 && qdp_host_async_admit_stats_v1(logger, &waits, &refused, &max_ns) == 0 &&
+              waits == 2 && refused == 1 && max_ns >= 19000000ull,
+          "H5f the admission waits are measured: 2 waits, 1 refused at the bound, the longest >= the 20 ms hold");
+    printf("admission stats: waits %llu refused %llu max %.3f ms\n", (unsigned long long)waits,
+           (unsigned long long)refused, max_ns / 1e6);
+    return failures ? 1 : 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -181,5 +278,6 @@ int main(void)
     bool a = run_child("late consumer at the exit frontier (H1, H4)", late_consumer_scenario, SCENARIO_MS);
     bool b = run_child("stuck sink at the exit frontier (H2)", stuck_sink_scenario, SCENARIO_MS);
     bool c = run_child("in-flight record at the exit frontier (H3)", inflight_scenario, SCENARIO_MS);
-    return a && b && c ? 0 : 1;
+    bool d = run_child("owner record admission against a held queue lock (H5)", admission_scenario, SCENARIO_MS);
+    return a && b && c && d ? 0 : 1;
 }
