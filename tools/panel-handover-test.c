@@ -139,6 +139,11 @@
  *   on the target VM's BAR0 loop):
  *   PH-57 "panel take", its present's SETCRTC latched: bounded as PH-32 (status "standby", "err busy"); then "ok taken"
  *   PH-57b the start's take, its present's SETCRTC latched: bounded as PH-35; then the start holds the panel
+ *   PH-58a (take-present R6) an owner-origin take (master held and recorded, no mode: a release whose DROP_MASTER was
+ *          refused; the copy-path model cannot reach the zero-copy display-off), its
+ *          present's SETCRTC latched: status "owner", qdev-panelctl status exits 0, a same-owner switch succeeds
+ *   PH-58b/c (take-present R6) an owner-origin take whose thread cannot start, the record stale and the owner unrecorded:
+ *          failover is pending and never asks the ring's next; the legacy take is classified pending
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -1680,6 +1685,61 @@ int main(int argc, char **argv)
             kill(pnext56, SIGTERM); reap(pnext56, false);
             kill(ptarget56, SIGTERM); reap(ptarget56, false);
         }
+
+        /* PH-58b/c (take-present R6, audit HOLD 20261208T132555Z finding 2): an owner-origin take whose worker cannot
+         * start.  166 owns the panel and is SIGKILLed: the record still names it (stale).  167 holds master without a
+         * mode and is not recorded - PH-27's supported state: its take's record write failed (the path a directory) and
+         * its compensating DROP_MASTER was refused; the record file is then restored, naming 166.  167's KX_TAKE thread
+         * cannot start: 167 still holds the panel, so a take of it is pending, never a free-panel refusal.
+         *   b "failover 166" (take notify): 167 is asked first: pending, 168 (the ring's next) never asked
+         *   c the legacy "panel take" (panel_take_legacy, as failover's mixed-version path): pending, not refused */
+        {
+            char r58[PANEL_REPLY_MAX] = "", lr58[PANEL_REPLY_MAX] = "";
+            pid_t p166 = spawn("166", "gpu0r", 1, true);
+            bool up58 = wait_answer("166", "gpu0r") && wait_owner("166\n", 3000);
+            pid_t p167 = spawn("167", "gpu0r", 2, true);
+            pid_t p168 = spawn("168", "gpu0r", 2, true);
+            up58 = up58 && wait_answer("167", "gpu0r") && wait_answer("168", "gpu0r");
+            kill(p166, SIGKILL);
+            reap(p166, true);
+            rename(owner_file, saved);
+            mkdir(owner_file, 0750);
+            M->refuse_drop = p167; M->refuse_drop_errno = EACCES;
+            request("167", "gpu0r", "panel take", r58, sizeof(r58));
+            M->refuse_drop = -1;
+            rmdir(owner_file);
+            rename(saved, owner_file);
+            bool held58 = M->holder == p167 && strstr(r58, "held by this instance") && !strcmp(owner(), "166\n") &&
+                          !strcmp(status("167"), "owner");
+            check(up58 && held58, "PH-58b setup: 167 holds master unrecorded after '%s' (master %d, 167 is %d); "
+                  "display-owner '%s' (stale: 166 is gone); 167 %s", r58, M->holder, p167, owner(), status("167"));
+            put_text(ring, "guests: 167 168\n");
+            ev0 = M->nev;
+            fail_worker_arm(p167, KX_TAKE);
+            int r58b = panelctl_run3(o2, sizeof(o2), &ms, "failover", "166", NULL);
+            bool inj58b = fail_worker_wait(100);
+            check(inj58b && r58b == PANEL_FAILOVER_PENDING && strstr(o2, "pending: 167") && !strstr(o2, "168") &&
+                  ev_count(ev0, 'S', p168) == 0 && ev_count(ev0, 's', p168) == 0 && M->holder == p167 &&
+                  !strcmp(status("167"), "owner"),
+                  "PH-58b failover 166 with 167's owner-origin take unable to start its thread (injected %d): exit %d "
+                  "(pending is %d) '%s'; 168 asked: %d set, %d refused (expected none); master %d (167 is %d); 167 %s",
+                  inj58b, r58b, PANEL_FAILOVER_PENDING, o2, ev_count(ev0, 'S', p168), ev_count(ev0, 's', p168),
+                  M->holder, p167, status("167"));
+            char sock167[400];
+            snprintf(sock167, sizeof(sock167), "%s/167-gpu0r/control.sock", dir);
+            fail_worker_arm(p167, KX_TAKE);
+            int q58c = panel_take_legacy(sock167, 5000, lr58, sizeof(lr58));
+            bool inj58c = fail_worker_wait(100);
+            check(inj58c && q58c == PANEL_TAKE_PENDING && !strncmp(lr58, "err ", 4) && M->holder == p167,
+                  "PH-58c the legacy take of 167, its owner-origin thread failing (injected %d): '%s' classified %d "
+                  "(pending is %d, refused %d); master %d (167 is %d)", inj58c, lr58, q58c, PANEL_TAKE_PENDING,
+                  PANEL_TAKE_REFUSED, M->holder, p167);
+            __atomic_store_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST);
+            put_text(ring, "");
+            request("167", "gpu0r", "panel release", r58, sizeof(r58));
+            kill(p168, SIGTERM); reap(p168, false);
+            kill(p167, SIGTERM); reap(p167, false);
+        }
         (void)p140;
     }
 
@@ -1738,6 +1798,53 @@ int main(int argc, char **argv)
         check_latched(&L, "PH-57", "take's present (SETCRTC)", "standby", true);
         request_within("120", "panel release", r, sizeof(r), 5000);
         check(!strcmp(r, "ok released") && M->holder == -1, "PH-57 then panel release: '%s'", r);
+
+        /* PH-58a (take-present R6, audit HOLD 20261208T132555Z finding 1): an owner-origin take - the instance holds
+         * master and the record but has no mode.  The ruling's route is a zero-copy display-off (kms-sink.c scanout_off);
+         * this model's plugin (test-v2) does not retain two buffers (no QDP_F_SCANOUT_RETAIN2), so its sink is copy-path
+         * and that route is unreachable here.  The same sink state (kms_is_owner, !kms_mode, the record naming it) comes
+         * from a release whose DROP_MASTER is refused: kms_release has turned the CRTC off and cleared the mode, master
+         * stays, the record is untouched.  The next "panel take" sets a mode again on the take's thread (KX_TAKE); its
+         * SETCRTC latched.  Meanwhile 120 is still the recorded owner holding master: "panel status" says owner,
+         * qdev-panelctl status exits 0, and a same-owner switch is a no-op success (not "err busy"); then "ok taken",
+         * 120 recorded and scanning */
+        {
+            char st58[PANEL_REPLY_MAX] = "", tk58[PANEL_REPLY_MAX] = "", rel58[PANEL_REPLY_MAX] = "", pst[1024] = "",
+                 psw[1024] = "";
+            double st58_ms = -1, pst_ms = 0, psw_ms = 0;
+            request_within("120", "panel take", r, sizeof(r), 5000);
+            bool own58 = !strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120;
+            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
+            request_within("120", "panel release", rel58, sizeof(rel58), 5000);
+            M->refuse_drop = -1;
+            const int wrc58 = strncmp(rel58, "err ", 4);   /* 0: the release refused */
+            bool off58 = M->scan == -1;
+            bool still58 = M->holder == p120 && !strcmp(owner(), "120\n") && !strcmp(status("120"), "owner");
+            latch_arm(p120, KP_LATCH_SETCRTC);
+            areq_t tk = async_request("120", "panel take", 0, 20000);
+            bool ent58 = latch_wait_entered(3000);
+            areq_t st = async_request("120", "panel status", 0, 1000);
+            st58_ms = async_result(st, st58, sizeof(st58));
+            int rc_st = panelctl_run3(pst, sizeof(pst), &pst_ms, "status", NULL, NULL);
+            int rc_sw = panelctl_run3(psw, sizeof(psw), &psw_ms, "switch", "120", NULL);
+            latch_open();
+            async_result(tk, tk58, sizeof(tk58));
+            check(own58 && wrc58 == 0 && off58 && still58 && ent58,
+                  "PH-58a setup: 120 took the panel (%d); its release with DROP_MASTER refused ('%s') turned the CRTC off "
+                  "(%d) and 120 still holds master and the record (%d); its next take entered the latched SETCRTC (%d)",
+                  own58, rel58, off58, still58, ent58);
+            check(!strcmp(st58, "owner") && st58_ms >= 0 && st58_ms <= 250 && rc_st == 0 && strstr(pst, "instance=owner") &&
+                  rc_sw == 0 && strstr(psw, "already has the panel"),
+                  "PH-58a while the owner-origin take is latched: panel status '%s' in %.0f ms (expected owner); "
+                  "qdev-panelctl status exit %d '%s'; qdev-panelctl switch 120 exit %d '%s'", st58, st58_ms, rc_st, pst,
+                  rc_sw, psw);
+            check(!strncmp(tk58, "ok taken", 8) && M->holder == p120 && M->scan == p120 && wait_owner("120\n", 1000),
+                  "PH-58a then the take ends: '%s'; master %d (120 is %d), scan %d, display-owner '%s'", tk58, M->holder,
+                  p120, M->scan, owner());
+            latch_arm(-1, KP_LATCH_NONE);
+            request_within("120", "panel release", r, sizeof(r), 5000);
+            check(!strcmp(r, "ok released") && M->holder == -1, "PH-58a then panel release: '%s'", r);
+        }
 
         /* PH-39: a returned pthread_create failure must never fall back to the main loop, for either a take or a
          * release.  The real vfio-user client and a half-closed control client are observed before opening the latch.
