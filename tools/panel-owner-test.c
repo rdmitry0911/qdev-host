@@ -30,6 +30,8 @@
  *   PO-15 the ring: the ids of v-aux-seat status's "guests:" line in order; none without it; a hanging command is
  *         killed at the bound (-ETIMEDOUT)
  *   PO-16 the ring command remains bounded and is reaped after it closes stdout or fills the output buffer and hangs
+ *   PO-16 the immediately previous owner has priority only while it is in the ring and answers; otherwise the next
+ *         ring guest wins, even when an older previous owner is in the ring and answers.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -122,7 +124,7 @@ static void race_join(void)
 }
 
 /* ------------------------------------------------------------------ peers */
-typedef struct { int fd; const char *answer; } peer_t;   /* answer NULL: read the line, never reply */
+typedef struct { int fd; const char *answer; int *takes; } peer_t; /* no answer: read the line, never reply */
 static void *peer_main(void *arg)
 {
     peer_t *p = arg;
@@ -135,12 +137,19 @@ static void *peer_main(void *arg)
             if (r <= 0 || buf[n] == '\n') break;
             n++;
         }
-        if (p->answer) { char line[300]; int len = snprintf(line, sizeof(line), "%s\n", p->answer); (void)!write(c, line, (size_t)len); }
+        buf[n] = 0;
+        const char *answer = p->answer;
+        if (p->takes && !strcmp(buf, "panel status")) answer = "standby";
+        if (p->takes && !strcmp(buf, "panel take")) {
+            __atomic_add_fetch(p->takes, 1, __ATOMIC_SEQ_CST);
+            answer = "ok taken 64x48@60";
+        }
+        if (answer) { char line[300]; int len = snprintf(line, sizeof(line), "%s\n", answer); (void)!write(c, line, (size_t)len); }
         else usleep(1500 * 1000);
         close(c);
     }
 }
-static void peer(const char *path, const char *answer)
+static void peer_start(const char *path, const char *answer, int *takes)
 {
     char d[300];
     snprintf(d, sizeof(d), "%s", path);
@@ -153,11 +162,12 @@ static void peer(const char *path, const char *answer)
     p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     unlink(path);
     if (p->fd < 0 || bind(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(p->fd, 8) < 0) { perror(path); exit(2); }
-    p->answer = answer;
+    p->answer = answer; p->takes = takes;
     pthread_t t;
     pthread_create(&t, NULL, peer_main, p);
     pthread_detach(t);
 }
+static void peer(const char *path, const char *answer) { peer_start(path, answer, NULL); }
 static void dead_socket(const char *path)        /* a socket file nobody listens on (a killed instance's) */
 {
     char d[300];
@@ -413,6 +423,46 @@ int main(void)
     bool gone8 = pid8 > 1 && kill(pid8, 0) < 0 && errno == ESRCH;
     check(rn8 == -ETIMEDOUT && dt >= 290 && dt < 1000 && gone8,
           "PO-16 filled output then hung: %d after %.0f ms, child %ld reaped %d", rn8, dt, (long)pid8, gone8);
+    /* PO-16: the owner decision specifies the immediate predecessor, not the most recent eligible history entry.
+     * The peers answer real control sockets; their take counts observe the selected guest. */
+    char f16[3][300], sock16[300], msg16[1024];
+    int take104 = 0, take105 = 0, take120 = 0;
+    snprintf(sock16, sizeof(sock16), "%s/104-gpu0r/control.sock", dir); peer_start(sock16, NULL, &take104);
+    snprintf(sock16, sizeof(sock16), "%s/105-gpu0r/control.sock", dir); peer_start(sock16, NULL, &take105);
+    snprintf(sock16, sizeof(sock16), "%s/120-gpu0r/control.sock", dir); peer_start(sock16, NULL, &take120);
+    for (int i = 0; i < 3; i++) snprintf(f16[i], sizeof(f16[i]), "%s/failover-%d", dir, i);
+    snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+    int setup = panel_owner_write(f16[0], "105");
+    setup |= panel_owner_write(f16[0], "120");
+    setup |= panel_owner_write(f16[0], "103");
+    setup |= panel_owner_clear_if(f16[0], "103");
+    int online120 = panel_resolve(tmpl, "120", path, sizeof(path), 500);
+    r = panel_failover(f16[0], tmpl, "printf 'guests: 104 105\\n'", "103", false, 4000, msg16, sizeof(msg16));
+    check(setup == 0 && online120 == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 104 has the panel") &&
+          __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == 1 && __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == 0 &&
+          __atomic_load_n(&take120, __ATOMIC_SEQ_CST) == 0, "PO-16 immediate predecessor 120 is outside the ring: 104, "
+          "not older owner 105, takes (setup %d, 120 online %d, result %d '%s')", setup, online120, r, msg16);
+
+    int before104 = __atomic_load_n(&take104, __ATOMIC_SEQ_CST), before105 = __atomic_load_n(&take105, __ATOMIC_SEQ_CST);
+    setup = panel_owner_write(f16[1], "105");
+    setup |= panel_owner_write(f16[1], "121");
+    setup |= panel_owner_write(f16[1], "103");
+    setup |= panel_owner_clear_if(f16[1], "103");
+    r = panel_failover(f16[1], tmpl, "printf 'guests: 104 105 121\\n'", "103", false, 4000, msg16, sizeof(msg16));
+    check(setup == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 104 has the panel") &&
+          __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == before104 + 1 &&
+          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105, "PO-16 immediate predecessor 121 is in the ring but "
+          "offline: 104, not older owner 105, takes (setup %d, result %d '%s')", setup, r, msg16);
+
+    before104 = __atomic_load_n(&take104, __ATOMIC_SEQ_CST); before105 = __atomic_load_n(&take105, __ATOMIC_SEQ_CST);
+    setup = panel_owner_write(f16[2], "105");
+    setup |= panel_owner_write(f16[2], "103");
+    setup |= panel_owner_clear_if(f16[2], "103");
+    r = panel_failover(f16[2], tmpl, "printf 'guests: 104 105\\n'", "103", false, 4000, msg16, sizeof(msg16));
+    check(setup == 0 && r == PANEL_FAILOVER_HANDED && strstr(msg16, "ok 105 has the panel") &&
+          __atomic_load_n(&take104, __ATOMIC_SEQ_CST) == before104 &&
+          __atomic_load_n(&take105, __ATOMIC_SEQ_CST) == before105 + 1, "PO-16 eligible immediate predecessor 105 "
+          "takes before ring successor 104 (setup %d, result %d '%s')", setup, r, msg16);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
