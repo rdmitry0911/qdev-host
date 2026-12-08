@@ -32,6 +32,7 @@
 
 #include "qdp.h"
 #include "qmu/qmetal_unified.h"
+#include "qmu/qmu_log_bridge.h"   /* QMU_LOG_SHARED_WITH_ML_FALLBACK, when the include is new enough */
 #include "qmu/qmu_owned_display_frame.h"
 #include "qmu-private/qmu_guest_ram_region_v1.h"
 #include "qmu-private/qmu_mapped_transport_v1.h"
@@ -161,6 +162,13 @@ struct pvg_qmu_vt {
      * a successor without the abi cannot keep an armed page. */
     qmu_status (*a64_verdict_query)(qmu_session *s, uint32_t *armed, uint64_t *gpa, uint32_t *slots);
     uint32_t (*a64_verdict_abi)(void);
+    /* Optional (D-QMU-LOG-DUAL-SINK-MACROS, QMetal lane/l117-log-shared-dest-20261208 6335c8bed,
+     * include/qmu/qmu_log_bridge.h): the embedder declares that the log bridge callback writes to the same stream as
+     * the ML logger's no-callback stderr fallback; QMetal then writes a dual-sink diagnostic once, through the bridge
+     * (while no ML callback is installed).  Per instance (a dlmopen'd instance starts undeclared).  Plain pointer type
+     * (the plugin builds against an older QMetal include); NULL on an instance that does not export it -> no call, every
+     * dual-sink line keeps its two copies, as before. */
+    void (*log_declare_shared_sink)(unsigned int flags);
     /* identity of the instance this vtable was bound from */
     void       *handle;        /* dlopen/dlmopen handle (base = the LM_ID_BASE copy) */
     long        lmid;          /* link-map namespace id (LM_ID_BASE for the base)    */
@@ -176,6 +184,14 @@ extern const struct pvg_qmu_vt *pvg_qvt;
  * every other symbol is mandatory and a miss fails the bind.  On failure,
  * `*err` (if non-NULL) names the first missing mandatory symbol. */
 bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char **err);
+
+/* QMetal's QMU_LOG_SHARED_WITH_ML_FALLBACK (qmu_log_bridge.h, 6335c8bed), for log_declare_shared_sink: the bridge
+ * callback writes to the same stream as ML's no-callback stderr fallback.  Kept here so an older include builds. */
+#define PVG_QMU_LOG_SHARED_WITH_ML_FALLBACK 0x1u
+#ifdef QMU_LOG_SHARED_WITH_ML_FALLBACK
+_Static_assert(QMU_LOG_SHARED_WITH_ML_FALLBACK == PVG_QMU_LOG_SHARED_WITH_ML_FALLBACK,
+               "QMetal's QMU_LOG_SHARED_WITH_ML_FALLBACK value");
+#endif
 
 /* Route every qmu_* call site through the active vtable.  Object-like macros,
  * so both a call `qmu_foo(a)` -> `(pvg_qvt->foo)(a)` and the NULL-test of an

@@ -34,7 +34,10 @@
  *                                 that driver's Start() makes the first BAR0
  *                                 access and reads no ids after it.
  *   log=stderr|host               device log sink (default stderr, the device's
- *                                 "[uniq-vgpu-ml]" lines)
+ *                                 "[uniq-vgpu-ml]" lines); stderr is the ML
+ *                                 logger's fallback stream, declared to a QMetal
+ *                                 that exports qmu_log_declare_shared_sink
+ *                                 (its dual-sink lines are then written once)
  *   exit-on-disconnect=on         after the client is gone: stop the device
  *                                 and exit the process (default on)
  *   display-modes=follow          follow: a UI size request (qdp v3 ui_info:
@@ -204,6 +207,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_library_retire",                               (void **)&vt->library_retire },
         { "qmu_a64_verdict_query",                            (void **)&vt->a64_verdict_query },
         { "qmu_a64_verdict_abi",                              (void **)&vt->a64_verdict_abi },
+        { "qmu_log_declare_shared_sink",                      (void **)&vt->log_declare_shared_sink },
     };
 
     (void)dlerror();
@@ -460,6 +464,29 @@ static void pvg_qmu_log_callback(void *ctx, qmu_log_level level,
                            body ? body : "");
     g_free(body);
     pvg_enqueue_log_owned(s, full);
+}
+
+/* D-QMU-LOG-DUAL-SINK-MACROS: the lines pvg_qmu_log_callback takes reach this process's fd 2, the stream the ML
+ * logger's no-callback fallback writes (QMetal src/ml_c_api_logging.cpp ml_async_write_entry: fprintf(stderr), in
+ * whichever link-map namespace the instance was loaded; every namespace's stderr is fd 2).  True only for log=stderr:
+ * pvg_log_sink then writes every line with fputs(stderr), and this stderr must be fd 2 and open.  log=host hands
+ * them to the host's log service (qdp_host_ops.log), a stream the plugin does not own: a host may keep it in memory
+ * (selftest.c) - not the same stream, so no declaration. */
+static bool pvg_log_shares_ml_fallback(const PvgState *s)
+{
+    int fd = fileno(stderr);
+
+    return s && !s->log_to_host && fd == STDERR_FILENO && fcntl(fd, F_GETFD) != -1;
+}
+
+/* Install the QMetal log bridge callback on the active instance, and on an instance that exports
+ * qmu_log_declare_shared_sink declare the shared destination when it really is one (pvg_log_shares_ml_fallback);
+ * without the export, or with another stream, nothing is declared and QMetal writes as before.  The declaration is
+ * per instance, so every instance the plugin binds (setup, each reload's new namespace) gets it here. */
+static void pvg_qmu_log_attach(PvgState *s)
+{
+    qmu_log_set_callback(pvg_qmu_log_callback, s);
+    (void)pvg_log_shares_ml_fallback;
 }
 
 /* =========================================================== host work
@@ -3838,7 +3865,7 @@ static int pvg_create_session(PvgState *s)
         pvg_unwind_session(s);
         return -ENODEV;
     }
-    qmu_log_set_callback(pvg_qmu_log_callback, s);
+    pvg_qmu_log_attach(s);
     qmu_set_debug_level(s->qmu_dev, (int)s->debug_level);
     pvg_install_mapped_transport(s);
     pvg_install_guest_ram_region(s);
@@ -6156,8 +6183,9 @@ static int pvg_reload_adopt_and_create(PvgState *s, const char *new_path, void *
     /* Register the host log callback on the NEW instance BEFORE qmu_create_extended
      * (qmu_log_set_callback is per-instance/global; a fresh namespace starts with
      * none) so the new build's create-time banner flows through our callback and
-     * is captured in s->backend_banner for the health/identity report. */
-    qmu_log_set_callback(pvg_qmu_log_callback, s);
+     * is captured in s->backend_banner for the health/identity report.  The new instance
+     * starts undeclared: pvg_qmu_log_attach declares its shared destination too. */
+    pvg_qmu_log_attach(s);
 
     /* Re-resolve the private peers + re-create the Session on the new instance,
      * re-adopting the parked PvgState (same config built from s). */
