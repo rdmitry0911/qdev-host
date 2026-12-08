@@ -855,6 +855,44 @@ static void ls13(bool closed)
     if (lfd >= 0) close(lfd);
     done(a);
 }
+/* LS-16 (L124 D-U6B-ORPHAN-TERMINAL, kms-sink.h kms_lease_held).  Oracle: drm_lease.c drm_mode_list_lessees_ioctl
+ * lists the un-revoked lessees of the caller's master (DRM_MASTER: drm_ioctl.c); drm_lease_destroy takes a lessee off
+ * that list when its master is destroyed, which drm_file_free (drm_file.c) does after drm_fb_release; this sink drops a
+ * record only once the CRTC of the lease is off (kms-sink.h U5, U5 R2, U5 R3). */
+static void test_lease_held(void)
+{
+    kms_lease_info_t li = {0};
+    int lfd = -1;
+    kms_t *a = mk_leased(&lfd, &li);
+    int listed = kms_lease_held(a, li.lessee_id), other = kms_lease_held(a, li.lessee_id + 100);
+    CHECK(lfd >= 0 && listed == 1 && other == 0, "LS-16 a live lease (its lessee file open) is held (%d); a lessee this "
+          "sink has no record of is not (%d)", listed, other);
+    M->holder = -1;                                /* master gone: LIST_LESSEES refused */
+    int refused = kms_lease_held(a, li.lessee_id);
+    M->holder = a->fd;
+    CHECK(refused == -EACCES, "LS-16 the query refused (not master): %d (want -EACCES), nothing assumed", refused);
+    M->lease[M->nlease - 1].gone = true;           /* its lessee file closed: the kernel no longer lists it */
+    close(lfd);
+    int gone = kms_lease_held(a, li.lessee_id);
+    CHECK(gone == 0 && kms_leases(a) == 1, "LS-16 its lessee file closed (no longer listed): not held (%d), although "
+          "the record still owes the CRTC off (%d)", gone, kms_leases(a));
+    done(a);
+
+    a = mk_leased(&lfd, &li);
+    M->refuse_off_after_revoke = 39;               /* revoked, the final off refused: the record stays, revoked */
+    int r = kms_release(a);
+    int owed = kms_lease_held(a, li.lessee_id);
+    M->refuse_off_after_revoke = 0;
+    M->refuse_off_crtc = 0;
+    CHECK(r < 0 && kms_leases(a) == 1 && owed == 1, "LS-16 revoked with its final off refused (release %d): held (%d) - a "
+          "revoked lessee is not listed (drm_mode_list_lessees_ioctl), so the off owed decides", r, owed);
+    r = kms_release(a);
+    int ended = kms_lease_held(a, li.lessee_id);
+    CHECK(r == 0 && kms_leases(a) == 0 && ended == 0, "LS-16 the lease ended (release %d, its off acknowledged, record "
+          "dropped): not held (%d)", r, ended);
+    close(lfd);
+    done(a);
+}
 static void test_lease_obligations(void)
 {
     ls13(false);
@@ -914,6 +952,7 @@ int main(void)
     test_release_refusals();
     test_leases();
     test_lease_obligations();
+    test_lease_held();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -927,6 +966,19 @@ struct kp_model *kpt_shared_init(void)
     M = m; kp_shared = true;
     kp_reset();
     return M;
+}
+/* L124 D-U6B-ORPHAN-TERMINAL (tools/display1-slot-test.c): an owner sink of this process's model (not shared, no frame
+ * presented, so nothing of it is on a main loop) that has leased connector `name` (kms_lease: *lfd, *li);
+ * kpt_lessee_gone: that lessee's last file closed (the kernel no longer lists it: drm_lease_destroy) */
+kms_t *kpt_owner_lease(const char *name, kms_lease_info_t *li, int *lfd)
+{
+    kms_t *k = mk_owner();
+    *lfd = kms_lease(k, name, li);
+    return k;
+}
+void kpt_lessee_gone(uint32_t lessee)
+{
+    for (int i = 0; i < M->nlease; i++) if (M->lease[i].lessee == lessee) M->lease[i].gone = true;
 }
 /* R2: the path of this process's control socket; a SET_MASTER granted while it does not exist records 'x' */
 void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }

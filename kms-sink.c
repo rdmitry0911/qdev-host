@@ -1288,6 +1288,26 @@ out:
     return r;
 }
 int kms_leases(const kms_t *k) { return k->nlease; }
+/* L124 D-U6B-ORPHAN-TERMINAL (kms-sink.h kms_lease_held, kms_lease_recorded) */
+bool kms_lease_recorded(const kms_t *k, uint32_t lessee)
+{
+    for (int i = 0; k && i < k->nlease; i++) if (k->lease[i].lessee == lessee) return true;
+    return false;
+}
+int kms_lease_held(kms_t *k, uint32_t lessee)
+{
+    if (!k) return -EINVAL;
+    int i = 0;
+    while (i < k->nlease && k->lease[i].lessee != lessee) i++;
+    if (i == k->nlease) return 0;                  /* ended by this sink: its CRTC off acknowledged, record dropped */
+    if (k->lease[i].revoked) return 1;             /* its final off still owed */
+    drmModeLesseeListPtr l = drmModeListLessees(k->fd);
+    if (!l) return -(errno ? errno : EIO);
+    int held = 0;
+    for (uint32_t j = 0; j < l->count; j++) if (l->lessees[j] == lessee) held = 1;
+    drmFree(l);
+    return held;
+}
 
 bool kms_blank(kms_t *k)
 {
