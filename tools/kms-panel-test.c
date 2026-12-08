@@ -91,7 +91,8 @@ struct kp_model {
     int slow_id, slow_set_master_ms;
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
+       KP_LATCH_PROBE };
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
@@ -190,10 +191,37 @@ static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
 #define KCT_SETCRTC_HOOK(fb, m) kp_setcrtc(fb)
 #ifdef KPT_LIB
 #define KCT_DEVICE_MEMORY 1
+/* L124 D-KMS-OPEN-BEFORE-VFU: the card a production kms_probe opens (kpt_device): its open is a pipe that never polls
+ * readable (as kpt_sink's file); KP_LATCH_PROBE stops the open as the kernel's GETCONNECTOR probe waits for a modeset
+ * lock (laptop 2026-12-07/08: 16-27 s); its connectors are the model's (1 eDP-1, 2 HDMI-A-1, 3 DP-1, one encoder each) */
+static const char *kp_card_path;
+static int kp_open(const char *path);              /* below the include (its types) */
+static void kp_connector(void *c);
+#define KCT_OPEN_MATCH(path) (kp_card_path && !strcmp((path), kp_card_path))
+#define KCT_OPEN_HOOK(path) kp_open(path)
+#define KCT_CONNECTOR_HOOK(c) kp_connector(c)
 #endif
 #define main unrun_kms_cursor_main
 #include "kms-cursor-test.c"
 #undef main
+#ifdef KPT_LIB
+static int kp_open(const char *path)
+{
+    (void)path;
+    kp_latch((int)getpid(), KP_LATCH_PROBE);
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return -1;
+    return p[0];                                   /* p[1] stays open: never readable */
+}
+static void kp_connector(void *cv)
+{
+    static const uint32_t type[] = { 0, DRM_MODE_CONNECTOR_eDP, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_DisplayPort };
+    drmModeConnectorPtr c = cv;
+    if (c->connector_id < 1 || c->connector_id > 3) return;
+    c->connector_type = type[c->connector_id]; c->connector_type_id = 1;
+    c->count_encoders = 1; c->encoders = calloc(1, sizeof(uint32_t)); c->encoders[0] = 100u + c->connector_id;
+}
+#endif
 
 /* ------------------------------------------------------------------ L118 U5: the card's display objects and leases */
 /* Oracle: Linux drm_lease.c (v7.x) drm_mode_create_lease_ioctl / fill_object_idr / validate_lease / drm_lease_create /
@@ -929,7 +957,7 @@ void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }
 void kpt_mode(int w, int h) { t_modes[0] = mode_of(MW, MH, true); t_modes[1] = mode_of(w, h, false); t_nmodes = 2; }
 /* a sink opened standby, in this process: the device memory is a memfd of its own, the sink's file a pipe that never
  * polls readable (so a real main loop never reads the memfd as DRM events; no flip completion is ever delivered) */
-kms_t *kpt_sink(void)
+static void kpt_memory(void)
 {
     memset(&T, 0, sizeof(T));
     t_nmodes = 0;
@@ -938,6 +966,18 @@ kms_t *kpt_sink(void)
     if (T.fd < 0 || ftruncate(T.fd, (off_t)SLOT * NSLOT) < 0) { perror("memfd"); exit(2); }
     T.mem = mmap(NULL, (size_t)SLOT * NSLOT, PROT_READ | PROT_WRITE, MAP_SHARED, T.fd, 0);
     if (T.mem == MAP_FAILED) { perror("mmap"); exit(2); }
+}
+/* L124 D-KMS-OPEN-BEFORE-VFU: the device of this process for a production open (kms_new + kms_probe of card:eDP-1):
+ * the same memory and file as kpt_sink's; the connector lists one mode, MW x MH, preferred */
+void kpt_device(const char *card)
+{
+    kpt_memory();
+    t_modes[0] = mode_of(MW, MH, true); t_nmodes = 1;
+    kp_card_path = card;
+}
+kms_t *kpt_sink(void)
+{
+    kpt_memory();
     int p[2];
     if (pipe2(p, O_CLOEXEC) < 0) { perror("pipe"); exit(2); }
     kms_t *k = g_new0(kms_t, 1);
