@@ -44,11 +44,15 @@ typedef struct qdp_host_async_record_v1 {
     uint32_t version;
     qdp_host_sink_status_v1 *status; /* stable per-core status page */
     int32_t level;
-    uint32_t flags;                /* zero for an ordinary record */
+    uint32_t flags;                /* zero for an ordinary record, or QDP_HOST_LOG_ADMIT_WAIT */
     const char *body;
     size_t body_len;               /* accessible bytes, copied before return */
     uint64_t total_len;            /* exact only when known, else UNKNOWN */
 } qdp_host_async_record_v1;
+/* Only for the owner's own host-global records (status page owner_id 0), from the owner's own non-real-time threads
+ * (qdev-host's host_log_record): if the queue lock is contended, wait for it at most 2 ms instead of refusing at
+ * once; refused and counted at the bound.  On a per-core page the record is refused and counted. */
+#define QDP_HOST_LOG_ADMIT_WAIT 1u
 
 /* A byte producer supplies unmarked kept bytes and asserts how it established
  * the input boundary. Exact totals require a trusted source; UNKNOWN requires
@@ -117,6 +121,10 @@ int qdp_host_async_drain_v1(void *logger, unsigned timeout_ms) W6_OPTIONAL_SYMBO
 int qdp_host_async_handover_v1(void *logger) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_submit_v1(void *logger,
                              const qdp_host_async_record_v1 *record) W6_OPTIONAL_SYMBOL;
+/* QDP_HOST_LOG_ADMIT_WAIT admissions that found the lock held: their count, those refused at the bound, and the
+ * longest wait (ns). */
+int qdp_host_async_admit_stats_v1(void *logger, uint64_t *waits, uint64_t *refused,
+                                  uint64_t *max_wait_ns) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_logf_v1(void *logger, int level, const char *fmt, ...)
     W6_OPTIONAL_SYMBOL W6_PRINTF(3, 4);
 /* Old callback: best effort, no caller-visible result or per-core attribution. */

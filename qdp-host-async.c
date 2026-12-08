@@ -42,6 +42,7 @@ typedef struct HostLogger {
      * further record; in_emit marks the consumer between its pop and that record's last sink write.  Both are also
      * read and written with sequentially consistent atomics, so the consumer's completion takes no lock. */
     bool handover, in_emit;
+    uint64_t admit_waits, admit_refused, admit_max_ns; /* QDP_HOST_LOG_ADMIT_WAIT admissions, atomics */
     HostRecord *records;
     unsigned char *arena;
     qdp_host_sink_status_v1 *global_status;
@@ -77,12 +78,19 @@ static void count_inc(uint64_t *value)
 #ifdef QDP_HOST_ASYNC_TEST_HOOKS
 void qdp_host_async_test_consumer_gate(void);
 void qdp_host_async_test_pop_locked(void);
+uint64_t qdp_host_async_test_admit_wait_ns(void);   /* 0: the production bound */
 #define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() qdp_host_async_test_consumer_gate()
 #define QDP_HOST_ASYNC_TEST_POP_LOCKED() qdp_host_async_test_pop_locked()
+#define QDP_HOST_ASYNC_TEST_ADMIT_WAIT_NS() qdp_host_async_test_admit_wait_ns()
 #else
 #define QDP_HOST_ASYNC_TEST_CONSUMER_GATE() ((void)0)
 #define QDP_HOST_ASYNC_TEST_POP_LOCKED() ((void)0)
+#define QDP_HOST_ASYNC_TEST_ADMIT_WAIT_NS() 0ull
 #endif
+
+/* QDP_HOST_LOG_ADMIT_WAIT: the owner's host-global record waits for a contended queue lock at most this long.  The
+ * lock is held only for a pop's or an admission's copy, never across a sink write. */
+#define QDP_HOST_ASYNC_ADMIT_WAIT_NS 2000000ull
 
 static void wake_consumer(HostLogger *logger)
 {
@@ -525,6 +533,38 @@ fail_memory:
     return -error;
 }
 
+/* A flagged owner record found the queue lock held: wait for it, bounded, and measure the wait. */
+static bool admit_lock(HostLogger *logger)
+{
+    struct timespec start, deadline, end;
+    uint64_t bound = QDP_HOST_ASYNC_TEST_ADMIT_WAIT_NS(), waited, max;
+    if (!bound) bound = QDP_HOST_ASYNC_ADMIT_WAIT_NS;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
+    deadline.tv_sec = start.tv_sec + (time_t)(bound / 1000000000ull);
+    deadline.tv_nsec = start.tv_nsec + (long)(bound % 1000000000ull);
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    int r = pthread_mutex_clocklock(&logger->lock, CLOCK_MONOTONIC, &deadline);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    waited = (uint64_t)(end.tv_sec - start.tv_sec) * 1000000000ull + (uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
+    count_inc(&logger->admit_waits);
+    max = __atomic_load_n(&logger->admit_max_ns, __ATOMIC_RELAXED);
+    while (waited > max && !__atomic_compare_exchange_n(&logger->admit_max_ns, &max, waited, false,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (r == 0) return true;
+    count_inc(&logger->admit_refused);
+    return false;
+}
+
+int qdp_host_async_admit_stats_v1(void *opaque, uint64_t *waits, uint64_t *refused, uint64_t *max_wait_ns)
+{
+    HostLogger *logger = opaque;
+    if (!logger || !waits || !refused || !max_wait_ns) return -EINVAL;
+    *waits = __atomic_load_n(&logger->admit_waits, __ATOMIC_RELAXED);
+    *refused = __atomic_load_n(&logger->admit_refused, __ATOMIC_RELAXED);
+    *max_wait_ns = __atomic_load_n(&logger->admit_max_ns, __ATOMIC_RELAXED);
+    return 0;
+}
+
 int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *record)
 {
     HostLogger *logger = opaque;
@@ -539,7 +579,9 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
     level = record->level;
     kept = record->body_len > QDP_LOG_INPUT_MAX ? QDP_LOG_INPUT_MAX : record->body_len;
     oversize = false;
-    if (record->flags) invalid = true;
+    /* The admission wait is the owner's own (host-global) records' only; a per-core page is refused and counted. */
+    bool admit_wait = record->flags == QDP_HOST_LOG_ADMIT_WAIT;
+    if (record->flags && (!admit_wait || status->owner_id)) invalid = true;
     else if (record->version == QDP_HOST_ASYNC_V1) {
         invalid = record->total_len != QDP_HOST_LOG_TOTAL_UNKNOWN &&
                   (record->total_len < record->body_len ||
@@ -578,7 +620,7 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
     }
     stored = kept + marker_len;
     if (stored > logger->max_bytes ||
-        pthread_mutex_trylock(&logger->lock) != 0) {
+        (pthread_mutex_trylock(&logger->lock) != 0 && !(admit_wait && admit_lock(logger)))) {
         count_inc(&status->admission_dropped[level]);
         return QDP_HOST_LOG_DROPPED;
     }
