@@ -144,6 +144,15 @@
  *          present's SETCRTC latched: status "owner", qdev-panelctl status exits 0, a same-owner switch succeeds
  *   PH-58b/c (take-present R6) an owner-origin take whose thread cannot start, the record stale and the owner unrecorded:
  *          failover is pending and never asks the ring's next; the legacy take is classified pending
+ *   PH-59a (take-present R7, audit HOLD 20261208T135224Z) the owner-origin take (PH-58a's state) whose present is
+ *          refused: its compensating release paused right after a successful DROP_MASTER (the holder changed, the
+ *          thread not done): "panel status" is not answered (no "owner"), qdev-panelctl status and a same-owner switch
+ *          report no held success; the guest's BAR0 and "frame" stay served; then the take's error, the deferred
+ *          status "standby", standby; then a real retake
+ *   PH-59b control: the same with that DROP_MASTER refused: no answer but "owner" meanwhile; then the take's error
+ *          naming the failed release, status "owner", master kept, a same-owner switch "already has the panel"
+ *   PH-59c an explicit "panel release" paused right after its successful DROP_MASTER: the same as PH-59a meanwhile;
+ *          then "ok released", the deferred status "standby" (PH-33 keeps "owner" while its CRTC off is latched)
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -184,7 +193,8 @@ struct kp_model {   /* tools/kms-panel-test.c */
     int slow_id, slow_set_master_ms;                                        /* L124 PANEL-BAR0-01 */
     int latch_op, latch_entered, latch_release, during_latch;
 };
-enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
+enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC,
+       KP_LATCH_DROP_DONE };   /* as tools/kms-panel-test.c (R7: right after DROP_MASTER's outcome) */
 struct kp_model *kpt_shared_init(void);
 kms_t *kpt_sink(void);
 void kpt_ctl_probe(const char *path);
@@ -610,6 +620,60 @@ static void check_latched(const latched_t *L, const char *ph, const char *what, 
           "the %s is latched: '%s' in %.0f ms", ph, what, L->sec, L->sec_ms);
     check(L->during == 0, "%s no master-only ioctl of the instance while its %s is latched (frames and cursor of the guest "
           "keep coming): %d", ph, what, L->during);
+}
+
+/* take-present R7 (PH-59): the owner's transition (line on id's control socket) paused by the model right after its
+ * DROP_MASTER's outcome (KP_LATCH_DROP_DONE: dropped, or refused), its thread not done.  While it stays: the holder and
+ * the record; "panel status" sent (bound 15 s) and whether it is still unanswered when the latch opens; a guest on BAR0
+ * (10 rounds bound by 250 ms) and "frame" (bound 1 s); with panelctl, qdev-panelctl status (--timeout 500) and a
+ * same-owner switch (the record names id).  Then the latch opens and every actor is joined (also on RED) */
+typedef struct {
+    bool entered, st_pending, guest_done;
+    guest_t g;
+    int holder_during, rc_st, rc_sw;
+    double fr_ms, st_ms;
+    char owner_during[64], fr[PANEL_REPLY_MAX + 32], st[PANEL_REPLY_MAX + 32], reply[PANEL_REPLY_MAX + 8];
+    char pst[1024], psw[1024];
+} dropped_t;
+static bool areq_pending(areq_t a) { struct pollfd p = { .fd = a.fd, .events = POLLIN }; return poll(&p, 1, 0) == 0; }
+static int panelctl_run3(char *out, size_t n, double *ms, const char *a1, const char *a2, const char *a3);
+static dropped_t dropped_run(const char *id, int pid, const char *line, bool panelctl_too, const char *tag)
+{
+    dropped_t D = { .rc_st = -1, .rc_sw = -1 };
+    char gout[400];
+    latch_arm(pid, KP_LATCH_DROP_DONE);
+    areq_t req = async_request(id, line, 0, 20000);
+    D.entered = latch_wait_entered(5000);
+    D.holder_during = M->holder;
+    snprintf(D.owner_during, sizeof(D.owner_during), "%s", owner());
+    areq_t st = async_request(id, "panel status", 0, 15000);
+    snprintf(gout, sizeof(gout), "%s/%s-guest.log", dir, tag);
+    pid_t g = bar0_guest(id, 0, 10, 250, 30, gout);
+    areq_t fr = async_request(id, "frame", 0, 1000);
+    if (panelctl_too) {
+        D.rc_st = panelctl_run3(D.pst, sizeof(D.pst), NULL, "--timeout", "500", "status");
+        D.rc_sw = panelctl_run3(D.psw, sizeof(D.psw), NULL, "switch", id, NULL);
+    } else usleep(600000);
+    int gst = 0;
+    D.guest_done = wait_exit(g, 3000, &gst);
+    D.fr_ms = async_result(fr, D.fr, sizeof(D.fr));
+    D.st_pending = areq_pending(st);
+    latch_open();
+    if (!D.guest_done) waitpid(g, &gst, 0);
+    D.g = bar0_result(-1, gout);
+    D.g.rc = WIFEXITED(gst) ? WEXITSTATUS(gst) : 128;
+    async_result(req, D.reply, sizeof(D.reply));
+    D.st_ms = async_result(st, D.st, sizeof(D.st));
+    latch_arm(-1, KP_LATCH_NONE);
+    return D;
+}
+static void check_dropped_served(const dropped_t *D, const char *ph)
+{
+    check(D->guest_done && D->g.rc == 0 && D->g.fails == 0 && D->g.reads == 10 && D->g.max_ms <= 250 &&
+          D->fr_ms >= 0 && D->fr_ms <= 250 && strncmp(D->fr, "(no answer)", 11),
+          "%s while paused after DROP_MASTER: the guest's BAR0 done in time %d, %d of 10 reads (slowest %.1f ms, bound "
+          "250), %d failed checks, exit %d; another control request ('frame') answered '%s' in %.0f ms", ph,
+          D->guest_done, D->g.reads, D->g.max_ms, D->g.fails, D->g.rc, D->fr, D->fr_ms);
 }
 
 /* A single worker-create failure while its modeled KMS call would block. The test opens the latch on RED as well. */
@@ -1844,6 +1908,88 @@ int main(int argc, char **argv)
             latch_arm(-1, KP_LATCH_NONE);
             request_within("120", "panel release", r, sizeof(r), 5000);
             check(!strcmp(r, "ok released") && M->holder == -1, "PH-58a then panel release: '%s'", r);
+        }
+
+        /* PH-59a (take-present R7, audit HOLD 20261208T135224Z): PH-58a's owner-origin take (120 holds master and the
+         * record, no mode) whose present is refused (SETCRTC with an fb: EIO): kx_take_present releases the panel again
+         * on the take's thread.  The model pauses that release right after DROP_MASTER succeeded - master gone, the
+         * thread not done (kx_done not run, the record still naming 120).  Meanwhile no answer may report the panel
+         * held: "panel status" is not answered, qdev-panelctl status fails, a same-owner switch is no "already has the
+         * panel"; the guest's BAR0 and another control request are served.  Then the take's error, the status deferred
+         * meanwhile answered "standby", standby; then a real retake */
+        {
+            char rel[PANEL_REPLY_MAX] = "";
+            request_within("120", "panel take", r, sizeof(r), 5000);
+            bool own59 = !strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120;
+            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
+            request_within("120", "panel release", rel, sizeof(rel), 5000);
+            M->refuse_drop = -1;
+            bool nomode59 = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p120 && !strcmp(owner(), "120\n") &&
+                            !strcmp(status("120"), "owner");
+            M->refuse_setcrtc = p120;
+            dropped_t D = dropped_run("120", p120, "panel take", true, "ph59a");
+            M->refuse_setcrtc = -1;
+            check(own59 && nomode59 && D.entered && D.holder_during == -1 && !strcmp(D.owner_during, "120\n"),
+                  "PH-59a setup: 120 took the panel (%d), its refused-drop release left master without a mode ('%s', %d); "
+                  "its next take's present refused and the compensating release paused after DROP_MASTER (entered %d): "
+                  "master %d, display-owner '%s'", own59, rel, nomode59, D.entered, D.holder_during, D.owner_during);
+            check(D.st_pending && D.rc_st != 0 && !strstr(D.pst, "instance=owner") && D.rc_sw != 0 &&
+                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed"),
+                  "PH-59a while paused after DROP_MASTER: panel status not answered (%d; no 'owner'); qdev-panelctl status "
+                  "exit %d '%s'; qdev-panelctl switch 120 exit %d '%s' (no held success, nothing changed)", D.st_pending,
+                  D.rc_st, D.pst, D.rc_sw, D.psw);
+            check_dropped_served(&D, "PH-59a");
+            check(!strncmp(D.reply, "err ", 4) && strstr(D.reply, "the panel is released") && !strcmp(D.st, "standby") &&
+                  M->holder == -1 && !strcmp(status("120"), "standby"),
+                  "PH-59a then the take ends: '%s'; the status asked meanwhile '%s' (after %.0f ms; expected standby); "
+                  "master %d; status now '%s'", D.reply, D.st, D.st_ms, M->holder, status("120"));
+            request_within("120", "panel take", r, sizeof(r), 5000);
+            check(!strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120 && wait_owner("120\n", 1000),
+                  "PH-59a then a real retake: '%s'; master %d (120 is %d), scan %d, display-owner '%s'", r, M->holder, p120,
+                  M->scan, owner());
+        }
+        /* PH-59b control: the same owner-origin take, its present refused and its compensating DROP_MASTER refused
+         * (paused right after the refusal): the owner keeps master.  Meanwhile only "owner" may be answered; then the
+         * take's error names the failed release, the status asked meanwhile and now say "owner", master is 120's, a
+         * same-owner switch is "already has the panel" (true) */
+        {
+            char rel[PANEL_REPLY_MAX] = "", psw[1024] = "";
+            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
+            request_within("120", "panel release", rel, sizeof(rel), 5000);
+            bool nomode59 = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p120 && !strcmp(status("120"), "owner");
+            M->refuse_setcrtc = p120;
+            dropped_t D = dropped_run("120", p120, "panel take", false, "ph59b");
+            M->refuse_setcrtc = -1; M->refuse_drop = -1;
+            int rc_sw = panelctl_run3(psw, sizeof(psw), NULL, "switch", "120", NULL);
+            check(nomode59 && D.entered && D.holder_during == p120, "PH-59b setup: master without a mode ('%s', %d); the "
+                  "take's present refused, its compensating DROP_MASTER refused and paused (entered %d): master %d (120 is "
+                  "%d)", rel, nomode59, D.entered, D.holder_during, p120);
+            check_dropped_served(&D, "PH-59b");
+            check(!strncmp(D.reply, "err ", 4) && strstr(D.reply, "releasing it again failed") && !strcmp(D.st, "owner") &&
+                  M->holder == p120 && !strcmp(status("120"), "owner") && rc_sw == 0 && strstr(psw, "already has the panel"),
+                  "PH-59b then the take ends: '%s'; the status asked meanwhile '%s' (unanswered while paused %d); master "
+                  "%d; status now '%s'; qdev-panelctl switch 120 exit %d '%s'", D.reply, D.st, D.st_pending, M->holder,
+                  status("120"), rc_sw, psw);
+            request_within("120", "panel take", r, sizeof(r), 5000);
+            check(!strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120, "PH-59b then the owner's take sets its "
+                  "mode: '%s'; master %d, scan %d", r, M->holder, M->scan);
+        }
+        /* PH-59c: an explicit "panel release" (KX_RELEASE) paused right after its successful DROP_MASTER: as PH-59a
+         * meanwhile (PH-33 keeps "owner" while its CRTC off, before the drop, is latched); then "ok released", the
+         * status asked meanwhile "standby", the record "none" */
+        {
+            dropped_t D = dropped_run("120", p120, "panel release", true, "ph59c");
+            check(D.entered && D.holder_during == -1, "PH-59c setup: panel release paused after its DROP_MASTER (entered "
+                  "%d): master %d", D.entered, D.holder_during);
+            check(D.st_pending && D.rc_st != 0 && !strstr(D.pst, "instance=owner") && D.rc_sw != 0 &&
+                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed"),
+                  "PH-59c while paused after DROP_MASTER: panel status not answered (%d); qdev-panelctl status exit %d "
+                  "'%s'; qdev-panelctl switch 120 exit %d '%s' (no held success, nothing changed)", D.st_pending, D.rc_st,
+                  D.pst, D.rc_sw, D.psw);
+            check_dropped_served(&D, "PH-59c");
+            check(!strcmp(D.reply, "ok released") && !strcmp(D.st, "standby") && M->holder == -1 &&
+                  wait_owner("none\n", 1000), "PH-59c then: '%s'; the status asked meanwhile '%s' (after %.0f ms); master "
+                  "%d; display-owner '%s'", D.reply, D.st, D.st_ms, M->holder, owner());
         }
 
         /* PH-39: a returned pthread_create failure must never fall back to the main loop, for either a take or a
