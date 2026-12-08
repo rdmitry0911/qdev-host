@@ -118,6 +118,10 @@ static char *pvg_handle_path(void *h, const char *sym);
 #define AGFX_LOG_INITIAL_COUNT  10
 #define AGFX_LOG_INTERVAL       60
 #define AGFX_LOG_QUEUE_LIMIT    8192
+/* D-PLUGIN-LOG-WARN-ADMIT: the limit bounds the verbose levels; WARN and ERROR are admitted past it, in order (QMetal's
+ * ML logger rule, ml_async_logger_enqueue: a zero-error gate reads them), up to this hard bound - past it they are
+ * dropped too, counted and reported as an [ERROR] line.  At most twice the verbose limit's entries. */
+#define AGFX_LOG_QUEUE_HARD_LIMIT (2 * AGFX_LOG_QUEUE_LIMIT)
 #define AGFX_DISPLAY_FRAME_INTERVAL_MS  100  /* ~10Hz, matches reference */
 #define AGFX_QUIT_STOP_LIMIT_MS 20000
 #define AGFX_QUIT_NOTICE_LIMIT_MS 1000
@@ -246,12 +250,18 @@ static bool pvg_host_open(PvgState *s)
     return s && pvg_atomic_read(&s->host_open);
 }
 
+/* a device log line's level, as the host log takes it: [ERROR] 0, [WARN] 1, otherwise 2 */
+static int pvg_log_text_level(const char *text)
+{
+    return strstr(text, "[ERROR]") ? 0 : strstr(text, "[WARN]") ? 1 : 2;
+}
+
 static void pvg_log_sink(PvgState *s, const char *text)
 {
     /* outside the host-services window the device log goes to stderr */
     if (s && s->log_to_host && s->host_ops && pvg_host_open(s)) {
         size_t n = strlen(text);
-        int level = strstr(text, "[ERROR]") ? 0 : strstr(text, "[WARN]") ? 1 : 2;
+        int level = pvg_log_text_level(text);
 
         while (n && text[n - 1] == '\n') {
             n--;
@@ -276,9 +286,9 @@ static void *pvg_log_thread(void *opaque)
     pthread_mutex_lock(&s->log_lock);
     for (;;) {
         PvgLogEntry *entry = s->log_head;
-        uint64_t dropped = s->log_dropped;
+        uint64_t dropped = s->log_dropped, dropped_severe = s->log_dropped_severe;
 
-        if (!entry && !dropped) {
+        if (!entry && !dropped && !dropped_severe) {
             if (s->log_stop) {
                 break;
             }
@@ -293,12 +303,21 @@ static void *pvg_log_thread(void *opaque)
             s->log_depth--;
         }
         s->log_dropped = 0;
+        s->log_dropped_severe = 0;
         pthread_mutex_unlock(&s->log_lock);
         if (dropped) {
             char line[96];
 
             snprintf(line, sizeof(line), "[uniq-vgpu-ml][logger] dropped %" PRIu64
                      " log lines\n", dropped);
+            pvg_log_sink(s, line);
+        }
+        if (dropped_severe) {                    /* D-PLUGIN-LOG-WARN-ADMIT: a lost WARN/ERROR is an error */
+            char line[160];
+
+            snprintf(line, sizeof(line), "[uniq-vgpu-ml][logger][ERROR] dropped %" PRIu64
+                     " WARN/ERROR log lines at the queue's hard bound (%u records)\n", dropped_severe,
+                     (unsigned)AGFX_LOG_QUEUE_HARD_LIMIT);
             pvg_log_sink(s, line);
         }
         if (entry) {
@@ -349,17 +368,26 @@ static void pvg_enqueue_log_owned(PvgState *s, char *text)
         return;
     }
     pthread_mutex_lock(&s->log_lock);
-    if (s->log_stop || s->log_depth >= AGFX_LOG_QUEUE_LIMIT) {
-        if (s->log_stop) {
+    if (s->log_stop) {
+        pthread_mutex_unlock(&s->log_lock);
+        pvg_log_sink(s, text);
+        g_free(text);
+        return;
+    }
+    if (s->log_depth >= AGFX_LOG_QUEUE_LIMIT) {
+        /* D-PLUGIN-LOG-WARN-ADMIT: past the limit only WARN and ERROR, up to the hard bound */
+        bool severe = pvg_log_text_level(text) < 2;
+
+        if (!severe || s->log_depth >= AGFX_LOG_QUEUE_HARD_LIMIT) {
+            if (severe) {
+                s->log_dropped_severe++;
+            } else {
+                s->log_dropped++;
+            }
             pthread_mutex_unlock(&s->log_lock);
-            pvg_log_sink(s, text);
             g_free(text);
             return;
         }
-        s->log_dropped++;
-        pthread_mutex_unlock(&s->log_lock);
-        g_free(text);
-        return;
     }
     entry = g_new0(PvgLogEntry, 1);
     entry->text = text;
