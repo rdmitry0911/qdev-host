@@ -105,6 +105,18 @@ void kms_update_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride)
             "here: unreachable test-double operation\n");
     abort();
 }
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a) (kms-sink.h): this double has no zero-copy flip refusals, so nothing is
+ * ever escalated: the hook is recorded nowhere, nothing is owed, and the escalation's worker call is unreachable here.
+ * The real path is kms-zc-scale-host-test's SH-18/18b/18c against the real sink; this is not that evidence. */
+void kms_set_escalate(kms_t *k, void (*ask)(void *), void *ctx) { (void)k; (void)ask; (void)ctx; }
+bool kms_escalation_owed(const kms_t *k) { (void)k; return false; }
+void kms_escalate_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride)
+{
+    (void)k; (void)pix; (void)stride;
+    fprintf(stderr, "kms-host-fetch-contract double: kms_escalate_snapshot reached, but kms_escalation_owed is false "
+            "here: unreachable test-double operation\n");
+    abort();
+}
 void kms_cursor(kms_t *k, const uint32_t *p, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy,
                 bool d, bool v, int32_t x, int32_t y)
 { (void)k; (void)p; (void)w; (void)h; (void)hx; (void)hy; (void)d; (void)v; (void)x; (void)y; }
