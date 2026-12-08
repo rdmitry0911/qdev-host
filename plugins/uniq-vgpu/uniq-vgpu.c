@@ -3865,7 +3865,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         return r;
     }
     if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) ||
-        !env->host_ops || env->host_ops->size < sizeof(qdp_host_ops) ||
+        !env->host_ops || env->host_ops->size < offsetof(qdp_host_ops, log) + sizeof(env->host_ops->log) ||
         !env->host_ops->irq_trigger || !env->host_ops->frame_ready ||
         !env->host_ops->cursor_changed || !env->host_ops->log) {
         fprintf(stderr, "[uniq-vgpu-ml] [ERROR] the host provides no qdp v2 host services "
