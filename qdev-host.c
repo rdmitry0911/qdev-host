@@ -729,10 +729,12 @@ static gboolean disp_tick(gpointer data)
     if (disp_fetch_shut()) return G_SOURCE_CONTINUE;   /* the next tick after the flip's vblank / kx_done fetches */
     qdp_scanout now;
     if (!ops->get_scanout(priv, &now)) return G_SOURCE_CONTINUE;
+    bool first = false;
     if (disp_set_mode(&now)) {
         if (!disp.cur.enabled) return G_SOURCE_CONTINUE;
         /* first frame: everything is damage */
         memset(disp.shadow, 0xff, (size_t)now.width * 4 * now.height);
+        first = true;
     }
     if (!disp.cur.enabled) return G_SOURCE_CONTINUE;
     /* nobody needs damage rectangles: zero-copy KMS reads the memfd itself, no Display1 listener
@@ -743,6 +745,10 @@ static gboolean disp_tick(gpointer data)
     int x, y, w, h;
     double t0 = now_s();
     bool dmg = disp_damage(&x, &y, &w, &h);
+    /* L118 R3 (audit HOLD 20261208T082104Z): a shadow refilled with the 0xff sentinel - a mode's first frame, a stale
+     * shadow (kx_done after a KX_SCANOUT, a zero-copy stretch) - cannot tell an all-0xffffffff pixel from no change:
+     * the compare only refreshes it and the whole frame is the damage */
+    if (first || baseline) { x = 0; y = 0; w = (int)disp.cur.width; h = (int)disp.cur.height; dmg = true; }
     double tc = now_s() - t0;
     tstat.ticks++; tstat.cmp_sum += tc; if (tc > tstat.cmp_max) tstat.cmp_max = tc;
     if (dmg) {
@@ -1568,6 +1574,11 @@ static gboolean kx_done(gpointer data)
             disp.cur.stride == kx.sc.stride)
             kms_set_source(kms, disp.pix, disp.cur.stride);
         g_clear_pointer(&kx.snap, g_bytes_unref);
+        /* R3 (audit HOLD 20261208T082104Z): the polling tick that began this KX_SCANOUT compared the live mapping
+         * after the snapshot was made and fed what it found to a held sink, which drops it (kms_sink_update): a write
+         * in between went into the shadow, never onto the screen.  The shadow no longer matches what the sink shows:
+         * stale - the next tick (fetch open again) feeds the whole frame from the live mapping, on this loop */
+        if (disp.shadow) disp.shadow_stale = true;
         break;
     case KX_HANDBACK: case KX_NONE: break;
     }
