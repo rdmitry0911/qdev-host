@@ -94,6 +94,8 @@
  *   PH-38 the deferred reply's client, the take's SET_MASTER latched: (a) a half-closed client gets the answer; (b) a
  *         client gone before it: the take completes and is recorded, the instance serves on; (c) SIGTERM meanwhile:
  *         the instance waits for the transition, exits 0, master dropped with the close, display-owner not naming it
+ *   PH-39 one failed pthread_create for a panel transition: do not run the transition on the BAR0-serving loop; reply
+ *         with an error or log startup/hand-back failure, unhold the sink and retain the actual owner state.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -101,6 +103,7 @@
 #undef main
 #include <sys/wait.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <poll.h>
 #include <fcntl.h>
 #include "panel-owner.h"
@@ -142,6 +145,22 @@ static void check(bool ok, const char *what, ...)
 
 static char dir[256], owner_file[300], panelctl[512];
 static struct kp_model *M;
+
+/* Fault boundary for PH-39 only: fail exactly one transition worker creation in one child.  All other thread creation,
+ * including the production host logger, goes to libc.  The shared latch lets the parent wait for the injected failure. */
+typedef struct { int target_pid, kind, armed, entered; } thread_failure_t;
+static thread_failure_t *thread_failure;
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
+{
+    if (thread_failure && start == kx_thread && thread_failure->kind == (int)kx.kind &&
+        (thread_failure->target_pid == -2 || thread_failure->target_pid == getpid()) &&
+        __atomic_exchange_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&thread_failure->entered, 1, __ATOMIC_SEQ_CST);
+        return EAGAIN;
+    }
+    return __real_pthread_create(thread, attr, start, arg);
+}
 
 /* ------------------------------------------------------------------ an instance (child process) */
 static int stall_ms;                               /* PH-15: the instance's main loop is busy this long once it runs */
@@ -436,6 +455,18 @@ static bool latch_wait_entered(int ms)
     return false;
 }
 static void latch_open(void) { __atomic_store_n(&M->latch_release, 1, __ATOMIC_SEQ_CST); }
+static void fail_worker_arm(int pid, kx_kind_t kind)
+{
+    thread_failure->target_pid = pid; thread_failure->kind = kind;
+    __atomic_store_n(&thread_failure->entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&thread_failure->armed, 1, __ATOMIC_SEQ_CST);
+}
+static bool fail_worker_wait(int ms)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(5000))
+        if (__atomic_load_n(&thread_failure->entered, __ATOMIC_SEQ_CST)) return true;
+    return false;
+}
 static bool wait_exit(pid_t p, int ms, int *st)
 {
     for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(10000)) if (waitpid(p, st, WNOHANG) == p) return true;
@@ -494,6 +525,39 @@ static void check_latched(const latched_t *L, const char *ph, const char *what, 
           "keep coming): %d", ph, what, L->during);
 }
 
+/* A single worker-create failure while its modeled KMS call would block. The test opens the latch on RED as well. */
+static void check_worker_failure(const char *id, pid_t pid, kx_kind_t kind, const char *line,
+                                 int latch_op, const char *expected_status, int expected_holder,
+                                 const char *expected_owner, const char *tag)
+{
+    char guest_log[400], reply[PANEL_REPLY_MAX], st_reply[PANEL_REPLY_MAX];
+    latch_arm(pid, latch_op);
+    fail_worker_arm(pid, kind);
+    areq_t req = async_request_hc(id, line, 0, 5000, true); /* reply after half-close */
+    bool injected = fail_worker_wait(2000);
+    snprintf(guest_log, sizeof(guest_log), "%s/%s-guest.log", dir, tag);
+    pid_t g = bar0_guest(id, 0, 3, 250, 10, guest_log);
+    areq_t st = async_request(id, "panel status", 0, 500);
+    int gst = 0;
+    bool guest_done = wait_exit(g, 1500, &gst);
+    double st_ms = async_result(st, st_reply, sizeof(st_reply));
+    bool entered = __atomic_load_n(&M->latch_entered, __ATOMIC_SEQ_CST);
+    int holder_during = M->holder;
+    char owner_during[64]; snprintf(owner_during, sizeof(owner_during), "%s", owner());
+    latch_open();
+    if (!guest_done) waitpid(g, &gst, 0);
+    guest_t gr = bar0_result(-1, guest_log);
+    gr.rc = WIFEXITED(gst) ? WEXITSTATUS(gst) : 128;
+    double req_ms = async_result(req, reply, sizeof(reply));
+    check(injected && !entered && guest_done && gr.rc == 0 && gr.fails == 0 && gr.reads == 3 &&
+          gr.max_ms <= 250 && st_ms <= 500 && !strcmp(st_reply, expected_status) &&
+          holder_during == expected_holder && !strcmp(owner_during, expected_owner) &&
+          !strncmp(reply, "err ", 4) && strstr(reply, "thread") && req_ms <= 1000,
+          "%s create failure: injected %d, ioctl-entered %d, guest %d/%d reads rc %d, status '%s' %.0f ms, "
+          "holder %d owner '%s', reply '%s' %.0f ms", tag, injected, entered, guest_done, gr.reads, gr.rc,
+          st_reply, st_ms, holder_during, owner_during, reply, req_ms);
+}
+
 /* the index of the last master event (op, id) at or after from; -1 none */
 static int ev_find(int from, char op, int id)
 {
@@ -528,6 +592,8 @@ int main(int argc, char **argv)
     setenv("QDEV_PANEL_OWNER_FILE", owner_file, 1);
     setenv("QDEV_PANEL_SOCKETS", tmpl, 1);
     M = kpt_shared_init();
+    thread_failure = mmap(NULL, sizeof(*thread_failure), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (thread_failure == MAP_FAILED) { perror("mmap thread failure"); return 2; }
     char r[PANEL_REPLY_MAX], out[1024];
 
     /* PH-01 */
@@ -1050,6 +1116,87 @@ int main(int argc, char **argv)
         check_latched(&L, "PH-34", "lease", "owner", true);
         request_within("120", "panel release", r, sizeof(r), 5000);
         check(!strcmp(r, "ok released") && M->holder == -1, "PH-34 then panel release (the lease ended first): '%s'", r);
+
+        /* PH-39: a returned pthread_create failure must never fall back to the main loop, for either a take or a
+         * release.  The real vfio-user client and a half-closed control client are observed before opening the latch.
+         * Restore the setup even after RED, when the old synchronous fallback completed after the latch opened. */
+        check_worker_failure("120", p120, KX_TAKE, "panel take", KP_LATCH_SET_MASTER, "standby", -1, "none\n", "PH-39a");
+        if (M->holder == p120) request_within("120", "panel release", r, sizeof(r), 5000);
+        request_within("120", "panel take", r, sizeof(r), 5000);
+        check(M->holder == p120 && !strcmp(owner(), "120\n"), "PH-39a a later normal take works: '%s'", r);
+        check_worker_failure("120", p120, KX_RELEASE, "panel release", KP_LATCH_CRTC_OFF, "owner", p120, "120\n", "PH-39b");
+        if (M->holder == p120) request_within("120", "panel release", r, sizeof(r), 5000);
+
+        /* Startup has no control client to answer. A failed worker must leave the new instance standby and serving
+         * BAR0; it must not enter the modeled SET_MASTER. Open the latch before collecting actors on RED. */
+        char log123[400], guest123[400], stat123[PANEL_REPLY_MAX] = "(no answer)";
+        snprintf(log123, sizeof(log123), "%s/123.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log123);
+        latch_arm(-2, KP_LATCH_SET_MASTER);
+        fail_worker_arm(-2, KX_START);
+        pid_t p123 = spawn("123", "gpu0r", 1, false);
+        log_to[0] = 0;
+        snprintf(vs, sizeof(vs), "%s/123-gpu0r/dev.sock", dir);
+        bool sock123 = wait_path(vs, 3000), fail123 = fail_worker_wait(3000);
+        snprintf(guest123, sizeof(guest123), "%s/ph39c-guest.log", dir);
+        pid_t g123 = bar0_guest("123", 0, 3, 250, 10, guest123);
+        bool st123 = request_within("123", "panel status", stat123, sizeof(stat123), 500);
+        int gs123 = 0;
+        bool gd123 = wait_exit(g123, 1500, &gs123);
+        bool entered123 = __atomic_load_n(&M->latch_entered, __ATOMIC_SEQ_CST);
+        int holder123 = M->holder;
+        char owner123[64]; snprintf(owner123, sizeof(owner123), "%s", owner());
+        latch_open();
+        if (!gd123) waitpid(g123, &gs123, 0);
+        guest_t gr123 = bar0_result(-1, guest123);
+        gr123.rc = WIFEXITED(gs123) ? WEXITSTATUS(gs123) : 128;
+        check(sock123 && fail123 && !entered123 && st123 && !strcmp(stat123, "standby") && gd123 &&
+              gr123.rc == 0 && gr123.reads == 3 && gr123.fails == 0 && holder123 == -1 &&
+              !strcmp(owner123, "none\n") && log_has(log123, "thread", 500),
+              "PH-39c start: failed %d, ioctl-entered %d, status '%s', guest %d/%d rc %d, holder %d owner '%s'",
+              fail123, entered123, stat123, gd123, gr123.reads, gr123.rc, holder123, owner123);
+        for (double tw = now_ms(); M->holder != p123 && now_ms() - tw < 300;) usleep(10000);
+        if (M->holder == p123) request_within("123", "panel release", r, sizeof(r), 5000);
+        request_within("123", "panel take", r, sizeof(r), 5000);
+        check(M->holder == p123 && !strcmp(owner(), "123\n"), "PH-39c a later normal take works: '%s'", r);
+        request_within("123", "panel release", r, sizeof(r), 5000);
+        kill(p123, SIGTERM); reap(p123, false);
+
+        /* Failed hand-back creation follows a start whose previous owner released and whose own present was refused.
+         * Latch the previous owner's SET_MASTER: on RED the synchronous socket wait blocks this instance's BAR0. */
+        request_within("120", "panel take", r, sizeof(r), 5000);
+        char log124[400], guest124[400], stat124[PANEL_REPLY_MAX] = "(no answer)";
+        snprintf(log124, sizeof(log124), "%s/124.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log124);
+        latch_arm(p120, KP_LATCH_SET_MASTER);
+        fail_worker_arm(-2, KX_HANDBACK);
+        init_ms = 600;
+        pid_t p124 = spawn("124", "gpu0r", 1, false);
+        init_ms = 0; log_to[0] = 0;
+        M->refuse_setcrtc = p124;
+        snprintf(vs, sizeof(vs), "%s/124-gpu0r/dev.sock", dir);
+        bool sock124 = wait_path(vs, 3000), fail124 = fail_worker_wait(6000);
+        snprintf(guest124, sizeof(guest124), "%s/ph39d-guest.log", dir);
+        pid_t g124 = bar0_guest("124", 0, 3, 250, 10, guest124);
+        bool st124 = request_within("124", "panel status", stat124, sizeof(stat124), 500);
+        int gs124 = 0;
+        bool gd124 = wait_exit(g124, 1500, &gs124);
+        bool entered124 = __atomic_load_n(&M->latch_entered, __ATOMIC_SEQ_CST);
+        int holder124 = M->holder;
+        char owner124[64]; snprintf(owner124, sizeof(owner124), "%s", owner());
+        latch_open();
+        if (!gd124) waitpid(g124, &gs124, 0);
+        guest_t gr124 = bar0_result(-1, guest124);
+        gr124.rc = WIFEXITED(gs124) ? WEXITSTATUS(gs124) : 128;
+        check(sock124 && fail124 && !entered124 && st124 && !strcmp(stat124, "standby") && gd124 &&
+              gr124.rc == 0 && gr124.reads == 3 && gr124.fails == 0 && holder124 == -1 &&
+              !strcmp(owner124, "none\n") && log_has(log124, "hand-back", 500) && log_has(log124, "thread", 0),
+              "PH-39d hand-back: failed %d, previous ioctl-entered %d, status '%s', guest %d/%d rc %d, holder %d owner '%s'",
+              fail124, entered124, stat124, gd124, gr124.reads, gr124.rc, holder124, owner124);
+        M->refuse_setcrtc = -1;
+        for (double tw = now_ms(); M->holder != p120 && now_ms() - tw < 300;) usleep(10000);
+        if (M->holder != p120) request_within("120", "panel take", r, sizeof(r), 5000);
+        kill(p124, SIGTERM); reap(p124, false);
 
         /* PH-35 the start's take (--kms): its SET_MASTER latched */
         latch_arm(-2, KP_LATCH_SET_MASTER);
