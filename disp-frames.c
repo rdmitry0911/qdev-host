@@ -52,6 +52,15 @@ struct dframes {
     /* the cursor: the hotspot of the last image, the pointer of the last MouseSet */
     int32_t hot_x, hot_y, px, py;
     bool cvisible;
+    /* L118 U6b-2 R4: the slot custody (disp-frames.h).  rx_gen: the ScanoutMap and Disable calls received on the current
+     * listener connection (the producer's generation); said_gen: the last one FetchReady named.  reg: registrations so
+     * far; shown_reg: the registration whose frame the sink was last given (0: none, or turned off).  retired: listener
+     * connections of earlier registrations kept open while the sink may still scan one of their slots. */
+    guint custody_id;
+    uint32_t rx_gen, said_gen;
+    unsigned reg, shown_reg;
+    GPtrArray *retired;
+    guint off_retry;
 };
 
 /* ------------------------------------------------------------------ lifetime of the async operations */
@@ -70,9 +79,11 @@ static dframes_t *op_take(op_t *o, bool *current)
     g_free(o);
     return f;
 }
+static void conns_close_free(GPtrArray *a);
 static void unref(dframes_t *f)
 {
     if (--f->ref) return;
+    if (f->retired) conns_close_free(f->retired);   /* none by then: dframes_free closed or handed them on */
     g_free(f->path); g_free(f->addr); g_free(f->tag);
     g_free(f);
 }
@@ -129,6 +140,7 @@ static gboolean on_scanout_map(QemuDBusDisplay1ListenerUnixMap *obj, GDBusMethod
                                GVariant *handle, guint offset, guint w, guint h, guint stride, guint fmt, gpointer data)
 {
     dframes_t *f = data;
+    f->rx_gen++;                          /* U6b-2 R4: every ScanoutMap received is a generation, also a refused one */
     GError *err = NULL;
     int fd = fdl ? g_unix_fd_list_get(fdl, g_variant_get_handle(handle), &err) : -1;
     if (fd < 0) {
@@ -163,6 +175,7 @@ static gboolean on_scanout_map(QemuDBusDisplay1ListenerUnixMap *obj, GDBusMethod
     g_free(f->buf); f->buf = NULL;        /* an inline scanout before it is no longer the sink's */
     f->pix = pix; f->w = w; f->h = h; f->stride = stride;
     f->on = f->mapped = true; f->invalid_said = false;
+    f->shown_reg = f->reg;
     qemu_dbus_display1_listener_unix_map_complete_scanout_map(obj, inv, NULL);
     return TRUE;
 }
@@ -194,6 +207,7 @@ static gboolean on_scanout(QemuDBusDisplay1Listener *obj, GDBusMethodInvocation 
     g_free(f->buf);
     f->buf = nb; f->pix = nb; f->w = w; f->h = h; f->stride = stride;
     f->on = true; f->mapped = false; f->invalid_said = false;
+    f->shown_reg = f->reg;
     qemu_dbus_display1_listener_complete_scanout(obj, inv);
     return TRUE;
 }
@@ -220,6 +234,7 @@ static gboolean on_update(QemuDBusDisplay1Listener *obj, GDBusMethodInvocation *
 }
 static gboolean on_disable(QemuDBusDisplay1Listener *obj, GDBusMethodInvocation *inv, gpointer data)
 {
+    ((dframes_t *)data)->rx_gen++;        /* U6b-2 R4: a generation */
     frames_off(data);
     qemu_dbus_display1_listener_complete_disable(obj, inv);
     return TRUE;
@@ -254,6 +269,98 @@ static gboolean on_mouse_set(QemuDBusDisplay1Listener *obj, GDBusMethodInvocatio
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ L118 U6b-2 R4: the slot custody (disp-frames.h) */
+#define CUSTODY_IFACE "org.uniqvgpu.SlotCustody1"
+#define CUSTODY_VERSION 1u
+static const char custody_xml[] =
+    "<node><interface name='" CUSTODY_IFACE "'>"
+    "<signal name='FetchReady'><arg name='generation' type='u'/></signal>"
+    "<property name='Version' type='u' access='read'/>"
+    "</interface></node>";
+static GVariant *custody_get(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
+                             const gchar *prop, GError **err, gpointer data)
+{
+    if (!strcmp(prop, "Version")) return g_variant_new_uint32(CUSTODY_VERSION);
+    g_set_error(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY, "no property %s", prop);
+    return NULL;
+}
+static const GDBusInterfaceVTable custody_vtable = { NULL, custody_get, NULL, { 0 } };
+static GDBusInterfaceInfo *custody_info(void)
+{
+    static GDBusInterfaceInfo *info;
+    if (!info) {
+        GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(custody_xml, NULL);   /* a constant: cannot fail */
+        info = g_dbus_interface_info_ref(node->interfaces[0]);
+        g_dbus_node_info_unref(node);
+    }
+    return info;
+}
+/* FetchReady(the generations received) on the current listener connection, once per generation */
+static void custody_say(dframes_t *f)
+{
+    if (!f->lconn || !f->custody_id || f->rx_gen == f->said_gen) return;
+    GError *err = NULL;
+    if (g_dbus_connection_emit_signal(f->lconn, NULL, LISTENER_PATH, CUSTODY_IFACE, "FetchReady",
+                                      g_variant_new("(u)", f->rx_gen), &err))
+        f->said_gen = f->rx_gen;
+    else                                  /* the connection is going: its close is the producer's release */
+        FLOG(f, "FetchReady(%u): %s", f->rx_gen, err->message);
+    g_clear_error(&err);
+}
+static void conns_close(GPtrArray *a)
+{
+    for (guint i = 0; i < a->len; i++) g_dbus_connection_close(g_ptr_array_index(a, i), NULL, NULL, NULL);
+    g_ptr_array_set_size(a, 0);
+}
+static void conns_close_free(GPtrArray *a) { conns_close(a); g_ptr_array_unref(a); }
+/* a close after a FetchReady: GDBus's worker gives a pending close precedence over queued messages (gdbusprivate.c
+ * continue_writing), so the signal is flushed first; the connection's reference is the callback's */
+static void flushed_close_cb(GObject *src, GAsyncResult *res, gpointer data)
+{
+    GDBusConnection *c = data;
+    g_dbus_connection_flush_finish(c, res, NULL);   /* an error: the connection is going anyway */
+    g_dbus_connection_close(c, NULL, NULL, NULL);
+    g_object_unref(c);
+}
+static void close_flushed(GDBusConnection *c) { g_dbus_connection_flush(c, NULL, flushed_close_cb, c); }
+static gboolean close_later_cb(gpointer data)
+{
+    conns_close_free(data);
+    return G_SOURCE_REMOVE;
+}
+static void unexport(gpointer skel, dframes_t *f);
+/* the listener connection out of the receiver (no export, no handler of ours on it); the reference is the caller's */
+static GDBusConnection *lconn_detach(dframes_t *f)
+{
+    GDBusConnection *c = f->lconn;
+    if (!c) return NULL;
+    if (f->custody_id) { g_dbus_connection_unregister_object(c, f->custody_id); f->custody_id = 0; }
+    if (f->listener) { unexport(f->listener, f); g_clear_object(&f->listener); }
+    if (f->map) { unexport(f->map, f); g_clear_object(&f->map); }
+    g_signal_handlers_disconnect_by_data(c, f);
+    f->lconn = NULL;
+    return c;
+}
+static gboolean off_retry_cb(gpointer data)
+{
+    dframes_t *f = data;
+    f->off_retry = 0;
+    if (!f->on && kms_zero_copy(f->k)) kms_scanout(f->k, NULL, 0, 0, 0, false, -1, 0);
+    return G_SOURCE_REMOVE;
+}
+/* kms-sink's fetch_ready: the sink's acknowledged terminal (kms-sink.c zc_ready: nothing of ours in flight - a later flip
+ * completed, the CRTC off acknowledged, a display exit acknowledged, or nothing to wait for).  The only release. */
+static void frames_fetch_ready(void *ctx)
+{
+    dframes_t *f = ctx;
+    if (!f->on && kms_zero_copy(f->k)) {  /* the off was refused: the slot is still scanned; the off is retried */
+        if (!f->off_retry) f->off_retry = g_timeout_add(DFRAMES_RETRY_SLOW_MS, off_retry_cb, f);
+        return;
+    }
+    if (f->retired->len && (f->shown_reg == f->reg || !f->on)) conns_close(f->retired);   /* no earlier slot shown */
+    custody_say(f);
+}
+
 /* ------------------------------------------------------------------ the connection */
 static void attempt_start(dframes_t *f);
 static void unexport(gpointer skel, dframes_t *f)
@@ -275,6 +382,15 @@ static void conn_drop(dframes_t *f)
     f->gen++;
     if (f->cancel) { g_cancellable_cancel(f->cancel); g_clear_object(&f->cancel); }
     if (f->attempt_timer) { g_source_remove(f->attempt_timer); f->attempt_timer = 0; }
+    /* U6b-2 R4: a listener connection still open while the sink shows a slot of its registration (or an off of it was
+     * refused) is kept open, without exports: the producer releases a custody listener's slot when that connection is
+     * closed by us.  It is closed once the sink shows nothing of it (frames_fetch_ready) or at dframes_free. */
+    if (f->lconn && !f->dead && !g_dbus_connection_is_closed(f->lconn) && f->reg && f->shown_reg == f->reg &&
+        (f->on || kms_zero_copy(f->k))) {
+        g_ptr_array_add(f->retired, lconn_detach(f));
+        FLOG(f, "%s: the listener connection kept open until the sink no longer shows its slot", f->path);
+    }
+    if (f->custody_id) { g_dbus_connection_unregister_object(f->lconn, f->custody_id); f->custody_id = 0; }
     if (f->listener) { unexport(f->listener, f); g_clear_object(&f->listener); }
     if (f->map) { unexport(f->map, f); g_clear_object(&f->map); }
     close_conn(&f->lconn, f);
@@ -333,7 +449,7 @@ static void lconn_ready(GObject *src, GAsyncResult *res, gpointer data)
     }
     f->lconn = lc;
     g_signal_connect(lc, "closed", G_CALLBACK(on_closed), f);
-    static const char *const ifaces[] = { "org.qemu.Display1.Listener.Unix.Map", NULL };
+    static const char *const ifaces[] = { "org.qemu.Display1.Listener.Unix.Map", CUSTODY_IFACE, NULL };
     f->listener = qemu_dbus_display1_listener_skeleton_new();
     qemu_dbus_display1_listener_set_interfaces(f->listener, ifaces);
     g_signal_connect(f->listener, "handle-scanout", G_CALLBACK(on_scanout), f);
@@ -345,19 +461,23 @@ static void lconn_ready(GObject *src, GAsyncResult *res, gpointer data)
     g_signal_connect(f->map, "handle-scanout-map", G_CALLBACK(on_scanout_map), f);
     g_signal_connect(f->map, "handle-update-map", G_CALLBACK(on_update_map), f);
     if (!g_dbus_interface_skeleton_export(G_DBUS_INTERFACE_SKELETON(f->listener), lc, LISTENER_PATH, &err) ||
-        !g_dbus_interface_skeleton_export(G_DBUS_INTERFACE_SKELETON(f->map), lc, LISTENER_PATH, &err)) {
+        !g_dbus_interface_skeleton_export(G_DBUS_INTERFACE_SKELETON(f->map), lc, LISTENER_PATH, &err) ||
+        !(f->custody_id = g_dbus_connection_register_object(lc, LISTENER_PATH, custody_info(), &custody_vtable, f, NULL,
+                                                            &err))) {
         retry_later(f, "exporting the Listener", err ? err->message : "?");
         g_clear_error(&err);
         unref(f);
         return;
     }
+    f->reg++;                             /* U6b-2 R4: the producer counts generations per listener connection */
+    f->rx_gen = f->said_gen = 0;
     g_dbus_connection_start_message_processing(lc);
     if (f->attempt_timer) { g_source_remove(f->attempt_timer); f->attempt_timer = 0; }
     g_clear_object(&f->cancel);
     f->registered = true;
     f->first_fail = -1;
     f->fail_said = false;
-    FLOG(f, "%s: Listener registered (Unix.Map), attempt %u", f->path, f->attempts);
+    FLOG(f, "%s: Listener registered (Unix.Map, SlotCustody1), attempt %u", f->path, f->attempts);
     unref(f);
 }
 static void register_ready(GObject *src, GAsyncResult *res, gpointer data)
@@ -442,6 +562,8 @@ dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag)
     dframes_t *f = g_new0(dframes_t, 1);
     f->ref = 1; f->lsock = -1; f->mfd = -1; f->first_fail = -1;
     f->k = sink;
+    f->retired = g_ptr_array_new_with_free_func(g_object_unref);
+    kms_set_fetch_ready(sink, frames_fetch_ready, f);   /* U6b-2 R4: the sink's terminal, the only release */
     f->path = g_strdup(socket);
     f->tag = g_strdup(tag ? tag : "");
     char *esc = g_dbus_address_escape_value(socket);
@@ -456,9 +578,27 @@ void dframes_free(dframes_t *f)
     if (!f) return;
     f->dead = true;
     if (f->retry_src) { g_source_remove(f->retry_src); f->retry_src = 0; }
-    conn_drop(f);
-    if (f->on) kms_scanout(f->k, NULL, 0, 0, 0, false, -1, 0);   /* the sink holds no pointer into our memory */
+    if (f->off_retry) { g_source_remove(f->off_retry); f->off_retry = 0; }
+    kms_set_fetch_ready(f->k, NULL, NULL);
+    /* the sink's scanout off first (it then holds no pointer into our memory), while the listener connection is open */
+    if (f->on || kms_zero_copy(f->k)) kms_scanout(f->k, NULL, 0, 0, 0, false, -1, 0);
     f->on = f->mapped = false;
+    if (!kms_zero_copy(f->k)) {
+        /* U6b-2 R4: acknowledged - the producer's slots are released: FetchReady, then the closes (that one flushed) */
+        custody_say(f);
+        conns_close(f->retired);
+        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) close_flushed(lconn_detach(f));
+    } else {
+        /* refused: the slot is still scanned.  No FetchReady; the listener connections are closed (the producer's release)
+         * only after the caller's kms_close removed the sink's imports and frame buffers (frames_stop, qdev-disp.c),
+         * from the loop after this call returns */
+        GPtrArray *later = g_ptr_array_new_with_free_func(g_object_unref);
+        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) g_ptr_array_add(later, lconn_detach(f));
+        while (f->retired->len) g_ptr_array_add(later, g_ptr_array_steal_index(f->retired, 0));
+        FLOG(f, "stopped with the slot's scanout off refused: its listener connection is closed after the sink");
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, close_later_cb, later, NULL);
+    }
+    conn_drop(f);
     frames_release(f);
     FLOG(f, "stopped");
     unref(f);
