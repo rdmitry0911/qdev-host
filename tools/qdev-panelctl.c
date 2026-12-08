@@ -20,7 +20,8 @@
  *                       PANEL_SOCKETS_DEFAULT: any device of the VM in the qdev-host unit layout
  *                       /run/qdev-host/<vmid>-<devid>/control.sock; /run/qdev-host/%v-gpu0r/control.sock names the GPU
  *                       device only)
- *   --timeout MS        bound of a "panel status" request (default 3000)
+ *   --timeout MS        bound of a "panel status" probe, at most 1000 (default 3000: 1000); "status" prints the probe's
+ *                       instance=owner|standby|waiting|ambiguous|unknown|gone|error (take-present R8 C6)
  *   --transition-timeout MS  bound of a "panel release" / "panel take" request (default PANEL_TRANSITION_MS, 60000):
  *                       the instance answers once its DRM side ended, which the kernel holds while another DRM client
  *                       holds a modeset lock (L124 D-PANELCTL-TIMEOUT: 3.6-32 s on the stand)
@@ -80,15 +81,37 @@ int main(int argc, char **argv)
         return r;
     }
     if (i < argc && !strcmp(argv[i], "status") && i + 1 == argc) {
-        char id[PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
+        char id[PANEL_ID_MAX], why[400];
         int r = panel_owner_read(file, id, sizeof(id));
         if (r < 0) { printf("display-owner=? (%s: %s)\n", file, strerror(-r)); return 1; }
         if (!id[0]) { printf("display-owner=none\n"); return 0; }
-        r = panel_resolve(tmpl, id, sock, sizeof(sock), timeout < 1000 ? timeout : 1000);
-        if (r) { printf("display-owner=%s instance=%s\n", id, r == -ENOENT ? "gone" : strerror(-r)); return 1; }
-        r = panel_request(sock, "panel status", rep, sizeof(rep), timeout);
-        printf("display-owner=%s instance=%s socket=%s\n", id, r ? strerror(-r) : rep, sock);
-        return !r && !strcmp(rep, "owner") ? 0 : 1;
+        /* take-present R8 C6: one probe (no second request); its answer is the status */
+        panel_probe_t p = panel_probe(tmpl, id, timeout < 1000 ? timeout : 1000);
+        switch (panel_decide(&p)) {
+        case PANEL_LIVE:
+            if (p.answered == 1) {
+                printf("display-owner=%s instance=%s socket=%s\n", id, p.owner ? "owner" : "standby", p.path);
+                return p.owner ? 0 : 1;
+            }
+            printf("display-owner=%s instance=ambiguous (more than one panel instance answers)\n", id);
+            return 1;
+        case PANEL_GONE:
+        case PANEL_SILENT:
+            printf("display-owner=%s instance=gone\n", id);
+            return 1;
+        case PANEL_HOLD:
+            if (p.seen == PANEL_SEEN_WAITING)
+                printf("display-owner=%s instance=waiting (%s: a panel transition is under way)\n", id, strerror(ETIMEDOUT));
+            else if (p.seen == PANEL_SEEN_AMBIGUOUS)
+                printf("display-owner=%s instance=ambiguous (more than one panel instance answers)\n", id);
+            else
+                printf("display-owner=%s instance=unknown (%s)\n", id, panel_probe_text(&p, why, sizeof(why)));
+            return 1;
+        case PANEL_ERROR:
+            printf("display-owner=%s instance=error (%s)\n", id, panel_probe_text(&p, why, sizeof(why)));
+            return 1;
+        }
+        return 1;
     }
     return usage();
 }

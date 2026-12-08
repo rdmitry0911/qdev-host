@@ -125,6 +125,7 @@ static struct {
     double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
     int handback_ms;               /* KX_HANDBACK: its bound */
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
+    char start_why[640];           /* KX_START, take-present R8: why the start ended with no take (-EINPROGRESS) */
     bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
     /* take-present R6 (audit HOLD 20261208T132555Z): a KX_TAKE begun by the owner - master held, no mode (a zero-copy
      * display-off, or a release whose DROP_MASTER was refused).  Taken by kx_begin on this loop before the thread
@@ -1226,39 +1227,73 @@ static gboolean panel_start_cb(gpointer data)
     kx_begin(KX_START, NULL);
     return G_SOURCE_REMOVE;
 }
+/* take-present R8 (R7 audit HOLD 20261208T145402Z finding 2; design rev 2 matrix row C7): each iteration probes the
+ * recorded owner once (panel_probe, while at least PANEL_START_PROBE_FLOOR_MS is left) and panel_start_step decides:
+ * a waiting / ambiguous / unprobed owner is waited for and, if never resolved by an answer or proof of absence within
+ * the start, the start ends standby with no take (-EINPROGRESS, kx.start_why); a bad socket template or id ends it so
+ * at once.  The sidecar only decides the silent rows (alive but does not answer yet). */
 static int panel_start_take(void)
 {
-    char cur[PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
+    char cur[PANEL_ID_MAX], rep[PANEL_REPLY_MAX], why[400] = "";   /* why: the last probe's reason */
     char *prev = kx.prev, *prev_sock = kx.prev_sock;   /* the owner that released the panel for this start */
     const size_t prev_n = sizeof(kx.prev), prev_sock_n = sizeof(kx.prev_sock);
     double deadline = kx.deadline;
     unsigned backoff_ms = 50;
-    bool said_wait = false, said_busy = false;
-    prev[0] = prev_sock[0] = 0;
+    bool said_wait = false, said_hold = false, said_busy = false;
+    panel_start_state_t st = { 0 };
+    prev[0] = prev_sock[0] = kx.start_why[0] = 0;
     for (;;) {
         const char *file = panel_owner_file();
         if (panel_owner_read(file, cur, sizeof(cur)) == 0 && cur[0] && !(panel.have_id && !strcmp(cur, panel.id))) {
             int left = left_ms(deadline);
-            int rr = left ? panel_resolve(panel_sockets_template(), cur, sock, sizeof(sock), left < 1000 ? left : 1000)
-                          : -ETIMEDOUT;
-            if (rr == 0 && (left = left_ms(deadline)) > 0) {
-                rr = panel_request(sock, "panel release", rep, sizeof(rep), left);
-                LOG("kms: the panel's owner %s (%s): panel release: %s", cur, sock, rr ? strerror(-rr) : rep);
-                /* R4 (audit HOLD 20261206T105349Z finding 1): any outcome but an exact "ok released" (an error, a
-                 * timeout, a short reply) may follow a release that happened: the owner is the hand-back target
-                 * either way, as panel_switch treats a refused or lost release */
-                snprintf(prev, prev_n, "%s", cur);
-                snprintf(prev_sock, prev_sock_n, "%s", sock);
-            } else if (panel_owner_alive(file, cur) && (left = left_ms(deadline)) > 0) {
-                if (!said_wait) LOG("kms: the panel's owner %s is alive but does not answer yet: waiting for it (within "
-                                    "the start's %d ms)", cur, PANEL_START_BUDGET_MS);
-                said_wait = true;
+            panel_probe_t p = { .seen = PANEL_SEEN_GONE };   /* (read only when probed) */
+            const bool probed = left >= PANEL_START_PROBE_FLOOR_MS;
+            if (probed) p = panel_probe(panel_sockets_template(), cur, left < 1000 ? left : 1000);
+            const bool live = panel_owner_alive(file, cur);
+            left = left_ms(deadline);
+            const panel_start_action_t a = panel_start_step(&st, probed ? &p : NULL, live, left);
+            const char *seen = probed ? panel_probe_text(&p, why, sizeof(why)) : "no time left for a probe";
+            switch (a) {
+            case PANEL_START_RELEASE_TAKE:
+                if (left > 0) {
+                    int rr = panel_request(p.path, "panel release", rep, sizeof(rep), left);
+                    LOG("kms: the panel's owner %s (%s): panel release: %s", cur, p.path, rr ? strerror(-rr) : rep);
+                    /* R4 (audit HOLD 20261206T105349Z finding 1): any outcome but an exact "ok released" (an error, a
+                     * timeout, a short reply) may follow a release that happened: the owner is the hand-back target
+                     * either way, as panel_switch treats a refused or lost release */
+                    snprintf(prev, prev_n, "%s", cur);
+                    snprintf(prev_sock, prev_sock_n, "%s", p.path);
+                } else {
+                    LOG("kms: the panel's recorded owner %s answered, but the start's time is spent (%s): taking the "
+                        "panel directly (the kernel refuses it busy if the owner holds it)", cur, seen);
+                }
+                break;
+            case PANEL_START_TAKE:
+                LOG("kms: the panel's recorded owner %s %s (%s): taking the panel directly", cur,
+                    live ? "did not answer in time" : "has no live instance", seen);
+                break;
+            case PANEL_START_WAIT:
+                if (probed && panel_decide(&p) != PANEL_SILENT && panel_decide(&p) != PANEL_GONE) {
+                    if (!said_hold) LOG("kms: the panel's owner %s: %s: waiting for it (within the start's %d ms)", cur,
+                                        seen, PANEL_START_BUDGET_MS);
+                    said_hold = true;
+                } else {
+                    if (!said_wait) LOG("kms: the panel's owner %s is alive but does not answer yet: waiting for it "
+                                        "(within the start's %d ms)", cur, PANEL_START_BUDGET_MS);
+                    said_wait = true;
+                }
                 g_usleep((gulong)(left < (int)backoff_ms ? left : (int)backoff_ms) * 1000);
                 continue;
-            } else {
-                LOG("kms: the panel's recorded owner %s %s (%s): taking the panel directly", cur,
-                    panel_owner_alive(file, cur) ? "did not answer in time" : "has no live instance",
-                    rr == -ENOENT ? "none answers" : strerror(-rr));
+            case PANEL_START_UNRESOLVED:
+                snprintf(kx.start_why, sizeof(kx.start_why), "the recorded owner %s's panel transition is unresolved "
+                         "within the start's %d ms (%s%s): no take, so as not to compete with it", cur,
+                         PANEL_START_BUDGET_MS, st.probed ? "its last probe: " : "", st.probed ? why : "it could not be "
+                         "probed");
+                return -EINPROGRESS;
+            case PANEL_START_CONFIG:
+                snprintf(kx.start_why, sizeof(kx.start_why), "the recorded owner %s cannot be probed: %s (a "
+                         "configuration error): no take", cur, seen);
+                return -EINPROGRESS;
             }
         }
         int r = kms_take(kms);
@@ -1277,10 +1312,14 @@ static int panel_start_take(void)
 /* on the main loop, after panel_start_take returned r0 (the sink was standby before it: opened standby) */
 static void panel_start_finish(int r0)
 {
-    char why[320];
+    char why[700];
     uint32_t w = 0, h = 0, hz = 0;
     {
-        int r = panel_take_finish(r0, false, true, kx.deadline, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* R5 */
+        /* take-present R8: -EINPROGRESS - the start made no take (unresolved recorded owner, or a configuration
+         * error): its reason; standby, and a hand-back if an earlier iteration had asked the owner to release */
+        int r = r0 == -EINPROGRESS ? (snprintf(why, sizeof(why), "%s", kx.start_why), r0)
+                                   : panel_take_finish(r0, false, true, kx.deadline, why, sizeof(why), &w, &h, &hz,
+                                                       &kx.tp);   /* R5 */
         if (r == 0) {
             LOG("kms: panel taken at start (%ux%u@%u)", w, h, hz);
             return;

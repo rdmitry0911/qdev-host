@@ -71,13 +71,12 @@ int panel_request(const char *socket_path, const char *line, char *reply, size_t
  * closed.  Same returns and bound as panel_request; on an error *fd is -1. */
 int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms);
 
-/* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
- * answers "owner" or "standby" (no live panel instance of that id) within timeout_ms; -EEXIST: more than one does
- * (path holds the first); -EINVAL: a bad id or template; -ENAMETOOLONG.  R3: timeout_ms bounds the whole resolution
- * (each probe gets what is left; once it is spent the sockets left are not probed).  Take-present R7 (L124 review
- * F1): -ETIMEDOUT instead of -ENOENT when none answered but a socket sent the interim PANEL_STATUS_WAITING line and no
- * final line in time (a live instance whose status waits for a panel transition: it may hold the panel).  A socket that
- * sends nothing (deaf, hung), a refused or reset connection or a non-panel answer stays -ENOENT (absent: PH-48). */
+/* The control socket of id's panel instance (see above).  Take-present R8: a thin wrapper over panel_probe (below) for
+ * the existing API and tests; no production caller decides with it.  0 with the path: exactly one socket answered
+ * "owner" or "standby"; -EEXIST: two or more answered; -ENOENT: none answers (silent or gone); -ETIMEDOUT: one is
+ * waiting (PANEL_STATUS_WAITING, then no final line in time, or a close); -EAGAIN: not every socket was probed
+ * (timeout_ms <= 0, more than PANEL_PROBE_MAX); -EINVAL / -ENAMETOOLONG: a bad id or template; -ENOMEM / -EIO: glob.
+ * timeout_ms is one deadline for all the sockets, probed concurrently. */
 int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
 
 /* take-present R8 (R7 audit HOLD 20261208T145402Z; design _l118_products/take-present-r8/R8-DESIGN-PANEL-PROBE-MATRIX.md
