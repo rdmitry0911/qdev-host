@@ -124,6 +124,8 @@
  *         candidate's DROP precedes the second's SET_MASTER; it never wrote the record nor entered the history
  *   PH-54b a take that failed unproven (its release refused: it holds the panel): pending, the next is not asked
  *   (the refused-before-start case, a first "err" with no take begun, is PO-18's: socket peers)
+ *   PH-55 (mixed versions) an instance of the previous protocol ("err usage" to "panel take notify") gets the panel by
+ *         one legacy "panel take"; exactly one take, the ring's next not asked (PO-19: the legacy outcomes)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -673,6 +675,33 @@ static pid_t fill_peer(const char *path, int *rd)
     }
     close(p[1]); close(fd);
     *rd = p[0];
+    return c;
+}
+/* R2 PH-55 (coordinator 2026-12-08, mixed versions): an instance of the previous protocol - qdev-host before R2 answers
+ * "panel take notify" with its usage line - in front of a real instance: every other line goes to the real instance's
+ * control socket and its reply comes back.  A child process (killed by the caller). */
+static pid_t old_proxy(const char *path, const char *real)
+{
+    int fd = deaf_listener(path);
+    fflush(NULL);
+    pid_t c = fork();
+    if (c < 0) { perror("fork"); exit(2); }
+    if (c == 0) {
+        for (;;) {
+            int s = accept(fd, NULL, NULL);
+            if (s < 0) _exit(0);
+            char line[128], rep[PANEL_REPLY_MAX];
+            size_t n = 0;
+            while (n + 1 < sizeof(line) && read(s, line + n, 1) == 1 && line[n] != '\n') n++;
+            line[n] = 0;
+            if (!strcmp(line, "panel take notify"))
+                dprintf(s, "err usage: panel take | panel release | panel status | panel lease CONNECTOR\n");
+            else if (panel_request(real, line, rep, sizeof(rep), 10000) == 0)
+                dprintf(s, "%s\n", rep);
+            close(s);
+        }
+    }
+    close(fd);
     return c;
 }
 /* the device units' ExecStopPost (pve/qdev-host-device@.service) as systemd would run it for instance inst: the "-"
@@ -1516,6 +1545,35 @@ int main(int argc, char **argv)
         kill(p160, SIGTERM); reap(p160, false);
         kill(p159, SIGTERM); reap(p159, false);
         kill(p157, SIGTERM); reap(p157, false);
+
+        /* PH-55 (coordinator 2026-12-08, mixed versions: never none while the other guest still runs the previous
+         * package): 164 is an instance of the previous protocol (old_proxy: "err usage" to "panel take notify", the
+         * real instance 964 behind it for every other line).  After the owner 162's SIGKILL the failover asks 164,
+         * then once more with the legacy "panel take": 964 takes the panel; 165 (the ring's next) is not asked */
+        pid_t p162 = spawn("162", "gpu0r", 1, true);
+        bool up55 = wait_answer("162", "gpu0r") && wait_owner("162\n", 3000);
+        pid_t p964 = spawn("964", "gpu0r", 2, true);
+        pid_t p165 = spawn("165", "gpu0r", 2, true);
+        up55 = up55 && wait_answer("964", "gpu0r") && wait_answer("165", "gpu0r");
+        char real964[400];
+        snprintf(real964, sizeof(real964), "%s/964-gpu0r/control.sock", dir);
+        snprintf(dpath, sizeof(dpath), "%s/164-old/control.sock", dir);
+        pid_t pp164 = old_proxy(dpath, real964);
+        put_text(ring, "guests: 164 165\n");
+        ev0 = M->nev;
+        kill(p162, SIGKILL);
+        reap(p162, true);
+        int r55 = panelctl_run3(o2, sizeof(o2), &ms, "failover", "162", NULL);
+        check(up55 && r55 == PANEL_FAILOVER_HANDED && strstr(o2, "ok 164 has the panel") && strstr(o2, "legacy") &&
+              ms < 5000 && ev_count(ev0, 'S', p964) == 1 && ev_count(ev0, 'S', p165) == 0 && M->holder == p964 &&
+              wait_owner("964\n", 1000) && !strcmp(status("964"), "owner") && !strcmp(status("165"), "standby"),
+              "PH-55 an instance of the previous protocol (164, 964 behind it) gets the panel by the legacy take: exit %d "
+              "'%s' in %.0f ms; takes by 964 %d, by 165 %d; master %d (964 is %d); display-owner '%s'", r55, o2, ms,
+              ev_count(ev0, 'S', p964), ev_count(ev0, 'S', p165), M->holder, p964, owner());
+        put_text(ring, "");
+        kill(pp164, SIGKILL); waitpid(pp164, NULL, 0);
+        kill(p165, SIGTERM); reap(p165, false);
+        kill(p964, SIGTERM); reap(p964, false);
         (void)p140;
     }
 

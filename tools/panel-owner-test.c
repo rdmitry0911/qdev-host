@@ -36,6 +36,8 @@
  *         backlog) / refused (a first "err") / failed clean ("accepted", "err clean:") / pending (sent and unanswered,
  *         "accepted" without a terminal in time or closed, an unproven "err", an unknown line), each within its bound;
  *         the failover asks the ring's next only after unsent, refused or failed clean; pending ends it, nobody else asked
+ *   PO-19 (R2, mixed versions) an instance without the verb ("err usage") is asked once more with the legacy "panel
+ *         take": taken; refused only for an "err" that shows no take began (then the next); else pending
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -131,7 +133,10 @@ static void race_join(void)
 /* no answer: read the line, never reply.  takes: a panel instance ("standby"; its takes counted); notify: its lines to
  * "panel take notify" (default "accepted", "ok taken ..."); hold_ms: the connection kept open that long after the
  * answer; fill: after its first answer the peer stops accepting and fills its own backlog (a connect then waits) */
-typedef struct { int fd; const char *answer; int *takes; const char *notify; int hold_ms; bool fill; char path[300]; } peer_t;
+typedef struct {
+    int fd; const char *answer; int *takes; const char *notify; int hold_ms; bool fill; char path[300];
+    const char *legacy; int *ltakes;               /* PO-19: its answer to the legacy "panel take" ("": none), counted */
+} peer_t;
 static void fill_backlog(const char *path)
 {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -158,8 +163,8 @@ static void *peer_main(void *arg)
         const char *answer = p->answer;
         if (p->takes && !strcmp(buf, "panel status")) answer = "standby";
         if (p->takes && !strcmp(buf, "panel take")) {
-            __atomic_add_fetch(p->takes, 1, __ATOMIC_SEQ_CST);
-            answer = "ok taken 64x48@60";
+            __atomic_add_fetch(p->ltakes ? p->ltakes : p->takes, 1, __ATOMIC_SEQ_CST);
+            answer = p->legacy ? (*p->legacy ? p->legacy : NULL) : "ok taken 64x48@60";
         }
         bool take = p->takes && !strcmp(buf, "panel take notify");
         if (take) {                                /* R2: the failover's verb (qdev-host's answer) */
@@ -174,6 +179,8 @@ static void *peer_main(void *arg)
         if (p->fill) for (;;) pause();             /* never accepts again */
     }
 }
+static const char *peer_legacy;                    /* PO-19: the next peer_start2's legacy answer and counter */
+static int *peer_ltakes;
 static void peer_start2(const char *path, const char *answer, int *takes, const char *notify, int hold_ms, bool fill);
 static void peer_start(const char *path, const char *answer, int *takes) { peer_start2(path, answer, takes, NULL, 0, false); }
 static void peer_start2(const char *path, const char *answer, int *takes, const char *notify, int hold_ms, bool fill)
@@ -191,6 +198,8 @@ static void peer_start2(const char *path, const char *answer, int *takes, const 
     if (p->fd < 0 || bind(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(p->fd, 8) < 0) { perror(path); exit(2); }
     p->answer = answer; p->takes = takes; p->notify = notify; p->hold_ms = hold_ms; p->fill = fill;
     snprintf(p->path, sizeof(p->path), "%s", path);
+    p->legacy = peer_legacy; p->ltakes = peer_ltakes;
+    peer_legacy = NULL; peer_ltakes = NULL;
     pthread_t t;
     pthread_create(&t, NULL, peer_main, p);
     pthread_detach(t);
@@ -559,8 +568,8 @@ int main(void)
         static const struct { const char *a, *b, *lines; bool fill; int hold, total, want; const char *msg; int btakes; }
         fo[] = {
             { "130", "131", NULL, true, 0, 4000, PANEL_FAILOVER_HANDED, "ok 131 has the panel", 1 },   /* unsent */
-            { "132", "133", "err usage: panel take | panel release", false, 0, 4000, PANEL_FAILOVER_HANDED,
-              "ok 133 has the panel", 1 },                                                         /* refused */
+            { "132", "133", "err busy: a panel release is under way", false, 0, 4000, PANEL_FAILOVER_HANDED,
+              "ok 133 has the panel", 1 },   /* refused (a usage line instead is PO-19's: one legacy take follows) */
             { "134", "135", "accepted\nerr clean: mode set refused on eDP-1; the panel is released", false, 0, 4000,
               PANEL_FAILOVER_HANDED, "ok 135 has the panel", 1 },                                  /* failed clean */
             { "136", "137", "accepted\nerr mode set refused on eDP-1; releasing it again failed: crtc-off", false, 0,
@@ -590,6 +599,47 @@ int main(void)
                   "PO-18 failover, %s %s: %d (want %d) '%s' in %.0f ms; takes by %s %d, by %s %d (want %d); the record "
                   "'%s' (none: the takers' own)", fo[i].a, fo[i].lines ? fo[i].lines : "(full backlog after its status)",
                   r, fo[i].want, m18, t18, fo[i].a, ta, fo[i].b, tb, fo[i].btakes, rec);
+        }
+    }
+
+    /* PO-19 (coordinator 2026-12-08, mixed versions: the owner's VM moves to a new package only when the owner allows):
+     * an instance without "panel take notify" answers it "err usage"; the same instance is then asked once with the
+     * legacy "panel take" within the budget.  Legacy outcomes: "ok taken" taken; an "err" that shows no take began
+     * (busy with another transition, no --kms, no thread, usage) refused - the next candidate; any other "err" (the take
+     * began: it may hold the panel) or no answer in time: pending - nobody else asked */
+    {
+        static const char *usage = "err usage: panel take | panel release | panel status | panel lease CONNECTOR";
+        static const struct { const char *a, *b, *legacy; int total, want; const char *msg; int btakes; } lg[] = {
+            { "170", "171", "ok taken 64x48@60", 4000, PANEL_FAILOVER_HANDED, "ok 170 has the panel", 0 },
+            { "172", "173", "err busy: a panel release is under way", 4000, PANEL_FAILOVER_HANDED, "ok 173 has the panel",
+              1 },
+            { "174", "175", "err mode set refused on eDP-1 (see the kms log); the panel is released", 4000,
+              PANEL_FAILOVER_PENDING, "pending: ", 0 },
+            { "176", "177", "err drmSetMaster: Permission denied", 4000, PANEL_FAILOVER_PENDING, "pending: ", 0 },
+            { "178", "179", "", 1500, PANEL_FAILOVER_PENDING, "pending: ", 0 },   /* no answer in time */
+        };
+        for (size_t i = 0; i < sizeof(lg) / sizeof(lg[0]); i++) {
+            int na = 0, la = 0, tb = 0;
+            char s19[300], fa[300], ring19[100], from19[8], m19[1024], rec[PANEL_ID_MAX] = "?";
+            snprintf(s19, sizeof(s19), "%s/%s-gpu0r/control.sock", dir, lg[i].a);
+            peer_legacy = lg[i].legacy; peer_ltakes = &la;
+            peer_start2(s19, NULL, &na, usage, 0, false);
+            snprintf(s19, sizeof(s19), "%s/%s-gpu0r/control.sock", dir, lg[i].b);
+            peer_start(s19, NULL, &tb);
+            snprintf(fa, sizeof(fa), "%s/failover-19-%zu", dir, i);
+            snprintf(from19, sizeof(from19), "%d", atoi(lg[i].a) - 1);
+            int su = panel_owner_write(fa, from19) | panel_owner_clear_if(fa, from19);
+            snprintf(ring19, sizeof(ring19), "printf 'guests: %s %s\\n'", lg[i].a, lg[i].b);
+            double t19 = now_ms();
+            int r19 = panel_failover(fa, tmpl, ring19, from19, false, lg[i].total, m19, sizeof(m19));
+            t19 = now_ms() - t19;
+            panel_owner_read(fa, rec, sizeof(rec));
+            check(su == 0 && r19 == lg[i].want && strstr(m19, lg[i].msg) && na == 1 && la == 1 &&
+                  __atomic_load_n(&tb, __ATOMIC_SEQ_CST) == lg[i].btakes && t19 < lg[i].total + 100 && !rec[0],
+                  "PO-19 an instance without \"take notify\" (%s), its legacy take answered '%s': %d (want %d) '%s' in "
+                  "%.0f ms; notify %d, legacy takes %d (want 1 each); takes by %s %d (want %d)", lg[i].a,
+                  *lg[i].legacy ? lg[i].legacy : "(nothing)", r19, lg[i].want, m19, t19, na, la, lg[i].b, tb,
+                  lg[i].btakes);
         }
     }
 
