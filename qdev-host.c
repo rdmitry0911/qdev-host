@@ -131,6 +131,13 @@ static struct {
      * starts; while the take is held, "panel status" answers from it (owner), never from the sink the thread works on;
      * a thread that cannot start leaves the panel held (no free-panel refusal) */
     bool owner_origin;
+    /* take-present R7 (audit HOLD 20261208T135224Z): the owner's held transition may be giving up master - the phase in
+     * which no snapshot answers "owner" truthfully.  Published (atomic, by the transition's thread) before that happens:
+     * an owner-origin take before its compensating kms_release (its mode set refused), a KX_RELEASE right before its
+     * drmDropMaster (kms_set_before_drop).  Meanwhile "panel status" waits as a KX_SCANOUT's waiters do (kx.waiters;
+     * this client's later lines too, the BAR0 loop and every other client served) and is answered once kx_done joined
+     * the thread, from the completed state.  Cleared by kx_begin and by kx_done after the join */
+    int owner_changing;
     /* R4 (audit HOLD 20261208T114832Z): this KX_SCANOUT is the copied mode set an update owes (kms_update_owes_mode:
      * a zero-copy exit turned the CRTC off), presented from its snapshot, copy only (kms_update_snapshot); resume_owed:
      * an update owed it while a hand-back (no sink held) ran: begun by kx_done */
@@ -1432,13 +1439,35 @@ static gboolean kx_done(gpointer data);
  * panel_take_finish did on the main loop - the current scanout presented (the snapshot kx_begin made; zero-copy: its
  * slot), black when the guest shows none, the mode checked, and a refused mode set released again; the results for
  * panel_take_finish (kx.tp) */
+/* R7: the owner's master may go from here on (kx.owner_changing); any thread */
+static void kx_owner_changing(void *ctx)
+{
+    (void)ctx;
+    __atomic_store_n(&kx.owner_changing, 1, __ATOMIC_SEQ_CST);
+}
+static bool kx_status_waits(void)
+{
+    return kx.held && (kx.kind == KX_RELEASE || (kx.kind == KX_TAKE && kx.owner_origin)) &&
+           __atomic_load_n(&kx.owner_changing, __ATOMIC_SEQ_CST);
+}
 static void kx_take_present(void)
 {
     kx.tp.zc = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
                                     kx.sc.offset);
     if (!kx.sc.enabled) kms_blank(kms);
     kx.tp.mode_ok = kms_mode(kms, &kx.tp.w, &kx.tp.h, &kx.tp.hz);
-    if (!kx.tp.mode_ok) kx.tp.rr = kms_release(kms);
+    if (!kx.tp.mode_ok) {
+        /* R7 (audit HOLD 20261208T135224Z): an owner-origin take's compensating release may drop master: published
+         * before it begins, so "panel status" no longer answers the origin snapshot (owner) but the outcome.  (A
+         * standby-origin take answers standby throughout: it never claims the panel.)  kx.owner_origin is the main
+         * loop's, written before this thread was made and cleared only after it is joined */
+        if (kx.owner_origin) {
+            kx_owner_changing(NULL);
+            LOG("kms: panel take: the owner's mode set was refused: releasing the panel (\"panel status\" waits for "
+                "the outcome)");
+        }
+        kx.tp.rr = kms_release(kms);
+    }
     kx.tp.done = true;
 }
 /* the transition's thread: the DRM side only (the held sink), or the start's / hand-back's socket waits */
@@ -1499,6 +1528,9 @@ static bool kx_begin(kx_kind_t kind, void *client)
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
     kx.t_thread = 0;
     kx.owner_origin = kind == KX_TAKE && kms_is_owner(kms);   /* R6: on this loop, before the thread exists */
+    __atomic_store_n(&kx.owner_changing, 0, __ATOMIC_SEQ_CST);  /* R7 */
+    /* R7: a release's DROP_MASTER is published right before it is issued (the steps before keep master) */
+    kms_set_before_drop(kms, kind == KX_RELEASE ? kx_owner_changing : NULL, NULL);
     kx.scanout_owed = kx.cursor_owed = kx.mode_owed = false;
     memset(&kx.tp, 0, sizeof(kx.tp));
     /* residual part 1: a take presents it too, on its thread */
@@ -1541,6 +1573,7 @@ static bool kx_begin(kx_kind_t kind, void *client)
          * here nor later; its snapshot goes and the fetch opens again (disp_fetch_shut) */
         if (kx.held) { kms_unhold(kms); kx.held = false; }
         g_clear_pointer(&kx.snap, g_bytes_unref);
+        kms_set_before_drop(kms, NULL, NULL);      /* R7: no thread ran: nothing published */
         const bool owner_origin = kx.owner_origin;
         kx.kind = KX_NONE; kx.client = NULL; kx.owner_origin = false;
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
@@ -1631,6 +1664,10 @@ static gboolean kx_done(gpointer data)
     (void)data;
     if (kx.threaded) pthread_join(kx.thread, NULL);
     kx.threaded = false;
+    /* R7: the thread is joined: the sink's state is this loop's again and is what "panel status" answers from here
+     * (the deferred ones are resumed below, kx_resume_waiters, after the transition's own part) */
+    kms_set_before_drop(kms, NULL, NULL);
+    __atomic_store_n(&kx.owner_changing, 0, __ATOMIC_SEQ_CST);
     kx_kind_t kind = kx.kind;
     ctl_t *c = kx.client;
     bool was_held = kx.held, scanout_owed = kx.scanout_owed, cursor_owed = kx.cursor_owed, mode_owed = kx.mode_owed;
@@ -2121,13 +2158,20 @@ static void ctl_command(ctl_t *c, char *line)
         if (!kms) { ctl_reply(c, "err no kms output (no --kms)"); return; }
         /* L124 QDEVHOST-PANEL-BAR0-01: take, release and lease whose DRM side may wait in the kernel run as a
          * transition (kx_begin): the reply comes when it ended, this loop serves the guest meanwhile; status answers at
-         * once (while a take is under way: standby; a release or lease: owner); a second transition meanwhile: err busy.
+         * once (while a take is under way: standby; a release or lease: owner; R6: an owner's take: owner) - R7: but
+         * waits for the outcome once the owner's master may be going (kx.owner_changing); a second transition
+         * meanwhile: err busy.
          * A take by the owner and a release by a standby sink issue no DRM call: answered here as before. */
         bool transition = !strcmp(arg, "take") || !strcmp(arg, "take notify") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
-        if (transition && kx.kind == KX_SCANOUT) {
+        const bool status_waits = !strcmp(arg, "status") && kx_status_waits();
+        if ((transition && kx.kind == KX_SCANOUT) || status_waits) {
             /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change is being presented: this request waits for it
-             * (its line queued again; kx_done resumes this client) */
+             * (its line queued again; kx_done resumes this client).  Take-present R7 (audit HOLD 20261208T135224Z):
+             * "panel status" while the owner's transition may be dropping master (kx.owner_changing) waits the same
+             * way, for the completed state - never the origin snapshot, never the sink the thread works on */
+            if (status_waits) LOG("control: panel status waits for the %s under way: the panel's master may be going",
+                                  kx_name(kx.kind));
             g_autofree char *again = g_strdup_printf("panel %s\n", arg);
             g_string_prepend(c->in, again);
             c->busy = true;
@@ -2139,7 +2183,7 @@ static void ctl_command(ctl_t *c, char *line)
         if (!strcmp(arg, "status"))
             /* R6 (audit HOLD 20261208T132555Z finding 1): a held take answers its origin, snapshot on this loop at
              * kx_begin (an owner-origin take: owner; from standby, and the start: standby); never the sink the thread
-             * works on */
+             * works on.  R7: only until the owner's master may go (kx_status_waits above: then it waits) */
             ctl_reply(c, "%s", kx.held ? ((kx.kind == KX_TAKE && !kx.owner_origin) || kx.kind == KX_START ? "standby"
                                                                                                          : "owner")
                                        : kms_is_owner(kms) ? "owner" : "standby");
