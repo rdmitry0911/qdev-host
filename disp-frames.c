@@ -275,6 +275,7 @@ static gboolean on_mouse_set(QemuDBusDisplay1Listener *obj, GDBusMethodInvocatio
 static const char custody_xml[] =
     "<node><interface name='" CUSTODY_IFACE "'>"
     "<signal name='FetchReady'><arg name='generation' type='u'/></signal>"
+    "<signal name='Off'><arg name='generation' type='u'/></signal>"
     "<property name='Version' type='u' access='read'/>"
     "</interface></node>";
 static GVariant *custody_get(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
@@ -323,6 +324,27 @@ static void flushed_close_cb(GObject *src, GAsyncResult *res, gpointer data)
     g_object_unref(c);
 }
 static void close_flushed(GDBusConnection *c) { g_dbus_connection_flush(c, NULL, flushed_close_cb, c); }
+/* U6b-2 R5: the sink shows nothing of this listener connection any more (the next registration's frame on screen, or
+ * its off acknowledged): Off(its last generation), then its close, flushed.  For the producer (U6b-1 R5) a close alone
+ * is no terminal: without Off it keeps the slot held.  The reference is taken over. */
+#define CONN_GEN "uniq-vgpu-custody-gen"
+static void off_close(dframes_t *f, GDBusConnection *c, uint32_t gen)
+{
+    GError *err = NULL;
+    if (!g_dbus_connection_is_closed(c) &&
+        !g_dbus_connection_emit_signal(c, NULL, LISTENER_PATH, CUSTODY_IFACE, "Off", g_variant_new("(u)", gen), &err))
+        FLOG(f, "Off(%u): %s", gen, err->message);   /* going anyway: the producer keeps that slot held */
+    g_clear_error(&err);
+    close_flushed(c);
+}
+/* the retired connections: each with the generation it had when it was retired */
+static void retired_off_close(dframes_t *f)
+{
+    while (f->retired->len) {
+        GDBusConnection *c = g_ptr_array_steal_index(f->retired, 0);
+        off_close(f, c, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(c), CONN_GEN)));
+    }
+}
 static gboolean close_later_cb(gpointer data)
 {
     conns_close_free(data);
@@ -357,7 +379,8 @@ static void frames_fetch_ready(void *ctx)
         if (!f->off_retry) f->off_retry = g_timeout_add(DFRAMES_RETRY_SLOW_MS, off_retry_cb, f);
         return;
     }
-    if (f->retired->len && (f->shown_reg == f->reg || !f->on)) conns_close(f->retired);   /* no earlier slot shown */
+    /* no earlier slot shown: R5 Off, then the closes */
+    if (f->retired->len && (f->shown_reg == f->reg || !f->on)) retired_off_close(f);
     custody_say(f);
 }
 
@@ -383,16 +406,22 @@ static void conn_drop(dframes_t *f)
     if (f->cancel) { g_cancellable_cancel(f->cancel); g_clear_object(&f->cancel); }
     if (f->attempt_timer) { g_source_remove(f->attempt_timer); f->attempt_timer = 0; }
     /* U6b-2 R4: a listener connection still open while the sink shows a slot of its registration (or an off of it was
-     * refused) is kept open, without exports: the producer releases a custody listener's slot when that connection is
-     * closed by us.  It is closed once the sink shows nothing of it (frames_fetch_ready) or at dframes_free. */
+     * refused) is kept open, without exports.  It is closed once the sink shows nothing of it (frames_fetch_ready) or
+     * at dframes_free; R5: after Off(the generation it has now), the producer's terminal (a close alone is none) */
     if (f->lconn && !f->dead && !g_dbus_connection_is_closed(f->lconn) && f->reg && f->shown_reg == f->reg &&
         (f->on || kms_zero_copy(f->k))) {
+        g_object_set_data(G_OBJECT(f->lconn), CONN_GEN, GUINT_TO_POINTER(f->rx_gen));
         g_ptr_array_add(f->retired, lconn_detach(f));
         FLOG(f, "%s: the listener connection kept open until the sink no longer shows its slot", f->path);
     }
     if (f->custody_id) { g_dbus_connection_unregister_object(f->lconn, f->custody_id); f->custody_id = 0; }
     if (f->listener) { unexport(f->listener, f); g_clear_object(&f->listener); }
     if (f->map) { unexport(f->map, f); g_clear_object(&f->map); }
+    if (f->lconn && !f->dead) {
+        /* R5: the sink shows nothing of this registration (never given its frames, or their off acknowledged) */
+        g_signal_handlers_disconnect_by_data(f->lconn, f);
+        off_close(f, g_steal_pointer(&f->lconn), f->rx_gen);
+    }
     close_conn(&f->lconn, f);
     close_conn(&f->conn, f);
     if (f->lsock >= 0) { close(f->lsock); f->lsock = -1; }
@@ -584,14 +613,18 @@ void dframes_free(dframes_t *f)
     if (f->on || kms_zero_copy(f->k)) kms_scanout(f->k, NULL, 0, 0, 0, false, -1, 0);
     f->on = f->mapped = false;
     if (!kms_zero_copy(f->k)) {
-        /* U6b-2 R4: acknowledged - the producer's slots are released: FetchReady, then the closes (that one flushed) */
-        custody_say(f);
-        conns_close(f->retired);
-        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) close_flushed(lconn_detach(f));
+        /* acknowledged: nothing of the producer's is scanned.  R5: Off(each connection's generation), then the
+         * closes (flushed): the producer's terminal; a close alone would leave its slots held */
+        retired_off_close(f);
+        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) {
+            const uint32_t gen = f->rx_gen;
+            off_close(f, lconn_detach(f), gen);
+        }
     } else {
-        /* refused: the slot is still scanned.  No FetchReady; the listener connections are closed (the producer's release)
-         * only after the caller's kms_close removed the sink's imports and frame buffers (frames_stop, qdev-disp.c),
-         * from the loop after this call returns */
+        /* refused: the slot is still scanned.  No FetchReady, no Off; the listener connections are closed only after the
+         * caller's kms_close removed the sink's imports and frame buffers (frames_stop, qdev-disp.c), from the loop
+         * after this call returns.  R5: that close releases nothing - the producer (U6b-1 R5) keeps the slot held
+         * (an orphan, D-U6B-ORPHAN-TERMINAL): the off this receiver could not establish is no terminal */
         GPtrArray *later = g_ptr_array_new_with_free_func(g_object_unref);
         if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) g_ptr_array_add(later, lconn_detach(f));
         while (f->retired->len) g_ptr_array_add(later, g_ptr_array_steal_index(f->retired, 0));

@@ -27,15 +27,19 @@
  * panel): the Listener's Interfaces also name org.uniqvgpu.SlotCustody1 (object LISTENER path, signal FetchReady(u
  * generation), property Version = 1).  generation = the ScanoutMap and Disable calls received on this listener
  * connection (each one, also a refused one).  The producer keeps every slot it sent unwritten until FetchReady names its
- * generation, or until we close the listener connection.  FetchReady is sent only from the sink's terminal (kms-sink.h
+ * generation.  R5 (U6b-1 R5 producer): our closing a listener connection is no terminal for it; it releases that
+ * connection's slots only if Off(u generation) - nothing of this connection is scanned any more - came first for its
+ * last generation (or FetchReady of a Disable's), else it keeps them held.  We send Off, then close (flushed), only once
+ * the sink shows nothing of that registration: the next registration's frame on screen, or the off acknowledged; never
+ * after a refused off.  FetchReady is sent only from the sink's terminal (kms-sink.h
  * kms_set_fetch_ready: a later flip completed, the CRTC off acknowledged, a display exit acknowledged, or nothing in
  * flight), once per generation; never for a reply, an error or a refused off.  A refused zero-copy off sends nothing and
  * is retried every DFRAMES_RETRY_SLOW_MS (no further call can come: the producer fetches nothing meanwhile).  A listener
  * connection is closed by us only when the sink shows nothing of its registration: one still open while its slot is
  * scanned when the console connection is lost is kept (no exports) until the next registration's frame or an
- * acknowledged off is on screen; dframes_free sends FetchReady after an acknowledged off, then closes; after a refused
- * off it sends nothing and closes the connections from the loop after it returns, i.e. after the caller's kms_close
- * removed the sink's imports and frame buffers (qdev-disp.c frames_stop).
+ * acknowledged off is on screen; dframes_free sends Off after an acknowledged off, then closes; after a refused off it
+ * sends nothing and closes the connections from the loop after it returns, i.e. after the caller's kms_close removed the
+ * sink's imports and frame buffers (qdev-disp.c frames_stop): the producer keeps that slot held (an orphan).
  *
  * Connection: an absent socket, a refused connection, a failed or unanswered (DFRAMES_ATTEMPT_MS) connect or
  * RegisterListener, and a closed connection are retried, paced: every DFRAMES_RETRY_FAST_MS for DFRAMES_RETRY_FAST_FOR_MS
