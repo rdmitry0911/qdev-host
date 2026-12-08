@@ -150,7 +150,10 @@
  *          report no held success; the guest's BAR0 and "frame" stay served; then the take's error, the deferred
  *          status "standby", standby; then a real retake
  *   PH-59b control: the same with that DROP_MASTER refused: no answer but "owner" meanwhile; then the take's error
- *          naming the failed release, status "owner", master kept, a same-owner switch "already has the panel"
+ *          naming the failed release, status "owner", master kept, a same-owner switch "already has the panel".
+ *          L124 review F1, meanwhile: a failover with no record asks 120 first - pending, a live standby 135 never
+ *          asked; a switch to 135 (the record naming 120) - refused, nothing changed, 135 never asked.  PH-59a/c: the
+ *          silent instance reads as timed out (live), never "gone"
  *   PH-59c an explicit "panel release" paused right after its successful DROP_MASTER: the same as PH-59a meanwhile;
  *          then "ok released", the deferred status "standby" (PH-33 keeps "owner" while its CRTC off is latched)
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
@@ -637,7 +640,15 @@ typedef struct {
 } dropped_t;
 static bool areq_pending(areq_t a) { struct pollfd p = { .fd = a.fd, .events = POLLIN }; return poll(&p, 1, 0) == 0; }
 static int panelctl_run3(char *out, size_t n, double *ms, const char *a1, const char *a2, const char *a3);
+static dropped_t dropped_run_ex(const char *id, int pid, const char *line, bool panelctl_too, const char *tag,
+                                void (*during)(void *), void *ctx);
 static dropped_t dropped_run(const char *id, int pid, const char *line, bool panelctl_too, const char *tag)
+{
+    return dropped_run_ex(id, pid, line, panelctl_too, tag, NULL, NULL);
+}
+/* during(ctx): more actors while the latch holds (after status, the guest and "frame" were started) */
+static dropped_t dropped_run_ex(const char *id, int pid, const char *line, bool panelctl_too, const char *tag,
+                                void (*during)(void *), void *ctx)
 {
     dropped_t D = { .rc_st = -1, .rc_sw = -1 };
     char gout[400];
@@ -654,6 +665,7 @@ static dropped_t dropped_run(const char *id, int pid, const char *line, bool pan
         D.rc_st = panelctl_run3(D.pst, sizeof(D.pst), NULL, "--timeout", "500", "status");
         D.rc_sw = panelctl_run3(D.psw, sizeof(D.psw), NULL, "switch", id, NULL);
     } else usleep(600000);
+    if (during) during(ctx);
     int gst = 0;
     D.guest_done = wait_exit(g, 3000, &gst);
     D.fr_ms = async_result(fr, D.fr, sizeof(D.fr));
@@ -666,6 +678,27 @@ static dropped_t dropped_run(const char *id, int pid, const char *line, bool pan
     D.st_ms = async_result(st, D.st, sizeof(D.st));
     latch_arm(-1, KP_LATCH_NONE);
     return D;
+}
+/* PH-59b (L124 review F1): while 120's compensating DROP_MASTER is refused and paused (120 keeps master): a failover
+ * from 139 with no record (PH-27's unrecorded owner: the record written "none" here) and the ring "120 135" - 120 is
+ * asked first; then, the record naming 120 again, "qdev-panelctl switch 135".  135 (a live standby) must never be
+ * asked to take: no SET_MASTER of it in the model (events from ev0) */
+static void put_text(const char *path, const char *text);
+typedef struct { int fr, rc_sw, ev0, ev1, wr0, wr1; char fmsg[1024], psw[1024]; } ph59b_t;
+static void ph59b_during(void *a)
+{
+    ph59b_t *x = a;
+    char ringp[400];
+    snprintf(ringp, sizeof(ringp), "%s/ring", dir);
+    x->ev0 = M->nev;
+    x->wr0 = panel_owner_write(owner_file, NULL);
+    put_text(ringp, "guests: 120 135\n");
+    x->fr = panel_failover(panel_owner_file(), panel_sockets_template(), panel_ring_command(), "139", false, 4000,
+                           x->fmsg, sizeof(x->fmsg));
+    put_text(ringp, "");
+    x->wr1 = panel_owner_write(owner_file, "120");
+    x->rc_sw = panelctl_run3(x->psw, sizeof(x->psw), NULL, "switch", "135", NULL);
+    x->ev1 = M->nev;
 }
 static void check_dropped_served(const dropped_t *D, const char *ph)
 {
@@ -1934,7 +1967,8 @@ int main(int argc, char **argv)
                   "its next take's present refused and the compensating release paused after DROP_MASTER (entered %d): "
                   "master %d, display-owner '%s'", own59, rel, nomode59, D.entered, D.holder_during, D.owner_during);
             check(D.st_pending && D.rc_st != 0 && !strstr(D.pst, "instance=owner") && D.rc_sw != 0 &&
-                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed"),
+                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed") &&
+                  strstr(D.psw, "timed out") && strstr(D.pst, "timed out"),   /* F1: a live, silent instance, not gone */
                   "PH-59a while paused after DROP_MASTER: panel status not answered (%d; no 'owner'); qdev-panelctl status "
                   "exit %d '%s'; qdev-panelctl switch 120 exit %d '%s' (no held success, nothing changed)", D.st_pending,
                   D.rc_st, D.pst, D.rc_sw, D.psw);
@@ -1951,20 +1985,35 @@ int main(int argc, char **argv)
         /* PH-59b control: the same owner-origin take, its present refused and its compensating DROP_MASTER refused
          * (paused right after the refusal): the owner keeps master.  Meanwhile only "owner" may be answered; then the
          * take's error names the failed release, the status asked meanwhile and now say "owner", master is 120's, a
-         * same-owner switch is "already has the panel" (true) */
+         * same-owner switch is "already has the panel" (true).  L124 review F1, meanwhile (ph59b_during): a failover
+         * with no record asks 120 first - pending, 135 (a live standby) never asked; a switch to 135 while the record
+         * names 120 - refused, nothing changed, 135 never asked */
         {
             char rel[PANEL_REPLY_MAX] = "", psw[1024] = "";
+            pid_t p135 = spawn("135", "gpu0r", 2, false);
+            bool up135 = wait_answer("135", "gpu0r");
             M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
             request_within("120", "panel release", rel, sizeof(rel), 5000);
             bool nomode59 = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p120 && !strcmp(status("120"), "owner");
             M->refuse_setcrtc = p120;
-            dropped_t D = dropped_run("120", p120, "panel take", false, "ph59b");
+            ph59b_t X = { .fr = -1, .rc_sw = -1 };
+            dropped_t D = dropped_run_ex("120", p120, "panel take", false, "ph59b", ph59b_during, &X);
             M->refuse_setcrtc = -1; M->refuse_drop = -1;
             int rc_sw = panelctl_run3(psw, sizeof(psw), NULL, "switch", "120", NULL);
-            check(nomode59 && D.entered && D.holder_during == p120, "PH-59b setup: master without a mode ('%s', %d); the "
-                  "take's present refused, its compensating DROP_MASTER refused and paused (entered %d): master %d (120 is "
-                  "%d)", rel, nomode59, D.entered, D.holder_during, p120);
+            check(up135 && nomode59 && D.entered && D.holder_during == p120, "PH-59b setup: 135 standby up (%d); master "
+                  "without a mode ('%s', %d); the take's present refused, its compensating DROP_MASTER refused and paused "
+                  "(entered %d): master %d (120 is %d)", up135, rel, nomode59, D.entered, D.holder_during, p120);
             check_dropped_served(&D, "PH-59b");
+            const int s135 = ev_count(X.ev0, 'S', p135), r135 = ev_count(X.ev0, 's', p135);
+            check(X.wr0 == 0 && X.wr1 == 0 && X.ev1 < 128 && X.fr == PANEL_FAILOVER_PENDING && strstr(X.fmsg, "pending: 120") &&
+                  !strstr(X.fmsg, "135") && X.rc_sw == PANEL_SWITCH_FAILED && strstr(X.psw, "nothing changed") &&
+                  s135 == 0 && r135 == 0,
+                  "PH-59b while paused after the refused DROP_MASTER (120 holds master): failover from 139 with no record "
+                  "%d (pending is %d) '%s'; qdev-panelctl switch 135 exit %d '%s'; 135 asked to take: %d set, %d refused "
+                  "(expected none; events %d..%d of 128; record writes %d %d)", X.fr, PANEL_FAILOVER_PENDING, X.fmsg,
+                  X.rc_sw, X.psw, s135, r135, X.ev0, X.ev1, X.wr0, X.wr1);
+            kill(p135, SIGTERM);
+            reap(p135, false);
             check(!strncmp(D.reply, "err ", 4) && strstr(D.reply, "releasing it again failed") && !strcmp(D.st, "owner") &&
                   M->holder == p120 && !strcmp(status("120"), "owner") && rc_sw == 0 && strstr(psw, "already has the panel"),
                   "PH-59b then the take ends: '%s'; the status asked meanwhile '%s' (unanswered while paused %d); master "
@@ -1982,7 +2031,8 @@ int main(int argc, char **argv)
             check(D.entered && D.holder_during == -1, "PH-59c setup: panel release paused after its DROP_MASTER (entered "
                   "%d): master %d", D.entered, D.holder_during);
             check(D.st_pending && D.rc_st != 0 && !strstr(D.pst, "instance=owner") && D.rc_sw != 0 &&
-                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed"),
+                  !strstr(D.psw, "already has the panel") && strstr(D.psw, "nothing changed") &&
+                  strstr(D.psw, "timed out") && strstr(D.pst, "timed out"),   /* F1: a live, silent instance, not gone */
                   "PH-59c while paused after DROP_MASTER: panel status not answered (%d); qdev-panelctl status exit %d "
                   "'%s'; qdev-panelctl switch 120 exit %d '%s' (no held success, nothing changed)", D.st_pending, D.rc_st,
                   D.pst, D.rc_sw, D.psw);

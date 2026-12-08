@@ -41,6 +41,10 @@
  *         take": taken; refused only for an "err" that shows no take began (then the next); else pending
  *   PO-18m..o and PO-18/19 failover controls: an already-running take, startup take or hand-back is pending in both
  *         protocols; failover never asks the next candidate merely because its own take was refused as busy
+ *   PO-20 (take-present R7, L124 review F1) resolve: a socket that takes "panel status" and stays silent is -ETIMEDOUT
+ *         (a live instance, not proven gone); a socket file nobody listens on stays -ENOENT
+ *   PO-21 failover: the first candidate silent: pending, the next never asked
+ *   PO-22 switch: the recorded owner silent: refused, nothing changed, the target never asked to take
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -656,6 +660,53 @@ int main(void)
                   *lg[i].legacy ? lg[i].legacy : "(nothing)", r19, lg[i].want, m19, t19, na, la, lg[i].b, tb,
                   lg[i].btakes);
         }
+    }
+
+    /* PO-20..22 (take-present R7, L124 review F1): a panel socket that takes "panel status" and gives no answer in time
+     * (qdev-host defers it while the owner's master may be going) is a live instance, not a gone one */
+    {
+        char a[300], ft[300], fmsg[1024], rid[PANEL_ID_MAX] = "";
+        snprintf(tmpl, sizeof(tmpl), "%s/%%v-*/control.sock", dir);
+        snprintf(a, sizeof(a), "%s/350-gpu0r/control.sock", dir);
+        peer(a, NULL);                             /* silent: reads the line, never answers */
+        char b[300];
+        snprintf(b, sizeof(b), "%s/351-gpu0r/control.sock", dir);
+        dead_socket(b);
+        double t20 = now_ms();
+        int ra = panel_resolve(tmpl, "350", path, sizeof(path), 500);
+        double dt20 = now_ms() - t20;
+        int rb = panel_resolve(tmpl, "351", path, sizeof(path), 500);
+        check(ra == -ETIMEDOUT && dt20 < 900 && rb == -ENOENT, "PO-20 resolve: a silent panel socket %d after %.0f ms "
+              "(expected -ETIMEDOUT, %d: not proven gone); a socket file nobody listens on %d (expected -ENOENT, %d)", ra,
+              dt20, -ETIMEDOUT, rb, -ENOENT);
+        /* PO-21 failover (record none, from 349): the first candidate 352 silent, the second 353 a live standby that
+         * would take: pending, 353 never asked */
+        int take353 = 0;
+        snprintf(a, sizeof(a), "%s/352-gpu0r/control.sock", dir);
+        peer(a, NULL);
+        snprintf(a, sizeof(a), "%s/353-gpu0r/control.sock", dir);
+        peer_start(a, NULL, &take353);
+        snprintf(ft, sizeof(ft), "%s/failover-r7", dir);
+        int setup = panel_owner_write(ft, NULL);
+        int fr = panel_failover(ft, tmpl, "printf 'guests: 352 353\\n'", "349", false, 4000, fmsg, sizeof(fmsg));
+        check(setup == 0 && fr == PANEL_FAILOVER_PENDING && strstr(fmsg, "pending: 352") && !strstr(fmsg, "353") &&
+              __atomic_load_n(&take353, __ATOMIC_SEQ_CST) == 0, "PO-21 failover, the first candidate silent: %d (pending "
+              "is %d) '%s'; takes by 353 %d (expected 0)", fr, PANEL_FAILOVER_PENDING, fmsg,
+              __atomic_load_n(&take353, __ATOMIC_SEQ_CST));
+        /* PO-22 switch to 355 while the recorded owner 354 is silent: refused, nothing changed, 355 never asked to take */
+        int take355 = 0;
+        snprintf(a, sizeof(a), "%s/354-gpu0r/control.sock", dir);
+        peer(a, NULL);
+        snprintf(a, sizeof(a), "%s/355-gpu0r/control.sock", dir);
+        peer_start(a, NULL, &take355);
+        snprintf(ft, sizeof(ft), "%s/switch-r7", dir);
+        setup = panel_owner_write(ft, "354");
+        int sr = panel_switch(ft, tmpl, "355", 500, 2000, fmsg, sizeof(fmsg));
+        int rr22 = panel_owner_read(ft, rid, sizeof(rid));
+        check(setup == 0 && sr == PANEL_SWITCH_FAILED && strstr(fmsg, "nothing changed") && strstr(fmsg, "354") &&
+              __atomic_load_n(&take355, __ATOMIC_SEQ_CST) == 0 && rr22 == 0 && !strcmp(rid, "354"),
+              "PO-22 switch 355, the recorded owner 354 silent: %d (failed is %d) '%s'; takes by 355 %d (expected 0); "
+              "record '%s'", sr, PANEL_SWITCH_FAILED, fmsg, __atomic_load_n(&take355, __ATOMIC_SEQ_CST), rid);
     }
 
     printf("%d checks, %d failed\n", checks, failures);
