@@ -70,9 +70,21 @@
  * calls, as pvg_scanout_cache_contract_test.c observes them */
 static int slot_test_ioctl(int fd, unsigned long req, ...);
 #define ioctl slot_test_ioctl
+/* Stop setup immediately after host-service admission; no real PCI device is touched. */
+#define vfu_pci_init slot_test_vfu_pci_init
 #include "uniq-vgpu.c"
+#undef vfu_pci_init
 #undef ioctl
 #include <sys/wait.h>
+
+static unsigned slot_test_pci_calls;
+int slot_test_vfu_pci_init(vfu_ctx_t *ctx, vfu_pci_type_t type, int header, int revision)
+{
+    (void)ctx; (void)type; (void)header; (void)revision;
+    slot_test_pci_calls++;
+    errno = EIO;
+    return -1;
+}
 
 static pthread_mutex_t block = PTHREAD_MUTEX_INITIALIZER;
 static int brackets_open;              /* START | WRITE issued, END not yet */
@@ -142,6 +154,8 @@ static void h_frame_ready_port(void *host, uint32_t port, const qdp_frame_info *
     seq_port[port < 16 ? port : 16] = f->seq;
     pthread_mutex_unlock(&hlock);
 }
+static int h_irq_trigger(void *host, uint32_t index) { (void)host; (void)index; return 0; }
+static void h_cursor_changed(void *host) { (void)host; }
 static void ann(uint32_t port, unsigned *done, unsigned *open)
 {
     pthread_mutex_lock(&block); *done = ann_done[port]; *open = ann_open[port]; pthread_mutex_unlock(&block);
@@ -432,6 +446,29 @@ static void destroy_state(PvgState *s)
 }
 
 /* ------------------------------------------------------------------ cases */
+/* A host with the complete original v2 service prefix must reach normal setup even though it has no optional
+ * frame_ready_port.  A PCI-init double then fails deliberately, so this observes the real setup boundary without a
+ * GPU, Session or real PCI device.  A prefix truncated inside a required member must still be rejected. */
+static void case_old_host_setup(void)
+{
+    qdp_host_ops old = hops_old;
+    qdp_host_env env = { .size = sizeof(env), .host_ops = &old };
+    void *priv = NULL;
+    int rc;
+
+    old.irq_trigger = h_irq_trigger;
+    old.cursor_changed = h_cursor_changed;
+    old.size = offsetof(qdp_host_ops, log) + sizeof(old.log) - 1;
+    rc = pvg_setup(NULL, "display-ports=1", &env, &priv);
+    check(rc == -ENOTSUP && !priv && slot_test_pci_calls == 0,
+          "SE-15 truncated required host-service prefix refused before PCI setup");
+
+    old.size = offsetof(qdp_host_ops, frame_ready_port);
+    rc = pvg_setup(NULL, "display-ports=1", &env, &priv);
+    check(rc == -EIO && !priv && slot_test_pci_calls == 1,
+          "SE-15 original host-service prefix admitted to PCI setup (injected EIO, no optional slot callback)");
+}
+
 static void case_registration(void)
 {
     PvgState *s = create_state(3, 1, &hops);
@@ -701,6 +738,7 @@ int main(void)
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     hlog = g_string_new(NULL);
+    r |= run("old-host-setup", case_old_host_setup);
     r |= run("registration", case_registration);
     r |= run("not-registered", case_not_registered);
     r |= run("slot-frames", case_slot_frames);
