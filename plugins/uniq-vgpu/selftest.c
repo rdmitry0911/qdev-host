@@ -709,6 +709,23 @@ int main(int argc, char **argv)
         display_ports_golden = argv[4];
         personality = 0xeeee;
     }
+    /* L118 U6b-1 R4 (U6b-1 R3 ruling findings 1 and 2), after any mode: --old-host-ops: the host's qdp_host_ops is the
+     * original v2 prefix (it ends after log; no frame_ready_port), as an older qdev-host passes it; --old-header: this
+     * plugin was built with a QMetal header without the per-port display callback record.  Oracle: qdp.h (the v2
+     * prefix is what setup requires; frame_ready_port is optional) and the plugin's documented fallback: port 0 serves
+     * and the slots export no frames, logged once with the reason (the header reason wins, it is decided at build). */
+    bool old_host_ops = false, old_header = false;
+    for (int i = 2; i < argc; i++) {
+        old_host_ops |= !strcmp(argv[i], "--old-host-ops");
+        old_header |= !strcmp(argv[i], "--old-header");
+    }
+    if (old_host_ops) {
+        host_ops.size = offsetof(qdp_host_ops, frame_ready_port);
+        host_ops.frame_ready_port = NULL;
+    }
+    const char *slots_unexported = old_header ? "the QMetal header this plugin was built with has no per-port display "
+                                                "callback record"
+                                 : old_host_ops ? "the host has no qdp v5 frame_ready_port" : NULL;
     /* --reload N GOLDEN : after the boot sequence, run N in-process real-renderer
      * reload cycles against banner-distinct copies of GOLDEN (the base libmlapi). */
     int reload_n = 0; const char *reload_golden = NULL;
@@ -1036,11 +1053,33 @@ int main(int argc, char **argv)
              * per-port routing with a guest's frames is covered by pvg_slot_export_test (QMetal doubles). */
             qdp_scanout so, s1o;
             CHECK(ops->get_scanout_port != NULL, "plugin exposes qdp v5 get_scanout_port");
-            CHECK(wait_slot_line("slot frames: per-port display callbacks registered", 2000),
-                  "the plugin registered QMetal's per-port display callbacks (%d slot(s))", display_ports - 1);
-            int (*slot_event)(unsigned, unsigned, uint32_t, uint32_t) =
+            if (slots_unexported) {
+                /* R4: the documented fallback; the slot-frame checks below are skipped (no slot_event) */
+                char want[256];
+                snprintf(want, sizeof(want), "the slots' frames are not exported: %s", slots_unexported);
+                CHECK(wait_slot_line(want, 2000) &&
+                      !wait_slot_line("slot frames: per-port display callbacks registered", 0),
+                      "display-ports=%u: per-port callbacks not registered; logged: %s", display_ports,
+                      slots_unexported);
+                qdp_scanout p0;
+                memset(&p0, 0, sizeof(p0));
+                p0.fd = -1;
+                ops->get_scanout(priv, &p0);
+                bool g1 = ops->get_scanout_port && ops->get_scanout_port(priv, 1, &so);
+                bool gl = ops->get_scanout_port && ops->get_scanout_port(priv, last, &so);
+                int fp = 0;
+                for (int k = 0; k < 17; k++) fp += get_int(&port_frames[k]);
+                CHECK(p0.fd >= 0 && p0.width && p0.height && !g1 && !gl && fp == 0,
+                      "port 0 keeps its scanout (%ux%u fd %d); the slots export nothing: get_scanout_port(1) %d, "
+                      "(%u) %d; frame_ready_port calls %d", p0.width, p0.height, p0.fd, g1, last, gl, fp);
+                CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line with the slots' frames unexported");
+            } else {
+                CHECK(wait_slot_line("slot frames: per-port display callbacks registered", 2000),
+                      "the plugin registered QMetal's per-port display callbacks (%d slot(s))", display_ports - 1);
+            }
+            int (*slot_event)(unsigned, unsigned, uint32_t, uint32_t) = slots_unexported ? NULL :
                 (int (*)(unsigned, unsigned, uint32_t, uint32_t))dlsym(h, "uniq_vgpu_test_slot_event");
-            CHECK(slot_event != NULL, "the plugin exports uniq_vgpu_test_slot_event");
+            CHECK(slots_unexported || slot_event != NULL, "the plugin exports uniq_vgpu_test_slot_event");
             if (ops->get_scanout_port && slot_event) {
                 bool g0 = ops->get_scanout_port(priv, 0, &so), gn = ops->get_scanout_port(priv, display_ports, &so);
                 bool g16 = ops->get_scanout_port(priv, 16, &so), gx = ops->get_scanout_port(priv, UINT32_MAX, &so);
@@ -1149,9 +1188,12 @@ int main(int argc, char **argv)
                 int rr = (nx && hd == 0) ? ops->reload(priv, nx, 0) : 0;
                 ops->resume(priv);
                 int alive = ops->display_attach(priv, 1, &a);
-                CHECK(nx && hd == 0 && rr == -ENOSYS && alive == 0 && rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports,
-                      "slot frames: a successor without %s refused before teardown (%d, want -ENOSYS); the Session "
-                      "serves (replace %d)", frame_syms[i], rr, alive);
+                /* R4: without the slots' frames these exports are not needed, so such a successor is accepted */
+                const int want_rr = slots_unexported ? 0 : -ENOSYS;
+                CHECK(nx && hd == 0 && rr == want_rr && alive == 0 && rd(PVG_REG_DISPLAY_PORT_COUNT) == display_ports,
+                      "slot frames%s: a successor without %s %s (%d, want %d); the Session serves (replace %d)",
+                      slots_unexported ? " unexported" : "", frame_syms[i],
+                      slots_unexported ? "accepted" : "refused before teardown", rr, want_rr, alive);
             }
 
             /* item 2: a successor whose slot replay fails: rolled back, the accepted slots kept */
