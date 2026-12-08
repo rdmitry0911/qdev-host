@@ -532,12 +532,102 @@ int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_m
     return n;
 }
 
+/* L124 PANEL-FAILOVER-01 R2: one reply line (without its newline) within the deadline: 0, -ETIMEDOUT, -ECONNRESET
+ * (closed before a whole line), -errno */
+static int read_line(int fd, char *buf, size_t n, double deadline)
+{
+    size_t got = 0;
+    int r = 0;
+    for (;;) {
+        if (mono_ms() >= deadline) { r = -ETIMEDOUT; break; }
+        char c;
+        ssize_t rd = recv(fd, &c, 1, 0);
+        if (rd == 1) {
+            if (c == '\n') break;
+            if (got + 1 < n) buf[got++] = c;
+            continue;
+        }
+        if (rd == 0) { r = -ECONNRESET; break; }
+        if (errno == EAGAIN || errno == EINTR) { if ((r = wait_fd(fd, POLLIN, deadline)) != 0) break; continue; }
+        r = -errno;
+        break;
+    }
+    buf[got] = 0;
+    return r;
+}
+static const char *line_err(int r) { return r == -ETIMEDOUT ? "no answer in time" : r == -ECONNRESET ? "closed" : strerror(-r); }
+
 int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted)
 {
-    (void)socket_path; (void)accept_ms; (void)timeout_ms;
     if (accepted) *accepted = false;
-    if (n) snprintf(reply, n, "not implemented");
-    return -ENOSYS;                                /* RED: R2's interface only */
+    if (!socket_path || !reply || n < 2) return -EINVAL;
+    reply[0] = 0;
+    const double t0 = mono_ms(), end = t0 + (timeout_ms > 0 ? timeout_ms : 1);
+    const double first = t0 + (accept_ms > 0 && accept_ms < timeout_ms ? accept_ms : timeout_ms > 0 ? timeout_ms : 1);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(socket_path) >= sizeof(a.sun_path)) return -ENAMETOOLONG;
+    strcpy(a.sun_path, socket_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { int e = errno; snprintf(reply, n, "not sent: socket: %s", strerror(e)); return PANEL_TAKE_UNSENT; }
+    /* a blocking connect waits while the listener's backlog is full: bounded by SO_SNDTIMEO (unix(7)); nothing is sent
+     * before it succeeded */
+    int ms = (int)(first - mono_ms());
+    if (ms < 1) ms = 1;
+    struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        int e = errno;
+        close(fd);
+        snprintf(reply, n, "not sent: connect: %s", e == EAGAIN || e == EINPROGRESS ?
+                 "not accepted in time (its listener's backlog is full)" : strerror(e));
+        return PANEL_TAKE_UNSENT;
+    }
+    static const char line[] = "panel take notify\n";
+    const size_t len = sizeof(line) - 1;
+    size_t sent = 0;
+    int e = 0;
+    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) e = errno;
+    while (!e && sent < len) {
+        if (mono_ms() >= first) { e = ETIMEDOUT; break; }
+        ssize_t w = send(fd, line + sent, len - sent, MSG_NOSIGNAL);
+        if (w > 0) { sent += (size_t)w; continue; }
+        if (w < 0 && (errno == EAGAIN || errno == EINTR)) { int wr = wait_fd(fd, POLLOUT, first); if (wr) e = -wr; continue; }
+        e = w < 0 ? errno : EIO;
+    }
+    if (sent == 0) {
+        close(fd);
+        snprintf(reply, n, "not sent: %s", strerror(e ? e : EIO));
+        return PANEL_TAKE_UNSENT;
+    }
+    if (sent < len) {                              /* whether the instance drops a partial line is not relied on */
+        close(fd);
+        snprintf(reply, n, "sent in part (%zu of %zu bytes: %s): it may have reached the instance", sent, len,
+                 strerror(e ? e : EIO));
+        return PANEL_TAKE_PENDING;
+    }
+    char got[PANEL_REPLY_MAX];
+    int r = read_line(fd, got, sizeof(got), first);
+    if (r) {
+        close(fd);
+        snprintf(reply, n, "sent; %s before its first answer (%.0f ms)", line_err(r), mono_ms() - t0);
+        return PANEL_TAKE_PENDING;
+    }
+    if (strcmp(got, "accepted")) {
+        close(fd);
+        snprintf(reply, n, "%s", got);
+        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(got, "err", 3) ? PANEL_TAKE_REFUSED
+                                                                                       : PANEL_TAKE_PENDING;
+    }
+    if (accepted) *accepted = true;
+    r = read_line(fd, got, sizeof(got), end);
+    close(fd);
+    if (r) {
+        snprintf(reply, n, "accepted; %s before its outcome (%.0f ms)", line_err(r), mono_ms() - t0);
+        return PANEL_TAKE_PENDING;
+    }
+    snprintf(reply, n, "%s", got);
+    return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(got, "err clean:", 10) ? PANEL_TAKE_FAILED
+                                                                                         : PANEL_TAKE_PENDING;
 }
 
 /* what is left of the budget, in whole ms (0: spent) */
@@ -622,30 +712,45 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
         for (int i = 0; i < nc && !dup; i++) dup = !strcmp(cand[i], c);
         if (!dup) memcpy(cand[nc++], c, PANEL_ID_MAX);
     }
-    size_t used = 0;
-    used += (size_t)snprintf(msg, n, "none: no ring guest took the panel");
+    /* R2 (audit HOLD 20261208T062222Z finding 3; coordinator 2026-12-08): the next candidate is asked only after this
+     * one's take has a proven terminal outcome that leaves the panel free - not sent, refused before it began, or
+     * failed clean (its instance proved no master and no record naming it).  Any take that may still go on ends the
+     * search (pending): no competing take is started. */
+    char tried[1024] = "";
+    size_t tu = 0;
+    const char *spent = "";
     for (int i = 0; i < nc; i++) {
         /* a probe is started only while a take could still be sent after it */
-        if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) {
-            if (used < n) used += (size_t)snprintf(msg + used, n - used, "; the %d ms budget is spent", total_ms);
-            break;
-        }
+        if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) { spent = "; the budget is spent"; break; }
         if (panel_resolve(tmpl, cand[i], sock, sizeof(sock),
                           at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS)) != 0)
             continue;
         const int take_ms = budget_left(deadline);
         if (take_ms <= 0) break;
-        int q = panel_request(sock, "panel take", rep, sizeof(rep), take_ms);
-        if (q == 0 && !strncmp(rep, "ok taken", 8)) {
-            snprintf(msg, n, "ok %s has the panel (%s; %s)", cand[i], rep + 3,
-                     i < from_history ? "a previous owner" : "the ring's next guest");
+        bool acc = false;
+        const double ts = mono_ms();
+        int q = panel_take_notify(sock, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc);
+        const char *why = i < from_history ? "the previous owner" : "the ring's next guest";
+        if (q == PANEL_TAKE_TAKEN) {
+            snprintf(msg, n, "ok %s has the panel (%s; %s)%s%s", cand[i], rep + 3, why, tu ? "; before it" : "", tried);
             return PANEL_FAILOVER_HANDED;
         }
-        if (q == -ETIMEDOUT) {                     /* its take runs on its own thread and completes without us (PH-43) */
-            snprintf(msg, n, "ok %s asked to take the panel; no answer within %d ms (its take goes on)", cand[i], take_ms);
-            return PANEL_FAILOVER_HANDED;
+        if (q == PANEL_TAKE_PENDING) {             /* its take may go on, on its own thread (PH-43/48) */
+            if (acc && !strncmp(rep, "err", 3))
+                snprintf(msg, n, "pending: %s accepted the take and answered '%s' (not proven clean: it may hold the "
+                         "panel); nobody else is asked%s", cand[i], rep, tried);
+            else if (acc)
+                snprintf(msg, n, "pending: %s accepted the take; not finished within %.0f ms (its take goes on; %s)%s",
+                         cand[i], mono_ms() - ts, rep, tried);
+            else
+                snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s); nobody else is asked%s",
+                         cand[i], rep, tried);
+            return PANEL_FAILOVER_PENDING;
         }
-        if (used < n) used += (size_t)snprintf(msg + used, n - used, "; %s: %s", cand[i], q ? strerror(-q) : rep);
+        /* UNSENT, REFUSED, FAILED (clean), or an argument error (nothing sent): the panel is not with cand[i] */
+        if (tu < sizeof(tried))
+            tu += (size_t)snprintf(tried + tu, sizeof(tried) - tu, "; %s: %s", cand[i], q < 0 ? strerror(-q) : rep);
     }
+    snprintf(msg, n, "none: no ring guest took the panel%s%s", tried, spent);
     return PANEL_FAILOVER_NONE;
 }

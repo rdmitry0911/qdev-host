@@ -88,6 +88,7 @@ static struct {
     double deadline;               /* KX_START: the start's absolute deadline (now_s() time) */
     int handback_ms;               /* KX_HANDBACK: its bound */
     char prev[PANEL_ID_MAX], prev_sock[4096];   /* KX_START/KX_HANDBACK: the owner that released the panel for the start */
+    bool notify;                   /* KX_TAKE: "panel take notify" (L124 PANEL-FAILOVER-01 R2): "err clean:" when proven */
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -1338,6 +1339,22 @@ static void lease_reply(ctl_t *c, int lfd, const char *name, const kms_lease_inf
     else if (lfd == -ENOSPC) ctl_reply(c, "err no-crtc");
     else ctl_reply(c, "err lease: %s", strerror(-lfd));
 }
+/* L124 PANEL-FAILOVER-01 R2 (audit HOLD 20261208T062222Z finding 3; coordinator 2026-12-08): a take that failed ended
+ * clean - proven, not assumed: this instance holds no DRM master (kms_is_owner false: kms_take sets it only after
+ * drmSetMaster succeeded, kms_release clears it only after drmDropMaster succeeded) and display-owner does not name it
+ * (read now; an unreadable record proves nothing).  A failover caller asks another instance only after such an answer. */
+static bool panel_take_clean(void)
+{
+    if (kms_is_owner(kms)) return false;
+    char cur[PANEL_ID_MAX];
+    if (panel_owner_read(panel_owner_file(), cur, sizeof(cur)) < 0) return false;
+    return !panel.have_id || strcmp(cur, panel.id) != 0;
+}
+/* the reply of a failed "panel take" / "panel take notify" (only the latter marks a proven clean end) */
+static void panel_take_err_reply(ctl_t *c, bool notify, const char *why)
+{
+    if (c) ctl_reply(c, "err %s%s", notify && panel_take_clean() ? "clean: " : "", why);
+}
 /* on the main loop once the thread is done: the sink is this loop's again; the loop's part of the transition and its
  * reply; then the sink calls owed meanwhile (the current scanout and cursor), the client's queued lines */
 static gboolean kx_done(gpointer data)
@@ -1359,8 +1376,9 @@ static gboolean kx_done(gpointer data)
     switch (kind) {
     case KX_TAKE: {
         int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz);   /* own bound */
-        if (c && r < 0) ctl_reply(c, "err %s", why);
+        if (r < 0) panel_take_err_reply(c, kx.notify, why);
         else if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
+        kx.notify = false;
         break;
     }
     case KX_RELEASE: {
@@ -1797,7 +1815,8 @@ static void ctl_command(ctl_t *c, char *line)
         else
             ctl_reply(c, "err backend report unsupported by plugin");
     } else if (!strncmp(line, "panel", 5) && (line[5] == ' ' || line[5] == 0)) {
-        /* PANEL-HANDOVER-01: "panel take" -> "ok taken WxH@Hz" | "err REASON"; "panel release" -> "ok released";
+        /* PANEL-HANDOVER-01: "panel take" -> "ok taken WxH@Hz" | "err REASON" ("panel take notify": "accepted" first
+         * once the take began, then that line; "err clean: REASON" when proven, R2); "panel release" -> "ok released";
          * "panel status" -> "owner" | "standby" */
         char *arg = g_strstrip(line + 5), why[400];
         uint32_t w = 0, h = 0, hz = 0;
@@ -1806,7 +1825,7 @@ static void ctl_command(ctl_t *c, char *line)
          * transition (kx_begin): the reply comes when it ended, this loop serves the guest meanwhile; status answers at
          * once (while a take is under way: standby; a release or lease: owner); a second transition meanwhile: err busy.
          * A take by the owner and a release by a standby sink issue no DRM call: answered here as before. */
-        bool transition = !strcmp(arg, "take") || !strcmp(arg, "release") ||
+        bool transition = !strcmp(arg, "take") || !strcmp(arg, "take notify") || !strcmp(arg, "release") ||
                           (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0));
         if (transition && kx.kind) { ctl_reply(c, "err busy: a panel %s is under way", kx_name(kx.kind)); return; }
         if (!strcmp(arg, "status"))
@@ -1816,9 +1835,21 @@ static void ctl_command(ctl_t *c, char *line)
             if (kms_is_owner(kms)) { kx_begin(KX_RELEASE, c); return; }
             if (panel_release(why, sizeof(why)) < 0) ctl_reply(c, "err %s", why);
             else ctl_reply(c, "ok released");
-        } else if (!strcmp(arg, "take")) {
-            if (!kms_is_owner(kms)) { kx_begin(KX_TAKE, c); return; }
-            if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) ctl_reply(c, "err %s", why);   /* own bound */
+        } else if (!strcmp(arg, "take") || !strcmp(arg, "take notify")) {
+            /* L124 PANEL-FAILOVER-01 R2: "take notify" answers "accepted" as soon as its take has begun (its thread
+             * started, or the owner's own check below), then the take's terminal line ("err clean:" when proven,
+             * panel_take_clean).  A first "err" (busy above, no thread in kx_begin) means no take began. */
+            bool notify = arg[4] != 0;
+            if (!kms_is_owner(kms)) {
+                kx_begin(KX_TAKE, c);
+                if (kx.kind == KX_TAKE) {          /* its thread runs; kx_done replies later, on this loop */
+                    kx.notify = notify;
+                    if (notify) ctl_reply(c, "accepted");
+                }
+                return;
+            }
+            if (notify) ctl_reply(c, "accepted");
+            if (panel_take(true, 0, why, sizeof(why), &w, &h, &hz) < 0) panel_take_err_reply(c, notify, why);   /* own bound */
             else ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
         } else if (!strncmp(arg, "lease", 5) && (arg[5] == ' ' || arg[5] == 0)) {
             /* L118 U5 PANEL-LEASE-01: another connector of the panel's card for this VM's display process */
@@ -1831,7 +1862,7 @@ static void ctl_command(ctl_t *c, char *line)
                 memset(&kx.li, 0, sizeof(kx.li));
                 kx_begin(KX_LEASE, c);
             }
-        } else ctl_reply(c, "err usage: panel take | panel release | panel status | panel lease CONNECTOR");
+        } else ctl_reply(c, "err usage: panel take [notify] | panel release | panel status | panel lease CONNECTOR");
     } else if (!strncmp(line, "display", 7) && (line[7] == ' ' || line[7] == 0)) {
         /* L118 U6a DISP-SLOTS-01: a guest display slot, from this VM's per-connector display process (U4) */
         static display_verb_t v;                   /* 128 modes: off the main loop's stack */
