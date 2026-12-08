@@ -47,6 +47,9 @@ typedef struct HostLogger {
     HostRecord *records;
     unsigned char *arena;
     qdp_host_sink_status_v1 *global_status;
+    /* D-W6-LOG-FMTDOMAIN: the host-global page of the markers host_vsubmit queues for out-of-domain formats; it lives
+     * as long as the logger (to process exit), so a queued marker's status pointer stays valid */
+    qdp_host_sink_status_v1 marker_status;
     uint64_t reported_host_drops; /* consumer only */
     qdp_host_async_sink_write_v1 sink_write;
     void *sink_cookie;
@@ -59,6 +62,7 @@ static HostLogger bootstrap_logger = {
     .lock = PTHREAD_MUTEX_INITIALIZER, .wake_fd = -1, .drain_fd = -1,
     .max_records = QDP_HOST_BOOTSTRAP_RECORDS, .max_bytes = QDP_HOST_ASYNC_MAX_BYTES,
     .records = bootstrap_records, .arena = bootstrap_arena,
+    .marker_status = { .size = sizeof(qdp_host_sink_status_v1), .version = QDP_HOST_ASYNC_V1 },
 };
 static int bootstrap_claimed, bootstrap_activated;
 
@@ -574,6 +578,8 @@ int qdp_host_async_create_v1(const qdp_host_async_config_v1 *config, void **out)
     if (!logger) return -ENOMEM;
     logger->wake_fd = -1;
     logger->drain_fd = -1;
+    logger->marker_status = (qdp_host_sink_status_v1){ .size = sizeof(qdp_host_sink_status_v1),
+                                                       .version = QDP_HOST_ASYNC_V1 };
     logger->records = calloc(config->max_records, sizeof(*logger->records));
     logger->arena = malloc(config->max_bytes);
     if (!logger->records || !logger->arena) { error = ENOMEM; goto fail_memory; }
@@ -725,11 +731,14 @@ int qdp_host_async_submit_v1(void *opaque, const qdp_host_async_record_v1 *recor
 
 /* D-W6-NATIVE-TEST-EXIT1: the header's host-global entry points, ported from qdev-host.c host_log_record (the bounded
  * formatter qdp_format_v1, then a v2 record whose provenance is the formatter's outcome) onto the logger's host-global
- * status page.  A format outside the bounded domain is counted (domain_dropped) and dropped; unlike host_log_record no
- * marker is queued, as the logger has no separate marker page.  No QDP_HOST_LOG_ADMIT_WAIT: these callers' threads
- * are not known to be the owner's own. */
+ * status page.  A format outside the bounded domain (D-W6-LOG-FMTDOMAIN=1, as host_log_record): the original is
+ * counted once (domain_dropped) and dropped, and a fixed marker is attempted through the same logger and sink on the
+ * logger's own host-global marker page (marker_status), where its delivery or loss is accounted apart from the
+ * originals; the caller's result is the original's (DROPPED), never the marker's.  No QDP_HOST_LOG_ADMIT_WAIT, for
+ * the marker either: these callers' threads are not known to be the owner's own. */
 static int host_vsubmit(HostLogger *logger, int level, const char *fmt, va_list ap)
 {
+    static const char domain_marker[] = "[format outside bounded domain]";
     char body[QDP_FORMAT_INPUT_MAX + 1];
     qdp_format_result formatted;
     qdp_host_sink_status_v1 *status = logger ? logger->global_status : NULL;
@@ -737,6 +746,13 @@ static int host_vsubmit(HostLogger *logger, int level, const char *fmt, va_list 
     qdp_format_v1(body, &formatted, fmt, ap);
     if (formatted.status == QDP_FORMAT_DOMAIN) {
         count_inc(&status->domain_dropped[level]);
+        qdp_host_async_record_v2 marker = {
+            .base = { .size = sizeof(marker), .version = QDP_HOST_ASYNC_RECORD_V2, .status = &logger->marker_status,
+                      .level = level, .body = domain_marker, .body_len = sizeof(domain_marker) - 1,
+                      .total_len = sizeof(domain_marker) - 1 },
+            .provenance = QDP_HOST_LOG_COMPLETE,
+        };
+        (void)qdp_host_async_submit_v1(logger, &marker.base);
         return QDP_HOST_LOG_DROPPED;
     }
     qdp_host_async_record_v2 record = {
@@ -769,6 +785,15 @@ void qdp_host_async_legacy_log_v1(void *opaque, int level, const char *fmt, ...)
     va_end(ap);
     errno = saved_errno;
 }
+
+#ifdef QDP_HOST_ASYNC_TEST_HOOKS
+/* native-test seam: the logger's marker page, read-only (w6_host_logf_domain_test) */
+const qdp_host_sink_status_v1 *qdp_host_async_test_marker_status(void *opaque);
+const qdp_host_sink_status_v1 *qdp_host_async_test_marker_status(void *opaque)
+{
+    return opaque ? &((HostLogger *)opaque)->marker_status : NULL;
+}
+#endif
 
 void qdp_host_async_shutdown_hint_v1(void *opaque)
 {
