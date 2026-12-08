@@ -75,7 +75,8 @@ static kms_t *kms;
  * guest's BAR0 (vfu_run_ctx) and the control socket, calls nothing of the sink meanwhile and goes on.  The sink calls it
  * skips are owed (presented or recorded once the transition ended).  One transition at a time: another take, release
  * or lease meanwhile answers "err busy".  The loop does the rest of the transition before and after its thread: the
- * owner record, the take's present (kms_scanout / kms_blank), the replies.
+ * owner record and the replies (L118 residual part 1: the take's present - kms_scanout / kms_blank, the mode check -
+ * runs on the take's thread too, kx_take_present).
  * L118 D-KMS-OWNER-FRAME-IOCTLS (stand, SMOKE-22 runs B/C 2026-12-08: the guest's wake mode set held this loop 0.48 s
  * twice, its scanout off 0.16 s): the guest's scanout change (mode, on, off: disp_notify_scanout) is a transition too,
  * KX_SCANOUT - the owner's kms_scanout on that thread, of the scanout (kx.sc) and (R2, audit HOLD 20261208T065545Z) a
@@ -86,10 +87,22 @@ static kms_t *kms;
  * guest scanout waits in the plugin and the batched frame_ready() calls (newest seq, union of the damage); kx_done
  * fetches it - a newer mode is the next KX_SCANOUT.  A panel take, release or lease meanwhile waits for it (kx.waiters,
  * queued as the client's own later lines) instead of "err busy".  Still on this loop: the zero-copy flips (a page flip
- * does not wait for the modeset lock), the copy path's damage, the take's present, and a refused flip's SETCRTC.
+ * does not wait for the modeset lock), the copy path's damage, a refused flip's SETCRTC, and the release that
+ * compensates a take whose owner record could not be written (panel_take_finish).
  * L124 D-U6B-ORPHAN-TERMINAL R4: KX_LEASE_OFF - the off of a leased CRTC whose record owes it (kms_lease_reconcile), for
  * an exited custody listener's terminal (listener_exit_terminal); panel requests wait for it as for a KX_SCANOUT. */
 typedef enum { KX_NONE, KX_TAKE, KX_RELEASE, KX_LEASE, KX_START, KX_HANDBACK, KX_SCANOUT, KX_LEASE_OFF } kx_kind_t;
+/* L118 D-KMS-OWNER-FRAME-IOCTLS-RESIDUAL (part 1: the take's present; every Ctrl+Alt+Win panel switch ran its mode set
+ * on the target VM's BAR0 loop): a KX_TAKE / KX_START whose kms_take succeeded presents the current scanout on its own
+ * thread (kx_take_present: the scanout of kx.snap, or black; the mode checked; a refused mode set released again
+ * there); panel_take_finish, on this loop, takes these results instead of presenting (the record, the reply) */
+typedef struct {
+    bool done;                     /* presented on the thread */
+    bool zc;                       /* kms_scanout: a zero-copy flip of the slot in flight (disp.zc_wait) */
+    bool mode_ok;                  /* kms_mode: a mode is set (w, h, hz) */
+    uint32_t w, h, hz;
+    int rr;                        /* !mode_ok: kms_release's result */
+} kx_present_t;
 static struct {
     kx_kind_t kind;
     bool held;                     /* the sink is held (every kind but KX_HANDBACK, which touches no DRM) */
@@ -110,6 +123,7 @@ static struct {
      * the thread is made again by a timer, KX_RETRY_MS doubling up to KX_RETRY_MAX_MS; nothing of it runs on this loop */
     guint retry_src;
     unsigned retry_ms, retries;
+    kx_present_t tp;               /* KX_TAKE / KX_START: the present on the thread (residual part 1) */
     GPtrArray *waiters;            /* ctl_t whose panel transition waits for a KX_SCANOUT (their line kept queued) */
     char lease_name[64];
     kms_lease_info_t li;
@@ -735,7 +749,12 @@ static void disp_feed(int x, int y, int w, int h)
 
 /* no fetch now: KMS-ZC-FLIP-01 a zero-copy flip in flight; L118 a KX_SCANOUT presents the current scanout (kx_done
  * fetches what waited) */
-static bool disp_fetch_shut(void) { return disp.zc_wait || kx.kind == KX_SCANOUT; }
+/* residual part 1: a take presents the scanout of its snapshot on its thread: nothing is fetched until it ended (the
+ * slot it scans stays the producer's held one; kx_done fetches the frames batched meanwhile) */
+static bool disp_fetch_shut(void)
+{
+    return disp.zc_wait || kx.kind == KX_SCANOUT || kx.kind == KX_TAKE || kx.kind == KX_START;
+}
 
 /* polling path (v1, and v2 without QDP_F_PLUGIN_DAMAGE): damage by comparison */
 static gboolean disp_tick(gpointer data)
@@ -1103,15 +1122,22 @@ static void panel_held(int lock_ms, char *why, size_t n)
 /* L124 QDEVHOST-PANEL-BAR0-01: panel_take_finish is the main loop's part after kms_take returned r (on the transition's
  * thread, or here); was_owner: the sink held master before it */
 static int panel_take_finish(int r, bool was_owner, bool present, double deadline, char *why, size_t n, uint32_t *w,
-                             uint32_t *h, uint32_t *hz)
+                             uint32_t *h, uint32_t *hz, const kx_present_t *tp)
 {
     if (r == -EBUSY) { snprintf(why, n, "busy: another process holds the panel (DRM master)"); return r; }
     if (r < 0) { snprintf(why, n, "drmSetMaster: %s", strerror(-r)); return r; }
     if (present && !(was_owner && kms_mode(kms, w, h, hz))) {
-        kms_sink_present(NULL);                    /* zero-copy: its slot directly; copy: the whole current frame */
-        if (!disp.cur.enabled) kms_blank(kms);
-        if (!kms_mode(kms, w, h, hz)) {
-            int rr = kms_release(kms);
+        /* residual part 1: presented on the take's thread (kx_take_present), never on this loop: every take that
+         * presents is a KX_TAKE / KX_START (the control verb's owner with a mode set presents nothing) */
+        if (!tp || !tp->done) {
+            snprintf(why, n, "internal: the take's present did not run");
+            return -EIO;
+        }
+        if (tp->zc) disp.zc_wait = true;           /* as kms_sink_present: the slot not yet on screen */
+        bool mode_ok = tp->mode_ok;
+        int rr = tp->rr;
+        if (mode_ok) { *w = tp->w; *h = tp->h; *hz = tp->hz; }
+        if (!mode_ok) {
             char rw[200] = "";
             if (rr < 0) release_why(rw, sizeof(rw), rr);
             if (rr < 0) {
@@ -1141,7 +1167,7 @@ static int panel_take_finish(int r, bool was_owner, bool present, double deadlin
 static int panel_take(bool present, double deadline, char *why, size_t n, uint32_t *w, uint32_t *h, uint32_t *hz)
 {
     bool was_owner = kms_is_owner(kms);
-    return panel_take_finish(kms_take(kms), was_owner, present, deadline, why, n, w, h, hz);
+    return panel_take_finish(kms_take(kms), was_owner, present, deadline, why, n, w, h, hz, NULL);
 }
 
 /* L124: the main loop's part after kms_release returned r */
@@ -1247,7 +1273,7 @@ static void panel_start_finish(int r0)
     char why[320];
     uint32_t w = 0, h = 0, hz = 0;
     {
-        int r = panel_take_finish(r0, false, true, kx.deadline, why, sizeof(why), &w, &h, &hz);   /* R5: the deadline */
+        int r = panel_take_finish(r0, false, true, kx.deadline, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* R5 */
         if (r == 0) {
             LOG("kms: panel taken at start (%ux%u@%u)", w, h, hz);
             return;
@@ -1411,16 +1437,29 @@ static int panel_start_take(void);
 static void panel_start_finish(int r0);
 static void kms_cursor_owed(void);
 static gboolean kx_done(gpointer data);
+/* residual part 1, on the take's thread after its kms_take succeeded (the sink held: this thread's): what
+ * panel_take_finish did on the main loop - the current scanout presented (the snapshot kx_begin made; zero-copy: its
+ * slot), black when the guest shows none, the mode checked, and a refused mode set released again; the results for
+ * panel_take_finish (kx.tp) */
+static void kx_take_present(void)
+{
+    kx.tp.zc = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
+                                    kx.sc.offset);
+    if (!kx.sc.enabled) kms_blank(kms);
+    kx.tp.mode_ok = kms_mode(kms, &kx.tp.w, &kx.tp.h, &kx.tp.hz);
+    if (!kx.tp.mode_ok) kx.tp.rr = kms_release(kms);
+    kx.tp.done = true;
+}
 /* the transition's thread: the DRM side only (the held sink), or the start's / hand-back's socket waits */
 static void *kx_thread(void *data)
 {
     (void)data;
     double t0 = now_s();
     switch (kx.kind) {
-    case KX_TAKE: kx.r = kms_take(kms); break;
+    case KX_TAKE: kx.r = kms_take(kms); if (kx.r == 0) kx_take_present(); break;
     case KX_RELEASE: kx.r = kms_release(kms); break;
     case KX_LEASE: kx.r = kms_lease(kms, kx.lease_name, &kx.li); break;
-    case KX_START: kx.r = panel_start_take(); break;
+    case KX_START: kx.r = panel_start_take(); if (kx.r == 0) kx_take_present(); break;
     case KX_HANDBACK: {
         char rep[PANEL_REPLY_MAX];
         int hr = panel_request(kx.prev_sock, "panel take", rep, sizeof(rep), kx.handback_ms);
@@ -1464,13 +1503,16 @@ static gboolean kx_retry(gpointer data)
 }
 /* on the main loop: hold the sink (but for the hand-back), defer the client's later lines, start the thread; false:
  * no thread (logged, the client answered), nothing started.  R2: a KX_SCANOUT without a thread is not refused: it
- * waits for kx_retry (true) */
+ * waits for kx_retry (true).  Residual part 1: a take (KX_TAKE, KX_START) without a thread is refused (PH-39a/c), its
+ * present with it: nothing of it runs on this loop */
 static bool kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
     kx.t_thread = 0;
     kx.scanout_owed = kx.cursor_owed = kx.mode_owed = false;
-    if (kind == KX_SCANOUT) {      /* kept while it runs: no fetch (disp_fetch_shut) */
+    memset(&kx.tp, 0, sizeof(kx.tp));
+    /* residual part 1: a take presents it too, on its thread */
+    if (kind == KX_SCANOUT || kind == KX_TAKE || kind == KX_START) {   /* kept while it runs: no fetch (disp_fetch_shut) */
         kx.sc = disp.cur;
         g_clear_pointer(&kx.snap, g_bytes_unref);
         /* R2 finding 1: the pixels copied here, on this loop; zero-copy reads none, but a refused zero-copy falls back
@@ -1483,7 +1525,9 @@ static bool kx_begin(kx_kind_t kind, void *client)
         kx.zc = kms_zero_copy(kms);
         /* A first modeset may already scan zero-copy before a normal flip has registered this callback.  The held
          * transition can defer that first flip; release must then be able to wake the host after the CRTC is off. */
-        if (kx.zc) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
+        /* residual part 1: a take's present on its thread may be the first zero-copy flip (from standby, kx.zc false):
+         * its completion wakes the fetch too (deferred to kms_unhold) */
+        if (kx.zc || kind == KX_TAKE || kind == KX_START) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
         kms_hold(kms);
     }
     if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
@@ -1503,7 +1547,10 @@ static bool kx_begin(kx_kind_t kind, void *client)
     if (!kx.threaded) {
         /* No callback can run on this loop between the hold and this failed create, so no sink work is owed yet.
          * Undo the hold and fail in place: the caller's control loop continues with any queued commands. */
+        /* Residual part 1: a take (KX_TAKE, KX_START) is refused as before (PH-39a/c): no take and no present, neither
+         * here nor later; its snapshot goes and the fetch opens again (disp_fetch_shut) */
         if (kx.held) { kms_unhold(kms); kx.held = false; }
+        g_clear_pointer(&kx.snap, g_bytes_unref);
         kx.kind = KX_NONE; kx.client = NULL;
         LOG("kms: panel %s: cannot start thread (%s); transition not started%s%s%s", kx_name(kind), strerror(e),
             kind == KX_START ? ": standby (\"panel take\" on the control socket takes it later)" :
@@ -1616,6 +1663,25 @@ static void panel_take_err_reply(ctl_t *c, bool notify, const char *why)
 {
     if (c) ctl_reply(c, "err %s%s", notify && panel_take_clean() ? "clean: " : "", why);
 }
+/* R2 finding 1 (KX_SCANOUT; residual part 1: a take's present too): the sink is this loop's again: it reads the same
+ * scanout's pixels from the plugin's mapping here, on the main loop (nothing was fetched meanwhile: disp.cur is still
+ * kx.sc); the snapshot goes */
+static void kx_snap_end(void)
+{
+    if (kx.sc.enabled && disp.cur.enabled && disp.pix && disp.cur.fd == kx.sc.fd &&
+        disp.cur.offset == kx.sc.offset && disp.cur.width == kx.sc.width && disp.cur.height == kx.sc.height &&
+        disp.cur.stride == kx.sc.stride)
+        kms_set_source(kms, disp.pix, disp.cur.stride);
+    g_clear_pointer(&kx.snap, g_bytes_unref);
+    /* R3 (audit HOLD 20261208T082104Z): the polling tick that began this KX_SCANOUT compared the live mapping after the
+     * snapshot was made and fed what it found to a held sink, which drops it (kms_sink_update): a write in between went
+     * into the shadow, never onto the screen.  The shadow no longer matches what the sink shows: stale - the next tick
+     * (fetch open again) feeds the whole frame from the live mapping, on this loop.  Residual part 1: a take presents
+     * its snapshot too (the shadow is the last tick's, the screen the snapshot's): the same.
+     * R4: a copied mode set still owed (refused) shows nothing: not stale, the next update tries it again whole (as
+     * kms_update's resume), not every tick; once set, the next tick's refresh is an ordinary copy */
+    if (disp.shadow && !(kx.resume && kms_update_owes_mode(kms))) disp.shadow_stale = true;
+}
 /* on the main loop once the thread is done: the sink is this loop's again; the loop's part of the transition and its
  * reply; then the sink calls owed meanwhile (the current scanout and cursor), the client's queued lines */
 static gboolean kx_done(gpointer data)
@@ -1636,7 +1702,8 @@ static gboolean kx_done(gpointer data)
     uint32_t w = 0, h = 0, hz = 0;
     switch (kind) {
     case KX_TAKE: {
-        int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz);   /* own bound */
+        int r = panel_take_finish(kx.r, false, true, 0, why, sizeof(why), &w, &h, &hz, &kx.tp);   /* own bound */
+        kx_snap_end();
         if (r < 0) panel_take_err_reply(c, kx.notify, why);
         else if (c) ctl_reply(c, "ok taken %ux%u@%u", w, h, hz);
         kx.notify = false;
@@ -1649,25 +1716,12 @@ static gboolean kx_done(gpointer data)
         break;
     }
     case KX_LEASE: lease_reply(c, kx.r, kx.lease_name, &kx.li); break;
-    case KX_START: panel_start_finish(kx.r); break;
+    case KX_START: panel_start_finish(kx.r); kx_snap_end(); break;
     case KX_SCANOUT:
         /* as kms_sink_present: a zero-copy slot not yet on screen keeps the host from fetching (KMS-ZC-FLIP-01) */
         if (kms_zero_copy(kms)) kms_set_fetch_ready(kms, disp_fetch_ready, NULL);
         if (kx.r) disp.zc_wait = true;
-        /* R2 finding 1: the sink is this loop's again: it reads the same scanout's pixels from the plugin's mapping
-         * here, on the main loop (nothing was fetched meanwhile: disp.cur is still kx.sc); its snapshot goes */
-        if (kx.sc.enabled && disp.cur.enabled && disp.pix && disp.cur.fd == kx.sc.fd &&
-            disp.cur.offset == kx.sc.offset && disp.cur.width == kx.sc.width && disp.cur.height == kx.sc.height &&
-            disp.cur.stride == kx.sc.stride)
-            kms_set_source(kms, disp.pix, disp.cur.stride);
-        g_clear_pointer(&kx.snap, g_bytes_unref);
-        /* R3 (audit HOLD 20261208T082104Z): the polling tick that began this KX_SCANOUT compared the live mapping
-         * after the snapshot was made and fed what it found to a held sink, which drops it (kms_sink_update): a write
-         * in between went into the shadow, never onto the screen.  The shadow no longer matches what the sink shows:
-         * stale - the next tick (fetch open again) feeds the whole frame from the live mapping, on this loop.
-         * R4: a copied mode set still owed (refused) shows nothing: not stale, the next update tries it again whole
-         * (as kms_update's resume), not every tick; once set, the next tick's refresh is an ordinary copy */
-        if (disp.shadow && !(kx.resume && kms_update_owes_mode(kms))) disp.shadow_stale = true;
+        kx_snap_end();
         kx.resume = false;
         kx.escalate = false;
         break;
@@ -2157,7 +2211,8 @@ static void ctl_command(ctl_t *c, char *line)
              * panel_take_clean).  A first "err" means this request did not begin; busy can name an existing take or
              * hand-back that is still in progress. */
             bool notify = arg[4] != 0;
-            if (!kms_is_owner(kms)) {
+            /* L118 residual part 1: an owner with no mode set presents too (its mode set): on the take's thread */
+            if (!kms_is_owner(kms) || !kms_mode(kms, &w, &h, &hz)) {
                 kx_begin(KX_TAKE, c);
                 if (kx.kind == KX_TAKE) {          /* its thread runs; kx_done replies later, on this loop */
                     kx.notify = notify;
