@@ -1188,7 +1188,7 @@ int main(int argc, char **argv)
     kill(p102kb, SIGTERM); reap(p102kb, false);
 
     /* L124 PANEL-FAILOVER-01 (owner decision 2026-12-08, coordinator design + conditions): the panel of an owner that
-     * goes away goes to (a) the most recent previous owner that runs and is in the seat ring, else (b) the ring's next
+     * goes away goes to (a) the immediate previous owner if it runs and is in the seat ring, else (b) the ring's next
      * guest, else (c) none.  The ring is v-aux-seat's "guests:" line; here its double prints <dir>/ring
      * (QDEV_PANEL_RING_CMD, set before every spawn; no file: no ring, as for PH-01..39). */
     {

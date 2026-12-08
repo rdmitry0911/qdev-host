@@ -593,12 +593,13 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
                  nr < 0 ? strerror(-nr) : "no guests");
         return PANEL_FAILOVER_NONE;
     }
-    /* (a) the history in its order, within the ring; (b) the ring after `from`, cyclically */
+    /* (a) the immediately previous owner, if in the ring; (b) the ring after `from`, cyclically */
     int nc = 0, nh = panel_owner_history(owner_file, hist, PANEL_HISTORY_MAX);
     const int cmax = (int)(sizeof(cand) / sizeof(cand[0]));
     for (int i = 0; i < nh && nc < cmax; i++) {
         if (!strcmp(hist[i], from)) continue;
         for (int j = 0; j < nr; j++) if (!strcmp(hist[i], ring[j])) { memcpy(cand[nc++], hist[i], PANEL_ID_MAX); break; }
+        break;                                     /* an ineligible immediate predecessor does not promote older owners */
     }
     const int from_history = nc;
     /* from's place in the ring; a crashed owner has already left it (v-aux-seat lists running --kms instances): then
