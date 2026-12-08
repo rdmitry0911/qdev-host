@@ -116,6 +116,11 @@ static struct {
      * a zero-copy exit turned the CRTC off), presented from its snapshot, copy only (kms_update_snapshot); resume_owed:
      * an update owed it while a hand-back (no sink held) ran: begun by kx_done */
     bool resume, resume_owed;
+    /* residual (a): this KX_SCANOUT is the mode set the sink's refused zero-copy flips escalated to (kms-sink.h
+     * kms_set_escalate), run from its snapshot (kms_escalate_snapshot); esc_src: the sink's ask, begun from this idle
+     * (never from inside the sink's call); esc_owed: asked while another transition ran: begun by kx_done */
+    bool escalate, esc_owed;
+    guint esc_src;
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -508,11 +513,13 @@ static bool kms_zero_copy_permitted(void)
     return !opt.kms_copy && abi >= 2 && (v2.flags & QDP_F_SCANOUT_RETAIN2);
 }
 
+static void kms_escalate_ask(void *ctx);
 static void kms_negotiate_zero_copy(void)
 {
     if (!kms) return;
     bool zc = kms_zero_copy_permitted();
     kms_set_allow_zero_copy(kms, zc);
+    kms_set_escalate(kms, kms_escalate_ask, NULL);   /* residual (a): a refused flip's mode set on a transition's thread */
     if (!zc && !opt.kms_copy)
         LOG("kms: plugin %s does not retain its last two scanout buffers (no QDP_F_SCANOUT_RETAIN2): copy path", ops->name);
 }
@@ -942,6 +949,7 @@ static void host_exit(int status)
         kx.threaded = false;
     }
     if (kx.retry_src) { g_source_remove(kx.retry_src); kx.retry_src = 0; }   /* R2: a KX_SCANOUT still without a thread */
+    if (kx.esc_src) { g_source_remove(kx.esc_src); kx.esc_src = 0; }       /* residual (a): not begun any more */
     if (kx.held) { kms_unhold(kms); kx.held = false; }
     kx.kind = KX_NONE;
     print_stats(false);    /* L93: irqs / irqs dropped of this instance reach the journal at every orderly exit */
@@ -1415,6 +1423,7 @@ static void *kx_thread(void *data)
     }
     case KX_SCANOUT:               /* R2: the snapshot, never the plugin's mapping */
         if (kx.resume) { kms_update_snapshot(kms, kx.snap, kx.sc.stride); kx.r = 0; break; }   /* R4: copy only */
+        if (kx.escalate) { kms_escalate_snapshot(kms, kx.snap, kx.sc.stride); kx.r = 0; break; }   /* residual (a) */
         kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
                                     kx.sc.offset);
         break;
@@ -1499,6 +1508,29 @@ static bool kx_begin(kx_kind_t kind, void *client)
         }
     }
     return kx.threaded;
+}
+/* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode set the sink's refused zero-copy flips escalated to (kms-sink.h
+ * kms_set_escalate) is a KX_SCANOUT: kx_begin's snapshot, no fetch meanwhile (the sink's gate is shut anyway), panel
+ * requests queued, R2's thread retry - never on this loop.  Another transition running: begun by its kx_done */
+static void kx_escalate_begin(void)
+{
+    if (!kms_escalation_owed(kms)) return;
+    if (kx.kind != KX_NONE) { kx.esc_owed = true; return; }
+    kx.escalate = true;
+    if (!kx_begin(KX_SCANOUT, NULL)) kx.escalate = false;             /* (a KX_SCANOUT always begins: R2 retry) */
+}
+static gboolean kx_escalate_idle(gpointer data)
+{
+    (void)data;
+    kx.esc_src = 0;
+    kx_escalate_begin();
+    return G_SOURCE_REMOVE;
+}
+/* the sink's ask, from inside its own code on this loop: only queued (the sink's call returns first) */
+static void kms_escalate_ask(void *ctx)
+{
+    (void)ctx;
+    if (!kx.esc_src) kx.esc_src = g_idle_add(kx_escalate_idle, NULL);
 }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the panel transitions that waited for a KX_SCANOUT, resumed once none runs */
 static void kx_resume_waiters(void)
@@ -1596,6 +1628,7 @@ static gboolean kx_done(gpointer data)
          * (as kms_update's resume), not every tick; once set, the next tick's refresh is an ordinary copy */
         if (disp.shadow && !(kx.resume && kms_update_owes_mode(kms))) disp.shadow_stale = true;
         kx.resume = false;
+        kx.escalate = false;
         break;
     case KX_HANDBACK: case KX_NONE: break;
     }
@@ -1616,6 +1649,7 @@ static gboolean kx_done(gpointer data)
         kx.resume_owed = false;
         if (kms_update_owes_mode(kms)) { kx.resume = true; if (!kx_begin(KX_SCANOUT, NULL)) kx.resume = false; }
     }
+    if (kx.esc_owed && kx.kind == KX_NONE) { kx.esc_owed = false; kx_escalate_begin(); }   /* residual (a) */
     kx_resume_waiters();
     disp_take_frame();             /* the frames batched while a KX_SCANOUT ran: the newest one (a newer mode: the next) */
     return G_SOURCE_REMOVE;
