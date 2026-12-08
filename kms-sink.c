@@ -35,6 +35,7 @@ enum { CUR_PROBE, CUR_PLANE, CUR_SW };
 
 struct kms {
     int fd;
+    char *spec;                    /* L124 D-KMS-OPEN-BEFORE-VFU: "CARD[:CONNECTOR]" (kms_new), opened by kms_probe */
     bool verbose;
     /* PANEL-HANDOVER-01: standby = this file does not hold DRM master (opened standby, or released): the entry points only
      * record the scanout and the cursor.  took = a take has captured saved (the CRTC as found then, kms_close restores it). */
@@ -565,20 +566,40 @@ kms_t *kms_open(const char *spec, bool verbose)
  * Everything below is allowed without master (GETRESOURCES, GETCONNECTOR, GETENCODER, the EDID blob). */
 kms_t *kms_open_standby(const char *spec, bool verbose)
 {
-    g_autofree char *path = g_strdup(spec);
-    char *want = strchr(path, ':');
-    if (want) *want++ = 0;
+    kms_t *k = kms_new(spec, verbose);
+    if (kms_probe(k) < 0) { kms_close(k); return NULL; }
+    return k;
+}
+
+/* L124 D-KMS-OPEN-BEFORE-VFU: the sink before its device is opened - no system call, standby, nothing of the device
+ * known yet; kms_probe opens and examines it (see kms-sink.h) */
+kms_t *kms_new(const char *spec, bool verbose)
+{
     kms_t *k = g_new0(kms_t, 1);
     k->verbose = verbose; k->allow_zc = true; k->zc_memfd = -1; k->zc_dmabuf = -1;   /* zc_scan/pend/want 0: none */
     k->standby = true;
+    k->fd = -1;
+    k->spec = g_strdup(spec);
+    return k;
+}
+
+bool kms_opened(kms_t *k) { return k && k->fd >= 0; }
+
+int kms_probe(kms_t *k)
+{
+    g_autofree char *path = g_strdup(k->spec);
+    char *want = strchr(path, ':');
+    if (want) *want++ = 0;
+    int err = EINVAL;                              /* the probe's own refusals (no resources, connector or CRTC) */
     k->fd = open(path, O_RDWR | O_CLOEXEC);
-    if (k->fd < 0) { LOG("open %s: %s", path, strerror(errno)); goto fail; }
+    if (k->fd < 0) { err = errno; LOG("open %s: %s", path, strerror(errno)); goto fail; }
     snprintf(k->card, sizeof(k->card), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
     /* EINVAL (drm_dropmaster_ioctl): the open did not make this file master - nothing to drop.  Any other refusal
      * (R2: qualified, not observed) may leave this file master: then it is not standby, and the open fails */
     int dr = drmDropMaster(k->fd);
     if (dr < 0 && drm_err(dr) != EINVAL) {
         LOG("%s: dropping the DRM master the open gave: %s; not opened standby", path, strerror(drm_err(dr)));
+        err = drm_err(dr);
         goto fail;
     }
     drmModeRes *res = drmModeGetResources(k->fd);
@@ -617,11 +638,11 @@ kms_t *kms_open_standby(const char *spec, bool verbose)
         conn->count_modes, k->mode.hdisplay, k->mode.vdisplay, k->mode.vrefresh, k->edid_len);
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
-    return k;
+    return 0;
 fail:
     if (k->fd >= 0) close(k->fd);
-    g_free(k);
-    return NULL;
+    k->fd = -1;
+    return -err;
 }
 
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
@@ -1625,8 +1646,9 @@ void kms_close(kms_t *k)
     zc_release(k);
     for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
     if (!k->standby) drmDropMaster(k->fd);
-    close(k->fd);
+    if (k->fd >= 0) close(k->fd);                  /* L124: a sink never probed (kms_new) has no file */
     g_free(k->edid);
     spix_assign(k, NULL);                          /* R2: a snapshot the sink still held */
+    g_free(k->spec);
     g_free(k);
 }
