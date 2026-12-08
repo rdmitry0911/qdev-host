@@ -29,11 +29,13 @@
  *   PO-14 (L124 PANEL-FAILOVER-01) the history "<file>.history": most recent owner first, each once, capped
  *   PO-15 the ring: the ids of v-aux-seat status's "guests:" line in order; none without it; a hanging command is
  *         killed at the bound (-ETIMEDOUT)
+ *   PO-16 the ring command remains bounded and is reaped after it closes stdout or fills the output buffer and hangs
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -387,6 +389,30 @@ int main(void)
     int rn6 = panel_ring("sleep 5; echo 'guests: 1'", ring, 8, 300);
     dt = now_ms() - t0;
     check(rn6 == -ETIMEDOUT && dt >= 290 && dt < 800, "PO-15 a ring command that hangs: %d after %.0f ms (bound 300)", rn6, dt);
+
+    /* PO-16: EOF and a full output buffer are not proof that the child has exited.  Each command records its PID and
+     * execs sleep so the test can assert that panel_ring both returns at the deadline and reaps the actual child. */
+    char pidpath[300], command[1024];
+    snprintf(pidpath, sizeof(pidpath), "%s/ring-child", dir);
+    snprintf(command, sizeof(command), "printf '%%s\\n' \"$$\" > '%s'; exec 1>&-; exec sleep 1.5", pidpath);
+    t0 = now_ms();
+    int rn7 = panel_ring(command, ring, 8, 300);
+    dt = now_ms() - t0;
+    pid_t pid7 = (pid_t)strtol(slurp(pidpath), NULL, 10);
+    errno = 0;
+    bool gone7 = pid7 > 1 && kill(pid7, 0) < 0 && errno == ESRCH;
+    check(rn7 == -ETIMEDOUT && dt >= 290 && dt < 1000 && gone7,
+          "PO-16 closed stdout then hung: %d after %.0f ms, child %ld reaped %d", rn7, dt, (long)pid7, gone7);
+
+    snprintf(command, sizeof(command), "printf '%%s\\n' \"$$\" > '%s'; printf '%%04095d' 0; exec sleep 1.5", pidpath);
+    t0 = now_ms();
+    int rn8 = panel_ring(command, ring, 8, 300);
+    dt = now_ms() - t0;
+    pid_t pid8 = (pid_t)strtol(slurp(pidpath), NULL, 10);
+    errno = 0;
+    bool gone8 = pid8 > 1 && kill(pid8, 0) < 0 && errno == ESRCH;
+    check(rn8 == -ETIMEDOUT && dt >= 290 && dt < 1000 && gone8,
+          "PO-16 filled output then hung: %d after %.0f ms, child %ld reaped %d", rn8, dt, (long)pid8, gone8);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
