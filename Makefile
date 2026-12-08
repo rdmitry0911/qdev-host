@@ -130,11 +130,13 @@ kms-lessee-test: tools/kms-lessee-test
 disp-frames-test: tools/disp-frames-test
 	tools/disp-frames-test
 # L118 D-U6B-XPROC-TEST: the production qdev-host (a separate process, with the slot test plugin
-# plugins/slot-test/slot-test.so) against the production receiver disp-frames.c on the lessee sink of the DRM double
+# plugins/slot-test/slot-test.so) against the production receiver disp-frames.c on the lessee sink of the DRM double;
+# R6: also the production qdev-disp.c main (included) as the receiver process, on a disp-follow double
 tools/disp-xproc-test: tools/disp-xproc-test.c tools/kms-lessee-test.c tools/kms-cursor-test.c disp-frames.c disp-frames.h \
-                       kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
+                       kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h \
+                       qdev-disp.c disp-follow.h panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
-	    $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+	    panel-owner.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 .PHONY: disp-xproc-test
 disp-xproc-test: qdev-host plugins/slot-test/slot-test.so tools/disp-xproc-test
 	timeout 120 tools/disp-xproc-test ./qdev-host plugins/slot-test/slot-test.so
