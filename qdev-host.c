@@ -166,7 +166,8 @@ static void host_log_record(const char *fmt, ...)
 static void host_log_finish(void)
 {
     if (__atomic_exchange_n(&host_log_finished, 1, __ATOMIC_ACQ_REL) || !host_logger) return;
-    if (host_log_worker) (void)qdp_host_async_drain_v1(host_logger, 200);
+    /* A consumer that has not written the exit records within the drain (not scheduled, D9) hands them over. */
+    if (host_log_worker) { if (qdp_host_async_drain_v1(host_logger, 200) != 0) (void)qdp_host_async_handover_v1(host_logger); }
     else (void)qdp_host_async_preworker_flush_v1(host_logger, STDERR_FILENO);
 }
 

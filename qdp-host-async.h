@@ -109,6 +109,12 @@ int qdp_host_async_preworker_flush_v1(void *logger, int sink_fd) W6_OPTIONAL_SYM
 /* One final wait for the captured accepted-record frontier, bounded to 200 ms.
  * Production calls this at most once per logger before its exit frontier. */
 int qdp_host_async_drain_v1(void *logger, unsigned timeout_ms) W6_OPTIONAL_SYMBOL;
+/* The owner's exit frontier after a drain_v1 that did not complete (the consumer is late or stuck): take the queue
+ * over from the consumer.  It pops nothing more; once its in-flight record completes, the caller writes the rest in
+ * order through the same sink hook, with a deadline 200 ms after the handover checked before every chunk.  If the
+ * consumer's record is still in the sink at that deadline (a stuck sink), the caller writes nothing and returns
+ * -ETIMEDOUT.  Returns 0 when every remaining record is delivered.  At most once, just before process exit. */
+int qdp_host_async_handover_v1(void *logger) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_submit_v1(void *logger,
                              const qdp_host_async_record_v1 *record) W6_OPTIONAL_SYMBOL;
 int qdp_host_async_logf_v1(void *logger, int level, const char *fmt, ...)
