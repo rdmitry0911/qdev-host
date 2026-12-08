@@ -802,6 +802,7 @@ static gboolean kms_hotplug_poll(gpointer data)
  * After a v2 teardown the process leaves with _exit(): threads the plugin
  * could not join (GPU driver, QMetal) must not race library destructors. */
 static int panel_publish(bool owner, int lock_ms);
+static void panel_failover_on_exit(void);
 static void host_exit(int status)
 {
     /* L124 QDEVHOST-PANEL-BAR0-01: a transition in flight ends first (its thread may wait in the kernel for a modeset
@@ -819,6 +820,11 @@ static void host_exit(int status)
     if (kms) kms_close(kms);
     kms = NULL;
     if (owned) panel_publish(false, PANEL_OWNER_LOCK_MS);
+    /* L124 PANEL-FAILOVER-01: the panel goes to another running guest of the seat ring, not to nobody (panel-owner.h).
+     * After the close and the record's "none": the target's take finds the master free and nothing to release.  Bounded
+     * (PANEL_FAILOVER_TOTAL_MS) inside the unit's stop timeout; the units' ExecStopPost "failover" finds the record no
+     * longer naming this VM and does nothing. */
+    if (owned) panel_failover_on_exit();
     screen_dump_finish();
     if (ops && ops->teardown) ops->teardown(priv);
     if (abi >= 2) { host_log_finish(); fflush(NULL); _exit(status); }
@@ -896,6 +902,16 @@ static int panel_publish(bool owner, int lock_ms)
     if (r < 0) LOG("kms: display-owner %s: %s", file, strerror(-r));
     else if (owner || r == 0) LOG("kms: display-owner %s: %s", file, owner ? panel.id : "none");
     return r < 0 ? r : 0;
+}
+
+/* L124 PANEL-FAILOVER-01 (host_exit, after the close and the record's "none") */
+static void panel_failover_on_exit(void)
+{
+    if (!panel.have_id) return;
+    char msg[1024];
+    int fr = panel_failover(panel_owner_file(), panel_sockets_template(), panel_ring_command(), panel.id, false,
+                            PANEL_FAILOVER_TOTAL_MS, msg, sizeof(msg));
+    LOG("kms: exit: panel failover from %s: %s (%d)", panel.id, msg, fr);
 }
 
 /* why a kms_release failed (R3, audit HOLD 20261206T102321Z finding 4): the step that was refused, as kms_release

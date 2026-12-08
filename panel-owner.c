@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include "panel-owner.h"
 
 const char *panel_owner_file(void)
@@ -114,6 +115,38 @@ static int owner_lock(const char *file, int timeout_ms)
     return fd;
 }
 
+/* L124 PANEL-FAILOVER-01: id first in "<file>.history", the others after it in their order, at most PANEL_HISTORY_MAX */
+static int history_put(const char *file, const char *id)
+{
+    char path[4096], ids[PANEL_HISTORY_MAX][PANEL_ID_MAX], text[PANEL_HISTORY_MAX * (PANEL_ID_MAX + 1) + 1];
+    int r = sidecar(file, ".history", path, sizeof(path));
+    if (r < 0) return r;
+    int n = panel_owner_history(file, ids, PANEL_HISTORY_MAX);
+    if (n < 0) n = 0;                              /* an unreadable history starts again */
+    size_t at = (size_t)snprintf(text, sizeof(text), "%s\n", id);
+    for (int i = 0, kept = 1; i < n && kept < PANEL_HISTORY_MAX; i++)
+        if (strcmp(ids[i], id)) { at += (size_t)snprintf(text + at, sizeof(text) - at, "%s\n", ids[i]); kept++; }
+    return replace_line(path, text);
+}
+
+int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max)
+{
+    char path[4096], buf[PANEL_HISTORY_MAX * (PANEL_ID_MAX + 1) + 64];
+    int r = sidecar(file, ".history", path, sizeof(path));
+    if (r < 0) return r;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -errno;
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    int e = errno;
+    close(fd);
+    if (got < 0) return -e;
+    buf[got] = 0;
+    int n = 0;
+    for (char *save = NULL, *t = strtok_r(buf, "\n", &save); t && n < max; t = strtok_r(NULL, "\n", &save))
+        if (panel_id_valid(t)) { snprintf(ids[n], PANEL_ID_MAX, "%s", t); n++; }
+    return n;
+}
+
 /* under the lock: the pid sidecar first (so a reader that sees the record naming id finds its pid), then the record;
  * "none": the record first, then the sidecar goes */
 static int write_locked(const char *file, const char *id)
@@ -125,7 +158,9 @@ static int write_locked(const char *file, const char *id)
         snprintf(line, sizeof(line), "%s %ld\n", id, (long)getpid());
         if ((r = replace_line(pidf, line)) < 0) return r;
         snprintf(line, sizeof(line), "%s\n", id);
-        return replace_line(file, line);
+        if ((r = replace_line(file, line)) < 0) return r;
+        (void)history_put(file, id);               /* PANEL-FAILOVER-01: orders candidates only; the record stands */
+        return 0;
     }
     if ((r = replace_line(file, "none\n")) < 0) return r;
     if (unlink(pidf) < 0 && errno != ENOENT) return -errno;
@@ -430,18 +465,164 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
     return PANEL_SWITCH_ROLLBACK_FAILED;
 }
 
-/* L124 PANEL-FAILOVER-01 RED: the interface of panel-owner.h, not implemented (the tests link and fail) */
-const char *panel_ring_command(void) { return PANEL_RING_CMD_DEFAULT; }
-int panel_owner_history(const char *file, char ids[][PANEL_ID_MAX], int max) { (void)file; (void)ids; (void)max; return -ENOSYS; }
+/* ------------------------------------------------------------------ L124 PANEL-FAILOVER-01 (panel-owner.h) */
+const char *panel_ring_command(void)
+{
+    const char *e = getenv("QDEV_PANEL_RING_CMD");
+    return e ? e : PANEL_RING_CMD_DEFAULT;
+}
+
 int panel_ring(const char *cmd, char ids[][PANEL_ID_MAX], int max, int timeout_ms)
 {
-    (void)cmd; (void)ids; (void)max; (void)timeout_ms;
-    return -ENOSYS;
+    char out[4096];
+    size_t got = 0;
+    if (!cmd || !*cmd) return 0;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return -errno;
+    pid_t c = fork();
+    if (c < 0) { int e = errno; close(p[0]); close(p[1]); return -e; }
+    if (c == 0) {                                  /* async-signal-safe calls only, then exec */
+        setpgid(0, 0);                             /* its own group: a timeout kills the command with its children */
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 2); }
+        dup2(p[1], 1);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(c, c);                                 /* both sides set it: no window before the child's own call */
+    close(p[1]);
+    double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    int r = 0;
+    for (;;) {
+        if ((r = wait_fd(p[0], POLLIN, deadline)) < 0) break;
+        ssize_t k = read(p[0], out + got, sizeof(out) - 1 - got);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;                         /* EOF (or an error: what was read is used) */
+        got += (size_t)k;
+        if (got + 1 >= sizeof(out)) break;
+    }
+    close(p[0]);
+    if (r == -ETIMEDOUT) { kill(-c, SIGKILL); kill(c, SIGKILL); }   /* our own child's group, by its pid */
+    int st;
+    while (waitpid(c, &st, 0) < 0 && errno == EINTR) {}
+    if (r == -ETIMEDOUT) return r;
+    out[got] = 0;
+    int n = 0;
+    for (char *save = NULL, *line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "guests:", 7)) continue;
+        char *s2 = NULL;
+        for (char *t = strtok_r(line + 7, " \t", &s2); t && n < max; t = strtok_r(NULL, " \t", &s2))
+            if (panel_id_valid(t)) { snprintf(ids[n], PANEL_ID_MAX, "%s", t); n++; }
+        break;
+    }
+    return n;
 }
+
+/* what is left of the budget, in whole ms (0: spent) */
+static int budget_left(double deadline)
+{
+    double left = deadline - mono_ms();
+    return left >= 1 ? (int)left : 0;
+}
+static int at_most(int a, int b) { return a < b ? a : b; }
+/* v-aux-seat's order (sort -n): numerically when both are digits only, else by bytes */
+static int id_order(const char *a, const char *b)
+{
+    bool da = a[0] && a[strspn(a, "0123456789")] == 0, db = b[0] && b[strspn(b, "0123456789")] == 0;
+    if (da && db) {
+        size_t la = strlen(a), lb = strlen(b);   /* panel ids are short: compare lengths, then digits */
+        while (la > 1 && *a == '0') { a++; la--; }
+        while (lb > 1 && *b == '0') { b++; lb--; }
+        if (la != lb) return la < lb ? -1 : 1;
+    }
+    return strcmp(a, b);
+}
+
 int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                    int total_ms, char *msg, size_t n)
 {
-    (void)owner_file; (void)tmpl; (void)ring_cmd; (void)from; (void)orphan_only; (void)total_ms;
-    snprintf(msg, n, "err not implemented");
-    return PANEL_FAILOVER_FAILED;
+    char cur[PANEL_ID_MAX], ring[PANEL_HISTORY_MAX * 4][PANEL_ID_MAX], hist[PANEL_HISTORY_MAX][PANEL_ID_MAX];
+    char cand[PANEL_HISTORY_MAX * 5][PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
+    const double deadline = mono_ms() + (total_ms > 0 ? total_ms : 0);
+    if (!panel_id_valid(from)) { snprintf(msg, n, "err invalid id '%s'", from ? from : ""); return PANEL_FAILOVER_FAILED; }
+    /* the first step, and on the no-op path the only one: one read of the record, no lock, no socket */
+    int r = panel_owner_read(owner_file, cur, sizeof(cur));
+    if (r < 0) { snprintf(msg, n, "err display-owner %s: %s", owner_file, strerror(-r)); return PANEL_FAILOVER_FAILED; }
+    if (orphan_only) {
+        if (strcmp(cur, from)) {
+            snprintf(msg, n, "skipped: display-owner names %s, not %s", cur[0] ? cur : "none", from);
+            return PANEL_FAILOVER_SKIPPED;
+        }
+        if (panel_owner_alive(owner_file, from)) {   /* a signal 0 to the sidecar's pid: no socket */
+            snprintf(msg, n, "skipped: %s's panel instance is alive (its pid)", from);
+            return PANEL_FAILOVER_SKIPPED;
+        }
+        if (panel_resolve(tmpl, from, sock, sizeof(sock), at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline))) == 0) {
+            snprintf(msg, n, "skipped: %s's panel instance answers (%s)", from, sock);
+            return PANEL_FAILOVER_SKIPPED;
+        }
+        /* PH-46: the serialisation point of concurrent callers (every unit of a stopping VM runs this): only the one
+         * whose clear under the record's lock finds `from` goes on; the others find "none" (1) and do nothing */
+        if ((r = panel_owner_clear_if_within(owner_file, from, at_most(PANEL_OWNER_LOCK_MS, budget_left(deadline)))) != 0) {
+            snprintf(msg, n, r == 1 ? "skipped: display-owner changed meanwhile (another caller cleared it)"
+                                    : "err display-owner %s: %s", owner_file, strerror(-r));
+            return r == 1 ? PANEL_FAILOVER_SKIPPED : PANEL_FAILOVER_FAILED;
+        }
+    } else if (cur[0]) {
+        snprintf(msg, n, "skipped: display-owner already names %s", cur);
+        return PANEL_FAILOVER_SKIPPED;
+    }
+    const int nr = panel_ring(ring_cmd, ring, (int)(sizeof(ring) / sizeof(ring[0])),
+                              at_most(PANEL_RING_MS, budget_left(deadline)));
+    if (nr <= 0) {
+        snprintf(msg, n, "none: no seat ring (%s: %s); display-owner none", ring_cmd && *ring_cmd ? ring_cmd : "(none)",
+                 nr < 0 ? strerror(-nr) : "no guests");
+        return PANEL_FAILOVER_NONE;
+    }
+    /* (a) the history in its order, within the ring; (b) the ring after `from`, cyclically */
+    int nc = 0, nh = panel_owner_history(owner_file, hist, PANEL_HISTORY_MAX);
+    const int cmax = (int)(sizeof(cand) / sizeof(cand[0]));
+    for (int i = 0; i < nh && nc < cmax; i++) {
+        if (!strcmp(hist[i], from)) continue;
+        for (int j = 0; j < nr; j++) if (!strcmp(hist[i], ring[j])) { memcpy(cand[nc++], hist[i], PANEL_ID_MAX); break; }
+    }
+    const int from_history = nc;
+    /* from's place in the ring; a crashed owner has already left it (v-aux-seat lists running --kms instances): then
+     * the place it would have in v-aux-seat's ascending order - after the last member that sorts before it */
+    int at = -1;
+    for (int j = 0; j < nr; j++) if (!strcmp(ring[j], from)) at = j;
+    if (at < 0)
+        for (int j = 0; j < nr; j++) if (id_order(ring[j], from) < 0) at = j;
+    for (int k = 1; k <= nr && nc < cmax; k++) {
+        const char *c = ring[(at + k + nr) % nr];
+        bool dup = !strcmp(c, from);
+        for (int i = 0; i < nc && !dup; i++) dup = !strcmp(cand[i], c);
+        if (!dup) memcpy(cand[nc++], c, PANEL_ID_MAX);
+    }
+    size_t used = 0;
+    used += (size_t)snprintf(msg, n, "none: no ring guest took the panel");
+    for (int i = 0; i < nc; i++) {
+        /* a probe is started only while a take could still be sent after it */
+        if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) {
+            if (used < n) used += (size_t)snprintf(msg + used, n - used, "; the %d ms budget is spent", total_ms);
+            break;
+        }
+        if (panel_resolve(tmpl, cand[i], sock, sizeof(sock),
+                          at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS)) != 0)
+            continue;
+        const int take_ms = budget_left(deadline);
+        if (take_ms <= 0) break;
+        int q = panel_request(sock, "panel take", rep, sizeof(rep), take_ms);
+        if (q == 0 && !strncmp(rep, "ok taken", 8)) {
+            snprintf(msg, n, "ok %s has the panel (%s; %s)", cand[i], rep + 3,
+                     i < from_history ? "a previous owner" : "the ring's next guest");
+            return PANEL_FAILOVER_HANDED;
+        }
+        if (q == -ETIMEDOUT) {                     /* its take runs on its own thread and completes without us (PH-43) */
+            snprintf(msg, n, "ok %s asked to take the panel; no answer within %d ms (its take goes on)", cand[i], take_ms);
+            return PANEL_FAILOVER_HANDED;
+        }
+        if (used < n) used += (size_t)snprintf(msg + used, n - used, "; %s: %s", cand[i], q ? strerror(-q) : rep);
+    }
+    return PANEL_FAILOVER_NONE;
 }

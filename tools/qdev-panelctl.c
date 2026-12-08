@@ -3,6 +3,14 @@
  *   qdev-panelctl [OPTIONS] switch VMID   release by the owner recorded in display-owner, then take by VMID's instance;
  *                                         the previous owner takes the panel back when that fails
  *   qdev-panelctl [OPTIONS] status        the recorded owner and what its instance says
+ *   qdev-panelctl [OPTIONS] failover VMID | failover --instance VMID-DEVID
+ *                                         L124 PANEL-FAILOVER-01 (panel-owner.h panel_failover, orphan_only): when
+ *                                         display-owner still names VMID and its panel instance is gone (a crash), the
+ *                                         record is cleared and the panel goes to the seat ring's previous owner or next
+ *                                         guest (QDEV_PANEL_RING_CMD, default "v-aux-seat status").  Otherwise nothing
+ *                                         (one read of display-owner).  Within PANEL_FAILOVER_TOTAL_MS.  The device
+ *                                         units run it as ExecStopPost=-... --instance %i.  Exit: 0 handed, 1 no ring
+ *                                         guest took it (display-owner none), 2 nothing to do, 3 failed.
  * Options:
  *   --owner-file PATH   display-owner (default $QDEV_PANEL_OWNER_FILE, else /run/qdev-host/display-owner)
  *   --sockets TEMPLATE  where a VMID's control socket is: %v = the VMID, a glob(3) pattern; the socket of that VM which
@@ -27,7 +35,7 @@
 static int usage(void)
 {
     fprintf(stderr, "usage: qdev-panelctl [--owner-file PATH] [--sockets TEMPLATE] [--timeout MS] [--transition-timeout MS] "
-            "switch VMID | status\n");
+            "switch VMID | status | failover VMID | failover --instance VMID-DEVID\n");
     return 64;
 }
 
@@ -50,6 +58,23 @@ int main(int argc, char **argv)
         char msg[1024];
         int r = panel_switch(file, tmpl, argv[i + 1], timeout, transition, msg, sizeof(msg));
         fprintf(r ? stderr : stdout, "%s\n", msg);
+        return r;
+    }
+    /* L124 PANEL-FAILOVER-01: "failover VMID" | "failover --instance VMID-DEVID" (the device units' ExecStopPost, %i) */
+    if (i < argc && !strcmp(argv[i], "failover") && (i + 2 == argc || (i + 3 == argc && !strcmp(argv[i + 1], "--instance")))) {
+        char id[PANEL_ID_MAX], ctl[4096], msg[1024];
+        if (i + 3 == argc) {                       /* the id qdev-host derives from its default control path */
+            int len = snprintf(ctl, sizeof(ctl), "/run/qdev-host/%s/control.sock", argv[i + 2]);
+            if (len < 0 || (size_t)len >= sizeof(ctl) || strchr(argv[i + 2], '/') ||
+                panel_id_derive(NULL, ctl, NULL, id, sizeof(id)) < 0) {
+                printf("failover %s: skipped: no VMID in the instance name\n", argv[i + 2]);
+                return PANEL_FAILOVER_SKIPPED;
+            }
+        } else {
+            snprintf(id, sizeof(id), "%s", argv[i + 1]);
+        }
+        int r = panel_failover(file, tmpl, panel_ring_command(), id, true, PANEL_FAILOVER_TOTAL_MS, msg, sizeof(msg));
+        printf("failover %s: %s\n", id, msg);
         return r;
     }
     if (i < argc && !strcmp(argv[i], "status") && i + 1 == argc) {
