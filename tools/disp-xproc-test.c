@@ -39,8 +39,21 @@
  *   XP-04 orderly exit after an acknowledged off: SIGTERM to the receiver process (hold 300 ms): it exits 0, no earlier
  *         than the hold and within 2.5 s; the producer's listener is gone, no orphan is reported, and the next frame is
  *         fetched (progress): the Off reached the producer before the process ended
- *   XP-05 control, bounded: the same with a hold (4 s) past any wait for it: the process still exits 0 within 2.5 s, and
- *         the producer reports the close as not acknowledged off and fetches nothing (no terminal fabricated)
+ *   XP-05 bounded: the same with a hold (4 s) past any wait for it: the process still exits 0 within 2.5 s, and the
+ *         producer reports the close as not acknowledged off (the close is no terminal).  L124 D-U6B-ORPHAN-TERMINAL
+ *         (restated): the process has exited, so the peer-exit terminal releases the slot - reported as such - and the
+ *         next frame is fetched.  The close alone still releases nothing: XP-03 (its receiver, this process, lives on)
+ *         stays held.
+ *
+ * L124 D-U6B-ORPHAN-TERMINAL: a lost receiver.  Oracle (Linux v6.18 source, not qdev-host.c): kernel/exit.c do_exit
+ * closes the files (exit_files; the last thread's fput runs in its exit_task_work, fs/file_table.c __fput_deferred) -
+ * drm_release -> drm_file_free -> drm_fb_release: every fb of the lessee file removed, the planes scanning one disabled
+ * by a blocking commit (drm_framebuffer.c atomic_remove_fb) - before exit_notify; a pidfd of the process (fs/pidfs.c
+ * pidfd_poll) is readable only once the thread-group leader is a zombie with no thread left.  So once the receiver's
+ * process has exited, nothing it was sent is scanned or read any more: its exit is a terminal, its close is not.
+ *   XP-06 SIGKILL: the receiver process registered with a frame flipped and released, then SIGKILL (no Off can come):
+ *         the producer reports the close as not acknowledged off, then the receiver's exit as the slot's terminal, and
+ *         the next frame is fetched
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -255,12 +268,13 @@ static void recv_start(int hold_ms)
         _exit(127);
     }
 }
-/* SIGTERM, then its exit: the wait status (-1: none within 5 s, killed) and the ms from the signal to the exit */
-static int recv_term(double *ms)
+/* SIGTERM (L124: or sig), then its exit: the wait status (-1: none within 5 s, killed) and the ms from the signal to the
+ * exit */
+static int recv_term(double *ms, int sig)
 {
     int st = -1;
     const double t0 = now_ms();
-    kill(recv_pid, SIGTERM);
+    kill(recv_pid, sig);
     while (waitpid(recv_pid, &st, WNOHANG) != recv_pid) {
         if (now_ms() - t0 > 5000) { kill(recv_pid, SIGKILL); waitpid(recv_pid, NULL, 0); st = -1; break; }
         g_main_context_iteration(NULL, FALSE);
@@ -273,8 +287,9 @@ static int recv_term(double *ms)
 static bool dlog_has(const char *needle) { g_autofree char *s = slurp(dlog); return strstr(s, needle) != NULL; }
 /* one R6 case: a fresh producer, the receiver process registered with a frame flipped and released, SIGTERM; the
  * outcome: exit status, ms, a send held, listener gone, orphans reported, and whether the next frame is fetched */
-typedef struct { bool setup, held, gone, progress; int st, orphans; double ms; } xp_exit_t;
-static xp_exit_t recv_exit_case(int hold_ms)
+typedef struct { bool setup, held, gone, progress; int st, orphans, exits; double ms; } xp_exit_t;
+#define PEER_EXIT "exited: its terminal"           /* L124: the producer's report of a peer-exit terminal */
+static xp_exit_t recv_exit_case(int hold_ms, int sig)
 {
     xp_exit_t r = { .st = -1 };
     host_stop();
@@ -288,11 +303,13 @@ static xp_exit_t recv_exit_case(int hold_ms)
     bool f = run_until(fetched, 2000);    /* released by the receiver's FetchReady */
     run_for(300);                          /* that frame's flip completes in the receiver: FetchReady again */
     r.setup = recv_pid > 0 && reg && p && f;
-    const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off");
-    r.st = recv_term(&r.ms);
+    const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off"),
+              exit0 = host_count(PEER_EXIT);
+    r.st = recv_term(&r.ms, sig);
     r.gone = wait_host("slot 1 listener gone", 2000) && host_count("slot 1 listener gone") == gone0 + 1;
     run_for(300);
     r.orphans = host_count("not acknowledged off") - orph0;
+    r.exits = host_count(PEER_EXIT) - exit0;
     r.held = dlog_has("xproc gate: a send held");
     const int f1 = fetches();
     bool p1 = produce_wait();
@@ -421,23 +438,36 @@ int main(int argc, char **argv)
           "none into buffer %d (%d)", fbuf, f_on, orphan, f3, fetches(), fbuf, clean3);
 
     /* XP-04 */
-    xp_exit_t e = recv_exit_case(300);
+    xp_exit_t e = recv_exit_case(300, SIGTERM);
     bool exit0 = e.st >= 0 && WIFEXITED(e.st) && WEXITSTATUS(e.st) == 0;
-    CHECK(e.setup && exit0 && e.held && e.ms >= 300 && e.ms < 2500 && e.gone && e.orphans == 0 && e.progress,
+    CHECK(e.setup && exit0 && e.held && e.ms >= 300 && e.ms < 2500 && e.gone && e.orphans == 0 && e.exits == 0 &&
+          e.progress,
           "XP-04 orderly qdev-disp exit (SIGTERM) after an acknowledged off, its Off's send held 300 ms: setup %d; the "
           "process exits 0 (status 0x%x) in %.0f ms (no earlier than the hold, within 2.5 s), a send was held (%d); the "
-          "producer's listener gone (%d), orphans reported %d (expected 0), the next frame fetched (%d)", e.setup,
-          (unsigned)e.st, e.ms, e.held, e.gone, e.orphans, e.progress);
+          "producer's listener gone (%d), orphans reported %d (expected 0), peer exits reported %d (expected 0: the "
+          "Off was the terminal), the next frame fetched (%d)", e.setup, (unsigned)e.st, e.ms, e.held, e.gone,
+          e.orphans, e.exits, e.progress);
     if (failures) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-04)\n%s----\n", ds); }
     /* XP-05 */
     const int fail4 = failures;
-    xp_exit_t b = recv_exit_case(4000);
+    xp_exit_t b = recv_exit_case(4000, SIGTERM);
     exit0 = b.st >= 0 && WIFEXITED(b.st) && WEXITSTATUS(b.st) == 0;
-    CHECK(b.setup && exit0 && b.ms < 2500 && b.gone && b.orphans == 1 && !b.progress, "XP-05 control: the Off's send "
-          "held 4 s, past any wait for it: setup %d; the process still exits 0 (status 0x%x) within 2.5 s (%.0f ms); the "
-          "producer's listener gone (%d), reported as not acknowledged off (%d, expected 1), nothing fetched after it "
-          "(%d): no terminal fabricated", b.setup, (unsigned)b.st, b.ms, b.gone, b.orphans, b.progress);
+    CHECK(b.setup && exit0 && b.ms < 2500 && b.gone && b.orphans == 1 && b.exits == 1 && b.progress, "XP-05 the "
+          "Off's send held 4 s, past any wait for it: setup %d; the process still exits 0 (status 0x%x) within 2.5 s "
+          "(%.0f ms); the producer's listener gone (%d), reported as not acknowledged off (%d, expected 1: the close is "
+          "no terminal); L124 restated: the process's exit reported as the terminal (%d, expected 1) and the next "
+          "frame fetched (%d)", b.setup, (unsigned)b.st, b.ms, b.gone, b.orphans, b.exits, b.progress);
     if (failures > fail4) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-05)\n%s----\n", ds); }
+    /* XP-06 (L124 D-U6B-ORPHAN-TERMINAL) */
+    const int fail5 = failures;
+    xp_exit_t s = recv_exit_case(0, SIGKILL);
+    bool killed = s.st >= 0 && WIFSIGNALED(s.st) && WTERMSIG(s.st) == SIGKILL;
+    CHECK(s.setup && killed && s.gone && s.orphans == 1 && s.exits == 1 && s.progress, "XP-06 SIGKILL of the receiver "
+          "process (no Off can come): setup %d; killed (status 0x%x) in %.0f ms; the producer's listener gone (%d), "
+          "reported as not acknowledged off (%d, expected 1), then the process's exit reported as the slot's terminal "
+          "(%d, expected 1), and the next frame fetched (%d)", s.setup, (unsigned)s.st, s.ms, s.gone, s.orphans, s.exits,
+          s.progress);
+    if (failures > fail5) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-06)\n%s----\n", ds); }
 
     if (failures) {
         g_autofree char *hs = slurp(hlog), *ps = slurp(plog);
