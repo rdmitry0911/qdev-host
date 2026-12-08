@@ -3135,12 +3135,14 @@ static void host_start(void)
     g_unix_fd_add(wake_fd, G_IO_IN, wake_cb, NULL);
     load_plugin();
     kms_negotiate_zero_copy();
+    /* L124 D-KMS-OPEN-BEFORE-VFU: the control socket, then the vfio-user socket (vfu_create_ctx binds it before the
+     * plugin's setup waits, at most KMS_PROBE_EDID_WAIT_MS, for the card's EDID); clients are served from the main loop */
+    setup_control();
     setup_vfu();
     disp_initial();
     setup_input_forwarding();
     setup_qmp();
     setup_display1();
-    setup_control();
     if (!PLUGIN_DAMAGE) g_timeout_add(1000 / opt.fps, disp_tick, NULL);   /* else frame_ready() drives the sinks */
     if (abi >= 2 && ops->tick && ops->tick_ms) g_timeout_add(ops->tick_ms, plugin_tick, NULL);
     g_unix_signal_add(SIGUSR1, on_sigusr1, NULL);

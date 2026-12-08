@@ -105,9 +105,10 @@
  *   L124 D-KMS-OPEN-BEFORE-VFU (laptop journal 2026-12-07/08: the --kms open's connector probe waited 16-27 s in the
  *   kernel before the vfio-user socket was made; the VM's start waited for it):
  *   PH-51 main's start (host_start, the production order) with --kms-standby while the card's open (kms_probe) waits in
- *         the kernel model: the vfio-user and control sockets exist within 1 s, "panel status" answers "standby" within
- *         250 ms, a guest's 5 BAR0 reads are answered within 250 ms each, no master-only ioctl; a "panel take" sent
- *         meanwhile waits for the open, then takes; the plugin was set up without the EDID (bound 1 s), the card opened
+ *         the kernel model: the vfio-user and control sockets exist within 250 ms, "panel status" answers "standby" within
+ *         1 s of the latch (the plugin's setup waits at most 500 ms for the EDID), then a guest's 5 BAR0 reads are
+ *         answered within 250 ms each, no master-only ioctl; a "panel take" sent
+ *         meanwhile waits for the open, then takes; the plugin was set up without the EDID (bound 0.5 s), the card opened
  *   PH-51b the same start with --kms: once its card is open it takes the panel from the recorded owner
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
@@ -1426,21 +1427,22 @@ int main(int argc, char **argv)
             snprintf(cs, sizeof(cs), "%s/151-gpu0r/control.sock", dir);
             bool socks = wait_path(vs, 1000) && wait_path(cs, 1000);
             double sock_ms = now_ms() - t0;
-            double st_t = now_ms();
-            bool st_ok = request_within("151", "panel status", st51, sizeof(st51), 250);
-            double st_ms = now_ms() - st_t;
+            /* the main loop serves both once the plugin is set up: at most the EDID bound (500 ms) after the latch */
+            bool st_ok = request_within("151", "panel status", st51, sizeof(st51), 1000);
+            double st_ms = now_ms() - t0;
             areq_t take = async_request("151", "panel take", 0, 10000);
             pid_t gp = bar0_guest("151", 0, 5, 250, 20, g51);
             guest_t g = bar0_result(gp, g51);
             bool still = !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST);
-            while (now_ms() - t0 < 1600) usleep(10000);   /* past the plugin setup's EDID bound (1000 ms) */
+            while (now_ms() - t0 < 1600) usleep(10000);   /* past the plugin setup's EDID bound (500 ms) */
             int during = __atomic_load_n(&M->during_latch, __ATOMIC_SEQ_CST);
-            check(entered && socks && sock_ms <= 1000 && st_ok && !strcmp(st51, "standby") && st_ms <= 250 &&
+            check(entered && socks && sock_ms <= 250 && st_ok && !strcmp(st51, "standby") && st_ms <= 1000 &&
                   g.rc == 0 && g.reads == 5 && g.max_ms <= 250 && still && during == 0 && M->holder == holder0,
                   "PH-51 the card's open latched (entered %d): the vfio-user and control sockets within %.0f ms (bound "
-                  "1000; made %d), panel status '%s' in %.0f ms, the guest's BAR0 %d of 5 reads (slowest %.1f ms, exit "
-                  "%d), master-only ioctls meanwhile %d, master %d (before %d)", entered, sock_ms, socks, st_ok ? st51 :
-                  "(no answer)", st_ms, g.reads, g.max_ms, g.rc, during, M->holder, holder0);
+                  "250; made %d), panel status '%s' %.0f ms after the latch (bound 1000: the EDID's 500), the guest's "
+                  "BAR0 %d of 5 reads (slowest %.1f ms, exit %d), master-only ioctls meanwhile %d, master %d (before %d)",
+                  entered, sock_ms, socks, st_ok ? st51 : "(no answer)", st_ms, g.reads, g.max_ms, g.rc, during,
+                  M->holder, holder0);
             latch_open();
             double take_ms = async_result(take, take51, sizeof(take51));
             check(!strncmp(take51, "ok taken", 8) && M->holder == p151 && !strcmp(owner(), "151\n") &&
