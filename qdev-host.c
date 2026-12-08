@@ -527,6 +527,7 @@ struct sink {
 };
 
 static GPtrArray *listeners;   /* listener_t*, Display1 listeners (defined below) */
+static bool port0_listener_held(void);
 static struct {
     qdp_scanout cur;        /* current scanout (enabled == false: blank) */
     qdp_scanout_maps maps;  /* IDLE-PATH-1a: the mapped slots of the current mode (scanout-flip.h), one map per slot */
@@ -674,6 +675,7 @@ static gboolean disp_tick(gpointer data)
     if (ops->tick && abi < 2) ops->tick(priv);    /* v1 hosts always ticked at the poll rate; v2 honours tick_ms */
     if (!ops->get_scanout) return G_SOURCE_CONTINUE;
     if (disp.zc_wait) return G_SOURCE_CONTINUE;   /* KMS-ZC-FLIP-01: the next tick after the flip's vblank fetches */
+    if (port0_listener_held()) return G_SOURCE_CONTINUE;   /* D-PORT0-SYNC-SCANOUTMAP: a later tick after the reply */
     qdp_scanout now;
     if (!ops->get_scanout(priv, &now)) return G_SOURCE_CONTINUE;
     if (disp_set_mode(&now)) {
@@ -2000,12 +2002,14 @@ typedef struct {
     bool mapped;      /* ScanoutMap of the current scanout succeeded */
     bool scanout_sent;
     slot_disp_t *slot;   /* L118 U6b-1: the guest display slot it listens to; NULL: port 0 (disp) */
+    char tag[16];        /* log prefix: "slot K " or "" (port 0) */
     /* L118 U6b-1 R4: nothing on this main loop (it serves the guest's BAR0) waits for a slot's listener: its
      * connection is set up asynchronously, its Scanout / ScanoutMap go out asynchronously, one in flight (busy); a newer
      * scanout meanwhile is owed and the newest is sent when that call completes, damage likewise as a union.  refs:
      * one for the slot's list (listed), one for each call or setup step in flight, one for the custody subscription;
-     * gone: its connection closed, completions only drop their reference.  Port 0's listeners keep the synchronous
-     * path (named debt D-PORT0-SYNC-SCANOUTMAP); for them refs is the list's only. */
+     * gone: its connection closed, completions only drop their reference.  D-PORT0-SYNC-SCANOUTMAP (L118): port 0's
+     * listeners the same (a PVE web console's QSM attaches there): nothing waits for them either; port 0 has no
+     * SlotCustody1 receiver, its listeners are plain ones (map_held: disp_take_frame / disp_tick wait for the reply) */
     unsigned refs;
     bool listed, gone, busy, call_map, owe_scanout, owe_update;
     /* R5 (ruling 20261208T053729Z finding 1): a slot listener's Disable is in flight like a ScanoutMap (call_disable);
@@ -2062,6 +2066,17 @@ static bool slot_custody_held(const slot_disp_t *sd)
     }
     return false;
 }
+/* D-PORT0-SYNC-SCANOUTMAP (L118): a port 0 listener that may still read one of port 0's buffers has a re-pointing
+ * ScanoutMap, inline Scanout or Disable in flight: the buffer is its own until the reply (U6b-1 R5's plain-listener
+ * rule), so port 0 fetches nothing meanwhile (disp_take_frame, disp_tick); its reply or close fetches */
+static bool port0_listener_held(void)
+{
+    for (guint i = 0; listeners && i < listeners->len; i++) {
+        const listener_t *l = g_ptr_array_index(listeners, i);
+        if (l->busy && l->map_held) return true;
+    }
+    return false;
+}
 /* a release, a reply, or a listener gone: the frames that waited are fetched now */
 static void slot_custody_changed(slot_disp_t *sd)
 {
@@ -2089,6 +2104,7 @@ static void listener_closed(GDBusConnection *c, gboolean remote, GError *err, gp
             l->gen_released);
     }
     if (l->slot) slot_custody_changed(l->slot);
+    else disp_take_frame();            /* D-PORT0-SYNC-SCANOUTMAP: port 0's frames may have waited for it */
     listener_unref(l);
 }
 
@@ -2101,8 +2117,9 @@ static GVariant *packed_rect(const qdp_scanout *s, const uint8_t *pix, int x, in
     return g_variant_new_from_data(G_VARIANT_TYPE("ay"), buf, len, TRUE, g_free, buf);
 }
 
-/* ---- L118 U6b-1 R4: a slot's listener, served without waiting */
+/* ---- L118 U6b-1 R4: a slot's listener, served without waiting (D-PORT0-SYNC-SCANOUTMAP: port 0's too) */
 static void listener_send_update(listener_t *l, int x, int y, int w, int h);
+static void listener_cursor_initial(listener_t *l);
 static void slot_listener_send(listener_t *l);
 static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
 {
@@ -2121,7 +2138,7 @@ static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
         l->scanout_sent = true;
         if (map) {
             l->mapped = true;
-            DBG("slot %u ScanoutMap sent (%ux%u)", l->slot->port, l->sent_w, l->sent_h);
+            DBG("%sScanoutMap sent (%ux%u)", l->tag, l->sent_w, l->sent_h);
             /* the shared mapping already holds the pixels; tell the listener they are valid */
             qemu_dbus_display1_listener_unix_map_call_update_map(l->map_proxy, 0, 0, l->sent_w, l->sent_h,
                 G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
@@ -2131,19 +2148,19 @@ static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
     } else if (map) {
         /* as port 0's: the inline Scanout instead.  Not a release: a custody listener releases only by FetchReady,
          * and the buffer it may have kept stays its own until that Scanout is answered (map_held) */
-        LOG("slot %u ScanoutMap failed (%s), falling back to inline Scanout", l->slot->port, err->message);
+        LOG("%sScanoutMap failed (%s), falling back to inline Scanout", l->tag, err->message);
         l->can_map = false;
         l->owe_scanout = true;
     } else if (l->map_held) {
         /* R5: a re-pointing Scanout / Disable refused or unanswered: the buffer it may still read is its own as long
          * as it is there; its connection is closed here (a custody listener not acknowledged off stays an orphan) */
-        LOG("slot %u %s failed (%s): the listener may still read a slot buffer: its connection is closed",
-            l->slot->port, dis ? "Disable" : "Scanout", err->message);
+        LOG("%s%s failed (%s): the listener may still read a scanout buffer: its connection is closed",
+            l->tag, dis ? "Disable" : "Scanout", err->message);
         l->owe_scanout = l->owe_update = false;
         l->busy = true;                /* nothing more is sent to it, and the slot still waits, until "closed" */
         g_dbus_connection_close(l->conn, NULL, NULL, NULL);
     } else {
-        LOG("slot %u %s failed: %s", l->slot->port, dis ? "Disable" : "Scanout", err->message);
+        LOG("%s%s failed: %s", l->tag, dis ? "Disable" : "Scanout", err->message);
     }
     if (l->owe_scanout) {
         l->owe_scanout = l->owe_update = false;
@@ -2152,10 +2169,12 @@ static void slot_listener_done(GObject *src, GAsyncResult *res, gpointer data)
         l->owe_update = false;
         listener_send_update(l, l->ux0, l->uy0, l->ux1 - l->ux0, l->uy1 - l->uy0);
     }
-    if (!l->gone) slot_custody_changed(l->slot);   /* R5: its reply may be what the slot's frames waited for */
+    /* R5: its reply may be what the slot's (D-PORT0-SYNC-SCANOUTMAP: port 0's) frames waited for */
+    if (!l->gone) { if (l->slot) slot_custody_changed(l->slot); else disp_take_frame(); }
     listener_unref(l);
 }
-/* the slot's current scanout to l: Disable, ScanoutMap of its buffer, or inline Scanout; owed while one is in flight */
+/* the current scanout (its slot's, or port 0's) to l: Disable, ScanoutMap of its buffer, or inline Scanout; owed while
+ * one is in flight */
 static void slot_listener_send(listener_t *l)
 {
     const qdp_scanout *s = listener_cur(l);
@@ -2177,7 +2196,7 @@ static void slot_listener_send(listener_t *l)
         g_autoptr(GError) err = NULL;
         g_autoptr(GUnixFDList) fds = g_unix_fd_list_new();
         if (g_unix_fd_list_append(fds, s->fd, &err) < 0) {
-            LOG("slot %u fd list: %s", l->slot->port, err->message);
+            LOG("%sfd list: %s", l->tag, err->message);
         } else {
             l->busy = l->call_map = l->map_held = true;
             l->refs++;
@@ -2221,7 +2240,7 @@ static void slot_listener_proxy_ready(GObject *src, GAsyncResult *res, gpointer 
     g_autoptr(GError) err = NULL;
     l->proxy = qemu_dbus_display1_listener_proxy_new_finish(res, &err);
     if (l->gone || !l->proxy) {
-        if (!l->gone) LOG("slot %u listener proxy: %s", l->slot->port, err->message);
+        if (!l->gone) LOG("%slistener proxy: %s", l->tag, err->message);
         listener_unref(l);
         return;
     }
@@ -2232,9 +2251,10 @@ static void slot_listener_proxy_ready(GObject *src, GAsyncResult *res, gpointer 
             G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START | G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES |
             G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS, NULL, DISPLAY1_ROOT "/Listener", NULL, &err);
         l->can_map = l->map_proxy != NULL;
-        if (!l->map_proxy) { LOG("slot %u map proxy: %s", l->slot->port, err->message); g_clear_error(&err); }
+        if (!l->map_proxy) { LOG("%smap proxy: %s", l->tag, err->message); g_clear_error(&err); }
     }
-    l->custody = l->can_map && ifaces && g_strv_contains(ifaces, "org.uniqvgpu.SlotCustody1");
+    /* port 0 has no SlotCustody1 receiver: its listeners are plain ones */
+    l->custody = l->slot && l->can_map && ifaces && g_strv_contains(ifaces, "org.uniqvgpu.SlotCustody1");
     if (l->custody) {
         l->refs++;
         /* FetchReady and (R5) Off: every signal of the interface, told apart by name */
@@ -2243,10 +2263,14 @@ static void slot_listener_proxy_ready(GObject *src, GAsyncResult *res, gpointer 
     }
     l->listed = true;
     l->refs++;
-    g_ptr_array_add(l->slot->listeners, l);
-    LOG("slot %u listener registered (Unix.Map: %s, SlotCustody1: %s)", l->slot->port, l->can_map ? "yes" : "no",
-        l->custody ? "yes" : "no");
+    g_ptr_array_add(listener_list(l), l);
+    if (l->slot)
+        LOG("slot %u listener registered (Unix.Map: %s, SlotCustody1: %s)", l->slot->port, l->can_map ? "yes" : "no",
+            l->custody ? "yes" : "no");
+    else
+        LOG("listener registered (Unix.Map: %s)", l->can_map ? "yes" : "no");
     slot_listener_send(l);
+    listener_cursor_initial(l);
     listener_unref(l);                 /* the setup's */
 }
 static void slot_listener_conn_ready(GObject *src, GAsyncResult *res, gpointer data)
@@ -2255,7 +2279,7 @@ static void slot_listener_conn_ready(GObject *src, GAsyncResult *res, gpointer d
     g_autoptr(GError) err = NULL;
     l->conn = g_dbus_connection_new_finish(res, &err);
     if (!l->conn) {
-        LOG("slot %u listener connection: %s", l->slot->port, err->message);
+        LOG("%slistener connection: %s", l->tag, err->message);
         listener_unref(l);
         return;
     }
@@ -2263,57 +2287,22 @@ static void slot_listener_conn_ready(GObject *src, GAsyncResult *res, gpointer d
     qemu_dbus_display1_listener_proxy_new(l->conn, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL,
                                           DISPLAY1_ROOT "/Listener", l->cancel, slot_listener_proxy_ready, l);
 }
-/* RegisterListener on a slot's console: the listener's connection authenticated and its proxy made off this loop */
+/* RegisterListener on a slot's console (D-PORT0-SYNC-SCANOUTMAP: or port 0's, sd NULL): the listener's connection
+ * authenticated and its proxy made off this loop */
 static void slot_listener_connect(slot_disp_t *sd, GSocketConnection *sconn)
 {
     listener_t *l = g_new0(listener_t, 1);
     l->refs = 1;                       /* the setup's */
     l->slot = sd;
+    if (sd) snprintf(l->tag, sizeof(l->tag), "slot %u ", sd->port);
     l->cancel = g_cancellable_new();
     g_autofree char *guid = g_dbus_generate_guid();
     g_dbus_connection_new(G_IO_STREAM(sconn), guid, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER, NULL, l->cancel,
                           slot_listener_conn_ready, l);
 }
 
-static void listener_send_scanout(listener_t *l)
-{
-    if (l->slot) { slot_listener_send(l); return; }
-    const qdp_scanout *s = listener_cur(l);
-    g_autoptr(GError) err = NULL;
-    l->mapped = false;
-    if (!s->enabled) {
-        qemu_dbus_display1_listener_call_disable(l->proxy, G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
-        l->scanout_sent = true;
-        return;
-    }
-    if (l->can_map) {
-        g_autoptr(GUnixFDList) fds = g_unix_fd_list_new();
-        if (g_unix_fd_list_append(fds, s->fd, &err) < 0) {
-            LOG("fd list: %s", err->message); g_clear_error(&err);
-        } else if (qemu_dbus_display1_listener_unix_map_call_scanout_map_sync(
-                       l->map_proxy, g_variant_new_handle(0), s->offset, s->width, s->height,
-                       s->stride, s->pixman_format, G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT,
-                       fds, NULL, NULL, &err)) {
-            l->mapped = true; l->scanout_sent = true;
-            DBG("ScanoutMap sent (%ux%u)", s->width, s->height);
-            /* the shared mapping already holds the pixels; tell the listener they are valid */
-            qemu_dbus_display1_listener_unix_map_call_update_map(l->map_proxy, 0, 0, s->width, s->height,
-                G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
-            return;
-        } else {
-            LOG("ScanoutMap failed (%s), falling back to inline Scanout", err->message);
-            g_clear_error(&err); l->can_map = false;
-        }
-    }
-    if (!qemu_dbus_display1_listener_call_scanout_sync(l->proxy, s->width, s->height, s->width * 4,
-            s->pixman_format, packed_rect(s, listener_pix(l), 0, 0, s->width, s->height),
-            G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, &err)) {
-        LOG("Scanout failed: %s", err->message);
-        return;
-    }
-    l->scanout_sent = true;
-    DBG("Scanout sent inline (%ux%u)", s->width, s->height);
-}
+/* D-PORT0-SYNC-SCANOUTMAP (L118): port 0's listeners as the slots' (slot_listener_send): no call waits on this loop */
+static void listener_send_scanout(listener_t *l) { slot_listener_send(l); }
 
 static void listener_send_update(listener_t *l, int x, int y, int w, int h)
 {
@@ -2358,6 +2347,11 @@ static void listener_send_cursor(listener_t *l, bool define)
     qemu_dbus_display1_listener_call_mouse_set(l->proxy, cur.x + (int32_t)cur.hot_x, cur.y + (int32_t)cur.hot_y,
         cur.visible, G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
 }
+/* a new listener: the cursor plane's current state (port 0's only) */
+static void listener_cursor_initial(listener_t *l)
+{
+    if (cur.have && !l->slot) listener_send_cursor(l, true);
+}
 
 static void cursor_update(void)
 {
@@ -2398,7 +2392,7 @@ static void kms_cursor_owed(void)
  * seq, union of the damage) and disp_fetch_ready() takes them */
 static void disp_take_frame(void)
 {
-    if (disp.zc_wait) return;
+    if (disp.zc_wait || port0_listener_held()) return;
     pthread_mutex_lock(&hs_lock);
     bool frame = hs.frame, full = hs.full;
     uint64_t seq = hs.seq; uint32_t x0 = hs.x0, y0 = hs.y0, x1 = hs.x1, y1 = hs.y1;
@@ -2441,7 +2435,7 @@ static void display1_sink_flip(sink_t *s)
 {
     for (guint i = 0; i < listeners->len; i++) {
         listener_t *l = g_ptr_array_index(listeners, i);
-        if (l->mapped) listener_send_scanout(l);
+        if (l->mapped || l->busy) listener_send_scanout(l);   /* D-PORT0-SYNC-SCANOUTMAP: busy: owed after the reply */
     }
 }
 
@@ -2473,37 +2467,8 @@ static gboolean handle_register_listener(QemuDBusDisplay1Console *object, GDBusM
     }
     g_autoptr(GSocketConnection) sconn = g_socket_connection_factory_create_connection(sock);
     qemu_dbus_display1_console_complete_register_listener(object, inv, NULL);
-    if (data) {                        /* L118 U6b-1 R4: a slot's listener, set up without waiting for it */
-        slot_listener_connect(data, sconn);
-        return TRUE;
-    }
-
-    g_autofree char *guid = g_dbus_generate_guid();
-    GDBusConnection *conn = g_dbus_connection_new_sync(G_IO_STREAM(sconn), guid,
-        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER, NULL, NULL, &err);
-    if (!conn) { LOG("listener connection: %s", err->message); return TRUE; }
-
-    listener_t *l = g_new0(listener_t, 1);
-    l->refs = 1;                       /* the list's (port 0: synchronous, D-PORT0-SYNC-SCANOUTMAP) */
-    l->listed = true;
-    l->conn = conn;
-    l->proxy = qemu_dbus_display1_listener_proxy_new_sync(conn, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
-        NULL, DISPLAY1_ROOT "/Listener", NULL, &err);
-    if (!l->proxy) { LOG("listener proxy: %s", err->message); listener_free(l); return TRUE; }
-    const gchar *const *ifaces = qemu_dbus_display1_listener_get_interfaces(l->proxy);
-    if (ifaces && g_strv_contains(ifaces, "org.qemu.Display1.Listener.Unix.Map")) {
-        l->map_proxy = qemu_dbus_display1_listener_unix_map_proxy_new_sync(conn,
-            G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL, DISPLAY1_ROOT "/Listener", NULL, &err);
-        l->can_map = l->map_proxy != NULL;
-        if (!l->map_proxy) { LOG("map proxy: %s", err->message); g_clear_error(&err); }
-    }
-    l->slot = data;                    /* L118 U6b-1: the console's slot (NULL: port 0) */
-    g_signal_connect(conn, "closed", G_CALLBACK(listener_closed), l);
-    g_ptr_array_add(listener_list(l), l);
-    if (l->slot) LOG("slot %u listener registered (Unix.Map: %s)", l->slot->port, l->can_map ? "yes" : "no");
-    else LOG("listener registered (Unix.Map: %s)", l->can_map ? "yes" : "no");
-    listener_send_scanout(l);
-    if (cur.have && !l->slot) listener_send_cursor(l, true);   /* the cursor plane is port 0's */
+    /* L118 U6b-1 R4: a slot's listener (data), D-PORT0-SYNC-SCANOUTMAP: port 0's too (NULL), set up without waiting */
+    slot_listener_connect(data, sconn);
     return TRUE;
 }
 
