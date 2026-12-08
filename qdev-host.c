@@ -1838,7 +1838,8 @@ static void ctl_command(ctl_t *c, char *line)
         } else if (!strcmp(arg, "take") || !strcmp(arg, "take notify")) {
             /* L124 PANEL-FAILOVER-01 R2: "take notify" answers "accepted" as soon as its take has begun (its thread
              * started, or the owner's own check below), then the take's terminal line ("err clean:" when proven,
-             * panel_take_clean).  A first "err" (busy above, no thread in kx_begin) means no take began. */
+             * panel_take_clean).  A first "err" means this request did not begin; busy can name an existing take or
+             * hand-back that is still in progress. */
             bool notify = arg[4] != 0;
             if (!kms_is_owner(kms)) {
                 kx_begin(KX_TAKE, c);

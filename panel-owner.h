@@ -116,8 +116,9 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
  * ring, probes and the take's wait included, ends within total_ms (PANEL_FAILOVER_TOTAL_MS < 5 s; the units'
  * TimeoutStopSec is 10 s): a probe gets at most PANEL_FAILOVER_PROBE_MS and starts only while PANEL_FAILOVER_TAKE_MIN_MS
  * would be left for the take; the take gets what is left.
- * Returns PANEL_FAILOVER_HANDED (a target took it), PANEL_FAILOVER_PENDING (a target's take may still go on: it accepted
- * and did not finish in time, or the request reached it unanswered), PANEL_FAILOVER_NONE (no candidate took it: the
+ * Returns PANEL_FAILOVER_HANDED (a target took it), PANEL_FAILOVER_PENDING (a take may still go on: the target accepted
+ * and did not finish, the request reached it unanswered, or another take/hand-back was already in progress),
+ * PANEL_FAILOVER_NONE (no candidate took it: the
  * record stays "none"), PANEL_FAILOVER_SKIPPED (not orphaned: nothing done), PANEL_FAILOVER_FAILED; msg names the
  * outcome ("ok X has the panel", "pending: ...", "none: ..."). */
 #define PANEL_HISTORY_MAX       16
@@ -132,25 +133,27 @@ enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPE
 /* L124 PANEL-FAILOVER-01 R2: "panel take notify" to a qdev-host control socket.  The instance answers "accepted" as soon
  * as its take has begun (its transition thread started), then the take's terminal line: "ok taken
  * WxH@Hz", "err clean: REASON" (it ended without the panel: no DRM master, display-owner not naming it), or "err
- * REASON" (anything it cannot prove clean).  A first line "err ..." means no take began (busy, no --kms, no thread, an
- * instance without the verb).  accept_ms bounds the connect, the send and the first line; timeout_ms the whole call.
+ * REASON" (anything it cannot prove clean).  A first line "err ..." means this request did not begin.  A busy reply can
+ * still name an existing take, startup take or hand-back, which is not a terminal.  accept_ms bounds the connect, the
+ * send and the first line; timeout_ms the whole call.
  * Returns:
  *   PANEL_TAKE_TAKEN   "ok taken ..." (first line, or after "accepted");
  *   PANEL_TAKE_UNSENT  not one byte of the request reached the socket (no listener, connect timed out on a full backlog,
  *                      a send that wrote nothing in time);
- *   PANEL_TAKE_REFUSED a first line "err ...": no take began;
+ *   PANEL_TAKE_REFUSED a first line "err ..." that does not indicate an existing possible take;
  *   PANEL_TAKE_FAILED  "accepted", then "err clean: ...";
  *   PANEL_TAKE_PENDING any other case once a byte was sent: no line in time, "accepted" and no terminal in time, a
- *                      close, a terminal it cannot prove clean, an unknown line (a partial send counts here too);
+ *                      close, a terminal it cannot prove clean, an unknown line, or a busy transition that may take
+ *                      (a partial send counts here too);
  *   or -errno for a bad argument.  reply receives the last line, or what happened; *accepted (may be NULL) whether
  *   "accepted" came. */
 enum { PANEL_TAKE_TAKEN = 0, PANEL_TAKE_UNSENT = 1, PANEL_TAKE_REFUSED = 2, PANEL_TAKE_FAILED = 3, PANEL_TAKE_PENDING = 4 };
 int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted);
 /* R2, mixed versions (coordinator 2026-12-08): the previous protocol's "panel take" (an instance that answered the
  * notify verb with its usage line); its one reply comes when the take ended, within timeout_ms.  PANEL_TAKE_TAKEN
- * "ok taken"; PANEL_TAKE_REFUSED an "err" that shows no take began (another transition under way, no --kms, no thread,
- * usage); PANEL_TAKE_UNSENT as above; PANEL_TAKE_PENDING any other "err" (the take began: it may hold the panel), no
- * answer in time, a close, an unknown line, a partial send. */
+ * "ok taken"; PANEL_TAKE_REFUSED an "err" that shows no take began (a release or lease under way, no --kms, no thread,
+ * usage); PANEL_TAKE_UNSENT as above; PANEL_TAKE_PENDING a busy transition that may take, any other "err" (the take
+ * began: it may hold the panel), no answer in time, a close, an unknown line, a partial send. */
 int panel_take_legacy(const char *socket_path, int timeout_ms, char *reply, size_t n);
 const char *panel_ring_command(void);
 /* the history, most recent first: the number of ids (0: none or no file), or -errno */

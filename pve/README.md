@@ -47,6 +47,8 @@ with no DRM master and no record); a take that may still be going on ends the
 search (logged as `pending`), so two guests never take the panel at once.  A
 guest whose qdev-host predates this (it answers `panel take notify` with its
 usage line) is asked once more with the plain `panel take`.
+If the target is already taking the panel or handing it back, failover stays
+pending instead of starting another take, including with the older protocol.
 After a failover the panel stays where it went; a returning owner does not
 reclaim it (owner decision 2026-12-08: switch back by hand).
 

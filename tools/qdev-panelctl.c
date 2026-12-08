@@ -11,7 +11,8 @@
  *                                         (one read of display-owner).  Within PANEL_FAILOVER_TOTAL_MS.  The device
  *                                         units run it as ExecStopPost=-... --instance %i.  Exit: 0 handed, 1 no ring
  *                                         guest took it (display-owner none), 2 nothing to do, 3 failed, 4 pending (a
- *                                         guest's take may still go on: accepted and unfinished, or unanswered; R2).
+ *                                         take may still go on: accepted and unfinished, unanswered, or already active;
+ *                                         R2).
  * Options:
  *   --owner-file PATH   display-owner (default $QDEV_PANEL_OWNER_FILE, else /run/qdev-host/display-owner)
  *   --sockets TEMPLATE  where a VMID's control socket is: %v = the VMID, a glob(3) pattern; the socket of that VM which

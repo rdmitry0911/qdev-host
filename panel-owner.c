@@ -557,7 +557,17 @@ static int read_line(int fd, char *buf, size_t n, double deadline)
 }
 static const char *line_err(int r) { return r == -ETIMEDOUT ? "no answer in time" : r == -ECONNRESET ? "closed" : strerror(-r); }
 
-/* the previous protocol's "err" replies to "panel take" that show no take began: another transition under way, no
+/* A busy reply refuses this request, but an existing take, startup take or hand-back can still take the panel.
+ * Only the known release and lease transitions are not takes; an unknown named panel transition is not a terminal. */
+static bool busy_may_take(const char *rep)
+{
+    static const char prefix[] = "err busy: a panel ";
+    if (strncmp(rep, prefix, sizeof(prefix) - 1)) return false;
+    const char *kind = rep + sizeof(prefix) - 1;
+    return strcmp(kind, "release is under way") && strcmp(kind, "lease is under way");
+}
+
+/* the previous protocol's "err" replies to "panel take" that show no take began: a release or lease under way, no
  * --kms, no thread for the transition, no such verb.  Every other "err" came from a take that began (drmSetMaster
  * refused, a mode set or record refused and released again, held): not proven, so pending */
 static bool legacy_not_begun(const char *rep)
@@ -637,14 +647,14 @@ static int take_ex(const char *socket_path, bool legacy, int accept_ms, int time
     if (legacy) {
         close(fd);
         snprintf(reply, n, "%s", got);
-        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : legacy_not_begun(got) ? PANEL_TAKE_REFUSED
-                                                                                    : PANEL_TAKE_PENDING;
+        if (!strncmp(got, "ok taken", 8)) return PANEL_TAKE_TAKEN;
+        return !busy_may_take(got) && legacy_not_begun(got) ? PANEL_TAKE_REFUSED : PANEL_TAKE_PENDING;
     }
     if (strcmp(got, "accepted")) {
         close(fd);
         snprintf(reply, n, "%s", got);
-        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(got, "err", 3) ? PANEL_TAKE_REFUSED
-                                                                                       : PANEL_TAKE_PENDING;
+        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN
+             : !strncmp(got, "err", 3) && !busy_may_take(got) ? PANEL_TAKE_REFUSED : PANEL_TAKE_PENDING;
     }
     if (accepted) *accepted = true;
     r = read_line(fd, got, sizeof(got), end);
@@ -783,6 +793,9 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
             else if (acc)
                 snprintf(msg, n, "pending: %s accepted the take; not finished within %.0f ms (its take goes on; %s)%s",
                          cand[i], mono_ms() - ts, rep, tried);
+            else if (busy_may_take(rep))
+                snprintf(msg, n, "pending: %s has a panel transition that may take the panel (%s); nobody else is asked%s",
+                         cand[i], rep, tried);
             else
                 snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s); nobody else is asked%s",
                          cand[i], rep, tried);
