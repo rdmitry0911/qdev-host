@@ -907,6 +907,97 @@ static void sh_flip_escalation_latched(int variant)
           (unsigned long long)pseq, on_screen());
     fixture_finish();
 }
+/* L118 residual (a) R2 (audit HOLD 20261208T151004Z): the sink's owed escalation is the sink's own state (esc_step),
+ * which a transition's worker writes (kms_release's accepted CRTC off cancels it).  The owner may ask for it only while
+ * no transition runs (it is this loop's then).  Both queries are observed at the link boundary (-Wl,--wrap), by state,
+ * not by timing: owed_active counts owed queries made while kx.kind was not KX_NONE (every case; checked at the end
+ * too); esc_runs counts the escalations a transition's thread ran. */
+static int owed_calls, owed_active, esc_runs;
+bool __real_kms_escalation_owed(const kms_t *k);
+bool __wrap_kms_escalation_owed(const kms_t *k)
+{
+    owed_calls++;
+    if (kx.kind != KX_NONE) owed_active++;
+    return __real_kms_escalation_owed(k);
+}
+void __real_kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride);
+void __wrap_kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
+{
+    __atomic_add_fetch(&esc_runs, 1, __ATOMIC_SEQ_CST);
+    __real_kms_escalate_snapshot(k, pix, stride);
+}
+/* SH-19 / SH-19b: a refused flip's escalation queued (the sink's ask: the owner's idle), then a panel release begins
+ * before that idle runs, its CRTC off latched in the kernel double (its worker owns the sink).  The idle is dispatched
+ * meanwhile: it must not ask the sink (no owed query while the release runs), only record the escalation as owed; the
+ * scanned slot stays in the producer's retained pair, nothing fetched.  Once the latch opens and the release joins:
+ *   SH-19  the CRTC off acknowledged: the release cancelled the step - no escalation runs, the panel is off and released,
+ *          the fetch gate open;
+ *   SH-19b the CRTC off refused: the panel is kept and the step still owed - it runs only after the join (one
+ *          escalation, on a KX_SCANOUT), its SETCRTC scans the wanted slot, the fetch gate open.
+ * Then the producer's next frame is fetched, with no fetch or write violation. */
+static void sh_escalation_during_release(bool off_refused)
+{
+    const char *id = off_refused ? "SH-19b" : "SH-19";
+    fixture_init_mode(true);
+    kzs_fire_idle();
+    bool pre = kms_zero_copy(kms) && on_screen() == 0 && !kzs_scaled() && fetches == 1;
+    kzs_refuse(EINVAL, 0, 0, 0);                   /* flips refused; a SETCRTC acknowledged */
+    produce();                                     /* slot 1 fetched, its flip refused (the retry armed) */
+    const int f1 = fetches;
+    for (int i = 0; i < 4 && !kx.esc_src; i++)     /* the flip retries, until the sink asks for its escalation */
+        if (!kzs_fire_timers()) break;
+    const bool queued = kx.esc_src != 0 && kx.kind == KX_NONE && !kx.esc_owed;
+    const int runs0 = __atomic_load_n(&esc_runs, __ATOMIC_SEQ_CST), active0 = owed_active, calls0 = owed_calls;
+    if (off_refused) kzs_refuse(EINVAL, 0, 0, EIO);
+    kzs_latch_crtc_off();
+    kx_begin(KX_RELEASE, NULL);                    /* the panel release, before the escalation's idle */
+    p_no_pump = true;
+    const double lim = now_s() + 2.0;
+    while (!kzs_latch_entered() && now_s() < lim) usleep(1000);
+    const bool entered = kzs_latch_entered();
+    for (int i = 0; i < 20 && kx.esc_src; i++) g_main_context_iteration(NULL, FALSE);   /* the idle, on this loop */
+    produce();                                     /* the producer goes on meanwhile */
+    const bool during = kx.kind == KX_RELEASE && !kx.esc_src && kx.esc_owed && !kx.escalate;
+    check(pre && queued && entered && during && owed_active == active0 && on_screen() == 0 && fetches == f1 &&
+          disp.zc_wait && fetch_violations == 0 && write_violations == 0,
+          "%s the escalation's idle while the release's CRTC off is latched (pre %d, queued %d, entered %d): recorded "
+          "owed without asking the sink (%d, owed queries meanwhile %d), slot 0 still scanned (%d), nothing fetched "
+          "(%d -> %d, wait %d), violations %d/%d", id, pre, queued, entered, during, owed_active - active0,
+          on_screen(), f1, fetches, disp.zc_wait, fetch_violations, write_violations);
+    kzs_latch_open();
+    p_no_pump = false;
+    for (int i = 0; i < 8; i++) {                  /* the release's kx_done, then what it began */
+        kx_pump(2.0);
+        if (kzs_idle_queued()) kzs_fire_idle();
+        kzs_events();
+        if (kzs_idle_queued()) kzs_fire_idle();
+        if (kx.kind == KX_NONE && !kzs_idle_queued()) break;
+    }
+    const int runs = __atomic_load_n(&esc_runs, __ATOMIC_SEQ_CST) - runs0;
+    /* the gate opened: the frame produced while the release ran is fetched (SH-19b: once the escalation scanned the
+     * wanted slot; that frame's own flip is still refused here - flips stay refused - and waits for its retry) */
+    const bool shown = off_refused ? on_screen() == 1 && kms_zero_copy(kms) && kms_is_owner(kms)
+                                   : on_screen() == -1 && !kms_is_owner(kms) && !disp.zc_wait;
+    check(kx.kind == KX_NONE && !kx.esc_owed && !kx.esc_src && owed_active == active0 && owed_calls > calls0 &&
+          runs == (off_refused ? 1 : 0) && shown && fetches == f1 + 1 && fetch_violations == 0 &&
+          write_violations == 0,
+          "%s after the release joined (CRTC off %s): the owed query asked after it (%d, none while active %d), "
+          "escalations run %d (want %d), screen %d (owner %d), the waiting frame fetched (%d -> %d, wait %d), "
+          "violations %d/%d", id, off_refused ? "refused" : "acknowledged", owed_calls - calls0, owed_active == active0,
+          runs, off_refused ? 1 : 0, on_screen(), kms_is_owner(kms), f1, fetches, disp.zc_wait, fetch_violations,
+          write_violations);
+    kzs_refuse(0, 0, 0, 0);
+    fire_timers(4);                                /* SH-19b: that frame's flip retried, now acknowledged */
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    produce();
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    check(disp.seq == pseq && fetch_violations == 0 && write_violations == 0 && kx.kind == KX_NONE,
+          "%s the next frame fetched (seq %llu of %llu, screen %d), no violation", id, (unsigned long long)disp.seq,
+          (unsigned long long)pseq, on_screen());
+    fixture_finish();
+}
 static void sh_off_latched(bool fail_create)
 {
     const char *id = fail_create ? "SH-14b" : "SH-14";
@@ -980,6 +1071,10 @@ int main(void)
     sh_off_latched(false);                         /* R2 */
     sh_off_latched(true);
     for (int v = 0; v < 3; v++) sh_flip_escalation_latched(v);   /* residual (a) */
+    sh_escalation_during_release(false);           /* residual (a) R2 */
+    sh_escalation_during_release(true);
+    check(owed_active == 0 && owed_calls > 0, "SH-19 all cases: the sink's owed escalation asked %d times, %d of them "
+          "while a transition ran (want 0)", owed_calls, owed_active);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
