@@ -15,7 +15,7 @@ cc $cflags $(pkg-config --cflags glib-2.0) -c qdp-host-async.c -o "$output_dir/a
 cc $cflags -c qdp-log-format.c -o "$output_dir/fmt.o"
 cc $cflags -c screen-dump.c -o "$output_dir/dump.o"
 cc $cflags -c panel-owner.c -o "$output_dir/owner.o"     # PANEL-HANDOVER-01: qdev-host.c's display-owner record
-cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -o "$output_dir/kms-zc-scale-host-test" \
+cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -Wl,--wrap=memcpy -o "$output_dir/kms-zc-scale-host-test" \
   "$output_dir/host.o" "$output_dir/kzs.o" "$output_dir/dbus.o" "$output_dir/async.o" "$output_dir/fmt.o" \
   "$output_dir/dump.o" "$output_dir/owner.o" $(pkg-config --libs gio-unix-2.0 glib-2.0 libdrm) -lm -ldl \
   -L"$vfu_prefix/lib" -lvfio-user -Wl,-rpath,"$vfu_prefix/lib"   # only for references gc-sections keeps (sanitizer builds)
