@@ -42,6 +42,8 @@
 /* Declared in QMetal's C++ qmu_vulkan.h, which C cannot include. Forward it
  * here so the backend vtable below can take its exact type. */
 struct qmu_vulkan_ctx;
+/* Optional per-port callback record: old QMetal headers do not declare it. */
+struct qmu_display_port_callbacks;
 void qmu_vk_consume_current_frame_signal(struct qmu_vulkan_ctx *ctx);
 
 /* ============================================================ backend vtable
