@@ -126,6 +126,8 @@
  *   (the refused-before-start case, a first "err" with no take begun, is PO-18's: socket peers)
  *   PH-55 (mixed versions) an instance of the previous protocol ("err usage" to "panel take notify") gets the panel by
  *         one legacy "panel take"; exactly one take, the ring's next not asked (PO-19: the legacy outcomes)
+ *   PH-56 a target already taking the panel answers busy: failover stays pending and does not ask the next target,
+ *         with both the current protocol and the previous-protocol proxy
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -1574,6 +1576,52 @@ int main(int argc, char **argv)
         kill(pp164, SIGKILL); waitpid(pp164, NULL, 0);
         kill(p165, SIGTERM); reap(p165, false);
         kill(p964, SIGTERM); reap(p964, false);
+
+        /* PH-56: the target has an independent take latched in SET_MASTER before failover probes it.  A busy reply
+         * refuses only this new request; it does not terminate the outstanding take.  The old-protocol proxy makes
+         * the second case go through the legacy fallback while using the same real target transition. */
+        for (int legacy56 = 0; legacy56 < 2; legacy56++) {
+            const char *from56 = legacy56 ? "203" : "200";
+            const char *target56 = legacy56 ? "904" : "201";
+            const char *candidate56 = legacy56 ? "204" : "201";
+            const char *next56 = legacy56 ? "205" : "202";
+            char owner56[32], ring56[80], real56[400], proxy56[400], reply56[PANEL_REPLY_MAX], st56[PANEL_REPLY_MAX];
+            snprintf(owner56, sizeof(owner56), "%s\n", from56);
+            pid_t pfrom56 = spawn(from56, "gpu0r", 1, true);
+            bool up56 = wait_answer(from56, "gpu0r") && wait_owner(owner56, 3000);
+            pid_t ptarget56 = spawn(target56, "gpu0r", 2, true);
+            pid_t pnext56 = spawn(next56, "gpu0r", 2, true);
+            up56 = up56 && wait_answer(target56, "gpu0r") && wait_answer(next56, "gpu0r");
+            pid_t proxy_pid56 = -1;
+            if (legacy56) {
+                snprintf(real56, sizeof(real56), "%s/%s-gpu0r/control.sock", dir, target56);
+                snprintf(proxy56, sizeof(proxy56), "%s/%s-old/control.sock", dir, candidate56);
+                proxy_pid56 = old_proxy(proxy56, real56);
+            }
+            snprintf(ring56, sizeof(ring56), "guests: %s %s\n", candidate56, next56);
+            put_text(ring, ring56);
+            kill(pfrom56, SIGKILL); reap(pfrom56, true);
+            latch_arm(ptarget56, KP_LATCH_SET_MASTER);
+            areq_t take56 = async_request(target56, "panel take", 0, 20000);
+            bool entered56 = latch_wait_entered(3000);
+            snprintf(st56, sizeof(st56), "%s", status(target56));
+            int ev56 = M->nev;
+            int r56 = panelctl_run3(o2, sizeof(o2), &ms, "failover", from56, NULL);
+            int next_attempts56 = ev_count(ev56, 'S', pnext56) + ev_count(ev56, 's', pnext56);
+            latch_open();
+            double take_ms56 = async_result(take56, reply56, sizeof(reply56));
+            bool target_owned56 = wait_owner(legacy56 ? "904\n" : "201\n", 1000) && M->holder == ptarget56;
+            check(up56 && entered56 && !strcmp(st56, "standby") && r56 == PANEL_FAILOVER_PENDING &&
+                  strstr(o2, "pending:") && next_attempts56 == 0 && !strncmp(reply56, "ok taken", 8) && target_owned56,
+                  "PH-56%s already-running take: entered %d, status '%s', failover %d '%s' in %.0f ms, next attempts %d; "
+                  "original take '%s' in %.0f ms, target owns %d", legacy56 ? "b legacy" : "a notify", entered56, st56,
+                  r56, o2, ms, next_attempts56, reply56, take_ms56, target_owned56);
+            latch_arm(-1, KP_LATCH_NONE);
+            put_text(ring, "");
+            if (proxy_pid56 > 0) { kill(proxy_pid56, SIGKILL); waitpid(proxy_pid56, NULL, 0); }
+            kill(pnext56, SIGTERM); reap(pnext56, false);
+            kill(ptarget56, SIGTERM); reap(ptarget56, false);
+        }
         (void)p140;
     }
 
