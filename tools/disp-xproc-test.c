@@ -27,6 +27,15 @@
  *   XP-03 refused off: a second receiver registers and shows the current frame; dframes_free with the CRTC off refused,
  *         then the caller's kms_close: the producer reports the close as not acknowledged off and holds the slot - the
  *         frames after it are not fetched and no write touches the buffer that was on screen
+ * L118 (B) D-U6B-ORDERLY-CUSTODY-RACE (ruling 20261208T121107Z lines 27-32), each against a fresh producer and receiver
+ * (race_case), retaining XP-03/XP-05 as the refused-off and no-terminal controls:
+ *   XP-07 an owed flip at an acknowledged-off exit: B's flip pending (custody held), C owed; dframes_free sends Off(2)
+ *         == the generation sent: the producer must not send C to the departing listener, so its close is no orphan
+ *         and the slot progresses
+ *   XP-08 a generation in flight at an acknowledged-off exit: B's ScanoutMap(2) sent, not handled; dframes_free sends
+ *         Off(1): the receiver handles nothing after its Off (its exports are gone first; GLib answers a queued call
+ *         to an unregistered object with an error), so 2 is never shown: no orphan, the slot progresses
+ *   both: before the Off, C is not fetched and no write touches the scanned or the sent buffer
  *
  * L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the production qdev-disp exit.  The receiver is the production qdev-disp.c
  * (its main, included as qdev_disp_main) in a child process (this binary re-executed with --xp-receiver: no further fork),
@@ -301,6 +310,78 @@ static xp_exit_t recv_exit_case(int hold_ms)
     return r;
 }
 
+/* (B) D-U6B-ORDERLY-CUSTODY-RACE (ruling 20261208T121107Z lines 27-32): a fresh producer, a fresh in-process receiver on
+ * a fresh sink, registered, slot A (buffer 0) scanned and released (FetchReady(1)).  Then frame B is fetched:
+ *   in_flight false (XP-07, the owed flip): B's ScanoutMap(2) is handled, its flip left pending (custody held); C is
+ *     written and owed; dframes_free: the off acknowledged, Off(2) == the generation sent
+ *   in_flight true (XP-08, the generation in flight): the receiver's loop is not run from B's fetch on, so B's
+ *     ScanoutMap(2) is sent but not handled; C is written, not fetched; dframes_free: the off acknowledged, Off(1)
+ * the outcome: the listener gone, orphans reported, and whether the next frame is fetched (progress) */
+typedef struct { bool setup, acked, held_before, clean, seen, gone, progress; int orphans, bbuf; } xp_race_t;
+/* the plugin's log polled without running this thread's main context (the receiver's handlers stay queued) */
+static bool wait_noloop(bool (*cond)(void), double ms)
+{
+    for (double t0 = now_ms(); !cond(); g_usleep(2000)) if (now_ms() - t0 > ms) return false;
+    return true;
+}
+static xp_race_t race_case(bool in_flight)
+{
+    xp_race_t r = { .bbuf = -1 };
+    host_stop();
+    if (!host_start()) return r;
+    kms_t *k = kl_open(true);
+    if (!k) return r;
+    dframes_t *f = dframes_new(sock, k, in_flight ? "xproc-inflight" : "xproc-owed");
+    reg_f = f;
+    bool reg = run_until(reg_done, 5000);
+    want_scan = 0;
+    bool a_on = run_until(scanning, 3000);
+    bool custody = wait_host("slot 1 listener registered (Unix.Map: yes, SlotCustody1: yes)", 2000);
+    run_for(200);                          /* A's terminal: FetchReady(1) reaches the producer */
+    const int f0 = fetches(), w0 = writes();
+    bool pb, fb;
+    if (in_flight) {
+        want_writes = w0 + 1;
+        produce();
+        pb = wait_noloop(written, 2000);
+        want_fetches = f0 + 1;
+        fb = wait_noloop(fetched, 2000);   /* the producer sends ScanoutMap(2) in the same turn */
+        g_usleep(300000);                  /* it reaches this process; its handler waits for this loop */
+    } else {
+        pb = produce_wait();
+        want_fetches = f0 + 1;
+        fb = run_until(fetched, 2000);
+        run_for(300);                      /* ScanoutMap(2) handled: a page flip, not completed (no settle) */
+    }
+    unsigned long long bseq = 0;
+    nth("fetch", f0, &r.bbuf, &bseq);
+    const int w1 = writes();
+    want_writes = w1 + 1;
+    produce();                             /* C */
+    bool pc = in_flight ? wait_noloop(written, 2000) : run_until(written, 2000);
+    if (in_flight) g_usleep(300000); else run_for(300);
+    r.held_before = fetches() == f0 + 1;
+    r.clean = true;
+    for (int i = w1; i < writes(); i++) {
+        int b; unsigned long long s;
+        if (nth("write", i, &b, &s) && (b == 0 || b == r.bbuf)) r.clean = false;
+    }
+    r.setup = reg && a_on && custody && pb && fb && pc && r.bbuf > 0;
+    const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off");
+    dframes_free(f);                       /* the off first: acknowledged on this sink (nothing refused) */
+    r.acked = !kms_zero_copy(k);
+    r.gone = wait_host("slot 1 listener gone", 2000) && host_count("slot 1 listener gone") == gone0 + 1;
+    run_for(300);
+    r.orphans = host_count("not acknowledged off") - orph0;
+    r.seen = !in_flight || (host_has("slot 1 Off(1) ") && host_has("scanout 2 sent"));
+    const int f1 = fetches();
+    bool p1 = produce_wait();
+    want_fetches = f1 + 1;
+    r.progress = p1 && run_until(fetched, 1000);
+    kl_done(k);
+    return r;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -419,6 +500,27 @@ int main(int argc, char **argv)
           "the current frame (buffer %d, %d); after dframes_free and the caller's kms_close the producer reports the "
           "close as not acknowledged off (%d) and holds the slot: frames G, H written, none fetched in 1 s (%d -> %d), "
           "none into buffer %d (%d)", fbuf, f_on, orphan, f3, fetches(), fbuf, clean3);
+
+    /* XP-07 */
+    const int fail3 = failures;
+    xp_race_t r7 = race_case(false);
+    CHECK(r7.setup && r7.acked && r7.held_before && r7.clean, "XP-07 setup: an owed flip at an acknowledged-off exit: "
+          "frame B fetched and mapped (buffer %d), its flip pending; C written and owed, not fetched (%d), no write into "
+          "buffer 0 or %d (%d); dframes_free's off acknowledged (%d)", r7.bbuf, r7.held_before, r7.bbuf, r7.clean,
+          r7.acked);
+    CHECK(r7.gone && r7.orphans == 0 && r7.progress, "XP-07 after Off(B's generation) and the close: the producer's "
+          "listener gone (%d), orphans reported %d (expected 0: nothing is sent to a listener that sent Off), the next "
+          "frame fetched (%d)", r7.gone, r7.orphans, r7.progress);
+    /* XP-08 */
+    xp_race_t r8 = race_case(true);
+    CHECK(r8.setup && r8.acked && r8.held_before && r8.clean && r8.seen, "XP-08 setup: a generation in flight at an "
+          "acknowledged-off exit: frame B fetched, its ScanoutMap sent but not handled by the receiver (its loop not run); "
+          "C written, not fetched (%d), no write into buffer 0 or %d (%d); the off acknowledged (%d); the producer saw "
+          "Off(1) with scanout 2 sent (%d)", r8.held_before, r8.bbuf, r8.clean, r8.acked, r8.seen);
+    CHECK(r8.gone && r8.orphans == 0 && r8.progress, "XP-08 after Off(1) and the close: the producer's listener gone (%d), "
+          "orphans reported %d (expected 0: the receiver handles nothing after its Off, so generation 2 is never shown), "
+          "the next frame fetched (%d)", r8.gone, r8.orphans, r8.progress);
+    if (failures > fail3) { g_autofree char *hs = slurp(hlog); printf("---- host log (XP-07/08)\n%s----\n", hs); }
 
     /* XP-04 */
     xp_exit_t e = recv_exit_case(300);
