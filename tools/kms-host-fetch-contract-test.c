@@ -152,6 +152,8 @@ void kms_unhold(kms_t *k) { (void)k; }
 int kms_probe(kms_t *k) { (void)k; return 0; }
 const char *kms_probe_failed(kms_t *k) { (void)k; return NULL; }
 void kms_close(kms_t *k) { (void)k; }
+/* R8: kx_begin(KX_PROBE) and kx_done set and clear the probe's master-settled hook (never probed here) */
+void kms_set_probe_settled(kms_t *k, void (*hook)(void *), void *ctx) { (void)k; (void)hook; (void)ctx; }
 static void kx_settle(void)
 {
     for (int i = 0; i < 2000 && kx.kind != KX_NONE; i++) { g_main_context_iteration(NULL, FALSE); usleep(1000); }
