@@ -129,8 +129,8 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
 #define PANEL_FAILOVER_ACCEPT_MS 500
 enum { PANEL_FAILOVER_HANDED = 0, PANEL_FAILOVER_NONE = 1, PANEL_FAILOVER_SKIPPED = 2, PANEL_FAILOVER_FAILED = 3,
        PANEL_FAILOVER_PENDING = 4 };
-/* L124 PANEL-FAILOVER-01 R2: "panel take notify" to a qdev-host control socket.  The instance answers "accepted" once
- * its take's transition thread runs (before any DRM call of the take), then the take's terminal line: "ok taken
+/* L124 PANEL-FAILOVER-01 R2: "panel take notify" to a qdev-host control socket.  The instance answers "accepted" as soon
+ * as its take has begun (its transition thread started), then the take's terminal line: "ok taken
  * WxH@Hz", "err clean: REASON" (it ended without the panel: no DRM master, display-owner not naming it), or "err
  * REASON" (anything it cannot prove clean).  A first line "err ..." means no take began (busy, no --kms, no thread, an
  * instance without the verb).  accept_ms bounds the connect, the send and the first line; timeout_ms the whole call.
