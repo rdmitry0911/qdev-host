@@ -62,7 +62,8 @@
  *   R5 (audit HOLD 20261206T113914Z):
  *   PH-28 local work in the start's take (a 5.3 s mode set) uses up the start's budget while the record's lock is
  *         held elsewhere: the lock is not waited for past the start's deadline - a: the held path, b: the normal
- *         publication
+ *         publication (L118 residual part 1: that mode set runs on the start's thread: the instance answers meanwhile,
+ *         and the start's outcome line is timed)
  *   L118 U5 PANEL-LEASE-01:
  *   PH-30 "panel lease HDMI-A-1" on the owner: "ok lease <id> connector HDMI-A-1 crtc 39" with the lessee's DRM fd
  *         (SCM_RIGHTS, panel_request_fd); a standby instance "err not-master" and the panel's own connector
@@ -90,7 +91,8 @@
  *   PH-36 D-PANELCTL-TIMEOUT: qdev-panelctl switch to a take that waits 4 s (beyond the 3 s request bound) waits for
  *         its answer and exits 0; one refused after that wait exits 1 with the instance's reason, not "no reply"
  *   PH-37 a KMS call on the main loop that takes over 100 ms is logged (debug) with its name and duration
- *         (D-KMS-OWNER-FRAME-IOCTLS: the frame path stays on the loop): the take's present with a 300 ms SETCRTC
+ *         (D-KMS-OWNER-FRAME-IOCTLS: the frame path stays on the loop); L118 residual part 1: the take's present with a
+ *         300 ms SETCRTC is the take's thread's (logged as its time on its own thread), not a main-loop call
  *   PH-38 the deferred reply's client, the take's SET_MASTER latched: (a) a half-closed client gets the answer; (b) a
  *         client gone before it: the take completes and is recorded, the instance serves on; (c) SIGTERM meanwhile:
  *         the instance waits for the transition, exits 0, master dropped with the close, display-owner not naming it
@@ -133,6 +135,10 @@
  *   PH-50n (R4 coverage) "panel take notify" while that mode set is latched: a 500 ms first-line bound ends PENDING
  *         (not refused); a waiting caller's call has not returned after 1.5 s (its helper still running), then it
  *         gets "accepted" and "ok taken" once the latch opened
+ *   L118 D-KMS-OWNER-FRAME-IOCTLS-RESIDUAL part 1 (the take's present: every Ctrl+Alt+Win panel switch ran its mode set
+ *   on the target VM's BAR0 loop):
+ *   PH-57 "panel take", its present's SETCRTC latched: bounded as PH-32 (status "standby", "err busy"); then "ok taken"
+ *   PH-57b the start's take, its present's SETCRTC latched: bounded as PH-35; then the start holds the panel
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -358,6 +364,7 @@ static bool log_has(const char *path, const char *needle, int wait_ms)
         if (now_ms() - t0 >= wait_ms) return false;
     }
 }
+static int log_count(const char *path, const char *needle);   /* PH-37 (L124's, defined with the failover cases) */
 /* ------------------------------------------------------------------ L124 QDEVHOST-PANEL-BAR0-01 (PH-32..PH-37) */
 static bool request_within(const char *id, const char *line, char *reply, size_t n, int ms)
 {
@@ -1177,16 +1184,22 @@ int main(int argc, char **argv)
     M->slow_setcrtc = p115; M->slow_setcrtc_ms = slow; M->refuse_setcrtc = p115; M->refuse_crtc_off = p115;
     lk = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
     locked = lk >= 0 && flock(lk, LOCK_EX) == 0;
-    double ts = -1, ta = -1;
+    /* L118 D-KMS-OWNER-FRAME-IOCTLS-RESIDUAL part 1: the start's present (the slow mode set) runs on its thread, so
+     * the instance answers meanwhile (tq); the start's outcome - its log line - is what is timed (ta) */
+    double ts = -1, ta = -1, tq = -1;
     for (double t1 = now_ms(); now_ms() - t1 < 8000 && ts < 0; usleep(2000)) if (ev_find(ev0, 'S', p115) >= 0) ts = now_ms();
-    if (ts >= 0 && panel_request(path115, "panel status", r, sizeof(r), 20000) == 0) ta = now_ms() - ts;
+    char rq[PANEL_REPLY_MAX] = "";
+    if (ts >= 0 && panel_request(path115, "panel status", rq, sizeof(rq), 1000) == 0) tq = now_ms() - ts;
+    for (double t1 = now_ms(); ts >= 0 && now_ms() - t1 < slow + 3000 && ta < 0; usleep(2000))
+        if (log_has(log115, "panel held (degraded: crtc-off", 0)) ta = now_ms() - ts;
     if (lk >= 0) { flock(lk, LOCK_UN); close(lk); }
     M->slow_setcrtc = -1; M->refuse_setcrtc = -1; M->refuse_crtc_off = -1;
-    check(locked && ts >= 0 && ta >= slow - 100 && ta < slow + 1500 && !strcmp(r, "owner") &&
-          log_has(log115, "panel held (degraded: crtc-off", 2000) && log_has(log115, "Connection timed out", 0),
-          "PH-28a held path: the start answered %.0f ms after its SET_MASTER (the mode set alone %d ms, past the 5000 ms "
-          "start; a lock wait from a stale snapshot would add up to its budget); status '%s', held, the record's lock "
-          "not waited for (timed out)", ta, slow, r);
+    if (panel_request(path115, "panel status", r, sizeof(r), 2000) != 0) snprintf(r, sizeof(r), "(no answer)");
+    check(locked && ts >= 0 && tq >= 0 && tq <= 250 && !strcmp(rq, "standby") && ta >= slow - 100 && ta < slow + 1500 &&
+          !strcmp(r, "owner") && log_has(log115, "Connection timed out", 0),
+          "PH-28a held path: the start ended %.0f ms after its SET_MASTER (the mode set alone %d ms, past the 5000 ms "
+          "start; a lock wait from a stale snapshot would add up to its budget), answering meanwhile ('%s' in %.0f ms); "
+          "status '%s', held, the record's lock not waited for (timed out)", ta, slow, rq, tq, r);
     request("115", "gpu0r", "panel release", r2, sizeof(r2));
     rc = panelctl_run(out, sizeof(out), "switch", "109");
     check(!strcmp(r2, "ok released") && rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"),
@@ -1201,17 +1214,21 @@ int main(int argc, char **argv)
     M->slow_setcrtc = p116; M->slow_setcrtc_ms = slow;
     lk = open(lockf, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
     locked = lk >= 0 && flock(lk, LOCK_EX) == 0;
-    ts = ta = -1;
+    ts = ta = tq = -1;
+    rq[0] = 0;
     for (double t1 = now_ms(); now_ms() - t1 < 8000 && ts < 0; usleep(2000)) if (ev_find(ev0, 'S', p116) >= 0) ts = now_ms();
-    if (ts >= 0 && panel_request(path116, "panel status", r, sizeof(r), 20000) == 0) ta = now_ms() - ts;
+    if (ts >= 0 && panel_request(path116, "panel status", rq, sizeof(rq), 1000) == 0) tq = now_ms() - ts;
+    for (double t1 = now_ms(); ts >= 0 && now_ms() - t1 < slow + 3000 && ta < 0; usleep(2000))
+        if (log_has(log116, "Connection timed out; the panel is released again", 0)) ta = now_ms() - ts;
     if (lk >= 0) { flock(lk, LOCK_UN); close(lk); }
     M->slow_setcrtc = -1;
+    if (panel_request(path116, "panel status", r, sizeof(r), 2000) != 0) snprintf(r, sizeof(r), "(no answer)");
     int d116 = ev_find(ev0, 'D', p116);
-    check(locked && ts >= 0 && ta >= slow - 100 && ta < slow + 1500 && !strcmp(r, "standby") && d116 >= 0 &&
-          log_has(log116, "Connection timed out; the panel is released again", 2000),
-          "PH-28b normal publication: the start answered %.0f ms after its SET_MASTER (the mode set alone %d ms); the "
-          "record's lock not waited for past the start's deadline, the panel released again (event %d), status '%s'",
-          ta, slow, d116, r);
+    check(locked && ts >= 0 && tq >= 0 && tq <= 250 && !strcmp(rq, "standby") && ta >= slow - 100 && ta < slow + 1500 &&
+          !strcmp(r, "standby") && d116 >= 0,
+          "PH-28b normal publication: the start ended %.0f ms after its SET_MASTER (the mode set alone %d ms), answering "
+          "meanwhile ('%s' in %.0f ms); the record's lock not waited for past the start's deadline, the panel released "
+          "again (event %d), status '%s'", ta, slow, rq, tq, d116, r);
     rc = panelctl_run(out, sizeof(out), "switch", "109");
     check(rc == 0 && M->holder == p109 && !strcmp(owner(), "109\n"), "PH-28b then: switch 109 exit %d '%s'", rc, out);
 
@@ -1708,6 +1725,20 @@ int main(int argc, char **argv)
         request_within("120", "panel release", r, sizeof(r), 5000);
         check(!strcmp(r, "ok released") && M->holder == -1, "PH-34 then panel release (the lease ended first): '%s'", r);
 
+        /* PH-57 (L118 D-KMS-OWNER-FRAME-IOCTLS-RESIDUAL part 1): "panel take", its present's SETCRTC latched (the take
+         * shows the guest's current scanout: the mode set that every Ctrl+Alt+Win panel switch runs on the target VM).
+         * The guest's BAR0 and the control socket stay bounded meanwhile (status "standby", another request "err
+         * busy"); the reply waits for that present: "ok taken WxH@Hz" only once the latch opened */
+        latch_arm(p120, KP_LATCH_SETCRTC);
+        L = latched_run("120", "panel take", "panel take", "ph57");
+        check(L.entered && !strncmp(L.reply, "ok taken ", 9) && M->holder == p120 && M->scan == p120 &&
+              !strcmp(owner(), "120\n"), "PH-57 panel take, its present's SETCRTC latched (entered %d): '%s' after "
+              "%.0f ms; master %d (120 is %d), scan %d, display-owner '%s'", L.entered, L.reply, L.req_ms, M->holder,
+              p120, M->scan, owner());
+        check_latched(&L, "PH-57", "take's present (SETCRTC)", "standby", true);
+        request_within("120", "panel release", r, sizeof(r), 5000);
+        check(!strcmp(r, "ok released") && M->holder == -1, "PH-57 then panel release: '%s'", r);
+
         /* PH-39: a returned pthread_create failure must never fall back to the main loop, for either a take or a
          * release.  The real vfio-user client and a half-closed control client are observed before opening the latch.
          * Restore the setup even after RED, when the old synchronous fallback completed after the latch opened. */
@@ -1803,6 +1834,26 @@ int main(int argc, char **argv)
               "PH-35 then the start holds the panel: master %d (121 is %d), scan %d, display-owner '%s'", M->holder, p121,
               M->scan, owner());
 
+        /* PH-57b (residual part 1): the start's take (--kms), its present's SETCRTC latched: the new instance asks 121
+         * to release, takes the panel and presents its scanout; bounded as PH-35.  Then 121 takes the panel back. */
+        latch_arm(-2, KP_LATCH_SETCRTC);
+        pid_t p127 = spawn("127", "gpu0r", 1, false);
+        snprintf(vs, sizeof(vs), "%s/127-gpu0r/dev.sock", dir);
+        bool sock127 = wait_path(vs, 3000);
+        L = latched_run("127", NULL, "panel take", "ph57b");
+        for (double tw = now_ms(); M->holder != p127 && now_ms() - tw < 3000;) usleep(20000);
+        usleep(100000);
+        check_latched(&L, "PH-57b", "start's present (SETCRTC)", "standby", sock127);
+        check(L.entered && M->holder == p127 && M->scan == p127 && !strcmp(status("127"), "owner") &&
+              !strcmp(owner(), "127\n"), "PH-57b then the start holds the panel (entered %d): master %d (127 is %d), "
+              "scan %d, display-owner '%s'", L.entered, M->holder, p127, M->scan, owner());
+        latch_arm(-1, KP_LATCH_NONE);
+        request_within("127", "panel release", r, sizeof(r), 5000);
+        request_within("121", "panel take", r, sizeof(r), 5000);
+        kill(p127, SIGTERM); reap(p127, false);
+        check(M->holder == p121 && !strcmp(owner(), "121\n"), "PH-57b 121 takes the panel back: '%s' (master %d)", r,
+              M->holder);
+
         /* PH-36 (D-PANELCTL-TIMEOUT) qdev-panelctl switch to a take that waits 4 s (beyond the 3 s request bound): it
          * waits for the take's answer, exit 0; and a take refused after that wait: exit 1 with the instance's reason */
         snprintf(log_to, sizeof(log_to), "%s/122.log", dir);
@@ -1826,14 +1877,20 @@ int main(int argc, char **argv)
               !strstr(out, "no reply") && M->holder == p121, "PH-36 switch 122 whose take waits 4 s and is refused: exit %d "
               "'%s'; master %d (121 is %d)", rc, out, M->holder, p121);
 
-        /* PH-37 a KMS call on the main loop that takes over 100 ms is logged (debug) with its name and duration
-         * (D-KMS-OWNER-FRAME-IOCTLS: the frame path stays on the loop): the take's present, its SETCRTC 300 ms */
+        /* PH-37 a KMS call on the main loop that takes over 100 ms is logged (debug) with its name and duration.
+         * L118 residual part 1: the take's present (its SETCRTC 300 ms) is no longer one: it runs on the take's thread,
+         * logged as the transition's time on its own thread, never as a main-loop call */
+        snprintf(vs, sizeof(vs), "%s/122.log", dir);
+        int thr0 = log_count(vs, "kms: panel take: ");
         M->slow_setcrtc = p122; M->slow_setcrtc_ms = 300;
         rc = panelctl_run(out, sizeof(out), "switch", "122");
         M->slow_setcrtc = -1;
-        snprintf(vs, sizeof(vs), "%s/122.log", dir);
-        check(rc == 0 && log_has(vs, " ms on the main loop", 2000) && log_has(vs, "kms: slow: scanout ", 0),
-              "PH-37 the take's present with a 300 ms SETCRTC on the main loop is logged: switch exit %d, log %s", rc, vs);
+        int thr1 = thr0;
+        for (double tw = now_ms(); thr1 == thr0 && now_ms() - tw < 2000; usleep(20000))
+            thr1 = log_count(vs, "kms: panel take: ");
+        check(rc == 0 && thr1 == thr0 + 1 && !log_has(vs, "kms: slow: scanout ", 0), "PH-37 the take's present with a "
+              "300 ms SETCRTC runs on the take's thread (one more \"panel take: N ms on its own thread\" line: %d -> %d; "
+              "none of it logged as a main-loop call): switch exit %d, log %s", thr0, thr1, rc, vs);
 
         /* PH-38 the deferred reply's client: (a) a client that half-closed after "panel take" still gets the answer;
          * (b) a client gone before the answer: the take completes, holds and is recorded, the instance keeps serving;
