@@ -94,6 +94,13 @@ int  kms_leases(const kms_t *k);
  * and kms_unhold.  kms_lease_recorded: the sink still keeps a record of that lease (no ioctl). */
 int  kms_lease_held(kms_t *k, uint32_t lessee);
 bool kms_lease_recorded(const kms_t *k, uint32_t lessee);
+#define KMS_LEASE_LISTED 1
+#define KMS_LEASE_OFF_OWED 2
+/* L124 D-U6B-ORPHAN-TERMINAL R4: the owed offs of every record, as kms_lease does before it counts them (U5 R2/R3): an
+ * unrevoked record whose lessee the kernel no longer lists is marked revoked; a revoked record's CRTC is put off
+ * (SETCRTC fb 0, as lessor) and only then the record dropped; a refused off keeps the record (logged).  A SETCRTC may
+ * wait in the kernel (modeset lock, the commit): a transition's thread, between kms_hold and kms_unhold. */
+void kms_lease_reconcile(kms_t *k);
 const char *kms_release_failed(const kms_t *k);
 bool kms_is_owner(kms_t *k);
 bool kms_blank(kms_t *k);
