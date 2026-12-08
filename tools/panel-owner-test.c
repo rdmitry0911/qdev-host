@@ -13,6 +13,7 @@
  *   PO-03 "none" (NULL or ""): content "none\n", read gives ""
  *   PO-04 a missing file reads as none; malformed content is -EINVAL
  *   PO-05 clear_if: another owner is left alone (1); the named owner becomes "none" (0)
+ *   PO-05b (D-PANEL-REOFFER R2) clear_own: only the record this pid wrote (id and pid sidecar) becomes "none"
  *   PO-06 a write into a missing directory fails (-ENOENT) and leaves nothing
  *   PO-07 id validity
  *   PO-08 id derivation: explicit, control-socket directory, VM name, none
@@ -434,6 +435,38 @@ int main(void)
     snprintf(content, sizeof(content), "%s", slurp(f));
     check(r == 0 && !strcmp(content, "none\n"), "PO-05 clear_if 103: %d, none written %s", r,
           !strcmp(content, "none\n") ? "yes" : "NO");
+    /* PO-05b (D-PANEL-REOFFER R2, audit HOLD 20261208T165520Z finding 2): clear_own clears only the ownership this pid
+     * wrote (the record and its pid sidecar); a newer writer of the same id, another id, or an unprovable sidecar are
+     * left alone (1); "none" stays none (0) */
+    {
+        char pidf[320], side[64];
+        snprintf(pidf, sizeof(pidf), "%s.pid", f);
+        const long me = (long)getpid(), other = me + 1;
+        int a, b, c, d, e, g;
+        bool ka, kb, kc, kd, ke, kg;
+        panel_owner_write(f, "103");                               /* sidecar "103 <me>" */
+        snprintf(side, sizeof(side), "103 %ld\n", other); put(pidf, side);   /* a newer same-id writer */
+        a = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);
+        ka = !strcmp(slurp(f), "103\n") && !strcmp(slurp(pidf), side);
+        unlink(pidf);                                              /* no sidecar: not provably mine */
+        b = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);
+        kb = !strcmp(slurp(f), "103\n");
+        put(pidf, "104 1\n");                                     /* a sidecar of another id */
+        c = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);
+        kc = !strcmp(slurp(f), "103\n");
+        panel_owner_write(f, "104");                               /* another id, written by me */
+        d = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);
+        kd = !strcmp(slurp(f), "104\n");
+        panel_owner_write(f, "103");                               /* mine: cleared, the sidecar goes */
+        e = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);
+        ke = !strcmp(slurp(f), "none\n") && access(pidf, F_OK) != 0;
+        g = panel_owner_clear_own_within(f, "103", me, PANEL_OWNER_LOCK_MS);   /* already none */
+        kg = !strcmp(slurp(f), "none\n");
+        check(a == 1 && ka && b == 1 && kb && c == 1 && kc && d == 1 && kd && e == 0 && ke && g == 0 && kg && tmp_files(dir) == 0,
+              "PO-05b clear_own: a newer same-id writer kept %d/%d, no sidecar kept %d/%d, another id's sidecar kept %d/%d, "
+              "another id's record kept %d/%d; its own cleared with the sidecar %d/%d; none stays none %d/%d",
+              a, ka, b, kb, c, kc, d, kd, e, ke, g, kg);
+    }
     /* PO-06 */
     char nodir[300]; snprintf(nodir, sizeof(nodir), "%s/nodir/display-owner", dir);
     r = panel_owner_write(nodir, "102");

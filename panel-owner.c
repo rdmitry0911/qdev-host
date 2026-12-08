@@ -195,6 +195,40 @@ int panel_owner_clear_if_within(const char *file, const char *id, int lock_ms)
     return r;
 }
 
+/* "<id> <pid>" of the pid sidecar (write_locked); false: none, unreadable or malformed */
+static bool sidecar_read(const char *file, char *who, size_t n, long *pid)
+{
+    char pidf[4096], buf[PANEL_ID_MAX + 32], w[PANEL_ID_MAX];
+    if (sidecar(file, ".pid", pidf, sizeof(pidf)) < 0) return false;
+    int fd = open(pidf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (got <= 0) return false;
+    buf[got] = 0;
+    if (sscanf(buf, "%31s %ld", w, pid) != 2 || *pid <= 0) return false;
+    snprintf(who, n, "%s", w);
+    return true;
+}
+int panel_owner_clear_own_within(const char *file, const char *id, long pid, int lock_ms)
+{
+    int lk = owner_lock(file, lock_ms);
+    if (lk < 0) return lk;
+    char cur[PANEL_ID_MAX], who[PANEL_ID_MAX];
+    long wpid = 0;
+    int r = panel_owner_read(file, cur, sizeof(cur));
+    if (r < 0 && r != -EINVAL) { close(lk); return r; }
+    if (r == 0 && !cur[0]) { close(lk); return 0; }                 /* already "none" */
+    /* another id, content that is not one id, or id not provably written by pid: kept */
+    if (r < 0 || strcmp(cur, id) || !sidecar_read(file, who, sizeof(who), &wpid) || strcmp(who, id) || wpid != pid) {
+        close(lk);
+        return 1;
+    }
+    r = write_locked(file, NULL);
+    close(lk);
+    return r;
+}
+
 bool panel_owner_alive(const char *file, const char *id)
 {
     char pidf[4096], buf[PANEL_ID_MAX + 32], who[PANEL_ID_MAX];
@@ -612,18 +646,24 @@ static bool legacy_not_begun(const char *rep)
     return false;
 }
 static int take_ex(const char *socket_path, bool legacy, int accept_ms, int timeout_ms, char *reply, size_t n,
-                   bool *accepted);
+                   bool *accepted, panel_failover_cont_t *keep);
 int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted)
 {
-    return take_ex(socket_path, false, accept_ms, timeout_ms, reply, n, accepted);
+    return take_ex(socket_path, false, accept_ms, timeout_ms, reply, n, accepted, NULL);
 }
 int panel_take_legacy(const char *socket_path, int timeout_ms, char *reply, size_t n)
 {
-    return take_ex(socket_path, true, timeout_ms, timeout_ms, reply, n, NULL);
+    return take_ex(socket_path, true, timeout_ms, timeout_ms, reply, n, NULL, NULL);
 }
-/* legacy: "panel take", whose one reply comes when the take ended (accept_ms is timeout_ms) */
+int panel_take_terminal(const char *line)
+{
+    return !strncmp(line, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(line, "err clean:", 10) ? PANEL_TAKE_FAILED
+                                                                                           : PANEL_TAKE_PENDING;
+}
+/* legacy: "panel take", whose one reply comes when the take ended (accept_ms is timeout_ms).  keep (R2 finding 1): an
+ * accepted take whose terminal did not come in time leaves its socket open in keep->fd, the line's bytes in keep->part */
 static int take_ex(const char *socket_path, bool legacy, int accept_ms, int timeout_ms, char *reply, size_t n,
-                   bool *accepted)
+                   bool *accepted, panel_failover_cont_t *keep)
 {
     if (accepted) *accepted = false;
     if (!socket_path || !reply || n < 2) return -EINVAL;
@@ -692,14 +732,16 @@ static int take_ex(const char *socket_path, bool legacy, int accept_ms, int time
     }
     if (accepted) *accepted = true;
     r = read_line(fd, got, sizeof(got), end);
-    close(fd);
+    if (r == -ETIMEDOUT && keep) {                 /* its terminal still to come: the caller reads it */
+        keep->fd = fd;
+        snprintf(keep->part, sizeof(keep->part), "%s", got);
+    } else close(fd);
     if (r) {
         snprintf(reply, n, "accepted; %s before its outcome (%.0f ms)", line_err(r), mono_ms() - t0);
         return PANEL_TAKE_PENDING;
     }
     snprintf(reply, n, "%s", got);
-    return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : !strncmp(got, "err clean:", 10) ? PANEL_TAKE_FAILED
-                                                                                         : PANEL_TAKE_PENDING;
+    return panel_take_terminal(got);
 }
 
 /* what is left of the budget, in whole ms (0: spent) */
@@ -725,6 +767,12 @@ static int id_order(const char *a, const char *b)
 int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                    int total_ms, char *msg, size_t n)
 {
+    return panel_failover_ex(owner_file, tmpl, ring_cmd, from, orphan_only, total_ms, NULL, msg, n);
+}
+int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
+                      int total_ms, panel_failover_cont_t *cont, char *msg, size_t n)
+{
+    if (cont) { cont->fd = -1; cont->target[0] = cont->part[0] = 0; }
     char cur[PANEL_ID_MAX], ring[PANEL_HISTORY_MAX * 4][PANEL_ID_MAX], hist[PANEL_HISTORY_MAX][PANEL_ID_MAX];
     char cand[PANEL_HISTORY_MAX * 5][PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
     const double deadline = mono_ms() + (total_ms > 0 ? total_ms : 0);
@@ -812,6 +860,10 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
     size_t tu = 0;
     const char *spent = "";
     for (int i = 0; i < nc; i++) {
+        /* R2 finding 1: a candidate this continuation already proved free (its take failed clean) is not asked again */
+        bool skipped = false;
+        for (int k = 0; cont && k < cont->nskip && !skipped; k++) skipped = !strcmp(cont->skip[k], cand[i]);
+        if (skipped) continue;
         /* a probe is started only while a take could still be sent after it */
         if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) { spent = "; the budget is spent"; break; }
         /* take-present R8 C2: one probe of the candidate (its sockets concurrently: a deaf sibling does not hide its
@@ -858,7 +910,7 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
         if (take_ms <= 0) break;
         bool acc = false;
         const double ts = mono_ms();
-        int q = panel_take_notify(sock, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc);
+        int q = take_ex(sock, false, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc, cont);
         /* R2, mixed versions (coordinator 2026-12-08): an instance of the previous protocol does not know the verb
          * (its usage line: no take began); it is asked once with "panel take" in what is left of the budget */
         bool legacy = false;
@@ -882,14 +934,15 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
                 snprintf(msg, n, "pending: %s accepted the take and answered '%s' (not proven clean: it may hold the "
                          "panel); nobody else is asked%s", cand[i], rep, tried);
             else if (acc)
-                snprintf(msg, n, "pending: %s accepted the take; not finished within %.0f ms (its take goes on; %s)%s",
-                         cand[i], mono_ms() - ts, rep, tried);
+                snprintf(msg, n, "pending: %s accepted the take; not finished within %.0f ms (its take goes on; %s%s)%s",
+                         cand[i], mono_ms() - ts, rep, cont && cont->fd >= 0 ? "; its outcome is awaited" : "", tried);
             else if (busy_may_take(rep))
                 snprintf(msg, n, "pending: %s has a panel transition that may take the panel (%s); nobody else is asked%s",
                          cand[i], rep, tried);
             else
                 snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s); nobody else is asked%s",
                          cand[i], rep, tried);
+            if (cont && cont->fd >= 0) memcpy(cont->target, cand[i], PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
             return PANEL_FAILOVER_PENDING;
         }
         /* UNSENT, REFUSED, FAILED (clean), or an argument error (nothing sent): the panel is not with cand[i] */
