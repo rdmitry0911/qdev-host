@@ -75,9 +75,14 @@ bool dframes_registered(const dframes_t *f);
 unsigned dframes_attempts(const dframes_t *f);
 /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the Off and the close dframes_free (and a retired connection) sends are
  * flushed asynchronously; the flush completes on the thread-default main context.  A process that exits after
- * dframes_free first runs that context until every such flush (of any receiver) has completed, at most ms: returns how
- * many have not (0: every Off sent reached the kernel's socket buffer).  Those not completed are no terminal: the producer
- * then sees a close alone and keeps the slot held (an orphan), as after a refused off; nothing is assumed sent. */
+ * dframes_free first runs that context until no such flush (of any receiver) has its callback pending, at most ms:
+ * returns how many still have (0: no flush callback pending - not a claim that anything was delivered).  For one still
+ * pending at the deadline, delivery and the producer's custody are unknown: it may or may not have reached the socket.
+ * L118 D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): dframes_flush_failures reports, process-wide, the flushes that
+ * completed with an error (what they carried: unknown) and the Offs that could not be queued at all (never sent: the
+ * producer sees a close alone and keeps that slot held); the exit reports both, so a callback run is not read as a
+ * completed hand-over.  Nothing here fabricates a producer terminal. */
 #define DFRAMES_EXIT_DRAIN_MS 1000
 unsigned dframes_drain(unsigned ms);
+void dframes_flush_failures(unsigned *failed, unsigned *unsent);
 #endif

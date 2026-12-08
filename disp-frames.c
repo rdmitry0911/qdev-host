@@ -318,13 +318,34 @@ static void conns_close_free(GPtrArray *a) { conns_close(a); g_ptr_array_unref(a
  * continue_writing), so the signal is flushed first; the connection's reference is the callback's.  R6: flushes_pending
  * counts the flushes whose callback has not run (process-wide, on the thread-default context: dframes_drain) */
 static unsigned flushes_pending;
+/* L118 D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): a callback run is not a delivery.  Flushes that did not end on
+ * an open connection, and Offs that could not even be queued (off_close), are counted and reported
+ * (dframes_flush_failures).  A successful flush_finish alone proves nothing either: GLib 2.84.4 gdbusprivate.c
+ * write_message_cb counts a message whose write failed (EPIPE) as written ("TODO: handle"), so the flush waiting on it
+ * succeeds; but before that it closes the connection (_g_dbus_worker_emit_disconnected -> gdbusconnection.c
+ * on_worker_closed sets FLAG_CLOSED synchronously, in the worker).  Hence: the connection already closed here (only we
+ * close it, below) = a write failed or the peer went away = what was queued may not have reached the producer
+ * (conservative: a peer close after a delivery also reads as unknown, never as delivered) */
+static unsigned flushes_failed, offs_unsent;
 static void flushed_close_cb(GObject *src, GAsyncResult *res, gpointer data)
 {
     GDBusConnection *c = data;
-    g_dbus_connection_flush_finish(c, res, NULL);   /* an error: the connection is going anyway */
+    GError *err = NULL;
+    const bool flushed = g_dbus_connection_flush_finish(c, res, &err);
+    if (!flushed || g_dbus_connection_is_closed(c)) {
+        flushes_failed++;
+        fprintf(stderr, "qdev-disp: frames: an Off/close flush failed (%s): delivery and producer custody unknown\n",
+                !flushed ? (err ? err->message : "no error given") : "the connection closed under it");
+    }
+    g_clear_error(&err);
     g_dbus_connection_close(c, NULL, NULL, NULL);
     g_object_unref(c);
     flushes_pending--;
+}
+void dframes_flush_failures(unsigned *failed, unsigned *unsent)
+{
+    if (failed) *failed = flushes_failed;
+    if (unsent) *unsent = offs_unsent;
 }
 static void close_flushed(GDBusConnection *c)
 {
@@ -353,9 +374,16 @@ unsigned dframes_drain(unsigned ms)
 static void off_close(dframes_t *f, GDBusConnection *c, uint32_t gen)
 {
     GError *err = NULL;
-    if (!g_dbus_connection_is_closed(c) &&
-        !g_dbus_connection_emit_signal(c, NULL, LISTENER_PATH, CUSTODY_IFACE, "Off", g_variant_new("(u)", gen), &err))
-        FLOG(f, "Off(%u): %s", gen, err->message);   /* going anyway: the producer keeps that slot held */
+    /* not queued (the connection already closed, or the emit refused): never sent - the producer sees a close alone and
+     * keeps that slot held.  D-U6B-DRAIN-ACCOUNTING: counted for the exit's report (dframes_flush_failures) */
+    if (g_dbus_connection_is_closed(c)) {
+        FLOG(f, "Off(%u): the connection is already closed: not sent", gen);
+        offs_unsent++;
+    } else if (!g_dbus_connection_emit_signal(c, NULL, LISTENER_PATH, CUSTODY_IFACE, "Off", g_variant_new("(u)", gen),
+                                              &err)) {
+        FLOG(f, "Off(%u): %s: not sent", gen, err->message);
+        offs_unsent++;
+    }
     g_clear_error(&err);
     close_flushed(c);
 }
