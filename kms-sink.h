@@ -14,6 +14,16 @@ typedef struct kms kms_t;
  * role an open of a card nobody holds gives. */
 kms_t *kms_open(const char *spec, bool verbose);
 kms_t *kms_open_standby(const char *spec, bool verbose);
+/* L124 D-KMS-OPEN-BEFORE-VFU (laptop, 2026-12-07/08: the open's connector probe waited 16-27 s in the kernel before
+ * qdev-host created its vfio-user socket): kms_open_standby in two steps.  kms_new: the standby sink of spec, no
+ * system call (no file, no connector, no EDID yet; its entry points only record, as a standby sink's).  kms_probe: the
+ * open and the examination (connector, CRTC, modes, EDID) - the GETCONNECTOR probe may wait for a modeset lock, so the
+ * caller runs it where nothing waits for it, and meanwhile calls no other entry point of the sink but the setters of
+ * fields the probe does not touch (kms_set_allow_zero_copy, kms_set_dump_done, kms_hold); 0, or -errno with the sink
+ * left unopened (logged).  kms_close frees either. */
+kms_t *kms_new(const char *spec, bool verbose);
+int kms_probe(kms_t *k);
+bool kms_opened(kms_t *k);                         /* its card is open (kms_probe, kms_open_standby) */
 /* PANEL-HANDOVER-01: several instances may open one connector; the one holding DRM master shows its scanout.
  *   kms_take: drmSetMaster (0, or -errno: -EBUSY while another process holds it), DPMS on.  The CRTC as found at the
  *     first take is what kms_close restores.  Nothing is presented yet: the caller hands the current scanout to
