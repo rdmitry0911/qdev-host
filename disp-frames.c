@@ -334,7 +334,8 @@ static void flushed_close_cb(GObject *src, GAsyncResult *res, gpointer data)
     const bool flushed = g_dbus_connection_flush_finish(c, res, &err);
     if (!flushed || g_dbus_connection_is_closed(c)) {
         flushes_failed++;
-        fprintf(stderr, "qdev-disp: frames: an Off/close flush failed (%s): delivery and producer custody unknown\n",
+        fprintf(stderr, "qdev-disp: frames: an Off/close flush failed or its connection closed (%s): delivery and "
+                        "producer custody unknown\n",
                 !flushed ? (err ? err->message : "no error given") : "the connection closed under it");
     }
     g_clear_error(&err);
@@ -374,8 +375,10 @@ unsigned dframes_drain(unsigned ms)
 static void off_close(dframes_t *f, GDBusConnection *c, uint32_t gen)
 {
     GError *err = NULL;
-    /* not queued (the connection already closed, or the emit refused): never sent - the producer sees a close alone and
-     * keeps that slot held.  D-U6B-DRAIN-ACCOUNTING: counted for the exit's report (dframes_flush_failures) */
+    /* not queued (the connection already closed, or the emit refused): this Off was never sent.  What the producer holds
+     * is unknown here: it may already have processed an independent terminal (FetchReady of a Disable's generation,
+     * qdev-host.c slot_custody_signal) and released the slot.  D-U6B-DRAIN-ACCOUNTING: counted for the exit's report
+     * (dframes_flush_failures), with no custody claim (R2, audit HOLD 20261208T133600Z finding 2) */
     if (g_dbus_connection_is_closed(c)) {
         FLOG(f, "Off(%u): the connection is already closed: not sent", gen);
         offs_unsent++;
@@ -664,9 +667,11 @@ void dframes_free(dframes_t *f)
     f->on = f->mapped = false;
     if (!kms_zero_copy(f->k)) {
         /* acknowledged: nothing of the producer's is scanned.  R5: Off(each connection's generation), then the
-         * closes (flushed): the producer's terminal; a close alone would leave its slots held */
+         * closes (flushed).  D-U6B-DRAIN-ACCOUNTING R2 (audit HOLD 20261208T133600Z finding 1): also a current
+         * connection the worker already marked closed (its "closed" callback not yet dispatched: conn_drop below skips
+         * a dead receiver's Off) goes through off_close, which sends nothing on it and counts that Off as not sent */
         retired_off_close(f);
-        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) {
+        if (f->lconn) {
             const uint32_t gen = f->rx_gen;
             off_close(f, lconn_detach(f), gen);
         }

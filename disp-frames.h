@@ -79,9 +79,11 @@ unsigned dframes_attempts(const dframes_t *f);
  * returns how many still have (0: no flush callback pending - not a claim that anything was delivered).  For one still
  * pending at the deadline, delivery and the producer's custody are unknown: it may or may not have reached the socket.
  * L118 D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): dframes_flush_failures reports, process-wide, the flushes that
- * completed with an error (what they carried: unknown) and the Offs that could not be queued at all (never sent: the
- * producer sees a close alone and keeps that slot held); the exit reports both, so a callback run is not read as a
- * completed hand-over.  Nothing here fabricates a producer terminal. */
+ * completed with an error or on a connection already closed (conservative: a peer close after a delivery counts too;
+ * what they carried: unknown) and the Offs that could not be queued at all (never sent; the producer's custody is
+ * unknown - it may have processed an independent terminal, FetchReady of a Disable's generation, before: R2, audit HOLD
+ * 20261208T133600Z); the exit reports both, so a callback run is not read as a completed hand-over.  Nothing here
+ * fabricates a producer terminal or asserts what the producer holds. */
 #define DFRAMES_EXIT_DRAIN_MS 1000
 unsigned dframes_drain(unsigned ms);
 void dframes_flush_failures(unsigned *failed, unsigned *unsent);

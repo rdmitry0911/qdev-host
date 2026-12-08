@@ -193,17 +193,19 @@ int main(int argc, char **argv)
     disp_free(a->d);                      /* detach, the hook (frames stop), the CRTC off, the lease closed */
     frames_stop(a, "exit");
     /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the receiver's Off after an acknowledged off is flushed
-     * asynchronously; the process ends only once it reached the socket (the producer's terminal for the slot), bounded */
+     * asynchronously; the process waits, bounded, until no such flush has its callback pending.  A callback run is no
+     * delivery (D-U6B-DRAIN-ACCOUNTING); nothing here claims what reached the producer or what it holds */
     const unsigned left = dframes_drain(DFRAMES_EXIT_DRAIN_MS);
     if (left) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) still pending after %d ms: exiting; delivery and "
                               "producer custody unknown\n", a->tag, left, DFRAMES_EXIT_DRAIN_MS);
     /* D-U6B-DRAIN-ACCOUNTING (ruling 20261208T121107Z): a callback run is not a delivery - the failures are reported */
     unsigned failed = 0, unsent = 0;
     dframes_flush_failures(&failed, &unsent);
-    if (failed) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) failed: delivery and producer custody unknown\n",
-                        a->tag, failed);
-    if (unsent) fprintf(stderr, "qdev-disp %s: %u Off(s) not sent: the producer saw a close alone and keeps those slots "
-                        "held\n", a->tag, unsent);
+    if (failed) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) failed or connection closed: delivery and producer "
+                        "custody unknown\n", a->tag, failed);
+    /* R2 (audit HOLD 20261208T133600Z finding 2): an Off not sent proves only that; the producer may have released the
+     * slot on an earlier terminal (FetchReady of a Disable's generation), and the count is process-wide */
+    if (unsent) fprintf(stderr, "qdev-disp %s: %u Off(s) not sent; producer custody unknown\n", a->tag, unsent);
     if (a->nl >= 0) close(a->nl);
     g_main_loop_unref(a->loop);
     return 0;
