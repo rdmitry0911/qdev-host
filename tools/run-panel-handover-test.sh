@@ -25,5 +25,6 @@ cc -pthread ${EXTRA_CFLAGS:-} -Wl,--gc-sections -Wl,--wrap=fopen -Wl,--wrap=pthr
 cc $cflags -I"$vfu_prefix/include/vfio-user" -o "$output_dir/vfu-test-client" tools/vfu-test-client.c -lpthread
 cc $cflags -fPIC -shared -I"$vfu_prefix/include/vfio-user" -o "$output_dir/test-v2.so" plugins/test-v2/test-v2.c \
   -L"$vfu_prefix/lib" -lvfio-user -Wl,-rpath,"$vfu_prefix/lib" -lpthread
-/usr/bin/time -p timeout --signal=TERM --kill-after=3s 120s "$output_dir/panel-handover-test" "$output_dir/qdev-panelctl" \
+# the safety ceiling (not a target): 120 s until PH-63d..h (D-PANEL-REOFFER R2) added their bounded re-offer cases
+/usr/bin/time -p timeout --signal=TERM --kill-after=3s 240s "$output_dir/panel-handover-test" "$output_dir/qdev-panelctl" \
   "$output_dir/vfu-test-client" "$output_dir/test-v2.so"
