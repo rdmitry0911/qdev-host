@@ -93,6 +93,12 @@ struct kp_model {
     /* L124 D-U6B-ORPHAN-TERMINAL R4: the thread that issued the last leased-CRTC off.  Last: tools/panel-handover-test.c
      * mirrors the fields above (its shared model) */
     pid_t off_tid;
+    /* R5 (QMAC 20261208T151949Z finding 2): lessee ids as drm_lease.c allocates them - idr_alloc(lessor's lessee_idr,
+     * 1, 0): the lowest id no lessee holds, an id freed when its lessee is destroyed (gone); otherwise ever-increasing.
+     * gone_in_create: this lessee's file closes inside the next CREATE_LEASE, before its id is allocated (between the
+     * request's liveness query and the grant) */
+    int idr_ids;
+    uint32_t gone_in_create;
 };
 enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, KP_LATCH_LEASE, KP_LATCH_SETCRTC };
 static struct kp_model kp_local, *M = &kp_local;
@@ -237,6 +243,12 @@ int t_drmSetClientCap(int fd, uint64_t cap, uint64_t v)
     if (cap == DRM_CLIENT_CAP_UNIVERSAL_PLANES || cap == DRM_CLIENT_CAP_ATOMIC) { M->universal = (int)v; return 0; }
     errno = EINVAL; return -EINVAL;
 }
+/* R5: lessee id `lessee` is listed and not revoked (the kernel's current holder of that id) */
+static bool kp_lessee_live(uint32_t lessee)
+{
+    for (int i = 0; i < M->nlease; i++) if (M->lease[i].lessee == lessee && !M->lease[i].gone) return !M->lease[i].revoked;
+    return false;
+}
 static bool kp_leased(uint32_t obj)               /* held by a live lease (drm_lease_create: EBUSY) */
 {
     for (int i = 0; i < M->nlease; i++)
@@ -271,9 +283,20 @@ int t_drmModeCreateLease(int fd, const uint32_t *objects, int num_objects, int f
     int lfd = memfd_create("kp-lessee", MFD_CLOEXEC);   /* the lessee's DRM file */
     if (lfd < 0) return -errno;
     M->universal_at_lease = M->universal;
+    if (M->gone_in_create) {
+        for (int j = 0; j < M->nlease; j++) if (M->lease[j].lessee == M->gone_in_create) M->lease[j].gone = true;
+        M->gone_in_create = 0;
+    }
+    uint32_t nid = ++M->next_lessee;
+    if (M->idr_ids)                                /* R5: the lowest id no live lessee holds */
+        for (nid = 1;; nid++) {
+            bool held = false;
+            for (int j = 0; j < M->nlease; j++) held |= M->lease[j].lessee == nid && !M->lease[j].gone;
+            if (!held) break;
+        }
     int i = M->nlease++;
     memset(&M->lease[i], 0, sizeof(M->lease[i]));
-    M->lease[i].lessee = ++M->next_lessee; M->lease[i].lessor = id; M->lease[i].nobj = n;
+    M->lease[i].lessee = nid; M->lease[i].lessor = id; M->lease[i].nobj = n;
     memcpy(M->lease[i].obj, obj, sizeof(uint32_t) * (size_t)n);
     *lessee_id = M->lease[i].lessee;
     kp_lev('L', M->lease[i].lessee);
@@ -907,6 +930,44 @@ static void test_lease_held(void)
     close(lfd);
     done(a);
 }
+/* LS-17 (R5, QMAC 20261208T151949Z finding 2).  Oracle: drm_lease.c drm_lease_create allocates the lessee id with
+ * idr_alloc(&lessor->lessee_idr, lessee, 1, 0) - the lowest free id - and drm_lease_destroy removes it, so a later
+ * lessee can get a destroyed one's id.  A DP-1 lease (CRTC 39) is listed at the HDMI-A-1 request's reconciliation, its
+ * file closes before CREATE_LEASE (CRTC 39 still lit, the lessor's off refused) and the new HDMI-A-1 lease (CRTC 41) gets
+ * the same id: the old record owes its off - not mistaken for the new live lease - until its own off is acknowledged;
+ * the new lease stays listed and is never revoked by the old record's id. */
+static void test_lease_id_reuse(void)
+{
+    kms_lease_info_t lo = {0}, ln = {0};
+    kms_t *a = mk_owner();
+    present(a);
+    M->idr_ids = 1;
+    int lfo = kms_lease(a, "DP-1", &lo);
+    M->lit[0] = 9000;
+    M->refuse_off_crtc = 39;
+    M->gone_in_create = lo.lessee_id;
+    int lfn = kms_lease(a, "HDMI-A-1", &ln);
+    int old = kms_lease_held(a, lo.lessee_id, lo.gen), nw = kms_lease_held(a, ln.lessee_id, ln.gen);
+    CHECK(lfo >= 0 && lfn >= 0 && ln.lessee_id == lo.lessee_id && ln.gen != lo.gen && lo.crtc_id == 39 &&
+          ln.crtc_id == 41 && kms_leases(a) == 2 && old == KMS_LEASE_OFF_OWED && nw == KMS_LEASE_LISTED,
+          "LS-17 DP-1's lessee %u gone before CREATE_LEASE, HDMI-A-1 granted the same id %u (CRTC %u): the old record "
+          "owes its off (%d, want %d), the new one is listed (%d), records %d", lo.lessee_id, ln.lessee_id, ln.crtc_id,
+          old, KMS_LEASE_OFF_OWED, nw, kms_leases(a));
+    kms_lease_reconcile(a);
+    old = kms_lease_held(a, lo.lessee_id, lo.gen); nw = kms_lease_held(a, ln.lessee_id, ln.gen);
+    CHECK(old == KMS_LEASE_OFF_OWED && nw == KMS_LEASE_LISTED && M->lit[0] == 9000 && kp_lessee_live(ln.lessee_id),
+          "LS-17 the old off still refused: still owed (%d), CRTC 39 lit (fb %u); the new lease listed (%d) and not revoked "
+          "(%d)", old, M->lit[0], nw, kp_lessee_live(ln.lessee_id));
+    M->refuse_off_crtc = 0;
+    kms_lease_reconcile(a);
+    old = kms_lease_held(a, lo.lessee_id, lo.gen); nw = kms_lease_held(a, ln.lessee_id, ln.gen);
+    CHECK(old == 0 && nw == KMS_LEASE_LISTED && M->lit[0] == 0 && kms_leases(a) == 1 && kp_lessee_live(ln.lessee_id),
+          "LS-17 the old off acknowledged (CRTC 39 dark: fb %u): its record dropped (%d), the new lease still listed (%d), "
+          "not revoked (%d), records %d", M->lit[0], old, nw, kp_lessee_live(ln.lessee_id), kms_leases(a));
+    if (lfo >= 0) close(lfo);
+    if (lfn >= 0) close(lfn);
+    done(a);
+}
 static void test_lease_obligations(void)
 {
     ls13(false);
@@ -967,6 +1028,7 @@ int main(void)
     test_leases();
     test_lease_obligations();
     test_lease_held();
+    test_lease_id_reuse();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -1000,6 +1062,10 @@ void kpt_lit(uint32_t crtc, uint32_t fb) { M->lit[crtc == 39 ? 0 : 1] = fb; }
 uint32_t kpt_lit_fb(uint32_t crtc) { return M->lit[crtc == 39 ? 0 : 1]; }
 void kpt_refuse_off(uint32_t crtc) { M->refuse_off_crtc = crtc; }
 pid_t kpt_off_tid(void) { return M->off_tid; }
+/* R5: lessee ids reused as the kernel's IDR reuses them; whether that lessee is listed and not revoked (the kernel) */
+void kpt_idr_ids(int on) { M->idr_ids = on; }
+bool kpt_lessee_live(uint32_t lessee) { return kp_lessee_live(lessee); }
+void kpt_gone_in_create(uint32_t lessee) { M->gone_in_create = lessee; }
 /* R2: the path of this process's control socket; a SET_MASTER granted while it does not exist records 'x' */
 void kpt_ctl_probe(const char *path) { kp_ctl_probe = path; }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: this process's connector lists its preferred mode and w x h (after kpt_sink), so a
