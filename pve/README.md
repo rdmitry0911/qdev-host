@@ -44,7 +44,9 @@ That ExecStopPost is a single read of `/run/qdev-host/display-owner` (well under
 is bounded to 4 s and never fails the unit.  Another guest is asked only when
 the previous one's take provably did not happen (not sent, refused, or failed
 with no DRM master and no record); a take that may still be going on ends the
-search (logged as `pending`), so two guests never take the panel at once.
+search (logged as `pending`), so two guests never take the panel at once.  A
+guest whose qdev-host predates this (it answers `panel take notify` with its
+usage line) is asked once more with the plain `panel take`.
 After a failover the panel stays where it went; a returning owner does not
 reclaim it (owner decision 2026-12-08: switch back by hand).
 

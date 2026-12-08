@@ -557,7 +557,29 @@ static int read_line(int fd, char *buf, size_t n, double deadline)
 }
 static const char *line_err(int r) { return r == -ETIMEDOUT ? "no answer in time" : r == -ECONNRESET ? "closed" : strerror(-r); }
 
+/* the previous protocol's "err" replies to "panel take" that show no take began: another transition under way, no
+ * --kms, no thread for the transition, no such verb.  Every other "err" came from a take that began (drmSetMaster
+ * refused, a mode set or record refused and released again, held): not proven, so pending */
+static bool legacy_not_begun(const char *rep)
+{
+    static const char *const pre[] = { "err busy: a panel ", "err no kms output", "err panel take: cannot start thread",
+                                       "err usage:" };
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) if (!strncmp(rep, pre[i], strlen(pre[i]))) return true;
+    return false;
+}
+static int take_ex(const char *socket_path, bool legacy, int accept_ms, int timeout_ms, char *reply, size_t n,
+                   bool *accepted);
 int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, char *reply, size_t n, bool *accepted)
+{
+    return take_ex(socket_path, false, accept_ms, timeout_ms, reply, n, accepted);
+}
+int panel_take_legacy(const char *socket_path, int timeout_ms, char *reply, size_t n)
+{
+    return take_ex(socket_path, true, timeout_ms, timeout_ms, reply, n, NULL);
+}
+/* legacy: "panel take", whose one reply comes when the take ended (accept_ms is timeout_ms) */
+static int take_ex(const char *socket_path, bool legacy, int accept_ms, int timeout_ms, char *reply, size_t n,
+                   bool *accepted)
 {
     if (accepted) *accepted = false;
     if (!socket_path || !reply || n < 2) return -EINVAL;
@@ -582,8 +604,8 @@ int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, ch
                  "not accepted in time (its listener's backlog is full)" : strerror(e));
         return PANEL_TAKE_UNSENT;
     }
-    static const char line[] = "panel take notify\n";
-    const size_t len = sizeof(line) - 1;
+    const char *line = legacy ? "panel take\n" : "panel take notify\n";
+    const size_t len = strlen(line);
     size_t sent = 0;
     int e = 0;
     if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) e = errno;
@@ -611,6 +633,12 @@ int panel_take_notify(const char *socket_path, int accept_ms, int timeout_ms, ch
         close(fd);
         snprintf(reply, n, "sent; %s before its first answer (%.0f ms)", line_err(r), mono_ms() - t0);
         return PANEL_TAKE_PENDING;
+    }
+    if (legacy) {
+        close(fd);
+        snprintf(reply, n, "%s", got);
+        return !strncmp(got, "ok taken", 8) ? PANEL_TAKE_TAKEN : legacy_not_begun(got) ? PANEL_TAKE_REFUSED
+                                                                                    : PANEL_TAKE_PENDING;
     }
     if (strcmp(got, "accepted")) {
         close(fd);
@@ -730,10 +758,23 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
         bool acc = false;
         const double ts = mono_ms();
         int q = panel_take_notify(sock, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc);
+        /* R2, mixed versions (coordinator 2026-12-08): an instance of the previous protocol does not know the verb
+         * (its usage line: no take began); it is asked once with "panel take" in what is left of the budget */
+        bool legacy = false;
+        if (q == PANEL_TAKE_REFUSED && !strncmp(rep, "err usage:", 10) && budget_left(deadline) > 0) {
+            legacy = true;
+            q = panel_take_legacy(sock, budget_left(deadline), rep, sizeof(rep));
+        }
         const char *why = i < from_history ? "the previous owner" : "the ring's next guest";
         if (q == PANEL_TAKE_TAKEN) {
-            snprintf(msg, n, "ok %s has the panel (%s; %s)%s%s", cand[i], rep + 3, why, tu ? "; before it" : "", tried);
+            snprintf(msg, n, "ok %s has the panel (%s; %s%s)%s%s", cand[i], rep + 3, why,
+                     legacy ? "; legacy take: an instance without \"take notify\"" : "", tu ? "; before it" : "", tried);
             return PANEL_FAILOVER_HANDED;
+        }
+        if (q == PANEL_TAKE_PENDING && legacy) {
+            snprintf(msg, n, "pending: the legacy take of %s (an instance without \"take notify\") did not prove it "
+                     "free: %s; nobody else is asked%s", cand[i], rep, tried);
+            return PANEL_FAILOVER_PENDING;
         }
         if (q == PANEL_TAKE_PENDING) {             /* its take may go on, on its own thread (PH-43/48) */
             if (acc && !strncmp(rep, "err", 3))
@@ -749,7 +790,8 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
         }
         /* UNSENT, REFUSED, FAILED (clean), or an argument error (nothing sent): the panel is not with cand[i] */
         if (tu < sizeof(tried))
-            tu += (size_t)snprintf(tried + tu, sizeof(tried) - tu, "; %s: %s", cand[i], q < 0 ? strerror(-q) : rep);
+            tu += (size_t)snprintf(tried + tu, sizeof(tried) - tu, "; %s: %s%s", cand[i], legacy ? "legacy take: " : "",
+                                   q < 0 ? strerror(-q) : rep);
     }
     snprintf(msg, n, "none: no ring guest took the panel%s%s", tried, spent);
     return PANEL_FAILOVER_NONE;
