@@ -207,12 +207,14 @@ W6_DIR := tests/w6-host-logger
 W6_OUT ?= $(if $(OUTPUT_DIR),$(OUTPUT_DIR)/w6,build/w6)
 W6_TESTS := w6_format_domain_test w6_frame_codec_native_test w6_host_async_input_test w6_host_async_native_test \
             w6_host_async_oversize_test w6_host_async_provenance_test w6_host_async_submit_test w6_host_bootstrap_test \
-            w6_host_drain_test w6_host_exit_handover_test w6_host_preworker_test w6_host_summary_test
+            w6_host_drain_test w6_host_exit_handover_test w6_host_preworker_test w6_host_summary_test \
+            w6_host_logf_domain_test
 W6_LOGGER := qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h
 $(W6_OUT)/w6_format_domain_test: W6_FLAGS := -Wl,--wrap=strnlen
 $(W6_OUT)/w6_host_bootstrap_test: W6_FLAGS := -Wl,--wrap=pthread_create
 $(W6_OUT)/w6_host_preworker_test: W6_FLAGS := -Wl,--wrap=snprintf,--wrap=memcpy,--wrap=clock_gettime,--wrap=write
 $(W6_OUT)/w6_host_exit_handover_test: W6_FLAGS := -DQDP_HOST_ASYNC_TEST_HOOKS
+$(W6_OUT)/w6_host_logf_domain_test: W6_FLAGS := -DQDP_HOST_ASYNC_TEST_HOOKS
 $(W6_OUT)/%: $(W6_DIR)/%.c $(W6_DIR)/w6_host_async_native_test.c $(W6_DIR)/w6_host_async_test_api.h $(W6_LOGGER)
 	@mkdir -p $(W6_OUT)
 	$(CC) -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -pthread -I. $(W6_FLAGS) -o $@ $< qdp-host-async.c qdp-log-format.c
