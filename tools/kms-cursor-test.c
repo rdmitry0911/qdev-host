@@ -366,6 +366,9 @@ drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
     c->connector_id = id; c->connection = W7H_TEST_CONNECTOR_STATUS; c->count_modes = t_nmodes;
     c->modes = calloc(t_nmodes, sizeof(drmModeModeInfo));
     memcpy(c->modes, t_modes, t_nmodes * sizeof(drmModeModeInfo));
+#ifdef KCT_CONNECTOR_HOOK
+    KCT_CONNECTOR_HOOK(c);                         /* L124: the card's connector identity (type, encoders) */
+#endif
     return c;
 }
 int t_drmGetCap(int fd, uint64_t cap, uint64_t *v)
@@ -413,6 +416,9 @@ int t_drmDropMaster(int fd)
 }
 int t_open(const char *path, int flags, ...)
 {
+#ifdef KCT_OPEN_HOOK
+    if (KCT_OPEN_MATCH(path)) return KCT_OPEN_HOOK(path);   /* L124 D-KMS-OPEN-BEFORE-VFU: the card (kms_probe) */
+#endif
     if (!strcmp(path, "/dev/udmabuf")) {
         if (T.udmabuf_errno == -1) { errno = ENOENT; return -1; }
         return dup(T.fd);
