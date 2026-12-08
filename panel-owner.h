@@ -96,7 +96,7 @@ int panel_switch(const char *owner_file, const char *tmpl, const char *target, i
  *   at most PANEL_HISTORY_MAX, under the record's lock; written atomically).  It only orders the candidates.
  *   Ring: the guests v-aux-seat switches between - its "status" verb's "guests:" line (QDEV_PANEL_RING_CMD overrides the
  *   command; empty, missing or unanswered: no ring, no candidate).  No second list is kept here.
- *   Target: (a) the most recent history id, other than `from`, that is in the ring and whose panel instance answers;
+ *   Target: (a) the immediately previous owner, other than `from`, if it is in the ring and its panel instance answers;
  *   (b) else the ring's next guest after `from` (the order v-aux-seat's "next" uses), skipping those that do not answer;
  *   (c) else none.  The target is asked to "panel take" (bounded by take_ms; its take runs on its own transition
  *   thread and completes even when this caller has stopped waiting); a refusal tries the next candidate.
