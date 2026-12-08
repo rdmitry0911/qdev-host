@@ -63,7 +63,10 @@ int panel_request_fd(const char *socket_path, const char *line, char *reply, siz
 /* The control socket of id's panel instance (see above).  0 with the path; -ENOENT: no socket matching the template
  * answers "owner" or "standby" (no live panel instance of that id) within timeout_ms; -EEXIST: more than one does
  * (path holds the first); -EINVAL: a bad id or template; -ENAMETOOLONG.  R3: timeout_ms bounds the whole resolution
- * (each probe gets what is left; once it is spent the sockets left are not probed). */
+ * (each probe gets what is left; once it is spent the sockets left are not probed).  Take-present R7 (L124 review
+ * F1): -ETIMEDOUT instead of -ENOENT when none answered but a socket took the request and gave no answer in time (a live
+ * instance whose status waits for a transition, or a hung one: not proven gone); a refused or reset connection or a
+ * non-panel answer stays -ENOENT. */
 int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int timeout_ms);
 
 /* This instance's id: explicit (--panel-id) if given; else the leading digits of the control socket's directory

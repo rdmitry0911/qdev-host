@@ -341,12 +341,15 @@ int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int ti
     if (gr == GLOB_NOMATCH) return -ENOENT;
     if (gr != 0) return gr == GLOB_NOSPACE ? -ENOMEM : -EIO;
     int found = 0, r = -ENOENT;
+    bool silent = false;                           /* take-present R7 (L124 review F1): a live socket gave no answer */
     double deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);   /* R3: one budget for the whole resolution */
     for (size_t i = 0; i < g.gl_pathc; i++) {
         char rep[PANEL_REPLY_MAX];
         int left = (int)(deadline - mono_ms());
         if (left <= 0) break;                      /* spent: the sockets left are not probed */
-        if (panel_request(g.gl_pathv[i], "panel status", rep, sizeof(rep), left) != 0) continue;
+        int q = panel_request(g.gl_pathv[i], "panel status", rep, sizeof(rep), left);
+        if (q == -ETIMEDOUT) silent = true;        /* connected (or its backlog full), no answer in time */
+        if (q != 0) continue;
         if (strcmp(rep, "owner") && strcmp(rep, "standby")) continue;   /* not a panel instance */
         if (found++ == 0) {
             if (strlen(g.gl_pathv[i]) >= n) { r = -ENAMETOOLONG; break; }
@@ -357,6 +360,10 @@ int panel_resolve(const char *tmpl, const char *id, char *path, size_t n, int ti
         }
     }
     globfree(&g);
+    /* take-present R7 (L124 review F1): no panel instance answered, but a socket accepted the request and stayed silent -
+     * a live instance whose "panel status" waits (its master may be going: qdev-host kx.owner_changing) or a hung one:
+     * not proven gone, so not -ENOENT (no caller may treat its record as stale or skip it as absent) */
+    if (r == -ENOENT && silent) r = -ETIMEDOUT;
     return r;
 }
 
@@ -760,9 +767,17 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
     for (int i = 0; i < nc; i++) {
         /* a probe is started only while a take could still be sent after it */
         if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) { spent = "; the budget is spent"; break; }
-        if (panel_resolve(tmpl, cand[i], sock, sizeof(sock),
-                          at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS)) != 0)
-            continue;
+        const int pr = panel_resolve(tmpl, cand[i], sock, sizeof(sock),
+                                     at_most(PANEL_FAILOVER_PROBE_MS, budget_left(deadline) - PANEL_FAILOVER_TAKE_MIN_MS));
+        if (pr == -ETIMEDOUT) {
+            /* take-present R7 (L124 review F1): a live candidate that does not answer its status may hold the panel (its
+             * master going, or kept after a refused drop): not a proven-free terminal (R2), so nobody else is asked.
+             * A hung but connected instance ends the search the same way */
+            snprintf(msg, n, "pending: %s did not answer its status in time (a panel transition may be under way); "
+                     "nobody else is asked%s", cand[i], tried);
+            return PANEL_FAILOVER_PENDING;
+        }
+        if (pr != 0) continue;
         const int take_ms = budget_left(deadline);
         if (take_ms <= 0) break;
         bool acc = false;
