@@ -73,4 +73,11 @@ void dframes_free(dframes_t *f);
 bool dframes_registered(const dframes_t *f);
 /* connection attempts made so far (the first included) */
 unsigned dframes_attempts(const dframes_t *f);
+/* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the Off and the close dframes_free (and a retired connection) sends are
+ * flushed asynchronously; the flush completes on the thread-default main context.  A process that exits after
+ * dframes_free first runs that context until every such flush (of any receiver) has completed, at most ms: returns how
+ * many have not (0: every Off sent reached the kernel's socket buffer).  Those not completed are no terminal: the producer
+ * then sees a close alone and keeps the slot held (an orphan), as after a refused off; nothing is assumed sent. */
+#define DFRAMES_EXIT_DRAIN_MS 1000
+unsigned dframes_drain(unsigned ms);
 #endif

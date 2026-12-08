@@ -48,6 +48,7 @@ typedef struct {
     guint step_src;                       /* the next-pass timer */
     disp_status_t last;
     int nl;
+    guint nl_src;                         /* its watch */
 } app_t;
 
 static void usage(void)
@@ -180,7 +181,7 @@ int main(int argc, char **argv)
     if (a->nl >= 0 && bind(a->nl, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(a->nl); a->nl = -1; }
     if (a->nl < 0) fprintf(stderr, "qdev-disp: no uevent socket (%s): hotplug seen by the %d ms status poll only\n",
                            strerror(errno), DISP_POLL_MS);
-    else g_unix_fd_add(a->nl, G_IO_IN, uevent_cb, a);
+    else a->nl_src = g_unix_fd_add(a->nl, G_IO_IN, uevent_cb, a);
     fprintf(stderr, "qdev-disp %s: frames from %s%s\n", a->tag, a->display_socket, a->kms_copy ? " (copy path only)" : "");
 
     a->d = disp_new(&a->cfg);
@@ -188,8 +189,14 @@ int main(int argc, char **argv)
     wake(a, false);                       /* the first pass is due at once (a new follower's due time is 0) */
     g_main_loop_run(a->loop);
     if (a->step_src) { g_source_remove(a->step_src); a->step_src = 0; }
+    if (a->nl_src) { g_source_remove(a->nl_src); a->nl_src = 0; }   /* R6: no wakeup of the follower after disp_free */
     disp_free(a->d);                      /* detach, the hook (frames stop), the CRTC off, the lease closed */
     frames_stop(a, "exit");
+    /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the receiver's Off after an acknowledged off is flushed
+     * asynchronously; the process ends only once it reached the socket (the producer's terminal for the slot), bounded */
+    const unsigned left = dframes_drain(DFRAMES_EXIT_DRAIN_MS);
+    if (left) fprintf(stderr, "qdev-disp %s: %u Off/close flush(es) not completed in %d ms: exiting; the producer keeps "
+                              "those slots held\n", a->tag, left, DFRAMES_EXIT_DRAIN_MS);
     if (a->nl >= 0) close(a->nl);
     g_main_loop_unref(a->loop);
     return 0;

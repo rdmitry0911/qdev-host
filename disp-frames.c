@@ -315,15 +315,37 @@ static void conns_close(GPtrArray *a)
 }
 static void conns_close_free(GPtrArray *a) { conns_close(a); g_ptr_array_unref(a); }
 /* a close after a FetchReady: GDBus's worker gives a pending close precedence over queued messages (gdbusprivate.c
- * continue_writing), so the signal is flushed first; the connection's reference is the callback's */
+ * continue_writing), so the signal is flushed first; the connection's reference is the callback's.  R6: flushes_pending
+ * counts the flushes whose callback has not run (process-wide, on the thread-default context: dframes_drain) */
+static unsigned flushes_pending;
 static void flushed_close_cb(GObject *src, GAsyncResult *res, gpointer data)
 {
     GDBusConnection *c = data;
     g_dbus_connection_flush_finish(c, res, NULL);   /* an error: the connection is going anyway */
     g_dbus_connection_close(c, NULL, NULL, NULL);
     g_object_unref(c);
+    flushes_pending--;
 }
-static void close_flushed(GDBusConnection *c) { g_dbus_connection_flush(c, NULL, flushed_close_cb, c); }
+static void close_flushed(GDBusConnection *c)
+{
+    flushes_pending++;
+    g_dbus_connection_flush(c, NULL, flushed_close_cb, c);
+}
+static gboolean drain_expired_cb(gpointer data) { *(bool *)data = true; return G_SOURCE_REMOVE; }
+unsigned dframes_drain(unsigned ms)
+{
+    if (!flushes_pending) return 0;
+    GMainContext *ctx = g_main_context_ref_thread_default();
+    bool expired = false;
+    GSource *t = g_timeout_source_new(ms);
+    g_source_set_callback(t, drain_expired_cb, &expired, NULL);
+    g_source_attach(t, ctx);
+    while (flushes_pending && !expired) g_main_context_iteration(ctx, TRUE);
+    g_source_destroy(t);
+    g_source_unref(t);
+    g_main_context_unref(ctx);
+    return flushes_pending;
+}
 /* U6b-2 R5: the sink shows nothing of this listener connection any more (the next registration's frame on screen, or
  * its off acknowledged): Off(its last generation), then its close, flushed.  For the producer (U6b-1 R5) a close alone
  * is no terminal: without Off it keeps the slot held.  The reference is taken over. */
