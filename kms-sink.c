@@ -1301,11 +1301,13 @@ int kms_lease_held(kms_t *k, uint32_t lessee)
     int i = 0;
     while (i < k->nlease && k->lease[i].lessee != lessee) i++;
     if (i == k->nlease) return 0;                  /* ended by this sink: its CRTC off acknowledged, record dropped */
-    if (k->lease[i].revoked) return 1;             /* its final off still owed */
+    if (k->lease[i].revoked) return KMS_LEASE_OFF_OWED;   /* its final off still owed */
     drmModeLesseeListPtr l = drmModeListLessees(k->fd);
     if (!l) return -(errno ? errno : EIO);
-    int held = 0;
-    for (uint32_t j = 0; j < l->count; j++) if (l->lessees[j] == lessee) held = 1;
+    /* R4 (QMAC 20261208T144226Z finding 1): not listed - its master destroyed - but its CRTC may still scan (the fb
+     * removal's commit may have failed): the off is owed until kms_lease_reconcile has it acknowledged */
+    int held = KMS_LEASE_OFF_OWED;
+    for (uint32_t j = 0; j < l->count; j++) if (l->lessees[j] == lessee) held = KMS_LEASE_LISTED;
     drmFree(l);
     return held;
 }
