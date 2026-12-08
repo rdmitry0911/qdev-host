@@ -1131,6 +1131,11 @@ bool kzs_idle_queued(void) { return T.k && T.k->zc_ready_idle; }
 void kzs_fire_idle(void) { if (T.k) fire_idle(T.k); }
 bool kzs_parked(void) { return T.k && SINK_PARK(T.k); }
 bool kzs_flip_pending(void) { return T.k && T.k->zc_pend; }
+/* L118 residual (a) R3: the refused-flip retry as the owner sees it - the interval last wanted (zc_retry_set), whether
+ * it is held (a transition's thread: SRC_HELD, armed by kms_unhold), and how far ahead its armed source is due */
+unsigned kzs_retry_ms(void) { return T.k ? T.k->zc_retry_ms : 0; }
+bool kzs_retry_held(void) { return T.k && T.k->zc_retry == G_MAXUINT; }
+long kzs_retry_due_ms(void) { return T.k ? retry_due_ms(T.k) : -1; }
 bool kzs_scaled_at(int x, int y, uint32_t w, uint32_t h) { return rect_is(x, y, w, h); }
 int kzs_imports_live(void) { return T.zc_live; }
 void kzs_log_begin(void) { log_begin(); }

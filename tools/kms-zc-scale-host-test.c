@@ -46,6 +46,9 @@ void kzs_latch_crtc_off(void);
 void kzs_latch_op(const char *op);
 bool kzs_latch_entered(void);
 void kzs_latch_open(void);
+unsigned kzs_retry_ms(void);
+bool kzs_retry_held(void);
+long kzs_retry_due_ms(void);
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what, ...)
@@ -912,7 +915,7 @@ static void sh_flip_escalation_latched(int variant)
  * no transition runs (it is this loop's then).  Both queries are observed at the link boundary (-Wl,--wrap), by state,
  * not by timing: owed_active counts owed queries made while kx.kind was not KX_NONE (every case; checked at the end
  * too); esc_runs counts the escalations a transition's thread ran. */
-static int owed_calls, owed_active, esc_runs;
+static int owed_calls, owed_active, esc_runs, esc_done;
 bool __real_kms_escalation_owed(const kms_t *k);
 bool __wrap_kms_escalation_owed(const kms_t *k)
 {
@@ -925,6 +928,7 @@ void __wrap_kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
 {
     __atomic_add_fetch(&esc_runs, 1, __ATOMIC_SEQ_CST);
     __real_kms_escalate_snapshot(k, pix, stride);
+    __atomic_add_fetch(&esc_done, 1, __ATOMIC_SEQ_CST);   /* R3: returned (what it left in the sink is readable) */
 }
 /* SH-19 / SH-19b: a refused flip's escalation queued (the sink's ask: the owner's idle), then a panel release begins
  * before that idle runs, its CRTC off latched in the kernel double (its worker owns the sink).  The idle is dispatched
@@ -996,6 +1000,81 @@ static void sh_escalation_during_release(bool off_refused)
     check(disp.seq == pseq && fetch_violations == 0 && write_violations == 0 && kx.kind == KX_NONE,
           "%s the next frame fetched (seq %llu of %llu, screen %d), no violation", id, (unsigned long long)disp.seq,
           (unsigned long long)pseq, on_screen());
+    fixture_finish();
+}
+/* L118 residual (a) R3 (the 151004Z ruling's controls for the combined restack, after L124 D-KX-REFUSED-FLIP-RETRY-RATE
+ * R2 on main): an exact zero-copy scanout whose flips and whose escalation's SETCRTC are refused.
+ *   SH-20  the third refusal other than EBUSY defers the escalation (no retry wanted meanwhile) to the owner's
+ *          KX_SCANOUT; on that thread (the sink held) the SETCRTC is refused, so the retry wanted is the slow one
+ *          (ZC_PARK_RETRY_MS), recorded held (SRC_HELD: no GLib call off the loop) and armed by kms_unhold in kx_done at
+ *          that interval - due 500..1000 ms ahead, not at the 16 ms flip rate; the wanted slot latched, nothing fetched.
+ *   SH-20b that slow retry firing: the flip refused again, deferred again, one more escalation on the owner's thread,
+ *          its SETCRTC refused: held and re-armed at the slow interval again (one KX_SCANOUT per slow retry), the slow
+ *          notice logged once for the slot; then the SETCRTC acknowledged: the next slow retry's escalation scans the
+ *          wanted slot, the gate opens, the next frame is fetched, no fetch/write violation.
+ * The retry is fired by hand (kzs_fire_timers) and its armed source's ready time observed: nominal timers, not a
+ * wall-clock rate measurement. */
+static bool sh20_escalate(int *done0, unsigned *held_ms, bool *held)
+{
+    *done0 = __atomic_load_n(&esc_done, __ATOMIC_SEQ_CST);
+    if (!owner_idle()) return false;               /* the owner's KX_SCANOUT, its thread on the held sink */
+    const double lim = now_s() + 2.0;
+    while (__atomic_load_n(&esc_done, __ATOMIC_SEQ_CST) == *done0 && now_s() < lim) usleep(1000);
+    bool ran = __atomic_load_n(&esc_done, __ATOMIC_SEQ_CST) == *done0 + 1 && kx.kind == KX_SCANOUT;
+    *held_ms = kzs_retry_ms(); *held = kzs_retry_held();   /* before kx_done's kms_unhold */
+    kx_pump(2.0);
+    if (kzs_idle_queued()) kzs_fire_idle();
+    return ran && kx.kind == KX_NONE;
+}
+static void sh_refused_escalation_slow(void)
+{
+    fixture_init_mode(true);
+    kzs_fire_idle();
+    bool pre = kms_zero_copy(kms) && on_screen() == 0 && !kzs_scaled() && fetches == 1;
+    kzs_refuse(EINVAL, 0, EINVAL, 0);              /* every flip and every SETCRTC refused */
+    kzs_log_begin();
+    produce();                                     /* slot 1 fetched, its flip refused: refusal 1 (the 16 ms retry) */
+    const int f1 = fetches;
+    long due16 = kzs_retry_due_ms();
+    for (int i = 0; i < 4 && !kx.esc_src; i++) if (!kzs_fire_timers()) break;   /* refusals 2, 3: the 3rd deferred */
+    bool deferred = kx.esc_src != 0 && kzs_retry_ms() == 0 && !kzs_retry_held() && kx.kind == KX_NONE;
+    int d0 = 0; unsigned hms = 0; bool hsrc = false;
+    bool ran = sh20_escalate(&d0, &hms, &hsrc);
+    long due = kzs_retry_due_ms();
+    check(pre && due16 >= 0 && due16 <= 16 && deferred && ran && hsrc && hms == 1000 && due > 500 && due <= 1000 &&
+          on_screen() == 0 && fetches == f1 && disp.zc_wait && fetch_violations == 0 && write_violations == 0,
+          "SH-20 the flip refused 3 times (first retry %ld ms ahead), the escalation deferred (%d), on the owner's thread "
+          "its SETCRTC refused (ran %d): the retry held (%d) at %u ms, armed by kms_unhold %ld ms ahead (want 500..1000); "
+          "slot 0 scanned (%d), nothing fetched (%d -> %d, wait %d), violations %d/%d", due16, deferred, ran, hsrc, hms,
+          due, on_screen(), f1, fetches, disp.zc_wait, fetch_violations, write_violations);
+    kzs_fire_timers();                             /* that slow retry: the flip refused again (refusal 4), deferred */
+    bool deferred2 = kx.esc_src != 0 && kzs_retry_ms() == 0;
+    unsigned hms2 = 0; bool hsrc2 = false;
+    bool ran2 = sh20_escalate(&d0, &hms2, &hsrc2);
+    long due2 = kzs_retry_due_ms();
+    const char *lg = kzs_log_end();
+    int notices = kzs_count(lg, "retried every 1000 ms");
+    check(deferred2 && ran2 && hsrc2 && hms2 == 1000 && due2 > 500 && due2 <= 1000 && notices == 1 && on_screen() == 0 &&
+          fetches == f1 && disp.zc_wait,
+          "SH-20b the slow retry fired: deferred again (%d), one more escalation on the owner's thread (%d), its SETCRTC "
+          "refused: held (%d) at %u ms, re-armed %ld ms ahead (want 500..1000); the slow notice %d time(s) (want 1); "
+          "nothing fetched (%d)", deferred2, ran2, hsrc2, hms2, due2, notices, fetches);
+    kzs_refuse(EINVAL, 0, 0, 0);                   /* the SETCRTC acknowledged now (flips still refused) */
+    kzs_fire_timers();                             /* the next slow retry: deferred, its escalation scans the slot */
+    unsigned hms3 = 0; bool hsrc3 = false;
+    bool ran3 = sh20_escalate(&d0, &hms3, &hsrc3);
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    bool shown = on_screen() == 1 && kms_zero_copy(kms) && !disp.zc_wait && kzs_retry_ms() == 0;
+    kzs_refuse(0, 0, 0, 0);
+    produce();
+    kzs_events();
+    if (kzs_idle_queued()) kzs_fire_idle();
+    check(ran3 && shown && disp.seq == pseq && fetch_violations == 0 && write_violations == 0 && kx.kind == KX_NONE,
+          "SH-20b then the SETCRTC acknowledged: the next slow retry's escalation (%d) scans the wanted slot (screen %d, "
+          "gate open %d, retry %u ms); the next frame fetched (seq %llu of %llu), violations %d/%d", ran3, on_screen(),
+          !disp.zc_wait, kzs_retry_ms(), (unsigned long long)disp.seq, (unsigned long long)pseq, fetch_violations,
+          write_violations);
     fixture_finish();
 }
 static void sh_off_latched(bool fail_create)
@@ -1073,6 +1152,7 @@ int main(void)
     for (int v = 0; v < 3; v++) sh_flip_escalation_latched(v);   /* residual (a) */
     sh_escalation_during_release(false);           /* residual (a) R2 */
     sh_escalation_during_release(true);
+    sh_refused_escalation_slow();                  /* residual (a) R3: with L124's refused-flip rate on main */
     check(owed_active == 0 && owed_calls > 0, "SH-19 all cases: the sink's owed escalation asked %d times, %d of them "
           "while a transition ran (want 0)", owed_calls, owed_active);
     printf("KMS-ZC-SCALE-HOST: %u checks, %u failed\n", checks, failures);
