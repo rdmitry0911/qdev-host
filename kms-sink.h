@@ -78,10 +78,15 @@ int  kms_release(kms_t *k);
  *     lfd; a refusal is logged and the close goes on: the lease holder's off before its close and the lessor's lease
  *     end still owe it); then the imports and frame buffers released.  lfd stays open; no CRTC is restored. */
 kms_t *kms_open_lessee(int lfd, uint32_t connector_id, uint32_t crtc_id, bool verbose);
-typedef struct { uint32_t lessee_id, connector_id, crtc_id; } kms_lease_info_t;
+typedef struct { uint32_t lessee_id, connector_id, crtc_id; uint64_t gen; } kms_lease_info_t;   /* gen: R5, kms_lease_held */
 int  kms_lease(kms_t *k, const char *name, kms_lease_info_t *info);
 int  kms_leases(const kms_t *k);
-/* L124 D-U6B-ORPHAN-TERMINAL: whether lease `lessee` of this sink may still hold what its lessee put on screen.
+/* L124 D-U6B-ORPHAN-TERMINAL: whether lease `lessee` of this sink may still hold what its lessee put on screen.  R5
+ * (QMAC 20261208T151949Z finding 2): the lease is its record (lessee, gen) - gen: kms_lease_info_t.gen, the sink's own
+ * number of that grant, never reused (gen 0: the newest record with that id); the kernel reuses lessee ids (an IDR),
+ * so the id alone may name a later lease.
+ * Of the records with one id only the newest is unrevoked (kms_lease marks the older ones revoked when the kernel grants
+ * the id again: their lessee was destroyed); so a listed id is that record's lessee.
  *   0: no record (this sink ended it - CRTC off acknowledged, revoked, off again - or kms_lease_reconcile put its CRTC
  *      off, and dropped the record; records are dropped only so);
  *   KMS_LEASE_LISTED: the kernel lists it (its lessee file open, not revoked: drm_mode_list_lessees_ioctl lists
@@ -97,8 +102,8 @@ int  kms_leases(const kms_t *k);
  * DRM_IOCTL_MODE_LIST_LESSEES, the count and then the list; no modeset lock acquisition established for them).  Main
  * loop only, not between kms_hold and kms_unhold.  kms_lease_recorded: the sink still keeps a record of that lease (no
  * ioctl). */
-int  kms_lease_held(kms_t *k, uint32_t lessee);
-bool kms_lease_recorded(const kms_t *k, uint32_t lessee);
+int  kms_lease_held(kms_t *k, uint32_t lessee, uint64_t gen);
+bool kms_lease_recorded(const kms_t *k, uint32_t lessee, uint64_t gen);
 #define KMS_LEASE_LISTED 1
 #define KMS_LEASE_OFF_OWED 2
 /* L124 D-U6B-ORPHAN-TERMINAL R4: the owed offs of every record, as kms_lease does before it counts them (U5 R2/R3): an

@@ -1181,7 +1181,7 @@ static int scenario_orphan_lease(void)
     kms_lease_info_t li = {0}, li2 = {0};
     int lfd = -1;
     kms_t *owner = kpt_owner_lease("HDMI-A-1", &li, &lfd);
-    check(owner && lfd >= 0 && kms_lease_held(owner, li.lessee_id) == 1, "SC-11 fixture: lease %u of HDMI-A-1 made and "
+    check(owner && lfd >= 0 && kms_lease_held(owner, li.lessee_id, li.gen) == 1, "SC-11 fixture: lease %u of HDMI-A-1 made and "
           "listed (fd %d)", li.lessee_id, lfd);
     kms = owner;
     slot_disp_t *sd = slot_disps[1];
@@ -1200,7 +1200,7 @@ static int scenario_orphan_lease(void)
     g_autofree char *c1 = ask("\n", "connect o1c unix:path=%s/display1.sock custody", dir);
     g_autofree char *f1 = ask("\n", "fetchready o1c");
     pump(150);
-    lease_grant_t g1 = { client_pid, li.lessee_id };          /* lease_reply's record of the grant to that process */
+    lease_grant_t g1 = { client_pid, li.lessee_id, li.gen };          /* lease_reply's record of the grant to that process */
     if (!lease_grants) lease_grants = g_array_new(FALSE, FALSE, sizeof(lease_grant_t));
     g_array_append_val(lease_grants, g1);
     g_autofree char *x1 = ask("\n", "close o1c");
@@ -1259,7 +1259,7 @@ static int scenario_orphan_lease(void)
     for (guint i = 0; lease_grants && i < lease_grants->len; i++)
         if (g_array_index(lease_grants, lease_grant_t, i).lessee == li4.lessee_id) g4 = &g_array_index(lease_grants, lease_grant_t, i);
     check(lfd4 >= 0 && rfd4 >= 0 && has(rl, "ok lease") && g4 && g4->lessee == li4.lessee_id && g4->pid == -1 &&
-          kms_lease_held(owner, li4.lessee_id) == KMS_LEASE_LISTED, "SC-15 fixture: lease %u of DP-1 sent by lease_reply "
+          kms_lease_held(owner, li4.lessee_id, li4.gen) == KMS_LEASE_LISTED, "SC-15 fixture: lease %u of DP-1 sent by lease_reply "
           "(the lessee fd received: %d; \"%.*s\"), its SO_PEERCRED read refused after: the grant's process unknown (pid "
           "%d)", li4.lessee_id, rfd4, (int)strcspn(rl, "\n"), rl, g4 ? (int)g4->pid : 0);
     g_autofree char *x4 = ask("\n", "close o4c");
@@ -1289,9 +1289,9 @@ static int scenario_orphan_lease(void)
     g_autofree char *f2 = ask("\n", "fetchready o2c");
     pump(150);
     int lfd2 = kms_lease(owner, "DP-1", &li2);
-    check(lfd2 >= 0 && kms_lease_held(owner, li2.lessee_id) == 1, "SC-13 fixture: lease %u of DP-1 made and listed (fd "
+    check(lfd2 >= 0 && kms_lease_held(owner, li2.lessee_id, li2.gen) == 1, "SC-13 fixture: lease %u of DP-1 made and listed (fd "
           "%d)", li2.lessee_id, lfd2);
-    lease_grant_t g2 = { client_pid, li2.lessee_id };
+    lease_grant_t g2 = { client_pid, li2.lessee_id, li2.gen };
     g_array_append_val(lease_grants, g2);
     g_autofree char *x2 = ask("\n", "close o2c");
     pump(200);
