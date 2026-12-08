@@ -47,6 +47,13 @@
  *         producer reports the close as not acknowledged off and fetches nothing; the exit must not read as a completed
  *         hand-over: it reports the failed Off/close flush, delivery and producer custody unknown
  *   (XP-04 also: a delivered Off is reported neither failed nor pending)
+ * R2 (audit HOLD 20261208T133600Z): HOLD_MS -2: at disp_free the receiver's listener socket is shut down and the worker
+ * marks the connection closed while its "closed" callback stays undispatched (the loop has quit); then the teardown:
+ *   XP-09 control: no terminal processed before: the Off is not sent and is accounted for exactly once ("1 Off(s) not
+ *         sent; producer custody unknown"); the producer reports the orphan and really holds the slot (no fetch)
+ *   XP-10 control: a Disable acknowledged before (the slot-test plugin's "disable": the producer's FetchReady terminal of
+ *         that generation): the same report, no claim that the producer holds; it does not: no orphan, the next frame
+ *         is fetched
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -60,6 +67,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 
 /* ------------------------------------------------------------------ R6: the receiver process (--xp-receiver) */
 /* the hold: sends of any thread but the receiver's main thread wait until xp_hold_until (monotonic us, 0: none) */
@@ -98,9 +106,34 @@ ssize_t sendmsg(int fd, const struct msghdr *m, int fl)
 struct disp { disp_cfg_t cfg; };
 static struct disp xp_d;
 disp_t *disp_new(const disp_cfg_t *cfg) { xp_d.cfg = *cfg; return &xp_d; }
+/* HOLD_MS -2 (D-U6B-DRAIN-ACCOUNTING R2, HOLD 20261208T133600Z finding 1): the receiver's listener connection closed
+ * before the acknowledged-off teardown while its "closed" callback is not dispatched: the listener connection's socket
+ * is shut down; GLib's worker reads EOF and marks the connection closed (synchronously, gdbusconnection.c
+ * on_worker_closed); the main loop has quit, so nothing dispatches the callback before the teardown.  The listener
+ * connection is the receiver's end of the socketpair whose other end RegisterListener passed: the only stream socket of
+ * this process with an unnamed peer (its connection to the display socket has the socket's path as peer: left open) */
+static void xp_shut_listener(void)
+{
+    int n = 0;
+    for (int fd = 3; fd < 1024; fd++) {
+        struct sockaddr_un a;
+        socklen_t l = sizeof(a);
+        int type = 0;
+        socklen_t tl = sizeof(type);
+        memset(&a, 0, sizeof(a));
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM &&
+            getpeername(fd, (struct sockaddr *)&a, &l) == 0 && a.sun_family == AF_UNIX &&
+            l <= offsetof(struct sockaddr_un, sun_path) && shutdown(fd, SHUT_RDWR) == 0) n++;
+    }
+    char m[96];
+    int k = snprintf(m, sizeof(m), "xproc gate: listener socket shut down (%d)\n", n);
+    if (write(2, m, (size_t)k) < 0) {}
+    g_usleep(300000);                      /* the worker sees EOF; the callback waits for a loop nobody runs */
+}
 void disp_free(disp_t *d)
 {
-    if (xp_hold_ms < 0) __atomic_store_n(&xp_fail, 1, __ATOMIC_RELEASE);   /* HOLD_MS -1: every send fails from here */
+    if (xp_hold_ms == -2) xp_shut_listener();
+    else if (xp_hold_ms < 0) __atomic_store_n(&xp_fail, 1, __ATOMIC_RELEASE);   /* HOLD_MS -1: every send fails */
     else __atomic_store_n(&xp_hold_until, g_get_monotonic_time() + (gint64)xp_hold_ms * 1000, __ATOMIC_RELEASE);
     if (d && d->cfg.lease_closing) d->cfg.lease_closing(d->cfg.lease_ctx, L.lfd, KL_CRTC);
 }
@@ -290,7 +323,10 @@ static bool dlog_has(const char *needle) { g_autofree char *s = slurp(dlog); ret
 /* one R6 case: a fresh producer, the receiver process registered with a frame flipped and released, SIGTERM; the
  * outcome: exit status, ms, a send held, listener gone, orphans reported, and whether the next frame is fetched */
 typedef struct { bool setup, held, gone, progress; int st, orphans; double ms; } xp_exit_t;
-static xp_exit_t recv_exit_case(int hold_ms)
+static int plog_count(const char *needle) { g_autofree char *s = slurp(plog); return count_of(s, needle); }
+/* disable (D-U6B-DRAIN-ACCOUNTING R2): before the exit the guest turns the slot off - the producer sends Disable, the
+ * receiver's sink turns off and sends FetchReady of that generation: the producer's off terminal (gen_off == gen_sent) */
+static xp_exit_t recv_exit_case_d(int hold_ms, bool disable)
 {
     xp_exit_t r = { .st = -1 };
     host_stop();
@@ -303,7 +339,15 @@ static xp_exit_t recv_exit_case(int hold_ms)
     want_fetches = f0 + 1;
     bool f = run_until(fetched, 2000);    /* released by the receiver's FetchReady */
     run_for(300);                          /* that frame's flip completes in the receiver: FetchReady again */
-    r.setup = recv_pid > 0 && reg && p && f;
+    bool d = true;
+    if (disable) {
+        d = write(cmd_fd, "disable\n", 8) == 8;
+        double t0 = now_ms();
+        while (d && plog_count("fetch off") < 1 && now_ms() - t0 < 2000) run_for(10);
+        d = d && plog_count("fetch off") >= 1;
+        run_for(500);                      /* Disable reaches the receiver; its sink off: FetchReady of that generation */
+    }
+    r.setup = recv_pid > 0 && reg && p && f && d;
     const int gone0 = host_count("slot 1 listener gone"), orph0 = host_count("not acknowledged off");
     r.st = recv_term(&r.ms);
     r.gone = wait_host("slot 1 listener gone", 2000) && host_count("slot 1 listener gone") == gone0 + 1;
@@ -315,6 +359,13 @@ static xp_exit_t recv_exit_case(int hold_ms)
     want_fetches = f1 + 1;
     r.progress = p1 && run_until(fetched, 1000);
     return r;
+}
+static xp_exit_t recv_exit_case(int hold_ms) { return recv_exit_case_d(hold_ms, false); }
+/* the qdev-disp exit report's unsent-Off line, as the receiver printed it */
+static bool dlog_unsent(int n)
+{
+    g_autofree char *want = g_strdup_printf(": %d Off(s) not sent; producer custody unknown", n);
+    return dlog_has(want);
 }
 
 int main(int argc, char **argv)
@@ -476,6 +527,34 @@ int main(int argc, char **argv)
     CHECK(said6, "XP-06 the exit does not report a completed custody hand-over: its failed Off/close flush is reported, "
           "delivery and producer custody unknown (%d)", said6);
     if (failures > fail5) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-06)\n%s----\n", ds); }
+    /* XP-09 */
+    const int fail6 = failures;
+    xp_exit_t s9 = recv_exit_case(-2);
+    exit0 = s9.st >= 0 && WIFEXITED(s9.st) && WEXITSTATUS(s9.st) == 0;
+    const bool shut9 = dlog_has("xproc gate: listener socket shut down (1)");
+    CHECK(s9.setup && exit0 && shut9 && s9.gone && s9.orphans == 1 && !s9.progress, "XP-09 control: the listener "
+          "connection closed before the acknowledged-off teardown, its callback undispatched: setup %d; exit 0 (status "
+          "0x%x); one listener socket shut down (%d); the producer's listener gone (%d), reported as not acknowledged off "
+          "(%d, expected 1) and holding the slot: nothing fetched after it (%d)", s9.setup, (unsigned)s9.st, shut9,
+          s9.gone, s9.orphans, s9.progress);
+    const bool said9 = dlog_unsent(1) && !dlog_has("keeps those slots held") && !dlog_has("custody complete");
+    CHECK(said9, "XP-09 that Off is accounted for exactly once: the exit reports \"1 Off(s) not sent; producer custody "
+          "unknown\" and claims neither delivery nor held custody (%d)", said9);
+    if (failures > fail6) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-09)\n%s----\n", ds); }
+    /* XP-10 */
+    const int fail9 = failures;
+    xp_exit_t s10 = recv_exit_case_d(-2, true);
+    exit0 = s10.st >= 0 && WIFEXITED(s10.st) && WEXITSTATUS(s10.st) == 0;
+    const bool shut10 = dlog_has("xproc gate: listener socket shut down (1)");
+    CHECK(s10.setup && exit0 && shut10 && s10.gone && s10.orphans == 0 && s10.progress, "XP-10 control: a Disable "
+          "acknowledged (FetchReady of its generation) before the same closed-listener exit: setup %d; exit 0 (status "
+          "0x%x); socket shut down (%d); the producer's listener gone (%d), no orphan (%d, expected 0: its own off "
+          "terminal), the next frame fetched (%d)", s10.setup, (unsigned)s10.st, shut10, s10.gone, s10.orphans,
+          s10.progress);
+    const bool said10 = dlog_unsent(1) && !dlog_has("keeps those slots held");
+    CHECK(said10, "XP-10 the unsent Off is reported as \"1 Off(s) not sent; producer custody unknown\", with no claim "
+          "that the producer holds the slot - it does not (%d)", said10);
+    if (failures > fail9) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-10)\n%s----\n", ds); }
 
     if (failures) {
         g_autofree char *hs = slurp(hlog), *ps = slurp(plog);

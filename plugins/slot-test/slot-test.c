@@ -7,7 +7,8 @@
  * buffer.  Port 0 has no display (get_scanout: false).  The host's frame_ready_port() announces each frame.
  *
  * Driven over a FIFO (plugin-args fifo=PATH): one command per line, "produce" (the next frame, its pixels 0x00200000 |
- * seq) or "quit" (the reader thread ends).  Every fetch and write is a line of the log (log=PATH), flushed:
+ * seq), "disable" (the slot's scanout off until the next "produce"; its fetch logs "fetch off") or "quit" (the reader
+ * thread ends).  Every fetch and write is a line of the log (log=PATH), flushed:
  *   fetch buf=B seq=S      get_scanout_port(1) returned buffer B (the frame of seq S)
  *   write buf=B seq=S      frame S written into buffer B (before frame_ready_port)
  * The BAR0 region exists only so that vfio-user realizes the device; nothing reads it.
@@ -39,6 +40,7 @@ typedef struct {
     uint8_t *mem;
     FILE *log;
     int front, held, prev;                 /* buffers; -1 none */
+    bool off;                              /* "disable": the slot shows nothing until the next "produce" */
     uint64_t seq, buf_seq[SLOT_BUFFERS];
     pthread_t reader;
     int stop;
@@ -73,9 +75,22 @@ static void produce(st_t *d)
     uint64_t seq = ++d->seq;
     fill(d, b, seq);
     d->front = b;
+    d->off = false;
     st_log(d, "write buf=%d seq=%llu", b, (unsigned long long)seq);
     pthread_mutex_unlock(&d->m);
     qdp_frame_info f = { .seq = seq };     /* w 0: the whole scanout */
+    d->host->frame_ready_port(d->host->host, 1, &f);
+}
+
+/* L118 D-U6B-DRAIN-ACCOUNTING R2: the guest turns the slot's scanout off (the host sends its listeners Disable) */
+static void disable(st_t *d)
+{
+    pthread_mutex_lock(&d->m);
+    d->off = true;
+    uint64_t seq = ++d->seq;
+    st_log(d, "disable seq=%llu", (unsigned long long)seq);
+    pthread_mutex_unlock(&d->m);
+    qdp_frame_info f = { .seq = seq };
     d->host->frame_ready_port(d->host->host, 1, &f);
 }
 
@@ -95,6 +110,7 @@ static void *reader(void *a)
         while ((nl = strchr(buf, '\n'))) {
             *nl = 0;
             if (!strcmp(buf, "produce")) produce(d);
+            else if (!strcmp(buf, "disable")) disable(d);
             else if (!strcmp(buf, "quit")) __atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
             size_t used = (size_t)(nl + 1 - buf);
             memmove(buf, nl + 1, n - used + 1);
@@ -167,6 +183,12 @@ static bool st_get_scanout_port(void *priv, uint32_t port, qdp_scanout *out)
     st_t *d = priv;
     if (port != 1) return false;
     pthread_mutex_lock(&d->m);
+    if (d->off) {                          /* nothing shown: no buffer fetched (not a "fetch buf=" line) */
+        *out = (qdp_scanout){ .enabled = false, .fd = -1 };
+        st_log(d, "fetch off");
+        pthread_mutex_unlock(&d->m);
+        return true;
+    }
     if (d->front != d->held) { d->prev = d->held; d->held = d->front; }   /* RETAIN2: the last two fetched */
     *out = (qdp_scanout){ .enabled = true, .fd = d->memfd, .offset = (uint32_t)d->front * SLOT_SPACING,
                           .width = SLOT_W, .height = SLOT_H, .stride = SLOT_STRIDE, .pixman_format = X8R8G8B8 };
