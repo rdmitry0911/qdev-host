@@ -1,7 +1,7 @@
 #!/bin/bash
 # Production qdev-host display callbacks with test-owned KMS/plugin boundaries.
 set -euo pipefail
-vfu_prefix=${VFU_PREFIX:-/srv/project/apple-virgl-wt-cursor-frame0/evidence/runs/main-v83-prep/qdev-build/src/build/vfu}
+vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}   # the in-tree libvfio-user (the Makefile's VFU_PREFIX), as the other runners
 output_dir=${OUTPUT_DIR:-/tmp/kms-host-fetch-receipt}
 mkdir -p "$output_dir"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
