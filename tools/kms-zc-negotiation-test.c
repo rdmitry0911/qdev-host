@@ -19,6 +19,8 @@
 static unsigned checks, failures;
 static int allow_calls; static bool allow_value;
 void kms_set_allow_zero_copy(kms_t *k, bool allow) { (void)k; allow_calls++; allow_value = allow; }
+/* L118 residual (a): the owner's escalation hook, set by the same step (kms-sink.h); not under test here */
+void kms_set_escalate(kms_t *k, void (*ask)(void *), void *ctx) { (void)k; (void)ask; (void)ctx; }
 static void check(bool ok, const char *what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what); fflush(stdout); checks++; failures += !ok; }
 
 static qdp_device_ops plugin = { .name = "negotiation-test", .version = "test" };
