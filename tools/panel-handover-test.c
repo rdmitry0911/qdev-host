@@ -98,6 +98,8 @@
  *         with an error or log startup/hand-back failure, unhold the sink and retain the actual owner state.
  *   L118 D-KMS-OWNER-FRAME-IOCTLS (stand SMOKE-22 runs B/C, 2026-12-08: the guest's wake mode set held the main loop
  *   0.48 s, twice):
+ *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
+ *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
  *         latched: the guest's BAR0, "panel status" and "frame" answer within 250 ms, no frame fetched, no master-only
  *         ioctl; a "panel release" sent meanwhile waits for the mode set (no "err busy"); then the mode set, the
@@ -1382,6 +1384,54 @@ int main(int argc, char **argv)
               "after %.0f ms (the latch opened at %.0f ms); master %d (125 is %d); the guest's 64x64 mode set (log %s); "
               "then the frames went on: '%s'", rel_r, rel_ms, open_ms, M->holder, p125, log125, fc);
         kill(p125, SIGTERM); reap(p125, false);
+
+        /* PH-51: the same guest-driven mode set with the first KX_SCANOUT pthread_create refused.  The modeled
+         * SETCRTC remains latched while the guest and control client run.  On RED the latch is also opened and the
+         * children collected.  A later successful worker must present the 64x64 frame, not lose the mode change. */
+        latch_arm(-1, KP_LATCH_NONE);
+        with_mode64 = true;
+        char log126[sizeof(log_to)], wlog126[400], glog126[400];
+        snprintf(log126, sizeof(log126), "%s/126.log", dir);
+        snprintf(log_to, sizeof(log_to), "%s", log126);
+        pid_t p126 = spawn("126", "gpu0r", 1, false);
+        log_to[0] = 0;
+        with_mode64 = false;
+        snprintf(vs, sizeof(vs), "%s/126-gpu0r/dev.sock", dir);
+        bool up126 = wait_answer("126", "gpu0r") && wait_path(vs, 3000) &&
+                     log_has(log126, "guest 128x128", 3000);
+        for (double tw = now_ms(); (M->holder != p126 || strcmp(owner(), "126\n")) && now_ms() - tw < 3000;)
+            usleep(20000);
+        up126 = up126 && M->holder == p126 && !strcmp(owner(), "126\n");
+        latch_arm(p126, KP_LATCH_SETCRTC);
+        fail_worker_arm(p126, KX_SCANOUT);
+        snprintf(wlog126, sizeof(wlog126), "%s/ph51-scanout.log", dir);
+        int wrc126 = guest_scanout("126", 64, 64, wlog126);
+        bool failed126 = fail_worker_wait(2000);
+        bool entered126 = latch_wait_entered(2000);
+        snprintf(glog126, sizeof(glog126), "%s/ph51-guest.log", dir);
+        pid_t g126 = bar0_guest("126", 0, 3, 250, 10, glog126);
+        areq_t st126 = async_request("126", "panel status", 0, 500);
+        int gst126 = 0;
+        bool done126 = wait_exit(g126, 1500, &gst126);
+        char status126[PANEL_REPLY_MAX] = "";
+        double status_ms126 = async_result(st126, status126, sizeof(status126));
+        latch_open();
+        if (!done126) waitpid(g126, &gst126, 0);
+        guest_t gr126 = bar0_result(-1, glog126);
+        gr126.rc = WIFEXITED(gst126) ? WEXITSTATUS(gst126) : 128;
+        check(up126 && wrc126 == 0 && failed126 && entered126 && done126 && gr126.rc == 0 &&
+              gr126.fails == 0 && gr126.reads == 3 && gr126.max_ms <= 250 &&
+              status_ms126 >= 0 && status_ms126 <= 250 && !strcmp(status126, "owner"),
+              "PH-51 scanout worker creation failure: injected %d, SETCRTC entered %d; guest done %d, %d/3 reads, "
+              "slowest %.1f ms, status '%s' in %.0f ms", failed126, entered126, done126, gr126.reads,
+              gr126.max_ms, status126, status_ms126);
+        char frame126[PANEL_REPLY_MAX] = "";
+        bool presented126 = log_has(log126, "mode 64x64@60 on Test-1 (exact", 3000) &&
+                            request_within("126", "frame", frame126, sizeof(frame126), 1000) &&
+                            strstr(frame126, " 64x64 ") && M->holder == p126 && M->scan == p126;
+        check(presented126, "PH-51 after the failure clears: 64x64 presented (frame '%s', holder %d, scan %d, 126 is %d)",
+              frame126, M->holder, M->scan, p126);
+        kill(p126, SIGTERM); reap(p126, false);
 
         latch_arm(-1, KP_LATCH_NONE);
         kill(p122, SIGTERM); reap(p122, false);
