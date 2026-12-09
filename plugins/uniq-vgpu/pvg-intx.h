@@ -109,7 +109,12 @@ typedef struct PvgIrqLine {
     PvgIntx intx;              /* INTx level state while index == VFU_DEV_INTX_IRQ */
     PvgIntxFail fail;          /* failed INTx triggers (L93) */
     uint64_t gen;              /* line generation (L93 R3): resets and observed trigger-index changes */
+    uint64_t msi_disabled_raises; /* D-PVG-MSI-DISABLED-RAISE: irq=msi raises while the client had MSI disabled
+                                   * (not signalled, as on PCI; not failed triggers); kept across resets */
 } PvgIrqLine;
+
+/* pvg_irq_line_raise*(): irq=msi and the client has MSI disabled - not signalled, not an error */
+#define PVG_IRQ_NOT_SIGNALLED 1
 
 /* mode, the context and the trigger; index -1, INTx state reset. */
 void pvg_irq_line_init(PvgIrqLine *l, int mode, vfu_ctx_t *ctx, pvg_irq_trigger_fn trigger, void *host);
@@ -123,7 +128,10 @@ int pvg_irq_line_setup(PvgIrqLine *l, vfu_dev_irq_state_cb_t *cb);
 bool pvg_irq_line_is_intx(PvgIrqLine *l, bool *changed);
 
 /* One device raise.  MSI/MSI-X: one trigger.  INTx: through the level state.  *intx = the INTx path was used.
- * Returns the trigger's result, or 0 when the INTx raise waits for the client's UNMASK. */
+ * Returns the trigger's result, or 0 when the INTx raise waits for the client's UNMASK.  irq=msi while the client
+ * has MSI disabled (no MSI / MSI-X trigger index): PVG_IRQ_NOT_SIGNALLED, the trigger is not called and the raise is counted
+ * in msi_disabled_raises (D-PVG-MSI-DISABLED-RAISE; reference QEMU apple-gfx-pci.m: msi_notify only if
+ * msi_enabled).  irq=auto/intx are unchanged. */
 int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx);
 
 /* pvg_irq_line_raise() with the INTx path recorded for a failure (PVG_INTX_PATH_*); the wrapper above uses RAISE. */
@@ -151,7 +159,8 @@ const char *pvg_irq_line_route_name(const PvgIrqLine *l);
 int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len);
 
 /* D-PVG-MSI-DISABLED-RAISE: the line's irq_* report tokens (no quotes): irq_msi_disabled_raises.  The backend report
- * puts them after the intx_* tokens; qdev-host repeats both next to irqs / irqs dropped.  Snapshot as above. */
+ * puts them after path= and before the first quoted value; qdev-host repeats them, with the intx_* tokens, next to
+ * irqs / irqs dropped.  Snapshot as above. */
 int pvg_irq_line_irq_report(const PvgIrqLine *l, char *buf, size_t len);
 
 /* A guest BAR0 read at offset is about to be served (INTx acknowledgement). */

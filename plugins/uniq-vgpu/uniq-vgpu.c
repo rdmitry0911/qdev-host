@@ -6588,7 +6588,7 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
 {
     PvgState *s = priv;
     PvgIrqLine line;
-    char intx[512];
+    char intx[512], irq[64];
 
     if (!s || !buf || !len) return NULL;
     /* L93: the durable INTx failure receipt (intx_* tokens, pvg_irq_line_report; qdev-host's control "stats" and
@@ -6601,17 +6601,20 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
     line = s->irq_line;
     pthread_mutex_unlock(&s->irq_lock);
     pvg_irq_line_report(&line, intx, sizeof(intx));
+    /* D-PVG-MSI-DISABLED-RAISE: the irq_* tokens follow path= (the intx_* tokens keep their place right before it) and
+     * precede the first quoted value, so qdev-host repeats them next to irqs / irqs dropped */
+    pvg_irq_line_irq_report(&line, irq, sizeof(irq));
     pthread_mutex_lock(&s->backing_lock);
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d %s path=%s banner='%s' last_reload_error='%s'",
+               " state_handover=%d handover_flush=%d %s path=%s %s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               intx, s->qmu_path ? s->qmu_path : "?", s->backend_banner, s->last_reload_error);
+               intx, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }

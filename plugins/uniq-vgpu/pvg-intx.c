@@ -198,6 +198,19 @@ int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path
     if (is_intx) {
         return pvg_intx_raise(&l->intx) ? pvg_irq_line_note(l, l->trigger(l->host, 0), path) : 0;
     }
+    /* D-PVG-MSI-DISABLED-RAISE: an MSI-only function whose MSI the client has not enabled does not signal (PCI LB
+     * 3.0 6.8.1.3; QEMU hw/display/apple-gfx-pci.m apple_gfx_pci_raise_interrupt: msi_notify only if msi_enabled,
+     * otherwise nothing and no replay).  The client's enable is its MSI trigger eventfd (QEMU vfio_msi_enable), so
+     * the trigger index says it (MSI-X counts as enabled too: the apple-videotoolbox device's irq=msix mode shares
+     * PVG_IRQ_MODE_MSI).  Not a failed trigger: counted apart from the host's "irqs dropped". */
+    if (l->mode == PVG_IRQ_MODE_MSI && l->ctx) {
+        int idx = vfu_irq_trigger_index(l->ctx);
+
+        if (idx != VFU_DEV_MSI_IRQ && idx != VFU_DEV_MSIX_IRQ) {
+            l->msi_disabled_raises++;
+            return PVG_IRQ_NOT_SIGNALLED;
+        }
+    }
     return l->trigger(l->host, vector);
 }
 
@@ -256,8 +269,7 @@ int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len)
 
 int pvg_irq_line_irq_report(const PvgIrqLine *l, char *buf, size_t len)
 {
-    (void)l;                    /* RED stub (D-PVG-MSI-DISABLED-RAISE): nothing counted yet */
-    return snprintf(buf, len, "%s", "");
+    return snprintf(buf, len, "irq_msi_disabled_raises=%" PRIu64, l->msi_disabled_raises);
 }
 
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset)

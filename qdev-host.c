@@ -930,8 +930,8 @@ static void disp_initial(void)
 /* v2: plugin tick at its own tick_ms */
 static gboolean plugin_tick(gpointer data) { ops->tick(priv); return G_SOURCE_CONTINUE; }
 
-/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): the plugin's intx_* backend
- * report tokens, space-joined into out; "" without a v4 report.  uniq-vgpu reports its INTx line and failed-trigger
+/* L93 (apple-virgl analysis/20261206-MAPPER-MAP-HANG.md, INTx stall candidate (c)): the plugin's intx_* (and, since
+ * D-PVG-MSI-DISABLED-RAISE, irq_*) backend report tokens, space-joined into out; "" without a v4 report.  uniq-vgpu reports its INTx line and failed-trigger
  * episodes there.  This is the durable, queryable receipt: the plugin's "intx: ... trigger failed" log line is best
  * effort (pvg_enqueue_log_owned drops at its queue limit).
  * Report contract (R3, audit HOLD 20261206T153423Z finding 2): the plugin puts its structured key=value tokens
@@ -954,7 +954,9 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
         while (*p && *p != ' ') p++;
         size_t len = (size_t)(p - t);
         if (memchr(t, '\'', len)) break;            /* the first quoted free-text value: the structured part ends */
-        if (len > 5 && !strncmp(t, "intx_", 5) && n + len + 2 <= outlen) {
+        /* D-PVG-MSI-DISABLED-RAISE: irq_* tokens too (irq_msi_disabled_raises: raises while the client had MSI
+         * disabled, not signalled and not counted in irqs dropped), so they appear wherever irqs dropped does */
+        if (((len > 5 && !strncmp(t, "intx_", 5)) || (len > 4 && !strncmp(t, "irq_", 4))) && n + len + 2 <= outlen) {
             n += (size_t)snprintf(out + n, outlen - n, "%s%.*s", n ? " " : "", (int)len, t);
         }
     }
