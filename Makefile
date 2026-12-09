@@ -244,7 +244,7 @@ w6-tests: $(addprefix $(W6_OUT)/,$(W6_TESTS) w6_host_production_test qdev-host-w
 	timeout 60 $(W6_OUT)/w6_host_owner_admission_test $(W6_OUT)/qdev-host-admitprobe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_owner_admission_test"; fail=$$((fail + 1)); }; \
 	echo "w6-tests: $$fail failed suite(s)"; [ $$fail -eq 0 ]
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test
+.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test vfu-erom-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
@@ -288,6 +288,14 @@ tools/vfu-log-diag-test: tools/vfu-log-diag-test.c plugins/uniq-vgpu/vfu_mini_cl
 
 vfu-log-diag-test: qdev-host plugins/test-v2/test-v2.so plugins/test-v2/test-v2-reload.so tools/vfu-log-diag-test
 	tools/vfu-log-diag-test
+
+# D-VFU-EROM-WRITE: config writes to the Expansion ROM BAR (0x30) follow the PCI rule (no ROM: read-only zero; a ROM:
+# size-masked address + enable), are never refused and log nothing.  The real qdev-host + test-v2; no VM, KVM or GPU.
+tools/vfu-erom-test: tools/vfu-erom-test.c plugins/uniq-vgpu/vfu_mini_client.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ $<
+
+vfu-erom-test: qdev-host plugins/test-v2/test-v2.so tools/vfu-erom-test
+	tools/vfu-erom-test
 
 # Every event sequence up to length 3 x one injected refusal, with the invariants after each step (E-01).
 kms-cursor-e01: tools/kms-cursor-test
@@ -459,7 +467,7 @@ install: all
 
 clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
-	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test
+	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test tools/vfu-erom-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
 	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so
 	rm -rf $(VT_DIR)/build

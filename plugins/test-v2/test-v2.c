@@ -5,6 +5,8 @@
  *
  *   PCI 1234:7e57, class 03.80, INTx + one MSI vector
  *   BAR0 4 KiB MMIO, message-based (no fd: keeps the client's posted writes)
+ *   expansion ROM: none by default; plugin arg rom=SIZE registers a read-only
+ *   ROM region of SIZE bytes (reads as 0) for the D-VFU-EROM-WRITE test
  *
  * What it does:
  *  - dma_register/dma_unregister: log iova, len, fd, fd_offset, vaddr; read the
@@ -348,6 +350,15 @@ static void *render_thread(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------------ expansion ROM (rom=SIZE) */
+static ssize_t rom_cb(vfu_ctx_t *c, char *buf, size_t n, loff_t off, bool w)
+{
+    (void)c; (void)off;
+    if (w) return -EINVAL;                       /* registered read-only */
+    memset(buf, 0, n);
+    return (ssize_t)n;
+}
+
 /* ------------------------------------------------------------ BAR0 */
 static ssize_t bar0_cb(vfu_ctx_t *c, char *buf, size_t n, loff_t off, bool w)
 {
@@ -467,11 +478,13 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     d->setup_thread = pthread_self();
     d->w = 640; d->h = 480; d->lost_conn_regions = -1;
     unsigned irq_hz = 0, fps = 0;
+    unsigned long rom_size = 0;
     if (args) {
         char *copy = strdup(args), *save = NULL;
         for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             if (!strncmp(tok, "irq_hz=", 7)) irq_hz = strtoul(tok + 7, NULL, 10);
             else if (!strncmp(tok, "fps=", 4)) fps = strtoul(tok + 4, NULL, 10);
+            else if (!strncmp(tok, "rom=", 4)) rom_size = strtoul(tok + 4, NULL, 0);
             else if (!strncmp(tok, "mode=", 5)) sscanf(tok + 5, "%ux%u", &d->w, &d->h);
             else if (!strncmp(tok, "exit_on_disconnect=", 19)) d->exit_on_disconnect = atoi(tok + 19) != 0;
             else { d->host->log(d->host->host, 0, "unknown arg '%s'", tok); free(copy); free(d); return -EINVAL; }
@@ -498,6 +511,8 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     if (vfu_pci_add_capability(ctx, 0, 0, &msi) < 0) return -errno;
     if (vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX, MMIO_SIZE, bar0_cb, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
                          NULL, 0, -1, 0) < 0) return -errno;
+    if (rom_size && vfu_setup_region(ctx, VFU_PCI_DEV_ROM_REGION_IDX, rom_size, rom_cb, VFU_REGION_FLAG_READ,
+                                     NULL, 0, -1, 0) < 0) return -errno;
     if (vfu_setup_device_nr_irqs(ctx, VFU_DEV_INTX_IRQ, 1) < 0 || vfu_setup_device_nr_irqs(ctx, VFU_DEV_MSI_IRQ, 1) < 0) return -errno;
     /* v2: no vfu_setup_device_dma()/vfu_setup_device_quiesce_cb() here, the host owns them */
     ST(d->irq_hz, irq_hz); ST(d->fps, fps);
