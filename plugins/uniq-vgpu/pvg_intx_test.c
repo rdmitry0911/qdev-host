@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <syslog.h>
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
@@ -125,6 +126,8 @@ typedef struct {
     bool no_unmask_fd;                  /* do not call vfu_setup_irq_intx_unmask_fd() (an asynchronous-quiesce host) */
     int unmask_cbs;                     /* INTx state callbacks with mask = false, under lock */
     int fail_rc;                        /* Part F boundary double: != 0 = dev_trigger returns this, under lock */
+    int trigger_calls;                  /* Part M: dev_trigger calls (the host's irq_trigger service), under lock */
+    int vfu_errs;                       /* Part M: libvfio-user LOG_ERR messages ("no fd for interrupt"), atomic */
 } Dev;
 static Dev *cur;
 static bool next_no_unmask_fd;          /* the next start_dev() host does not offer the resamplefd */
@@ -133,6 +136,7 @@ static int dev_trigger(void *host, uint32_t subindex)   /* qdev-host host_irq_tr
 {
     Dev *d = host;
 
+    d->trigger_calls++;
     if (d->fail_rc) {
         return d->fail_rc;              /* Part F: a failing host trigger (boundary double), the eventfd untouched */
     }
@@ -140,6 +144,16 @@ static int dev_trigger(void *host, uint32_t subindex)   /* qdev-host host_irq_tr
         return errno == ENOENT ? -EINVAL : -errno;
     }
     return 0;
+}
+/* libvfio-user's own log at LOG_ERR, as qdev-host routes it (vfu_setup_log); counted per device */
+static void dev_vfu_log(vfu_ctx_t *ctx, int level, const char *msg)
+{
+    Dev *d = vfu_get_private(ctx);
+
+    (void)level;
+    if (d && strstr(msg, "no fd for interrupt")) {
+        __atomic_add_fetch(&d->vfu_errs, 1, __ATOMIC_RELAXED);
+    }
 }
 static void dev_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
@@ -175,8 +189,9 @@ static void *dev_main(void *arg)
     int r;
 
     /* non-blocking, like qdev-host (LIBVFIO_USER_FLAG_ATTACH_NB): one loop polls the socket and the resamplefd */
-    d->ctx = vfu_create_ctx(VFU_TRANS_SOCK, d->path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
-    if (!d->ctx || vfu_pci_init(d->ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
+    d->ctx = vfu_create_ctx(VFU_TRANS_SOCK, d->path, LIBVFIO_USER_FLAG_ATTACH_NB, d, VFU_DEV_TYPE_PCI);
+    if (!d->ctx || vfu_setup_log(d->ctx, dev_vfu_log, LOG_ERR) < 0 ||
+        vfu_pci_init(d->ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         fprintf(stderr, "server: context: %s\n", strerror(errno));
         exit(2);
     }
@@ -918,6 +933,93 @@ static void part_f_route(const char *dir)
     close(em);
 }
 
+/* ------------------------------------------------------------------------------------------------ Part M */
+/* D-PVG-MSI-DISABLED-RAISE.  Reference contract: QEMU hw/display/apple-gfx-pci.m apple_gfx_pci_raise_interrupt (the
+ * PVG PCI device's host implementation): `if (msi_enabled(dev)) msi_notify(dev, vector);` and nothing otherwise - no
+ * signal, no error, no later replay; the device is MSI-only (no INTx pin, no per-vector mask, so no pending bits).
+ * PCI LB 3.0 6.8.1.3: with MSI Enable = 0 the function does not signal through MSI.  The vfio-user client's MSI
+ * enable is its SET_IRQS(MSI, TRIGGER, DATA_EVENTFD) (QEMU vfio_msi_enable), its disable SET_IRQS(MSI, TRIGGER,
+ * DATA_NONE, count 0) (vfio_msi_disable); libvfio-user's vfu_irq_trigger_index() is then MSI / -1.
+ * The stock guest raises such interrupts routinely: the firmware phase never enables MSI, and
+ * AppleParavirtAccelerator::start (25C56 x86_64 0x1ee2) enables it (setupInterrupts 0x2058) only after its kernel
+ * task's root commands.  Expected for irq=msi: a raise while MSI is disabled is not signalled (return 1), does not
+ * call the host trigger, logs no libvfio-user error and is counted as irq_msi_disabled_raises (report token); with
+ * MSI enabled every raise is one message; a host trigger failing while MSI is enabled stays a failure.  irq=auto
+ * (the arm64 INTx path) is out of scope and unchanged: pinned by M9. */
+static long long m_tok(Dev *d, const char *key)     /* the report token's value, or -1 when absent */
+{
+    char rep[512];
+    const char *p;
+    PvgIrqLine l;
+
+    pthread_mutex_lock(&d->lock);
+    l = d->line;
+    pthread_mutex_unlock(&d->lock);
+    pvg_irq_line_irq_report(&l, rep, sizeof(rep));
+    p = strstr(rep, key);
+    return p ? strtoll(p + strlen(key), NULL, 10) : -1;
+}
+static int m_calls(Dev *d)
+{
+    int n;
+
+    pthread_mutex_lock(&d->lock);
+    n = d->trigger_calls;
+    pthread_mutex_unlock(&d->lock);
+    return n;
+}
+static int m_errs(Dev *d) { return __atomic_load_n(&d->vfu_errs, __ATOMIC_RELAXED); }
+
+static void part_m_msi_disabled(const char *dir)
+{
+    static const char tok[] = "irq_msi_disabled_raises=";
+    int em = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rc1, rc2, rc3, c0;
+    Dev *d;
+
+    printf("== M: irq=msi raise while the client has MSI disabled (D-PVG-MSI-DISABLED-RAISE)\n");
+    d = start_dev(PVG_IRQ_MODE_MSI, dir, "msi-disabled.sock");
+    check(vfu_irq_trigger_index(d->ctx) == -1 && m_tok(d, tok) == 0,
+          "M1 irq=msi before the guest enables MSI: no trigger index; the report counts irq_msi_disabled_raises=0 (%lld)",
+          m_tok(d, tok));
+    rc1 = f_raise(d);
+    check(rc1 == 1 && m_calls(d) == 0 && m_errs(d) == 0 && take(em) == 0 && m_tok(d, tok) == 1,
+          "M2 raise with MSI disabled: not signalled (rc %d, want 1), host trigger not called (%d calls), no "
+          "libvfio-user error (%d), counted (%lld)", rc1, m_calls(d), m_errs(d), m_tok(d, tok));
+    rc1 = f_raise(d);
+    rc2 = f_raise(d);
+    check(rc1 == 1 && rc2 == 1 && m_calls(d) == 0 && m_errs(d) == 0 && m_tok(d, tok) == 3,
+          "M3 two more: still not signalled, count 3 (%lld), no trigger call, no error", m_tok(d, tok));
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_MSI_IRQ,
+          "M4 guest enables MSI: SET_IRQS(MSI, eventfd), trigger index MSI");
+    rc1 = f_raise(d);
+    rc2 = f_raise(d);
+    check(rc1 == 0 && rc2 == 0 && take(em) == 2 && m_calls(d) == 2 && m_tok(d, tok) == 3 && m_errs(d) == 0,
+          "M5 MSI enabled: one message per raise (2), the count unchanged (%lld)", m_tok(d, tok));
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, -1) == 0 && vfu_irq_trigger_index(d->ctx) == -1,
+          "M6 guest disables MSI: SET_IRQS(MSI, DATA_NONE), no trigger index");
+    c0 = m_calls(d);
+    rc1 = f_raise(d);
+    check(rc1 == 1 && m_calls(d) == c0 && take(em) == 0 && m_errs(d) == 0 && m_tok(d, tok) == 4,
+          "M7 raise after the disable: not signalled, no trigger call, no error, count 4 (%lld)", m_tok(d, tok));
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0, "M8a guest enables MSI again");
+    f_fail(d, -EIO);
+    rc3 = f_raise(d);
+    f_fail(d, 0);
+    rc1 = f_raise(d);
+    check(rc3 == -EIO && rc1 == 0 && take(em) == 1 && m_tok(d, tok) == 4,
+          "M8 MSI enabled, the host trigger fails: the failure is returned (rc %d), not counted as MSI-disabled; the "
+          "next raise is a message", rc3);
+    stop_dev(d);
+
+    d = start_dev(PVG_IRQ_MODE_AUTO, dir, "msi-disabled-auto.sock");
+    rc1 = f_raise(d);
+    check(rc1 == -EINVAL && m_calls(d) == 1 && m_tok(d, tok) == 0,
+          "M9 irq=auto (arm64 INTx path, out of scope) with nothing enabled: unchanged - the host trigger is called and "
+          "its failure returned (rc %d, %d calls), not counted as MSI-disabled", rc1, m_calls(d));
+    stop_dev(d);
+    close(em);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -933,6 +1035,7 @@ int main(int argc, char **argv)
     part_f_episodes(argc > 1 ? argv[1] : dir);
     part_f_reset(argc > 1 ? argv[1] : dir);
     part_f_route(argc > 1 ? argv[1] : dir);
+    part_m_msi_disabled(argc > 1 ? argv[1] : dir);
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

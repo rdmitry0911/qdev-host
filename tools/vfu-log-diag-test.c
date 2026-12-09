@@ -252,9 +252,18 @@ static const char intx_prod[] = "intx_fail_total=12 intx_fail_episode=3 intx_fai
                                 "intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx "
                                 "intx_line_gen=6 intx_fail_last_gen=6";
 
+/* D-PVG-MSI-DISABLED-RAISE: the line report's irq_msi_disabled_raises token (raises while the client has MSI disabled,
+ * not signalled and not a failed trigger) is reported next to irqs / irqs dropped, like the intx_* tokens. */
+static const char irq_prod[] = "intx_fail_total=12 intx_fail_episode=3 intx_fail_open=1 intx_fail_in_episode=1 "
+                               "intx_fail_last_errno=22 intx_fail_last_path=raise intx_fail_last_seq=1 "
+                               "intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx "
+                               "intx_line_gen=6 intx_fail_last_gen=6 irq_msi_disabled_raises=5";
+
 static void report_phase_prod(const char *host_abs, const char *dir, const char *variant, const char *word,
                               const char *d_stats, const char *d_exit)
 {
+    const char *want = *variant == '4' ? irq_prod : intx_prod;
+    const char *what = *variant == '4' ? "13 intx_* tokens and irq_msi_disabled_raises" : "13 intx_* tokens";
     static const char *const free_text[] = { "envelope=", "reloads=", "handshake_gen=", "handover_flush=", "path=/",
                                              "banner", "[qmetal]", "last_reload_error", "verdict", "'", NULL };
     char err[64];
@@ -267,14 +276,14 @@ static void report_phase_prod(const char *host_abs, const char *dir, const char 
     }
     snprintf(err, sizeof(err), "last_reload_error='the %s%s", strcmp(word, "guest's") ? "current " : "", word);
     w = has_any(r.stats, free_text);
-    check(!strncmp(r.stats, "ok seq=", 7) && ends_with_tokens(r.stats, intx_prod) && !w && strstr(r.backend, err) &&
+    check(!strncmp(r.stats, "ok seq=", 7) && ends_with_tokens(r.stats, want) && !w && strstr(r.backend, err) &&
               r.backend[strlen(r.backend) - 1] == '\'',
           "%s production-shaped report, reload error with \"%s\" (backend keeps it whole): control stats carries all "
-          "13 intx_* tokens and no other report text (%s): \"...%s\"", d_stats, word, w ? w : "none found",
+          "%s and no other report text (%s): \"...%s\"", d_stats, word, what, w ? w : "none found",
           tail120(r.stats));
-    check(r.exited_0 && r.exit_line > 0 && r.plugin_line > r.exit_line && !strcmp(r.plugin, intx_prod),
-          "%s the same at the exit-on-disconnect exit: the stats' plugin line is exactly the 13 intx_* tokens "
-          "(line %d after the exit line %d)", d_exit, r.plugin_line, r.exit_line);
+    check(r.exited_0 && r.exit_line > 0 && r.plugin_line > r.exit_line && !strcmp(r.plugin, want),
+          "%s the same at the exit-on-disconnect exit: the stats' plugin line is exactly the %s "
+          "(line %d after the exit line %d)", d_exit, what, r.plugin_line, r.exit_line);
 }
 
 int main(void)
@@ -375,6 +384,7 @@ int main(void)
     report_phase(host_abs, dir);
     report_phase_prod(host_abs, dir, "2", "guest's", "D8", "D9");
     report_phase_prod(host_abs, dir, "3", "Session's", "D10", "D11");
+    report_phase_prod(host_abs, dir, "4", "guest's", "D12", "D13");
     rmdir(dir);
     printf("vfu-log-diag-test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

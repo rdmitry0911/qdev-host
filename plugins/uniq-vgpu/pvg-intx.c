@@ -254,6 +254,12 @@ int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len)
                     l->gen, f->last_gen);
 }
 
+int pvg_irq_line_irq_report(const PvgIrqLine *l, char *buf, size_t len)
+{
+    (void)l;                    /* RED stub (D-PVG-MSI-DISABLED-RAISE): nothing counted yet */
+    return snprintf(buf, len, "%s", "");
+}
+
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset)
 {
     int src;

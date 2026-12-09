@@ -150,6 +150,10 @@ const char *pvg_irq_line_route_name(const PvgIrqLine *l);
  * intx_fail_last_gen.  Call on a snapshot taken under the caller's lock.  Returns snprintf's result. */
 int pvg_irq_line_report(const PvgIrqLine *l, char *buf, size_t len);
 
+/* D-PVG-MSI-DISABLED-RAISE: the line's irq_* report tokens (no quotes): irq_msi_disabled_raises.  The backend report
+ * puts them after the intx_* tokens; qdev-host repeats both next to irqs / irqs dropped.  Snapshot as above. */
+int pvg_irq_line_irq_report(const PvgIrqLine *l, char *buf, size_t len);
+
 /* A guest BAR0 read at offset is about to be served (INTx acknowledgement). */
 void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset);
 

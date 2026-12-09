@@ -587,19 +587,21 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
         snprintf(buf, len, "reloads=%u intx_fail_total=3 intx_fail_episode=2 intx_fail_open=1 "
                  "intx_fail_last_path=release intx_asserted=1 filler=%s banner='quoted intx_inside_quote=1 text' "
                  "intx_after_quote=9 tail_token=7", t2_reloads, filler);
-    } else if (ix && (*ix == '2' || *ix == '3')) {
+    } else if (ix && (*ix == '2' || *ix == '3' || *ix == '4')) {
         /* L93 R3 boundary double (vfu-log-diag-test D8-D11): the uniq-vgpu report's layout and key order
          * (pvg_backend_report: the intx_* tokens right after handover_flush, before path=, banner='...' and
          * last_reload_error='...'), with the arm64 reload guard's production error texts (uniq-vgpu.c
-         * pvg_reload_a64v_guard), which hold an unescaped apostrophe: "guest's" (2) or "Session's" (3). */
+         * pvg_reload_a64v_guard), which hold an unescaped apostrophe: "guest's" (2, 4) or "Session's" (3).
+         * 4 (D-PVG-MSI-DISABLED-RAISE, D12-D13): the line's irq_msi_disabled_raises token (pvg_irq_line_irq_report)
+         * after path= and before the first quoted value, where pvg_backend_report puts it. */
         snprintf(buf, len, "envelope=pvg-envelope-1 reloads=%u handshake_gen=3 qmu_errors=0 gpu_restarts=0 lmid=-1 "
                  "instance=0x7f3a2c001000 state_handover=1 handover_flush=1 intx_fail_total=12 intx_fail_episode=3 "
                  "intx_fail_open=1 intx_fail_in_episode=1 intx_fail_last_errno=22 intx_fail_last_path=raise "
                  "intx_fail_last_seq=1 intx_fail_last_asserts=1 intx_asserted=1 intx_masked=1 intx_trigger_index=intx "
-                 "intx_line_gen=6 intx_fail_last_gen=6 path=/opt/uvg/qmetal/libmlapi.so "
+                 "intx_line_gen=6 intx_fail_last_gen=6 path=/opt/uvg/qmetal/libmlapi.so%s "
                  "banner='[qmetal] libmlapi built 2026-12-06 git=89f209e91 marker=0' last_reload_error='%s'",
-                 t2_reloads,
-                 *ix == '2'
+                 t2_reloads, *ix == '4' ? " irq_msi_disabled_raises=5" : "",
+                 *ix != '3'
                      ? "the guest's arm64 verdict page is armed (gpa=0x8f000000, 4 slots) and the successor cannot "
                        "keep it (no qmu_a64_verdict_abi export, abi 0, needs >= 1), in /opt/uvg/next/libmlapi.so"
                      : "the current Session's arm64 verdict page state cannot be read (qmu_a64_verdict_query status "
