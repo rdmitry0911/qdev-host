@@ -174,6 +174,13 @@
  *          first answer's deadline (the main loop answers meanwhile); j: 181 fails clean meanwhile ("accepted" and its
  *          terminal coalesced in the socket), k: 181 is still in its mode set when the thread goes on (the lines split),
  *          then fails clean: 182 takes once, 181 does not re-offer as well
+ *   PH-63l..n (R4, audit HOLD 20261209T071307Z): ring 180 181 182, 181 the previous owner and an instance of the
+ *          previous protocol (old_proxy2: "err usage" to "panel take notify", 981 behind it); the re-offer's thread is
+ *          held after its whole "panel take notify" went to 181, past the first answer's deadline (PH-63j/k's gate), so
+ *          the usage line is read late, by the re-offer's watcher: 181 is still asked once with the legacy "panel take"
+ *          before anyone else (PO-19's legacy outcomes): l, answered (981 takes; 182 not asked); m, sent but not
+ *          answered (pending: nobody else is asked, the panel stays free); n, refused before a take began ("err busy: a
+ *          panel release is under way": 182 takes).  Each: one notify and one legacy take reached 181
  *   PH-51 a failed KX_SCANOUT worker creation must not run a blocked mode set on the BAR0-serving loop, and the mode
  *         must eventually reach the screen after the failure clears
  *   PH-50 the owner's guest sets a 64x64 scanout (test-v2 BAR0 0x4c; an exact connector mode: a mode set), its SETCRTC
@@ -1009,8 +1016,12 @@ static pid_t fill_peer(const char *path, int *rd)
 }
 /* R2 PH-55 (coordinator 2026-12-08, mixed versions): an instance of the previous protocol - qdev-host before R2 answers
  * "panel take notify" with its usage line - in front of a real instance: every other line goes to the real instance's
- * control socket and its reply comes back.  A child process (killed by the caller). */
-static pid_t old_proxy(const char *path, const char *real)
+ * control socket and its reply comes back.  A child process (killed by the caller).  R4 PH-63l..n: legacy - its
+ * legacy "panel take": 0 forwarded (as every other line), 1 read and never answered (the connection kept open: the
+ * proxy answers nothing more), 2 answered "err busy: a panel release is under way" (no take began); proxy_cnt (shared)
+ * counts the notify requests [0] and the legacy takes [1] it read */
+static int *proxy_cnt;
+static pid_t old_proxy2(const char *path, const char *real, int legacy)
 {
     int fd = deaf_listener(path);
     fflush(NULL);
@@ -1024,7 +1035,12 @@ static pid_t old_proxy(const char *path, const char *real)
             size_t n = 0;
             while (n + 1 < sizeof(line) && read(s, line + n, 1) == 1 && line[n] != '\n') n++;
             line[n] = 0;
-            if (!strcmp(line, "panel take notify"))
+            const bool take = !strcmp(line, "panel take");
+            if (proxy_cnt && (take || !strcmp(line, "panel take notify")))
+                __atomic_add_fetch(&proxy_cnt[take ? 1 : 0], 1, __ATOMIC_SEQ_CST);
+            if (take && legacy == 1) for (;;) pause();   /* sent, never answered */
+            if (take && legacy == 2) dprintf(s, "err busy: a panel release is under way\n");
+            else if (!strcmp(line, "panel take notify"))
                 dprintf(s, "err usage: panel take | panel release | panel status | panel lease CONNECTOR\n");
             else if (panel_request(real, line, rep, sizeof(rep), 10000) == 0)
                 dprintf(s, "%s\n", rep);
@@ -1034,6 +1050,7 @@ static pid_t old_proxy(const char *path, const char *real)
     close(fd);
     return c;
 }
+static pid_t old_proxy(const char *path, const char *real) { return old_proxy2(path, real, 0); }
 /* the device units' ExecStopPost (pve/qdev-host-device@.service) as systemd would run it for instance inst: the "-"
  * prefix dropped, the bare qdev-panelctl replaced by the built one, %i by inst; -1 when the template has no such line */
 static int unit_stop_post(const char *tmplpath, const char *inst, char *out, size_t n, double *ms)
@@ -1272,6 +1289,8 @@ int main(int argc, char **argv)
     if (thread_failure == MAP_FAILED) { perror("mmap thread failure"); return 2; }
     send_gate = mmap(NULL, sizeof(*send_gate), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (send_gate == MAP_FAILED) { perror("mmap send gate"); return 2; }
+    proxy_cnt = mmap(NULL, 2 * sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (proxy_cnt == MAP_FAILED) { perror("mmap proxy counters"); return 2; }
     char r[PANEL_REPLY_MAX], out[1024];
 
     /* PH-01 */
@@ -3609,6 +3628,96 @@ int main(int argc, char **argv)
                     if (all[i] > 0 && (pass == 1) == (M->holder == all[i])) { kill(all[i], SIGTERM); reap(all[i], false); all[i] = -1; }
             wait_owner("none\n", 6000);
             panel_owner_write(owner_file, NULL);
+        }
+        unlink(ringf);
+    }
+
+    /* PH-63l..n (D-PANEL-REOFFER R4, audit HOLD 20261209T071307Z): the mixed-version fallback when the usage line is
+     * read late.  181, the previous owner (history 180 181 once 180 owns), is an instance of the previous protocol
+     * (old_proxy2 in front of the real 981); 182 a ring guest after it.  PH-63j/k's gate holds 180's re-offer thread
+     * after its whole "panel take notify" went to 181, past the first answer's deadline; 181's usage line is read by the
+     * watcher.  Then 181 is asked once with the legacy "panel take" before anyone else, its outcome classified as PO-19's:
+     * l answered "ok taken" (981 takes, 182 not asked), m sent and never answered (pending: nobody else is asked, the
+     * panel stays free), n "err busy: a panel release is under way" (no take began: 182 is asked and takes) */
+    {
+        char ringf[320], hist[400], l180[400], rep[PANEL_REPLY_MAX], real981[400], old181[400];
+        snprintf(ringf, sizeof(ringf), "%s/ring", dir);
+        snprintf(hist, sizeof(hist), "%s.history", owner_file);
+        snprintf(real981, sizeof(real981), "%s/981-gpu0r/control.sock", dir);
+        snprintf(old181, sizeof(old181), "%s/181-old/control.sock", dir);
+        panel_owner_write(owner_file, NULL);
+        for (int v = 0; v < 3; v++) {
+            static const char *const name[] = { "PH-63l", "PH-63m", "PH-63n" };
+            put_text(ringf, "guests: 180 181 182\n");
+            put_text(hist, "181\n");
+            M->nev = 0;
+            proxy_cnt[0] = proxy_cnt[1] = 0;
+            snprintf(l180, sizeof(l180), "%s/180-ph63%c.log", dir, "lmn"[v]);
+            snprintf(log_to, sizeof(log_to), "%s", l180);
+            pid_t p180 = spawn("180", "gpu0r", 1, true);
+            log_to[0] = 0;
+            bool up = wait_answer("180", "gpu0r") && wait_owner("180\n", 5000) && M->holder == p180;
+            pid_t p981 = spawn("981", "gpu0r", 2, false);
+            up = wait_answer("981", "gpu0r") && up;
+            pid_t p182 = spawn("182", "gpu0r", 2, false);
+            up = wait_answer("182", "gpu0r") && up;
+            unlink(old181);
+            pid_t pp181 = old_proxy2(old181, real981, v);
+            const bool origin = owner_origin_state("180", p180);
+            rep[0] = 0;
+            __atomic_store_n(&send_gate->release, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&send_gate->entered, 0, __ATOMIC_SEQ_CST);
+            send_gate->target_pid = p180;
+            __atomic_store_n(&send_gate->armed, 1, __ATOMIC_SEQ_CST);
+            M->refuse_setcrtc = p180;
+            request_within("180", "panel take", rep, sizeof(rep), 8000);
+            bool gated = false;
+            for (double t0 = now_ms(); now_ms() - t0 < 8000 && !gated; usleep(5000))
+                gated = __atomic_load_n(&send_gate->entered, __ATOMIC_SEQ_CST);
+            const double tg = now_ms();
+            while (now_ms() - tg < PANEL_FAILOVER_ACCEPT_MS + 500) usleep(10000);   /* past the first deadline */
+            M->refuse_setcrtc = -1;
+            __atomic_store_n(&send_gate->release, 1, __ATOMIC_SEQ_CST);
+            bool ok = false;
+            char what[400] = "";
+            const pid_t want = v == 0 ? p981 : v == 2 ? p182 : -1;
+            if (v != 1) {
+                for (double t0 = now_ms(); now_ms() - t0 < 8000 && M->holder != want; usleep(20000)) {}
+                const bool took = M->holder == want && ev_count(0, 'S', want) == 1 &&
+                                  wait_owner(v == 0 ? "981\n" : "182\n", 2000);
+                const bool other = v == 0 ? ev_find(0, 'S', p182) < 0 && ev_find(0, 's', p182) < 0
+                                          : ev_find(0, 'S', p981) < 0 && ev_find(0, 's', p981) < 0;
+                ok = took && other;
+                snprintf(what, sizeof(what), "%s took %d (master %d, %s is %d, display-owner '%s'); %s not asked %d",
+                         v == 0 ? "981 (behind 181)" : "182", took, M->holder, v == 0 ? "981" : "182", want, owner(),
+                         v == 0 ? "182" : "981", other);
+            } else {
+                const bool pend = log_has(l180, "pending: the legacy take of 181", 8000);
+                usleep(1000000);
+                const bool quiet = ev_find(0, 'S', p182) < 0 && ev_find(0, 's', p182) < 0 && ev_find(0, 'S', p981) < 0 &&
+                                   M->holder == -1 && !strcmp(owner(), "none\n");
+                ok = pend && quiet;
+                snprintf(what, sizeof(what), "180's log: pending, the legacy take of 181 unanswered %d; nobody else asked, "
+                         "the panel free %d (master %d, display-owner '%s')", pend, quiet, M->holder, owner());
+            }
+            const int nn = __atomic_load_n(&proxy_cnt[0], __ATOMIC_SEQ_CST), nl = __atomic_load_n(&proxy_cnt[1], __ATOMIC_SEQ_CST);
+            check(up && origin && !strncmp(rep, "err ", 4) && gated && ok && nn == 1 && nl == 1,
+                  "%s 180's re-offer held after its whole take request to 181 (an instance without \"take notify\"), past "
+                  "the first answer's deadline (held %d): its late usage line, then one legacy take of 181 before anyone "
+                  "else: %s; 181 read %d notify and %d legacy take(s) (want 1 each) (setup %d, owner-origin %d, 180's "
+                  "take '%s')", name[v], gated, what, nn, nl, up, origin, rep);
+            send_gate->target_pid = 0;
+            __atomic_store_n(&send_gate->armed, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&send_gate->release, 1, __ATOMIC_SEQ_CST);
+            kill(pp181, SIGKILL); waitpid(pp181, NULL, 0);
+            unlink(old181);
+            pid_t all[] = { p180, p981, p182 };
+            for (int pass = 0; pass < 2; pass++)
+                for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+                    if (all[i] > 0 && (pass == 1) == (M->holder == all[i])) { kill(all[i], SIGTERM); reap(all[i], false); all[i] = -1; }
+            wait_owner("none\n", 6000);
+            panel_owner_write(owner_file, NULL);
+            unlink(hist);
         }
         unlink(ringf);
     }
