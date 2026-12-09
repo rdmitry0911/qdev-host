@@ -230,30 +230,37 @@ handle_command_write(vfu_ctx_t *ctx, vfu_pci_config_space_t *pci,
     return 0;
 }
 
+/*
+ * D-VFU-EROM-WRITE (qdev-host patch): the Expansion ROM Base Address register
+ * as PCI Local Bus 3.0 section 6.2.5.2 defines it, the way QEMU's PCI core
+ * implements it (hw/pci/pci.c pci_register_bar: ROM wmask = ~(size - 1) |
+ * PCI_ROM_ADDRESS_ENABLE; pci_default_write_config: bits outside wmask keep
+ * their value).  Without a ROM region the register is read-only zero and a
+ * write is ignored; with one, bits 31..log2(size) and the enable bit take the
+ * written value and the other bits read 0.  A config write is never refused.
+ * Upstream accepted only the values ~0x7ff, 0, ~1 and ~0, refused every other
+ * value with EINVAL and never stored an address.
+ */
 static int
 handle_erom_write(vfu_ctx_t *ctx, vfu_pci_config_space_t *pci,
                   const char *buf)
 {
-    uint32_t v;
+    uint64_t size;
+    uint32_t v, wmask = 0;
 
     assert(ctx != NULL);
     assert(pci != NULL);
 
     v = *(uint32_t*)buf;
+    size = ctx->reg_info[VFU_PCI_DEV_ROM_REGION_IDX].size;
 
-    if (v == (uint32_t)PCI_ROM_ADDRESS_MASK) {
-        vfu_log(ctx, LOG_DEBUG, "write mask to EROM ignored");
-    } else if (v == 0) {
-        vfu_log(ctx, LOG_DEBUG, "cleared EROM");
-        pci->hdr.erom = 0;
-    } else if (v == (uint32_t)~PCI_ROM_ADDRESS_ENABLE) {
-        vfu_log(ctx, LOG_DEBUG, "EROM disable ignored");
-    } else if (v == ~0U) {
-        vfu_log(ctx, LOG_INFO, "EROM not implemented");
-    } else {
-        vfu_log(ctx, LOG_ERR, "bad write to EROM 0x%x bytes", v);
-        return ERROR_INT(EINVAL);
+    if (size > 0) {
+        wmask = ((uint32_t)~(size - 1) & PCI_ROM_ADDRESS_MASK) |
+                PCI_ROM_ADDRESS_ENABLE;
     }
+    pci->hdr.erom = htole32(v & wmask);
+    vfu_log(ctx, LOG_DEBUG, "write EROM: size 0x%llx, wmask=0x%x, value=0x%x",
+            (ull_t)size, wmask, v & wmask);
     return 0;
 }
 
