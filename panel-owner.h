@@ -246,7 +246,14 @@ int panel_failover(const char *owner_file, const char *tmpl, const char *ring_cm
  * socket (non-blocking, not closed: the caller reads on from it and closes it) and part the bytes of the line already
  * read; else fd is -1.  The caller goes on only after an answer that proves the target free (a first answer
  * panel_take_first PANEL_TAKE_REFUSED, or after "accepted" a terminal panel_take_terminal PANEL_TAKE_FAILED), with the
- * target in skip.  A call that cannot record a candidate it passed (skip full) ends NONE without asking further. */
+ * target in skip.  A call that cannot record a candidate it passed (skip full) ends NONE without asking further.
+ * R4 (audit HOLD 20261209T071307Z finding 1): a late first answer that is the previous protocol's usage line (an
+ * instance without "take notify") is not a proof of free: the caller marks the legacy take owed
+ * (panel_failover_cont_legacy) and resumes; the resumed call then asks that target, if still a candidate and not passed
+ * and the display-owner record still names nobody, once with the legacy "panel take" on the same socket (sock) before
+ * any other candidate, bounded by what is left of the budget of the call that sent the notify (deadline) - as the
+ * bounded call does for an early usage line, with the same outcomes (PO-19: taken; refused before a take began - the
+ * target passed, the search goes on; anything else, or no answer in time - pending, nobody else is asked). */
 #define PANEL_FAILOVER_SKIP_MAX (PANEL_HISTORY_MAX * 5)   /* panel_failover_ex's candidate list */
 typedef struct {
     char skip[PANEL_FAILOVER_SKIP_MAX][PANEL_ID_MAX];
@@ -255,9 +262,15 @@ typedef struct {
     int stage;                                     /* fd's request: 0 its first answer awaited, 1 accepted: its terminal */
     char target[PANEL_ID_MAX];
     char part[PANEL_REPLY_MAX];
+    char sock[108];                                /* R4: target's socket path (sockaddr_un's sun_path) */
+    double deadline;                               /* R4: the bound of the call that sent fd's request (its clock) */
+    char legacy[PANEL_ID_MAX];                     /* R4 in: the target owed one legacy take ("": none) */
 } panel_failover_cont_t;
 int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                       int total_ms, panel_failover_cont_t *cont, char *msg, size_t n);
+/* R4: the late first answer of cont's request (stage 0, its target and socket known) was the usage line: the resumed
+ * panel_failover_ex owes the target one legacy take (cont->legacy).  false: nothing is owed (not such a request) */
+bool panel_failover_cont_legacy(panel_failover_cont_t *cont);
 /* the terminal line of an accepted "panel take notify" (the line after "accepted", without its newline), classified as
  * panel_take_notify does: PANEL_TAKE_TAKEN "ok taken ...", PANEL_TAKE_FAILED "err clean: ...", else PANEL_TAKE_PENDING */
 int panel_take_terminal(const char *line);

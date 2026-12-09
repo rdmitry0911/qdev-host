@@ -792,13 +792,30 @@ static bool cont_pass(panel_failover_cont_t *cont, const char *id)
     memcpy(cont->skip[cont->nskip++], id, PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
     return true;
 }
+bool panel_failover_cont_legacy(panel_failover_cont_t *cont)
+{
+    if (!cont || cont->stage != 0 || !panel_id_valid(cont->target) || !cont->sock[0]) return false;
+    memcpy(cont->legacy, cont->target, PANEL_ID_MAX);
+    return true;
+}
 int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring_cmd, const char *from, bool orphan_only,
                       int total_ms, panel_failover_cont_t *cont, char *msg, size_t n)
 {
-    if (cont) { cont->fd = -1; cont->stage = 0; cont->target[0] = cont->part[0] = 0; }
     char cur[PANEL_ID_MAX], ring[PANEL_HISTORY_MAX * 4][PANEL_ID_MAX], hist[PANEL_HISTORY_MAX][PANEL_ID_MAX];
     char cand[PANEL_HISTORY_MAX * 5][PANEL_ID_MAX], sock[4096], rep[PANEL_REPLY_MAX];
     const double deadline = mono_ms() + (total_ms > 0 ? total_ms : 0);
+    /* R4: a legacy take owed by the caller (one only: taken over here, whatever this call's outcome) */
+    char owed[PANEL_ID_MAX] = "", owed_sock[sizeof(cont->sock)] = "";
+    double owed_deadline = 0;
+    if (cont && panel_id_valid(cont->legacy) && cont->sock[0]) {
+        memcpy(owed, cont->legacy, PANEL_ID_MAX);
+        memcpy(owed_sock, cont->sock, sizeof(owed_sock));
+        owed_deadline = cont->deadline;
+    }
+    if (cont) {
+        cont->fd = -1; cont->stage = 0; cont->target[0] = cont->part[0] = cont->sock[0] = cont->legacy[0] = 0;
+        cont->deadline = deadline;
+    }
     if (!panel_id_valid(from)) { snprintf(msg, n, "err invalid id '%s'", from ? from : ""); return PANEL_FAILOVER_FAILED; }
     /* the first step, and on the no-op path the only one: one read of the record, no lock, no socket */
     int r = panel_owner_read(owner_file, cur, sizeof(cur));
@@ -885,11 +902,38 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
     /* R3 (audit HOLD 20261208T174321Z finding 1): every candidate passed below is recorded in cont (PASSED), so a
      * resumed call goes on after it in this order - the candidates before a pending target are not asked again */
 #define PASSED() { if (!cont_pass(cont, cand[i])) goto skip_full; continue; }   /* the for loop's next candidate */
-    for (int i = 0; i < nc; i++) {
+    /* R4 (audit HOLD 20261209T071307Z finding 1): the target owed a legacy take, if it is still a candidate (the
+     * previous owner in the ring, or a ring guest) and not passed, is asked first (s = -1), then the order goes on
+     * (where it is passed, not again); no longer a candidate: nothing is owed */
+    int first = -1;
+    for (int i = 0; owed[0] && i < nc && first < 0; i++) if (!strcmp(cand[i], owed)) first = i;
+    for (int k = 0; first >= 0 && cont && k < cont->nskip; k++) if (!strcmp(cont->skip[k], owed)) first = -1;
+    for (int s = first >= 0 ? -1 : 0; s < nc; s++) {
+        const int i = s < 0 ? first : s;
+        const bool late_usage = s < 0;
         /* R2 finding 1: a candidate this continuation already passed is not asked again */
         bool skipped = false;
         for (int k = 0; cont && k < cont->nskip && !skipped; k++) skipped = !strcmp(cont->skip[k], cand[i]);
         if (skipped) continue;
+        bool legacy = false, acc = false;
+        int q;
+        double ts = mono_ms();
+        if (late_usage) {
+            /* R4: the same server's late usage line: one legacy "panel take" in what is left of the budget of the call
+             * that sent the notify, as for an early usage line below; that budget spent: the usage line only (refused,
+             * no take began) */
+            legacy = true;
+            snprintf(sock, sizeof(sock), "%s", owed_sock);
+            const int lms = budget_left(owed_deadline);
+            if (lms > 0) q = panel_take_legacy(sock, lms, rep, sizeof(rep));
+            else {
+                legacy = false;
+                q = PANEL_TAKE_REFUSED;
+                snprintf(rep, sizeof(rep), "its late usage line (an instance without \"take notify\"); no budget left "
+                         "for the legacy take");
+            }
+            goto outcome;
+        }
         /* a probe is started only while a take could still be sent after it */
         if (budget_left(deadline) < PANEL_FAILOVER_TAKE_MIN_MS) { spent = "; the budget is spent"; break; }
         /* take-present R8 C2: one probe of the candidate (its sockets concurrently: a deaf sibling does not hide its
@@ -934,25 +978,26 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
         snprintf(sock, sizeof(sock), "%s", p.path);
         const int take_ms = budget_left(deadline);
         if (take_ms <= 0) break;
-        bool acc = false;
-        const double ts = mono_ms();
-        int q = take_ex(sock, false, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc, cont);
+        ts = mono_ms();
+        q = take_ex(sock, false, at_most(PANEL_FAILOVER_ACCEPT_MS, take_ms), take_ms, rep, sizeof(rep), &acc, cont);
         /* R2, mixed versions (coordinator 2026-12-08): an instance of the previous protocol does not know the verb
          * (its usage line: no take began); it is asked once with "panel take" in what is left of the budget */
-        bool legacy = false;
         if (q == PANEL_TAKE_REFUSED && !strncmp(rep, "err usage:", 10) && budget_left(deadline) > 0) {
             legacy = true;
             q = panel_take_legacy(sock, budget_left(deadline), rep, sizeof(rep));
         }
+    outcome:;
         const char *why = i < from_history ? "the previous owner" : "the ring's next guest";
+        const char *late = late_usage ? " after its late usage line" : "";
         if (q == PANEL_TAKE_TAKEN) {
-            snprintf(msg, n, "ok %s has the panel (%s; %s%s)%s%s", cand[i], rep + 3, why,
-                     legacy ? "; legacy take: an instance without \"take notify\"" : "", tu ? "; before it" : "", tried);
+            snprintf(msg, n, "ok %s has the panel (%s; %s%s%s)%s%s", cand[i], rep + 3, why,
+                     legacy ? "; legacy take: an instance without \"take notify\"" : "", late, tu ? "; before it" : "",
+                     tried);
             return PANEL_FAILOVER_HANDED;
         }
         if (q == PANEL_TAKE_PENDING && legacy) {
-            snprintf(msg, n, "pending: the legacy take of %s (an instance without \"take notify\") did not prove it "
-                     "free: %s; nobody else is asked%s", cand[i], rep, tried);
+            snprintf(msg, n, "pending: the legacy take of %s (an instance without \"take notify\"%s) did not prove it "
+                     "free: %s; nobody else is asked%s", cand[i], late, rep, tried);
             return PANEL_FAILOVER_PENDING;
         }
         if (q == PANEL_TAKE_PENDING) {             /* its take may go on, on its own thread (PH-43/48) */
@@ -968,7 +1013,11 @@ int panel_failover_ex(const char *owner_file, const char *tmpl, const char *ring
             else
                 snprintf(msg, n, "pending: the take request reached %s unacknowledged (%s%s); nobody else is asked%s",
                          cand[i], rep, cont && cont->fd >= 0 ? "; its answer is awaited" : "", tried);
-            if (cont && cont->fd >= 0) memcpy(cont->target, cand[i], PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
+            if (cont && cont->fd >= 0) {
+                memcpy(cont->target, cand[i], PANEL_ID_MAX);   /* a valid id (< PANEL_ID_MAX) */
+                const size_t sl = strlen(sock);    /* R4: take_ex connected to it: shorter than sun_path */
+                if (sl < sizeof(cont->sock)) memcpy(cont->sock, sock, sl + 1);
+            }
             return PANEL_FAILOVER_PENDING;
         }
         /* UNSENT, REFUSED, FAILED (clean), or an argument error (nothing sent): the panel is not with cand[i] */

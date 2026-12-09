@@ -2019,6 +2019,7 @@ static void reoffer_cont_end(const char *what, const char *detail)
     kx.ro_owed = false;
     kx.ro_n = 0;
     kx.cont.nskip = 0;
+    kx.cont.legacy[0] = 0;                         /* R4: no legacy take owed past the continuation's end */
 }
 static bool reoffer_cont_active(void) { return kx.ro_watch || kx.ro_owed; }
 /* the re-offer goes on (its candidates proven free skipped) - now, or once the transition under way ended (kx_done) */
@@ -2028,11 +2029,12 @@ static void reoffer_cont_resume(void)
     if (kms && kms_is_owner(kms)) {               /* this instance took the panel again meanwhile */
         LOG("kms: panel re-offer from %s: this instance holds the panel again: the re-offer ends", panel.id);
         kx.cont.nskip = 0;
+        kx.cont.legacy[0] = 0;
         return;
     }
     if (kx.kind != KX_NONE) { kx.ro_owed = true; return; }
     kx.reoffer_msg[0] = 0;
-    if (!kx_begin(KX_REOFFER, NULL)) kx.cont.nskip = 0;   /* not begun: logged by kx_begin */
+    if (!kx_begin(KX_REOFFER, NULL)) { kx.cont.nskip = 0; kx.cont.legacy[0] = 0; }   /* not begun: logged by kx_begin */
 }
 /* one whole line of the awaited request's answer (kx.ro_line, kx.ro_n; without its newline).  R3 (audit HOLD
  * 20261208T174321Z finding 2): stage 0, its first answer - "accepted" reads on to the terminal (true: the line after it,
@@ -2053,6 +2055,24 @@ static bool reoffer_cont_line(void)
         LOG("kms: panel re-offer from %s: %s accepted the take (its answer came after the bound): awaiting its outcome; "
             "nobody else is asked meanwhile", panel.id, kx.cont.target);
         return true;
+    }
+    /* R4 (audit HOLD 20261209T071307Z finding 1): the previous protocol's usage line, read late, is the mixed-version
+     * case the bounded call handles for an early one: not a proof of free - the resumed re-offer (on its thread, not
+     * here) asks the same server once with the legacy "panel take" before anyone else (panel_failover_cont_legacy) */
+    if (kx.cont.stage == 0 && whole && !strncmp(line, "err usage:", 10)) {
+        const int nskip = kx.cont.nskip;
+        reoffer_cont_end(NULL, NULL);              /* this request is answered: its socket closed */
+        kx.cont.nskip = nskip;
+        if (!panel_failover_cont_legacy(&kx.cont)) {
+            LOG("kms: panel re-offer from %s: %s answered '%s' after the bound; no legacy take can follow: the re-offer "
+                "ends, nobody else is asked", panel.id, kx.cont.target, line);
+            kx.cont.nskip = 0;
+            return false;
+        }
+        LOG("kms: panel re-offer from %s: %s answered '%s' after the bound (an instance without \"take notify\"): one "
+            "legacy take of it follows before anyone else is asked", panel.id, kx.cont.target, line);
+        reoffer_cont_resume();
+        return false;
     }
     const int q = !whole ? PANEL_TAKE_PENDING : kx.cont.stage == 0 ? panel_take_first(line) : panel_take_terminal(line);
     if (q == PANEL_TAKE_TAKEN) { reoffer_cont_end("took the panel", line); return false; }
@@ -2228,6 +2248,7 @@ static gboolean kx_done(gpointer data)
         LOG("kms: panel take: the take released the panel: re-offer to the seat ring (as at exit)");
         kx.reoffer_msg[0] = 0;
         kx.cont.nskip = 0;
+        kx.cont.legacy[0] = 0;                     /* R4: a fresh re-offer owes nothing */
         kx_begin(KX_REOFFER, NULL);
     }
     if (c) { c->busy = false; ctl_resume(c); }
