@@ -134,6 +134,9 @@ struct Dev {
      * Mapper::mmio_read REG_RING_RD = ring_rd_counter_, advanced before each per-command raise_irq) */
     uint64_t ring_rd;                   /* the device's RING_RD, atomic */
     bool ring_unserved;                 /* the device cannot serve a read (stopped): the sample is invalid, atomic */
+    bool ring_mapped;                   /* QMetal Mapper::mmio_write(REG_RING_RD) ignores stores while a ring is mapped */
+    bool bar_refused;                   /* the plugin refuses qword BAR accesses (pvg_mmio_admit: device stopped):
+                                         * reads return all ones, writes are dropped, atomic */
     void (*sample_hook)(Dev *);         /* test control: runs between the RING_RD sample and the decision */
 };
 static Dev *cur;
@@ -196,11 +199,14 @@ static int unmask_cbs(Dev *d)
 }
 /* The plugin's BAR0 callback (uniq-vgpu.c pvg_bar0_access) for the INTx hooks: a 4-byte read is an acknowledgement
  * (recorded before it is served); an 8-byte access in the mapper window (0x1230..0x1267, D-ARM64-MAPPER-64) is one
- * 64-bit register access with no acknowledgement hook, as in the plugin; every access is reported to
- * pvg_irq_line_bar0_served() after it is served (B'').  Reads return 0, except RING_RD (0x1250) = ring_rd. */
+ * 64-bit register access with no acknowledgement hook, as in the plugin.  RING_RD (0x1250) accesses are reported
+ * after their terminal (B''): a qword read with served/refused, a qword write with admitted and, for a zero store,
+ * the glue's readback; a 4-byte access as partial.  Reads return 0, except RING_RD = ring_rd (a refused qword read:
+ * all ones).  A qword RING_RD write stores only when admitted and no ring is mapped (QMetal Mapper::mmio_write). */
 static ssize_t dev_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, bool is_write)
 {
     bool qword = count == 8 && (uint64_t)off >= 0x1230 && (uint64_t)off + 8 <= 0x1268;
+    bool refused = qword && __atomic_load_n(&cur->bar_refused, __ATOMIC_ACQUIRE);
     uint64_t v = 0;
 
     (void)ctx;
@@ -211,16 +217,34 @@ static ssize_t dev_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, boo
             pthread_mutex_unlock(&cur->lock);
         }
         if ((uint32_t)off == 0x1250) {
-            v = __atomic_load_n(&cur->ring_rd, __ATOMIC_ACQUIRE);
+            v = refused ? ~0ull : __atomic_load_n(&cur->ring_rd, __ATOMIC_ACQUIRE);
         }
         memset(buf, 0, count);
         memcpy(buf, &v, count < 8 ? count : 8);
     } else {
         memcpy(&v, buf, count < 8 ? count : 8);
+        if (qword && !refused && (uint32_t)off == 0x1250 && !__atomic_load_n(&cur->ring_mapped, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&cur->ring_rd, v, __ATOMIC_RELEASE);
+        }
     }
-    pthread_mutex_lock(&cur->lock);
-    pvg_irq_line_bar0_served(&cur->line, (uint32_t)off, (unsigned)count, v, is_write);
-    pthread_mutex_unlock(&cur->lock);
+    if ((uint32_t)off == 0x1250) {
+        uint64_t rb = 0;
+        bool rbv = false;
+
+        if (qword && is_write && !refused && v == 0) {      /* the glue's readback of a zero store */
+            rbv = !__atomic_load_n(&cur->ring_unserved, __ATOMIC_ACQUIRE);
+            rb = __atomic_load_n(&cur->ring_rd, __ATOMIC_ACQUIRE);
+        }
+        pthread_mutex_lock(&cur->lock);
+        if (!qword) {
+            pvg_irq_line_mapper_partial(&cur->line);
+        } else if (is_write) {
+            pvg_irq_line_mapper_store(&cur->line, !refused, v, rbv, rb);
+        } else {
+            pvg_irq_line_mapper_load(&cur->line, !refused, v);
+        }
+        pthread_mutex_unlock(&cur->lock);
+    }
     return (ssize_t)count;
 }
 static void *dev_main(void *arg)
@@ -1119,12 +1143,24 @@ static void x_complete(Dev *d)                       /* QMetal run_ring: RING_RD
     __atomic_add_fetch(&d->ring_rd, 1, __ATOMIC_ACQ_REL);
     dev_raise(d, &intx);
 }
+/* X7, the ordering the plugin's dispatcher admits (12-11 ruling condition 2): BAR requests, the mapper doorbell (whose
+ * completions QMetal drains in-line, qmu_session.cpp:32205) and both UNMASK entry points run on the one qdev-host
+ * dispatcher thread, so between the sample and the decision only another QMetal thread's non-mapper raise (GPU,
+ * display, fault) can land: the mapper counter is unchanged. */
 static void x_race_hook(Dev *d)                      /* after the sample, before the decision */
 {
-    __atomic_add_fetch(&d->ring_rd, 1, __ATOMIC_ACQ_REL);   /* a completion the sample did not see ... */
     pthread_mutex_lock(&d->lock);
-    (void)pvg_irq_line_raise(&d->line, 0, NULL);             /* ... its raise (held: the line is masked) ... */
-    pvg_irq_line_bar0_read(&d->line, 0x1018);                /* ... and a GPU read after it */
+    (void)pvg_irq_line_raise(&d->line, 0, NULL);             /* a GPU raise (held: the line is masked) */
+    pthread_mutex_unlock(&d->lock);
+    d->sample_hook = NULL;
+}
+/* X7c, an API contract row, not a dispatcher ordering: a non-mapper raise and its acknowledgement both between the
+ * sample and the decision.  Only the mapper counter may establish the mapper override. */
+static void x_contract_hook(Dev *d)
+{
+    pthread_mutex_lock(&d->lock);
+    (void)pvg_irq_line_raise(&d->line, 0, NULL);
+    pvg_irq_line_bar0_read(&d->line, 0x1018);
     pthread_mutex_unlock(&d->lock);
     d->sample_hook = NULL;
 }
@@ -1171,21 +1207,33 @@ static void part_x_state(void)
         PvgMapperSample s;
 
         pvg_irq_line_init(&l, PVG_IRQ_MODE_MSI, NULL, NULL, NULL);
-        pvg_irq_line_bar0_served(&l, 0x1250, 8, 5, false);
+        pvg_irq_line_mapper_load(&l, true, 5);
+        pvg_irq_line_mapper_store(&l, true, 0, true, 0);
         check(!l.mapper_known && !pvg_irq_line_mapper_sample_begin(&l, false, &s) && !s.due,
-              "XS6 irq=msi: no mapper level (the RING_RD access is not recorded, nothing is sampled)");
+              "XS6 irq=msi: no mapper level (RING_RD accesses are not recorded, nothing is sampled)");
         pvg_irq_line_init(&l, PVG_IRQ_MODE_INTX, NULL, NULL, NULL);
-        pvg_irq_line_bar0_served(&l, 0x1248, 8, 7, true);
-        pvg_irq_line_bar0_served(&l, 0x1018, 4, 7, false);
+        pvg_irq_line_mapper_store(&l, true, 7, true, 7);        /* a non-zero store */
+        pvg_irq_line_mapper_store(&l, false, 0, false, 0);      /* a refused zero store */
+        pvg_irq_line_mapper_store(&l, true, 0, true, 9);        /* a zero store QMetal ignored (ring mapped) */
+        pvg_irq_line_mapper_store(&l, true, 0, false, 0);       /* a zero store whose readback was not served */
         check(!l.mapper_known && !pvg_irq_line_mapper_sample_begin(&l, false, &s),
-              "XS7 other offsets (RING_WR 0x1248, 0x1018) do not record the mapper's RING_RD");
-        pvg_irq_line_bar0_served(&l, 0x1250, 8, 9, false);
+              "XS7 stores other than the confirmed zero initialization are no observation (unknown stays unknown)");
+        pvg_irq_line_mapper_load(&l, true, 9);
         check(l.mapper_known && l.mapper_seen == 9 && pvg_irq_line_mapper_sample_begin(&l, false, &s) && s.due &&
               !pvg_irq_line_mapper_sample_begin(&l, true, &s),
-              "XS8 a 64-bit RING_RD read records the value the guest observes; an UNMASK then samples, a MASK does not");
-        pvg_irq_line_bar0_served(&l, 0x1250, 4, 9, false);
+              "XS8 a served 64-bit RING_RD read records the value the guest holds; an UNMASK then samples, a MASK does not");
+        pvg_irq_line_mapper_store(&l, true, 12, true, 9);
+        pvg_irq_line_mapper_store(&l, true, 0, true, 9);
+        pvg_irq_line_mapper_store(&l, false, 0, false, 0);
+        check(l.mapper_known && l.mapper_seen == 9,
+              "XS8b ignored, non-zero and refused stores leave the last valid observation (9): %" PRIu64, l.mapper_seen);
+        pvg_irq_line_mapper_load(&l, false, ~0ull);
+        check(!l.mapper_known, "XS8c a refused 64-bit read (all-ones reply) is no counter value: unknown");
+        pvg_irq_line_mapper_store(&l, true, 0, true, 0);
+        check(l.mapper_known && l.mapper_seen == 0, "XS8d the zero initialization with a zero readback: observed 0");
+        pvg_irq_line_mapper_partial(&l);
         check(!l.mapper_known, "XS9 a 4-byte RING_RD access: the 64-bit counter is not observed whole, unknown again");
-        pvg_irq_line_bar0_served(&l, 0x1250, 8, 3, true);
+        pvg_irq_line_mapper_load(&l, true, 3);
         pvg_irq_line_reset(&l);
         check(!l.mapper_known, "XS10 a line reset (device reset or new client) forgets the observed value");
     }
@@ -1256,13 +1304,22 @@ static void part_x_mapper(const char *dir)
     dev_raise(d, &intx);
     (void)take(ei);
     (void)rd(0, 0x1018, 4);
+    l = x_line(d);
     d->sample_hook = x_race_hook;
-    check(eoi_resample(d, rfd) && take(ei) == 1,
-          "X7 a completion and its raise between the sample and the decision, a GPU read after it: conservative "
-          "re-ASSERT (main: suppressed)");
+    check(eoi_resample(d, rfd) && take(ei) == 1 && x_line(d).mapper_reasserts == l.mapper_reasserts,
+          "X7 (admitted ordering) mapper counter unchanged, a non-mapper raise between the sample and the decision: "
+          "the raise/ack rule decides (unacknowledged raise: re-ASSERT), no mapper override");
     (void)rd64(0x1250);
     (void)rd(0, 0x1018, 4);
     check(eoi_resample(d, rfd) && take(ei) == 0, "X7b both read, EOI: down");
+    dev_raise(d, &intx);
+    (void)take(ei);
+    (void)rd(0, 0x1018, 4);
+    d->sample_hook = x_contract_hook;
+    check(eoi_resample(d, rfd) && take(ei) == 0,
+          "X7c (API contract) mapper counter unchanged, a non-mapper raise and its acknowledgement between the sample "
+          "and the decision: the raise/ack rule decides (every source read after it: down), the shared raise "
+          "sequence is no mapper override");
 
     __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
     x_complete(d);
@@ -1283,9 +1340,77 @@ static void part_x_mapper(const char *dir)
     l = x_line(d);
     check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
     l = x_line(d);
-    check(l.mapper_reasserts == 5, "X9c mapper_reasserts counts only the re-asserts the raise/ack rule would not "
-          "have made (X2 X4 X5 X7 X8b): %" PRIu64, l.mapper_reasserts);
+    check(l.mapper_reasserts == 4, "X9c mapper_reasserts counts only the re-assert decisions the raise/ack rule would "
+          "not have made (X2 X4 X5 X8b): %" PRIu64, l.mapper_reasserts);
 
+    close(ei);
+    (void)stop_dev(d);
+    close(rfd);
+}
+
+/* 12-11 ruling condition 1: a RING_RD observation only on the applicable MMIO terminal.  QMetal Mapper::mmio_write
+ * (REG_RING_RD) stores only while no ring is mapped; the plugin's qword path refuses accesses once the device has
+ * stopped (pvg_mmio_admit: reads all ones, writes dropped). */
+static void part_x_terminal(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-mapper-term.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    PvgIrqLine l;
+    uint64_t v;
+
+    printf("== X: B'' RING_RD observations only on the applicable MMIO terminal\n");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0,
+          "XT0 INTx enabled, KVM order");
+    (void)take(ei);
+    wr64(0x1250, 0);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 0,
+          "XT1 the stock zero initialization (admitted, no ring mapped, zero readback): observed 0");
+    __atomic_store_n(&d->ring_mapped, true, __ATOMIC_RELEASE);
+
+    x_complete(d);
+    (void)take(ei);
+    wr64(0x1250, 5);                                      /* ignored by QMetal: a ring is mapped */
+    l = x_line(d);
+    check(__atomic_load_n(&d->ring_rd, __ATOMIC_ACQUIRE) == 1 && l.mapper_known && l.mapper_seen == 0,
+          "XT2a a RING_RD store above the observed value while a ring is mapped is ignored by QMetal: no observation");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "XT2 the ignored store does not suppress the unread completion: EOI re-ASSERTs");
+    check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0, "XT2b the mapper reads it, EOI: down");
+
+    wr64(0x1250, 0);                                      /* ignored: the readback is 1, not 0 */
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 1 && eoi_resample(d, rfd) && take(ei) == 0,
+          "XT3 an ignored zero store after an acknowledged completion recreates no pending condition: EOI down");
+
+    __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
+    v = rd64(0x1250);
+    l = x_line(d);
+    check(v == ~0ull && !l.mapper_known,
+          "XT4 a refused qword RING_RD read keeps its all-ones reply and is no counter value: unknown");
+    __atomic_store_n(&d->bar_refused, false, __ATOMIC_RELEASE);
+    check(rd64(0x1250) == 1 && x_line(d).mapper_known && eoi_resample(d, rfd) && take(ei) == 0,
+          "XT4b served again: observed 1, EOI down");
+
+    __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
+    wr64(0x1250, 0);                                      /* dropped */
+    __atomic_store_n(&d->bar_refused, false, __ATOMIC_RELEASE);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 1 && __atomic_load_n(&d->ring_rd, __ATOMIC_ACQUIRE) == 1 &&
+          eoi_resample(d, rfd) && take(ei) == 0,
+          "XT5 a refused qword RING_RD store is dropped and is no observation: EOI down");
+
+    __atomic_store_n(&d->ring_mapped, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
+    wr64(0x1250, 0);                                      /* stored, but the readback is not served */
+    __atomic_store_n(&d->ring_unserved, false, __ATOMIC_RELEASE);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 1, "XT6 a zero store without a confirmed readback: no observation");
+    wr64(0x1250, 0);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 0, "XT6b a zero store with a zero readback (no ring mapped): observed 0");
+    l = x_line(d);
+    check(l.mapper_reasserts == 1, "XT7 mapper_reasserts: XT2 only (%" PRIu64 ")", l.mapper_reasserts);
     close(ei);
     (void)stop_dev(d);
     close(rfd);
@@ -1374,6 +1499,7 @@ int main(int argc, char **argv)
     part_m_msi_disabled(argc > 1 ? argv[1] : dir);
     part_x_state();
     part_x_mapper(argc > 1 ? argv[1] : dir);
+    part_x_terminal(argc > 1 ? argv[1] : dir);
     part_x_userspace(argc > 1 ? argv[1] : dir);
     part_debt();
     rmdir(dir);

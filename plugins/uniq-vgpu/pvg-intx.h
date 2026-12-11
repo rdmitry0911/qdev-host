@@ -201,6 +201,20 @@ int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred)
  * Other offsets and irq=msi: nothing.  Under the caller's lock, after the access. */
 void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write);
 
+/* B'' observations of the mapper's RING_RD (BAR0 0x1250), reported by the BAR0 glue after the access terminal, under
+ * the caller's lock (irq=msi: ignored).  Only a counter value the guest really holds is an observation (12-11 ruling
+ * condition 1):
+ *  _load():    a 64-bit read.  served: the guest now holds value.  Refused (device stopped; the all-ones reply is no
+ *              counter value): unknown.
+ *  _store():   a 64-bit write.  Only the stock bring-up zero initialization is an observation: admitted, value 0
+ *              and a confirmed zero readback.  QMetal Mapper::mmio_write(REG_RING_RD) stores only while no ring is
+ *              mapped (qmu_iosurface_mapper.cpp), so any other store (refused, ignored, or non-zero) leaves the
+ *              observation unchanged.
+ *  _partial(): a 4-byte access: the 64-bit counter is not observed whole, unknown. */
+void pvg_irq_line_mapper_load(PvgIrqLine *l, bool served, uint64_t value);
+void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, bool readback_valid, uint64_t readback);
+void pvg_irq_line_mapper_partial(PvgIrqLine *l);
+
 /* Under the caller's lock, before an UNMASK decision: true when the caller should read the device's RING_RD now,
  * outside its lock, into smp->ring_rd (smp->valid = the read was served) and then decide with
  * pvg_irq_line_mask_sampled(..., smp).  False (nothing to sample): decide with smp = NULL. */

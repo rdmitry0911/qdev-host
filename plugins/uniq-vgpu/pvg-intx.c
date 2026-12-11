@@ -323,6 +323,25 @@ void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uin
     l->mapper_seen = value;
 }
 
+/* 12-11 ruling condition 1, RED commit: the observation API with the reviewed head's (8d70ca4) semantics - every
+ * 64-bit payload observed, whether served, refused or ignored.  The GREEN commit replaces them. */
+void pvg_irq_line_mapper_load(PvgIrqLine *l, bool served, uint64_t value)
+{
+    (void)served;
+    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 8, value, false);
+}
+
+void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, bool readback_valid, uint64_t readback)
+{
+    (void)admitted; (void)readback_valid; (void)readback;
+    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 8, value, true);
+}
+
+void pvg_irq_line_mapper_partial(PvgIrqLine *l)
+{
+    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 4, 0, false);
+}
+
 bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
 {
     memset(smp, 0, sizeof(*smp));
