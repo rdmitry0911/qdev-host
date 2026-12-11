@@ -307,3 +307,28 @@ void pvg_irq_line_reset(PvgIrqLine *l)
     l->gen++;               /* L93 R3: a new line generation */
     l->fail.open = false;   /* L93: the episode ends; its history is kept */
 }
+
+/* D-ARM64-WAKE-WS-HANG B'' (RED commit): the API only, behaviour-neutral; the GREEN commit implements it. */
+bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
+{
+    (void)cause_pending;
+    return pvg_intx_set_mask(x, mask);
+}
+
+void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write)
+{
+    (void)l; (void)offset; (void)size; (void)value; (void)is_write;
+}
+
+bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
+{
+    (void)l; (void)mask;
+    memset(smp, 0, sizeof(*smp));
+    return false;
+}
+
+int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred, const PvgMapperSample *smp)
+{
+    (void)smp;
+    return pvg_irq_line_mask(l, mask, can_signal, deferred);
+}

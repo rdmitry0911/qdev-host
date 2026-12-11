@@ -63,6 +63,12 @@ int pvg_intx_ack_source(uint32_t bar0_offset);
 /* The client's MASK (mask = true) or UNMASK.  Returns true when the caller must ASSERT now. */
 bool pvg_intx_set_mask(PvgIntx *x, bool mask);
 
+/* pvg_intx_set_mask() with an external, non-clearing pending condition (D-ARM64-WAKE-WS-HANG B''): at UNMASK,
+ * cause_pending = true says a cause the guest has not read is still pending (the mapper's RING_RD above the value
+ * the guest last observed), so the line re-asserts whatever the raise/ack sequences say.  cause_pending = false is
+ * exactly pvg_intx_set_mask().  Ignored for MASK. */
+bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending);
+
 /* The caller could not signal the ASSERT pvg_intx_set_mask() asked for (device interrupts held): the line stays
  * down and unmasked, so the caller's next pvg_intx_raise() asserts. */
 void pvg_intx_cancel_assert(PvgIntx *x);
@@ -111,7 +117,26 @@ typedef struct PvgIrqLine {
     uint64_t gen;              /* line generation (L93 R3): resets and observed trigger-index changes */
     uint64_t msi_disabled_raises; /* D-PVG-MSI-DISABLED-RAISE: irq=msi raises while the client had MSI disabled
                                    * (not signalled, as on PCI; not failed triggers); kept across resets */
+    /* D-ARM64-WAKE-WS-HANG B'': the IOSurface mapper's own completion condition.  The stock mapper consumes a
+     * completion only in device_interrupt_gated (AppleParavirtIOSurface 25G83 @0xfffffe0008500740), which reads
+     * RING_RD (BAR0 0x1250, one 64-bit load) and returns unless it is above the value it last saw (this+0x150);
+     * QMetal advances RING_RD before each per-command raise (qmu_iosurface_mapper.cpp run_ring).  So a mapper
+     * completion is pending exactly while the device's RING_RD is above the last value the guest observed. */
+    bool mapper_known;            /* the guest's last observed RING_RD is known: a 64-bit 0x1250 access since
+                                   * init/reset (a 4-byte one makes it unknown again) */
+    uint64_t mapper_seen;         /* that value (the guest's this+0x150 after its read; its bring-up write) */
+    uint64_t mapper_reasserts;    /* UNMASK re-asserts made only because a mapper completion was unread */
 } PvgIrqLine;
+
+/* A sample of the device's RING_RD for one UNMASK decision (pvg_irq_line_mask_sampled).  The caller reads RING_RD
+ * outside its lock, the way a guest BAR read is served, between _begin() and the decision. */
+typedef struct PvgMapperSample {
+    bool due;                     /* set by pvg_irq_line_mapper_sample_begin(): read RING_RD now */
+    bool valid;                   /* the caller read it (ring_rd); false = the device could not serve the read */
+    uint64_t ring_rd;             /* the device's RING_RD */
+    uint64_t raise_seq;           /* the line's raise_seq when the sample began */
+    uint64_t gen;                 /* the line generation when the sample began */
+} PvgMapperSample;
 
 /* pvg_irq_line_raise*(): irq=msi and the client has MSI disabled - not signalled, not an error */
 #define PVG_IRQ_NOT_SIGNALLED 1
@@ -170,8 +195,24 @@ void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset);
  * *deferred and the caller raises it again later.  Returns the trigger's result or 0. */
 int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred);
 
+/* D-ARM64-WAKE-WS-HANG B'': a guest BAR0 access was served (offset, size 4 or 8, the value read or written).  At
+ * 0x1250 (RING_RD) a 64-bit access records the value the guest now observes (a read: the value served; the
+ * bring-up write: the value written); a 4-byte access makes it unknown (the 64-bit counter is not observed whole).
+ * Other offsets and irq=msi: nothing.  Under the caller's lock, after the access. */
+void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write);
+
+/* Under the caller's lock, before an UNMASK decision: true when the caller should read the device's RING_RD now,
+ * outside its lock, into smp->ring_rd (smp->valid = the read was served) and then decide with
+ * pvg_irq_line_mask_sampled(..., smp).  False (nothing to sample): decide with smp = NULL. */
+bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp);
+
+/* pvg_irq_line_mask() with the mapper sample (NULL: exactly pvg_irq_line_mask()).  At UNMASK a mapper completion
+ * is pending when the sampled RING_RD is above the value the guest last observed, or (conservatively) when a raise
+ * arrived between the sample and this decision; a pending completion re-asserts the line. */
+int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred, const PvgMapperSample *smp);
+
 /* Device reset or a new client: INTx starts again from the client's enable.  A new line generation; closes a
- * failure episode (history kept). */
+ * failure episode (history kept); the mapper's observed RING_RD is unknown again. */
 void pvg_irq_line_reset(PvgIrqLine *l);
 
 #endif

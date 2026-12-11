@@ -110,7 +110,8 @@ static void part_a(void)
 }
 
 /* ------------------------------------------------------------------------------------------------ server */
-typedef struct {
+typedef struct Dev Dev;
+struct Dev {
     int mode;
     char path[108];
     vfu_ctx_t *ctx;
@@ -128,7 +129,12 @@ typedef struct {
     int fail_rc;                        /* Part F boundary double: != 0 = dev_trigger returns this, under lock */
     int trigger_calls;                  /* Part M: dev_trigger calls (the host's irq_trigger service), under lock */
     int vfu_errs;                       /* Part M: libvfio-user LOG_ERR messages ("no fd for interrupt"), atomic */
-} Dev;
+    /* Part X (D-ARM64-WAKE-WS-HANG B''): boundary double of QMetal's IOSurface mapper RING_RD (qmu_iosurface_mapper
+     * Mapper::mmio_read REG_RING_RD = ring_rd_counter_, advanced before each per-command raise_irq) */
+    uint64_t ring_rd;                   /* the device's RING_RD, atomic */
+    bool ring_unserved;                 /* the device cannot serve a read (stopped): the sample is invalid, atomic */
+    void (*sample_hook)(Dev *);         /* test control: runs between the RING_RD sample and the decision */
+};
 static Dev *cur;
 static bool next_no_unmask_fd;          /* the next start_dev() host does not offer the resamplefd */
 
@@ -155,11 +161,26 @@ static void dev_vfu_log(vfu_ctx_t *ctx, int level, const char *msg)
         __atomic_add_fetch(&d->vfu_errs, 1, __ATOMIC_RELAXED);
     }
 }
+/* The plugin's INTx state callback (uniq-vgpu.c pvg_intx_state_cb): the mapper's RING_RD is sampled outside the
+ * lock between pvg_irq_line_mapper_sample_begin() and the decision, as the plugin does (B''). */
 static void dev_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
+    PvgMapperSample smp;
+    bool due;
+
     (void)ctx; (void)start; (void)count;
     pthread_mutex_lock(&cur->lock);
-    (void)pvg_irq_line_mask(&cur->line, mask, true, NULL);
+    due = pvg_irq_line_mapper_sample_begin(&cur->line, mask, &smp);
+    pthread_mutex_unlock(&cur->lock);
+    if (due) {
+        smp.valid = !__atomic_load_n(&cur->ring_unserved, __ATOMIC_ACQUIRE);
+        smp.ring_rd = __atomic_load_n(&cur->ring_rd, __ATOMIC_ACQUIRE);
+        if (cur->sample_hook) {
+            cur->sample_hook(cur);
+        }
+    }
+    pthread_mutex_lock(&cur->lock);
+    (void)pvg_irq_line_mask_sampled(&cur->line, mask, true, NULL, due ? &smp : NULL);
     cur->unmask_cbs += !mask;
     pthread_mutex_unlock(&cur->lock);
 }
@@ -172,15 +193,33 @@ static int unmask_cbs(Dev *d)
     pthread_mutex_unlock(&d->lock);
     return n;
 }
+/* The plugin's BAR0 callback (uniq-vgpu.c pvg_bar0_access) for the INTx hooks: a 4-byte read is an acknowledgement
+ * (recorded before it is served); an 8-byte access in the mapper window (0x1230..0x1267, D-ARM64-MAPPER-64) is one
+ * 64-bit register access with no acknowledgement hook, as in the plugin; every access is reported to
+ * pvg_irq_line_bar0_served() after it is served (B'').  Reads return 0, except RING_RD (0x1250) = ring_rd. */
 static ssize_t dev_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off, bool is_write)
 {
+    bool qword = count == 8 && (uint64_t)off >= 0x1230 && (uint64_t)off + 8 <= 0x1268;
+    uint64_t v = 0;
+
     (void)ctx;
     if (!is_write) {
-        pthread_mutex_lock(&cur->lock);
-        pvg_irq_line_bar0_read(&cur->line, (uint32_t)off);
-        pthread_mutex_unlock(&cur->lock);
+        if (!qword) {
+            pthread_mutex_lock(&cur->lock);
+            pvg_irq_line_bar0_read(&cur->line, (uint32_t)off);
+            pthread_mutex_unlock(&cur->lock);
+        }
+        if ((uint32_t)off == 0x1250) {
+            v = __atomic_load_n(&cur->ring_rd, __ATOMIC_ACQUIRE);
+        }
         memset(buf, 0, count);
+        memcpy(buf, &v, count < 8 ? count : 8);
+    } else {
+        memcpy(&v, buf, count < 8 ? count : 8);
     }
+    pthread_mutex_lock(&cur->lock);
+    pvg_irq_line_bar0_served(&cur->line, (uint32_t)off, (unsigned)count, v, is_write);
+    pthread_mutex_unlock(&cur->lock);
     return (ssize_t)count;
 }
 static void *dev_main(void *arg)
@@ -1020,6 +1059,295 @@ static void part_m_msi_disabled(const char *dir)
     close(em);
 }
 
+/* ------------------------------------------------------------------------------------------------ Part X
+ * D-ARM64-WAKE-WS-HANG B'' (apple-virgl analysis/20261210-D-ARM64-WAKE-WS-HANG-RECURRENCE-1.md, Addenda B/F/G):
+ * the IOSurface mapper's completion condition at UNMASK.  Reference: the stock mapper consumes a completion only in
+ * IOSurfaceParavirtMapperDevice::device_interrupt_gated (AppleParavirtIOSurface 25G83 arm64e @0xfffffe0008500740,
+ * run by its IOInterruptEventSource action block @0xfffffe0008500734 on every dispatch): one 64-bit load of RING_RD
+ * (its register page +0x1020 = BAR0 0x1250), "return unless above this+0x150", then this+0x150 = RING_RD.  The
+ * bring-up stores RING_WR = RING_RD = 0 with 64-bit stores.  QMetal advances RING_RD before each per-command
+ * raise_irq (qmu_iosurface_mapper.cpp run_ring) and serves the read without side effects (Mapper::mmio_read).
+ * C3b: a completion whose fire the guest consumed with no handler (AppleARMGIC 25G83 handleInterrupt
+ * @0xfffffe0007ebc040 on a soft-disabled vector: disableVectorHard + EOI) is unread at that EOI.
+ * Boundary doubles here: the QMetal RING_RD register (Dev.ring_rd), the plugin's BAR0/state-callback glue
+ * (dev_bar0/dev_state_cb, mirroring uniq-vgpu.c), the client (vfu_mini_client; KVM's EOI = a resamplefd signal;
+ * QEMU's userspace EOI = UNMASK after the access).  No QEMU, KVM, guest or GPU. */
+static uint64_t rd64(uint64_t off)                   /* one 8-byte BAR0 read (the stock mapper's 64-bit load) */
+{
+    uint8_t buf[sizeof(struct vfio_user_region_access) + 8];
+    struct vfio_user_region_access *a = (void *)buf;
+    uint64_t v = 0;
+
+    a->offset = off;
+    a->region = VFU_PCI_DEV_BAR0_REGION_IDX;
+    a->count = 8;
+    if (xfer(VFIO_USER_REGION_READ, buf, sizeof(*a), NULL, 0, buf, sizeof(buf)) < 0) {
+        fprintf(stderr, "client: read64: %s\n", strerror(errno));
+        exit(2);
+    }
+    memcpy(&v, a->data, 8);
+    return v;
+}
+static void wr64(uint64_t off, uint64_t v)          /* one 8-byte BAR0 write (the stock mapper's 64-bit store) */
+{
+    uint8_t buf[sizeof(struct vfio_user_region_access) + 8];
+    struct vfio_user_region_access *a = (void *)buf;
+
+    a->offset = off;
+    a->region = VFU_PCI_DEV_BAR0_REGION_IDX;
+    a->count = 8;
+    memcpy(a->data, &v, 8);
+    if (xfer(VFIO_USER_REGION_WRITE, buf, sizeof(buf), NULL, 0, buf, sizeof(*a)) < 0) {
+        fprintf(stderr, "client: write64: %s\n", strerror(errno));
+        exit(2);
+    }
+}
+static PvgIrqLine x_line(Dev *d)
+{
+    PvgIrqLine l;
+
+    pthread_mutex_lock(&d->lock);
+    l = d->line;
+    pthread_mutex_unlock(&d->lock);
+    return l;
+}
+static void x_complete(Dev *d)                       /* QMetal run_ring: RING_RD += 1, then raise_irq(vector 0) */
+{
+    bool intx = false;
+
+    __atomic_add_fetch(&d->ring_rd, 1, __ATOMIC_ACQ_REL);
+    dev_raise(d, &intx);
+}
+static void x_race_hook(Dev *d)                      /* after the sample, before the decision */
+{
+    __atomic_add_fetch(&d->ring_rd, 1, __ATOMIC_ACQ_REL);   /* a completion the sample did not see ... */
+    pthread_mutex_lock(&d->lock);
+    (void)pvg_irq_line_raise(&d->line, 0, NULL);             /* ... its raise (held: the line is masked) ... */
+    pvg_irq_line_bar0_read(&d->line, 0x1018);                /* ... and a GPU read after it */
+    pthread_mutex_unlock(&d->lock);
+    d->sample_hook = NULL;
+}
+
+static void part_x_state(void)
+{
+    PvgIntx x;
+    int n = 0;
+
+    printf("== X: B'' level state with an external pending condition\n");
+    /* the auditor's anti-storm control, verbatim (apple-virgl audit-evidence/intx-ack-20261204T0828Z
+     * donor-v2-audit/stale_mapper_test.c, sha256 4833771f..., 12-04 REWORK finding 3) */
+    pvg_intx_reset(&x);
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(PVG_INTX_ACK_RING_RD));
+    n += pvg_intx_raise(&x) ? 0 : 100;
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(PVG_INTX_ACK_EVENT_STAMPS));
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(PVG_INTX_ACK_DISPLAY_IRQ));
+    for (int i = 0; i < 4; ++i) {
+        n += pvg_intx_set_mask_pending(&x, false, false);
+        pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(PVG_INTX_ACK_EVENT_STAMPS));
+        pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(PVG_INTX_ACK_DISPLAY_IRQ));
+    }
+    check(n == 0, "XS1 stale mapper ack must not replay a serviced GPU interrupt (REWORK 12-04 control): reassertions=%d", n);
+
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);
+    check(pvg_intx_set_mask_pending(&x, false, true) && x.reasserts == 1,
+          "XS2 UNMASK with no raise since the assertion but a cause still pending (C3b): re-assert");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);
+    (void)pvg_intx_raise(&x);
+    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);
+    check(pvg_intx_set_mask_pending(&x, false, true) && x.suppressed == 0,
+          "XS3 every acknowledging source read after the raises, a cause still pending: re-assert, not suppressed");
+    pvg_intx_reset(&x);
+    check(!pvg_intx_set_mask_pending(&x, true, true) && x.masked, "XS4 MASK ignores the pending condition");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);
+    (void)pvg_intx_raise(&x);
+    check(pvg_intx_set_mask_pending(&x, false, false) && !pvg_intx_set_mask_pending(&x, false, false) &&
+          !pvg_intx_set_mask_pending(&x, false, false), "XS5 pending = false is pvg_intx_set_mask (A3-A5)");
+    {
+        PvgIrqLine l;
+        PvgMapperSample s;
+
+        pvg_irq_line_init(&l, PVG_IRQ_MODE_MSI, NULL, NULL, NULL);
+        pvg_irq_line_bar0_served(&l, 0x1250, 8, 5, false);
+        check(!l.mapper_known && !pvg_irq_line_mapper_sample_begin(&l, false, &s) && !s.due,
+              "XS6 irq=msi: no mapper level (the RING_RD access is not recorded, nothing is sampled)");
+        pvg_irq_line_init(&l, PVG_IRQ_MODE_INTX, NULL, NULL, NULL);
+        pvg_irq_line_bar0_served(&l, 0x1248, 8, 7, true);
+        pvg_irq_line_bar0_served(&l, 0x1018, 4, 7, false);
+        check(!l.mapper_known && !pvg_irq_line_mapper_sample_begin(&l, false, &s),
+              "XS7 other offsets (RING_WR 0x1248, 0x1018) do not record the mapper's RING_RD");
+        pvg_irq_line_bar0_served(&l, 0x1250, 8, 9, false);
+        check(l.mapper_known && l.mapper_seen == 9 && pvg_irq_line_mapper_sample_begin(&l, false, &s) && s.due &&
+              !pvg_irq_line_mapper_sample_begin(&l, true, &s),
+              "XS8 a 64-bit RING_RD read records the value the guest observes; an UNMASK then samples, a MASK does not");
+        pvg_irq_line_bar0_served(&l, 0x1250, 4, 9, false);
+        check(!l.mapper_known, "XS9 a 4-byte RING_RD access: the 64-bit counter is not observed whole, unknown again");
+        pvg_irq_line_bar0_served(&l, 0x1250, 8, 3, true);
+        pvg_irq_line_reset(&l);
+        check(!l.mapper_known, "XS10 a line reset (device reset or new client) forgets the observed value");
+    }
+}
+
+static void part_x_mapper(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-mapper.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    bool intx = false;
+    PvgIrqLine l;
+    int re = 0;
+
+    printf("== X: B'' mapper completion level over libvfio-user (KVM resamplefd)\n");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0,
+          "X0 INTx enabled, KVM order MASK, resamplefd, UNMASK");
+    (void)take(ei);
+    wr64(0x1250, 0);                                      /* stock bring-up: RING_RD = 0, one 64-bit store */
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 0, "X1 bring-up 64-bit RING_RD store: the guest's observed RING_RD is known (0)");
+
+    x_complete(d);
+    check(take(ei) == 1, "X2a mapper completion (RING_RD 1): ASSERT");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "X2 C3b: the fire consumed with no handler (soft-disabled vector: hard-disable + EOI), EOI: the unread "
+          "completion re-ASSERTs (main: the line stays down, the completion is stranded)");
+    check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0,
+          "X3 the mapper's 64-bit RING_RD read (device_interrupt_gated), EOI: down");
+    check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0, "X3b repeated EOIs: nothing (no storm)");
+
+    dev_raise(d, &intx);
+    check(take(ei) == 1, "X4a GPU raise: ASSERT");
+    (void)rd64(0x1250);                                   /* the mapper action runs first: nothing new */
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X4b mapper read, EOI, no raise since: down");
+    x_complete(d);                                        /* R: RING_RD 2 */
+    check(take(ei) == 1, "X4c mapper completion R: ASSERT");
+    (void)rd(0, 0x1018, 4);                               /* the GPU action reads its status after R */
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "X4 R's fire consumed with no handler, a GPU read after R, EOI: re-ASSERT (main: down, R stranded)");
+    (void)rd64(0x1250);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X4d the mapper reads R, EOI: down");
+
+    dev_raise(d, &intx);
+    check(take(ei) == 1, "X5a GPU raise: ASSERT");
+    x_complete(d);                                        /* RING_RD 3 while asserted */
+    check(take(ei) == 0, "X5b mapper completion while asserted: held");
+    (void)rd(0, 0x1018, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "X5 held completion, only the GPU read after it (the 64-bit mapper read is no acknowledgement), EOI: "
+          "re-ASSERT (main: suppressed, the completion stranded)");
+    (void)rd64(0x1250);
+    (void)rd(0, 0x1018, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X5c both read, EOI: down");
+
+    dev_raise(d, &intx);                                  /* the anti-storm control under the sample */
+    re = (int)take(ei) - 1;
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
+    for (int i = 0; i < 4; ++i) {
+        (void)eoi_resample(d, rfd);
+        re += (int)take(ei);
+        (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
+    }
+    check(re == 0, "X6 REWORK control under B'': mapper up to date, a serviced GPU-only interrupt, 4 EOI/read cycles: "
+          "%d re-asserts", re);
+
+    dev_raise(d, &intx);
+    (void)take(ei);
+    (void)rd(0, 0x1018, 4);
+    d->sample_hook = x_race_hook;
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "X7 a completion and its raise between the sample and the decision, a GPU read after it: conservative "
+          "re-ASSERT (main: suppressed)");
+    (void)rd64(0x1250);
+    (void)rd(0, 0x1018, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X7b both read, EOI: down");
+
+    __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
+    x_complete(d);
+    (void)take(ei);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X8 the device cannot serve the RING_RD sample: main's decision (down)");
+    __atomic_store_n(&d->ring_unserved, false, __ATOMIC_RELEASE);
+    check(eoi_resample(d, rfd) && take(ei) == 1, "X8b the sample served again: the unread completion re-ASSERTs");
+    (void)rd64(0x1250);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X8c read, EOI: down");
+
+    (void)rd(0, 0x1250, 4);
+    l = x_line(d);
+    x_complete(d);
+    (void)take(ei);
+    check(!l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0,
+          "X9 after a 4-byte RING_RD read the value is unknown: main's decision (no raise since: down)");
+    (void)rd64(0x1250);
+    l = x_line(d);
+    check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
+
+    close(ei);
+    (void)stop_dev(d);
+    close(rfd);
+}
+
+static void part_x_userspace(const char *dir)
+{
+    Dev *d;
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    bool intx = false;
+
+    printf("== X: B'' mapper completion level, QEMU userspace INTx (no resamplefd; EOI after each BAR access)\n");
+    next_no_unmask_fd = true;
+    d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-mapper-user.sock");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0, "X10 INTx enabled (asynchronous-quiesce host: no resamplefd)");
+    wr64(0x1250, 0);
+    x_complete(d);
+    check(take(ei) == 1, "X10a completion R1: ASSERT");
+    (void)rd64(0x1250);
+    check(UNMASK() == 0 && take(ei) == 0,
+          "X10b the mapper's read, then the client's EOI after that access (QEMU 11.1.3 hw/vfio/region.c: the access, "
+          "then vfio_eoi; REWORK finding 1 order): down");
+    x_complete(d);
+    check(take(ei) == 1, "X10c completion R2: ASSERT");
+    dev_raise(d, &intx);
+    check(take(ei) == 0, "X10d GPU raise while asserted: held");
+    (void)rd(0, 0x1018, 4);
+    check(UNMASK() == 0 && take(ei) == 1,
+          "X10 the GPU read after both, the EOI after that access: R2 unread, re-ASSERT (main: suppressed, R2 stranded)");
+    (void)rd64(0x1250);
+    check(UNMASK() == 0 && take(ei) == 0, "X10e the mapper reads R2, EOI after the access: down");
+    close(ei);
+    (void)stop_dev(d);
+}
+
+/* Known debt outside B'' (D-INTX-ACK-SOURCE-MERGE, the GPU's two read-and-clear status registers; 12-04 REWORK and
+ * the auditor's proposed non-clearing status peer).  Reported, not counted: B'' leaves them as on main. */
+static int debt_cases, debt_red;
+static void debt(bool ok, const char *msg)
+{
+    printf("%s: %s\n", ok ? "DEBT-GREEN" : "DEBT-RED", msg);
+    debt_cases++;
+    debt_red += !ok;
+}
+static void part_debt(void)
+{
+    PvgIntx x;
+
+    printf("== D: known debt outside B'' (not counted)\n");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1018));
+    (void)pvg_intx_raise(&x);
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1014));
+    debt(pvg_intx_set_mask(&x, false), "D1 (L13 v2 A9b) a stamp raised between the stock ISR's 0x1018 and 0x1014 reads "
+         "re-asserts at UNMASK");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1018));
+    (void)pvg_intx_set_mask(&x, false);                  /* EOI after the 0x1018 access */
+    (void)pvg_intx_raise(&x);                            /* a new stamp: asserts */
+    pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1014));
+    debt(pvg_intx_set_mask(&x, false), "D2 (L13 per-access EOI, after-access order) the new stamp, unread, re-asserts "
+         "at the EOI after the 0x1014 access");
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -1036,7 +1364,12 @@ int main(int argc, char **argv)
     part_f_reset(argc > 1 ? argv[1] : dir);
     part_f_route(argc > 1 ? argv[1] : dir);
     part_m_msi_disabled(argc > 1 ? argv[1] : dir);
+    part_x_state();
+    part_x_mapper(argc > 1 ? argv[1] : dir);
+    part_x_userspace(argc > 1 ? argv[1] : dir);
+    part_debt();
     rmdir(dir);
+    printf("pvg_intx_test: known debt outside B'': %d cases, %d red (not counted)\n", debt_cases, debt_red);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
