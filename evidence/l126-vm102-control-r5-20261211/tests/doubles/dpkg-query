@@ -1,0 +1,3 @@
+#!/bin/bash
+# L126 R3 offline harness: DOUBLE of `dpkg-query -S PATH` (recorded by tuple-pin, not gating).  NOT package evidence.
+echo "pve-qemu-kvm: ${2:-}"

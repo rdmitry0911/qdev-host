@@ -1,0 +1,5 @@
+BUILD=25C56
+BOOTUUID=@BOOTUUID@
+BOOTTIME={ sec = @BOOT@, usec = 418231 } Thu Dec 11 10:00:00 2026
+	ether @MAC@
+	ether 36:a1:06:5c:dd:40

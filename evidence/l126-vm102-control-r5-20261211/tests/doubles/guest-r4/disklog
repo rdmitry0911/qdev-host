@@ -1,0 +1,2 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-11 10:00:01.204331 Df kernel[0:1a2] (apfs) apfs_vfsop_mount:2077: disk3s1 mounting volume Macintosh HD, requested by: mount (pid 1); parent: launchd (pid 0)

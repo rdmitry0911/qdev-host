@@ -1,0 +1,288 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r5.PkVAvo
+UNDER TEST: seq 1d76e3dc88396283 mon ae9d72a2122fe949 GFIX=r5 SHAPE=blockdev EXPECT=green
+  [green] s0 -> rc 0 in 7 s
+  [green] s1 -> rc 0 in 3 s
+  [green] cutover -> rc 0 in 4 s
+PASS green: s0, s1, cutover rc 0
+  [green] arm A1 -> rc 0 in 46 s
+PASS green: arm A1 rc 0
+  [green] arm B1 -> rc 0 in 48 s
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green: A1 sleep evidence = valid capture (cmp 1), B1 = parsed off reply then enabled scanout
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green R5: C4 from tboot and tfinal only: both ok, from the boot epoch, final cutoff after the boot-wide one
+PASS green R5: one-line BOOT PASS terminals bound to each arm's complete join; pre-submit tuples equal to S0
+PASS green R5: the monitor sessions were reaped (no member left) and nothing of them runs
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial
+PASS green R4: score.json carries the acceptance record (c2a PASS, part-1 credit full) and the monitor's end record
+PASS green R4: S0 tuple bound the configured disks by full path (efidisk0, virtio0), reviewed both readconfigs, scope C and the hook chain
+PASS green R4: the stock driver UUIDs, the shared <0x25 1> route and INTID 37 recorded
+PASS green R4: boot checks before workload in both arms (tboot C4 from the boot epoch with its cutoff, console/Finder witness, disk log)
+PASS green R4: every restart joined to its sole restart dir; B1's running-branch restart has A1's pre-read attached
+PASS green R4: the wake witness gates the ssh round trip itself and records the fence separately
+  [green] exit -> rc 0 in 6 s
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green R4: exit: the loaded 102 unit reloaded and verified; the exit handoff (no obligation) and the restoration in both STAND-STATE files
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+  [foreign] s0 -> rc 4 in 2 s
+PASS foreign: s0 refuses (rc 4) and latches L126.STOP
+PASS foreign: the foreign watcher is still running; nothing was stopped
+PASS foreign: no PANEL.STOP; state 104 not called without a pin; stop-show and inventory ran
+PASS foreign: bounded (< 20 s)
+  [foreign] s1 -> rc 3 in  s
+PASS foreign: s1 refused after the latch (rc 3)
+  [foreign] exit -> rc 3 in  s
+PASS foreign: exit refuses: no claim was taken (rc 3)
+  [ownstop] s0 -> rc 0 in 7 s
+  [ownstop] s1 -> rc 0 in 3 s
+  [ownstop] cutover -> rc 0 in 4 s
+  [ownstop] arm A1 -> rc 4 in 11 s
+PASS ownstop: arm stops (rc 4) on intx_fail_total=1 via the monitor
+PASS ownstop: the 30 s burst was cancelled: STOP to exit in 1 s (< 15 s)
+PASS ownstop: only l126-iw-102-A1 and l126-ser-102-A1 stopped; the foreign intx-watch-102 runs
+PASS ownstop: the bound PID's journal collected at STOP; claim kept; no PANEL.STOP
+  [ownstop] exit -> rc 0 in 6 s
+PASS ownstop: exit after the STOP rc 0 (guarded stop, rollback, release)
+  [reinv] s0 -> rc 0 in 7 s
+  [reinv] s1 -> rc 0 in 3 s
+  [reinv] cutover -> rc 0 in 4 s
+  [reinv] arm A1 -> rc 4 in 6 s
+PASS reinv: monitor STOP (not the recorded invocation)
+PASS reinv: the other invocation was not stopped; the owned serial was
+  [trigger] s0 -> rc 0 in 7 s
+  [trigger] s1 -> rc 0 in 3 s
+  [trigger] cutover -> rc 0 in 4 s
+  [trigger] arm A1 -> rc 4 in 10 s
+PASS trigger: monitor STOP [trigger.txt] within 15 s, arm rc 4
+  [jeof] s0 -> rc 0 in 7 s
+  [jeof] s1 -> rc 0 in 3 s
+  [jeof] cutover -> rc 0 in 4 s
+  [jeof] arm A1 -> rc 4 in 5 s
+PASS jeof: monitor STOP [journal follower ended] within 10 s, arm rc 4
+  [panic] s0 -> rc 0 in 7 s
+  [panic] s1 -> rc 0 in 3 s
+  [panic] cutover -> rc 0 in 4 s
+  [panic] arm A1 -> rc 4 in 6 s
+PASS panic: monitor STOP [panic text on the serial console] within 10 s, arm rc 4
+  [omit] s0 -> rc 0 in 7 s
+  [omit] s1 -> rc 0 in 3 s
+  [omit] cutover -> rc 0 in 4 s
+  [omit] arm A1 -> rc 4 in 6 s
+PASS omit: monitor STOP [stats lacks] within 10 s, arm rc 4
+  [sleepfail] s0 -> rc 0 in 7 s
+  [sleepfail] s1 -> rc 0 in 3 s
+  [sleepfail] cutover -> rc 0 in 4 s
+  [sleepfail] arm A1 -> rc 4 in 19 s
+PASS sleepfail: refused (rc 4): frame
+  [samecap] s0 -> rc 0 in 7 s
+  [samecap] s1 -> rc 0 in 3 s
+  [samecap] cutover -> rc 0 in 4 s
+  [samecap] arm A1 -> rc 4 in 24 s
+PASS samecap: refused (rc 4): cmp
+  [badwake] s0 -> rc 0 in 7 s
+  [badwake] s1 -> rc 0 in 3 s
+  [badwake] cutover -> rc 0 in 4 s
+  [badwake] arm A1 -> rc 4 in 25 s
+PASS badwake: refused (rc 4): pngok
+  [wsfind] s0 -> rc 0 in 7 s
+  [wsfind] s1 -> rc 0 in 3 s
+  [wsfind] cutover -> rc 0 in 4 s
+  [wsfind] arm A1 -> rc 4 in 25 s
+PASS wsfind: refused (rc 4): gx wsrep
+  [rtfail] s0 -> rc 0 in 7 s
+  [rtfail] s1 -> rc 0 in 3 s
+  [rtfail] cutover -> rc 0 in 4 s
+  [rtfail] arm A1 -> rc 4 in 24 s
+PASS rtfail: refused (rc 4): gx rt
+  [partial] s0 -> rc 0 in 7 s
+  [partial] s1 -> rc 4 in 3 s
+PASS partial: s1 STOP at the B stage (rc 4), claim held
+  [partial] exit -> rc 0 in 3 s
+PASS partial: exit rc 0 without any restart (no slot): stopped terminal verified directly
+PASS partial: released
+  [budget1] s0 -> rc 0 in 7 s
+  [budget1] s1 -> rc 0 in 3 s
+  [budget1] cutover -> rc 0 in 4 s
+  [budget1] arm A1 -> rc 4 in 1 s
+PASS budget: arm refused at its first step without ARM_NEED_S above both reserves (rc 4), nothing restarted
+  [budget2] s0 -> rc 0 in 7 s
+  [budget2] s1 -> rc 0 in 3 s
+  [budget2] cutover -> rc 0 in 4 s
+  [budget2] arm A1 -> rc 4 in 15 s
+PASS budget: the in-flight step cut to the budget (latched < 25 s after the arm start, before both reserves; rc 4)
+PASS budget: triage's read-only calls ran bounded (stop-show, inventory, state 104 after the pin)
+  [budget3] s0 -> rc 0 in 7 s
+  [budget3] s1 -> rc 0 in 3 s
+  [budget3] cutover -> rc 0 in 4 s
+  [budget3] arm A1 -> rc 4 in 2 s
+PASS budget: the restart refused before submit (avail - 60 < RESTART_MIN_S)
+  [hostkey] s0 -> rc 0 in 7 s
+  [hostkey] s1 -> rc 0 in 3 s
+  [hostkey] cutover -> rc 0 in 4 s
+  [hostkey] arm A1 -> rc 4 in 8 s
+PASS hostkey: refused before any guest session (keyseen), rc 4
+  [tuple] s0 -> rc 0 in 7 s
+  [tuple] s1 -> rc 0 in 3 s
+  [tuple] cutover -> rc 0 in 4 s
+  [tuple] arm A1 -> rc 4 in 3 s
+PASS tuple: a changed immutable backing stops the arm before the restart is submitted (rc 4; R5 pre-submit)
+  [nodisk] s0 -> rc 4 in 5 s
+PASS nodisk: S0 refuses a command line without the configured virtio0 disk (rc 4)
+  [wrongvol] s0 -> rc 4 in 5 s
+PASS wrongvol: S0 refuses virtio0 served from another volume (rc 4)
+  [mondeath] s0 -> rc 0 in 7 s
+  [mondeath] s1 -> rc 0 in 3 s
+  [mondeath] cutover -> rc 0 in 4 s
+  [mondeath] arm A1 -> rc 4 in 12 s
+PASS mondeath: the arm stops (rc 4)
+PASS GREEN mondeath: the in-flight burst is cancelled at the monitor's death: STOP to exit in 2 s (< 10 s)
+  [nestedssh] s0 -> rc 0 in 7 s
+  [nestedssh] s1 -> rc 0 in 3 s
+  [nestedssh] cutover -> rc 0 in 4 s
+  [nestedssh] arm A1 -> rc 4 in 12 s
+PASS nestedssh: the arm stops (rc 4) on the monitor STOP
+PASS GREEN nestedssh: no ssh client outlives the cancelled step (alive: [])
+  [earlytrig] s0 -> rc 0 in 7 s
+  [earlytrig] s1 -> rc 0 in 3 s
+  [earlytrig] cutover -> rc 0 in 4 s
+  [earlytrig] arm A1 -> rc 4 in 19 s
+PASS earlytrig: monitor STOP on trigger.txt, arm rc 4
+PASS GREEN earlytrig: the fired watcher finished its snapshot (TRIGGERED, marker) before the ownership cleanup
+PASS earlytrig: the watcher invocation is not running after the arm
+  [burstfail] s0 -> rc 0 in 7 s
+  [burstfail] s1 -> rc 0 in 3 s
+  [burstfail] cutover -> rc 0 in 4 s
+  [burstfail] arm A1 -> rc 4 in 11 s
+PASS burstfail: STOP on the burst terminal (rc 4), no wake evidence
+PASS burstfail: the monitor and both owned units ended
+  [burstnoterm] s0 -> rc 0 in 7 s
+  [burstnoterm] s1 -> rc 0 in 3 s
+  [burstnoterm] cutover -> rc 0 in 4 s
+  [burstnoterm] arm A1 -> rc 4 in 11 s
+PASS burstnoterm: a burst with rc 0 but no BURST_DONE terminal is a STOP (rc 4)
+  [heldclaim] s0 -> rc 0 in 7 s
+  [heldclaim] s1 -> rc 4 in 1 s
+PASS heldclaim: s1 STOP (rc 4) with the claim live (lock.state held)
+  [heldclaim] exit -> rc 0 in 3 s
+PASS GREEN heldclaim: exit recovers the positively identified partial claim and releases it (rc 0)
+  [reloadfail] s0 -> rc 0 in 7 s
+  [reloadfail] s1 -> rc 0 in 3 s
+  [reloadfail] cutover -> rc 0 in 4 s
+  [reloadfail] exit -> rc 4 in 4 s
+PASS reloadfail: the first exit stops (rc 4) at the reload; claim kept
+  [reloadfail] exit -> rc 0 in 4 s
+PASS reloadfail: the retry exit rc 0, released
+PASS GREEN reloadfail: released only with the loaded 102 unit reloaded (NeedDaemonReload=no, 62 among its drop-ins)
+  [exitretry] s0 -> rc 0 in 7 s
+  [exitretry] s1 -> rc 0 in 3 s
+  [exitretry] cutover -> rc 0 in 4 s
+  [exitretry] arm A1 -> rc 0 in 47 s
+PASS exitretry: arm A1 rc 0
+  [exitretry] exit -> rc 4 in 5 s
+PASS exitretry: the first exit stops (rc 4) at the reload after the guarded stop; claim kept (seat hold after it: released)
+  [exitretry] exit -> rc 0 in 4 s
+PASS GREEN exitretry: the retry completes (rc 0, released) on the joined first stop, with the loaded unit reloaded and verified
+  [reserveedge] s0 -> rc 0 in 7 s
+  [reserveedge] s1 -> rc 0 in 3 s
+  [reserveedge] cutover -> rc 0 in 4 s
+  [reserveedge] arm A1 -> rc 4 in 19 s
+PASS reserveedge: the arm stops (rc 4)
+PASS GREEN reserveedge: triage ended by deadline - EXIT_RESERVE_S (ended -88 s after it)
+  [priorpend] s0 -> rc 0 in 7 s
+  [priorpend] s1 -> rc 0 in 3 s
+  [priorpend] cutover -> rc 0 in 4 s
+PASS priorpend: s0, s1, cutover rc 0
+  [priorpend] arm A1 -> rc 0 in 46 s
+PASS priorpend: arm A1 rc 0
+PASS GREEN priorpend: A1 linked its pre-workload boot check (console, clock, disk log) to restart-20261211T105500Z-4242 in both handoffs
+  [priorpend] exit -> rc 0 in 5 s
+PASS priorpend: exit rc 0
+PASS GREEN priorpend: after the discharge both handoffs end on 'no hard-stop obligation is pending' (a later reader sees none)
+  [pendagree] s0 -> rc 4 in 2 s
+PASS GREEN pendagree: S0 refuses (rc 4) when the stand handoffs disagree on the pending boot check
+  [exithard] s0 -> rc 0 in 7 s
+  [exithard] s1 -> rc 0 in 3 s
+  [exithard] cutover -> rc 0 in 4 s
+  [exithard] arm A1 -> rc 0 in 46 s
+PASS exithard: arm A1 rc 0
+  [exithard] exit -> rc 0 in 5 s
+PASS exithard: exit rc 0, released
+PASS GREEN exithard: PENDING BOOT CHECK for the exit's restart [restart-20261211T161645Z-1289477] in both handoffs, before the restoration and the release
+  [rtslow] s0 -> rc 0 in 7 s
+  [rtslow] s1 -> rc 0 in 3 s
+  [rtslow] cutover -> rc 0 in 4 s
+  [rtslow] arm A1 -> rc 4 in 29 s
+PASS GREEN rtslow: a 4 s authenticated ssh round trip fails the 3000 ms gate (rc 4, gx rt)
+  [realshape] s0 -> rc 0 in 7 s
+PASS GREEN realshape: S0 binds the -blockdev configured disks by full path (rc 0)
+  [altvol] s0 -> rc 4 in 5 s
+PASS GREEN altvol: S0 refuses a same-basename volume of another storage (rc 4)
+  [rcdrive] s0 -> rc 4 in 5 s
+PASS GREEN rcdrive: S0 refuses a readconfig drive outside scope C (rc 4)
+  [hookchain] s0 -> rc 4 in 5 s
+PASS GREEN hookchain: S0 refuses a hookscript that is not the reviewed digest (rc 4)
+  [monkill9] s0 -> rc 0 in 7 s
+  [monkill9] s1 -> rc 0 in 3 s
+  [monkill9] cutover -> rc 0 in 4 s
+  [monkill9] arm A1 -> rc 4 in 14 s
+PASS monkill9: the arm stops (rc 4); the monitor's journal follower ran before the kill [1325311]
+PASS GREEN monkill9: no producer of the killed monitor (journal follower, probe ssh) survives the STOP (follower: [], ssh: [])
+  [endtrig] s0 -> rc 0 in 7 s
+  [endtrig] s1 -> rc 0 in 3 s
+  [endtrig] cutover -> rc 0 in 4 s
+  [endtrig] arm A1 -> rc 4 in 59 s
+PASS endtrig: the arm stops (rc 4) on the trigger seen after MON.END
+PASS GREEN endtrig: the snapshot completed (TRIGGERED) before the watcher was stopped
+  [cutalive] s0 -> rc 0 in 7 s
+  [cutalive] s1 -> rc 0 in 3 s
+  [cutalive] cutover -> rc 0 in 4 s
+  [cutalive] arm A1 -> rc 4 in 28 s
+PASS cutalive: the arm stops (rc 4) at the cut burst; no ssh client outlives it
+PASS GREEN cutalive: the cut step and its teardown ended inside the work budget (STOP latched -3 s after the budget end)
+  [relfail] s0 -> rc 0 in 7 s
+  [relfail] s1 -> rc 0 in 3 s
+  [relfail] cutover -> rc 0 in 4 s
+  [relfail] exit -> rc 4 in 5 s
+PASS relfail: the exit stops (rc 4) at the release; lock.state is released
+PASS GREEN relfail: the STOP record names the claim RELEASED (not kept)
+  [relfail] exit -> rc 0 in  s
+PASS GREEN relfail: the retry does only the post-release records (rc 0, exit.done, one release call)
+  [drift] s0 -> rc 0 in 7 s
+  [drift] s1 -> rc 0 in 3 s
+  [drift] cutover -> rc 0 in 4 s
+  [drift] arm A1 -> rc 4 in 3 s
+PASS GREEN drift: the arm stops (rc 4) and the boot was never submitted (no restart call after the drift)
+  [joinfail] s0 -> rc 0 in 7 s
+  [joinfail] s1 -> rc 0 in 3 s
+  [joinfail] cutover -> rc 0 in 4 s
+  [joinfail] arm A1 -> rc 0 in 46 s
+PASS joinfail: arm A1 rc 0
+  [joinfail] arm B1 -> rc 4 in 3 s
+PASS joinfail: B1 stops (rc 4)
+PASS GREEN joinfail: the possible hard stop stays PENDING in both handoffs (no 'nothing submitted' credit)
+  [a1review] s0 -> rc 0 in 7 s
+  [a1review] s1 -> rc 0 in 3 s
+  [a1review] cutover -> rc 0 in 4 s
+  [a1review] arm A1 -> rc 4 in 9 s
+PASS GREEN a1review: no passed receipt and no workload after an unreviewed A1 disk class (STOP before burst1)
+PASS a1reload: the real L117 B1 body is the reviewed one (sha 9b7a8d5c)
+  [a1reload] s0 -> rc 0 in 7 s
+  [a1reload] s1 -> rc 0 in 3 s
+  [a1reload] cutover -> rc 0 in 4 s
+  [a1reload] arm A1 -> rc 0 in 47 s
+PASS a1reload: A1 passes the reload class with hardstop yes and publishes the receipt (BOOT PASS, the prior clearing cited)
+  [a1reload] arm B1 -> rc 4 in 10 s
+PASS a1reload: B1 (no hard stop in its own restart) refuses the same class: STOP before workload, no BOOT PASS
+SUMMARY pass=113 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r5.PkVAvo kept)
+rc=0

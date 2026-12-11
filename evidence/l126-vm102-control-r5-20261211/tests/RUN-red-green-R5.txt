@@ -1,0 +1,39 @@
+PASS RG F3 final: a thin burst (valid, exposure not ok) is excluded from the pooled C3 sums and changes the verdict
+     R4 RED  : R4 final: PASS over ['burst1', 'idle1', 'idle2', 'idle3'] (R_B 0.1075)
+     R5 GREEN: R5 final: EXCEEDED over ['idle1', 'idle2', 'idle3'] (R_B 0.1300)
+PASS RG F6 logcount --gnow: a cutoff before the authenticated boot epoch (stale clock) is refused
+     R4 RED  : R4 rc 0: accepted
+     R5 GREEN: R5 rc 3: the cutoff 1796999950 is not after the authenticated boot epoch 1797000000: stale
+PASS RG F6 logcount --gnow: a final cutoff not after the prior credited cutoff (tboot's) is refused
+     R4 RED  : R4 rc 0: accepted
+     R5 GREEN: R5 rc 3: the cutoff 1797000300 is not after the prior credited cutoff 1797000400
+PASS RG F6 logcount --gnow: a header-only read whose captured stderr reports a partial read is refused
+     R4 RED  : R4 rc 0: accepted (R4 never reads the captured stderr)
+     R5 GREEN: R5 rc 3: the log read reported incompleteness: ['log: warning: the log archive read is incomplete (partial)']
+PASS G  F6 logcount --gnow without a captured stderr (--err) is refused
+     R5 GREEN: rc 3: no captured stderr (--err): the read is not proven complete
+PASS G  F6 a complete read from the boot epoch to a cutoff after the prior one is credited
+     R5 GREEN: rc 0: accepted
+PASS RG F5 A1 disk log: an unreviewed compact E record (error -5) awaits a raw-disk review instead of becoming the baseline
+     R4 RED  : R4 rc 0: DISK LOG OK: 17 entries, 6 classes, no fault, new classes: baseline (A1)
+     R5 GREEN: R5 rc 3: FAIL: 1 disk-log class(es) outside the reviewed VM 102 list (hard stop before this boot: yes): a raw-disk review is needed; no boot-check terminal: ['E (apfs) apfs_vnop_r
+PASS G  F5 reviewed class list on L117's real bodies (A1 6082de4c, B1 9b7a8d5c): A1 passes either way; the B1 APFS reload class passes only after a joined hard stop
+     R5 GREEN: rc {'A1/no': 0, 'A1/yes': 0, 'B1/yes': 0, 'B1/no': 3}
+PASS RG F5 bootok: two '"ok": true' fragments in failed records are not a passed boot check
+     R4 RED  : R4 bootok rc 0 (credited)
+     R5 GREEN: R5 bootok rc 1 (no BOOT PASS terminal)
+PASS G  F5 pending on L117's real W7 handoff line: both RIDs and the prior boot identity (5C13A8E5) recorded
+     R5 GREEN: pending True rids ['restart-20261211T122242Z-1115506', 'restart-20261211T123114Z-1123897'] boots ['5C13A8E5-DBB4-42BE-BF1B-E85BD8570D4F', 'C91D160A-7224-42BB-8A86-7ACF17888833']
+PASS G  F5 pending on the current history (W7 12:32:47Z, clearing, L117 R5k's real 15:45:50Z line, a later phrase-free coordinator line): the R5k obligation is pending, its RID and boot E7909CCD recorded
+     R5 GREEN: pending True rids ['restart-20261211T154416Z-1230148'] boots ['E7909CCD-3EDA-4B54-8958-D03CE351AC39']
+PASS G  F5 bootpass refuses an INCOMPLETE join
+     R5 GREEN: rc 3: FAIL: the join /tmp/claude-1000/s/980490996756/scratchpad/l126rg5-r2pxluny/f5/pd/j-inc.txt has no final complete verdict [join result: INCOMPLETE (str
+PASS G  F5 bootpass refuses a generic terminal line without the RID
+     R5 GREEN: rc 3: FAIL: the join /tmp/claude-1000/s/980490996756/scratchpad/l126rg5-r2pxluny/f5/pd/j-gen.txt: no single RID, call epoch, class and RID-bound confirmed t
+PASS G  F5 bootpass refuses a hard-stop admission the prior obligation does not support
+     R5 GREEN: rc 3: FAIL: hard-stop admission no does not match the joined restart / prior obligation (yes)
+PASS G  F5 bootpass refuses a boot older than the joined call
+     R5 GREEN: rc 3: FAIL: the boot AAAAAAAA-0000-4000-8000-000000000001 at 1797000005 precedes the joined call at 1797000100
+PASS G  F5 bootpass writes ONE line (boot, RID, call, join/gstate/disklog shas, prior RIDs and boots) that the sequence's bootok verifies against the same join
+     R5 GREEN: rc 0, bootok rc 0: BOOT PASS arm=A1 bootuuid=AAAAAAAA-0000-4000-8000-000000000001 boot=1797000005 restart=restart-20261211T150000Z-4242 call=1797000000 join=/tmp/claude-...
+SUMMARY cases=16 RG=6 G=10 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126rg5-r2pxluny kept)

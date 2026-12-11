@@ -1,0 +1,48 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r5.pPXYLE
+UNDER TEST: seq 29a7a29ca1fe704b mon 5eebdf0f12c12aea GFIX=r4 SHAPE=blockdev EXPECT=red
+  [monkill9] s0 -> rc 0 in 7 s
+  [monkill9] s1 -> rc 0 in 3 s
+  [monkill9] cutover -> rc 0 in 4 s
+  [monkill9] arm A1 -> rc 4 in 13 s
+PASS monkill9: the arm stops (rc 4); the monitor's journal follower ran before the kill [762195]
+PASS RED monkill9: no producer of the killed monitor (journal follower, probe ssh) survives the STOP (follower: [], ssh: [tprobe-1797004808313933666:764606])
+  [endtrig] s0 -> rc 0 in 7 s
+  [endtrig] s1 -> rc 0 in 3 s
+  [endtrig] cutover -> rc 0 in 4 s
+  [endtrig] arm A1 -> rc 4 in 64 s
+PASS endtrig: the arm stops (rc 4) on the trigger seen after MON.END
+PASS RED endtrig: the snapshot completed (TRIGGERED) before the watcher was stopped
+  [cutalive] s0 -> rc 0 in 7 s
+  [cutalive] s1 -> rc 0 in 3 s
+  [cutalive] cutover -> rc 0 in 4 s
+  [cutalive] arm A1 -> rc 4 in 35 s
+PASS cutalive: the arm stops (rc 4) at the cut burst; no ssh client outlives it
+PASS RED cutalive: the cut step and its teardown ended inside the work budget (STOP latched 5 s after the budget end)
+  [relfail] s0 -> rc 0 in 7 s
+  [relfail] s1 -> rc 0 in 3 s
+  [relfail] cutover -> rc 0 in 4 s
+  [relfail] exit -> rc 4 in 5 s
+PASS relfail: the exit stops (rc 4) at the release; lock.state is released
+PASS RED relfail: the STOP record names the claim RELEASED (not kept)
+  [relfail] exit -> rc 3 in  s
+PASS RED relfail: the retry does only the post-release records (rc 0, exit.done, one release call)
+  [drift] s0 -> rc 0 in 7 s
+  [drift] s1 -> rc 0 in 3 s
+  [drift] cutover -> rc 0 in 4 s
+  [drift] arm A1 -> rc 0 in 45 s
+PASS RED drift: the arm stops (rc 4) and the boot was never submitted (no restart call after the drift)
+  [joinfail] s0 -> rc 0 in 7 s
+  [joinfail] s1 -> rc 0 in 3 s
+  [joinfail] cutover -> rc 0 in 4 s
+  [joinfail] arm A1 -> rc 0 in 45 s
+PASS joinfail: arm A1 rc 0
+  [joinfail] arm B1 -> rc 4 in 3 s
+PASS joinfail: B1 stops (rc 4)
+PASS RED joinfail: the possible hard stop stays PENDING in both handoffs (no 'nothing submitted' credit)
+  [a1review] s0 -> rc 0 in 7 s
+  [a1review] s1 -> rc 0 in 3 s
+  [a1review] cutover -> rc 0 in 4 s
+  [a1review] arm A1 -> rc 0 in 44 s
+PASS RED a1review: no passed receipt and no workload after an unreviewed A1 disk class (STOP before burst1)
+SUMMARY pass=14 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r5.pPXYLE kept)
+rc=0
