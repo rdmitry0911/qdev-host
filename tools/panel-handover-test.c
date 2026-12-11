@@ -1124,6 +1124,7 @@ int main(int argc, char **argv)
         if (M->holder == p120) request_within("120", "panel release", r, sizeof(r), 5000);
         request_within("120", "panel take", r, sizeof(r), 5000);
         check(M->holder == p120 && !strcmp(owner(), "120\n"), "PH-39a a later normal take works: '%s'", r);
+        check_worker_failure("120", p120, KX_LEASE, "panel lease DP-1", KP_LATCH_LEASE, "owner", p120, "120\n", "PH-39e");
         check_worker_failure("120", p120, KX_RELEASE, "panel release", KP_LATCH_CRTC_OFF, "owner", p120, "120\n", "PH-39b");
         if (M->holder == p120) request_within("120", "panel release", r, sizeof(r), 5000);
 

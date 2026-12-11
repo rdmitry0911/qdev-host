@@ -1280,6 +1280,7 @@ static void *kx_thread(void *data)
 static void kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
+    kx.t_thread = 0;
     kx.scanout_owed = kx.cursor_owed = false;
     kx.held = kind != KX_HANDBACK;
     if (kx.held) {
@@ -1289,9 +1290,16 @@ static void kx_begin(kx_kind_t kind, void *client)
     if (client) ((ctl_t *)client)->busy = true;  /* this client's later lines wait for the reply */
     int e = pthread_create(&kx.thread, NULL, kx_thread, NULL);
     kx.threaded = e == 0;
-    if (!kx.threaded) {                            /* no thread: as before, on this loop */
-        LOG("kms: panel %s: no thread (%s): on the main loop", kx_name(kind), strerror(e));
-        kx_thread(NULL);
+    if (!kx.threaded) {
+        /* No callback can run on this loop between the hold and this failed create, so no sink work is owed yet.
+         * Undo the hold and fail in place: the caller's control loop continues with any queued commands. */
+        if (kx.held) { kms_unhold(kms); kx.held = false; }
+        kx.kind = KX_NONE; kx.client = NULL;
+        LOG("kms: panel %s: cannot start thread (%s); transition not started", kx_name(kind), strerror(e));
+        if (client) {
+            ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
+            ((ctl_t *)client)->busy = false;
+        }
     }
 }
 /* L118 U5: the reply to "panel lease NAME" (lfd: kms_lease's result; closed here) */
