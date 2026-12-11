@@ -305,41 +305,38 @@ void pvg_irq_line_reset(PvgIrqLine *l)
     l->mapper_known = false;   /* B'': a new client or a reset device: the guest's observed RING_RD is not known */
 }
 
-/* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level from the value the
- * guest last observed in RING_RD.  Only 64-bit accesses record it: the stock arm64e mapper reads and writes RING_RD
- * with single 64-bit accesses (device_interrupt_gated @0xfffffe0008500740, its bring-up stores); a 4-byte access
- * sees half of the counter, so the value becomes unknown and the line falls back to the raise/ack decision. */
-void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write)
-{
-    (void)is_write;   /* the value read (the guest now holds it) or written (the bring-up store) */
-    if (l->mode == PVG_IRQ_MODE_MSI || offset != PVG_INTX_ACK_RING_RD) {
-        return;
-    }
-    if (size != 8) {
-        l->mapper_known = false;
-        return;
-    }
-    l->mapper_known = true;
-    l->mapper_seen = value;
-}
-
-/* 12-11 ruling condition 1, RED commit: the observation API with the reviewed head's (8d70ca4) semantics - every
- * 64-bit payload observed, whether served, refused or ignored.  The GREEN commit replaces them. */
+/* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level from the RING_RD value
+ * the guest holds.  The stock arm64e mapper reads and writes RING_RD with single 64-bit accesses
+ * (device_interrupt_gated @0xfffffe0008500740, its bring-up stores of 0).  An observation is taken only on the
+ * applicable MMIO terminal (12-11 ruling condition 1): a served 64-bit read, or the bring-up zero store that QMetal
+ * accepted (admitted, and the readback is 0: Mapper::mmio_write(REG_RING_RD) stores only while no ring is mapped).
+ * A refused read (its all-ones reply is no counter value) or a 4-byte access (half of the counter) makes the value
+ * unknown, so the line falls back to the raise/ack decision; any other store leaves the observation unchanged. */
 void pvg_irq_line_mapper_load(PvgIrqLine *l, bool served, uint64_t value)
 {
-    (void)served;
-    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 8, value, false);
+    if (l->mode == PVG_IRQ_MODE_MSI) {
+        return;
+    }
+    l->mapper_known = served;
+    if (served) {
+        l->mapper_seen = value;
+    }
 }
 
 void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, bool readback_valid, uint64_t readback)
 {
-    (void)admitted; (void)readback_valid; (void)readback;
-    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 8, value, true);
+    if (l->mode == PVG_IRQ_MODE_MSI || !admitted || value != 0 || !readback_valid || readback != 0) {
+        return;
+    }
+    l->mapper_known = true;
+    l->mapper_seen = 0;
 }
 
 void pvg_irq_line_mapper_partial(PvgIrqLine *l)
 {
-    pvg_irq_line_bar0_served(l, PVG_INTX_ACK_RING_RD, 4, 0, false);
+    if (l->mode != PVG_IRQ_MODE_MSI) {
+        l->mapper_known = false;
+    }
 }
 
 bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
@@ -349,7 +346,6 @@ bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample 
         return false;
     }
     smp->due = true;
-    smp->raise_seq = l->intx.raise_seq;
     smp->gen = l->gen;
     return true;
 }
@@ -365,16 +361,18 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
         return 0;                             /* it is discarded below */
     }
     if (!mask && smp && smp->due && smp->valid && l->mapper_known && smp->gen == l->gen) {
-        /* a completion the guest has not observed; or a raise between the sample and now, whose completion the
-         * sample may have missed (QMetal advances RING_RD before raising): conservatively pending */
-        pending = smp->ring_rd > l->mapper_seen || l->intx.raise_seq != smp->raise_seq;
+        /* only the mapper counter establishes the override (12-11 ruling condition 2): a completion the guest has
+         * not observed.  The mapper doorbell drains in-line on the dispatcher thread that also runs this UNMASK, so
+         * no mapper completion lands between the sample and now; a non-mapper raise in that interval is decided by
+         * the raise/ack rule below. */
+        pending = smp->ring_rd > l->mapper_seen;
     }
     by_rule = l->intx.raise_seq != l->intx.signalled_seq && !pvg_intx_all_acked(&l->intx);
     if (!pvg_intx_set_mask_pending(&l->intx, mask, pending)) {
         return 0;
     }
     if (!mask && pending && !by_rule) {
-        l->mapper_reasserts++;              /* a re-assert the raise/ack rule alone would not have made */
+        l->mapper_reasserts++;              /* an additional re-assert decision, counted before signalling */
     }
     if (can_signal) {
         return pvg_irq_line_note(l, l->trigger(l->host, 0), PVG_INTX_PATH_UNMASK);

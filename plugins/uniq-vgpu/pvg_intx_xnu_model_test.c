@@ -3,8 +3,9 @@
  * pvg_intx_xnu_model_test: storm/loss model of the arm64 F5 INTx path (D-ARM64-WAKE-WS-HANG, B'').
  *
  * Production code under test: qdev-host's INTx line, plugins/uniq-vgpu/pvg-intx.c (pvg_irq_line_raise,
- * pvg_irq_line_bar0_read, and, unless PVG_MODEL_MAIN, pvg_irq_line_bar0_served / pvg_irq_line_mapper_sample_begin /
- * pvg_irq_line_mask_sampled; with PVG_MODEL_MAIN, main 1737bb5's pvg_irq_line_mask).
+ * pvg_irq_line_bar0_read, and, unless PVG_MODEL_MAIN, pvg_irq_line_mapper_load / _store /
+ * pvg_irq_line_mapper_sample_begin / pvg_irq_line_mask_sampled; with PVG_MODEL_MAIN, main 1737bb5's
+ * pvg_irq_line_mask).
  *
  * Boundary doubles (explicit scope; NOT guest, KVM, GPU or end-to-end evidence):
  *   - libvfio-user: vfu_irq_trigger_index() = INTx (the client enabled INTx); the setup entry points abort.
@@ -99,16 +100,15 @@ static uint64_t glue_read_ring_rd64(Model *m)
 {
     uint64_t v = m->ring_rd;                                         /* qword path: no acknowledgement hook */
 #ifndef PVG_MODEL_MAIN
-    pvg_irq_line_bar0_served(&m->line, PVG_INTX_ACK_RING_RD, 8, v, false);
+    pvg_irq_line_mapper_load(&m->line, true, v);                     /* a served read */
 #endif
     return v;
 }
 static void glue_write_ring_rd64(Model *m, uint64_t v)
 {
+    m->ring_rd = v;                       /* the bring-up store, no ring mapped yet: QMetal stores it */
 #ifndef PVG_MODEL_MAIN
-    pvg_irq_line_bar0_served(&m->line, PVG_INTX_ACK_RING_RD, 8, v, true);
-#else
-    (void)m; (void)v;
+    pvg_irq_line_mapper_store(&m->line, true, v, true, m->ring_rd);   /* admitted, the glue's readback */
 #endif
 }
 static void glue_unmask(Model *m)

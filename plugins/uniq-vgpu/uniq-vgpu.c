@@ -2796,16 +2796,23 @@ static bool pvg_mapper_window_qword(loff_t off, size_t count)
            (uint64_t)off + 8 <= PVG_MAPPER_WINDOW_END;
 }
 
-static uint64_t pvg_mmio_read64(PvgState *s, uint32_t offset)
+/* *served (optional) = the read was admitted and served (false: refused, the reply is all ones) */
+static uint64_t pvg_mmio_read64(PvgState *s, uint32_t offset, bool *served)
 {
     PvgHostWork owner;
     PvgMmioCall call = { .state = s, .offset = offset, .size = 8 };
 
+    if (served) {
+        *served = false;
+    }
     if (!pvg_mmio_admit(s, &owner)) {
         return ~0ull;
     }
     pvg_host_work_invoke(&owner, pvg_mmio_read_call, &call);
     pvg_host_work_unref(&owner);
+    if (served) {
+        *served = true;
+    }
     return call.value;
 }
 
@@ -2838,16 +2845,18 @@ static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value)
     return true;
 }
 
-static void pvg_mmio_write64(PvgState *s, uint32_t offset, uint64_t value)
+/* Returns true when the write was admitted and passed to QMetal (false: refused and dropped). */
+static bool pvg_mmio_write64(PvgState *s, uint32_t offset, uint64_t value)
 {
     PvgHostWork owner;
     PvgMmioCall call = { .state = s, .offset = offset, .value = value, .size = 8 };
 
     if (!pvg_mmio_admit(s, &owner)) {
-        return;
+        return false;
     }
     pvg_host_work_invoke(&owner, pvg_mmio_write_call, &call);
     pvg_host_work_unref(&owner);
+    return true;
 }
 
 /* BAR0, on the host's vfio-user thread. Fork MemoryRegionOps: valid 4..8
@@ -2877,20 +2886,32 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
         return (ssize_t)count;
     }
     if (pvg_mapper_window_qword(off, count)) {
-        uint64_t q;
+        bool ring_rd = s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off == PVG_INTX_ACK_RING_RD;
+        bool done, rb_valid = false;
+        uint64_t q, rb = 0;
 
         if (is_write) {
             memcpy(&q, buf, 8);
-            pvg_mmio_write64(s, (uint32_t)off, q);
+            done = pvg_mmio_write64(s, (uint32_t)off, q);
+            if (ring_rd && done && q == 0) {
+                /* B'': QMetal stores RING_RD only while no ring is mapped; a zero store is the stock bring-up
+                 * initialization only if it took effect */
+                rb_valid = pvg_mapper_ring_rd_sample(s, &rb);
+            }
         } else {
-            q = pvg_mmio_read64(s, (uint32_t)off);
+            q = pvg_mmio_read64(s, (uint32_t)off, &done);
             memcpy(buf, &q, 8);
         }
-        if (s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off == PVG_INTX_ACK_RING_RD) {
-            /* D-ARM64-WAKE-WS-HANG B'': the stock mapper's 64-bit RING_RD access, after it is served: the value
-             * the guest now observes (pvg-intx.h PvgIrqLine.mapper_*) */
+        if (ring_rd) {
+            /* D-ARM64-WAKE-WS-HANG B'': the stock mapper's 64-bit RING_RD access, after its terminal: a served read
+             * or the confirmed zero initialization is the value the guest holds; a refused read makes it unknown;
+             * other stores are no observation (pvg-intx.h pvg_irq_line_mapper_load/_store; the reply is unchanged) */
             pthread_mutex_lock(&s->irq_lock);
-            pvg_irq_line_bar0_served(&s->irq_line, (uint32_t)off, 8, q, is_write);
+            if (is_write) {
+                pvg_irq_line_mapper_store(&s->irq_line, done, q, rb_valid, rb);
+            } else {
+                pvg_irq_line_mapper_load(&s->irq_line, done, q);
+            }
             pthread_mutex_unlock(&s->irq_lock);
         }
         return (ssize_t)count;
@@ -2914,7 +2935,7 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
         if (s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off + i == PVG_INTX_ACK_RING_RD) {
             /* B'': a 4-byte RING_RD access sees half of the 64-bit counter: its observed value becomes unknown */
             pthread_mutex_lock(&s->irq_lock);
-            pvg_irq_line_bar0_served(&s->irq_line, (uint32_t)off + i, 4, v, is_write);
+            pvg_irq_line_mapper_partial(&s->irq_line);
             pthread_mutex_unlock(&s->irq_lock);
         }
     }
