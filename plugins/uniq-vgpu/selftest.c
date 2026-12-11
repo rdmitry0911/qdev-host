@@ -61,8 +61,16 @@
 #include <elf.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/time.h>
 #include "qdp.h"
 #include "qmu/pvg_regs.h"
+/* D-SELFTEST-MSI-TRIGGER-INDEX: the in-process vfio-user client of the native plugin tests (VERSION, SET_IRQS).  Its
+ * region-read helper rd() is renamed here: the selftest's rd() reads BAR0 through the plugin's callback. */
+#define rd vfu_mini_rd
+#include "vfu_mini_client.h"
+#undef rd
 /* The A64V step needs QMetal's vendored apple-virgl shared ABI with the ARM64-G2 verdict window (QMetal >= e545ae666).
  * Against older QMetal headers (for example 17f8d719e, without avgl/avgl_a64_verdict.h) the generic selftest builds
  * and runs as before; only --a64v-reload is unavailable and fails explicitly. */
@@ -113,7 +121,7 @@ int vfu_setup_region(vfu_ctx_t *ctx, int idx, size_t size, vfu_region_access_cb_
 }
 
 /* ------------------------------------------------ host services double */
-static int irq_calls, irq_delivered, frame_calls, cursor_calls, msi_enabled;
+static int irq_calls, irq_delivered, frame_calls, cursor_calls;
 static int in_quiesce, irq_in_quiesce;
 static uint64_t last_seq;
 static int refusals, plugin_errors, qmetal_errors, log_lines;
@@ -137,14 +145,110 @@ static int display_ppi_lines;
 static char last_display_ppi[4096];
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ---------------------------------- the client's MSI enable (D-SELFTEST-MSI-TRIGGER-INDEX)
+ * An irq=msi raise is signalled only while the client has MSI enabled, which the plugin reads as
+ * vfu_irq_trigger_index() (D-PVG-MSI-DISABLED-RAISE, qdev-host 1737bb5; reference QEMU hw/display/apple-gfx-pci.m
+ * apple_gfx_pci_raise_interrupt: msi_notify only if msi_enabled).  A VM's client enables MSI with
+ * SET_IRQS(MSI, TRIGGER, eventfd) (QEMU vfio_msi_enable) and disables it with SET_IRQS(MSI, TRIGGER, DATA_NONE,
+ * count 0) (vfio_msi_disable).  The selftest is that client: it connects to the context's socket and sends exactly
+ * those requests (vfu_mini_client.h).  The server side of each request runs on a helper thread for that request
+ * only, so the context is never served while the main thread drives BAR0 (qdev-host serves both from its one main
+ * loop).  host_irq_trigger then signals through the real vfu_irq_trigger(), as qdev-host does. */
+static vfu_ctx_t *irq_ctx;        /* atomic: the realized context host_irq_trigger signals through */
+static int msi_efd = -1;          /* the client's MSI trigger eventfd */
+static bool client_attached;
+
+typedef struct { vfu_ctx_t *ctx; bool attach; int err; } SrvStep;
+
+static void *srv_step(void *arg)  /* the server side of the attach (VERSION) or of one request; at most ~5 s */
+{
+    SrvStep *s = arg;
+
+    s->err = ETIMEDOUT;
+    for (int i = 0; i < 5000; i++) {
+        struct pollfd p = { vfu_get_poll_fd(s->ctx), POLLIN, 0 };
+        int r = s->attach ? vfu_attach_ctx(s->ctx) : vfu_run_ctx(s->ctx);
+
+        if (s->attach ? r == 0 : r > 0) {
+            s->err = 0;
+            break;
+        }
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            s->err = errno;
+            break;
+        }
+        (void)poll(&p, 1, 1);
+    }
+    return NULL;
+}
+
+/* vfu_mini_connect() with a 5 s receive bound, so a server that never answers ends the run (recv_all exits) */
+static int client_attach(vfu_ctx_t *ctx, const char *path)
+{
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    struct timeval tv = { 5, 0 };
+    SrvStep a = { ctx, true, 0 };
+    pthread_t t;
+
+    pthread_create(&t, NULL, srv_step, &a);
+    sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    if (sock < 0 || setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        connect(sock, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        fprintf(stderr, "client: connect %s: %s\n", path, strerror(errno));
+        exit(2);
+    }
+    msg_id = 0;
+    negotiate();
+    pthread_join(t, NULL);
+    client_attached = a.err == 0;
+    return a.err ? -a.err : 0;
+}
+
+/* The client enables (on) or disables MSI on ctx: 0, or -errno (the server's error first) */
+static int client_msi(vfu_ctx_t *ctx, const char *path, bool on)
+{
+    SrvStep s = { ctx, false, 0 };
+    pthread_t t;
+    int r;
+
+    if (!client_attached && (r = client_attach(ctx, path)) < 0) {
+        return r;
+    }
+    if (on && msi_efd < 0) {
+        msi_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    }
+    pthread_create(&t, NULL, srv_step, &s);
+    r = TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, on ? msi_efd : -1) < 0 ? -errno : 0;
+    pthread_join(t, NULL);
+    return s.err ? -s.err : r;
+}
+
+/* A counter from the plugin's backend report ("key=N"), or -1 */
+static long long report_count(const qdp_device_ops *ops, void *priv, const char *key)
+{
+    char rep[4096] = "";
+    const char *p;
+
+    if (!ops->backend_report || !ops->backend_report(priv, rep, sizeof(rep)) || !(p = strstr(rep, key))) {
+        return -1;
+    }
+    return strtoll(p + strlen(key), NULL, 10);
+}
+
 static int host_irq_trigger(void *host, uint32_t subindex)
 {
-    int rc;
+    vfu_ctx_t *c = __atomic_load_n(&irq_ctx, __ATOMIC_ACQUIRE);
+    int rc = -EINVAL;
 
+    /* as qdev-host's host_irq_trigger: the real vfu_irq_trigger() once the context is realized; ENOENT (the client
+     * set no eventfd for the index) is -EINVAL; irq_delivered counts the signalled ones (qdev-host's irq_ok) */
+    if (c) {
+        rc = vfu_irq_trigger(c, subindex) < 0 ? (errno == ENOENT ? -EINVAL : -errno) : 0;
+    }
     pthread_mutex_lock(&host_lock);
     irq_calls++;
     irq_in_quiesce += in_quiesce;
-    rc = msi_enabled && subindex == 0 ? 0 : -EINVAL;
     if (!rc) {
         irq_delivered++;
     }
@@ -883,6 +987,9 @@ int main(int argc, char **argv)
           bar0_size, bar0_flags, bar0_fd);
     r = vfu_realize_ctx(ctx);
     CHECK(r == 0, "vfu_realize_ctx %d", r);
+    if (r == 0) {
+        __atomic_store_n(&irq_ctx, ctx, __ATOMIC_RELEASE);   /* qdev-host: vfu_realized */
+    }
 
     /* 3. config space */
     cfg = (uint8_t *)vfu_pci_get_config_space(ctx);
@@ -1283,8 +1390,7 @@ int main(int argc, char **argv)
         ops->dma_register(priv, &c);
     }
 
-    /* 5. init registers */
-    msi_enabled = 0;
+    /* 5. init registers; MSI is disabled: no client has set an MSI eventfd (vfu_irq_trigger_index -1) */
     printf("INFO PROTOCOL_VERSION initial 0x%x\n", rd(PVG_REG_PROTOCOL_VERSION));
     CHECK(rd(PVG_REG_DISPLAY_PORT_COUNT) == 1, "DISPLAY_PORT_COUNT %u", rd(PVG_REG_DISPLAY_PORT_COUNT));
     CHECK(rd(PVG_REG_IOSFC_CAPS) == 3, "IOSFC_CAPS 0x%x", rd(PVG_REG_IOSFC_CAPS));
@@ -1490,7 +1596,9 @@ int main(int argc, char **argv)
         const uint64_t fifo_gpa = B_IOVA + 0x100000, shared_gpa = A_IOVA + 0x100000;
         uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
         uint32_t nop[3] = { 0x03 /* NOP, no barriers */, 12, 0x1234 };
-        int before = get_int(&refusals), irq0 = get_int(&irq_calls);
+        int before = get_int(&refusals), irq0 = get_int(&irq_calls), msi_on;
+        const long long mdr0 = report_count(ops, priv, "irq_msi_disabled_raises=");
+        long long mdr = mdr0;
         uint32_t stamp, ev;
 
         wr(PVG_REG_SHARED_STATE_PFN, (uint32_t)(shared_gpa >> 12));
@@ -1509,22 +1617,26 @@ int main(int argc, char **argv)
         wr(PVG_REG_FIFO_WRITE, 12);
         CHECK(wait_reg(PVG_REG_FIFO_READ, 12, 5.0), "root FIFO NOP consumed: FIFO_READ %u",
               rd(PVG_REG_FIFO_READ));
-        for (int i = 0; i < 5000 && get_int(&irq_calls) == irq0; i++) {
+        /* the completion's raise, with MSI disabled: not signalled, counted in the backend report
+         * (D-PVG-MSI-DISABLED-RAISE: no irq_trigger call, as apple-gfx-pci.m makes no msi_notify) */
+        for (int i = 0; i < 5000 && mdr0 >= 0 && (mdr = report_count(ops, priv, "irq_msi_disabled_raises=")) == mdr0;
+             i++) {
             usleep(1000);
         }
         memcpy(&stamp, fifo, 4);
         CHECK(stamp == 0x1234, "completion stamp 0x%x written to guest memory at "
               "file offset 0x%llx (GPA 0x%llx)", stamp,
               (unsigned long long)(B_FILE_OFF + 0x100000), (unsigned long long)fifo_gpa);
-        CHECK(get_int(&irq_calls) > irq0 && get_int(&irq_delivered) == 0,
-              "IRQ raised through irq_trigger (%d calls) and dropped with MSI disabled",
-              get_int(&irq_calls) - irq0);
+        CHECK(mdr0 >= 0 && mdr > mdr0 && get_int(&irq_calls) == irq0 && get_int(&irq_delivered) == 0 &&
+              vfu_irq_trigger_index(ctx) == -1,
+              "IRQ raised with MSI disabled and not signalled: irq_msi_disabled_raises +%lld, %d irq_trigger calls, "
+              "trigger index %d", mdr - mdr0, get_int(&irq_calls) - irq0, vfu_irq_trigger_index(ctx));
         ev = rd(PVG_REG_EVENT_STAMPS);
         CHECK((ev & 1) && rd(PVG_REG_EVENT_STAMPS) == 0,
               "EVENT_STAMPS read-and-clear: 0x%x, then 0", ev);
 
-        /* second NOP with MSI enabled by the "guest" */
-        msi_enabled = 1;
+        /* second NOP with MSI enabled by the client (QEMU vfio_msi_enable: SET_IRQS(MSI, TRIGGER, eventfd)) */
+        msi_on = client_msi(ctx, sock, true);
         irq0 = get_int(&irq_calls);
         nop[2] = 0x1235;
         memcpy(fifo + 0x1000 + 12, nop, sizeof(nop));
@@ -1535,8 +1647,11 @@ int main(int argc, char **argv)
             usleep(1000);
         }
         memcpy(&stamp, fifo, 4);
-        CHECK(stamp == 0x1235 && get_int(&irq_delivered) >= 1,
-              "stamp 0x%x, MSI delivered (%d delivered)", stamp, get_int(&irq_delivered));
+        CHECK(msi_on == 0 && vfu_irq_trigger_index(ctx) == VFU_DEV_MSI_IRQ && stamp == 0x1235 &&
+              get_int(&irq_delivered) >= 1,
+              "stamp 0x%x, MSI delivered (%d delivered; client MSI enable %d, trigger index %d, eventfd count %llu)",
+              stamp, get_int(&irq_delivered), msi_on, vfu_irq_trigger_index(ctx),
+              (unsigned long long)take(msi_efd));
         (void)rd(PVG_REG_EVENT_STAMPS);
         CHECK(wait_refusals(before + 1) == before, "no guest memory refused during FIFO init "
               "and processing (%d refusals)", get_int(&refusals) - before);
@@ -1829,7 +1944,8 @@ int main(int argc, char **argv)
         nop[2] = 0x4301;
         memcpy(guest + fifo2 + 0x1000, nop, sizeof(nop));
         memset(guest + fifo2, 0, 4);
-        msi_enabled = 1;
+        /* the rebooted guest's driver enables MSI again: the client's SET_IRQS(MSI, TRIGGER, eventfd) */
+        const int msi2 = client_msi(ctx, sock, true);
         irq0 = get_int(&irq_delivered);
         wr(PVG_REG_FIFO_WRITE, 12);
         CHECK(wait_reg(PVG_REG_FIFO_READ, 12, 5.0),
@@ -1840,8 +1956,9 @@ int main(int argc, char **argv)
         /* The completion stamp's memory readback is NOT asserted: steps 6/7b already fail on
          * unmodified main (QMetal cbc1c006d no longer writes the NOP stamp where this selftest
          * reads it; 4 pre-existing failures), so only the MSI that signals it is checked. */
-        CHECK(get_int(&irq_delivered) > irq0, "boot 2: completion MSI delivered (+%d)",
-              get_int(&irq_delivered) - irq0);
+        CHECK(msi2 == 0 && get_int(&irq_delivered) > irq0,
+              "boot 2: completion MSI delivered (+%d; client MSI enable %d, trigger index %d)",
+              get_int(&irq_delivered) - irq0, msi2, vfu_irq_trigger_index(ctx));
         (void)rd(PVG_REG_EVENT_STAMPS);
 
         /* a doorbell already posted inside QMetal when the host quiesces for the reset: the

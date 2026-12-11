@@ -361,7 +361,7 @@ plugins/uniq-vgpu/stub_unloadable.so: plugins/uniq-vgpu/stub_unloadable.c
 # Self-test of the uniq-vgpu plugin on a vfu context without a VM (see
 # plugins/uniq-vgpu/README.md). Runs the real libmlapi; select the Vulkan
 # driver with VK_ICD_FILENAMES (e.g. lavapipe) when no GPU should be used.
-plugins/uniq-vgpu/selftest: plugins/uniq-vgpu/selftest.c qdp.h $(VFU_DEP)
+plugins/uniq-vgpu/selftest: plugins/uniq-vgpu/selftest.c plugins/uniq-vgpu/vfu_mini_client.h qdp.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -pthread -rdynamic -I. -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) -o $@ $< \
 	    $(VFU_LIBS) -ldl
 
