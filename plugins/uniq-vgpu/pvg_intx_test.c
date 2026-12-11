@@ -1481,6 +1481,103 @@ static void part_debt(void)
          "covers F-1 for the mapper: X2; the GPU's read-and-clear EVENT_STAMPS gives qdev-host no exact level)");
 }
 
+/* ------------------------------------------------------------------------------------------------ Part XD
+ * L126 qualification (ruling 20261211T082210Z): the IOSurface mapper torn down with a completion unread.
+ * Reference (AppleParavirtIOSurface 25G83 arm64e, pvg-reference-truth/20261128-arm64e-25G83 .../functions):
+ *  - IOSurfaceParavirtMapperDevice::stop @0xfffffe0008500848, its gated block @0xfffffe00085008d8:
+ *    removeEventSource(gate), IES->disable (vtable+0x178), removeEventSource(IES); no device register access.
+ *    free @0xfffffe00084ffebc releases memory only.  After stop the guest never reads RING_RD again (its only read is
+ *    device_interrupt_gated @0xfffffe0008500740, run by the removed IES).
+ *  - start @0xfffffe00084fff5c programs the ring with 64-bit stores: +0x1000 base, +0x1010 table, +0x1018 WR = 0,
+ *    +0x1020 RD = 0, +0x1008 size (BAR0 0x1230, 0x1240, 0x1248, 0x1250, 0x1238).
+ *  - The reference device (VZ) delivers mapper completions as edges on the mapper's own SPI: once its IES is
+ *    removed, an unread completion is at most one latched edge on a vector nobody enables, and no other line sees it.
+ * F5 (one level SPI 0x25 shared by gfx, iosurface-mapper, uvg-gl): XNU's IOSharedInterruptController re-enables the
+ * parent once the remaining vectors are enabled again (unregisterInterrupt), so the GPU handler keeps servicing and
+ * EOIing the line.  QMetal 4bb0eab1f keeps its mapper (and RING_RD) across a device reset; a RING_RD store is taken
+ * only while no ring is mapped (Mapper::mmio_write; set_ring_base unmaps, set_ring_size maps). */
+static void x_start_ring(Dev *d)                     /* the stock start's register sequence (no device reset) */
+{
+    __atomic_store_n(&d->ring_mapped, false, __ATOMIC_RELEASE);   /* +0x1000 base: QMetal set_ring_base unmaps */
+    wr64(0x1230, 0x10000);
+    wr64(0x1240, 0x20000);                                         /* +0x1010 descriptor table */
+    wr64(0x1248, 0);                                               /* +0x1018 RING_WR = 0 */
+    wr64(0x1250, 0);                                               /* +0x1020 RING_RD = 0 (stored: no ring mapped) */
+    wr64(0x1238, 64);                                              /* +0x1008 size: QMetal set_ring_size maps */
+    __atomic_store_n(&d->ring_mapped, true, __ATOMIC_RELEASE);
+}
+static int x_serviced_eois(Dev *d, int rfd, int ei, int n)  /* the GPU handler reads its status, the line is EOI'd */
+{
+    int re = 0;
+
+    for (int i = 0; i < n; i++) {
+        (void)rd(0, 0x1018, 4);
+        (void)eoi_resample(d, rfd);
+        re += (int)take(ei);
+    }
+    return re;
+}
+static void part_x_teardown(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-mapper-teardown.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), re;
+    PvgIrqLine l;
+    uint64_t m0;
+
+    printf("== XD: B'' mapper teardown with an unread completion (L126 qualification)\n");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0,
+          "XD0 INTx enabled, KVM order MASK, resamplefd, UNMASK");
+    (void)take(ei);
+    x_start_ring(d);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 0, "XD0b the stock start's ring programming: observed RING_RD 0");
+    x_complete(d);
+    check(take(ei) == 1, "XD1a completion 1: ASSERT");
+    /* the mapper stops before its action reads RING_RD: no register access, its IES removed; only the GPU handler
+     * services the shared line from here on, and no raise follows */
+    m0 = x_line(d).mapper_reasserts;
+    re = x_serviced_eois(d, rfd, ei, 8);
+    l = x_line(d);
+    check(re == 0, "XD1 torn-down mapper, 8 GPU-serviced EOIs with no raise: the unread completion asserts the shared "
+          "line %d times, %" PRIu64 " mapper overrides (reference: VZ edge on the mapper's own SPI, nothing)", re,
+          l.mapper_reasserts - m0);
+
+    /* the same device, a new mapper instance (its start, no device reset): the zero store ends the condition */
+    x_start_ring(d);
+    l = x_line(d);
+    re = x_serviced_eois(d, rfd, ei, 4);
+    check(l.mapper_known && l.mapper_seen == 0 && __atomic_load_n(&d->ring_rd, __ATOMIC_ACQUIRE) == 0 && re <= 1 &&
+          x_serviced_eois(d, rfd, ei, 4) == 0,
+          "XD2 re-map without a device reset (start: base, table, WR 0, RD 0, size): observed 0, RING_RD 0; at most "
+          "the assertion already pending is delivered (%d), then nothing", re);
+    x_complete(d);
+    check(take(ei) == 1 && rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0,
+          "XD2b after the re-map a completion asserts, the mapper reads it, EOI: down (normal operation)");
+
+    /* a device reset while a completion is unread: the plugin's reset (pvg_reset -> pvg_irq_line_reset) */
+    x_complete(d);
+    check(take(ei) == 1, "XD3a completion 2: ASSERT; the mapper stops before reading it");
+    m0 = x_line(d).mapper_reasserts;
+    f_reset(d);
+    l = x_line(d);
+    re = x_serviced_eois(d, rfd, ei, 4);
+    check(!l.mapper_known && !l.intx.asserted && re == 0 && x_line(d).mapper_reasserts == m0,
+          "XD3 device reset with the completion unread: unknown, the line deasserted, 4 EOIs: %d assertions, no "
+          "mapper override (no stuck line, no spurious re-assert)", re);
+    check(__atomic_load_n(&d->ring_rd, __ATOMIC_ACQUIRE) == 2, "XD3b QMetal keeps RING_RD 2 across the reset");
+    x_start_ring(d);
+    l = x_line(d);
+    check(l.mapper_known && l.mapper_seen == 0 && __atomic_load_n(&d->ring_rd, __ATOMIC_ACQUIRE) == 0 &&
+          x_serviced_eois(d, rfd, ei, 4) == 0,
+          "XD4 re-map after the reset: RING_RD 0, observed 0, EOIs: nothing (the stale 2 is not pending)");
+    x_complete(d);
+    check(take(ei) == 1 && rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0,
+          "XD4b a completion after the re-map: ASSERT, read, EOI down");
+    close(ei);
+    (void)stop_dev(d);
+    close(rfd);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -1501,6 +1598,7 @@ int main(int argc, char **argv)
     part_x_mapper(argc > 1 ? argv[1] : dir);
     part_x_terminal(argc > 1 ? argv[1] : dir);
     part_x_userspace(argc > 1 ? argv[1] : dir);
+    part_x_teardown(argc > 1 ? argv[1] : dir);
     part_debt();
     rmdir(dir);
     printf("pvg_intx_test: known debt outside B'': %d cases, %d red (not counted)\n", debt_cases, debt_red);
