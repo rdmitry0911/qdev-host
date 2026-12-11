@@ -1,0 +1,11 @@
+#!/bin/bash
+# L126 R4 offline harness: a DOUBLE of `pvesm path VOLID` (PVE storage manager; the only verb the monitor uses).
+# local-zfs:<name> -> $DBL_ZVOL/<name> (the stand: /dev/zvol/rpool/data/<name>); local:snippets/<name> -> $DBL_SNIP/<name>
+# (the stand: /var/lib/vz/snippets/<name>); anything else is refused like pvesm.  NOT PVE evidence.
+S=${DBL_ST:?}; printf '%s pvesm %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+[ "${1:-}" = path ] && [ $# = 2 ] || { echo "pvesm double: unsupported: $*" >&2; exit 2; }
+case $2 in
+  local-zfs:*) echo "${DBL_ZVOL:?}/${2#local-zfs:}";;
+  local:snippets/*) echo "${DBL_SNIP:?}/${2#local:snippets/}";;
+  *) echo "unable to parse volume ID '$2'" >&2; exit 255;;
+esac

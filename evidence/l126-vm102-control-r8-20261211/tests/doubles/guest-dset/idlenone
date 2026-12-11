@@ -1,0 +1,18 @@
+pmset rc=0
+P| System-wide power settings:
+P| Currently in use:
+P|  standby              0
+P|  Sleep On Power Button 1
+P|  hibernatefile        /var/vm/sleepimage
+P|  powernap             0
+P|  networkoversleep     0
+P|  disksleep            10
+P|  sleep                0
+P|  hibernatemode        0
+P|  ttyskeepawake        1
+P|  displaysleep         0
+P|  tcpkeepalive         1
+P|  womp                 1
+idle rc=1 idleTime=[2026-12-11 20:10:00.000 defaults[812:4242]  The domain/default pair of (com.apple.screensaver, idleTime) does not exist ]
+ioreg rc=0
+"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes,"kSCSecuritySessionID"=100006,"kCGSSessionSecureInputPID"=0,"kCGSSessionGroupIDKey"=20,"kCGSessionLoginDoneKey"=Yes,"kCGSSessionSystemSafeBoot"=No,"kCGSSessionUserNameKey"="dima","kCGSessionLongUserNameKey"="dima","kCGSSessionAuditIDKey"=100006,"kCGSSessionLoginwindowSafeLogin"=No,"kCGSSessionUserIDKey"=501})

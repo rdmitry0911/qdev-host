@@ -1,0 +1,3 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-11 10:00:05.001 E  WindowServer[151:2f1] [com.apple.SkyLight:default] CGXDisplayDidWakeNotification: no display
+2026-12-11 10:00:09.420 E  mds[88:4c2] (Spotlight) [com.apple.spotlightserver:Index] unrelated index error

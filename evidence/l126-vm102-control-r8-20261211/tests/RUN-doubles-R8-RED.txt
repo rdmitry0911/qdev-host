@@ -1,0 +1,51 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r8.Ix0dcq
+UNDER TEST: seq 727aa8ae2b9745d3 mon 6958a905c3ffb0cc GFIX=r6 SHAPE=blockdev EXPECT=red
+  [bootsleep] s0 -> rc 0 in 7 s
+  [bootsleep] s1 -> rc 0 in 3 s
+  [bootsleep] cutover -> rc 0 in 4 s
+  [bootsleep] arm A1 -> rc 0 in 52 s
+PASS bootsleep: the display was asleep from readiness (the first journal edge after readiness is the self-sleep, off)
+PASS RED bootsleep R8 (b): the endpoint OFF before burst1 is a STOP (rc 4) before the burst and without any guest display action
+  [sleepshot] s0 -> rc 0 in 7 s
+  [sleepshot] s1 -> rc 0 in 3 s
+  [sleepshot] cutover -> rc 0 in 4 s
+  [sleepshot] arm A1 -> rc 0 in 53 s
+PASS sleepshot: the sleep capture call returned a capture (ctl rc 0) after the sleep call
+PASS RED sleepshot R8 (a): a successful sleep capture is a STOP (arm rc 4; the sleep step's rc 9 = the display did not sleep): no sleep credit, no wake evidence
+  [nojournal] s0 -> rc 0 in 7 s
+  [nojournal] s1 -> rc 0 in 3 s
+  [nojournal] cutover -> rc 0 in 4 s
+  [nojournal] arm A1 -> rc 0 in 53 s
+PASS nojournal: the endpoint went OFF after the sleep call (no capture)
+PASS RED nojournal R8 (a): no journal asleep edge after the sleep call is a STOP (rc 4, dedge off), before the sleep phase
+  [nowakeedge] s0 -> rc 0 in 7 s
+  [nowakeedge] s1 -> rc 0 in 3 s
+  [nowakeedge] cutover -> rc 0 in 4 s
+  [nowakeedge] arm A1 -> rc 0 in 51 s
+PASS nowakeedge: the wake capture was taken
+PASS RED nowakeedge R8 (a): no journal awake edge after the wake call is a STOP (rc 4, dedge on); no wake credit
+  [repeatasleep] s0 -> rc 0 in 7 s
+  [repeatasleep] s1 -> rc 0 in 3 s
+  [repeatasleep] cutover -> rc 0 in 4 s
+  [repeatasleep] arm A1 -> rc 0 in 53 s
+PASS repeatasleep: the arm completes (rc 0) and the journal carries repeated asleep lines inside sleep1
+PASS RED repeatasleep R8 (d): a repeated asleep line is no edge: sleep1 and sleep2 steady OFF with no transition; display.tsv holds the real edges only
+  [dsetsleep] s0 -> rc 0 in 7 s
+  [dsetsleep] s1 -> rc 0 in 3 s
+  [dsetsleep] cutover -> rc 0 in 4 s
+  [dsetsleep] arm A1 -> rc 0 in 51 s
+PASS dsetsleep: the arm's boot checks passed (authenticated boot)
+PASS RED dsetsleep R8 (b): a missing owner setting (idle display sleep is not off) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+  [dsetidle] s0 -> rc 0 in 7 s
+  [dsetidle] s1 -> rc 0 in 3 s
+  [dsetidle] cutover -> rc 0 in 4 s
+  [dsetidle] arm A1 -> rc 0 in 53 s
+PASS dsetidle: the arm's boot checks passed (authenticated boot)
+PASS RED dsetidle R8 (b): a missing owner setting (idleTime is not 0) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+  [dsetlock] s0 -> rc 0 in 7 s
+  [dsetlock] s1 -> rc 0 in 3 s
+  [dsetlock] cutover -> rc 0 in 4 s
+  [dsetlock] arm A1 -> rc 0 in 53 s
+PASS dsetlock: the arm's boot checks passed (authenticated boot)
+PASS RED dsetlock R8 (b): a missing owner setting (screen_locked yes) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+SUMMARY pass=16 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r8.Ix0dcq kept)
