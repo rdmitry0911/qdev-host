@@ -1,0 +1,311 @@
+# DRY-R5: SEQ_DRY=1 output of l126-seq.sh 1d76e3dc8839628370b90a9f8be49c80c0a6e112e1e52da652c4a77c96dbe83a (regenerate: bash tests/dry-r5.sh)
+# <NAME> = bound at the fresh S0 ($K/params) or at the boot (PID, QPID, PSTART); [cap Ns c|m] = step cap and kind
+# (R5: a cap covers the step's 6 s teardown reserve: the producer runs CAP-6 s at most)
+# an arm's first step compares the arm with the next arm computed from the phase records: with no records (dry) it is A1
+# the dry exit prints the guarded-stop branch (an arm slot exists); its retry, post-release and no-slot branches are in the harness
+# C4 interval (R5 F6): tboot runs AFTER the settle and before workload; the settle is covered by that boot-wide query
+===== SEQ_DRY=1 l126-seq.sh s0
+ENTRY s0 (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+[cap 10s c] [ ! -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ]
+[cap 10s c] for t in socat flock timeout setsid sha256sum journalctl qm pvesm qemu-img python3 systemd-run ssh ssh-keyscan ssh-keygen ip ping cmp; do command -v $t >/dev/null || { echo MISSING $t; exit 1; }; done
+[cap 10s c] sha256sum /root/uvg/l126/bin/l126-seq.sh /root/uvg/l126/bin/l125-stand.sh /root/uvg/l126/bin/l125-procinv.py /root/uvg/l126/bin/l126-mon.py > /root/uvg/l126/s0-bound.sha && [ "$(sha256sum < /root/uvg/l126/bin/l125-stand.sh | cut -c1-64)" = 086b140a34073acaebb25c22b75c27728e51e7788af416cc1fc5877d0944aa04 ] && [ "$(sha256sum < /root/uvg/l126/bin/l125-procinv.py | cut -c1-64)" = f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1 ] && [ "$(sha256sum < /root/uvg/l126/bin/l126-mon.py | cut -c1-64)" = ae9d72a2122fe949caf822d7e2337fd02ade48c1769b95d0d878f120e71383db ]
+[cap 10s c] [ "$(cat /root/gl-arm64-lane/lock.state)" = released ] && [ ! -e /root/gl-arm64-lane/lock.owner ] && flock -n -o /root/uvg/.stand-102.lock true
+[cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py pending --ss /root/gl-arm64-lane/STAND-STATE.txt --ss /root/uvg/STAND-STATE.txt --out /root/uvg/l126/prior-pending.json
+[cap 20s c] o=$(systemctl list-units --all --plain --no-legend --no-pager 'intx-watch-102*' 'l126-*') && [ -z "$o" ] && [ "$(sha256sum < /root/uvg/intx-watch/intx-watch.py | cut -c1-64)" = 06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931 ]
+[cap 20s c] s=$(qm status 102) && [ "$s" = 'status: stopped' ] && [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = <DROPIN62_S0> ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/64-l117-isolation.conf ] && [ ! -e /etc/v-aux/seat.conf ]
+[cap 10s c] [ "$(sha256sum < /etc/qdev-host/units/102-gpu0r.env | cut -c1-64)" = <ENV102_S0> ] && [ "$(sha256sum < /etc/pve/qemu-server/102.conf | cut -c1-64)" = <CONF102_S0> ]
+[cap 20s c] grep -q QDEV_DISPLAY_ /etc/qdev-host/units/102-gpu0r.env; [ $? = 1 ] && e=$(systemctl show -p Environment qdev-host-device@102-gpu0r) && case "$e" in *QDEV_DISPLAY_*) false;; esac && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/90-l125-display-env.conf ]
+[cap 20s c] s=$(qm status 103) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@103-gpu0r) && [ "$(wc -l <<<"$u")" = 3 ] && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u" && [ ! -e /etc/systemd/system/qdev-host-device@104-gpu0r.service.d/55-uniq-vgpu-panel-failover.conf ]
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl s0-units
+[cap 20s c] systemctl cat qdev-host-device@102-gpu0r qdev-host-device@103-gpu0r qdev-host-device@104-gpu0r v-aux-seat > /root/uvg/l126/s0.txt && cat /etc/qdev-host/units/104-gpu0r.env >> /root/uvg/l126/s0.txt
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl s0-pin104 <S0_OC> <S0_OD>
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl s0-pin102
+[cap 600s c] python3 -I /root/uvg/l126/bin/l126-mon.py tuple-pin --vmid 102 --vmdir /var/lib/vz/images/102 --hook-vol local:snippets/qdev-host-hook.pl --hook-sha 91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b --qdevctl /usr/sbin/qdevctl --qdevctl-sha 3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d --vmjson /etc/qdev-host/vms/102.json --rc-pin /var/lib/qdev-host/tb/102.cfg=6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d --rc-pin /var/lib/qdev-host/mem/102.cfg=<RCMEM_S0> --out /root/uvg/l126/s0-tuple.json > /root/uvg/l126/s0-tuple.txt
+[cap 10s c] python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print("serial=socket" if j["serial0"]=="socket" else "serial=none")' /root/uvg/l126/s0-tuple.json > /root/uvg/l126/s0-serial.txt
+[cap 20s c] o=$(qm config 102) && nm=$(sed -n 's/^net0: [a-z0-9]*=\([0-9A-Fa-f:]*\),bridge=\([a-z0-9]*\).*/\1 \2/p' <<<"$o" | tr 'A-F' 'a-f') && read -r mac br <<<"$nm" && [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && [ "$br" = vmbr1 ] && (set -C; echo "10.99.0.131 $mac $br" > /root/uvg/l126/guest.id)
+[cap 20s c] [ ! -e /root/uvg/l126/guest.known_hosts ] && [ ! -e /root/uvg/l126/guest.hostkey.pin ] && [[ '<GUEST_HOSTKEY>' =~ ^[A-Za-z0-9+/]+=*$ ]] && printf '%s ssh-ed25519 %s\n' 10.99.0.131 '<GUEST_HOSTKEY>' > /root/uvg/l126/guest.known_hosts.tmp && fp=$(ssh-keygen -l -f /root/uvg/l126/guest.known_hosts.tmp | awk '{print $2}') && [ "$fp" = '<GUEST_FP>' ] && mv /root/uvg/l126/guest.known_hosts.tmp /root/uvg/l126/guest.known_hosts && chmod 444 /root/uvg/l126/guest.known_hosts && (set -C; echo "$fp $(sha256sum < /root/uvg/l126/guest.known_hosts | cut -c1-64)" > /root/uvg/l126/guest.hostkey.pin)
+[cap 300s c] find / -xdev \( -path /proc -o -path /sys -o -path /tmp -o -path /var/tmp -o -path /run \) -prune -o \( -name '*panelctl*' -o -name 'qdev-host-select*' \) -type f -exec sha256sum {} + > /root/uvg/l126/client-copies.txt && awk '{print $1}' /root/uvg/l126/client-copies.txt | sort -u > /root/uvg/l126/client-shas.txt
+[cap 60s c] set --; for d in /usr/local/bin /usr/local/sbin /usr/lib/uniq-vgpu /usr/libexec /usr/lib/systemd/system /etc/systemd /etc/udev /lib/udev/rules.d /root/uvg/*.sh; do [ -e "$d" ] && set -- "$@" "$d"; done; [ $# -ge 1 ] || exit 1; grep -rl -a -e qdev-panelctl -e 'panel take' -e 'panel status' -e 'panel release' -e 'control.sock' "$@" > /root/uvg/l126/callers.txt; [ $? -le 1 ]
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl inventory
+[cap 60s c] [ ! -e /etc/v-aux/seat.conf ] && /root/uvg/l126/bin/l126-seq.sh ctl seat-pin
+[cap 30s c] [ "$(sha256sum < /usr/local/bin/qdev-panelctl | cut -c1-64)" = <CLIENT_S0> ] && /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl <CLIENT_S0> pre
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl holders s0
+[cap 300s c] /root/uvg/l126/bin/l126-seq.sh ctl precheck /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 SHA256SUMS qdev/qdev-host=d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd qdev/plugins/uniq-vgpu.so=2f52fc1084c2568301c0674e8a9f8c1b9d0b114a7ef30066ec0b14be0aea4e85 qdev/qdev-disp=f3b8ebab1076a1b179c94b475ba16b06e9020698b3bcbde1aaf68442dc090055 qdev/qdev-panelctl=481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b
+[cap 10s c] (set -C; echo "s0 recorded $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s0.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh s1
+ENTRY s1 (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+[cap 10s c] [ -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ] && [ ! -e /root/uvg/l126/phase/deadline ]
+[cap 10s c] (set -C; echo $(( $(date +%s) + 10500 )) > /root/uvg/l126/phase/deadline)
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl lock-take 'VM 102 L126 B-double-prime INTx control (A/B/A/B SMOKE-28 vs main 3188f8e)'
+[cap 10s c] c=$(cat /root/uvg/l126/lock.claim) && [ -n "$c" ] && [ "$(cat /root/gl-arm64-lane/lock.state)" = held ] && [ "$(cat /root/gl-arm64-lane/lock.owner)" = "L126 $c" ] && (set -C; echo "claim $c deadline $(cat /root/uvg/l126/phase/deadline)" > /root/uvg/l126/phase/claim.done)
+[cap 10s c] printf '%s L126: take; VM 102 claimed by the L126 stand controller (lock.state=held, lock.owner L126 %s); window %s s to %s\n' "$(date -u +%FT%TZ)" "$(cat /root/uvg/l126/lock.claim)" 10500 "$(date -u -d @$(cat /root/uvg/l126/phase/deadline) +%FT%TZ)" >> /root/uvg/STAND-STATE.txt
+[cap 60s m] /root/uvg/l126/bin/l126-seq.sh ctl run-new
+[cap 120s c] [ "$(sha256sum < /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst | cut -c1-64)" = 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 ] && [ "$(sha256sum < /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst | cut -c1-64)" = 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 ]
+[cap 300s c] /root/uvg/l126/bin/l126-seq.sh ctl precheck /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 SHA256SUMS qdev/qdev-host=5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074 qdev/plugins/uniq-vgpu.so=9fdcdb2d4ffc19b94ab5910876f374aceb35f731303c4d7e1ad16b140d3a16e4 qdev/qdev-disp=7fde52b268dfde79fee1c235eda24d932c1e3dfc2074083bdf35ead2a5f770d3 qdev/qdev-panelctl=e800b027e078e5f0d1174df9a0889bad0a6028de08ad2294edf2a98d765fe612 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b
+[cap 900s m] /root/uvg/l126/bin/l126-seq.sh ctl stage /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 SHA256SUMS qdev/qdev-host=d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd qdev/plugins/uniq-vgpu.so=2f52fc1084c2568301c0674e8a9f8c1b9d0b114a7ef30066ec0b14be0aea4e85 qdev/qdev-disp=f3b8ebab1076a1b179c94b475ba16b06e9020698b3bcbde1aaf68442dc090055 qdev/qdev-panelctl=481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b
+[cap 900s m] /root/uvg/l126/bin/l126-seq.sh ctl stage /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 SHA256SUMS qdev/qdev-host=5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074 qdev/plugins/uniq-vgpu.so=9fdcdb2d4ffc19b94ab5910876f374aceb35f731303c4d7e1ad16b140d3a16e4 qdev/qdev-disp=7fde52b268dfde79fee1c235eda24d932c1e3dfc2074083bdf35ead2a5f770d3 qdev/qdev-panelctl=e800b027e078e5f0d1174df9a0889bad0a6028de08ad2294edf2a98d765fe612 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b
+[cap 10s c] (set -C; echo "s1 claimed and staged $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s1.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh cutover
+ENTRY cutover (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+[cap 10s c] [ -e /root/uvg/l126/phase/s1.done ] && [ ! -e /root/uvg/l126/phase/cutover.done ]
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl seat-hold
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl drain
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh ctl mk-gpu0r-dropin /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 && R=$(cat /root/uvg/l126/current-run) && cp $R/63-l125-vm102-displays.conf /root/uvg/l126/63-A.conf && cp $R/dropin.diff /root/uvg/l126/63-A.diff
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh ctl mk-gpu0r-dropin /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28 && R=$(cat /root/uvg/l126/current-run) && cp $R/63-l125-vm102-displays.conf /root/uvg/l126/63-B.conf && cp $R/dropin.diff /root/uvg/l126/63-B.diff
+[cap 10s c] for x in A B; do [ "$(grep -c '^[<>]' /root/uvg/l126/63-$x.diff)" = 2 ] || exit 1; done && grep -q -F '/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-host ' /root/uvg/l126/63-A.conf && grep -q -F '/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28/qdev/qdev-host ' /root/uvg/l126/63-B.conf && sha256sum /root/uvg/l126/63-A.conf /root/uvg/l126/63-B.conf /root/uvg/l126/63-A.diff /root/uvg/l126/63-B.diff > /root/uvg/l126/63-files.sha
+[cap 10s c] [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = <DROPIN62_S0> ] && cp /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf /root/uvg/l126/62-s0.conf
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-put units /root/uvg/l126/63-A.conf /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf 644
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-rm units /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-put client /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-panelctl /usr/local/bin/qdev-panelctl 755 replace
+[cap 30s m] /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8
+[cap 60s m] /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 10s c] systemctl cat qdev-host-device@102-gpu0r > /root/uvg/l126/cutover-unit.txt
+[cap 10s c] (set -C; echo "63 = A installed, 62 removed, client 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 pinned $(date -u +%FT%TZ)" > /root/uvg/l126/phase/cutover.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh arm A1
+ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+[cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = A1 ] && [ ! -e /root/uvg/l126/phase/arm-A1.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2040 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/A1 /root/uvg/l126/arms/A1/g
+[cap 20s c] [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf | cut -c1-64)" = "$(sha256sum < /root/uvg/l126/63-A.conf | cut -c1-64)" ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf ] && n=$(systemctl show -p NeedDaemonReload --value qdev-host-device@102-gpu0r) && [ "$n" = no ]
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 20s c] s=$(qm status 103) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@103-gpu0r) && [ "$(wc -l <<<"$u")" = 3 ] && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u"
+[cap 20s c] s=$(qm status 102) && [ "$s" = 'status: stopped' ]
+[cap 20s c] for u in l126-iw-102-A1 l126-ser-102-A1; do o=$(systemctl show -p ActiveState,InvocationID $u) && [ "$(wc -l <<<"$o")" = 2 ] && grep -q -x 'ActiveState=inactive' <<<"$o" && grep -q -x 'InvocationID=' <<<"$o" || exit 1; done && [ "$(cat /root/uvg/l126/panelctl.pin)" = '/usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 new' ] && (set -C; date +%s > /root/uvg/l126/phase/arm-A1.slot) && echo A1 > /root/uvg/l126/phase/arm-current.tmp && mv /root/uvg/l126/phase/arm-current.tmp /root/uvg/l126/phase/arm-current
+[cap 300s c] python3 -I /root/uvg/l126/bin/l126-mon.py tuple-pin --vmid 102 --vmdir /var/lib/vz/images/102 --hook-vol local:snippets/qdev-host-hook.pl --hook-sha 91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b --qdevctl /usr/sbin/qdevctl --qdevctl-sha 3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d --vmjson /etc/qdev-host/vms/102.json --rc-pin /var/lib/qdev-host/tb/102.cfg=6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d --rc-pin /var/lib/qdev-host/mem/102.cfg=<RCMEM_S0> --against /root/uvg/l126/s0-tuple.json --out /root/uvg/l126/arms/A1/tuple-presubmit.json > /root/uvg/l126/arms/A1/tuple-presubmit.txt
+[cap 960s m] RESTART_S=<min(900, avail-60), >= 600> /root/uvg/l126/bin/l126-seq.sh ctl restart d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd
+JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read -; strict 1
+BIND: arm.pin = gpu0r MainPID + start time (exe sha d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd, readlink /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-host, plugin and libmlapi mapped from /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28) + QEMU pid (qm status --verbose) + start time
+[cap 30s c] python3 -I /root/uvg/l126/bin/l126-mon.py argv --dropin /root/uvg/l126/62-s0.conf --pkg /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 --pid <PID> > /root/uvg/l126/arms/A1/argv.txt
+[cap 300s c] python3 -I /root/uvg/l126/bin/l126-mon.py tuple-check --pin /root/uvg/l126/s0-tuple.json --qpid <QPID> --vmjson /etc/qdev-host/vms/102.json --out /root/uvg/l126/arms/A1/tuple.json > /root/uvg/l126/arms/A1/tuple.txt
+[cap 30s c] systemd-run --unit=l126-iw-102-A1 --collect --quiet -p Nice=10 -p CPUQuota=10% -p RuntimeMaxSec=3000 /root/uvg/intx-watch/intx-watch.py --vmid 102 --out /root/uvg/l126/arms/A1/intx-watch --marker /root/uvg/l126/arms/A1/INTX-WATCH.marker
+OWNREC watch: record l126-iw-102-A1's InvocationID and MainPID in /root/uvg/l126/arms/A1/own-watch (active required)
+[cap 30s c] grep -q -x serial=socket /root/uvg/l126/s0-serial.txt && systemd-run --unit=l126-ser-102-A1 --collect --quiet -p RuntimeMaxSec=3000 socat -u UNIX-CONNECT:/var/run/qemu-server/102.serial0 OPEN:/root/uvg/l126/arms/A1/serial.log,creat,append
+OWNREC serial: record l126-ser-102-A1's InvocationID and MainPID in /root/uvg/l126/arms/A1/own-serial (active required)
+[cap 210s c] python3 -I /root/uvg/l126/bin/l126-mon.py ready --watchlog /root/uvg/l126/arms/A1/intx-watch/watch.log --qpid <QPID> --pid <PID> --intid 37 --timeout 200 --out /root/uvg/l126/arms/A1/ready.json
+MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/A1 --arm A1 --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP  ; wait for mon.ready (first poll)
+[cap 70s c] /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/A1 boot
+[cap 10s c] n=$(grep -c -F 'irq: the client now triggers intx' /root/uvg/l126/arms/A1/journal-pid<PID>-boot.txt) && [ "$n" -ge 1 ] && echo $n > /root/uvg/l126/arms/A1/c1-route.n
+WAIT 60 s (cancellable: monitor STOP, budget)
+[cap 30s c] /root/uvg/l126/bin/l126-seq.sh gx keyseen
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx id
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx gstate boot
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx disklog $(cat /root/uvg/l126/arms/A1/guest-boot-epoch) $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["guest_now"])' /root/uvg/l126/arms/A1/gstate-boot.json) <yes|no>
+[cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py bootpass --arm A1 --gstate /root/uvg/l126/arms/A1/gstate-boot.json --disk /root/uvg/l126/arms/A1/disklog.json --join <this arm join> --hardstop <yes|no> --prior /root/uvg/l126/prior-pending.json --out /root/uvg/l126/arms/A1/boot-pass.txt
+[cap 20s c] L="$(date -u +%FT%TZ) L126 A1 boot-check receipt for the prior VM 102 hard stop(s), before any workload: $(cat /root/uvg/l126/arms/A1/boot-pass.txt) (prior clearing on record: restart-20261211T122242Z-1115506 cleared by the coordinator's 2026-12-11T12:34:50Z obligation-1 CLEARED line; raw disk lines /root/uvg/l126/arms/A1/g/disklog.body)" && printf '%s\n' "$L" >> /root/gl-arm64-lane/STAND-STATE.txt && printf '%s\n' "$L" >> /root/uvg/STAND-STATE.txt && grep -q -F "$L" /root/gl-arm64-lane/STAND-STATE.txt && grep -q -F "$L" /root/uvg/STAND-STATE.txt
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx drv
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx irqgfx
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx irqmap
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx tools
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx pred $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)
+PHASE-MARK begin burst1
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh gx burst 1
+WAIT max(0, 70 - elapsed) s (cancellable: monitor STOP, budget)
+PHASE-MARK end burst1
+PHASE-MARK begin idle1
+WAIT 120 s (cancellable: monitor STOP, budget)
+PHASE-MARK end idle1
+[cap 200s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot A1-pre-sleep1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-pre-sleep1-half.png --since $t
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx sleep 1
+WAIT 10 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s); if /root/uvg/l126/bin/l126-seq.sh ctl shot A1-sleep1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-sleep1-half.png --since $t; then echo shot > /root/uvg/l126/arms/A1/sleep1.kind; else python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect off --out /root/uvg/l126/arms/A1/sleep1-frame.json && echo off > /root/uvg/l126/arms/A1/sleep1.kind; fi
+PHASE-MARK begin sleep1
+WAIT 110 s (cancellable: monitor STOP, budget)
+PHASE-MARK end sleep1
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx wake 1
+[cap 20s c] s=$(date +%s%N) && /root/uvg/l126/bin/l126-seq.sh gx rt 1 > /root/uvg/l126/arms/A1/wake1-rt.txt && echo "fence_and_step_ms=$(( ($(date +%s%N) - s) / 1000000 ))" >> /root/uvg/l126/arms/A1/wake1-rt.txt
+WAIT 5 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot A1-wake1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-wake1-half.png --since $t && k=$(cat /root/uvg/l126/arms/A1/sleep1.kind) && case $k in shot) cmp -s /root/uvg/l126/run-A1-sleep1-half.png /root/uvg/l126/run-A1-wake1-half.png; [ $? = 1 ];; off) python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/A1/wake1-frame.json;; *) false;; esac
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx wsrep $(cat /root/uvg/l126/arms/A1/guest-boot-epoch) 1 && echo ok > /root/uvg/l126/arms/A1/wake1.ok
+PHASE-MARK begin postwake1
+WAIT 60 s (cancellable: monitor STOP, budget)
+PHASE-MARK end postwake1
+PHASE-MARK begin burst2
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh gx burst 2
+WAIT max(0, 70 - elapsed) s (cancellable: monitor STOP, budget)
+PHASE-MARK end burst2
+PHASE-MARK begin idle2
+WAIT 120 s (cancellable: monitor STOP, budget)
+PHASE-MARK end idle2
+[cap 200s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot A1-pre-sleep2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-pre-sleep2-half.png --since $t
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx sleep 2
+WAIT 10 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s); if /root/uvg/l126/bin/l126-seq.sh ctl shot A1-sleep2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-sleep2-half.png --since $t; then echo shot > /root/uvg/l126/arms/A1/sleep2.kind; else python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect off --out /root/uvg/l126/arms/A1/sleep2-frame.json && echo off > /root/uvg/l126/arms/A1/sleep2.kind; fi
+PHASE-MARK begin sleep2
+WAIT 110 s (cancellable: monitor STOP, budget)
+PHASE-MARK end sleep2
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx wake 2
+[cap 20s c] s=$(date +%s%N) && /root/uvg/l126/bin/l126-seq.sh gx rt 2 > /root/uvg/l126/arms/A1/wake2-rt.txt && echo "fence_and_step_ms=$(( ($(date +%s%N) - s) / 1000000 ))" >> /root/uvg/l126/arms/A1/wake2-rt.txt
+WAIT 5 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot A1-wake2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-A1-wake2-half.png --since $t && k=$(cat /root/uvg/l126/arms/A1/sleep2.kind) && case $k in shot) cmp -s /root/uvg/l126/run-A1-sleep2-half.png /root/uvg/l126/run-A1-wake2-half.png; [ $? = 1 ];; off) python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/A1/wake2-frame.json;; *) false;; esac
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx wsrep $(cat /root/uvg/l126/arms/A1/guest-boot-epoch) 2 && echo ok > /root/uvg/l126/arms/A1/wake2.ok
+PHASE-MARK begin postwake2
+WAIT 60 s (cancellable: monitor STOP, budget)
+PHASE-MARK end postwake2
+[cap 180s c] /root/uvg/l126/bin/l126-seq.sh gx errlog $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx tfinal $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)
+MONITOR END: touch /root/uvg/l126/arms/A1/MON.END; wait <= 90 s (final host/serial poll, closed-phase scoring); rc 0 and no MON.STOP required; its session reaped (no member left)
+[cap 70s c] /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/A1 end
+TRIGGER DRAIN: a watcher trigger (trigger.txt) at this point gets min(60, budget - 6) s for TRIGGERED, its snapshot state recorded (partial kept), then STOP -> triage; all BEFORE the watcher is stopped
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/A1/own-*
+[cap 10s c] [ ! -e /root/uvg/l126/arms/A1/INTX-WATCH.marker ] && [ ! -e /root/uvg/l126/arms/A1/intx-watch/trigger.txt ] && [ ! -e /root/uvg/l126/arms/A1/intx-watch/TRIGGERED ]
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/A1 --arm A1  --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/A1/score.txt
+[cap 10s c] (set -C; echo "arm A1 collected $(date -u +%FT%TZ)" > /root/uvg/l126/phase/arm-A1.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh arm B1
+ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+[cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = B1 ] && [ ! -e /root/uvg/l126/phase/arm-B1.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2040 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/B1 /root/uvg/l126/arms/B1/g
+[cap 300s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-put units /root/uvg/l126/63-B.conf /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf 644 replace && /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload
+[cap 20s c] [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf | cut -c1-64)" = "$(sha256sum < /root/uvg/l126/63-B.conf | cut -c1-64)" ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf ] && n=$(systemctl show -p NeedDaemonReload --value qdev-host-device@102-gpu0r) && [ "$n" = no ]
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 20s c] s=$(qm status 103) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@103-gpu0r) && [ "$(wc -l <<<"$u")" = 3 ] && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u"
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx gstate pre
+[cap 20s c] for u in l126-iw-102-B1 l126-ser-102-B1; do o=$(systemctl show -p ActiveState,InvocationID $u) && [ "$(wc -l <<<"$o")" = 2 ] && grep -q -x 'ActiveState=inactive' <<<"$o" && grep -q -x 'InvocationID=' <<<"$o" || exit 1; done && [ "$(cat /root/uvg/l126/panelctl.pin)" = '/usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 new' ] && (set -C; date +%s > /root/uvg/l126/phase/arm-B1.slot) && echo B1 > /root/uvg/l126/phase/arm-current.tmp && mv /root/uvg/l126/phase/arm-current.tmp /root/uvg/l126/phase/arm-current
+[cap 300s c] python3 -I /root/uvg/l126/bin/l126-mon.py tuple-pin --vmid 102 --vmdir /var/lib/vz/images/102 --hook-vol local:snippets/qdev-host-hook.pl --hook-sha 91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b --qdevctl /usr/sbin/qdevctl --qdevctl-sha 3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d --vmjson /etc/qdev-host/vms/102.json --rc-pin /var/lib/qdev-host/tb/102.cfg=6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d --rc-pin /var/lib/qdev-host/mem/102.cfg=<RCMEM_S0> --against /root/uvg/l126/s0-tuple.json --out /root/uvg/l126/arms/B1/tuple-presubmit.json > /root/uvg/l126/arms/B1/tuple-presubmit.txt
+[cap 960s m] RESTART_S=<min(900, avail-60), >= 600> /root/uvg/l126/bin/l126-seq.sh ctl restart 5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074
+JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read /root/uvg/l126/arms/A1/gstate-pre.json; strict 1
+BIND: arm.pin = gpu0r MainPID + start time (exe sha 5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074, readlink /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28/qdev/qdev-host, plugin and libmlapi mapped from /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28) + QEMU pid (qm status --verbose) + start time
+[cap 30s c] python3 -I /root/uvg/l126/bin/l126-mon.py argv --dropin /root/uvg/l126/62-s0.conf --pkg /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28 --pid <PID> > /root/uvg/l126/arms/B1/argv.txt
+[cap 300s c] python3 -I /root/uvg/l126/bin/l126-mon.py tuple-check --pin /root/uvg/l126/s0-tuple.json --qpid <QPID> --vmjson /etc/qdev-host/vms/102.json --out /root/uvg/l126/arms/B1/tuple.json > /root/uvg/l126/arms/B1/tuple.txt
+[cap 30s c] systemd-run --unit=l126-iw-102-B1 --collect --quiet -p Nice=10 -p CPUQuota=10% -p RuntimeMaxSec=3000 /root/uvg/intx-watch/intx-watch.py --vmid 102 --out /root/uvg/l126/arms/B1/intx-watch --marker /root/uvg/l126/arms/B1/INTX-WATCH.marker
+OWNREC watch: record l126-iw-102-B1's InvocationID and MainPID in /root/uvg/l126/arms/B1/own-watch (active required)
+[cap 30s c] grep -q -x serial=socket /root/uvg/l126/s0-serial.txt && systemd-run --unit=l126-ser-102-B1 --collect --quiet -p RuntimeMaxSec=3000 socat -u UNIX-CONNECT:/var/run/qemu-server/102.serial0 OPEN:/root/uvg/l126/arms/B1/serial.log,creat,append
+OWNREC serial: record l126-ser-102-B1's InvocationID and MainPID in /root/uvg/l126/arms/B1/own-serial (active required)
+[cap 210s c] python3 -I /root/uvg/l126/bin/l126-mon.py ready --watchlog /root/uvg/l126/arms/B1/intx-watch/watch.log --qpid <QPID> --pid <PID> --intid 37 --timeout 200 --out /root/uvg/l126/arms/B1/ready.json
+MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/B1 --arm B1 --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP --match-dir /root/uvg/l126/arms/A1 ; wait for mon.ready (first poll)
+[cap 70s c] /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/B1 boot
+[cap 10s c] n=$(grep -c -F 'irq: the client now triggers intx' /root/uvg/l126/arms/B1/journal-pid<PID>-boot.txt) && [ "$n" -ge 1 ] && echo $n > /root/uvg/l126/arms/B1/c1-route.n
+WAIT 60 s (cancellable: monitor STOP, budget)
+[cap 30s c] /root/uvg/l126/bin/l126-seq.sh gx keyseen
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx id
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/B1/guest-boot-epoch)
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx gstate boot
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx disklog $(cat /root/uvg/l126/arms/B1/guest-boot-epoch) $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["guest_now"])' /root/uvg/l126/arms/B1/gstate-boot.json) <yes|no>
+[cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py bootpass --arm B1 --gstate /root/uvg/l126/arms/B1/gstate-boot.json --disk /root/uvg/l126/arms/B1/disklog.json --join <this arm join> --hardstop <yes|no> --prior /root/uvg/l126/prior-pending.json --out /root/uvg/l126/arms/B1/boot-pass.txt
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx drv
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx irqgfx
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx irqmap
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx tools
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx pred $(cat /root/uvg/l126/arms/B1/guest-boot-epoch)
+PHASE-MARK begin burst1
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh gx burst 1
+WAIT max(0, 70 - elapsed) s (cancellable: monitor STOP, budget)
+PHASE-MARK end burst1
+PHASE-MARK begin idle1
+WAIT 120 s (cancellable: monitor STOP, budget)
+PHASE-MARK end idle1
+[cap 200s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot B1-pre-sleep1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-pre-sleep1-half.png --since $t
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx sleep 1
+WAIT 10 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s); if /root/uvg/l126/bin/l126-seq.sh ctl shot B1-sleep1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-sleep1-half.png --since $t; then echo shot > /root/uvg/l126/arms/B1/sleep1.kind; else python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect off --out /root/uvg/l126/arms/B1/sleep1-frame.json && echo off > /root/uvg/l126/arms/B1/sleep1.kind; fi
+PHASE-MARK begin sleep1
+WAIT 110 s (cancellable: monitor STOP, budget)
+PHASE-MARK end sleep1
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx wake 1
+[cap 20s c] s=$(date +%s%N) && /root/uvg/l126/bin/l126-seq.sh gx rt 1 > /root/uvg/l126/arms/B1/wake1-rt.txt && echo "fence_and_step_ms=$(( ($(date +%s%N) - s) / 1000000 ))" >> /root/uvg/l126/arms/B1/wake1-rt.txt
+WAIT 5 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot B1-wake1 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-wake1-half.png --since $t && k=$(cat /root/uvg/l126/arms/B1/sleep1.kind) && case $k in shot) cmp -s /root/uvg/l126/run-B1-sleep1-half.png /root/uvg/l126/run-B1-wake1-half.png; [ $? = 1 ];; off) python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/B1/wake1-frame.json;; *) false;; esac
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx wsrep $(cat /root/uvg/l126/arms/B1/guest-boot-epoch) 1 && echo ok > /root/uvg/l126/arms/B1/wake1.ok
+PHASE-MARK begin postwake1
+WAIT 60 s (cancellable: monitor STOP, budget)
+PHASE-MARK end postwake1
+PHASE-MARK begin burst2
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh gx burst 2
+WAIT max(0, 70 - elapsed) s (cancellable: monitor STOP, budget)
+PHASE-MARK end burst2
+PHASE-MARK begin idle2
+WAIT 120 s (cancellable: monitor STOP, budget)
+PHASE-MARK end idle2
+[cap 200s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot B1-pre-sleep2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-pre-sleep2-half.png --since $t
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx sleep 2
+WAIT 10 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s); if /root/uvg/l126/bin/l126-seq.sh ctl shot B1-sleep2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-sleep2-half.png --since $t; then echo shot > /root/uvg/l126/arms/B1/sleep2.kind; else python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect off --out /root/uvg/l126/arms/B1/sleep2-frame.json && echo off > /root/uvg/l126/arms/B1/sleep2.kind; fi
+PHASE-MARK begin sleep2
+WAIT 110 s (cancellable: monitor STOP, budget)
+PHASE-MARK end sleep2
+[cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx wake 2
+[cap 20s c] s=$(date +%s%N) && /root/uvg/l126/bin/l126-seq.sh gx rt 2 > /root/uvg/l126/arms/B1/wake2-rt.txt && echo "fence_and_step_ms=$(( ($(date +%s%N) - s) / 1000000 ))" >> /root/uvg/l126/arms/B1/wake2-rt.txt
+WAIT 5 s (cancellable: monitor STOP, budget)
+[cap 230s c] t=$(date +%s) && /root/uvg/l126/bin/l126-seq.sh ctl shot B1-wake2 && python3 -I /root/uvg/l126/bin/l126-mon.py pngok --file /root/uvg/l126/run-B1-wake2-half.png --since $t && k=$(cat /root/uvg/l126/arms/B1/sleep2.kind) && case $k in shot) cmp -s /root/uvg/l126/run-B1-sleep2-half.png /root/uvg/l126/run-B1-wake2-half.png; [ $? = 1 ];; off) python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/B1/wake2-frame.json;; *) false;; esac
+[cap 90s c] /root/uvg/l126/bin/l126-seq.sh gx wsrep $(cat /root/uvg/l126/arms/B1/guest-boot-epoch) 2 && echo ok > /root/uvg/l126/arms/B1/wake2.ok
+PHASE-MARK begin postwake2
+WAIT 60 s (cancellable: monitor STOP, budget)
+PHASE-MARK end postwake2
+[cap 180s c] /root/uvg/l126/bin/l126-seq.sh gx errlog $(cat /root/uvg/l126/arms/B1/guest-boot-epoch)
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh gx tfinal $(cat /root/uvg/l126/arms/B1/guest-boot-epoch)
+MONITOR END: touch /root/uvg/l126/arms/B1/MON.END; wait <= 90 s (final host/serial poll, closed-phase scoring); rc 0 and no MON.STOP required; its session reaped (no member left)
+[cap 70s c] /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/B1 end
+TRIGGER DRAIN: a watcher trigger (trigger.txt) at this point gets min(60, budget - 6) s for TRIGGERED, its snapshot state recorded (partial kept), then STOP -> triage; all BEFORE the watcher is stopped
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/B1/own-*
+[cap 10s c] [ ! -e /root/uvg/l126/arms/B1/INTX-WATCH.marker ] && [ ! -e /root/uvg/l126/arms/B1/intx-watch/trigger.txt ] && [ ! -e /root/uvg/l126/arms/B1/intx-watch/TRIGGERED ]
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/B1 --arm B1 --match-dir /root/uvg/l126/arms/A1 --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/B1/score.txt
+[cap 10s c] (set -C; echo "arm B1 collected $(date -u +%FT%TZ)" > /root/uvg/l126/phase/arm-B1.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh exit
+ENTRY exit (exit): refuse if /root/uvg/l126/PANEL.STOP exists
+EXIT CHECKS: exit.done absent; claim.done + the L126 claim live, OR the deadline written + the L126 claim live (a partial lock-take: recovered); bound objects intact; an L126.STOP only recorded
+EXIT PLAN (cap s, XREM = the caps after the current step): own:100 show:20 s104a:150 pre:60 restart:760 pub:10 term:30 inv:120 mf:30 rb-units:120 rb-client:120 rb-seat:120 reload:60 unit:20 pin:30 s104b:150 check:20 restored:10 release:60 ust:10 mark:10
+[cap 100s c] /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/*/own-*
+[cap 20s c] /root/uvg/l126/bin/l126-seq.sh ctl stop-show
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx gstate exit-<attempt> (best effort; else an UNAVAILABLE record)
+[cap 760s m] RESTART_S=<min(700, left - XREM - 60), >= 480> /root/uvg/l126/bin/l126-seq.sh ctl restart stopped
+JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read $AD/<current arm>/gstate-exit-<attempt>.json; strict 0
+EXIT PUBLISH the hard-stop obligation into /root/gl-arm64-lane/STAND-STATE.txt and /root/uvg/STAND-STATE.txt (before any later exit step)
+[cap 30s c] s=$(qm status 102) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@102-gpu0r) && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u"
+[cap 120s c] /root/uvg/l126/bin/l126-seq.sh ctl inventory > /root/uvg/l126/exit-inventory.txt && grep -q '^BOOT ' /root/uvg/l126/exit-inventory.txt && grep -q -x 'END rc=0' /root/uvg/l126/exit-inventory.txt && { grep -q -E '(control=|SOCK path=)/run/qdev-host/102-gpu0r/control.sock( |$)' /root/uvg/l126/exit-inventory.txt; [ $? = 1 ]; }
+[cap 30s c] /root/uvg/l126/bin/l126-seq.sh ctl mf-show > /root/uvg/l126/exit-mf-<attempt>.txt
+IF open units entries in /root/uvg/l126/exit-mf-<attempt>.txt:
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback units
+IF open client entries in /root/uvg/l126/exit-mf-<attempt>.txt:
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback client
+IF open seat entries in /root/uvg/l126/exit-mf-<attempt>.txt:
+[cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback seat
+[cap 60s m] /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload
+[cap 20s c] o=$(systemctl show -p NeedDaemonReload,DropInPaths qdev-host-device@102-gpu0r) && grep -q -x 'NeedDaemonReload=no' <<<"$o" && d=" $(sed -n 's/^DropInPaths=//p' <<<"$o") " && case $d in *' /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf '*) ;; *) exit 1;; esac && case $d in *' /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf '*) exit 1;; esac && echo "$o" > /root/uvg/l126/exit-unit-<attempt>.txt
+[cap 30s m] /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl <CLIENT_S0> pre
+[cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
+[cap 20s c] [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = <DROPIN62_S0> ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf ] && s=$(qm status 102) && [ "$s" = 'status: stopped' ] && [ ! -e /etc/v-aux/seat.conf ] && [ "$(sha256sum < /usr/local/bin/qdev-panelctl | cut -c1-64)" = <CLIENT_S0> ] && [ "$(sha256sum < /etc/pve/qemu-server/102.conf | cut -c1-64)" = <CONF102_S0> ]
+RESTORED [cap 10s m]: the restoration line into /root/gl-arm64-lane/STAND-STATE.txt and /root/uvg/STAND-STATE.txt; both must hold this exit's publication
+[cap 60s m] /root/uvg/l126/bin/l126-seq.sh ctl lock-release 'L126 VM 102 INTx control done; VM 102 stopped, 62 restored, seat and client restored.'
+[cap 10s c] printf '%s L126: done; VM 102 stopped, handed-over state verified, claim released (flock free).\n' "$(date -u +%FT%TZ)" >> /root/uvg/STAND-STATE.txt
+[cap 10s c] (set -C; echo "exit: handed over $(date -u +%FT%TZ)" > /root/uvg/l126/phase/exit.done)
+===== rc=0
+===== SEQ_DRY=1 l126-seq.sh final
+FINAL: python3 -I /root/uvg/l126/bin/l126-mon.py final --ad /root/uvg/l126/arms --pd /root/uvg/l126/phase --seqstop /root/uvg/l126/L126.STOP --panelstop /root/uvg/l126/PANEL.STOP
+===== rc=0
+===== arm A2: diff against arm A1 (arm name normalised to AX)
+2c2,3
+< [cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ AX = AX ] && [ ! -e /root/uvg/l126/phase/arm-AX.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2040 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/AX /root/uvg/l126/arms/AX/g
+---
+> [cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = AX ] && [ ! -e /root/uvg/l126/phase/arm-AX.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2040 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/AX /root/uvg/l126/arms/AX/g
+> [cap 300s m] /root/uvg/l126/bin/l126-seq.sh ctl mf-put units /root/uvg/l126/63-A.conf /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf 644 replace && /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload
+6c7
+< [cap 20s c] s=$(qm status 102) && [ "$s" = 'status: stopped' ]
+---
+> [cap 60s c] /root/uvg/l126/bin/l126-seq.sh gx gstate pre
+10c11
+< JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read -; strict 1
+---
+> JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read /root/uvg/l126/arms/B1/gstate-pre.json; strict 1
+29d29
+< [cap 20s c] L="$(date -u +%FT%TZ) L126 AX boot-check receipt for the prior VM 102 hard stop(s), before any workload: $(cat /root/uvg/l126/arms/AX/boot-pass.txt) (prior clearing on record: restart-20261211T122242Z-1115506 cleared by the coordinator's 2026-12-11T12:34:50Z obligation-1 CLEARED line; raw disk lines /root/uvg/l126/arms/AX/g/disklog.body)" && printf '%s\n' "$L" >> /root/gl-arm64-lane/STAND-STATE.txt && printf '%s\n' "$L" >> /root/uvg/STAND-STATE.txt && grep -q -F "$L" /root/gl-arm64-lane/STAND-STATE.txt && grep -q -F "$L" /root/uvg/STAND-STATE.txt
+===== arm B2: diff against arm B1 (arm name normalised to BX)
+11c11
+< JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read /root/uvg/l126/arms/A1/gstate-pre.json; strict 1
+---
+> JOIN restart evidence: sole new restart dir, labelled shared outputs; pre-read /root/uvg/l126/arms/A2/gstate-pre.json; strict 1
+20c20
+< MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/BX --arm BX --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP --match-dir /root/uvg/l126/arms/A1 ; wait for mon.ready (first poll)
+---
+> MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/BX --arm BX --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP --match-dir /root/uvg/l126/arms/A2 --match-dir /root/uvg/l126/arms/A1 ; wait for mon.ready (first poll)
+87c87
+< [cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/BX --arm BX --match-dir /root/uvg/l126/arms/A1 --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/BX/score.txt
+---
+> [cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/BX --arm BX --match-dir /root/uvg/l126/arms/A2 --match-dir /root/uvg/l126/arms/A1 --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/BX/score.txt
+===== end

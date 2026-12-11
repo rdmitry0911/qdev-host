@@ -1,0 +1,31 @@
+PASS RG F4 pending: the two handoffs name the same RID but different pre-stop boots (the real R5k line and a copy with another boot UUID)
+     R5 RED  : R5 rc 0: pending True boots ['E7909CCD-3EDA-4B54-8958-D03CE351AC39'] (taken from the first file only)
+     R6 GREEN: R6 rc 3: the two stand handoffs disagree on the pending VM 102 boot check: {'/tmp/claude-1000/s/980490996756/scratchpad/l126rg6-njl_1uc_/f4/ss1.txt': (True, ['restart-20261211T154416Z-1230148'], ['E7909CCD-3ED
+PASS G  F4 pending: both handoffs with the real R5k line agree (RID 154416Z, boot E7909CCD)
+     R6 GREEN: rc 0: pending True rids ['restart-20261211T154416Z-1230148'] boots ['E7909CCD-3EDA-4B54-8958-D03CE351AC39']
+PASS G  F3 pending reads a pre-stop boot in the JSON-field form ("bootuuid": "X") as the same identity
+     R6 GREEN: rc 0: boots ['E7909CCD-3EDA-4B54-8958-D03CE351AC39']
+PASS RG F4 logcount --gnow: a C4 read is bound to the arm's authenticated boot (R5 credits a read that carries no boot identity; R6 refuses one that ran in another boot)
+     R5 RED  : R5 rc 0: accepted (its payload has no boot read)
+     R6 GREEN: R6 rc 3: the query ran in boot BBBBBBBB-0000-4000-8000-000000000002 at 1797000040, not the arm's authenticated boot AAAAAAAA-0000-4000-8000-000000000001 at 1797000000 (--boot-epoch 1797000000)
+PASS G  F4 logcount --gnow credits a complete read of the authenticated boot and records its epoch and UUID
+     R6 GREEN: rc 0: accepted
+PASS G  F4 logcount --gnow without the authenticated boot record (--idrec) is refused
+     R6 GREEN: rc 3: no passed authenticated boot record (--idrec None)
+PASS G  F4 the R5 F6 refusals hold in the R6 format (stale cutoff, cutoff not after the prior, partial read, no --err)
+     R6 GREEN: stale cutoff: rc 3; cutoff not after the prior: rc 3; partial read: rc 3; no --err: rc 3
+PASS RG F4 bootpass: an A1 boot equal to the inherited pre-stop boot (E7909CCD) is not the boot after the hard stop
+     R5 RED  : R5 rc 0: BOOT PASS arm=A1 bootuuid=E7909CCD-3EDA-4B54-8958-D03CE351AC39 boot=1797000040 restart=restart-20261211T170000Z-4242 call=1797000000 join=/tmp/claude-1000/s/980490996756/
+     R6 GREEN: R6 rc 3: FAIL: the A1 boot E7909CCD-3EDA-4B54-8958-D03CE351AC39 repeats an inherited pre-stop boot (E7909CCD-3EDA-4B54-8958-D03CE351AC39): not the boot after the hard stop
+PASS RG F4 bootpass: a disk-log window that does not start at the authenticated boot epoch (another boot's interval)
+     R5 RED  : R5 rc 0: BOOT PASS arm=A1 bootuuid=AAAAAAAA-0000-4000-8000-000000000001 boot=1797000040 restart=restart-20261211T170000Z-4242 call=1797000000 join=/tmp/claude-1000/s/980490996756/
+     R6 GREEN: R6 rc 3: FAIL: the disk-log window [1796999040.0, 1797000400] is not the authenticated boot's epoch 1797000040 .. the console record's guest clock 1797000400
+PASS G  F4 bootpass refuses a disk-log window that does not end at the console record's guest clock
+     R6 GREEN: rc 3: FAIL: the disk-log window [1797000040.0, 1797000300] is not the authenticated boot's epoch 1797000040 .. the console record's guest clock 1797000400
+PASS G  F4 bootpass refuses a console record of another boot than the authenticated one
+     R6 GREEN: rc 3: FAIL: the console record names boot CCCCCCCC-0000-4000-8000-000000000003 at 1797000040, not the authenticated boot AAAAAAAA-0000-4000-8000-000000000001 at 1797000040
+PASS G  F4 bootpass refuses a boot-wide C4 record of another boot
+     R6 GREEN: rc 3: FAIL: the boot-wide C4 record /tmp/claude-1000/s/980490996756/scratchpad/l126rg6-njl_1uc_/f4/bp/arms/c4x/c4-boot.json is not a passed read of the authenticated boot AAAAA
+PASS G  F4 bootpass writes ONE line with id_sha and the inherited RID/boot; the R6 sequence's bootok verifies it
+     R6 GREEN: rc 0, bootok rc 0: BOOT PASS arm=A1 bootuuid=AAAAAAAA-0000-4000-8000-000000000001 boot=1797000040 restart=restart-20261211T170000Z-4242 call=1797000000 join=/tmp/claude-...
+SUMMARY cases=13 RG=4 G=9 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126rg6-njl_1uc_ kept)

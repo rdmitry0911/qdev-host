@@ -1,0 +1,62 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r6.Dq60Tk
+UNDER TEST: seq 1d76e3dc88396283 mon ae9d72a2122fe949 GFIX=r5 SHAPE=blockdev EXPECT=red
+  [owntrig] s0 -> rc 0 in 7 s
+  [owntrig] s1 -> rc 0 in 3 s
+  [owntrig] cutover -> rc 0 in 4 s
+  [owntrig] arm A1 -> rc 4 in 60 s
+PASS owntrig: the trigger came at the watcher query inside ownership cleanup and the arm stops (rc 4)
+PASS RED owntrig: the watcher stayed alive through its snapshot (TRIGGERED present; the cleanup recorded FIRED and the drain)
+  [owntrigx] s0 -> rc 0 in 7 s
+  [owntrigx] s1 -> rc 0 in 3 s
+  [owntrigx] cutover -> rc 0 in 4 s
+  [owntrigx] arm A1 -> rc 4 in 60 s
+PASS owntrigx: the trigger came inside ownership cleanup; the arm stops (rc 4); the snapshot did not finish
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r6.Dq60Tk/owntrigx/K/arms/A1/watch-stop.txt: No such file or directory
+PASS RED owntrigx: the drain bound was reached: the partial snapshot is kept and the actual cleanup result recorded (watch-stop, triage-snapshot)
+  [slowpre] s0 -> rc 0 in 7 s
+  [slowpre] s1 -> rc 0 in 3 s
+  [slowpre] cutover -> rc 0 in 4 s
+  [slowpre] arm A1 -> rc 0 in 107 s
+PASS slowpre: the pre-submit check took about 62 s and passed; the restart was submitted
+PASS RED slowpre: the submitted RESTART_S (539 s) fits the restart producer's time at submission (cap 530 s - KG 6 s)
+  [slowmin] s0 -> rc 0 in 7 s
+  [slowmin] s1 -> rc 0 in 3 s
+  [slowmin] cutover -> rc 0 in 4 s
+  [slowmin] arm A1 -> rc 4 in 107 s
+PASS slowmin: the arm stops (rc 4) after a passed slow pre-submit check
+PASS RED slowmin: the restart minimum no longer fits after the check: refused before the call (no restart call)
+  [exitpub] s0 -> rc 0 in 7 s
+  [exitpub] s1 -> rc 0 in 3 s
+  [exitpub] cutover -> rc 0 in 4 s
+  [exitpub] exit -> rc 4 in 2 s
+PASS exitpub: the exit stops (rc 4) with the claim kept
+PASS RED exitpub: the publication did not run inside the later exit steps' reserve (no exit handoff line; refused at pub)
+  [exitrec] s0 -> rc 0 in 7 s
+  [exitrec] s1 -> rc 0 in 3 s
+  [exitrec] cutover -> rc 0 in 4 s
+  [exitrec] exit -> rc 0 in 5 s
+PASS exitrec: the deadline dropped inside the check step (after the panel client pin)
+PASS RED exitrec: the restoration record did not run inside the release/ust/mark reserve (STOP at it, claim kept, no record)
+  [exitfacts] s0 -> rc 0 in 7 s
+  [exitfacts] s1 -> rc 0 in 3 s
+  [exitfacts] cutover -> rc 0 in 4 s
+  [exitfacts] exit -> rc 3 in  s
+PASS exitfacts: the exit refuses (rc 3): a bound object changed
+PASS RED exitfacts: no direct facts after the deadline; one deadline-aware record (facts skipped)
+  [a1onesided] s0 -> rc 0 in 7 s
+  [a1onesided] s1 -> rc 0 in 3 s
+  [a1onesided] cutover -> rc 0 in 4 s
+PASS a1onesided: S0 read the inherited obligation (RID 154416Z, boot E7909CCD) from both handoffs
+  [a1onesided] arm A1 -> rc 4 in 10 s
+PASS a1onesided: A1 passed its boot check; its receipt reached only the lane handoff; STOP before workload (rc 4)
+  [a1onesided] exit -> rc 0 in 5 s
+PASS a1onesided: the guarded exit runs (rc 0, released)
+PASS RED a1onesided: the next S0 still reads the E7909CCD obligation (RID 154416Z) from both handoffs
+  [pendunread] s0 -> rc 0 in 7 s
+  [pendunread] s1 -> rc 0 in 3 s
+  [pendunread] cutover -> rc 0 in 4 s
+  [pendunread] exit -> rc 0 in 5 s
+PASS pendunread: the exit ran after the claim (rc 0)
+PASS RED pendunread: both handoffs carry a PENDING prior obligation UNKNOWN; the next S0's read cannot link it and fails closed
+SUMMARY pass=20 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r6.Dq60Tk kept)
+rc=0

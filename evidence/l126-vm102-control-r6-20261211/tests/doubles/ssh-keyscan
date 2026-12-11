@@ -1,0 +1,4 @@
+#!/bin/bash
+# L126 R3 offline harness: DOUBLE of ssh-keyscan: the key the "guest" presents ($DBL_ST/hostkey.line).  NOT guest evidence.
+printf '%s ssh-keyscan %s\n' "$(date +%s.%N)" "$*" >> "$DBL_ST/calls.log"
+echo "10.99.0.131 $(cat "$DBL_ST/hostkey.line")"
