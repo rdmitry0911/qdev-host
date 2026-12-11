@@ -1,0 +1,90 @@
+RUN-doubles-R3 - L126 R3 off-stand end-to-end harness: l126-seq.sh + l126-mon.py through s0 -> s1 -> cutover -> A1 -> B1 -> exit -> final
+host: CT119 (off-stand; /dev/dri hidden by unshare -rm tmpfs; ulimit -u 1500; timeout 1500); no stand, guest, systemd, VM, network or GPU
+command: cd /srv/project/_l126_vm104hang/vm102-control && TMPDIR=<scratchpad> timeout 1500 unshare -rm sh -c 'mount -t tmpfs none /dev/dri && exec "$@"' sh bash tests/run-doubles-r3.sh
+run: 2026-12-11 10:41:16Z (green setup) .. 10:48:58Z, exit 0; temp /tmp/claude-1000/s/980490996756/scratchpad/l126r3.CVv6gP kept
+inputs (sha256):
+  f618e43b8a54b06e49d00725c707ba9c98a18a631ea34856fc7668fc92ff9cff  l126-seq.sh (as filed; the harness copy differs only inside the
+                                                                    "host constants" block: verified after the run by diffing the
+                                                                    green copy with that block removed -> identical)
+  25e28da160195f3ef63f953e084e7dceb3012fa27fa0dfecf4fd968d8d6b21bb  l126-mon.py (as filed; the copy used is byte-identical)
+  63c2faa1918c2a17314cd394067134f11097e3b0a099da72744162b96588ac0a  tests/run-doubles-r3.sh
+  0bf0e9d05405038f63bdd803a37f3c96af3be5fb5b1b428c52bf49063819267f  tests/doubles (29 files; sha256 of `find . -type f | LC_ALL=C sort | xargs sha256sum`)
+  fixtures: AppleVirgl 36e3bb49fa evidence/runs/l125-hdmi-display1-stand/tests/fixtures-host-20261209-qsm/root (62 drop-in,
+            102.conf, 102/104 env), read with git show at run time
+scope: the controller is a double of l125-stand.sh 086b140a's interface and output shapes (log line format, die codes,
+  inventory BOOT/QDEV/SOCK/END lines, mf-show open <g>: lines, shot -> run-<T>-half.png or exit 3, restart RESTART_S,
+  state 104 latching without a pin), not the controller; systemctl/systemd-run/qm/journalctl/ssh/ssh-keyscan/ip/ping/
+  dpkg-query/intx-watch are doubles; qdev-host and QEMU are compiled stand-ins; guest payloads are synthetic macOS-shaped
+  bodies; phases run seconds instead of minutes.  NOT stand, guest, GPU, controller or timing evidence.
+
+verbatim output (filtered to the TEMP/PASS/FAIL/SUMMARY lines; the per-phase progress lines are in the temp dir's out-* files):
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r3.CVv6gP
+PASS green: s0, s1, cutover rc 0
+PASS green: arm A1 rc 0
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green: A1 sleep evidence = valid capture (cmp 1), B1 = parsed off reply then enabled scanout
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green: C4 probes ran from the boot epoch (one cursor per boot), none failed
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+PASS foreign: s0 refuses (rc 4) and latches L126.STOP
+PASS foreign: the foreign watcher is still running; nothing was stopped
+PASS foreign: no PANEL.STOP; state 104 not called without a pin; stop-show and inventory ran
+PASS foreign: bounded (< 20 s)
+PASS foreign: s1 refused after the latch (rc 3)
+PASS foreign: exit refuses: no claim was taken (rc 3)
+PASS ownstop: arm stops (rc 4) on intx_fail_total=1 via the monitor
+PASS ownstop: the 30 s burst was cancelled: STOP to exit in 1 s (< 15 s)
+PASS ownstop: only l126-iw-102-A1 and l126-ser-102-A1 stopped; the foreign intx-watch-102 runs
+PASS ownstop: the bound PID's journal collected at STOP; claim kept; no PANEL.STOP
+PASS ownstop: exit after the STOP rc 0 (guarded stop, rollback, release)
+PASS reinv: monitor STOP (not the recorded invocation)
+PASS reinv: the other invocation was not stopped; the owned serial was
+PASS trigger: monitor STOP [trigger.txt] within 10 s, arm rc 4
+PASS jeof: monitor STOP [journal follower ended] within 10 s, arm rc 4
+PASS panic: monitor STOP [panic text on the serial console] within 10 s, arm rc 4
+PASS omit: monitor STOP [stats lacks] within 10 s, arm rc 4
+PASS sleepfail: refused (rc 4): frame
+PASS samecap: refused (rc 4): cmp
+PASS badwake: refused (rc 4): pngok
+PASS wsfind: refused (rc 4): gx wsrep
+PASS rtfail: refused (rc 4): gx rt
+PASS partial: s1 STOP at the B stage (rc 4), claim held
+PASS partial: exit rc 0 without any restart (no slot): stopped terminal verified directly
+PASS partial: released
+PASS budget: arm refused at its first step without ARM_NEED_S (rc 4), nothing restarted
+PASS budget: the in-flight step cut to the budget (latched < 25 s after the arm start, before the exit reserve; rc 4)
+PASS budget: triage's read-only calls ran bounded (stop-show, inventory, state 104 after the pin)
+PASS budget: the restart refused before submit (avail - 60 < RESTART_MIN_S)
+PASS hostkey: refused before any guest session (keyseen), rc 4
+PASS tuple: a changed immutable backing stops the arm before workload (rc 4)
+PASS nodisk: S0 refuses a command line without the configured virtio0 disk (rc 4)
+PASS wrongvol: S0 refuses virtio0 served from another volume (rc 4)
+SUMMARY pass=53 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r3.CVv6gP kept)
+
+history of this harness on the way to the filed bytes (not hidden):
+  run 1 (earlier R3 bytes, green only): the monitor STOPped on its own endpoint check.  Real defect: it decoded
+    /proc/net/unix as strict UTF-8.  Fixed in the monitor.
+  run 2 (green only): 17 pass / 3 fail, all harness-side (the stand-in raise rate and the expected ownstop order).
+  run 3 (all scenarios): 49/2 (output tail-cut).
+    - `foreign`: triage ran `timeout 150 ctlx`, a shell function under timeout (rc 127), so stop-show and inventory
+      never ran.  Real defect, fixed in the seq.
+    - `nodisk`: the scenario was vacuous on VM 102's real shape (another raw disk remained).  Real gap: the qm-config disk
+      binding was added to the monitor, and `wrongvol` was added.
+  run 4: 50/2.
+    - `foreign`: the same defect as in run 3.  The fix landed mid-run.
+    - `budget2`: the harness measured the arm's total time, which includes triage's now-real 60 s `state 104` double
+      delay.  The check now measures the latch time, and a check of triage's bounded read-only calls was added.
+  run 5 (this receipt): 53/0 on the filed bytes (also after the exit-inventory capture check of the self-review).

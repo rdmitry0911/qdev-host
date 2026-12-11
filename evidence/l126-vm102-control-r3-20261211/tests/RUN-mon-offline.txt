@@ -1,0 +1,23 @@
+PASS B line parsed with mapper_reasserts
+PASS A line parsed without mapper_reasserts
+PASS C2a rate = dA/dN (reasserts not added), dR and dM separate
+PASS C3 cpu per raise from the same samples
+PASS dN < 600 is unscored
+PASS a generation change is unscored
+PASS one endpoint is unscored
+PASS C2a absolute limit 3 stops B
+PASS C2a relative 1.5x matched A stops B (1.333 > 1.2)
+PASS 1.167 <= 1.2 does not stop
+PASS an unscored matched A gives no relative stop (absolute only: 2.83 <= 3)
+PASS A: no mapper field, no relative rule
+ARGV OK: 10 tokens; stock 0xeeee, irq=intx, QSM bus/qmp and --kms-standby present; package /opt/uniq-vgpu/main-package-Q-SMOKE-28
+PASS argv equal to 62 with the dir replaced
+ARGV FAIL: live ['/bin/bash', '-c', 'sleep 20; true', '/opt/uniq-vgpu/main-package-Q-SMOKE-28/qdev/qdev-host', 'device-id=0xeeee,irq=intx,display-ppi=212', '--kms-standby', '--display-bus', 'x', '--qemu-qmp', 'y']
+expected ['/bin/bash', '-c', 'sleep 20; true', '/opt/uniq-vgpu/other/qdev/qdev-host', 'device-id=0xeeee,irq=intx,display-ppi=212', '--kms-standby', '--display-bus', 'x', '--qemu-qmp', 'y']
+missing []
+PASS argv with another package dir fails
+ARGV FAIL: live ['/bin/bash', '-c', 'sleep 20; true', '/opt/uniq-vgpu/main-package-Q-SMOKE-28/qdev/qdev-host', 'device-id=0xeeee,irq=intx,display-ppi=212', '--kms-standby', 'EXTRA', '--display-bus', 'x', '--qemu-qmp', 'y']
+expected ['/bin/bash', '-c', 'sleep 20; true', '/opt/uniq-vgpu/main-package-Q-SMOKE-28/qdev/qdev-host', 'device-id=0xeeee,irq=intx,display-ppi=212', '--kms-standby', '--display-bus', 'x', '--qemu-qmp', 'y']
+missing []
+PASS an extra argv token (a non-empty expansion) fails
+SUMMARY 0 failures

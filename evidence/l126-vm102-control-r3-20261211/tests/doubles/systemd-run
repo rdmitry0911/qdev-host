@@ -1,0 +1,12 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of systemd-run.  --unit=NAME, -p X, --collect, --quiet; the command starts in its own
+# session; the unit file $DBL_ST/units/NAME gets a fresh InvocationID and the MainPID.  An active unit of that name is
+# refused like systemd ("Unit NAME.service was already loaded").  NOT systemd evidence.
+S=${DBL_ST:?}; printf '%s systemd-run %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+U=""; while [ $# -gt 0 ]; do case $1 in --unit=*) U=${1#--unit=}; shift;; -p) shift 2;; --collect|--quiet) shift;; *) break;; esac; done
+[ -n "$U" ] && [ $# -gt 0 ] || { echo "systemd-run double: --unit and a command are required" >&2; exit 1; }
+f="$S/units/$U"
+if [ -f "$f" ]; then read -r _ p < "$f"; [ -n "$p" ] && [ "$p" != 0 ] && [ -d "/proc/$p" ] && { echo "Failed to start transient service unit: Unit $U.service was already loaded" >&2; exit 1; }; fi
+setsid "$@" < /dev/null > "$S/unit-$U.log" 2>&1 &
+p=$!; printf '%s %s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" "$p" > "$f"
+sleep 0.2; [ -d "/proc/$p" ] || { echo "Job for $U.service failed" >&2; exit 1; }

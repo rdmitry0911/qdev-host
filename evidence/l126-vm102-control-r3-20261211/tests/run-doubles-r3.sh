@@ -1,0 +1,217 @@
+#!/bin/bash
+# run-doubles-r3.sh - L126 R3 offline harness for l126-seq.sh + l126-mon.py (REWORK 092719Z findings 1-6).
+# Off-stand, CT119-safe: no GPU, no VM, no systemd, no network.  The sequence copy substitutes ONLY the block between
+# its "host constants" markers (temp paths, the doubles' digests, short phases); everything else runs as filed.  The
+# real l126-mon.py runs as filed.  Doubles (tests/doubles): the controller (l125-stand.sh 086b140a interface and output
+# shapes), systemctl, systemd-run, qm, journalctl, ssh, ssh-keyscan, ip, ping, dpkg-query, intx-watch; stand-ins
+# (compiled here) for the qdev-host and QEMU processes; real: bash, coreutils, socat, flock, setsid, ssh-keygen,
+# qemu-img (temp images only), python3.  Fixtures from AppleVirgl main 36e3bb49fa (the L125 host snapshot of
+# 2026-12-09: 62 dropin, 102.conf, 102/104 env) are read with git show.  NONE of this is stand, guest or GPU evidence.
+# Usage: run-doubles-r3.sh [SCENARIO...]   (default: all).  Output: PASS/FAIL lines, SUMMARY; temp dir kept and printed.
+set -u
+W=$(cd "$(dirname "$0")/.." && pwd); D=$W/tests/doubles
+AV=/srv/project/apple-virgl; AVREV=36e3bb49fa; FX=evidence/runs/l125-hdmi-display1-stand/tests/fixtures-host-20261209-qsm/root
+TOP=$(realpath "$(mktemp -d "${TMPDIR:-/tmp}/l126r3.XXXXXX")"); echo "TEMP $TOP"
+pass=0; fail=0; KILL=()
+ok(){ pass=$((pass+1)); echo "PASS $1"; }
+no(){ fail=$((fail+1)); echo "FAIL $1"; }
+chk(){ if eval "$2"; then ok "$1"; else no "$1   [$2]"; fi; }
+sha(){ sha256sum < "$1" | cut -c1-64; }
+PKGN_A=main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28
+PKGN_B=main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28
+mkdir -p "$TOP/build" "$TOP/fix"
+cc -O0 -DTAG='"A"' -o "$TOP/build/qdev-host-A" "$D/qdevhost-standin.c" && cc -O0 -DTAG='"B"' -o "$TOP/build/qdev-host-B" "$D/qdevhost-standin.c" \
+  && cc -O0 -o "$TOP/build/qemu-system-aarch64" "$D/qemu-standin.c" || { echo "BUILD FAILED"; exit 2; }
+for f in etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf etc/pve/qemu-server/102.conf \
+         etc/qdev-host/units/102-gpu0r.env etc/qdev-host/units/104-gpu0r.env; do
+  git -C "$AV" show "$AVREV:$FX/$f" > "$TOP/fix/${f##*/}" || { echo "FIXTURE $f FAILED"; exit 2; }; done
+
+# ---------------------------------------------------------------------------------------------------- one temp stand
+setup(){ # NAME: a fresh stand under $TOP/NAME; exports the doubles' environment
+  N=$1; T=$TOP/$N; mkdir -p "$T"; S=$T/st; K=$T/K
+  mkdir -p "$K/bin" "$S/units" "$S/guest" "$T/lane" "$T/uvg" "$T/etc/dd102" "$T/etc/dd104" "$T/run/102-gpu0r" "$T/opt" "$T/in" \
+           "$T/keys" "$T/root/usr/local/bin" "$T/watch" "$T/bin" "$T/fw" "$T/disk" "$T/cfg" "$T/qemu" "$T/path"
+  for X in A B; do eval "P=\$T/opt/\$PKGN_$X"; mkdir -p "$P/qdev/plugins" "$P/qdev/units" "$P/lib"
+    cp "$TOP/build/qdev-host-$X" "$P/qdev/qdev-host"; echo "plugin $X" > "$P/qdev/plugins/uniq-vgpu.so"; echo "libmlapi $X" > "$P/lib/libmlapi.so"
+    echo "disp $X" > "$P/qdev/qdev-disp"; echo "template" > "$P/qdev/units/qdev-host-disp@.service"
+    printf 'qdev-panelctl SMOKE-28 %s\nwaiting: \ncannot be probed\n' "$X" > "$P/qdev/qdev-panelctl"; echo "tar $X" > "$T/in/$(eval echo \$PKGN_$X).tar.zst"; done
+  printf 'qdev-panelctl SMOKE-20 (S0 client)\n' > "$T/bin/qdev-panelctl"; cp "$T/bin/qdev-panelctl" "$T/root/usr/local/bin/qdev-panelctl"
+  printf '#!/bin/bash\n# restart-102.sh: talks to control.sock\n' > "$T/uvg/restart-102.sh"
+  sed -e "s#/run/qdev-host/102-gpu0r/control.sock#$T/run/102-gpu0r/control.sock#g" "$TOP/fix/62-l125-vm102-smoke22.conf" > "$T/etc/dd102/62-l125-vm102-smoke22.conf"
+  cp "$TOP/fix/102-gpu0r.env" "$T/etc/102-gpu0r.env"; cp "$TOP/fix/104-gpu0r.env" "$T/etc/104-gpu0r.env"; cp "$TOP/fix/102.conf" "$T/etc/102.conf"
+  cp "$TOP/fix/102.conf" "$S/102.conf"; echo 104 > "$T/run/display-owner"; echo released > "$T/lane/lock.state"
+  ssh-keygen -q -t ed25519 -N '' -C '' -f "$T/keys/hk"; cut -d' ' -f1,2 "$T/keys/hk.pub" > "$S/hostkey.line"; echo gkey > "$T/keys/gkey"
+  FP=$(ssh-keygen -l -f "$T/keys/hk.pub" | awk '{print $2}'); HK=$(cut -d' ' -f2 "$T/keys/hk.pub")
+  echo bc:24:11:a1:6b:02 > "$S/guest.mac"; echo bc:24:11:a1:6b:02 > "$S/neigh.mac"; cp "$D"/guest/* "$S/guest/"
+  cp "$TOP/build/qemu-system-aarch64" "$T/qemu/"; head -c 65536 /dev/urandom > "$T/fw/AAVMF_CODE.fd"; head -c 65536 /dev/zero > "$T/disk/vm-102-disk-0"
+  head -c 1048576 /dev/zero > "$T/disk/base.raw"; head -c 65536 /dev/zero > "$T/disk/esp.raw"; head -c 65536 /dev/zero > "$T/disk/vm-103-disk-1"
+  qemu-img create -q -f qcow2 -b "$T/disk/base.raw" -F raw "$T/disk/vm-102-disk-1" || no "$N: qemu-img create"
+  printf '[object "qdev-tb"]\n  qom-type = "x"\n' > "$T/cfg/tb-102.cfg"; printf '[object "qdev-mem"]\n  size = "12G"\n' > "$T/cfg/mem-102.cfg"
+  printf '%s -id 102 -name '"'"'macos-kctest,debug-threads=on'"'"' -machine '"'"'type=virt,gic-version=3'"'"' -drive '"'"'if=pflash,unit=0,format=raw,readonly=on,file=%s'"'"' -drive '"'"'if=pflash,unit=1,id=drive-efidisk0,format=raw,file=%s'"'"' -readconfig %s -device '"'"'{"driver":"vfio-user-pci","id":"gpu0r","bus":"pcie.0","addr":"0x2","rombar":0}'"'"' -drive '"'"'if=none,id=osxpve-esp,format=raw,file=%s'"'"' -readconfig %s -drive '"'"'file=%s,if=none,id=drive-virtio0,format=qcow2'"'"'\n' \
+    "$T/qemu/qemu-system-aarch64" "$T/fw/AAVMF_CODE.fd" "$T/disk/vm-102-disk-0" "$T/cfg/tb-102.cfg" "$T/disk/esp.raw" "$T/cfg/mem-102.cfg" "$T/disk/vm-102-disk-1" > "$S/showcmd.txt"
+  for x in systemctl systemd-run qm journalctl ssh ssh-keyscan ip ping dpkg-query; do cp "$D/$x" "$T/path/$x"; chmod +x "$T/path/$x"; done
+  cp "$D/ctl-double.sh" "$K/bin/l125-stand.sh"; cp "$D/inv-double.py" "$K/bin/l125-procinv.py"; cp "$W/l126-mon.py" "$K/bin/l126-mon.py"
+  cp "$D/watch-double.py" "$T/watch/intx-watch.py"; chmod +x "$K/bin/l125-stand.sh" "$T/watch/intx-watch.py"
+  PA=$T/opt/$PKGN_A; PB=$T/opt/$PKGN_B
+  { echo "K=$K"; echo "CTL_SHA=$(sha "$K/bin/l125-stand.sh")"; echo "INV_SHA=$(sha "$K/bin/l125-procinv.py")"; echo "MON_SHA=$(sha "$K/bin/l126-mon.py")"
+    echo "WATCH=$T/watch/intx-watch.py"; echo "WATCH_SHA=$(sha "$T/watch/intx-watch.py")"
+    echo "LANED=$T/lane; UST=$T/uvg/STAND-STATE.txt; FLOCKF=$T/uvg/.stand-102.lock"
+    echo "DD=$T/etc/dd102; DD104=$T/etc/dd104"
+    echo "ENV102=$T/etc/102-gpu0r.env; ENV104=$T/etc/104-gpu0r.env; CONF102=$T/etc/102.conf"
+    echo "SEATCONF=$T/etc/seat.conf; PANELCTL=$T/bin/qdev-panelctl; OWNERF=$T/run/display-owner"
+    echo "C102=$T/run/102-gpu0r/control.sock; QSERIAL=$T/run/102.serial0"
+    echo "OPT=$T/opt; TARDA=$T/in; TARDB=$T/in"
+    echo "GKEY=$T/keys/gkey; GIP=10.99.0.131; GUSER=dima; GBR=vmbr1"
+    echo "WINDOW_S=${C_WINDOW_S:-9600}; ARM_NEED_S=10; EXIT_RESERVE_S=10; RESTART_MIN_S=5; EXIT_RESTART_S=700"
+    echo "PH_BURST=4; PH_IDLE=3; PH_SLEEP=3; PH_POST=3; SETTLE_S=1; SLEEP_WAIT_S=1; WAKE_WAIT_S=1; BURST_S=1; READY_S=20"
+    echo "FIND_ROOT=$T/root; CALLER_DIRS=\"$T/root/usr/local/bin $T/root/absent\"; CALLER_GLOB=\"$T/uvg/*.sh\""
+    echo "MON_X=\"--poll-s 0.5 --guest-every-s 2\""
+    echo "PKGN_A=$PKGN_A"; echo "PKGN_B=$PKGN_B"
+    echo "TAR_A=\$TARDA/\$PKGN_A.tar.zst; SHA_A=$(sha "$T/in/$PKGN_A.tar.zst")"; echo "TAR_B=\$TARDB/\$PKGN_B.tar.zst; SHA_B=$(sha "$T/in/$PKGN_B.tar.zst")"
+    echo "P_A=\$OPT/\$PKGN_A; P_B=\$OPT/\$PKGN_B"; echo "TMPL=$(sha "$PA/qdev/units/qdev-host-disp@.service")"
+    echo "QDEV_A=$(sha "$PA/qdev/qdev-host"); QDEV_B=$(sha "$PB/qdev/qdev-host")"; echo "CLIENT28=$(sha "$PA/qdev/qdev-panelctl")"
+    echo "MEM_A=\"qdev/qdev-host=\$QDEV_A\""; echo "MEM_B=\"qdev/qdev-host=\$QDEV_B\""; } > "$T/consts.sh"
+  awk -v cf="$T/consts.sh" '/^# ==== host constants/{print; while((getline l < cf) > 0) print l; skip=1; next} /^# ==== end host constants/{skip=0} !skip{print}' \
+    "$SEQF" > "$K/bin/l126-seq.sh"; chmod +x "$K/bin/l126-seq.sh"
+  { echo "DROPIN62_S0=$(sha "$T/etc/dd102/62-l125-vm102-smoke22.conf")"; echo "ENV102_S0=$(sha "$T/etc/102-gpu0r.env")"; echo "CONF102_S0=$(sha "$T/etc/102.conf")"
+    echo "CLIENT_S0=$(sha "$T/bin/qdev-panelctl")"; echo "S0_OC=owner-check"; echo "S0_OD=owner-detail"; echo "GUEST_FP=$FP"; echo "GUEST_HOSTKEY=$HK"; echo "GUEST_BUILD=25C56"; } > "$K/params"
+  export PATH="$T/path:$ORIGPATH" DBL_ST=$S DBL_K=$K DBL_LANED=$T/lane DBL_OWNERF=$T/run/display-owner DBL_C102=$T/run/102-gpu0r/control.sock \
+    DBL_DD=$T/etc/dd102 DBL_SEATCONF=$T/etc/seat.conf DBL_SERVER=$D/standin-server.py DBL_QSERIAL=$T/run/102.serial0 DBL_HB_S=1
+  [ "$(command -v systemd-run)" = "$T/path/systemd-run" ] && [ "$(command -v systemctl)" = "$T/path/systemctl" ] && [ "$(command -v ssh)" = "$T/path/ssh" ] \
+    && [ "$(command -v journalctl)" = "$T/path/journalctl" ] && [ "$(command -v qm)" = "$T/path/qm" ] || { echo "ABORT: a double is not first in PATH"; exit 2; }
+  SEQ=$K/bin/l126-seq.sh; }
+ORIGPATH=$PATH
+run(){ # PHASE [ARG]: the sequence copy, bounded; output in $T/out-PHASE[-ARG].txt; sets RC and EL (seconds)
+  local o="$T/out-$1${2:+-$2}.txt" t0; t0=$(date +%s.%N); T0RUN=${t0%.*}
+  timeout -k 5 300 bash "$SEQ" "$@" > "$o" 2>&1; RC=$?; EL=$(echo "$(date +%s.%N) - $t0" | bc)
+  echo "  [$N] $* -> rc $RC in ${EL%.*} s"; [ "${VERBOSE:-0}" = 1 ] && tail -n 5 "$o" | sed 's/^/    | /'; return $RC; }
+holder(){ # UNIT: a foreign active unit (a sleep in its own session); prints nothing
+  setsid sleep 600 < /dev/null > /dev/null 2>&1 & local p=$!; KILL+=("$p"); printf '%s %s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" "$p" > "$S/units/$1"; }
+reap(){ # every process this scenario started: units, stand-ins, monitors (exact pids)
+  local f i p; for f in "$S"/units/*; do [ -f "$f" ] || continue; case $f in *.inv) continue;; esac; read -r i p < "$f"; [ -n "$p" ] && [ "$p" != 0 ] && kill -TERM -- "-$p" 2>/dev/null; done
+  p=$(cat "$S/qemu.pid" 2>/dev/null) && kill -TERM -- "-$p" 2>/dev/null
+  for f in "$K"/arms/*/mon.pid; do [ -f "$f" ] && read -r p _ < "$f" && kill -TERM "$p" 2>/dev/null; done
+  for p in "${KILL[@]}"; do kill -TERM "$p" 2>/dev/null; done; KILL=(); sleep 0.3; }
+waitfile(){ local i; for i in $(seq $(( $2 * 10 ))); do [ -e "$1" ] && return 0; sleep 0.1; done; return 1; }
+upto(){ run s0 && run s1 && run cutover; }
+stops(){ grep ' systemctl stop ' "$S/calls.log" 2>/dev/null | sed 's/^[0-9.]* systemctl stop //' | paste -sd' '; }
+
+# ---------------------------------------------------------------------------------------------------- scenarios
+sc_green(){ # A1 then B1 then exit: both sleep branches (A1: a valid sleep capture; B1: the parsed "ok <seq> off")
+  setup green; echo shot-when-off > "$S/shot.mode"
+  upto; chk "green: s0, s1, cutover rc 0" '[ $RC = 0 ]'
+  run arm A1; chk "green: arm A1 rc 0" '[ $RC = 0 ]'
+  echo normal > "$S/shot.mode"; run arm B1; chk "green: arm B1 rc 0" '[ $RC = 0 ]'
+  local A1=$K/arms/A1 B1=$K/arms/B1
+  chk "green: A1 all eight phases valid, not stopped" "python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); ph=j[\"phases\"]; sys.exit(not (len(ph)==8 and all(r[\"valid\"] for r in ph.values()) and not j[\"stop\"][\"stopped\"]))' $A1/score.json"
+  chk "green: A1 burst exposure ok (dN >= 1000)" "python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(not all(v==\"ok\" for v in j[\"burst_exposure\"].values()))' $A1/score.json"
+  chk "green: B1 relative rule matched to A1 on every phase, pass" "python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); r=j[\"c2a_rel\"]; sys.exit(not (len(r)==8 and all(v[\"result\"]==\"pass\" for v in r.values())))' $B1/score.json"
+  chk "green: B1 mapper reasserts reported separately (dM), A1 has none" "python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); sys.exit(not (a[\"dM\"] is None and b[\"dM\"]>0))' $A1/mon-idle1.json $B1/mon-idle1.json"
+  chk "green: A1 sleep evidence = valid capture (cmp 1), B1 = parsed off reply then enabled scanout" "[ \"\$(cat $A1/sleep1.kind $A1/sleep2.kind $B1/sleep1.kind $B1/sleep2.kind | paste -sd' ')\" = 'shot shot off off' ] && grep -q '\"state\": \"off\"' $B1/sleep1-frame.json && grep -q '\"state\": \"on\"' $B1/wake1-frame.json"
+  chk "green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)" "ls $A1/wake1.ok $A1/wake2.ok $B1/wake1.ok $B1/wake2.ok >/dev/null && grep -q '^rt_ms=' $B1/wake2-rt.txt"
+  chk "green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins" "for a in $A1 $B1; do for f in tuple guest-id guest-drv guest-irqs guest-tools guest-pred c4-final ready; do grep -q '\"ok\": true' \$a/\$f.json || exit 1; done; done; ls $K/guest-drv.pin $K/guest-irqs.pin $K/guest-tools.pin >/dev/null"
+  chk "green: C4 probes ran from the boot epoch (one cursor per boot), none failed" "[ \"\$(head -1 $A1/guest.tsv | cut -f4)\" = \"\$(cat $A1/guest-boot-epoch)\" ] && ! cut -f2 $A1/guest.tsv | grep -q 0"
+  chk "green: the monitor was alive at every guest action and capture between readiness and MON.END" "[ -s $S/monlive.log ] && ! grep -q mon=dead $S/monlive.log && grep -q 'ssh burst1 mon=alive' $S/monlive.log && grep -q 'ctl shot B1-wake2 mon=alive' $S/monlive.log && grep -q 'ssh tfinal mon=alive' $S/monlive.log"
+  chk "green: only the recorded per-arm invocations were stopped" "[ \"\$(stops)\" = 'l126-ser-102-A1 l126-iw-102-A1 l126-ser-102-B1 l126-iw-102-B1' ]"
+  chk "green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)" "! grep ' ssh ' $S/calls.log | grep -q -v 'strict=1 kh=$K/guest.known_hosts'"
+  chk "green: the bound PID's journal collected with the arm header (boot and end)" "head -1 $A1/journal-pid*-boot.txt | grep -q '^# arm=A1 pid=' && ls $B1/journal-pid*-end.txt > /dev/null"
+  chk "green: serial capture owned per arm; panic telemetry = serial" "grep -q 'serial console capture' $A1/score.json && [ -f $A1/own-serial ]"
+  run exit; chk "green: exit rc 0" '[ $RC = 0 ]'
+  chk "green: restart budgets passed as RESTART_S (arms 900, exit 700)" "[ \"\$(awk '{print \$2}' $S/restart_s.log | paste -sd' ')\" = 'RESTART_S=900 RESTART_S=900 RESTART_S=700' ]"
+  chk "green: handed over: 62 restored, 63 gone, seat and client restored, claim released" "[ \"\$(sha $T/etc/dd102/62-l125-vm102-smoke22.conf)\" = \"\$(grep DROPIN62_S0 $K/params | cut -d= -f2)\" ] && [ ! -e $T/etc/dd102/63-l125-vm102-displays.conf ] && [ ! -e $T/etc/seat.conf ] && [ \"\$(sha $T/bin/qdev-panelctl)\" = \"\$(grep CLIENT_S0 $K/params | cut -d= -f2)\" ] && [ \"\$(cat $T/lane/lock.state)\" = released ] && [ -e $K/phase/exit.done ]"
+  timeout 30 bash "$SEQ" final > "$T/out-final.txt" 2>&1
+  chk "green: final with two arms is INCONCLUSIVE (no score for A2, B2)" "grep -q INCONCLUSIVE $T/out-final.txt"
+  reap; }
+
+sc_foreign(){ # a foreign intx-watch-102 at S0: read-only triage, nothing stopped, no 104 state call before the pin
+  setup foreign; holder intx-watch-102; local hp=${KILL[-1]}
+  run s0; chk "foreign: s0 refuses (rc 4) and latches L126.STOP" '[ $RC = 4 ] && [ -e $K/L126.STOP ]'
+  chk "foreign: the foreign watcher is still running; nothing was stopped" "kill -0 $hp && [ -z \"\$(stops)\" ]"
+  chk "foreign: no PANEL.STOP; state 104 not called without a pin; stop-show and inventory ran" "[ ! -e $K/PANEL.STOP ] && ! grep -q ' state ' $S/ctl-calls.log && grep -q ' stop-show' $S/ctl-calls.log && grep -q ' inventory' $S/ctl-calls.log"
+  chk "foreign: bounded (< 20 s)" "[ \${EL%.*} -lt 20 ]"
+  run s1; chk "foreign: s1 refused after the latch (rc 3)" '[ $RC = 3 ]'
+  run exit; chk "foreign: exit refuses: no claim was taken (rc 3)" '[ $RC = 3 ]'
+  reap; }
+
+sc_ownstop(){ # a host STOP mid-workload: the in-flight burst is cancelled; only recorded invocations stopped; then exit
+  setup ownstop; upto; echo 30 > "$S/guest/burst.delay"
+  run arm A1 & local rp=$!
+  waitfile "$K/arms/A1/mon.ready" 60; holder intx-watch-102; local hp=${KILL[-1]}
+  for _ in $(seq 300); do grep -q ' ssh burst1 ' "$S/calls.log" 2>/dev/null && break; sleep 0.1; done
+  local t0; t0=$(date +%s.%N); echo 1 > "$S/fail_total"; wait $rp; RC=$?; local dt; dt=$(echo "$(date +%s.%N) - $t0" | bc)
+  chk "ownstop: arm stops (rc 4) on intx_fail_total=1 via the monitor" "[ \$RC = 4 ] && grep -q 'intx_fail_total=1' $K/arms/A1/MON.STOP"
+  chk "ownstop: the 30 s burst was cancelled: STOP to exit in ${dt%.*} s (< 15 s)" "[ ${dt%.*} -lt 15 ]"
+  chk "ownstop: only l126-iw-102-A1 and l126-ser-102-A1 stopped; the foreign intx-watch-102 runs" "[ \"\$(stops)\" = 'l126-ser-102-A1 l126-iw-102-A1' ] && kill -0 $hp"
+  chk "ownstop: the bound PID's journal collected at STOP; claim kept; no PANEL.STOP" "ls $K/arms/A1/journal-pid*-stop.txt >/dev/null && [ \"\$(cat $T/lane/lock.state)\" = held ] && [ ! -e $K/PANEL.STOP ]"
+  rm -f "$S/guest/burst.delay"
+  run exit; chk "ownstop: exit after the STOP rc 0 (guarded stop, rollback, release)" "[ \$RC = 0 ] && grep -q 'restart stopped' $S/ctl-calls.log && [ \"\$(cat $T/lane/lock.state)\" = released ]"
+  reap; }
+
+sc_reinv(){ # the owned watcher unit replaced by another invocation: STOP, and that invocation is left alone
+  setup reinv; upto; run arm A1 & local rp=$!
+  waitfile "$K/arms/A1/mon.ready" 60; holder l126-iw-102-A1; local hp=${KILL[-1]}; wait $rp; RC=$?
+  chk "reinv: monitor STOP (not the recorded invocation)" "[ \$RC = 4 ] && grep -q 'not its recorded active invocation' $K/arms/A1/MON.STOP"
+  chk "reinv: the other invocation was not stopped; the owned serial was" "kill -0 $hp && [ \"\$(stops)\" = 'l126-ser-102-A1' ]"
+  reap; }
+
+sc_inject(){ # NAME FILE-ACTION EXPECT: one live STOP source during A1 after readiness
+  setup "$1"; upto; run arm A1 & local rp=$!
+  waitfile "$K/arms/A1/mon.ready" 60; eval "$2"; local t0; t0=$(date +%s); wait $rp; RC=$?
+  chk "$1: monitor STOP [$3] within 10 s, arm rc 4" "[ \$RC = 4 ] && grep -q -- '$3' $K/arms/A1/MON.STOP && [ \$(( \$(date +%s) - $t0 )) -lt 10 ]"
+  reap; }
+
+sc_sleep(){ # NAME SETUP EXPECT: a sleep/wake evidence refusal in cycle 1
+  setup "$1"; eval "$2"; upto; run arm A1
+  chk "$1: refused (rc 4): $3" "[ \$RC = 4 ] && grep -q -- '$3' $K/L126.STOP && [ ! -e $K/arms/A1/wake1.ok ]"
+  reap; }
+
+sc_partial(){ # a STOP in s1 (B fails to stage): exit verifies the stopped VM directly, unwinds nothing it did not apply
+  setup partial; run s0; echo 4 > "$S/fail.stage"; echo "*$PKGN_B*" > "$S/fail.stage.match"; run s1
+  chk "partial: s1 STOP at the B stage (rc 4), claim held" "[ \$RC = 4 ] && [ \"\$(cat $T/lane/lock.state)\" = held ]"
+  rm -f "$S/fail.stage"; run exit
+  chk "partial: exit rc 0 without any restart (no slot): stopped terminal verified directly" "[ \$RC = 0 ] && ! grep -q ' restart ' $S/ctl-calls.log && grep -q ' mf-show' $S/ctl-calls.log && ! grep -q ' mf-rollback' $S/ctl-calls.log"
+  chk "partial: released" "[ \"\$(cat $T/lane/lock.state)\" = released ] && [ -e $K/phase/exit.done ]"
+  reap; }
+
+sc_budget(){ # the window budget: an arm refused without ARM_NEED_S, a step cut to the budget, a restart refused before submit
+  setup budget1; upto; echo $(( $(date +%s) + 10 + 10 - 5 )) > "$K/phase/deadline.new"; mv "$K/phase/deadline.new" "$K/phase/deadline"
+  run arm A1; chk "budget: arm refused at its first step without ARM_NEED_S (rc 4), nothing restarted" "[ \$RC = 4 ] && ! grep -q ' restart ' $S/ctl-calls.log"
+  reap
+  setup budget2; upto; echo $(( $(date +%s) + 10 + 10 + 8 )) > "$K/phase/deadline.new"; mv "$K/phase/deadline.new" "$K/phase/deadline"; echo 60 > "$S/delay.state"
+  run arm A1; chk "budget: the in-flight step cut to the budget (latched < 25 s after the arm start, before the exit reserve; rc 4)" "[ \$RC = 4 ] && grep -q 'step cap' $K/L126.STOP && [ \$(( \$(stat -c %Y $K/L126.STOP) - T0RUN )) -lt 25 ]"
+  chk "budget: triage's read-only calls ran bounded (stop-show, inventory, state 104 after the pin)" "grep -q 'triage ctl stop-show rc=0' $K/seq.log && grep -q 'triage ctl inventory rc=0' $K/seq.log && grep -q 'triage ctl state 104 rc=' $K/seq.log"
+  reap
+  setup budget3; upto; echo $(( $(date +%s) + 10 + 40 )) > "$K/phase/deadline.new"; mv "$K/phase/deadline.new" "$K/phase/deadline"
+  run arm A1; chk "budget: the restart refused before submit (avail - 60 < RESTART_MIN_S)" "[ \$RC = 4 ] && grep -q 'the restart needs' $K/L126.STOP && ! grep -q ' restart ' $S/ctl-calls.log"
+  reap; }
+
+sc_guestbind(){ # the guest presents another host key; the tuple changed after S0
+  setup hostkey; upto; ssh-keygen -q -t ed25519 -N '' -C '' -f "$T/keys/other"; cut -d' ' -f1,2 "$T/keys/other.pub" > "$S/hostkey.line"
+  run arm A1; chk "hostkey: refused before any guest session (keyseen), rc 4" "[ \$RC = 4 ] && grep -q 'gx keyseen' $K/L126.STOP && ! grep -q ' ssh ' $S/calls.log"
+  reap
+  setup tuple; upto; printf 'x' >> "$T/disk/base.raw"
+  run arm A1; chk "tuple: a changed immutable backing stops the arm before workload (rc 4)" "[ \$RC = 4 ] && grep -q 'tuple-check' $K/L126.STOP && grep -q 'backing' $K/arms/A1/tuple.txt && ! grep -q 'ssh burst' $S/calls.log"
+  reap
+  setup nodisk; sed 's# -drive .file=[^ ]*vm-102-disk-1[^ ]*##' "$S/showcmd.txt" > "$S/showcmd.new"; mv "$S/showcmd.new" "$S/showcmd.txt"
+  run s0; chk "nodisk: S0 refuses a command line without the configured virtio0 disk (rc 4)" "[ \$RC = 4 ] && grep -q 'tuple-pin' $K/L126.STOP && grep -q 'configured disk virtio0' $K/s0-tuple.txt"
+  reap
+  setup wrongvol; sed 's#file=\([^ ]*\)/vm-102-disk-1,#file=\1/vm-103-disk-1,#' "$S/showcmd.txt" > "$S/showcmd.new"; mv "$S/showcmd.new" "$S/showcmd.txt"
+  run s0; chk "wrongvol: S0 refuses virtio0 served from another volume (rc 4)" "[ \$RC = 4 ] && grep -q 'tuple-pin' $K/L126.STOP && grep -q 'not the volume vm-102-disk-1' $K/s0-tuple.txt"
+  reap; }
+
+SCEN=("$@"); [ ${#SCEN[@]} = 0 ] && SCEN=(green foreign ownstop reinv inject sleep partial budget guestbind)
+SEQF=${SEQF:-$W/l126-seq.sh}
+for s in "${SCEN[@]}"; do case $s in
+  inject) sc_inject trigger 'echo 5 > $S/watch.snapshot_s; touch $S/watch.fire' 'trigger.txt'
+          sc_inject jeof 'p=$(read -r m _ < $K/arms/A1/mon.pid; pgrep -P $m -x tail); kill $p' 'journal follower ended'
+          sc_inject panic 'kill -USR1 $(cat $S/qemu.pid)' 'panic text on the serial console'
+          sc_inject omit 'echo intx_fail_total > $S/stats.omit' 'stats lacks';;
+  sleep) sc_sleep sleepfail 'echo fail-sleep > $S/shot.mode; echo on > $S/display; touch $S/display.stuck' 'frame'
+         sc_sleep samecap 'echo same > $S/shot.mode' 'cmp'
+         sc_sleep badwake 'echo garbage > $S/shot.mode' 'pngok'
+         sc_sleep wsfind 'printf "DIR /Library/Logs/DiagnosticReports present\nFINDRC /Library/Logs/DiagnosticReports 1\nDIR /Users/dima/Library/Logs/DiagnosticReports absent\n" > $S/guest/wsrep' 'gx wsrep'
+         sc_sleep rtfail 'echo 1 > $S/guest/rt.rc' 'gx rt';;
+  *) "sc_$s";;
+esac; done
+echo "SUMMARY pass=$pass fail=$fail (temp $TOP kept)"
+[ $fail = 0 ]

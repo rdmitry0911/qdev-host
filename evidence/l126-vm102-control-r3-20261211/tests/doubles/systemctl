@@ -1,0 +1,28 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of systemctl.  Units are files $DBL_ST/units/<name> holding "InvocationID MainPID";
+# a unit is active while that pid lives (not a zombie).  Supported: show -p K1,K2.. [--value] UNIT; list-units ... PATTERN..;
+# is-active; stop (TERM to the unit's process group); cat; daemon-reload.  NOT systemd evidence.
+S=${DBL_ST:?}; printf '%s systemctl %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+[ -e "$S/systemctl.fail" ] && { echo "Failed to connect to bus (double)" >&2; exit 1; }
+palive(){ [ -n "$1" ] && [ "$1" != 0 ] && [ -d "/proc/$1" ] && [ "$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $1}')" != Z ]; }
+st(){ local f="$S/units/${1%.service}"; I=""; P=0; A=inactive; SUB=dead
+  [ -f "$f" ] && read -r I P < "$f"; if palive "$P"; then A=active; SUB=running; else P=0; [ -f "$f" ] && [ "${1%.service}" != qdev-host-device@102-gpu0r ] && I=""; fi; }
+case $1 in
+show) shift; keys=""; val=0; unit=""
+  while [ $# -gt 0 ]; do case $1 in -p) keys+="${2},"; shift 2;; --value) val=1; shift;; *) unit=$1; shift;; esac; done
+  st "$unit"
+  IFS=',' read -r -a KS <<<"${keys%,}"
+  for k in "${KS[@]}"; do case $k in ActiveState) v=$A;; SubState) v=$SUB;; MainPID) v=$P;; Job) v="";; InvocationID) v=$I;;
+      NeedDaemonReload) v=no;; Environment) v="";; *) echo "systemctl double: unsupported property $k" >&2; exit 1;; esac
+    if [ $val = 1 ]; then echo "$v"; else echo "$k=$v"; fi; done;;
+list-units) shift; pats=(); for x in "$@"; do case $x in --*) ;; *) pats+=("$x");; esac; done
+  for f in "$S"/units/*; do [ -f "$f" ] || continue; n=${f##*/}; case $n in *.inv) continue;; esac; st "$n"; [ "$A" = active ] || continue
+    for p in "${pats[@]}"; do # shellcheck disable=SC2053
+      if [[ $n == $p ]] || [[ $n.service == $p ]]; then echo "$n.service loaded active running double"; break; fi; done; done;;
+is-active) st "$2"; echo "$A"; [ "$A" = active ];;
+stop) shift; for u in "$@"; do st "$u"; [ "$P" != 0 ] && kill -TERM -- "-$P" 2>/dev/null
+    for _ in $(seq 30); do palive "$P" || break; sleep 0.1; done; done;;
+cat) shift; for u in "$@"; do echo "# /etc/systemd/system/$u.service (double)"; done;;
+daemon-reload) ;;
+*) echo "systemctl double: unsupported: $*" >&2; exit 1;;
+esac

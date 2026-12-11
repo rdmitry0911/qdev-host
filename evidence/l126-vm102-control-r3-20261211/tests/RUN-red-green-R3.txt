@@ -1,0 +1,134 @@
+RUN-red-green-R3 - L126 R3: RED-first offline cases for REWORK 092719Z findings 1-6 (R2 as filed vs R3)
+host: CT119 (off-stand; /dev/dri hidden by unshare -rm tmpfs; ulimit -u 1500; timeout 300); no stand, guest, systemd, network or GPU
+command: cd /srv/project/_l126_vm104hang/vm102-control && TMPDIR=<scratchpad> timeout 300 unshare -rm sh -c 'mount -t tmpfs none /dev/dri && exec "$@"' sh python3 -I tests/r3-red-green.py
+inputs (sha256):
+  9d73692ce8db7b9a598f5fd47a0109e80501a612b92e1bd7bfcd81299de78fd9  tests/r3-red-green.py
+  05f92d129609be7af26932a338a57bdbe25da84ac703acc6d7dfcb39801d3ac7  r2/l126-mon.py   (R2 as filed)
+  80fbc41b148c512c0ffc4cca4536fb51e479ec9dc5db3082089f21cf3644759e  r2/l126-seq.sh   (R2 as filed)
+  d46008a0d72cebe705ed17d2674138a275dc01ee76722c8a3fdd8825adf0927b  r2/DRY-R2.txt    (R2 step lines executed)
+  25e28da160195f3ef63f953e084e7dceb3012fa27fa0dfecf4fd968d8d6b21bb  l126-mon.py      (R3)
+  f618e43b8a54b06e49d00725c707ba9c98a18a631ea34856fc7668fc92ff9cff  l126-seq.sh      (R3)
+method: R2 code runs as filed (its monitor imported; its seq functions sourced with K at a temp dir; its DRY-R2 step lines
+  executed with /root/uvg/l126 -> temp); the same input then goes through R3's code.  A case PASSes only if R2 shows the
+  defect (RED) AND R3 shows the correction (GREEN).  Cases marked STATIC check source text on the side where no executable
+  path exists (R2 lacks the mechanism); their executable coverage is named (harness scenario).  Doubles: tests/doubles
+  systemctl, qm, journalctl, ssh, ssh-keyscan, ip, ping, dpkg-query, systemd-run, the controller double; a local
+  stats/frame socket server process.  NOT stand, guest or GPU evidence.
+run: 2026-12-11T10:41:23Z .. 10:43:19Z, two consecutive runs, both rc 0; the second run's output follows verbatim
+  (the run-1 output was not kept; only its rc).
+
+PASS F1 S0 conflict: triage stops a watcher it does not own and latches PANEL.STOP via state 104 without a pin
+     R2 RED  : foreign intx-watch-102 stopped=True, PANEL.STOP=True
+     R3 GREEN: rc 4, foreign watcher running=True, PANEL.STOP=False, read-only stop-show+inventory rc 0, state 104 not run=True
+PASS F1 in-flight step bound: R2 runs a step until something outside kills it
+     R2 RED  : outer timeout fired (rc 124); R2 step has no cap
+     R3 GREEN: rc 4 in 2.6 s: STOP: the step cap 2s was reached: [sleep 30] (latched /tmp/claude-1000/s/980490996756/scratchpad/l126rg-df_7l
+PASS F1 exit after a partial s1/cutover or a STOP (STATIC: R2 entry refuses on L126.STOP; s1.done required; restart always)
+     R2 RED  : R2 exit: s1.done precondition, unconditional `restart stopped`, entry refuses with L126.STOP
+     R3 GREEN: R3 exit: claim.done, restart only with an arm slot (else the stopped terminal is checked), entry exit admits L126.STOP (harness: partial, ownstop)
+PASS F1 restart budget (STATIC: R2 passes no RESTART_S; the controller default is 900 s)
+     R2 RED  : no RESTART_S in R2
+     R3 GREEN: R3 passes RESTART_S from the budget (harness green: 900/900/700)
+PASS F2 readiness bound to this boot: a start record of another qdev-host PID
+     R2 RED  : R2 readiness step rc 0 (the trailing grep took any INTID)
+     R3 GREEN: ready rc 3: the watcher's start record is not this boot (want qemu 2406328 qdev-host 4242 and an INTID): 2026-12
+PASS F2 host STOP on missing intx_fail_total
+     R2 RED  : R2 phase rc 0, stop=None
+     R3 GREEN: STOP: stats unavailable [stats lacks ['intx_fail_total'], malformed []]: the live stop rules and the window generation are not observable
+PASS F2 host STOP on trigger.txt before the marker
+     R2 RED  : R2 phase rc 0, stop=None
+     R3 GREEN: STOP: intx-watch fired (trigger.txt: 2026-12-11T10:00:00Z T2-vgic-level-stuck)
+PASS F2 journal follower EOF
+     R2 RED  : R2 phase rc 0, stop=None
+     R3 GREEN: STOP: the journal follower ended (EOF, rc 0): raise samples are no longer observable
+PASS F2 a blocking guest probe does not delay the host STOP
+     R2 RED  : R2 stopped 40.2 s after start (fail_total=1 at 1 s; the inline probe blocked)
+     R3 GREEN: R3 STOP 0.1 s after fail_total=1 while the probe thread was blocked: intx_fail_total=1 (C2a)
+PASS F2 the workload's successful terminal (R2 construct `& M1; ...; gx burst > f; wait $M1`, executed)
+     R2 RED  : rc 0 with a failed workload command
+     R3 GREEN: R3: the burst is its own cancellable step and requires rc 0 and BURST_DONE n>=1 (harness: burstfail)
+PASS F2 the bound PID's journal from the restart (STATIC: R2 `ourlog` reads the unit from arm.pin time)
+     R2 RED  : R2 end-of-arm ourlog by unit since arm.pin
+     R3 GREEN: R3 jcollect: _SYSTEMD_UNIT + _PID since the restart slot, arm header, also at STOP (harness: ownstop)
+PASS F3 a generation change seen only by a poll
+     R2 RED  : R2 window valid (scored, reason None)
+     R3 GREEN: R3: INTx line generation changed or unknown inside the window (['1', '2'])
+PASS F3 an unknown generation (failed poll) inside the window
+     R2 RED  : R2 has no poll record: valid
+     R3 GREEN: R3: a failed or incomplete stats poll inside the window
+PASS F3 no boundary poll before the first sample
+     R2 RED  : R2 valid
+     R3 GREEN: R3: no stats poll at or before the first sample (generation unknown at the window start)
+PASS F3 journal loss inside the window
+     R2 RED  : R2 valid
+     R3 GREEN: R3: the journal follower was lost inside the window
+PASS F3 live decisions suppressed on stale stats (STATIC on the R2 side)
+     R2 RED  : R2 live_rate uses samples only (no staleness notion)
+     R3 GREEN: R3: stale: no successful stats poll in the last two poll intervals
+PASS F3 B2 relative match: the first usable positive rate (A2 rate 0, A1 0.8; B2 1.4)
+     R2 RED  : R2: A2 selected, zero-rate guard skipped the rule; no relative STOP
+     R3 GREEN: R3 selects A1 rate 0.8: 1.4 > 1.2 stops
+PASS F3 C3 on the phases valid in all four arms
+     R2 RED  : R2 pooled B1 0.30 ticks/raise vs A 0.10 (includes a phase no other arm has)
+     R3 GREEN: R3 final PASS over ['idle1', 'idle2', 'sleep1']
+PASS F3 VM 103 positively stopped (the unit query fails)
+     R2 RED  : R2 per-arm guard rc 0 (`!= active` on an error)
+     R3 GREEN: R3 per-arm guard rc 1
+PASS F3 burst exposure and STOP status in the acceptance record (STATIC)
+     R2 RED  : R2 score.json: phases + pooled only
+     R3 GREEN: R3 score.json: stop (monitor, sequence latch), c2a_abs/rel, burst_exposure, C1, tuple, guest, C4, wakes (harness green)
+PASS F4 a failed per-file hash sticks
+     R2 RED  : R2 S0 hash loop rc 0 with a missing firmware file
+     R3 GREEN: R3 tuple-pin rc 3, no pin written
+PASS F4 a missing disk match fails
+     R2 RED  : R2 chain step rc 0, empty chain file=True
+     R3 GREEN: R3 tuple-pin rc 3
+PASS F4 the configured disk (virtio0) must be the command line's drive-virtio0 volume
+     R2 RED  : R2 chain step rc 0 (any .raw/.qcow2 file matches)
+     R3 GREEN: R3 tuple-pin rc 3: FAIL: configured disk virtio0 (local-zfs:vm-102-disk-1) has no -drive id=drive-virtio0 with a file in the QEMU
+PASS F4 the bound boot compared with the S0 pin before workload (R2: no comparison, STATIC)
+     R2 RED  : R2 never reads the running QEMU
+     R3 GREEN: R3 tuple-check rc 3: the running QEMU argv differs from the S0 showcmd at token 1: live ['600'] pinned ['-bios', '/tmp/cl
+PASS F4 the configured MAC must be non-empty and live
+     R2 RED  : R2 id step rc 0 with no net0 in qm config (grep '')
+     R3 GREEN: R3 gid rc 3: the configured VM 102 MAC [] is empty or malformed
+PASS F4 a fresh boot per arm (boot session UUID; R2: none, STATIC)
+     R2 RED  : R2 prints the UUID, never compares it
+     R3 GREEN: R3 gid rc 3 on a repeated boot UUID
+PASS F4 stock driver from the loaded-kext records, not the command echo; F5 nodes have no device-id eeee
+     R2 RED  : R2: echo-only capture passes paravirt+bridge greps (rc 0); F5-shaped output fails device-id (rc 1)
+     R3 GREEN: R3 drv: echo-only body rc 3, two stock bundle entries rc 0
+PASS F4 identical guest tools at B1 do not stop it
+     R2 RED  : R2 raw cmp rc 1 (the echo line differs): B1 STOP
+     R3 GREEN: R3 digests: A1 0, B1 identical 0, a changed digest 3
+PASS F4 guest sessions authenticated by the S0-pinned key (STATIC + harness)
+     R2 RED  : R2 guest access = controller g (StrictHostKeyChecking=no)
+     R3 GREEN: R3 gssh: StrictHostKeyChecking=yes against the S0 window known_hosts; `g` not admitted (harness: hostkey, all sessions strict=1)
+PASS F5 guest probe failures count across phases (one count per boot)
+     R2 RED  : R2: 4 consecutive failed probes over two phases, no STOP (gfail reset per phase)
+     R3 GREEN: R3: 3 consecutive guest timeout probes failed (last: gx tprobe rc 1: ): C4 not observable
+PASS F5 a failed log show producer is a failed probe
+     R2 RED  : R2 probe pipeline rc 0: HDR=1 TIMEOUTS=0 (log show exited 1)
+     R3 GREEN: R3 tprobe command: [END rc=1] (gssh fails on END rc != 0)
+PASS F5 end-of-arm timeout predicate since boot (R2: error/fault classes only, STATIC)
+     R2 RED  : R2 guestlog collects classes; no zero-timeout check over the boot
+     R3 GREEN: R3 tfinal logcount rc 3 on one timeout line since boot
+PASS F6 the sleep fallback needs a parsed `ok <seq> off` from the bound endpoint
+     R2 RED  : R2 sleep step rc 0 with the reply [ok 1 2880x1800 stride 11520 format 0x34325241]
+     R3 GREEN: R3 frame --expect off rc 3
+PASS F6 the off reply counts only from the endpoint the bound PID holds (STATIC on the R2 side)
+     R2 RED  : R2: any socket transport
+     R3 GREEN: R3 frame: bound pid rc 0, another pid rc 3
+PASS F6 wake: two fresh valid captures and cmp status exactly 1
+     R2 RED  : R2 wake step rc 0 with no sleep capture at all (`! cmp` on a missing file)
+     R3 GREEN: R3: identical captures rc 1, missing capture rc 1, pngok on a missing file rc 3
+PASS F6 a failed report collection is not zero reports
+     R2 RED  : R2 report command rc 0: NEW_WS_REPORTS=0 (find failed on both directories)
+     R3 GREEN: R3 wsrep rc 3 on FINDRC 1
+SUMMARY 36/36 cases RED on R2 and GREEN on R3 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126rg-df_7laq2 kept)
+rc=0
+
+counts: F1 4, F2 7, F3 9, F4 9, F5 3, F6 4 = 36; STATIC on at least one side: 11 (the 10 marked STATIC, plus the
+  workload-terminal case whose R3 side is a source check; each names its executable harness coverage)
+filtered from the verbatim output: the monitor's own FAIL:/PIN/FRAME OK/STOCK DRIVER/GUEST TOOLS diagnostic lines of the
+  exercised modes (they are the R3 refusals counted in the GREEN lines above), via grep -E '^(PASS|FAIL F|     R|SUMMARY)'
