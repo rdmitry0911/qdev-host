@@ -1350,6 +1350,10 @@ static void part_debt(void)
     pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1014));
     debt(pvg_intx_set_mask(&x, false), "D2 (L13 per-access EOI, after-access order) the new stamp, unread, re-asserts "
          "at the EOI after the 0x1014 access");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);                            /* a GPU stamp asserts; its fire consumed with no handler */
+    debt(pvg_intx_set_mask(&x, false), "D3 (Addendum F F-1, GPU cause) EOI with the stamp unread re-asserts (B'' "
+         "covers F-1 for the mapper: X2; the GPU's read-and-clear EVENT_STAMPS gives qdev-host no exact level)");
 }
 
 int main(int argc, char **argv)
