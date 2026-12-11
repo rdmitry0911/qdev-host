@@ -1,0 +1,1 @@
+TUPLE OK: QEMU pid 1563185 exe and 111 argv tokens equal the S0 pin; 7 inputs unchanged (immutable content/identity, mutable top identity and chain)

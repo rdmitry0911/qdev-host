@@ -1,0 +1,18 @@
+STAGE-L126-R10 2026-12-11T23:10:56Z GO /srv/project/_l126_vm104hang/vm102-control/window-r10-20261211/GO (885d0ab4f03bc25c)
+l126-seq.sh: OK
+l126-mon.py: OK
+l125-stand.sh: OK
+l125-procinv.py: OK
+l126-s0-r10.sh: OK
+l126-params-r9.sh: OK
+CHECK OK: 6/6 pinned; MON_SHA = l126-mon.py; CTL_SHA, INV_SHA, WATCH_SHA as ruled
+Warning: Permanently added '10.90.10.55' (ED25519) to the list of known hosts.
+Warning: Permanently added '10.90.10.55' (ED25519) to the list of known hosts.
+l126-seq.sh: OK
+l126-mon.py: OK
+l125-stand.sh: OK
+l125-procinv.py: OK
+l126-s0-r10.sh: OK
+l126-params-r9.sh: OK
+STAGED 6/6 /root/uvg/l126-in/r10 700 root
+stage rc=0 2026-12-11T23:11:02Z

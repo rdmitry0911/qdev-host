@@ -1,0 +1,1 @@
+2026-12-11T23:18:49Z watcher 1573331: DISPOSITION=DISARMED every thread of pid 1573331 stopped (SIGSTOP) with no TRIGGER line, no trigger.txt and no TRIGGERED; stopped as it is

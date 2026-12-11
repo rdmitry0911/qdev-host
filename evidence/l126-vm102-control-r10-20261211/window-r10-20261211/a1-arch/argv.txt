@@ -1,0 +1,1 @@
+ARGV OK: 22 tokens; stock 0xeeee, irq=intx, QSM bus/qmp and --kms-standby present; package /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28

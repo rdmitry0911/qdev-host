@@ -1,0 +1,62 @@
+{
+ "argv_tokens": 111,
+ "errors": [],
+ "exe": "/usr/bin/qemu-system-aarch64",
+ "hook_chain": {
+  "path": "/var/lib/vz/snippets/qdev-host-hook.pl",
+  "previous_hookscript": null,
+  "qdevctl": "/usr/sbin/qdevctl",
+  "qdevctl_sha256": "3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d",
+  "sha256": "91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b",
+  "vmjson": "/etc/qdev-host/vms/102.json",
+  "vmjson_sha256": "bf1febf10b397f24eafbade4e686b77820e5e65bfbd3d0207dcff7a2b8072b34",
+  "volume": "local:snippets/qdev-host-hook.pl"
+ },
+ "ok": true,
+ "pin": "/root/uvg/l126/s0-tuple.json",
+ "qpid": 1563185,
+ "refs": [
+  {
+   "diff": [],
+   "identity": "immutable",
+   "path": "/usr/share/pve-edk2-firmware//AAVMF_CODE.fd",
+   "role": "ro"
+  },
+  {
+   "diff": [],
+   "identity": "mutable",
+   "path": "/dev/zvol/rpool/data/vm-102-disk-0",
+   "role": "disk"
+  },
+  {
+   "diff": [],
+   "identity": "mutable",
+   "path": "/dev/zvol/rpool/data/vm-102-disk-1",
+   "role": "disk"
+  },
+  {
+   "diff": [],
+   "identity": "content",
+   "path": "/var/lib/qdev-host/tb/102.cfg",
+   "role": "cfg"
+  },
+  {
+   "diff": [],
+   "identity": "mutable",
+   "path": "/var/lib/vz/images/102/vm-102-esp.raw",
+   "role": "disk"
+  },
+  {
+   "diff": [],
+   "identity": "mutable",
+   "path": "/var/lib/vz/images/102/vm-102-aux.raw",
+   "role": "disk"
+  },
+  {
+   "diff": [],
+   "identity": "content",
+   "path": "/var/lib/qdev-host/mem/102.cfg",
+   "role": "cfg"
+  }
+ ]
+}

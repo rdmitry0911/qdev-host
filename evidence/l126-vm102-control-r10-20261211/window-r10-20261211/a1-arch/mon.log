@@ -1,0 +1,3 @@
+2026-12-11T23:17:38Z A1: start pid=1563019 pstart=17871368 qpid=1563185 watch=l126-iw-102-A1/504c806ecd3f4492a54e9fce9a147cce serial=l126-ser-102-A1 match=None
+2026-12-11T23:18:49Z A1: STOP /root/uvg/l126/L126.STOP exists
+2026-12-11T23:18:49Z A1: end stop=/root/uvg/l126/L126.STOP exists

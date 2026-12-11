@@ -1,0 +1,283 @@
+2026-12-11T23:11:11Z SEQ s0: entry (work)
+2026-12-11T23:11:11Z SEQ s0: [ ! -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ] [cap 4s c]
+2026-12-11T23:11:11Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:11Z SEQ s0: for t in socat flock timeout setsid sha256sum journalctl qm pvesm qemu-img python3 systemd-run ssh ssh-keyscan ssh-keygen ip ping cmp; do command -v $t >/dev/null || { echo MISSING $t; exit 1; }; done [cap 4s c]
+2026-12-11T23:11:11Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:11Z SEQ s0: sha256sum /root/uvg/l126/bin/l126-seq.sh /root/uvg/l126/bin/l125-stand.sh /root/uvg/l126/bin/l125-procinv.py /root/uvg/l126/bin/l126-mon.py > /root/uvg/l126/s0-bound.sha && [ "$(sha256sum < /root/uvg/l126/bin/l125-stand.sh | cut -c1-64)" = 086b140a34073acaebb25c22b75c27728e51e7788af416cc1fc5877d0944aa04 ] && [ "$(sha256sum < /root/uvg/l126/bin/l125-procinv.py | cut -c1-64)" = f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1 ] && [ "$(sha256sum < /root/uvg/l126/bin/l126-mon.py | cut -c1-64)" = 57a8282d62fd67161c824362b85e6c9c69f490fa2166d9259bac39d674b46eea ] [cap 4s c]
+2026-12-11T23:11:12Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:12Z SEQ s0: [ "$(cat /root/gl-arm64-lane/lock.state)" = released ] && [ ! -e /root/gl-arm64-lane/lock.owner ] && flock -n -o /root/uvg/.stand-102.lock true [cap 4s c]
+2026-12-11T23:11:12Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:12Z SEQ s0: python3 -I /root/uvg/l126/bin/l126-mon.py pending --ss /root/gl-arm64-lane/STAND-STATE.txt --ss /root/uvg/STAND-STATE.txt --out /root/uvg/l126/prior-pending.json [cap 14s c]
+2026-12-11T23:11:12Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:12Z SEQ s0: o=$(systemctl list-units --all --plain --no-legend --no-pager 'intx-watch-102*' 'l126-*') && [ -z "$o" ] && [ "$(sha256sum < /root/uvg/intx-watch/intx-watch.py | cut -c1-64)" = 06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931 ] [cap 14s c]
+2026-12-11T23:11:12Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:12Z SEQ s0: s=$(qm status 102) && [ "$s" = 'status: stopped' ] && [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = 20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06 ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/64-l117-isolation.conf ] && [ ! -e /etc/v-aux/seat.conf ] [cap 14s c]
+2026-12-11T23:11:13Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:13Z SEQ s0: [ "$(sha256sum < /etc/qdev-host/units/102-gpu0r.env | cut -c1-64)" = d73adc00ab0bc80e9f63f9df7473310e3024a1240dfbdc6cd9940dbcc50669cf ] && [ "$(sha256sum < /etc/pve/qemu-server/102.conf | cut -c1-64)" = f9d2b457af9655298b7e4c985092de6bfd0248614a45b63ce1a5bee4f3b334f3 ] [cap 4s c]
+2026-12-11T23:11:13Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:13Z SEQ s0: grep -q QDEV_DISPLAY_ /etc/qdev-host/units/102-gpu0r.env; [ $? = 1 ] && e=$(systemctl show -p Environment qdev-host-device@102-gpu0r) && case "$e" in *QDEV_DISPLAY_*) false;; esac && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/90-l125-display-env.conf ] [cap 14s c]
+2026-12-11T23:11:14Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:14Z SEQ s0: s=$(qm status 103) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@103-gpu0r) && [ "$(wc -l <<<"$u")" = 3 ] && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u" && [ ! -e /etc/systemd/system/qdev-host-device@104-gpu0r.service.d/55-uniq-vgpu-panel-failover.conf ] [cap 14s c]
+2026-12-11T23:11:14Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:14Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl s0-units [cap 114s c]
+2026-12-11T23:11:14Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:14Z SEQ s0: systemctl cat qdev-host-device@102-gpu0r qdev-host-device@103-gpu0r qdev-host-device@104-gpu0r v-aux-seat > /root/uvg/l126/s0.txt && cat /etc/qdev-host/units/104-gpu0r.env >> /root/uvg/l126/s0.txt [cap 14s c]
+2026-12-11T23:11:15Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:15Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl s0-pin104 - - [cap 114s c]
+2026-12-11T23:11:15Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:15Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl s0-pin102 [cap 114s c]
+2026-12-11T23:11:16Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:16Z SEQ s0: python3 -I /root/uvg/l126/bin/l126-mon.py tuple-pin --vmid 102 --vmdir /var/lib/vz/images/102 --hook-vol local:snippets/qdev-host-hook.pl --hook-sha 91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b --qdevctl /usr/sbin/qdevctl --qdevctl-sha 3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d --vmjson /etc/qdev-host/vms/102.json --rc-pin /var/lib/qdev-host/tb/102.cfg=6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d --rc-pin /var/lib/qdev-host/mem/102.cfg=fd9228eacb76187dadbcd8c7e4b84c0d7f38f891b75d8cc23528d30035349a15 --out /root/uvg/l126/s0-tuple.json > /root/uvg/l126/s0-tuple.txt [cap 594s c]
+2026-12-11T23:11:18Z SEQ s0: rc=0 (2 s)
+2026-12-11T23:11:18Z SEQ s0: python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print("serial=socket" if j["serial0"]=="socket" else "serial=none")' /root/uvg/l126/s0-tuple.json > /root/uvg/l126/s0-serial.txt [cap 4s c]
+2026-12-11T23:11:19Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:19Z SEQ s0: o=$(qm config 102) && nm=$(sed -n 's/^net0: [a-z0-9]*=\([0-9A-Fa-f:]*\),bridge=\([a-z0-9]*\).*/\1 \2/p' <<<"$o" | tr 'A-F' 'a-f') && read -r mac br <<<"$nm" && [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && [ "$br" = vmbr1 ] && (set -C; echo "10.99.0.131 $mac $br" > /root/uvg/l126/guest.id) [cap 14s c]
+2026-12-11T23:11:19Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:19Z SEQ s0: [ ! -e /root/uvg/l126/guest.known_hosts ] && [ ! -e /root/uvg/l126/guest.hostkey.pin ] && [[ 'AAAAC3NzaC1lZDI1NTE5AAAAIN6qrrQQLLhqDXbTqS9/5GFBII1ZRonUIIRyuUd6f8l7' =~ ^[A-Za-z0-9+/]+=*$ ]] && printf '%s ssh-ed25519 %s\n' 10.99.0.131 'AAAAC3NzaC1lZDI1NTE5AAAAIN6qrrQQLLhqDXbTqS9/5GFBII1ZRonUIIRyuUd6f8l7' > /root/uvg/l126/guest.known_hosts.tmp && fp=$(ssh-keygen -l -f /root/uvg/l126/guest.known_hosts.tmp | awk '{print $2}') && [ "$fp" = 'SHA256:/Piqe+nofqu652p8xpvIbfYWy+YI91VhAjJODeTv3vE' ] && mv /root/uvg/l126/guest.known_hosts.tmp /root/uvg/l126/guest.known_hosts && chmod 444 /root/uvg/l126/guest.known_hosts && (set -C; echo "$fp $(sha256sum < /root/uvg/l126/guest.known_hosts | cut -c1-64)" > /root/uvg/l126/guest.hostkey.pin) [cap 14s c]
+2026-12-11T23:11:19Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:19Z SEQ s0: find / -xdev \( -path /proc -o -path /sys -o -path /tmp -o -path /var/tmp -o -path /run \) -prune -o \( -name '*panelctl*' -o -name 'qdev-host-select*' \) -type f -exec sha256sum {} + > /root/uvg/l126/client-copies.txt && awk '{print $1}' /root/uvg/l126/client-copies.txt | sort -u > /root/uvg/l126/client-shas.txt [cap 294s c]
+2026-12-11T23:11:24Z SEQ s0: rc=0 (5 s)
+2026-12-11T23:11:24Z SEQ s0: set --; for d in /usr/local/bin /usr/local/sbin /usr/lib/uniq-vgpu /usr/libexec /usr/lib/systemd/system /etc/systemd /etc/udev /lib/udev/rules.d /root/uvg/*.sh; do [ -e "$d" ] && set -- "$@" "$d"; done; [ $# -ge 1 ] || exit 1; grep -rl -a -e qdev-panelctl -e 'panel take' -e 'panel status' -e 'panel release' -e 'control.sock' "$@" > /root/uvg/l126/callers.txt; [ $? -le 1 ] [cap 54s c]
+2026-12-11T23:11:25Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:25Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl inventory [cap 114s c]
+2026-12-11T23:11:25Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:25Z SEQ s0: [ ! -e /etc/v-aux/seat.conf ] && /root/uvg/l126/bin/l126-seq.sh ctl seat-pin [cap 54s c]
+2026-12-11T23:11:25Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:25Z SEQ s0: [ "$(sha256sum < /usr/local/bin/qdev-panelctl | cut -c1-64)" = 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a ] && /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a pre [cap 24s c]
+2026-12-11T23:11:26Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:26Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl state 104 [cap 144s c]
+2026-12-11T23:11:26Z SEQ s0: rc=0 (0 s)
+2026-12-11T23:11:26Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl holders s0 [cap 114s c]
+2026-12-11T23:11:27Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:27Z SEQ s0: /root/uvg/l126/bin/l126-seq.sh ctl precheck /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 SHA256SUMS qdev/qdev-host=d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd qdev/plugins/uniq-vgpu.so=2f52fc1084c2568301c0674e8a9f8c1b9d0b114a7ef30066ec0b14be0aea4e85 qdev/qdev-disp=f3b8ebab1076a1b179c94b475ba16b06e9020698b3bcbde1aaf68442dc090055 qdev/qdev-panelctl=481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b [cap 294s c]
+2026-12-11T23:11:28Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:28Z SEQ s0: (set -C; echo "s0 recorded $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s0.done) [cap 4s c]
+2026-12-11T23:11:29Z SEQ s0: rc=0 (1 s)
+2026-12-11T23:11:49Z SEQ s1: entry (work)
+2026-12-11T23:11:49Z SEQ s1: [ -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ] && [ ! -e /root/uvg/l126/phase/deadline ] [cap 4s c]
+2026-12-11T23:11:49Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:49Z SEQ s1: (set -C; echo $(( $(date +%s) + 10500 )) > /root/uvg/l126/phase/deadline) [cap 4s c]
+2026-12-11T23:11:50Z SEQ s1: rc=0 (1 s)
+2026-12-11T23:11:50Z SEQ s1: /root/uvg/l126/bin/l126-seq.sh ctl lock-take 'VM 102 L126 B-double-prime INTx control (A/B/A/B SMOKE-28 vs main 3188f8e)' [cap 114s m]
+2026-12-11T23:11:50Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:50Z SEQ s1: c=$(cat /root/uvg/l126/lock.claim) && [ -n "$c" ] && [ "$(cat /root/gl-arm64-lane/lock.state)" = held ] && [ "$(cat /root/gl-arm64-lane/lock.owner)" = "L126 $c" ] && (set -C; echo "claim $c deadline $(cat /root/uvg/l126/phase/deadline)" > /root/uvg/l126/phase/claim.done) [cap 4s c]
+2026-12-11T23:11:50Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:50Z SEQ s1: printf '%s L126: take; VM 102 claimed by the L126 stand controller (lock.state=held, lock.owner L126 %s); window %s s to %s\n' "$(date -u +%FT%TZ)" "$(cat /root/uvg/l126/lock.claim)" 10500 "$(date -u -d @$(cat /root/uvg/l126/phase/deadline) +%FT%TZ)" >> /root/uvg/STAND-STATE.txt [cap 4s c]
+2026-12-11T23:11:50Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:50Z SEQ s1: /root/uvg/l126/bin/l126-seq.sh ctl run-new [cap 54s m]
+2026-12-11T23:11:51Z SEQ s1: rc=0 (1 s)
+2026-12-11T23:11:51Z SEQ s1: [ "$(sha256sum < /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst | cut -c1-64)" = 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 ] && [ "$(sha256sum < /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst | cut -c1-64)" = 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 ] [cap 114s c]
+2026-12-11T23:11:51Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:51Z SEQ s1: /root/uvg/l126/bin/l126-seq.sh ctl precheck /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 SHA256SUMS qdev/qdev-host=5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074 qdev/plugins/uniq-vgpu.so=9fdcdb2d4ffc19b94ab5910876f374aceb35f731303c4d7e1ad16b140d3a16e4 qdev/qdev-disp=7fde52b268dfde79fee1c235eda24d932c1e3dfc2074083bdf35ead2a5f770d3 qdev/qdev-panelctl=e800b027e078e5f0d1174df9a0889bad0a6028de08ad2294edf2a98d765fe612 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b [cap 294s c]
+2026-12-11T23:11:53Z SEQ s1: rc=0 (2 s)
+2026-12-11T23:11:53Z SEQ s1: /root/uvg/l126/bin/l126-seq.sh ctl stage /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst 776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80 SHA256SUMS qdev/qdev-host=d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd qdev/plugins/uniq-vgpu.so=2f52fc1084c2568301c0674e8a9f8c1b9d0b114a7ef30066ec0b14be0aea4e85 qdev/qdev-disp=f3b8ebab1076a1b179c94b475ba16b06e9020698b3bcbde1aaf68442dc090055 qdev/qdev-panelctl=481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b [cap 894s m]
+2026-12-11T23:11:53Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:11:53Z SEQ s1: /root/uvg/l126/bin/l126-seq.sh ctl stage /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst 4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014 SHA256SUMS qdev/qdev-host=5c768501b9098cd7e8577a120128c27b2160416b168ee32e9be88adbd6941074 qdev/plugins/uniq-vgpu.so=9fdcdb2d4ffc19b94ab5910876f374aceb35f731303c4d7e1ad16b140d3a16e4 qdev/qdev-disp=7fde52b268dfde79fee1c235eda24d932c1e3dfc2074083bdf35ead2a5f770d3 qdev/qdev-panelctl=e800b027e078e5f0d1174df9a0889bad0a6028de08ad2294edf2a98d765fe612 qdev/units/qdev-host-disp@.service=af093045026c7ee7c0a15fd46916be3595de63d23390abd17db5913e8caf976b [cap 894s m]
+2026-12-11T23:11:54Z SEQ s1: rc=0 (1 s)
+2026-12-11T23:11:54Z SEQ s1: (set -C; echo "s1 claimed and staged $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s1.done) [cap 4s c]
+2026-12-11T23:11:54Z SEQ s1: rc=0 (0 s)
+2026-12-11T23:12:06Z SEQ cutover: entry (work)
+2026-12-11T23:12:06Z SEQ cutover: [ -e /root/uvg/l126/phase/s1.done ] && [ ! -e /root/uvg/l126/phase/cutover.done ] [cap 4s c]
+2026-12-11T23:12:06Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:06Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl seat-hold [cap 114s m]
+2026-12-11T23:12:07Z SEQ cutover: rc=0 (1 s)
+2026-12-11T23:12:07Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl drain [cap 114s m]
+2026-12-11T23:12:07Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:07Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl mk-gpu0r-dropin /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 && R=$(cat /root/uvg/l126/current-run) && cp $R/63-l125-vm102-displays.conf /root/uvg/l126/63-A.conf && cp $R/dropin.diff /root/uvg/l126/63-A.diff [cap 54s c]
+2026-12-11T23:12:08Z SEQ cutover: rc=0 (1 s)
+2026-12-11T23:12:08Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl mk-gpu0r-dropin /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28 && R=$(cat /root/uvg/l126/current-run) && cp $R/63-l125-vm102-displays.conf /root/uvg/l126/63-B.conf && cp $R/dropin.diff /root/uvg/l126/63-B.diff [cap 54s c]
+2026-12-11T23:12:08Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:08Z SEQ cutover: for x in A B; do [ "$(grep -c '^[<>]' /root/uvg/l126/63-$x.diff)" = 2 ] || exit 1; done && grep -q -F '/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-host ' /root/uvg/l126/63-A.conf && grep -q -F '/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28/qdev/qdev-host ' /root/uvg/l126/63-B.conf && sha256sum /root/uvg/l126/63-A.conf /root/uvg/l126/63-B.conf /root/uvg/l126/63-A.diff /root/uvg/l126/63-B.diff > /root/uvg/l126/63-files.sha [cap 4s c]
+2026-12-11T23:12:08Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:08Z SEQ cutover: [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = 20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06 ] && cp /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf /root/uvg/l126/62-s0.conf [cap 4s c]
+2026-12-11T23:12:08Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:08Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl mf-put units /root/uvg/l126/63-A.conf /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf 644 [cap 114s m]
+2026-12-11T23:12:09Z SEQ cutover: rc=0 (1 s)
+2026-12-11T23:12:09Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl mf-rm units /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf [cap 114s m]
+2026-12-11T23:12:09Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:09Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl mf-put client /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-panelctl /usr/local/bin/qdev-panelctl 755 replace [cap 114s m]
+2026-12-11T23:12:09Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:09Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 [cap 24s m]
+2026-12-11T23:12:10Z SEQ cutover: rc=0 (1 s)
+2026-12-11T23:12:10Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload [cap 54s m]
+2026-12-11T23:12:10Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:10Z SEQ cutover: /root/uvg/l126/bin/l126-seq.sh ctl state 104 [cap 144s c]
+2026-12-11T23:12:11Z SEQ cutover: rc=0 (1 s)
+2026-12-11T23:12:11Z SEQ cutover: systemctl cat qdev-host-device@102-gpu0r > /root/uvg/l126/cutover-unit.txt [cap 4s c]
+2026-12-11T23:12:11Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:11Z SEQ cutover: (set -C; echo "63 = A installed, 62 removed, client 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 pinned $(date -u +%FT%TZ)" > /root/uvg/l126/phase/cutover.done) [cap 4s c]
+2026-12-11T23:12:11Z SEQ cutover: rc=0 (0 s)
+2026-12-11T23:12:18Z SEQ arm A1: entry (work)
+2026-12-11T23:12:18Z SEQ arm A1: [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = A1 ] && [ ! -e /root/uvg/l126/phase/arm-A1.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2040 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/A1 /root/uvg/l126/arms/A1/g [cap 4s c]
+2026-12-11T23:12:18Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:12:18Z SEQ arm A1: [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf | cut -c1-64)" = "$(sha256sum < /root/uvg/l126/63-A.conf | cut -c1-64)" ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf ] && n=$(systemctl show -p NeedDaemonReload --value qdev-host-device@102-gpu0r) && [ "$n" = no ] [cap 14s c]
+2026-12-11T23:12:18Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:12:18Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh ctl state 104 [cap 144s c]
+2026-12-11T23:12:19Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:12:19Z SEQ arm A1: s=$(qm status 103) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@103-gpu0r) && [ "$(wc -l <<<"$u")" = 3 ] && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u" [cap 14s c]
+2026-12-11T23:12:19Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:12:19Z SEQ arm A1: s=$(qm status 102) && [ "$s" = 'status: stopped' ] [cap 14s c]
+2026-12-11T23:12:20Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:12:20Z SEQ arm A1: for u in l126-iw-102-A1 l126-ser-102-A1; do o=$(systemctl show -p ActiveState,InvocationID $u) && [ "$(wc -l <<<"$o")" = 2 ] && grep -q -x 'ActiveState=inactive' <<<"$o" && grep -q -x 'InvocationID=' <<<"$o" || exit 1; done && [ "$(cat /root/uvg/l126/panelctl.pin)" = '/usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 new' ] && (set -C; date +%s > /root/uvg/l126/phase/arm-A1.slot) && echo A1 > /root/uvg/l126/phase/arm-current.tmp && mv /root/uvg/l126/phase/arm-current.tmp /root/uvg/l126/phase/arm-current [cap 14s c]
+2026-12-11T23:12:20Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:12:20Z SEQ arm A1: python3 -I /root/uvg/l126/bin/l126-mon.py tuple-pin --vmid 102 --vmdir /var/lib/vz/images/102 --hook-vol local:snippets/qdev-host-hook.pl --hook-sha 91c19acddf12af754457f11802c93e830319cf5b6ea7f6257d692e845757629b --qdevctl /usr/sbin/qdevctl --qdevctl-sha 3d9f27c73ac588eced6e6aca50c422598a6a580b347aaa37d3f73cc3dd6b875d --vmjson /etc/qdev-host/vms/102.json --rc-pin /var/lib/qdev-host/tb/102.cfg=6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d --rc-pin /var/lib/qdev-host/mem/102.cfg=fd9228eacb76187dadbcd8c7e4b84c0d7f38f891b75d8cc23528d30035349a15 --against /root/uvg/l126/s0-tuple.json --out /root/uvg/l126/arms/A1/tuple-presubmit.json > /root/uvg/l126/arms/A1/tuple-presubmit.txt [cap 294s c]
+2026-12-11T23:12:22Z SEQ arm A1: rc=0 (2 s)
+2026-12-11T23:12:22Z SEQ arm A1: RESTART_S=900 /root/uvg/l126/bin/l126-seq.sh ctl restart d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd [cap 954s m]
+2026-12-11T23:16:35Z SEQ arm A1: rc=0 (253 s)
+2026-12-11T23:16:36Z SEQ arm A1: bound: gpu0r 1563019/17871368 QEMU 1563185/17871642
+2026-12-11T23:16:36Z SEQ arm A1: python3 -I /root/uvg/l126/bin/l126-mon.py argv --dropin /root/uvg/l126/62-s0.conf --pkg /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 --pid 1563019 > /root/uvg/l126/arms/A1/argv.txt [cap 24s c]
+2026-12-11T23:16:36Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:16:36Z SEQ arm A1: python3 -I /root/uvg/l126/bin/l126-mon.py tuple-check --pin /root/uvg/l126/s0-tuple.json --qpid 1563185 --vmjson /etc/qdev-host/vms/102.json --out /root/uvg/l126/arms/A1/tuple.json > /root/uvg/l126/arms/A1/tuple.txt [cap 294s c]
+2026-12-11T23:16:37Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:16:37Z SEQ arm A1: systemd-run --unit=l126-iw-102-A1 --collect --quiet -p Nice=10 -p CPUQuota=10% -p RuntimeMaxSec=3000 /root/uvg/intx-watch/intx-watch.py --vmid 102 --out /root/uvg/l126/arms/A1/intx-watch --marker /root/uvg/l126/arms/A1/INTX-WATCH.marker [cap 24s c]
+2026-12-11T23:16:38Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:16:38Z SEQ arm A1: owned: watch = l126-iw-102-A1 invocation 504c806ecd3f4492a54e9fce9a147cce pid 1573331
+2026-12-11T23:16:38Z SEQ arm A1: grep -q -x serial=socket /root/uvg/l126/s0-serial.txt && systemd-run --unit=l126-ser-102-A1 --collect --quiet -p RuntimeMaxSec=3000 socat -u UNIX-CONNECT:/var/run/qemu-server/102.serial0 OPEN:/root/uvg/l126/arms/A1/serial.log,creat,append [cap 24s c]
+2026-12-11T23:16:38Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:16:38Z SEQ arm A1: owned: serial = l126-ser-102-A1 invocation 7289885b67f64c4bb6b5ac3ab6733dbd pid 1573376
+2026-12-11T23:16:38Z SEQ arm A1: python3 -I /root/uvg/l126/bin/l126-mon.py ready --watchlog /root/uvg/l126/arms/A1/intx-watch/watch.log --qpid 1563185 --pid 1563019 --intid 37 --timeout 200 --out /root/uvg/l126/arms/A1/ready.json [cap 204s c]
+2026-12-11T23:17:38Z SEQ arm A1: rc=0 (60 s)
+2026-12-11T23:17:39Z SEQ arm A1: monitor 1575461 live
+2026-12-11T23:17:39Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/A1 boot [cap 64s c]
+2026-12-11T23:17:39Z SEQ jc /root/uvg/l126/arms/A1: jcollect: /root/uvg/l126/arms/A1/journal-pid1563019-boot.txt 3766 lines
+2026-12-11T23:17:39Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:17:39Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh c1 /root/uvg/l126/arms/A1 1563019 37 [cap 14s c]
+2026-12-11T23:17:39Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:18:39Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh gx keyseen [cap 24s c]
+2026-12-11T23:18:40Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:18:40Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh gx id [cap 54s c]
+2026-12-11T23:18:41Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:18:41Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch) [cap 144s c]
+2026-12-11T23:18:45Z SEQ arm A1: rc=3 (4 s)
+2026-12-11T23:18:45Z SEQ arm A1: STOP ([/root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)] -> rc 3): latched /root/uvg/l126/L126.STOP; triage budget 8044 s
+2026-12-11T23:18:49Z SEQ arm A1: monitor session 1575461: no member left
+2026-12-11T23:18:49Z SEQ arm A1: L126_WDRAIN=60 /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/*/own-* >> /root/uvg/l126/seq.log 2>&1 [cap 154s m]
+2026-12-11T23:18:49Z SEQ own /root/uvg/l126/arms/A1/own-serial: watcher cleanup: DISPOSITION=DISARMED every thread of pid 1573331 stopped (SIGSTOP) with no TRIGGER line, no trigger.txt and no TRIGGERED; stopped as it is (/root/uvg/l126/arms/A1/watch-stop.txt)
+2026-12-11T23:18:49Z SEQ own /root/uvg/l126/arms/A1/own-serial: ownstop: l126-iw-102-A1 (504c806ecd3f4492a54e9fce9a147cce) stopped (rc 0)
+2026-12-11T23:18:49Z SEQ own /root/uvg/l126/arms/A1/own-serial: ownstop: l126-ser-102-A1 (7289885b67f64c4bb6b5ac3ab6733dbd) stopped (rc 0)
+2026-12-11T23:18:49Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:18:49Z SEQ arm A1: triage own rc=0
+2026-12-11T23:18:49Z SEQ arm A1: L126_LJ=/root/uvg/l126/phase/join-arm-A1-20261211T231222Z-1562017.txt L126_IF='' /root/uvg/l126/bin/l126-seq.sh pub STOP\ in\ phase\ arm\ A1:\ \[/root/uvg/l126/bin/l126-seq.sh\ gx\ tboot\ \$\(cat\ /root/uvg/l126/arms/A1/guest-boot-epoch\)\]\ -\>\ rc\ 3  [cap 4s m]
+2026-12-11T23:18:49Z SEQ pub STOP in phase arm A1: [/root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)] -> rc 3: pending-boot publication (STOP in phase arm A1: [/root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)] -> rc 3): L126 INTx control stop handoff (STOP in phase arm A1: [/root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)] -> rc 3): VM 102 hard-stop obligations: prior (read at S0
+2026-12-11T23:18:49Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:18:49Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh jc /root/uvg/l126/arms/A1 stop >> /root/uvg/l126/seq.log 2>&1 [cap 54s m]
+2026-12-11T23:18:49Z SEQ jc /root/uvg/l126/arms/A1: jcollect: /root/uvg/l126/arms/A1/journal-pid1563019-stop.txt 4063 lines
+2026-12-11T23:18:50Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:18:50Z SEQ arm A1: triage jc rc=0
+2026-12-11T23:18:50Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh ctl stop-show >> /root/uvg/l126/seq.log 2>&1 [cap 14s m]
+2026-12-11T23:18:50.205Z stop-show: no latch
+2026-12-11T23:18:50Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:18:50Z SEQ arm A1: triage ctl stop-show rc=0
+2026-12-11T23:18:50Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh ctl inventory >> /root/uvg/l126/seq.log 2>&1 [cap 114s m]
+BOOT 3cf868ea-7e6b-4220-a83f-9c32b39a47cd
+QDEV pid=650454 start=8367516 exe=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev4515083-qmetala2bc96412-air8a2c891-avbd6ad2045-bridge3BA662C3-SMOKE-20/qdev/qdev-host sha=91703ab4b27473b4580022fc4e3a43d86d3870bb286a6a640b2a9d1ef214e62a parse=ok kms=/dev/dri/by-path/platform-ae01000.display-controller-card:eDP-1 standby=1 control=/run/qdev-host/104-gpu0r/control.sock vm=VM104-gpu0r panel_id=- slot_p2p=- oncon=- ondis=- argv=L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXY0NTE1MDgzLXFtZXRhbGEyYmM5NjQxMi1haXI4YTJjODkxLWF2YmQ2YWQyMDQ1LWJyaWRnZTNCQTY2MkMzLVNNT0tFLTIwL3FkZXYvcWRldi1ob3N0AC0tcGx1Z2luAC9vcHQvdW5pcS12Z3B1L21haW4tcGFja2FnZS1VTklRVkdQVS1BUk02NC1xZGV2NDUxNTA4My1xbWV0YWxhMmJjOTY0MTItYWlyOGEyYzg5MS1hdmJkNmFkMjA0NS1icmlkZ2UzQkE2NjJDMy1TTU9LRS0yMC9xZGV2L3BsdWdpbnMvdW5pcS12Z3B1LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1ncHUwci92ZmlvLnNvY2sALS1jb250cm9sAC9ydW4vcWRldi1ob3N0LzEwNC1ncHUwci9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QvZHVtcC0xMDQtZ3B1MHIALS12bS1uYW1lAFZNMTA0LWdwdTByAC0tcGx1Z2luLWFyZ3MAZGV2aWNlLWlkPTB4ZWVlZSxndWVzdC1wYWdlLXNoaWZ0PTE0LGlycT1pbnR4LHhyZXM9Mjg4MCx5cmVzPTE4MDAsZGlzcGxheS1wcGk9MjEyAC0tZGlzcGxheS1wMnAAL3J1bi9xZGV2LWhvc3QvMTA0LWdwdTByL2Rpc3BsYXkuc29jawAtLWttcwAvZGV2L2RyaS9ieS1wYXRoL3BsYXRmb3JtLWFlMDEwMDAuZGlzcGxheS1jb250cm9sbGVyLWNhcmQ6ZURQLTEALS1rbXMtc3RhbmRieQ==
+QDEV pid=650455 start=8367516 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-tp0/control.sock vm=VM104-tp0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC10cDAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDQtdHAwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDQtdHAwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD10cmFja3BhZA==
+QDEV pid=650567 start=8367706 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-kb0/control.sock vm=VM104-kb0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1rYjAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDQta2IwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDQta2IwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1rZXlib2FyZCxkZXY9L2Rldi9pbnB1dC9ieS1wYXRoL3BsYXRmb3JtLTg4YzAwMC5pMmMtZXZlbnQta2JkLGdyYWI9MSxsaWdodD1hdXRv
+QDEV pid=650586 start=8367779 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-bl0/control.sock vm=VM104-bl0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1ibDAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDQtYmwwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDQtYmwwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1iYWNrbGlnaHQ=
+QDEV pid=650596 start=8367852 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-bat0/control.sock vm=VM104-bat0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1iYXQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTA0LWJhdDAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwNC1iYXQwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1iYXR0ZXJ5LGhvc3Rfc2xlZXA9MQ==
+QDEV pid=650627 start=8367925 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-snd0/control.sock vm=VM104-snd0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1zbmQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTA0LXNuZDAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwNC1zbmQwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1hdWRpbw==
+QDEV pid=650644 start=8367999 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-wifi0/control.sock vm=VM104-wifi0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYWlycG9ydC5zbwAtLXNvY2tldAAvcnVuL3FkZXYtaG9zdC8xMDQtd2lmaTAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDQtd2lmaTAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwNC13aWZpMAAtLXBsdWdpbi1hcmdzAGJhY2tlbmQ9bmw4MDIxMSxpZm5hbWU9d2xhbjAsY291bnRyeT1VUyxzZXRyZWc9Y2FyZCxhcF9laHQ9MSxob3N0YXBkPS9vcHQvdi1haXJwb3J0L2hvc3RhcGQtMi4xMS9ob3N0YXBk
+QDEV pid=650660 start=8368069 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/104-bt0/control.sock vm=VM104-bt0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYWlycG9ydC5zbwAtLXNvY2tldAAvcnVuL3FkZXYtaG9zdC8xMDQtYnQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTA0LWJ0MC9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QALS12bS1uYW1lAFZNMTA0LWJ0MAAtLXBsdWdpbi1hcmdzAGJhY2tlbmQ9aGNpLGhjaT0wLGNoaXA9NzkzMg==
+QDEV pid=1563019 start=17871368 exe=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-host sha=d4bfa4a8885cfdeb9be76477e8a3088e00ca39c514447dfd7d1f2d2ee8b9d3dd parse=ok kms=/dev/dri/by-path/platform-ae01000.display-controller-card:eDP-1 standby=1 control=/run/qdev-host/102-gpu0r/control.sock vm=VM102-gpu0r panel_id=- slot_p2p=- oncon=- ondis=- argv=L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXZlYTFhZDIzLXFtZXRhbDk3MWMxMWQ1Yi1haXI1OTc5MDYzLWF2ZmE0YzYyMzZlLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTI4L3FkZXYvcWRldi1ob3N0AC0tcGx1Z2luAC9vcHQvdW5pcS12Z3B1L21haW4tcGFja2FnZS1VTklRVkdQVS1BUk02NC1xZGV2ZWExYWQyMy1xbWV0YWw5NzFjMTFkNWItYWlyNTk3OTA2My1hdmZhNGM2MjM2ZS1icmlkZ2UzQkE2NjJDMy1TTU9LRS0yOC9xZGV2L3BsdWdpbnMvdW5pcS12Z3B1LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi1ncHUwci92ZmlvLnNvY2sALS1jb250cm9sAC9ydW4vcWRldi1ob3N0LzEwMi1ncHUwci9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QALS12bS1uYW1lAFZNMTAyLWdwdTByAC0tcGx1Z2luLWFyZ3MAZGV2aWNlLWlkPTB4ZWVlZSxndWVzdC1wYWdlLXNoaWZ0PTE0LGlycT1pbnR4LHhyZXM9Mjg4MCx5cmVzPTE4MDAsZGlzcGxheS1wcGk9MjEyAC0tZGlzcGxheS1idXMAdW5peDpwYXRoPS9ydW4vcXNtLXB2ZS1kaXJlY3QvMTAyL3FlbXUtZGlzcGxheTEuYnVzAC0tZGlzcGxheS1uYW1lAG9yZy5xZW11AC0tcWVtdS1xbXAAL3J1bi9xZW11LXNlcnZlci8xMDIucXNtLWlucHV0LnFtcAAtLWttcwAvZGV2L2RyaS9ieS1wYXRoL3BsYXRmb3JtLWFlMDEwMDAuZGlzcGxheS1jb250cm9sbGVyLWNhcmQ6ZURQLTEALS1rbXMtc3RhbmRieQ==
+QDEV pid=1563023 start=17871370 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-tp0/control.sock vm=VM102-tp0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi10cDAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDItdHAwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDItdHAwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD10cmFja3BhZA==
+QDEV pid=1563300 start=17871766 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-kb0/control.sock vm=VM102-kb0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi1rYjAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDIta2IwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDIta2IwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1rZXlib2FyZCxkZXY9L2Rldi9pbnB1dC9ieS1wYXRoL3BsYXRmb3JtLTg4YzAwMC5pMmMtZXZlbnQta2JkLGdyYWI9MSxsaWdodD1hdXRv
+QDEV pid=1563351 start=17871840 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-bl0/control.sock vm=VM102-bl0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi1ibDAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDItYmwwL2NvbnRyb2wuc29jawAtLWR1bXAtZGlyAC92YXIvbGliL3FkZXYtaG9zdAAtLXZtLW5hbWUAVk0xMDItYmwwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1iYWNrbGlnaHQ=
+QDEV pid=1563386 start=17871917 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-bat0/control.sock vm=VM102-bat0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi1iYXQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTAyLWJhdDAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwMi1iYXQwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1iYXR0ZXJ5
+QDEV pid=1563425 start=17871993 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-wifi0/control.sock vm=VM102-wifi0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYWlycG9ydC5zbwAtLXNvY2tldAAvcnVuL3FkZXYtaG9zdC8xMDItd2lmaTAvdmZpby5zb2NrAC0tY29udHJvbAAvcnVuL3FkZXYtaG9zdC8xMDItd2lmaTAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwMi13aWZpMAAtLXBsdWdpbi1hcmdzAGJhY2tlbmQ9c2lt
+QDEV pid=1563469 start=17872067 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-bt0/control.sock vm=VM102-bt0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYWlycG9ydC5zbwAtLXNvY2tldAAvcnVuL3FkZXYtaG9zdC8xMDItYnQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTAyLWJ0MC9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QALS12bS1uYW1lAFZNMTAyLWJ0MAAtLXBsdWdpbi1hcmdzAGJhY2tlbmQ9aGNpLGhjaT0xLGNoaXA9NzkzMg==
+QDEV pid=1563530 start=17872144 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/102-snd0/control.sock vm=VM102-snd0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtYXV4LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMi1zbmQwL3ZmaW8uc29jawAtLWNvbnRyb2wAL3J1bi9xZGV2LWhvc3QvMTAyLXNuZDAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwMi1zbmQwAC0tcGx1Z2luLWFyZ3MAYmFja2VuZD1hdWRpbw==
+QDEV pid=1576001 start=17903961 exe=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev168fb09-qmetal3f7ef5e96-air5979063-av43c3d5f87-bridge3BA662C3-SMOKE-22/qdev/qdev-host sha=a870afca2138d1425b159dca2ce5244e3915eebe668c5b358c03a4497f81a345 parse=ok kms=- standby=0 control=/run/qdev-host/101-gpu0r/control.sock vm=VM101-gpu0r panel_id=- slot_p2p=- oncon=- ondis=- argv=L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxNjhmYjA5LXFtZXRhbDNmN2VmNWU5Ni1haXI1OTc5MDYzLWF2NDNjM2Q1Zjg3LWJyaWRnZTNCQTY2MkMzLVNNT0tFLTIyL3FkZXYvcWRldi1ob3N0AC0tcGx1Z2luAC9vcHQvdW5pcS12Z3B1L21haW4tcGFja2FnZS1VTklRVkdQVS1BUk02NC1xZGV2MTY4ZmIwOS1xbWV0YWwzZjdlZjVlOTYtYWlyNTk3OTA2My1hdjQzYzNkNWY4Ny1icmlkZ2UzQkE2NjJDMy1TTU9LRS0yMi9xZGV2L3BsdWdpbnMvdW5pcS12Z3B1LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwMS1ncHUwci92ZmlvLnNvY2sALS1jb250cm9sAC9ydW4vcWRldi1ob3N0LzEwMS1ncHUwci9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QvZHVtcC0xMDEtZ3B1MHIALS12bS1uYW1lAFZNMTAxLWdwdTByAC0tcGx1Z2luLWFyZ3MAZGV2aWNlLWlkPTB4ZWVlZSxndWVzdC1wYWdlLXNoaWZ0PTE0LGlycT1pbnR4LHhyZXM9Mjg4MCx5cmVzPTE4MDAsZGlzcGxheS1wcGk9MjEyAC0tZGlzcGxheS1idXMAdW5peDpwYXRoPS9ydW4vcXNtLXB2ZS1kaXJlY3QvMTAxL3FlbXUtZGlzcGxheTEuYnVzAC0tZGlzcGxheS1uYW1lAG9yZy5xZW11AC0tcWVtdS1xbXAAL3J1bi9xZW11LXNlcnZlci8xMDEucXNtLWlucHV0LnFtcA==
+QDEV pid=1576170 start=17904154 exe=/usr/bin/qdev-host sha=deda2f36f1dc334155e80399473f5264b70e00140dd2225b8f944a6b9b235c1c parse=ok kms=- standby=0 control=/run/qdev-host/101-id0/control.sock vm=VM101-id0 panel_id=- slot_p2p=- oncon=- ondis=- argv=L3Vzci9iaW4vcWRldi1ob3N0AC0tcGx1Z2luAC91c3IvbGliL3FkZXYtaG9zdC9wbHVnaW5zL3YtaWRlbnRpdHkuc28ALS1zb2NrZXQAL3J1bi9xZGV2LWhvc3QvMTAxLWlkMC92ZmlvLnNvY2sALS1jb250cm9sAC9ydW4vcWRldi1ob3N0LzEwMS1pZDAvY29udHJvbC5zb2NrAC0tZHVtcC1kaXIAL3Zhci9saWIvcWRldi1ob3N0AC0tdm0tbmFtZQBWTTEwMS1pZDAALS1wbHVnaW4tYXJncwBlbmdpbmU9MTAuOTAuMTMuMTI6NzczMSx0aW1lb3V0X21zPTMwMDA=
+SOCK path=/run/qdev-host/102-kb0/control.sock pids=1563300
+SOCK path=/run/qdev-host/102-bl0/vfio.sock pids=1563351
+SOCK path=/run/qdev-host/101-id0/vfio.sock pids=1576170
+SOCK path=/run/qdev-host/102-bl0/control.sock pids=1563351
+SOCK path=/run/qdev-host/101-id0/control.sock pids=1576170
+SOCK path=/run/qdev-host/102-bat0/vfio.sock pids=1563386
+SOCK path=/run/qdev-host/102-bat0/control.sock pids=1563386
+SOCK path=/run/qdev-host/102-wifi0/vfio.sock pids=1563425
+SOCK path=/run/qdev-host/102-wifi0/control.sock pids=1563425
+SOCK path=/run/qdev-host/102-bt0/vfio.sock pids=1563469
+SOCK path=/run/qdev-host/102-bt0/control.sock pids=1563469
+SOCK path=/run/qdev-host/102-snd0/vfio.sock pids=1563530
+SOCK path=/run/qdev-host/102-snd0/control.sock pids=1563530
+SOCK path=/run/qdev-host/104-tp0/vfio.sock pids=650455
+SOCK path=/run/qdev-host/104-gpu0r/vfio.sock pids=650454
+SOCK path=/run/qdev-host/104-tp0/control.sock pids=650455
+SOCK path=/run/qdev-host/104-gpu0r/display.sock pids=650454
+SOCK path=/run/qdev-host/104-gpu0r/control.sock pids=650454
+SOCK path=/run/qdev-host/104-kb0/vfio.sock pids=650567
+SOCK path=/run/qdev-host/104-kb0/control.sock pids=650567
+SOCK path=/run/qdev-host/104-bl0/vfio.sock pids=650586
+SOCK path=/run/qdev-host/104-bl0/control.sock pids=650586
+SOCK path=/run/qdev-host/104-bat0/vfio.sock pids=650596
+SOCK path=/run/qdev-host/104-bat0/control.sock pids=650596
+SOCK path=/run/qdev-host/104-snd0/vfio.sock pids=650627
+SOCK path=/run/qdev-host/104-snd0/control.sock pids=650627
+SOCK path=/run/qdev-host/104-wifi0/vfio.sock pids=650644
+SOCK path=/run/qdev-host/104-wifi0/control.sock pids=650644
+SOCK path=/run/qdev-host/104-bt0/vfio.sock pids=650660
+SOCK path=/run/qdev-host/104-bt0/control.sock pids=650660
+SOCK path=/run/qdev-host/102-gpu0r/control.sock pids=1563019
+SOCK path=/run/qdev-host/102-gpu0r/vfio.sock pids=1563019
+SOCK path=/run/qdev-host/102-tp0/vfio.sock pids=1563023
+SOCK path=/run/qdev-host/102-tp0/control.sock pids=1563023
+SOCK path=/run/qdev-host/101-gpu0r/vfio.sock pids=1576001
+SOCK path=/run/qdev-host/101-gpu0r/control.sock pids=1576001
+SOCK path=/run/qdev-host/102-kb0/vfio.sock pids=1563300
+END rc=0
+2026-12-11T23:18:50.928Z inventory: inventory -> /root/uvg/l126/inventory-231850.492143670.txt rc=0
+2026-12-11T23:18:51Z SEQ arm A1: rc=0 (1 s)
+2026-12-11T23:18:51Z SEQ arm A1: triage ctl inventory rc=0
+2026-12-11T23:18:51Z SEQ arm A1: /root/uvg/l126/bin/l126-seq.sh ctl state 104 >> /root/uvg/l126/seq.log 2>&1 [cap 144s m]
+2026-12-11T23:18:51.303Z state: state 104: KNOWN
+2026-12-11T23:18:51Z SEQ arm A1: rc=0 (0 s)
+2026-12-11T23:18:51Z SEQ arm A1: triage ctl state rc=0
+2026-12-11T23:20:31Z SEQ exit: entry (exit)
+2026-12-11T23:20:31Z SEQ exit: exit after /root/uvg/l126/L126.STOP: 2026-12-11T23:18:45Z seq arm A1: [/root/uvg/l126/bin/l126-seq.sh gx tboot $(cat /root/uvg/l126/arms/A1/guest-boot-epoch)] -> rc 3
+2026-12-11T23:20:31Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/*/own-* [cap 94s c]
+2026-12-11T23:20:31Z SEQ own /root/uvg/l126/arms/A1/own-serial: ownstop: l126-iw-102-A1 is invocation [], not the recorded 504c806ecd3f4492a54e9fce9a147cce: not ours, untouched
+2026-12-11T23:20:31Z SEQ own /root/uvg/l126/arms/A1/own-serial: ownstop: l126-ser-102-A1 is invocation [], not the recorded 7289885b67f64c4bb6b5ac3ab6733dbd: not ours, untouched
+2026-12-11T23:20:32Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:20:32Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl stop-show [cap 14s c]
+2026-12-11T23:20:32Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:20:32Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl state 104 [cap 144s c]
+2026-12-11T23:20:33Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:20:33Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh gx gstate exit-20261211T232031Z-1579588 [cap 54s c]
+2026-12-11T23:20:34Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:20:34Z SEQ exit: RESTART_S=700 /root/uvg/l126/bin/l126-seq.sh ctl restart stopped [cap 754s m]
+2026-12-11T23:22:09Z SEQ exit: rc=0 (95 s)
+2026-12-11T23:22:09Z SEQ exit: L126_LJ=/root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt L126_IF='' /root/uvg/l126/bin/l126-seq.sh pub exit\ attempt\ /root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt w7 [cap 4s m]
+2026-12-11T23:22:09Z SEQ pub exit attempt /root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt: pending-boot publication (exit attempt /root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt): L126 INTx control stop handoff (exit attempt /root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt): VM 102 hard-stop obligations: prior (read at S0 from both handoffs) VM 102 hard stop(s) resta
+2026-12-11T23:22:10Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:10Z SEQ exit: s=$(qm status 102) && [ "$s" = 'status: stopped' ] && u=$(systemctl show -p ActiveState,MainPID,Job qdev-host-device@102-gpu0r) && grep -q -x -E 'ActiveState=(inactive|failed)' <<<"$u" && grep -q -x 'MainPID=0' <<<"$u" && grep -q -x 'Job=' <<<"$u" [cap 24s c]
+2026-12-11T23:22:10Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:10Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl inventory > /root/uvg/l126/exit-inventory.txt && grep -q '^BOOT ' /root/uvg/l126/exit-inventory.txt && grep -q -x 'END rc=0' /root/uvg/l126/exit-inventory.txt && { grep -q -E '(control=|SOCK path=)/run/qdev-host/102-gpu0r/control.sock( |$)' /root/uvg/l126/exit-inventory.txt; [ $? = 1 ]; } [cap 114s c]
+2026-12-11T23:22:10Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:10Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl mf-show > /root/uvg/l126/exit-mf-20261211T232031Z-1579588.txt [cap 24s c]
+2026-12-11T23:22:11Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:11Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback units [cap 114s m]
+2026-12-11T23:22:11Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:11Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback client [cap 114s m]
+2026-12-11T23:22:12Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:12Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl mf-rollback seat [cap 114s m]
+2026-12-11T23:22:12Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:12Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl daemon-reload [cap 54s m]
+2026-12-11T23:22:12Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:12Z SEQ exit: o=$(systemctl show -p NeedDaemonReload,DropInPaths qdev-host-device@102-gpu0r) && grep -q -x 'NeedDaemonReload=no' <<<"$o" && d=" $(sed -n 's/^DropInPaths=//p' <<<"$o") " && case $d in *' /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf '*) ;; *) exit 1;; esac && case $d in *' /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf '*) exit 1;; esac && echo "$o" > /root/uvg/l126/exit-unit-20261211T232031Z-1579588.txt [cap 14s c]
+2026-12-11T23:22:13Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:13Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl pin-client /usr/local/bin/qdev-panelctl 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a pre [cap 24s m]
+2026-12-11T23:22:13Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:13Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl state 104 [cap 144s c]
+2026-12-11T23:22:14Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:14Z SEQ exit: [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf | cut -c1-64)" = 20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06 ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf ] && s=$(qm status 102) && [ "$s" = 'status: stopped' ] && [ ! -e /etc/v-aux/seat.conf ] && [ "$(sha256sum < /usr/local/bin/qdev-panelctl | cut -c1-64)" = 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a ] && [ "$(sha256sum < /etc/pve/qemu-server/102.conf | cut -c1-64)" = f9d2b457af9655298b7e4c985092de6bfd0248614a45b63ce1a5bee4f3b334f3 ] [cap 14s c]
+2026-12-11T23:22:14Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:14Z SEQ exit: L126_LJ=/root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt L126_XPUB=exit\ attempt\ /root/uvg/l126/phase/join-exit-20261211T232034Z-1579588.txt /root/uvg/l126/bin/l126-seq.sh rec [cap 4s m]
+2026-12-11T23:22:14Z SEQ rec: restoration recorded; both STAND-STATE files hold the exit publication
+2026-12-11T23:22:14Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:14Z SEQ exit: /root/uvg/l126/bin/l126-seq.sh ctl lock-release 'L126 VM 102 INTx control done; VM 102 stopped, 62 restored, seat and client restored.' [cap 54s m]
+2026-12-11T23:22:15Z SEQ exit: rc=0 (1 s)
+2026-12-11T23:22:15Z SEQ exit: printf '%s L126: done; VM 102 stopped, handed-over state verified, claim released (flock free).\n' "$(date -u +%FT%TZ)" >> /root/uvg/STAND-STATE.txt [cap 4s c]
+2026-12-11T23:22:15Z SEQ exit: rc=0 (0 s)
+2026-12-11T23:22:15Z SEQ exit: (set -C; echo "exit: handed over $(date -u +%FT%TZ)" > /root/uvg/l126/phase/exit.done) [cap 4s c]
+2026-12-11T23:22:15Z SEQ exit: rc=0 (0 s)

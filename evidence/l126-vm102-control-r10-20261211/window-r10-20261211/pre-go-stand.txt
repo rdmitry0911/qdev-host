@@ -1,0 +1,14 @@
+status: stopped
+status: running
+status: stopped
+released
+archive-pre-r9-20261211T223914Z
+archive-r9-attempt1-20261211T223840Z
+archive-r9-attempt2-20261211T225010Z
+bin
+params
+2
+2026-12-11T22:50:50Z coordinator (apple-virgl): L126 R9 window (attempt 2) closed and checked: A1 C1 route-marker STOP 22:46:02Z (MEASUREMENT_HARNESS: one-shot 
+2026-12-11T22:55:21Z coordinator (apple-virgl): reconciliation of the 22:50:50Z line: the PENDING BOOT CHECK that stands is the L126 stop handoff of 22:49:12Z, 
+2026-12-11T22:50:50Z coordinator (apple-virgl): L126 R9 window (attempt 2) closed and checked: A1 C1 route-marker STOP 22:46:02Z (MEASUREMENT_HARNESS: one-shot 
+2026-12-11T22:55:21Z coordinator (apple-virgl): reconciliation of the 22:50:50Z line: the PENDING BOOT CHECK that stands is the L126 stop handoff of 22:49:12Z, 

@@ -1,0 +1,12 @@
+{
+ "boot_epoch": 1797030755,
+ "boot_uuid": "C871A1E5-DB37-48FF-B546-6E3DDF9F0EFB",
+ "cutoff_guest_epoch": 1797031121,
+ "entries": 1,
+ "icase": false,
+ "matches": 1,
+ "ok": false,
+ "pattern": "Host command timeout",
+ "since_guest_epoch": 1797030755.0,
+ "why": "1 line(s) match 'Host command timeout' (want <= 0)"
+}

@@ -1,0 +1,8 @@
+ARCHIVE-R10 2026-12-11T23:22:56Z on dima-pve
+archived: K 64 entries (163 files, 0 symlinks) and IN 10 files into /root/uvg/l126/archive-r10-attempt1-20261211T232256Z; manifests verified
+K now: archive-pre-r9-20261211T223914Z archive-r10-attempt1-20261211T232256Z archive-pre-r10-20261211T231111Z archive-r9-attempt1-20261211T223840Z bin archive-r9-attempt2-20261211T225010Z params 
+IN now: l125-stand.sh l126-s0-r10.sh l126-params-r9.sh l126-seq.sh l125-procinv.py l126-mon.py 
+IN: 6/6 pinned
+manifest sha dcf0160ed3c88ff7 in-r10 fe924bf3ba6a03cf
+END 2026-12-11T23:22:56Z rc=0
+local rc=0

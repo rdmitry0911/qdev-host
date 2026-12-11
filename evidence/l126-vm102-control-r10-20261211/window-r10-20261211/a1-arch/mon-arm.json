@@ -1,0 +1,11 @@
+{
+ "arm": "A1",
+ "end": {},
+ "ended": "2026-12-11T23:18:49Z",
+ "pid": 1563019,
+ "polls": 15,
+ "pstart": 17871368,
+ "qpid": 1563185,
+ "samples": 77,
+ "stop": "/root/uvg/l126/L126.STOP exists"
+}

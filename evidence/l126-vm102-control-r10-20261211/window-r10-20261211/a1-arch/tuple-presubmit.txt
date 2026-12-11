@@ -1,0 +1,8 @@
+PIN ro    immutable /usr/share/pve-edk2-firmware//AAVMF_CODE.fd 3f9b9b65fa6e5b31b67e7b6a8f8142b6df7c1afe0255ef9cc3b6431678ea8611
+PIN disk  mutable   /dev/zvol/rpool/data/vm-102-disk-0 block
+PIN disk  mutable   /dev/zvol/rpool/data/vm-102-disk-1 block
+PIN cfg   content   /var/lib/qdev-host/tb/102.cfg 6eacdfe6915f534b4f204d0ac479059b8c5866c4feba7c4e40d52c35a7ef409d
+PIN disk  mutable   /var/lib/vz/images/102/vm-102-esp.raw file format=raw backing=[]
+PIN disk  mutable   /var/lib/vz/images/102/vm-102-aux.raw file format=raw backing=[]
+PIN cfg   content   /var/lib/qdev-host/mem/102.cfg fd9228eacb76187dadbcd8c7e4b84c0d7f38f891b75d8cc23528d30035349a15
+PIN qemu /usr/bin/qemu-system-aarch64 2e0a13bf128082543826966fa3b93a0a792604c29d64e0153d35a24e839f7169 (pve-qemu-kvm: /usr/bin/qemu-system-aarch64); argv 111 tokens; serial0=socket

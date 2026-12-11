@@ -1,0 +1,10 @@
+# l126-params-r9 2026-12-11T23:11:03Z on dima-pve: VM 102 [status: stopped], lock [released]
+# DROPIN62_S0 = sha256 of /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf
+# ENV102_S0 = sha256 of /etc/qdev-host/units/102-gpu0r.env
+# CONF102_S0 = sha256 of /etc/pve/qemu-server/102.conf
+# RCMEM_S0 = sha256 of /var/lib/qdev-host/mem/102.cfg
+# CLIENT_S0 = sha256 of /usr/local/bin/qdev-panelctl
+# VM 104 qdev-host pid 650454 exe 91703ab4b27473b4: --on-connect [-] --on-disconnect [-] (0 callback args)
+# guest key: /root/.ssh/known_hosts, SHA256:/Piqe+nofqu652p8xpvIbfYWy+YI91VhAjJODeTv3vE
+# GUEST_BUILD from the argument (the coordinator's provenance: R5n lockdiag payload d623a178, loginwindow 'Build: 25G83')
+# end rc=0
