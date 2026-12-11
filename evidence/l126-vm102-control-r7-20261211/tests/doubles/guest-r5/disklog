@@ -1,0 +1,17 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-11 14:10:10.321 Df kernel[0:3bb] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 3, not a failure
+2026-12-11 14:10:10.321 Df kernel[0:3bb] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 7, not a failure
+2026-12-11 14:10:10.321 Df kernel[0:3bb] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 4, not a failure
+2026-12-11 14:10:10.880 Df kernel[0:7d] (apfs) getVolumeGroupMountFrom:10162: disk1s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-11 14:10:10.884 Df kernel[0:7d] (apfs) getVolumeGroupMountFrom:10162: disk1s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-11 14:10:10.917 Df kernel[0:159] (apfs) getVolumeGroupMountFrom:10162: disk4 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-11 14:10:18.235 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.270 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.275 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.284 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.396 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.427 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.501 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.550 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:18.606 Df kernel[0:4cf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-11 14:10:26.377 E  kernel[0:31d] [com.apple.sandbox.reporting:violation] Sandbox: logd(102) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue

@@ -1,0 +1,3 @@
+#!/bin/bash
+# L126 R3 offline harness: DOUBLE of ping (the sequence only refreshes the neighbour entry with it).  NOT network evidence.
+exit 0

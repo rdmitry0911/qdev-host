@@ -1,0 +1,23 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r7.ep7uLn
+UNDER TEST: seq bbe803457cd9e835 mon 8d4ca41a6c0db380 GFIX=r6 SHAPE=blockdev EXPECT=red
+  [owntriglog] s0 -> rc 0 in 7 s
+  [owntriglog] s1 -> rc 0 in 3 s
+  [owntriglog] cutover -> rc 0 in 4 s
+  [owntriglog] arm A1 -> rc 0 in 57 s
+PASS owntriglog: the trigger came inside ownership cleanup and reached only watch.log (no trigger.txt, no TRIGGERED, no marker)
+PASS RED owntriglog: no arm credit: STOP (rc 4) carrying the cleanup disposition, no completion record, no score; the inventory names the logged trigger
+  [pendunrid] s0 -> rc 0 in 7 s
+  [pendunrid] s1 -> rc 0 in 3 s
+  [pendunrid] cutover -> rc 0 in 4 s
+  [pendunrid] arm A1 -> rc 4 in 3 s
+  [pendunrid] exit -> rc 0 in 5 s
+PASS pendunrid: A1 stopped after its restart (rc 4); the guarded exit ran clean (rc 0, released); both last lines are UNKNOWN + a joined exit terminal RID; the exit's join records the clean stop (stop record not submitted)
+PASS RED pendunrid: the next S0's read refuses the UNKNOWN obligation whatever RID the line names (rc 0)
+  [bootsleep] s0 -> rc 0 in 7 s
+  [bootsleep] s1 -> rc 0 in 3 s
+  [bootsleep] cutover -> rc 0 in 3 s
+  [bootsleep] arm A1 -> rc 4 in 18 s
+PASS bootsleep: the arm reached its first capture (pre-sleep1) with the display asleep since readiness
+PASS RED bootsleep: a recorded caffeinate -u wake and the endpoint ON precede every capture; the arm completes (rc 0); the per-phase display states (off before the wake) are in score.json
+SUMMARY pass=6 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r7.ep7uLn kept)
+rc=0

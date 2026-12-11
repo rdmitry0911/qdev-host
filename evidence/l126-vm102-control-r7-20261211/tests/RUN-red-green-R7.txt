@@ -1,0 +1,35 @@
+PASS RG F1 a logged TRIGGER line only (no trigger.txt yet), drain bound 0 s: no arm credit
+     R6 RED  : gate rc 0 (credited); record [watcher 744535: FIRED: resumed; drain bound 0 s reached, TRIGGERED ABSENT: partial snapshot kept (watch.log)]
+     R7 GREEN: gate rc 1: watcher cleanup disposition FIRED_PARTIAL: 2026-12-11T18:04:11Z watcher 744592: DISPOSITION=FIRED_PARTIAL resumed; drain bound 0 s reached without the complete ; inventory 'logged trigger lines: 1'
+PASS RG F1 an unconfirmed stop (a thread not in state T), no trigger seen: no arm credit
+     R6 RED  : gate rc 0 (credited); record [watcher 744720: the stop of pid 744720 is unconfirmed (thread states [S T]); not fired; resumed and stopped (NOT confirmed disarmed)]
+     R7 GREEN: gate rc 1: watcher cleanup disposition UNCONFIRMED: 2026-12-11T18:04:17Z watcher 745628: DISPOSITION=UNCONFIRMED the stop of pid 745628 is unconfirmed (thread states [S T]; inventory 'logged trigger lines: 0'
+PASS RG F1 a zero-byte TRIGGERED (opened, not written) is not the terminal: the drain continues to its bound, the result is partial
+     R6 RED  : record [watcher 746312: FIRED: resumed; TRIGGERED present after 0 s (drain bound 3 s)]
+     R7 GREEN: record [watcher 746329: DISPOSITION=FIRED_PARTIAL resumed; drain bound 3 s reached without the complete terminal (TRIGGERED incomplete: 0 bytes): partial snapshot kept (TRIGGERED trigger.]; inventory 'terminal: INCOMPLETE (TRIGGERED 0 bytes)'; gate rc 1
+PASS G  F1 a partial TRIGGERED line (cut, no newline) is an incomplete terminal
+     R7 GREEN: record [watcher 747676: DISPOSITION=FIRED_PARTIAL resumed; drain bound 1 s reached without the complete terminal (TRIGGERED incomplete: 51 bytes): partial snapshot kept (TRIGGERED trigger]
+PASS G  F1 the complete terminal (TRIGGERED line + snapshot done) is FIRED_TERMINAL; no arm credit
+     R7 GREEN: record [watcher 748025: DISPOSITION=FIRED_TERMINAL resumed; the complete terminal (TRIGGERED line + snapshot done) after 0 s (drain bound 3 s)]; gate rc 1
+PASS G  F1 a clean watcher is DISARMED (credit); a TRIGGER line appearing after that record withdraws the credit
+     R7 GREEN: gate 0 then 1: a trigger artifact after a DISARMED cleanup (watch.log)
+PASS G  F1 no cleanup record: no arm credit (NONE)
+     R7 GREEN: gate rc 1: watcher cleanup disposition NONE: no cleanup record
+PASS G  F1 final withholds C3 for an arm whose cleanup is not DISARMED (B1 FIRED_PARTIAL)
+     R7 GREEN: INCONCLUSIVE: ], with a C2a violation [], watcher cleanup not DISARMED {'B1': 'FIRED_PARTIAL'}
+PASS G  W final: a phase enters C3 only with a steady display (begin = end, no transition) of the same state in all four arms
+     R7 GREEN: common ['burst1', 'idle1', 'sleep1']; excluded {'burst2': {'A1': 'off', 'A2': 'off', 'B1': 'off', 'B2': 'off/off/2 transitions'}, 'idle2': {'A1': 'off', 'A2': 'off', 'B1': 'on', 'B2': 'off'}, 'postwake1': {'A1': 'off', 'A2': 'off/None/0 transitions', 'B1': 'off', 'B2': 'off'}}
+PASS RG F2 UNKNOWN prior obligation + a joined clean exit terminal naming a RID, after the real R5k line, in both handoffs
+     R6 RED  : rc 0: pending True rids ['restart-20261211T180000Z-777'] boots [] (the restart-20261211T154416Z-1230148 / E7909CCD obligation is gone)
+     R7 GREEN: rc 3: an inherited obligation that names no restart ID ({'/tmp/claude-1000/s/980490996756/scratchpad/l126rg7-c4i1h55v/f2/ss1.txt': ['prior obligation UNKNOW
+PASS G  F2 an UNATTRIBUTED entry beside a RID is refused too
+     R7 GREEN: rc 3: an inherited obligation that names no restart ID ({'/tmp/claude-1000/s/980490996756/scratchpad/l126rg7-c4i1h55v/f2/UNATT
+PASS G  F2 an UNJOINED entry beside a RID is refused too
+     R7 GREEN: rc 3: an inherited obligation that names no restart ID ({'/tmp/claude-1000/s/980490996756/scratchpad/l126rg7-c4i1h55v/f2/UNJOI
+PASS G  F2 UNKNOWN in one handoff only is refused as such (either handoff)
+     R7 GREEN: rc 3: an inherited obligation that names no restart ID ({'/tmp/claude-1000/s/980490996756/scratchpad/l126rg7-c4i1h55v/f2/ss1.t
+PASS G  F2 after a reconciliation line in both handoffs the next S0 reads the restated obligation
+     R7 GREEN: rc 0: rids ['restart-20261211T154416Z-1230148'] boots ['E7909CCD-3EDA-4B54-8958-D03CE351AC39']
+PASS G  F2 the R5k obligation alone still reads as pending (RID 154416Z, boot E7909CCD): no regression
+     R7 GREEN: rc 0
+SUMMARY cases=15 RG=4 G=11 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126rg7-c4i1h55v kept)

@@ -1,0 +1,5 @@
+#!/bin/bash
+# L126 R3 offline harness: DOUBLE of `ip neigh show IP dev BR`: the bridge neighbour ($DBL_ST/neigh.mac).  NOT network evidence.
+printf '%s ip %s\n' "$(date +%s.%N)" "$*" >> "$DBL_ST/calls.log"
+[ "$1 $2" = "neigh show" ] || { echo "ip double: unsupported: $*" >&2; exit 1; }
+echo "$3 lladdr $(cat "$DBL_ST/neigh.mac") REACHABLE"

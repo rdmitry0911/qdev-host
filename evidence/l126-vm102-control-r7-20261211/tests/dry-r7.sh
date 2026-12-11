@@ -1,0 +1,23 @@
+#!/bin/bash
+# dry-r7.sh - prints DRY-R7.txt (stdout only): the SEQ_DRY=1 print of every l126-seq.sh phase; A2 and B2 as diffs against
+# A1 and B1 with the arm name normalised (they differ only in the arm name, A2's 63-A replace, the pre-read source and
+# B2's match order).  Same layout as dry-r6.sh.
+cd "$(dirname "$0")/.." || exit 1
+echo "# DRY-R7: SEQ_DRY=1 output of l126-seq.sh $(sha256sum < l126-seq.sh | cut -c1-64) (regenerate: bash tests/dry-r7.sh)"
+echo "# <NAME> = bound at the fresh S0 (\$K/params) or at the boot (PID, QPID, PSTART); [cap Ns c|m] = step cap and kind"
+echo "# (R5: a cap covers the step's 6 s teardown reserve: the producer runs CAP-6 s at most)"
+echo "# an arm's first step compares the arm with the next arm computed from the phase records: with no records (dry) it is A1"
+echo "# the dry exit prints the guarded-stop branch (an arm slot exists); its retry, post-release and no-slot branches are in the harness"
+echo "# C4 interval (R5 F6): tboot runs AFTER the settle and before workload; the settle is covered by that boot-wide query"
+echo "# R6: the restart budget is computed after the pre-submit check; ownership cleanup quiesces the watcher first (WD drain)"
+echo "# R7 F1: each watcher cleanup writes one checked DISPOSITION to watch-stop.txt; the arm gate credits DISARMED only"
+echo "# R7 (W): gx dwake (caffeinate -u -t 5) + frame --expect on before each pre-sleep capture; frame --expect on before"
+echo "#         each wake capture; every PHASE-MARK records the endpoint's display state (frame --expect any)"
+for p in s0 s1 cutover "arm A1" "arm B1" exit final; do
+  echo "===== SEQ_DRY=1 l126-seq.sh $p"; SEQ_DRY=1 bash l126-seq.sh $p 2>&1; echo "===== rc=$?"
+done
+echo "===== arm A2: diff against arm A1 (arm name normalised to AX)"
+diff <(SEQ_DRY=1 bash l126-seq.sh arm A1 2>&1 | sed 's/A1/AX/g') <(SEQ_DRY=1 bash l126-seq.sh arm A2 2>&1 | sed 's/A2/AX/g')
+echo "===== arm B2: diff against arm B1 (arm name normalised to BX)"
+diff <(SEQ_DRY=1 bash l126-seq.sh arm B1 2>&1 | sed 's/B1/BX/g') <(SEQ_DRY=1 bash l126-seq.sh arm B2 2>&1 | sed 's/B2/BX/g')
+echo "===== end"

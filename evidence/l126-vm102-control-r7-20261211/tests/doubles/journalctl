@@ -1,0 +1,13 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of journalctl for one PID's lines.  The qdev-host stand-in appends its lines to
+# $DBL_ST/journal-<pid>.txt.  -f: the live lines only (tail from the end; EOF when $DBL_ST/journal.eof exists);
+# otherwise the whole file with a short-iso-precise style prefix.  NOT journald evidence.
+S=${DBL_ST:?}; printf '%s journalctl %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+pid=""; follow=0; for a in "$@"; do case $a in _PID=*) pid=${a#_PID=};; -f) follow=1;; esac; done
+[ -n "$pid" ] || { echo "journalctl double: _PID= required" >&2; exit 1; }
+F="$S/journal-$pid.txt"
+if [ $follow = 1 ]; then [ -e "$S/journal.eof" ] && exit 0; touch "$F"; exec tail -n 0 -F "$F" 2>/dev/null; fi
+[ -e "$S/journal.fail" ] && { echo "journalctl double: injected failure" >&2; exit 1; }
+[ -e "$S/journal.delay" ] && sleep "$(cat "$S/journal.delay")"     # R5: a slow (non-follow) collection
+[ -f "$F" ] || exit 0
+awk -v p="$pid" '{printf "2026-12-11T10:00:00.000000+0000 dima-pve qdev-host[%s]: %s\n", p, $0}' "$F"
