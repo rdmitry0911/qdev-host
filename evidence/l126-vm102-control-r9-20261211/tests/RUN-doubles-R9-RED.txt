@@ -1,0 +1,27 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r9.jhqWK3
+UNDER TEST: seq 213a91b1eecf3204 mon 339a8ae9b25c21ee GFIX=r6 SHAPE=blockdev EXPECT=red
+  [endframe] s0 -> rc 0 in 7 s
+  [endframe] s1 -> rc 0 in 3 s
+  [endframe] cutover -> rc 0 in 4 s
+  [endframe] arm A1 -> rc 0 in 53 s
+PASS endframe: the failed read was burst1's end-mark read (the stand-in consumed frame.fail; disp-burst1-end.json is the failed record)
+PASS RED endframe R9 F1: a failed display read at burst1's end mark is a STOP (rc 4) naming the read, before the next step: no idle1 mark, no later guest call (sleep1, wake1, burst2)
+  [dsetklock] s0 -> rc 0 in 7 s
+  [dsetklock] s1 -> rc 0 in 3 s
+  [dsetklock] cutover -> rc 0 in 4 s
+  [dsetklock] arm A1 -> rc 0 in 53 s
+PASS dsetklock: the arm's boot checks passed (authenticated boot)
+PASS RED dsetklock R8 (b): a missing owner setting (screen_locked yes) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+  [dsetcross] s0 -> rc 0 in 7 s
+  [dsetcross] s1 -> rc 0 in 3 s
+  [dsetcross] cutover -> rc 0 in 3 s
+  [dsetcross] arm A1 -> rc 0 in 54 s
+PASS dsetcross: the arm's boot checks passed (authenticated boot)
+PASS RED dsetcross R8 (b): a missing owner setting (parse=bad:dict) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+  [dsetspace] s0 -> rc 0 in 7 s
+  [dsetspace] s1 -> rc 0 in 3 s
+  [dsetspace] cutover -> rc 0 in 4 s
+  [dsetspace] arm A1 -> rc 4 in 10 s
+PASS dsetspace: the arm's boot checks passed (authenticated boot)
+PASS dsetspace R8 (b): a missing owner setting (screen_locked unknown) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+SUMMARY pass=8 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r9.jhqWK3 kept)

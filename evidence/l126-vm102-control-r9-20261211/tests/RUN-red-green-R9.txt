@@ -1,0 +1,88 @@
+# RUN-red-green-R9: python3 -I tests/r9-red-green.py (sha d51e9eb0af087fe64752688cca1e6a03940c869670d81d17590f43340389eb1d) at 2026-12-11T21:41:20Z
+# R9 under test: seq 249cc6a08b50f1c348ce07ef5e46bc39177495311310b3a6db4b67139be755d6 mon 57a8282d62fd67161c824362b85e6c9c69f490fa2166d9259bac39d674b46eea; R8 (RED): r8/ seq 213a91b1eecf3204 mon 339a8ae9b25c21ee; mawk: mawk 1.3.4 20250131; gawk: GNU Awk 5.2.1, API 3
+PASS RG F1 live latch, A1: a closed phase at 4.000 assertions per raise whose end display receipt is missing, at its first bracketing poll (3.0 s after the end mark)
+     R8 RED  : no STOP at the first bracketing poll (None); it latches only after the display wait, at end + 30.5 s: 'C2a absolute (closed phase, at its bracketing poll): burst1 dA/dN 4.000 > 3.0 (dN 6000)'
+     R9 GREEN: STOP 'C2a absolute (closed phase, at its bracketing poll): burst1 dA/dN 4.000 > 3.0 (dN 6000)'; MON.STOP written (the sequence's monchk/runstep reads it before its next step)
+PASS RG F1 live latch, B1: a closed phase at 4.000 assertions per raise whose end display receipt is missing, at its first bracketing poll (3.0 s after the end mark)
+     R8 RED  : no STOP at the first bracketing poll (None); it latches only after the display wait, at end + 30.5 s: 'C2a absolute (closed phase, at its bracketing poll): burst1 dA/dN 4.000 > 3.0 (dN 6000)'
+     R9 GREEN: STOP 'C2a absolute (closed phase, at its bracketing poll): burst1 dA/dN 4.000 > 3.0 (dN 6000)'; MON.STOP written (the sequence's monchk/runstep reads it before its next step)
+PASS G  F1 live latch, B1 at 1.6 x A1 (relative only): no STOP while the end display read is due (pending), the relative STOP once the steady end state is read (R8 (c) kept)
+     R9 GREEN: pending before the read True; after it: 'C2a relative (closed phase, at its bracketing poll): idle1 dA/dN 1.600 > 1.5 x A1m 1.000'
+PASS G  F1 MON.END (final): a relative comparison whose end display is unresolved is recorded unscored, not passed and not a STOP
+     R9 GREEN: closed record {'valid': True, 'why': None, 'rate': 1.6, 'dN': 6000, 'scored_at': 1103.5, 'rel_display': 'unresolved or not steady: the relative comparison is unscored'}
+PASS G  F1 an A arm's closed phase within the limit is scored at its first bracketing poll, with no display wait and nothing pending
+     R9 GREEN: closed record {'valid': True, 'why': None, 'rate': 1.0, 'dN': 6000, 'scored_at': 1103.5}
+PASS RG F2 the reader: ioreg -w0, every IOConsoleUsers and IOConsoleLocked line, no head/cut after the ioreg call
+     R8 RED  : ioreg -n Root -d1 (no -w0), the first IOConsoleUsers line cut at 3000 bytes, no IOConsoleLocked
+     R9 GREEN: ...ioreg -w0 -n Root -d1 2>&1); echo "ioreg rc=$?"; printf "%s\n" "$o" | /usr/bin/grep -o "\"IOConsoleUsers\" = .*"; printf "%s\n" "$o" | /usr/bin/grep -o "\"IOConsoleLocked\" = .*"; true
+PASS G  F2 the ported witness is byte-identical to L117's lines 157-229 (l117-icons-arm.sh sha256 1c747968...)
+     R9 GREEN: L117 file sha256 1c747968...; 73 lines equal: True; sha256 of the block 9a8aa55ec4479f18...
+PASS G  F2 no: L117 no: one console session (dima), key absent, IOConsoleLocked No
+     R9 GREEN: rc 0 screen_locked no (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok]; R8 rc 0 screen_locked no
+PASS G  F2 keyno: L117 keyno: key No, IOConsoleLocked No
+     R9 GREEN: rc 0 screen_locked no (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=No console_locked=No parse=ok]; R8 rc 0 screen_locked no
+PASS G  F2 nestedok: L117 nestedok: the nested positive control
+     R9 GREEN: rc 0 screen_locked no (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok]; R8 rc 0 screen_locked no
+PASS G  F2 deepok: deep nesting, every close of its own type (control)
+     R9 GREEN: rc 0 screen_locked no (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok]; R8 rc 0 screen_locked no
+PASS G  F2 otherfirst: L117 otherfirst: another user's session first (not on console), then dima's on console
+     R9 GREEN: rc 0 screen_locked no (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=2 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok]; R8 rc 3 screen_locked unknown (R8 refused this unlocked state: the first session's user is taken)
+PASS RG F2 split: L117 split: dima's name in a session not on console, another user's session on console
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=other on_console=? screen_locked=unknown ioreg_rc=0 sessions=2 console_sessions=1 user_match=no lock_key=absent console_locked=No parse=ok]
+PASS RG F2 odd: L117 odd: lock key =1
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=other console_locked=No parse=ok]
+PASS RG F2 trunc: L117 trunc: the value cut inside the dictionary
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=? console_sessions=? user_match=no lock_key=? console_locked=No parse=bad:dict]
+PASS RG F2 two: L117 two: two console sessions
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=2 console_sessions=2 user_match=no lock_key=? console_locked=No parse=ok]
+PASS RG F2 long: L117 long: locked, the key after > 3000 bytes of other keys (R8's reader cuts the line at 3000)
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked yes (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=yes ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=Yes console_locked=Yes parse=ok]
+PASS RG F2 klock: key absent, the kernel's IOConsoleLocked Yes
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked yes (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=yes ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=Yes parse=ok]
+PASS RG F2 klmissing: no IOConsoleLocked line
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=? parse=ok]
+PASS RG F2 klmaybe: IOConsoleLocked Maybe
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=? parse=ok]
+PASS RG F2 crossed: L117 crossed (Codex 203149Z body 1): a nested array and dictionary with crossed closers ({"a"=1)}
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=? console_sessions=? user_match=no lock_key=? console_locked=No parse=bad:dict]
+PASS RG F2 deepcrossed: crossed closers three levels down
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=? console_sessions=? user_match=no lock_key=? console_locked=No parse=bad:array]
+PASS RG F2 nokey: a dictionary entry without a key (,=Yes)
+     R8 RED  : rc 0 screen_locked no (the gate passes: workload on a boot without a valid unlocked witness)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=? console_sessions=? user_match=no lock_key=? console_locked=No parse=bad:key]
+PASS G  F2 userspace: L117 userspace (Codex 203149Z body 2): the on-console user is the quoted "dima "
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima? on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=no lock_key=absent console_locked=No parse=ok]; R8 rc 3 screen_locked unknown
+PASS G  F2 inject: a user name carrying " screen_locked=no "
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima?screen_locked?no? on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=no lock_key=absent console_locked=No parse=ok]; R8 rc 3 screen_locked unknown
+PASS G  F2 other: L117 other: another user on console
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=other on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=no lock_key=absent console_locked=No parse=ok]; R8 rc 3 screen_locked unknown
+PASS G  F2 none: L117 none: no IOConsoleUsers line
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=? on_console=? screen_locked=unknown ioreg_rc=0 sessions=? console_sessions=? user_match=no lock_key=? console_locked=No parse=bad:users-lines-0]; R8 rc 3 screen_locked unknown
+PASS G  F2 keyyes_noroot: L117 yes without the root line (203149Z: unknown, not yes)
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=? screen_locked=unknown ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=Yes console_locked=? parse=ok]; R8 rc 3 screen_locked yes
+PASS G  F2 yes: L117 yes: key Yes, IOConsoleLocked Yes
+     R9 GREEN: rc 3 screen_locked yes (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=Yes screen_locked=yes ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=Yes console_locked=Yes parse=ok]; R8 rc 3 screen_locked yes
+PASS G  F2 ioregfail: ioreg rc 1
+     R9 GREEN: rc 3 screen_locked unknown (bash = dash: True; gssh END rc=0: True; mawk = gawk: True) [console_user=dima on_console=? screen_locked=unknown ioreg_rc=1 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok]; R8 rc 3 screen_locked unknown
+PASS G  F2 observation: the boot read records loginwindow's autoLoginUserScreenLocked (rc, value); it is not a gate (the unlocked witness still passes with the key 1)
+     R9 GREEN: body line 'autolock rc=0 value=[1]'; guest-dset autologin_screen_locked {'rc': 0, 'value': '1'}, ok True
+PASS RG F3 a complete arm: score.json carries each cycle's OFF/ON frame and edge receipts
+     R8 RED  : wakes.1 = ok True, sleep_evidence None, wake_frame None, no edge records (keys ['ok', 'round_trip', 'sleep_evidence', 'sleep_frame', 'wake_frame', 'ws_reports'])
+     R9 GREEN: wakes.1 = {"ok": true, "round_trip": null, "sleep_edge": "sleep1-edge.json", "sleep_frame": "sleep1-frame.json", "unresolved": [], "wake_edge": "wake1-edge.json", "wake_frame": "wake1-pre-frame.json", "wake_marker": true, "ws_reports": null}; part1_credit full
+PASS RG F3 sleep1-edge.json missing: unresolved, never credit
+     R8 RED  : part1_credit full (the missing receipt is not read)
+     R9 GREEN: part1_credit partial (see outside_part1_acceptance); unresolved {'1': ['sleep1-edge.json: missing or unreadable']}
+PASS G  F3 wake2-edge.json with ok false: unresolved, no full credit
+     R9 GREEN: part1_credit partial (see outside_part1_acceptance); wakes.2 unresolved ["wake2-edge.json: not ok with want on (ok False, want 'on')"]
+SUMMARY RG 16/16 G 18/18  (fixtures under /tmp/claude-1000/s/980490996756/scratchpad/l126rg9-loky3_d9)
+# rc=0

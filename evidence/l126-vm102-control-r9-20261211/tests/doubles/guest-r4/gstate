@@ -1,0 +1,13 @@
+console=dima
+boot=@BOOT@
+bootuuid=@BOOTUUID@
+now=@GNOW@
+cu_Name=dima
+cu_kCGSSessionUserNameKey=dima
+cu_kCGSSessionOnConsoleKey=TRUE
+cu_kCGSessionLoginDoneKey=TRUE
+cu_sessions=1
+lw_root=1
+lw_user=1
+finder=1
+who_console=dima

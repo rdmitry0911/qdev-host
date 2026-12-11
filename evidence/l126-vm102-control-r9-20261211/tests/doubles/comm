@@ -1,0 +1,7 @@
+#!/bin/bash
+# L126 R5 offline harness: a DOUBLE of comm for the restart join's directory-set comparison.  With $DBL_ST/comm.fail
+# present, a comparison of a join scan (an argument ending in .before) fails: no output, rc 2 (a failed comparison
+# after a possible submission).  Otherwise the real comm runs.  NOT stand evidence.
+S=${DBL_ST:?}; printf '%s comm %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+if [ -e "$S/comm.fail" ]; then for a in "$@"; do case $a in *.before) echo "comm: injected failure (double)" >&2; exit 2;; esac; done; fi
+exec /usr/bin/comm "$@"

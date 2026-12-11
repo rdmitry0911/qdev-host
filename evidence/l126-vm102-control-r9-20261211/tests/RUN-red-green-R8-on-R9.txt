@@ -1,0 +1,33 @@
+# RUN-red-green-R8-on-R9: the filed R8 cases (tests/r8-red-green.py feec29440f8b9307bd8b830afa9bf71a3995df7c6373b9838f06a682d1b39373, from the R8 evidence directory) run against the R9 bytes (argv[1] = this directory) at 2026-12-11T21:41:26Z
+# R9 under test: seq 249cc6a08b50f1c348ce07ef5e46bc39177495311310b3a6db4b67139be755d6 mon 57a8282d62fd67161c824362b85e6c9c69f490fa2166d9259bac39d674b46eea
+# expected miss: G B dset (R8's case calls dset without --lock; superseded by R9 F2, whose gate takes lockstate's record)
+PASS RG C score: B1 idle1 at 1.6 x A1 with a steady display of ANOTHER state (B on, A off)
+     R7 RED  : rel fail: a C2a relative violation across two display regimes
+     R8 GREEN: rel unscored (A1: display off (steady state, None = not steady), not the phase's steady on)
+PASS RG C score: B1 postwake1 at 1.6 x A1 with a display edge inside the phase (re-sleep)
+     R7 RED  : rel fail; display {'begin': 'on', 'end': 'off', 'transitions': ['1140.000 off']}
+     R8 GREEN: rel unscored (the phase's display is not steady (R8: no relative match))
+PASS G  C score: the relative rule still applies to a steady display equal to A1's (sleep1 1.6 x: fail; sleep2 1.2 x: pass)
+     R8 GREEN: sleep1 rel fail ratio 1.6; sleep2 rel pass
+PASS RG C live latch: the OPEN B1 phase idle1 at 1.6 x A1, steady ON against A1's steady OFF
+     R7 RED  : STOP 'C2a relative (open phase): idle1 dA/dN 1.600 > 1.5 x A1 1.000'
+     R8 GREEN: no STOP (None)
+PASS RG C live latch: the CLOSED B1 phase postwake1 at 1.6 x A1 with a re-sleep inside
+     R7 RED  : STOP 'C2a relative (closed phase, at its bracketing poll): postwake1 dA/dN 1.600 > 1.5 x A1 1.000'
+     R8 GREEN: no STOP (None)
+PASS G  C live latch: a closed steady-OFF phase at 1.6 x A1's steady OFF is still a relative STOP
+     R8 GREEN: STOP 'C2a relative (closed phase, at its bracketing poll): sleep1 dA/dN 1.600 > 1.5 x A1 1.000'
+FAIL G  B dset: the owner's settings pass only with every displaysleep 0, idleTime [0] and dima's console session unlocked; each missing setting, another console user, a second non-zero profile or a failed ioreg fails
+     R8 NOT GREEN: ok rc 3 [the owner's guest settings are not in effect: dima's console session i]; sleep10 rc 3 [the owner's guest settings are not in effect: idle display sleep is no]; idlenone rc 3 [the owner's guest settings are not in effect: the screen-saver idleTim]; locked rc 3 [the owner's guest settings are not in effect: dima's console session i]; otheruser rc 3 [the owner's guest settings are not in effect: dima's console session i]; twoprofiles rc 3 [the owner's guest settings are not in effect: idle display sleep is no]; ioregfail rc 3 [the owner's guest settings are not in effect: dima's console session i]
+PASS RG D the plugin's repeated-sleep line (', already asleep') is no display edge
+     R7 RED  : R7 follower (DISP_RE match -> display.tsv row): 'off': a phase containing it is not steady
+     R8 GREEN: disp_edge -> None
+PASS G  D disp_edge keeps every real edge shape of the plugin (asleep, awake after a wake, awake after a reset)
+     R8 GREEN: [('off', 'off'), ('on', 'on'), ('on', 'on'), (None, None)]
+PASS RG U score with display.tsv missing: unresolved display coverage, not an empty edge list
+     R7 RED  : sleep2 display {'begin': 'off', 'end': 'off', 'transitions': []} (counts as steady)
+     R8 GREEN: sleep2 display {'begin': 'off', 'end': 'off', 'transitions': None} (not steady: excluded)
+PASS G  A dedge: an edge to the state at or after the call passes (a later re-sleep does not undo it); no edge after the call, an edge before it, or a malformed file fails
+     R8 GREEN: wake 0 edge_t 130.0; sleep-none 3; before-call 3; malformed 3
+SUMMARY RG 6/6 G 4/5  (fixtures under /tmp/claude-1000/s/980490996756/scratchpad/l126rg8-qko_7zw9)
+# rc=1

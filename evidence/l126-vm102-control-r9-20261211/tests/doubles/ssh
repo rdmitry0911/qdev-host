@@ -1,0 +1,34 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of the OpenSSH client for the sequence's gssh.  It refuses (rc 255, like ssh) unless
+# the argv carries -F /dev/null, -o StrictHostKeyChecking=yes, -o BatchMode=yes and -o UserKnownHostsFile=<file> whose
+# line equals the key the "guest" presents ($DBL_ST/hostkey.line).  The remote command must start with the L126-BEGIN
+# printf; the TAG is taken from it, the body comes from $DBL_ST/guest/<base> (@GNOW@ @BOOT@ @BOOTUUID@ @MAC@ filled in),
+# rc from <base>.rc (default 0), <base>.delay sleeps first, <base>.noend drops the END line.  "sleep"/"wake" set the
+# stand-in display off/on.  NOT guest evidence.
+S=${DBL_ST:?}
+args=("$@"); cmd=${args[-1]}; kh=""; strict=0; batch=0; fnull=0
+for ((i=0; i<${#args[@]}-1; i++)); do a=${args[i]}; n=${args[i+1]:-}
+  [ "$a" = -F ] && [ "$n" = /dev/null ] && fnull=1
+  if [ "$a" = -o ]; then case $n in StrictHostKeyChecking=yes) strict=1;; BatchMode=yes) batch=1;; UserKnownHostsFile=*) kh=${n#UserKnownHostsFile=};; esac; fi; done
+re="^printf 'L126-BEGIN %s\\\\n' '([^']+)'"
+[[ $cmd =~ $re ]] && tag=${BASH_REMATCH[1]} || tag="<none>"
+printf '%s ssh %s strict=%s kh=%s\n' "$(date +%s.%N)" "$tag" "$strict" "$kh" >> "$S/calls.log"
+printf '%s %s\n' "$tag" "$$" >> "$S/ssh-pids.log"     # R4: every client's pid (the harness checks none outlives a STOP)
+a=$(cat "$DBL_K/phase/arm-current" 2>/dev/null) && [ -f "$DBL_K/arms/$a/mon.pid" ] && [ ! -e "$DBL_K/arms/$a/MON.END" ] && {
+  read -r mp ms < "$DBL_K/arms/$a/mon.pid"
+  if [ -d "/proc/$mp" ] && [ "$(sed 's/.*) //' "/proc/$mp/stat" | awk '{print $20}')" = "$ms" ]; then lv=alive; else lv=dead; fi
+  printf '%s ssh %s mon=%s\n' "$(date +%s.%N)" "$tag" "$lv" >> "$S/monlive.log"; }
+[ $fnull = 1 ] && [ $strict = 1 ] && [ $batch = 1 ] && [ -n "$kh" ] || { echo "ssh double: unpinned session refused" >&2; exit 255; }
+[ "$(cat "$kh" 2>/dev/null)" = "10.99.0.131 $(cat "$S/hostkey.line")" ] || { echo "Host key verification failed." >&2; exit 255; }
+[ "$tag" != "<none>" ] || { echo "ssh double: no L126-BEGIN marker" >&2; exit 255; }
+base=${tag%%-*}; base=${base%[12]}
+G="$S/guest/$base"; [ -f "$G" ] || { echo "ssh double: no fixture for $base" >&2; exit 255; }
+[ -e "$G.ignterm" ] && trap '' TERM          # R5: a producer that ignores TERM (its sleep inherits the ignore)
+[ -e "$G.delay" ] && sleep "$(cat "$G.delay")"
+[ -e "$S/display.stuck" ] || case $base in sleep) echo off > "$S/display";; wake|dwake) echo on > "$S/display";; esac   # R7: dwake = the same caffeinate -u wake
+q=$(cat "$S/qemu.pid" 2>/dev/null || echo 0)
+printf 'L126-BEGIN %s\n' "$tag"
+sed -e "s/@GNOW@/$(date +%s)/" -e "s/@BOOT@/$(cat "$S/boot.epoch" 2>/dev/null)/" -e "s/@BOOTUUID@/$(printf '%08X-0000-4000-8000-%012X' "$q" "$q")/" \
+    -e "s/@MAC@/$(cat "$S/guest.mac")/" "$G"
+[ -e "$G.noend" ] || printf 'L126-END %s rc=%s\n' "$tag" "$(cat "$G.rc" 2>/dev/null || echo 0)"
+exit 0

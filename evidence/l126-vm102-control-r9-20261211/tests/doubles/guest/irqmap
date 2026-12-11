@@ -1,0 +1,10 @@
++-o iosurface-mapper@2010000  <class IOPlatformDevice, id 0x100000215, registered, matched, active, busy 0 (3 ms), retain 8>
+  | {
+  |   "IOInterruptSpecifiers" = (<2500000004000000>)
+  |   "IOInterruptControllers" = ("IOInterruptController34000000")
+  |   "name" = <"iosurface-mapper">
+  | }
+  |
+  +-o IOSurfaceParavirtMapperDevice  <class IOSurfaceParavirtMapperDevice, id 0x100000302, registered, matched, active, busy 0 (1 ms), retain 6>
+      {
+      }
