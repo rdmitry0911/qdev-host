@@ -1,0 +1,37 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126s0t.aoEwBf
+PASS happy: rc 0
+PASS happy: the earlier bin and params moved to archive-pre-r9-*, manifest verified
+PASS happy: the four pinned objects in K/bin (0755 root, nothing else) and params (0600, = staged)
+PASS happy: the binding line, then timeout 3000 K/bin/l126-seq.sh s0, output in s0-r9.out
+PASS second call refused (rc 9)
+PASS refuse a key missing (rc 9, nothing changed)
+PASS refuse a key repeated (rc 9, nothing changed)
+PASS refuse an unknown key (rc 9, nothing changed)
+PASS refuse a value with a space (rc 9, nothing changed)
+PASS refuse CONF102_S0 not the 8 GB tuple (rc 9, nothing changed)
+PASS refuse DROPIN62_S0 not the live drop-in (rc 9, nothing changed)
+PASS refuse CLIENT_S0 not the live client (rc 9, nothing changed)
+PASS refuse GUEST_FP malformed (rc 9, nothing changed)
+PASS refuse params absent (rc 9, nothing changed)
+PASS refuse a staged monitor altered (rc 9, nothing changed)
+PASS refuse a staged controller altered (rc 9, nothing changed)
+PASS refuse the watcher not at its pin (rc 9, nothing changed)
+PASS refuse the lock held (rc 9, nothing changed)
+PASS refuse a lock owner (rc 9, nothing changed)
+PASS refuse VM 102 running (rc 9, nothing changed)
+PASS refuse 102-gpu0r running (rc 9, nothing changed)
+PASS refuse the stand flock held (rc 9, nothing changed)
+PASS refuse an L126 latch in K (rc 9, nothing changed)
+PASS refuse an earlier phase record in K (rc 9, nothing changed)
+PASS refuse an override (SEQ_DRY) (rc 9, nothing changed)
+PASS refuse an override (L126_LJ) (rc 9, nothing changed)
+PASS the seq's rc 4 is the wrapper's exit
+PASS K absent: created 0700, nothing to archive, rc 0
+PASS params draft: ten lines (key from known_hosts, its fingerprint, no callbacks = -, the build); the stand-in tuple bytes are reported as drift (rc 3)
+PASS the draft (tuple values patched for the stand-in bytes) passes l126-s0-r9.sh
+PASS params draft: live callbacks read from /proc; a value with a space is reported and not printed
+PASS params draft: VM 104 not running is reported (S0 would STOP)
+PASS params draft: two guest keys are reported, none printed
+PASS params draft: a malformed build is a usage error
+PASS the params draft writes nothing
+SUMMARY pass=35 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126s0t.aoEwBf)
