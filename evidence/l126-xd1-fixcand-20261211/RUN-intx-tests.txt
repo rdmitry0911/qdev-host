@@ -1,0 +1,52 @@
+L126 XD1 FIX_CANDIDATE desk: native receipt (CT119, CPU-only guard)
+=====================================================================
+Date (UTC): 2026-12-11
+Host: CT119 (AMD Raphael iGPU wedged; no real-GPU work).  /dev/dri hidden, lavapipe ICD:
+  timeout 600 unshare -rm sh -c 'mount -t tmpfs none /dev/dri && exec "$@"' sh \
+    env VK_ICD_FILENAMES=/srv/project/_audit_qm_exec_subprocess_20261204-evidence/lavapipe26/lvp_icd.json \
+    make -j4 uniq-vgpu-intx-test            (rc 0; full output 209 lines, sha256 bb29f905...8a02439)
+  then both binaries re-run under the same guard for the listing below (rc 0 / rc 0).
+Tree: qdev-host lane/l126-mapper-teardown-qual-20261211, parent de36988af5c821669c1534d508a6589d02212a96 plus the
+  test-only change in this commit (Part XD5).  Production sources unchanged from qdev-host main 3188f8e's B'':
+  plugins/uniq-vgpu/pvg-intx.c  fbd4dce3f2b97f2fdad44ce1d922b0cc45ffb759ca52afb77334703b24f1bfc1
+  plugins/uniq-vgpu/pvg-intx.h  42194dc0cfb20b57f3290e8fe4e4884b120c60890c8fc2cafe879521f80dc6e9
+  plugins/uniq-vgpu/pvg_intx_test.c  bf13e9075d16419d8b6fd7c89c000d1e957c4cf83f44a018aacd35e15fccaf52
+Build: cc -O2 -g -Wall -Wno-unused-parameter (no warnings), libvfio-user from build/vfu.
+Scope: boundary doubles (vfio-user client, KVM resamplefd, QMetal RING_RD counter) around production pvg-intx.c.
+  Not E2E or real-GPU evidence.
+
+Summary
+-------
+pvg_intx_test: 178 checks, 0 failures   (de36988: 176; +XD5a, +XD5L)
+pvg_intx_test: B'' qualification holds: 2 cases, 2 red (not counted)   (XD1 as at de36988; +XD5)
+pvg_intx_test: known debt outside B'': 3 cases, 3 red (not counted)   (D1 D2 D3, unchanged)
+pvg_intx_xnu_model_test: 6 checks, 0 failures; M2 worst fires for one raise 3; M3d 13/3000 (unchanged debt)
+
+Part XD rows (XD0-XD4b identical to the de36988 qualification run)
+------------------------------------------------------------------
+== XD: B'' mapper teardown with an unread completion (L126 qualification)
+PASS: XD0 INTx enabled, KVM order MASK, resamplefd, UNMASK
+PASS: XD0b the stock start's ring programming: observed RING_RD 0
+PASS: XD1a completion 1: ASSERT
+HOLD-RED: XD1 torn-down mapper, 8 GPU-serviced EOIs with no raise: the unread completion asserts the shared line 8 times, 8 mapper overrides (reference: VZ edge on the mapper's own SPI, nothing)
+PASS: XD2 re-map without a device reset (start: base, table, WR 0, RD 0, size): observed 0, RING_RD 0; at most the assertion already pending is delivered (0), then nothing
+PASS: XD2b after the re-map a completion asserts, the mapper reads it, EOI: down (normal operation)
+PASS: XD3a completion 2: ASSERT; the mapper stops before reading it
+PASS: XD3 device reset with the completion unread: unknown, the line deasserted, 4 EOIs: 0 assertions, no mapper override (no stuck line, no spurious re-assert)
+PASS: XD3b QMetal keeps RING_RD 2 across the reset
+PASS: XD4 re-map after the reset: RING_RD 0, observed 0, EOIs: nothing (the stale 2 is not pending)
+PASS: XD4b a completion after the re-map: ASSERT, read, EOI down
+== XD5: one device-visible transcript, mapper live (X4) and mapper stopped
+PASS: XD5a the same accesses from the same start leave the device in the same state (live and stopped)
+PASS: XD5L live mapper (X4's reference): R's fire consumed with no handler, EOI: re-ASSERT
+HOLD-RED: XD5 mapper stopped after its read, the same transcript: the shared line asserts 1 times for R at that EOI and 7 times in 7 more GPU-serviced EOIs (reference: VZ edge on the mapper's own SPI, nothing)
+
+Unchanged B'' rows (all PASS): XS1-XS10, X0-X9c, XT0-XT7, X10-X10e; parts A, B, F, M all PASS.
+Known debt: DEBT-RED D1, D2, D3 (unchanged).
+
+Reading
+-------
+XD5a + XD5L + XD5: the device receives identical accesses in the live (X4) and stopped cases and ends in the same
+state, while the reference outcome differs (re-assert needed vs nothing on the GPU line).  No device-side rule can make
+XD1/XD5 GREEN without failing X4/XD5L.  See apple-virgl analysis/20261210-D-ARM64-WAKE-WS-HANG-RECURRENCE-1.md
+Addendum H (FIX_CANDIDATE XD1).

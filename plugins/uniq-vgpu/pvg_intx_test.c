@@ -1500,7 +1500,17 @@ static void part_debt(void)
  * RED: after the teardown every GPU-serviced EOI re-asserts the shared line with the unread completion (8 of 8, each
  * one a mapper override).  This is a confirmed divergence from the reference.  XD1 is a qualification hold: its
  * reference expectation is unchanged, and it is reported and counted apart from the B'' checks until its fix is ruled
- * on. */
+ * on.
+ * XD1 FIX_CANDIDATE desk (L126, 2026-12-11), symbols from the 25G83 kernelcache.release.VirtualMac2,1 (ipsw a2s):
+ *  - stop calls IOWorkLoop::runActionBlock (0xfffffe000a433f64); the block calls IOWorkLoop vtable+0x168
+ *    removeEventSource (0xfffffe000a432424; +0x160 is addEventSource 0xfffffe000a43245c) and IES vtable+0x178
+ *    IOInterruptEventSource::disable (0xfffffe000a43544c; +0x170 is enable 0xfffffe000a4354ac).
+ *  - disable: provider->disableInterrupt (nub vtable+0x748), explicitDisable = 1, enabled = 0.  On F5 the source's
+ *    controller is IOSharedInterruptController::disableInterrupt (0xfffffe000a475c6c): interruptDisabledSoft = 1,
+ *    vectorsEnabled--, then waits for interruptActive; no register access.  unregisterInterrupt re-enables the parent
+ *    through AppleARMGICv3::enableVector (GICD_ISENABLER, KVM's vGIC; KVM signals the resamplefd only at a level EOI).
+ *  So the mapper's teardown makes no access the device can observe.  XD5 below shows that no device-side rule can
+ *  give XD1's reference result without breaking X4's: the two cases send the device the same accesses. */
 static int qhold_cases, qhold_red;
 static void qhold(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void qhold(bool ok, const char *fmt, ...)
@@ -1597,6 +1607,69 @@ static void part_x_teardown(const char *dir)
     close(rfd);
 }
 
+/* XD5 (L126, the XD1 FIX_CANDIDATE): X4's transcript, from the same fresh start, with the mapper live and with the
+ * mapper stopped right after its read.  A GPU raise asserts; the mapper's action reads RING_RD (nothing new); EOI, the
+ * line goes down while the GPU's action is still pending; completion R asserts; the GPU's action reads its status
+ * after R; EOI.
+ *  - Live (X4): R's fire was consumed with no handler, because the shared parent is soft-disabled while the GPU
+ *    action is pending.  On the reference, R's edge is on the mapper's own enabled SPI and reaches its handler, so F5
+ *    needs the re-assert.
+ *  - Stopped: on the reference, R's edge is on a mapper SPI that no handler enables, so the GPU line sees nothing.
+ * The device receives the same accesses in both cases.  Any device-side rule therefore decides both the same way. */
+static bool x_same(const PvgIrqLine *a, const PvgIrqLine *b)
+{
+    const PvgIntx *x = &a->intx, *y = &b->intx;
+
+    return x->masked == y->masked && x->asserted == y->asserted && x->raise_seq == y->raise_seq &&
+           x->signalled_seq == y->signalled_seq && memcmp(x->ack_seq, y->ack_seq, sizeof(x->ack_seq)) == 0 &&
+           memcmp(x->acked, y->acked, sizeof(x->acked)) == 0 && x->asserts == y->asserts &&
+           x->reasserts == y->reasserts && x->suppressed == y->suppressed && x->held == y->held &&
+           a->mapper_known == b->mapper_known && a->mapper_seen == b->mapper_seen &&
+           a->mapper_reasserts == b->mapper_reasserts && a->gen == b->gen && a->index == b->index;
+}
+static void part_x_teardown_ident(const char *dir)
+{
+    static const char *const name[2] = { "intx-xd5-live.sock", "intx-xd5-stopped.sock" };
+    PvgIrqLine s[2];
+    int re[2] = { -1, -1 }, more = 0;
+    bool ok = true;
+
+    printf("== XD5: one device-visible transcript, mapper live (X4) and mapper stopped\n");
+    for (int k = 0; k < 2; k++) {
+        Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, name[k]);
+        int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        bool intx = false;
+
+        ok &= TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0;
+        (void)take(ei);
+        x_start_ring(d);
+        dev_raise(d, &intx);                              /* a GPU raise */
+        ok &= take(ei) == 1;
+        (void)rd64(0x1250);                               /* the mapper's action: nothing new */
+        ok &= eoi_resample(d, rfd) && take(ei) == 0;      /* EOI: down; the GPU action is pending */
+        /* k == 1: the mapper's stop runs here (removeEventSource(gate), IES->disable, removeEventSource(IES)); it
+         * makes no device access, so the transcript does not change */
+        x_complete(d);                                   /* completion R */
+        ok &= take(ei) == 1;
+        (void)rd(0, 0x1018, 4);                           /* the GPU action reads its status after R */
+        ok &= eoi_resample(d, rfd);
+        re[k] = (int)take(ei);
+        s[k] = x_line(d);
+        if (k == 1) {
+            more = x_serviced_eois(d, rfd, ei, 7);
+        }
+        close(ei);
+        (void)stop_dev(d);
+        close(rfd);
+    }
+    check(ok && x_same(&s[0], &s[1]),
+          "XD5a the same accesses from the same start leave the device in the same state (live and stopped)");
+    check(re[0] == 1, "XD5L live mapper (X4's reference): R's fire consumed with no handler, EOI: re-ASSERT");
+    qhold(re[1] + more == 0,
+          "XD5 mapper stopped after its read, the same transcript: the shared line asserts %d times for R at that EOI "
+          "and %d times in 7 more GPU-serviced EOIs (reference: VZ edge on the mapper's own SPI, nothing)", re[1], more);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -1618,6 +1691,7 @@ int main(int argc, char **argv)
     part_x_terminal(argc > 1 ? argv[1] : dir);
     part_x_userspace(argc > 1 ? argv[1] : dir);
     part_x_teardown(argc > 1 ? argv[1] : dir);
+    part_x_teardown_ident(argc > 1 ? argv[1] : dir);
     part_debt();
     rmdir(dir);
     printf("pvg_intx_test: known debt outside B'': %d cases, %d red (not counted)\n", debt_cases, debt_red);
