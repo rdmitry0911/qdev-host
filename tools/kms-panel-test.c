@@ -108,8 +108,32 @@ enum { KP_LATCH_NONE, KP_LATCH_GETCRTC, KP_LATCH_SET_MASTER, KP_LATCH_CRTC_OFF, 
 static struct kp_model kp_local, *M = &kp_local;
 static bool kp_shared;          /* identity = the process (panel-handover-test, one sink per process); else the file */
 static int kp_ident(int fd) { return kp_shared ? (int)getpid() : fd; }
-static void kp_ev(char op, int id) { if (M->nev < 128) { M->ev[M->nev].op = op; M->ev[M->nev].id = id; M->nev++; } }
-static void kp_lev(char op, uint32_t id) { if (M->nlev < 64) { M->lev[M->nlev].op = op; M->lev[M->nlev].id = id; M->nlev++; } }
+/* L124 D-KMS-OPEN-BEFORE-VFU R9: a slot of an event log is reserved by compare-and-swap on its count (never past cap; -1
+ * full), as panel-handover-test.c's order markers (mark_ev) reserve theirs: writers in several processes (the shared
+ * model) or threads lose no entry.  The id is written first and the op last (an atomic store): a reader that scans the
+ * count sees a reserved slot as op 0 until it is written (the log is zeroed when it is reset), which matches no event.
+ * One writer at a time (kms-panel-test itself): the same entries in the same order as before */
+static int kp_slot(int *count, int cap)
+{
+    int n = __atomic_load_n(count, __ATOMIC_SEQ_CST);
+    do { if (n >= cap) return -1; } while (!__atomic_compare_exchange_n(count, &n, n + 1, false, __ATOMIC_SEQ_CST,
+                                                                        __ATOMIC_SEQ_CST));
+    return n;
+}
+static void kp_ev(char op, int id)
+{
+    int i = kp_slot(&M->nev, 128);
+    if (i < 0) return;
+    M->ev[i].id = id;
+    __atomic_store_n(&M->ev[i].op, op, __ATOMIC_SEQ_CST);
+}
+static void kp_lev(char op, uint32_t id)
+{
+    int i = kp_slot(&M->nlev, 64);
+    if (i < 0) return;
+    M->lev[i].id = id;
+    __atomic_store_n(&M->lev[i].op, op, __ATOMIC_SEQ_CST);
+}
 static const char *kp_ctl_probe;   /* panel-handover-test: this process's control socket (kpt_ctl_probe) */
 static void kp_reset(void)
 {

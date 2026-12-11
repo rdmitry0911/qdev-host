@@ -258,6 +258,63 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
     }
     return __real_pthread_create(thread, attr, start, arg);
 }
+/* L124 D-KMS-OPEN-BEFORE-VFU R9 (OBV audit HOLD 20261208T214606Z): test-only order markers in the DRM model's event log
+ * (M->ev), for PH-64 only.  An instance spawned while ev_marks is set (ev_mark_self, its own copy) records, in the one
+ * shared sequence of its master events ('O' 'S' 's' 'D'):
+ *   'T' its control read that holds a "panel take" / "panel release" line (the request is in the instance);
+ *   'R' / 'E' right before it sends a reply line "ok released" / "ok taken ..." / "err ..." (the reply's emission;
+ *       "accepted" is not marked: it is sent while the take's thread may record its own events);
+ *   'W' / 'C' its display-owner publication (panel_owner_write_within) / clear (panel_owner_clear_if_within) that
+ *       succeeded.
+ * Linked with --wrap (tools/run-panel-handover-test.sh); every call passes through unchanged.  Every other test and
+ * the orchestrator record nothing (ev_mark_self false).  One slot is reserved by compare-and-swap, never past the
+ * log's 128 entries */
+static bool ev_marks, ev_mark_self;
+static void mark_ev(char op)
+{
+    if (!ev_mark_self || !M) return;
+    int n = __atomic_load_n(&M->nev, __ATOMIC_SEQ_CST);
+    do { if (n >= 128) return; } while (!__atomic_compare_exchange_n(&M->nev, &n, n + 1, false, __ATOMIC_SEQ_CST,
+                                                                      __ATOMIC_SEQ_CST));
+    M->ev[n].id = (int)getpid();
+    __atomic_store_n(&M->ev[n].op, op, __ATOMIC_SEQ_CST);
+}
+/* R9: the logs are reset only while no instance acts; their entries are zeroed first, so a slot reserved (kp_ev,
+ * kp_lev, mark_ev: its count advanced) but not yet written reads op 0 - no event - never an earlier case's entry */
+static void ev_reset(void) { memset(M->ev, 0, sizeof(M->ev)); __atomic_store_n(&M->nev, 0, __ATOMIC_SEQ_CST); }
+static void lev_reset(void) { memset(M->lev, 0, sizeof(M->lev)); __atomic_store_n(&M->nlev, 0, __ATOMIC_SEQ_CST); }
+static bool has_prefix(const void *b, size_t n, const char *p) { size_t l = strlen(p); return n >= l && !memcmp(b, p, l); }
+ssize_t __real_send(int fd, const void *buf, size_t n, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags)
+{
+    if (ev_mark_self) {
+        if (has_prefix(buf, n, "ok released") || has_prefix(buf, n, "ok taken")) mark_ev('R');
+        else if (has_prefix(buf, n, "err ")) mark_ev('E');
+    }
+    return __real_send(fd, buf, n, flags);
+}
+ssize_t __real_read(int fd, void *buf, size_t n);
+ssize_t __wrap_read(int fd, void *buf, size_t n)
+{
+    ssize_t r = __real_read(fd, buf, n);
+    if (ev_mark_self && r > 0 && (memmem(buf, (size_t)r, "panel take", 10) || memmem(buf, (size_t)r, "panel release", 13)))
+        mark_ev('T');
+    return r;
+}
+int __real_panel_owner_write_within(const char *file, const char *id, int lock_ms);
+int __wrap_panel_owner_write_within(const char *file, const char *id, int lock_ms)
+{
+    int r = __real_panel_owner_write_within(file, id, lock_ms);
+    if (r == 0 && id) mark_ev('W');
+    return r;
+}
+int __real_panel_owner_clear_if_within(const char *file, const char *id, int lock_ms);
+int __wrap_panel_owner_clear_if_within(const char *file, const char *id, int lock_ms)
+{
+    int r = __real_panel_owner_clear_if_within(file, id, lock_ms);
+    if (r == 0) mark_ev('C');
+    return r;
+}
 
 /* ------------------------------------------------------------------ an instance (child process) */
 static int stall_ms;                               /* PH-15: the instance's main loop is busy this long once it runs */
@@ -274,6 +331,7 @@ static int real_start_fail;                        /* PH-58c: its card's open fa
 static _Noreturn void instance(const char *id, const char *dev, int kms_mode_arg, bool surface)
 {
     static char ctl[400], name[64];
+    ev_mark_self = ev_marks;                       /* R9: PH-64's order markers (mark_ev) */
     if (log_to[0]) {
         int lfd = open(log_to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
         if (lfd < 0 || dup2(lfd, STDERR_FILENO) < 0) _exit(3);
@@ -1031,6 +1089,80 @@ static void reap(pid_t p, bool killed_model)
         if (M->scan == p) M->scan = -1;
     }
 }
+/* ------------------------------------------------------------------ R9 (PH-64): order in the model's event log */
+/* the first event (op, id) at or after from; -1 none */
+static int ev_first(int from, char op, int id)
+{
+    for (int i = from; i < M->nev; i++) if (M->ev[i].op == op && M->ev[i].id == id) return i;
+    return -1;
+}
+static bool wait_ev(char op, int id, int ms)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < ms; usleep(2000)) if (ev_first(0, op, id) >= 0) return true;
+    return false;
+}
+/* whether path shows any of needles (NULL-ended) within wait_ms */
+static bool log_has_any(const char *path, const char *const *needles, int wait_ms)
+{
+    for (double t0 = now_ms();; usleep(20000)) {
+        for (int i = 0; needles[i]; i++) if (log_has(path, needles[i], 0)) return true;
+        if (now_ms() - t0 >= wait_ms) return false;
+    }
+}
+/* the bounded drain: until the event log has not grown for quiet_ms (at most bound_ms); whether it went quiet */
+static bool ev_drain(int quiet_ms, int bound_ms)
+{
+    int n = M->nev;
+    double t0 = now_ms(), since = t0;
+    while (now_ms() - t0 < bound_ms) {
+        usleep(20000);
+        if (M->nev != n) { n = M->nev; since = now_ms(); }
+        else if (now_ms() - since >= quiet_ms) return true;
+    }
+    return false;
+}
+/* qdev-panelctl A1 A2 run by another process (as a unit's ExecStopPost), its exit, wall time and output later */
+static areq_t async_panelctl(const char *a1, const char *a2)
+{
+    int p[2];
+    if (pipe(p) < 0) { perror("pipe"); exit(2); }
+    fflush(NULL);
+    pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        char o[1024];
+        double ms = 0;
+        int rc = panelctl_run3(o, sizeof(o), &ms, a1, a2, NULL);
+        dprintf(p[1], "%d %.0f %s", rc, ms, o);
+        _exit(0);
+    }
+    close(p[1]);
+    return (areq_t){ c, p[0] };
+}
+static int async_panelctl_result(areq_t a, char *out, size_t n, double *ms)
+{
+    char buf[1100] = "";
+    size_t got = 0;
+    for (ssize_t r; got + 1 < sizeof(buf) && (r = read(a.fd, buf + got, sizeof(buf) - 1 - got)) > 0;) got += (size_t)r;
+    buf[got] = 0;
+    close(a.fd);
+    waitpid(a.pid, NULL, 0);
+    int rc = -1, off = 0;
+    *ms = -1;
+    if (sscanf(buf, "%d %lf %n", &rc, ms, &off) < 2) { rc = -1; off = 0; }
+    snprintf(out, n, "%s", buf + off);
+    return rc;
+}
+/* the instance's events from `from` as text ("S201 D201 ..."), for the reports */
+static const char *ev_text(int from, char *buf, size_t n)
+{
+    size_t at = 0;
+    buf[0] = 0;
+    for (int i = from; i < M->nev && at + 16 < n; i++)
+        at += (size_t)snprintf(buf + at, n - at, "%s%d:%c%d", at ? " " : "", i, M->ev[i].op ? M->ev[i].op : '?',
+                               M->ev[i].id);
+    return buf;
+}
 
 int main(int argc, char **argv)
 {
@@ -1492,7 +1624,7 @@ int main(int argc, char **argv)
     char lpath[400], path[400];
     int lfd = -1, nfd = -1, ofd = -1;
     snprintf(lpath, sizeof(lpath), "%s/109-gpu0r/control.sock", dir);
-    M->nlev = 0;                                   /* the lease event log is read only from here on (no instance is busy) */
+    lev_reset();                                   /* the lease event log is read only from here on (no instance is busy) */
     int lr = panel_request_fd(lpath, "panel lease HDMI-A-1", r, sizeof(r), &lfd, 3000);
     struct stat lst;
     bool lfd_ok = lfd >= 0 && fstat(lfd, &lst) == 0;
@@ -1555,7 +1687,7 @@ int main(int argc, char **argv)
         snprintf(ring, sizeof(ring), "%s/ring", dir);
         const char *ut = getenv("QDEV_TEST_UNIT_TEMPLATE");
         snprintf(unit_tmpl, sizeof(unit_tmpl), "%s", ut && *ut ? ut : "pve/qdev-host-device@.service");
-        M->nev = 0;                                /* the model's event list (128) is this section's */
+        ev_reset();                                /* the model's event list (128) is this section's */
         log_to[0] = 0;
 
         /* PH-40/44 SIGTERM of the owner: the previous owner (142), not the ring's next (141), takes it */
@@ -1759,7 +1891,7 @@ int main(int argc, char **argv)
          * proven terminal outcome of the first.
          * PH-52 a take not sent: 155 answers its status probe, then its listener's backlog is full (a connect waits):
          * the take is not sent within its accept bound; 156 takes the panel; exactly one take */
-        M->nev = 0;
+        ev_reset();
         pid_t p154 = spawn("154", "gpu0r", 1, true);
         bool up52 = wait_answer("154", "gpu0r") && wait_owner("154\n", 3000);
         pid_t p156 = spawn("156", "gpu0r", 2, true);
@@ -2938,58 +3070,152 @@ int main(int argc, char **argv)
          * the instance never takes the panel again without a request; (b) a queued "panel take notify" whose own take
          * worker cannot be created: a refusal must not be followed by this instance's own startup take (the failover
          * that sent it would ask the next candidate while that take was still possible).  Controls: (c) a queued
-         * "panel take" ends "ok taken" with this instance master; (d) the start with no command takes the panel */
+         * "panel take" ends "ok taken" with this instance master; (d) the start with no command takes the panel.
+         * R9 (OBV audit HOLD 20261208T214606Z): the order is read from one sequence - the model's event log with the
+         * instance's own markers (mark_ev: 'T' its request read, 'R'/'E' its reply's emission, 'W'/'C' its
+         * display-owner publication/clear) among its master events - never from a sample taken after the client read
+         * the reply.  The request is sent once the probe is latched and the latch opens only after the instance has
+         * read it ('T').  After the reply: a bounded drain (the start's outcome line in the instance's log within 3 s,
+         * then no new event for 300 ms within 2 s), then:
+         *   (a) the start's take ('S', then its publication 'W'), the release's DROP_MASTER ('D') and record clear ('C')
+         *       all precede the emission of "ok released"; no SET_MASTER and no publication by 200 after it; standby,
+         *       display-owner "none", no holder;
+         *   (b) the real failover path (qdev-panelctl failover 199, as the ExecStopPost of the crashed owner 199; ring
+         *       "201 205"): 201 is the first candidate and its "panel take notify" is read while its probe is latched.
+         *       201's start has a modelled outcome that ends in standby - its SET_MASTER refused (EACCES, as PH-07) - and
+         *       then the queued take's KX_TAKE worker cannot be created (the injected failure must be consumed: armed 0,
+         *       entered 1): its refusal "err panel take: cannot start thread: ..." is emitted after the start's refused
+         *       SET_MASTER; the failover classifies it refused and asks the following live ring candidate 205, which
+         *       takes the panel ("ok 205 has the panel ...; before it; 201: err ..."); after 201's refusal: no
+         *       SET_MASTER (granted or refused) by 201, no publication by 201 at all, no DROP_MASTER by 205 after its
+         *       take; 205 holds master and the record;
+         *   (c), (d): the controls as R8 (they hold in either order): (c) "ok taken" emitted after this instance's
+         *       SET_MASTER, none after it; a publication after it names this instance again (both take for it), so it
+         *       is reported, not a failure */
         static const char *const what[] = { "release", "take notify", "take", NULL };
+        static const char *const start_end[] = { "panel taken at start", "standby (\"panel take\" on the control socket",
+                                                 "panel held (degraded", NULL };
+        char ringp[400];
+        snprintf(ringp, sizeof(ringp), "%s/ring", dir);
         for (int v = 0; v < 4; v++) {
-            char id[8], log64[400], rep[PANEL_REPLY_MAX] = "", st[PANEL_REPLY_MAX] = "";
+            char id[8], log64[400], rep[PANEL_REPLY_MAX] = "", st[PANEL_REPLY_MAX] = "", fo[1024] = "", evs[1600];
             snprintf(id, sizeof(id), "%d", 200 + v);
             snprintf(log64, sizeof(log64), "%s/%s-ph64.log", dir, id);
+            pid_t p199 = -1, p205 = -1;
+            bool setup = true;
+            if (v == 1) {                          /* the crashed owner 199 (its record stale), the live standby 205 */
+                p199 = spawn("199", "gpu0r", 1, false);
+                setup = wait_answer("199", "gpu0r") && wait_owner("199\n", 3000) && M->holder == p199;
+                kill(p199, SIGKILL);
+                reap(p199, true);
+                ev_marks = true;
+                p205 = spawn("205", "gpu0r", 2, false);
+                ev_marks = false;
+                setup = setup && wait_answer("205", "gpu0r") && !strcmp(status("205"), "standby") &&
+                        !strcmp(owner(), "199\n");
+                put_text(ringp, "guests: 201 205\n");
+            }
             const bool pre = M->holder == -1;
+            ev_reset();                            /* R9: this case's log from here; nothing acts now (checked < 128) */
             latch_arm(-2, KP_LATCH_PROBE_CONN);
-            if (v == 1) fail_worker_arm(-2, KX_TAKE);
             snprintf(log_to, sizeof(log_to), "%s", log64);
-            int ev0 = M->nev;
-            real_start = true;
+            real_start = true; ev_marks = true;
             pid_t p = spawn(id, "gpu0r", 1, false);
-            real_start = false; log_to[0] = 0;
+            real_start = false; ev_marks = false; log_to[0] = 0;
             bool ent = latch_wait_entered(5000);
             char cs[400];
             snprintf(cs, sizeof(cs), "%s/%s-gpu0r/control.sock", dir, id);
             bool sock = wait_path(cs, 1000);
+            /* the main loop serves the control socket (the plugin's setup may hold it up to its 500 ms EDID wait): a
+             * status answer first, so the request below is read at once (and failover's 500 ms bounds are not spent) */
+            char st0[PANEL_REPLY_MAX] = "";
+            const bool serving = request_within(id, "panel status", st0, sizeof(st0), 3000) && !strcmp(st0, "standby");
             areq_t a = { -1, -1 };
-            if (what[v]) {
+            if (v == 1) {
+                M->refuse_set = p; M->refuse_set_errno = EACCES;   /* the start's modelled outcome: standby */
+                fail_worker_arm(p, KX_TAKE);
+                a = async_panelctl("failover", "199");
+            } else if (what[v]) {
                 char line[64];
                 snprintf(line, sizeof(line), "panel %s", what[v]);
                 a = async_request(id, line, 0, 10000);
-                usleep(300 * 1000);                /* the line is read and queued behind the probe */
             }
+            const bool queued = !what[v] || wait_ev('T', p, 3000);   /* read by p, behind its latched probe */
+            const bool still_latched = !__atomic_load_n(&M->latch_release, __ATOMIC_SEQ_CST);
             latch_open();
-            double ms = what[v] ? async_result(a, rep, sizeof(rep)) : 0;
-            /* events by the time the reply was read here: informative only (the reply may have been written earlier);
-             * the oracle is the final state 1.5 s later - a startup take after the reply would have left p master */
-            const int ev_rep = M->nev;
-            for (double t1 = now_ms(); now_ms() - t1 < 1500;) usleep(20000);   /* any later startup take */
+            double ms = 0;
+            int frc = -1;
+            if (v == 1) frc = async_panelctl_result(a, fo, sizeof(fo), &ms);
+            else if (what[v]) ms = async_result(a, rep, sizeof(rep));
+            /* the bounded drain */
+            const bool started = log_has_any(log64, start_end, 3000);
+            const bool quiet = ev_drain(300, 2000);
             latch_arm(-1, KP_LATCH_NONE);
-            int failed_left = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+            const int armed_left = __atomic_load_n(&thread_failure->armed, __ATOMIC_SEQ_CST);
+            const int injected = __atomic_load_n(&thread_failure->entered, __ATOMIC_SEQ_CST);
             __atomic_store_n(&thread_failure->armed, 0, __ATOMIC_SEQ_CST);
+            M->refuse_set = -1;
             snprintf(st, sizeof(st), "%s", status(id));
-            int set_after = ev_find(ev_rep, 'S', p), set_any = ev_find(ev0, 'S', p);
+            char own[64];
+            snprintf(own, sizeof(own), "%s", owner());
+            own[strcspn(own, "\n")] = 0;
+            const int nev = M->nev;
+            const bool fits = nev < 128;
+            const int T = ev_first(0, 'T', p), S = ev_first(0, 'S', p), W = ev_first(0, 'W', p);
+            const int R = ev_first(0, 'R', p), E = ev_first(0, 'E', p), s = ev_first(0, 's', p);
+            const int D = S >= 0 ? ev_first(S + 1, 'D', p) : -1, C = W >= 0 ? ev_first(W + 1, 'C', p) : -1;
+            const int rep_at = v == 1 ? E : R;     /* the reply's emission */
+            const int set_after = rep_at >= 0 ? ev_count(rep_at + 1, 'S', p) : -1;
+            const int refused_after = rep_at >= 0 ? ev_count(rep_at + 1, 's', p) : -1;
+            const int pub_after = rep_at >= 0 ? ev_count(rep_at + 1, 'W', p) : -1;
+            const bool common = pre && setup && ent && sock && serving && queued && still_latched && started && quiet &&
+                                fits;
+            /* (b) the next candidate's take ('S' by 205) and a DROP_MASTER by 205 after it (a release asked of it) */
+            const int S205 = p205 > 0 ? ev_first(0, 'S', p205) : -1;
+            const int d205 = S205 >= 0 ? ev_count(S205 + 1, 'D', p205) : -1;
             bool ok;
             if (v == 0)
-                ok = !strcmp(rep, "ok released") && M->holder != p && !strcmp(st, "standby");
-            else if (v == 1)                       /* a refusal: never followed by this instance's own take */
-                ok = strncmp(rep, "err", 3) ? (!strcmp(rep, "accepted") || !strncmp(rep, "ok taken", 8)) && M->holder == p
-                                            : M->holder != p && !strcmp(st, "standby");
+                ok = !strcmp(rep, "ok released") && T >= 0 && S > T && W > S && D > S && C > W && R > D && R > C &&
+                     set_after == 0 && pub_after == 0 && M->holder != p && !strcmp(st, "standby") && !strcmp(own, "none");
+            else if (v == 1) {
+                ok = frc == PANEL_FAILOVER_HANDED && strstr(fo, "ok 205 has the panel") &&
+                     strstr(fo, "; before it; 201: err panel take: cannot start thread") && armed_left == 0 &&
+                     injected == 1 && T >= 0 && s > T && E > s && S205 > E && ev_count(0, 'S', p) == 0 &&
+                     refused_after == 0 && ev_count(0, 'W', p) == 0 && d205 == 0 &&
+                     log_has(log64, "standby (\"panel take\" on the control socket", 0) && M->holder == p205 &&
+                     !strcmp(own, "205") && !strcmp(st, "standby");
+            } else if (v == 2)
+                ok = !strncmp(rep, "ok taken", 8) && T >= 0 && S > T && W > S && R > S && set_after == 0 &&
+                     M->holder == p && !strcmp(st, "owner") && !strcmp(own, "202");
             else
-                ok = (v == 3 || !strncmp(rep, "ok taken", 8)) && set_any >= 0 && M->holder == p && !strcmp(st, "owner");
-            check(pre && ent && sock && ok,
-                  "PH-64%c %s: queued '%s' replied '%s' after %.0f ms; SET_MASTER by %s after that reply: event %d (any: "
-                  "%d); master %d (%s is %d), panel status '%s'%s (entered %d, socket %d, no holder before %d; log %s)",
+                ok = S >= 0 && W > S && M->holder == p && !strcmp(st, "owner") && !strcmp(own, "203");
+            char b205[160] = "";
+            if (v == 1) snprintf(b205, sizeof(b205), "; 205 (%d) SET_MASTER %d, its DROP_MASTER after that %d; SET_MASTER "
+                                 "by 201 at all %d, publication by 201 at all %d", p205, S205, d205, ev_count(0, 'S', p),
+                                 ev_count(0, 'W', p));
+            char req[200];
+            if (v == 1) snprintf(req, sizeof(req), "qdev-panelctl failover 199 exit %d (handed is %d), its output",
+                                 frc, PANEL_FAILOVER_HANDED);
+            else snprintf(req, sizeof(req), "queued '%s' replied", what[v] ? what[v] : "-");
+            check(common && ok,
+                  "PH-64%c %s: %s '%s' after %.0f ms; events (index:op pid, %s is %d%s): request read %d, "
+                  "start SET_MASTER %d (refused %d), publication %d, release DROP_MASTER %d, record clear %d, reply "
+                  "emitted %d (err %d); after the reply: SET_MASTER %d, refused SET_MASTER %d, publication %d%s; master %d, "
+                  "panel status '%s', display-owner '%s'%s (setup %d, entered %d, socket %d, serving %d, still latched "
+                  "%d, no holder before %d, start ended %d, drained %d, %d events (< 128); log %s) [%s]",
                   'a' + v, v == 0 ? "a queued release is the final state" : v == 1 ? "a refused queued take is not "
-                  "followed by the startup take" : v == 2 ? "control: a queued take" : "control: the start alone",
-                  what[v] ? what[v] : "-", rep, ms, id, set_after, set_any, M->holder, id, p, st,
-                  v == 1 ? (failed_left ? " (the take worker's failure not used)" : " (the take worker failed)") : "",
-                  ent, sock, pre, log64);
+                  "followed by the startup take; the failover asks the next candidate" : v == 2 ? "control: a queued take"
+                  : "control: the start alone", req, v == 1 ? fo : rep, ms, id, p,
+                  v == 1 ? ", 205 is the next candidate" : "", T, S, s, W, D, C, R, E, set_after, refused_after, pub_after,
+                  b205, M->holder, st, own,
+                  v == 1 ? (armed_left == 0 && injected == 1 ? "; the KX_TAKE worker's injected failure consumed"
+                                                             : "; the KX_TAKE worker's injected failure NOT consumed") : "",
+                  setup, ent, sock, serving, still_latched, pre, started, quiet, nev, log64, ev_text(0, evs, sizeof(evs)));
+            if (v == 1) {
+                printf("     PH-64b pids: 201 is %d, 205 is %d, 199 (crashed) was %d\n", p, p205, p199);
+                unlink(ringp);                     /* no ring: the exits below fail over to nobody */
+                kill(p205, SIGTERM); reap(p205, true);
+            }
             kill(p, SIGTERM); reap(p, true);
             unlink(owner_file);
             for (double t1 = now_ms(); now_ms() - t1 < 3000 && M->holder != -1;) usleep(20000);
