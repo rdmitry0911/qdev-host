@@ -337,7 +337,7 @@ bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample 
 
 int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred, const PvgMapperSample *smp)
 {
-    bool pending = false;
+    bool pending = false, by_rule;
 
     if (deferred) {
         *deferred = false;
@@ -350,11 +350,12 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
          * sample may have missed (QMetal advances RING_RD before raising): conservatively pending */
         pending = smp->ring_rd > l->mapper_seen || l->intx.raise_seq != smp->raise_seq;
     }
+    by_rule = l->intx.raise_seq != l->intx.signalled_seq && !pvg_intx_all_acked(&l->intx);
     if (!pvg_intx_set_mask_pending(&l->intx, mask, pending)) {
         return 0;
     }
-    if (pending) {
-        l->mapper_reasserts++;
+    if (!mask && pending && !by_rule) {
+        l->mapper_reasserts++;              /* a re-assert the raise/ack rule alone would not have made */
     }
     if (can_signal) {
         return pvg_irq_line_note(l, l->trigger(l->host, 0), PVG_INTX_PATH_UNMASK);

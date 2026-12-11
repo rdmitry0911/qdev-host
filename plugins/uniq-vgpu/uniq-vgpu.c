@@ -698,6 +698,7 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
     bool intx = false;
     int index_now = INT_MIN;
     PvgIntx intx_state = { 0 };
+    uint64_t mapper_reasserts = 0;
     bool fail_due = false;
     PvgIntxFail fail;
 
@@ -715,6 +716,7 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
         }
         rc = pvg_irq_line_raise(&s->irq_line, vector, &intx);
         intx_state = s->irq_line.intx;
+        mapper_reasserts = s->irq_line.mapper_reasserts;
         fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     } else if (gate == PVG_IRQ_HELD) {
         s->irq_pending = true;
@@ -732,9 +734,12 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
     n = pvg_atomic_fetch_inc(&s->irq_count) + 1;
     if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {
         if (gate == PVG_IRQ_OPEN && intx) {
+            /* mapper_reasserts (B''): the reasserts made for an unread mapper completion, a subset of reasserts;
+             * appended last (scripts/stand/intx-watch RAISE_RE matches the prefix) */
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: intx asserts=%" PRIu64 " reasserts=%" PRIu64
-                    " held=%" PRIu64 " suppressed=%" PRIu64 "\n", (unsigned long)n, intx_state.asserts,
-                    intx_state.reasserts, intx_state.held, intx_state.suppressed);
+                    " held=%" PRIu64 " suppressed=%" PRIu64 " mapper_reasserts=%" PRIu64 "\n", (unsigned long)n,
+                    intx_state.asserts, intx_state.reasserts, intx_state.held, intx_state.suppressed,
+                    mapper_reasserts);
         } else if (gate == PVG_IRQ_OPEN) {
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: msi_enabled=%d\n",
                     (unsigned long)n, rc == 0);

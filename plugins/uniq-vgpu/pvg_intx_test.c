@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1281,6 +1282,9 @@ static void part_x_mapper(const char *dir)
     (void)rd64(0x1250);
     l = x_line(d);
     check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
+    l = x_line(d);
+    check(l.mapper_reasserts == 5, "X9c mapper_reasserts counts only the re-asserts the raise/ack rule would not "
+          "have made (X2 X4 X5 X7 X8b): %" PRIu64, l.mapper_reasserts);
 
     close(ei);
     (void)stop_dev(d);

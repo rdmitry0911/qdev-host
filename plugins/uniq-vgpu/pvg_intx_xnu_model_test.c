@@ -388,7 +388,7 @@ static void m3_random(unsigned seeds, unsigned raises)
         mre += m.line.mapper_reasserts;
 #endif
     }
-    printf("M3 %u walks x %u raises: fires %llu (%.3f per raise), dropped fires %llu, reasserts %llu (mapper %llu), "
+    printf("M3 %u walks x %u raises: fires %llu (%.3f per raise), dropped fires %llu, reasserts %llu (only for an unread mapper completion %llu), "
            "walks ending with a mapper completion unread %u, with a GPU stamp unread %u\n", seeds, raises,
            (unsigned long long)tf, tr ? (double)tf / (double)tr : 0.0, (unsigned long long)td, (unsigned long long)tre,
            (unsigned long long)mre, lost_runs, gpu_runs);
