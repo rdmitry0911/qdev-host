@@ -398,8 +398,16 @@ plugins/uniq-vgpu/pvg_intx_test: plugins/uniq-vgpu/pvg_intx_test.c plugins/uniq-
 	$(CC) $(CFLAGS) -pthread -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/pvg_intx_test.c \
 	    plugins/uniq-vgpu/pvg-intx.c $(VFU_LIBS)
 
-uniq-vgpu-intx-test: plugins/uniq-vgpu/pvg_intx_test
+# Storm/loss model of the arm64 F5 shared level INTx (D-ARM64-WAKE-WS-HANG B''): production pvg-intx.c driven by
+# labelled doubles of the XNU shared interrupt controller, AppleARMGIC, the KVM level SPI + resampler and QMetal
+# (see the file's header for their scope).  No libvfio-user link (its four entry points are stubbed), VM or GPU.
+plugins/uniq-vgpu/pvg_intx_xnu_model_test: plugins/uniq-vgpu/pvg_intx_xnu_model_test.c plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-intx.h $(VFU_DEP)
+	$(CC) $(CFLAGS) -Iplugins/uniq-vgpu $(VFU_CFLAGS) -o $@ plugins/uniq-vgpu/pvg_intx_xnu_model_test.c \
+	    plugins/uniq-vgpu/pvg-intx.c
+
+uniq-vgpu-intx-test: plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_intx_xnu_model_test
 	plugins/uniq-vgpu/pvg_intx_test
+	plugins/uniq-vgpu/pvg_intx_xnu_model_test
 
 # Native test of the display description (D-ARM64-DISPLAY-PHYSICAL-SIZE): production pvg-display-size.c
 # (display-ppi, the configured list a new Session gets, the size of a UI request).  No VM, GPU or
@@ -466,7 +474,7 @@ install: all
 	install -D -m 644 plugins/tb-vga/edid-1280x800.bin $(DESTDIR)$(PREFIX)/share/qdev-host/edid-1280x800.bin
 
 clean:
-	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
+	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_intx_xnu_model_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test tools/vfu-erom-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
 	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so
