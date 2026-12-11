@@ -88,6 +88,15 @@
 
 static int failures, checks;
 
+/* D-SELFTEST-NOP-STAMP: the root FIFO no-op this selftest's fixtures send, from the reference, not from QMetal's headers.
+ * -[PGFIFO processFifo] (dyld_ParavirtualizedGraphics 25C56 @0x7ffb172a7c5d; reference pack
+ * pvg_dyld_pgfifo_full_20260921/04_recovery/pgfifo_dispatch_exact_20260921/processfifo-map.log) dispatches selector
+ * 0x1e (case @0x7ffb172a8ba7, receiver slot -0x340) to -[PGFIFO CmdNOP:stampValue:withPayload:payloadSize:]
+ * @0x7ffb172a33a2, which ignores the payload and signals the stamp.  Selector 0x03 (case @0x7ffb172a88f2, slot -0x270,
+ * shared with 0x1f/0x21/0x23-0x24/...) is CmdDeprecated @0x7ffb172a16f8: its stamp faults (guest GPU restart).  The
+ * fixtures sent 0x03, which QMetal served as a no-op until b4f4c8ade (FIFO-LABEL-01) followed the reference table. */
+#define ROOT_CMD_NOP 0x1eu
+
 #define CHECK(cond, ...) do { \
     checks++; \
     if (cond) { printf("PASS "); } else { printf("FAIL "); failures++; } \
@@ -1608,7 +1617,7 @@ int main(int argc, char **argv)
     {
         const uint64_t fifo_gpa = B_IOVA + 0x100000, shared_gpa = A_IOVA + 0x100000;
         uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
-        uint32_t nop[3] = { 0x03 /* NOP, no barriers */, 12, 0x1234 };
+        uint32_t nop[3] = { ROOT_CMD_NOP /* CmdNOP, no barriers */, 12, 0x1234 };
         int before = get_int(&refusals), irq0 = get_int(&irq_calls), msi_on;
         const long long mdr0 = report_count(ops, priv, "irq_msi_disabled_raises=");
         long long mdr = mdr0;
@@ -1697,7 +1706,7 @@ int main(int argc, char **argv)
      * command completes, with its stamp and MSI, after resume */
     {
         uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
-        uint32_t nop[3] = { 0x03, 12, 0x1236 }, stamp = 0;
+        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x1236 }, stamp = 0;
         int delivered0;
 
         wr(PVG_REG_SHARED_STATE_PFN, 0x100);
@@ -1910,7 +1919,7 @@ int main(int argc, char **argv)
     {
         const uint64_t task1 = A_IOVA + 0x300000, fifo1 = A_IOVA + 0x400000, shared1 = A_IOVA + 0x500000;
         const uint64_t task2 = A_IOVA + 0x380000, fifo2 = A_IOVA + 0x600000, shared2 = A_IOVA + 0x700000;
-        uint32_t nop[3] = { 0x03 /* NOP, no barriers */, 12, 0x4201 };
+        uint32_t nop[3] = { ROOT_CMD_NOP /* CmdNOP, no barriers */, 12, 0x4201 };
         uint32_t pv;
         int n0, rr, irq0;
 
@@ -1973,13 +1982,15 @@ int main(int argc, char **argv)
         for (int i = 0; i < 5000 && get_int(&irq_delivered) == irq0; i++) {
             usleep(1000);
         }
-        /* The completion stamp's memory readback is NOT asserted: steps 6/7b already fail on
-         * unmodified main (QMetal cbc1c006d no longer writes the NOP stamp where this selftest
-         * reads it; 4 pre-existing failures), so only the MSI that signals it is checked. */
-        CHECK(msi2 == 0 && vfu_irq_trigger_index(ctx) == VFU_DEV_MSI_IRQ && get_int(&irq_delivered) > irq0,
-              "boot 2: completion MSI delivered (+%d; MSI enable reissued on the same connection %d, "
-              "trigger index %d, want %d)", get_int(&irq_delivered) - irq0, msi2, vfu_irq_trigger_index(ctx),
-              VFU_DEV_MSI_IRQ);
+        /* the completion: its stamp in boot 2's stamps page and the MSI that signals it (the stamp was not asserted
+         * while the fixtures sent the CmdDeprecated selector 0x03, whose stamp faults: D-SELFTEST-NOP-STAMP) */
+        uint32_t stamp2 = 0;
+        memcpy(&stamp2, guest + fifo2, 4);
+        CHECK(msi2 == 0 && vfu_irq_trigger_index(ctx) == VFU_DEV_MSI_IRQ && get_int(&irq_delivered) > irq0 &&
+              stamp2 == 0x4301,
+              "boot 2: completion stamp 0x%x, MSI delivered (+%d; MSI enable reissued on the same connection %d, "
+              "trigger index %d, want %d)", stamp2, get_int(&irq_delivered) - irq0, msi2,
+              vfu_irq_trigger_index(ctx), VFU_DEV_MSI_IRQ);
         (void)rd(PVG_REG_EVENT_STAMPS);
 
         /* a doorbell already posted inside QMetal when the host quiesces for the reset: the
@@ -2075,7 +2086,7 @@ int main(int argc, char **argv)
                 wr(PVG_REG_FIFO_SIZE, 0x10000);
                 wr(PVG_REG_FIFO_ENABLE, 1);
                 for (uint32_t i = 0; i < 101; i++) {
-                    uint32_t nop[3] = { 0x03, 12, 0x5000 + i };
+                    uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x5000 + i };
                     memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
                 }
                 wr(PVG_REG_FIFO_WRITE, half);
@@ -2156,7 +2167,7 @@ int main(int argc, char **argv)
                 {
                     const uint64_t fifo_gpa = B_IOVA + 0x100000;
                     uint8_t *fifo = guest + B_FILE_OFF + 0x100000;
-                    uint32_t nop[3] = { 0x03, 12, 0x4200 + cyc };
+                    uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x4200 + cyc };
                     /* B was unregistered in step 8; re-register for the probe */
                     qdp_dma_region b = { B_IOVA, B_LEN, guest + B_FILE_OFF, memfd, B_FILE_OFF,
                                          PROT_READ | PROT_WRITE };
@@ -2283,7 +2294,7 @@ int main(int argc, char **argv)
                     wr(PVG_REG_FIFO_SIZE, 0x10000);
                     wr(PVG_REG_FIFO_ENABLE, 1);
                     for (uint32_t i = 0; i < nops; i++) {
-                        uint32_t nop[3] = { 0x03, 12, 0x5000 + i };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x5000 + i };
                         memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
                     }
                     memset(fifo, 0, 4);
@@ -2316,7 +2327,7 @@ int main(int argc, char **argv)
                     char banner[256]; get_live_banner(banner, sizeof(banner));
                     CHECK(strstr(banner, marker) != NULL, "in-flight reload: NEW banner live: %s", banner);
                     /* the re-created Session serves the guest's next re-handshake */
-                    uint32_t nop[3] = { 0x03, 12, 0x4298 };
+                    uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x4298 };
                     wr(PVG_REG_PROTOCOL_VERSION, 6);
                     wr(PVG_REG_SHARED_STATE_PFN, (uint32_t)(fifo_gpa >> 12));
                     wr(PVG_REG_FIFO_PFN, (uint32_t)(fifo_gpa >> 12));
@@ -2371,7 +2382,7 @@ int main(int argc, char **argv)
                     wr(PVG_REG_FIFO_SIZE, 0x10000);
                     wr(PVG_REG_FIFO_ENABLE, 1);
                     for (uint32_t i = 0; i < nops; i++) {
-                        uint32_t nop[3] = { 0x03, 12, 0x6000 + i };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6000 + i };
                         memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
                     }
                     wr(PVG_REG_FIFO_WRITE, half);
@@ -2436,7 +2447,7 @@ int main(int argc, char **argv)
                         CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == full,
                               "hand-over rollback: A resumed from the same state (protocol %u, FIFO_READ %u)",
                               rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
-                        uint32_t nop[3] = { 0x03, 12, 0x6fff };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6fff };
                         memcpy(fifo + 0x1000 + full, nop, sizeof(nop));
                         wr(PVG_REG_FIFO_WRITE, full + 12);
                         CHECK(wait_reg(PVG_REG_FIFO_READ, full + 12, 5.0), "hand-over rollback: A consumes new work "
@@ -2480,7 +2491,7 @@ int main(int argc, char **argv)
                         CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos,
                               "unloadable successor: the live Session is untouched (protocol %u, FIFO_READ %u, was %u)",
                               rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), pos);
-                        uint32_t nop[3] = { 0x03, 12, 0x6ffe };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6ffe };
                         memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
                         wr(PVG_REG_FIFO_WRITE, pos + 12);
                         CHECK(wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
@@ -2534,7 +2545,7 @@ int main(int argc, char **argv)
                         CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos,
                               "no-export successor: the live Session is untouched (protocol %u, FIFO_READ %u, was %u)",
                               rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), pos);
-                        uint32_t nop[3] = { 0x03, 12, 0x6ffd };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6ffd };
                         memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
                         wr(PVG_REG_FIFO_WRITE, pos + 12);
                         CHECK(wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
@@ -2583,7 +2594,7 @@ int main(int argc, char **argv)
                             CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos2,
                                   "long-path no-export successor: the live Session is untouched (protocol %u, FIFO_READ %u)",
                                   rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
-                            uint32_t nop2[3] = { 0x03, 12, 0x6ffe };
+                            uint32_t nop2[3] = { ROOT_CMD_NOP, 12, 0x6ffe };
                             /* a stopped device reads FIFO_READ as all-ones: never write the ring out of bounds */
                             const bool ring_ok = pos2 <= 0x10000u - 12u;
                             if (ring_ok) {
@@ -2654,7 +2665,7 @@ int main(int argc, char **argv)
                     wr(PVG_REG_FIFO_SIZE, 0x10000);
                     wr(PVG_REG_FIFO_ENABLE, 1);
                     for (uint32_t i = 0; i < 2; i++) {
-                        uint32_t nop[3] = { 0x03, 12, 0x7000 + i };
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x7000 + i };
                         memcpy(fifo + 0x1000 + 12 * i, nop, sizeof(nop));
                     }
                     wr(PVG_REG_FIFO_WRITE, 12);
