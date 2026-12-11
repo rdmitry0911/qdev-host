@@ -1,0 +1,17 @@
+#!/bin/bash
+# dry-r4.sh - prints DRY-R4.txt (stdout only): the SEQ_DRY=1 print of every l126-seq.sh phase; A2 and B2 as diffs against
+# A1 and B1 with the arm name normalised (they differ only in the arm name, A2's 63-A replace, the pre-read source and
+# B2's match order).
+cd "$(dirname "$0")/.." || exit 1
+echo "# DRY-R4: SEQ_DRY=1 output of l126-seq.sh $(sha256sum < l126-seq.sh | cut -c1-64) (regenerate: bash tests/dry-r4.sh)"
+echo "# <NAME> = bound at the fresh S0 (\$K/params) or at the boot (PID, QPID, PSTART); [cap Ns c|m] = step cap and kind"
+echo "# an arm's first step compares the arm with the next arm computed from the phase records: with no records (dry) it is A1"
+echo "# the dry exit prints the guarded-stop branch (an arm slot exists); its retry and no-slot branches are in the harness"
+for p in s0 s1 cutover "arm A1" "arm B1" exit final; do
+  echo "===== SEQ_DRY=1 l126-seq.sh $p"; SEQ_DRY=1 bash l126-seq.sh $p 2>&1; echo "===== rc=$?"
+done
+echo "===== arm A2: diff against arm A1 (arm name normalised to AX)"
+diff <(SEQ_DRY=1 bash l126-seq.sh arm A1 2>&1 | sed 's/A1/AX/g') <(SEQ_DRY=1 bash l126-seq.sh arm A2 2>&1 | sed 's/A2/AX/g')
+echo "===== arm B2: diff against arm B1 (arm name normalised to BX)"
+diff <(SEQ_DRY=1 bash l126-seq.sh arm B1 2>&1 | sed 's/B1/BX/g') <(SEQ_DRY=1 bash l126-seq.sh arm B2 2>&1 | sed 's/B2/BX/g')
+echo "===== end"

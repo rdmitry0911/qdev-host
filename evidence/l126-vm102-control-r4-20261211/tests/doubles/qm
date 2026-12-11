@@ -1,0 +1,14 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of qm (status/config/showcmd only).  VM 102 runs while $DBL_ST/qemu.pid lives;
+# VM 103 is stopped unless $DBL_ST/vm103.running exists; config/showcmd come from fixture files.  NOT PVE evidence.
+S=${DBL_ST:?}; printf '%s qm %s\n' "$(date +%s.%N)" "$*" >> "$S/calls.log"
+[ -e "$S/qm.fail" ] && { echo "qm double: injected failure" >&2; exit 2; }
+palive(){ [ -n "$1" ] && [ -d "/proc/$1" ] && [ "$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $1}')" != Z ]; }
+case "$*" in
+"status 102"|"status 102 --verbose") q=$(cat "$S/qemu.pid" 2>/dev/null)
+  if palive "$q"; then echo "status: running"; [ "$*" = "status 102 --verbose" ] && echo "pid: $q"; else echo "status: stopped"; fi;;
+"status 103") [ -e "$S/vm103.running" ] && echo "status: running" || echo "status: stopped";;
+"config 102") cat "$S/102.conf";;
+"showcmd 102") cat "$S/showcmd.txt";;
+*) echo "qm double: unsupported: $*" >&2; exit 2;;
+esac

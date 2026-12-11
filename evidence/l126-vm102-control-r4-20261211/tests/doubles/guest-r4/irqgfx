@@ -1,0 +1,10 @@
++-o gfx@2000000  <class IOPlatformDevice, id 0x100000214, registered, matched, active, busy 0 (12 ms), retain 9>
+  | {
+  |   "IOInterruptSpecifiers" = (<2500000001000000>)
+  |   "IOInterruptControllers" = ("IOInterruptController34000000")
+  |   "name" = <"gfx">
+  | }
+  |
+  +-o AppleParavirtGPU  <class AppleParavirtGPU, id 0x100000301, registered, matched, active, busy 0 (5 ms), retain 12>
+      {
+      }

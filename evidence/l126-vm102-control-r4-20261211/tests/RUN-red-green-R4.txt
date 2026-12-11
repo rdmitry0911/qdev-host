@@ -1,0 +1,94 @@
+PASS RG F1 a cancelled live probe leaves no ssh client (the monitor's guest subprocess)
+     R3 RED  : R3 killpg(probe): the ssh client 3863737 still runs (timeout moved it to its own group)
+     R4 GREEN: R4 killsess(probe session): ssh client 3864148 gone
+PASS RG F2 a C2a violation first visible when its phase closes is latched live
+     R3 RED  : R3 live_check: no STOP (the closed burst1 window, dA/dN 5.0 > 3.0, is never evaluated live)
+     R4 GREEN: R4 STOP: C2a absolute (closed phase, at its bracketing poll): burst1 dA/dN 5.000 > 3.0 (dN 8000)
+PASS RG F2 score exits nonzero on a confirmed C2a violation
+     R3 RED  : R3 score rc 0
+     R4 GREEN: R4 score rc 4 (FAIL: confirmed C2a violation)
+PASS RG F2 final C3: a STOP latched after B2's score file exists
+     R3 RED  : R3 final: PASS
+     R4 GREEN: R4 final: INCONCLUSIVE (a latch exists (['/tmp/claude-1000/s/980490996756/scratchpad/l126rg4-6satml9k/f2final-a-STOP-latched-after-B2-)
+PASS RG F2 final C3: B2 has a score but no completion record
+     R3 RED  : R3 final: PASS
+     R4 GREEN: R4 final: INCONCLUSIVE (arms without a score [], without a completion record ['B2'], stopped [], with a C2a violation [])
+PASS RG F2 final C3: B2's score records a STOP
+     R3 RED  : R3 final: PASS
+     R4 GREEN: R4 final: INCONCLUSIVE (arms without a score [], without a completion record [], stopped ['B2'], with a C2a violation [])
+PASS G  F2 final C3 with four completed, unstopped arms and no latch still scores
+     R4 GREEN: R4 final: PASS
+     R3: R3: PASS (same)
+PASS RG F4 drv: a loaded-bundle line without its UUID
+     R3 RED  : R3 drv rc 0 (uuid recorded as null)
+     R4 GREEN: R4 drv rc 3: com.apple.driver.AppleParavirtGPUIOGPUFamily: [158    0 0xfffffe0007e4c000 0x2c000    0x2c000    com.apple.driver.AppleP
+PASS RG F4 irqs: route <0x25 4> (edge) on both nubs: not the filed level route <0x25 1>
+     R3 RED  : R3 irqs rc 0
+     R4 GREEN: R4 irqs rc 3: gfx: route [[37, 4]] is not the filed F5 route [[37, 1]]
+PASS RG F4 irqs: gfx and iosurface-mapper on different specifiers (not shared)
+     R3 RED  : R3 irqs rc 0
+     R4 GREEN: R4 irqs rc 3: the F5 nubs do not share one route (shared False; controllers ("IOInterruptController34000000") / ("IOInterruptControlle
+PASS G  F4 irqs: both nubs share <0x25 1> behind one controller
+     R4 GREEN: R4 irqs rc 0, route [[37, 1]]
+     R3: R3: rc 0 without a route check (cases above)
+PASS RG F4 watcher readiness with INTID 38 (not the filed route's host INTID 37)
+     R3 RED  : R3 ready rc 0
+     R4 GREEN: R4 ready rc 3: the watcher derived INTID 38, not the filed F5 route's 37: 2026-12-11T10:00:00Z start vm=102 qemu_pid=3864455 
+PASS G  F5 pending: both handoffs carry the same PENDING obligation
+     R4 GREEN: rc 0, pending True ['restart-20261211T105500Z-4242']
+     R3: no `pending` mode; RED = run-doubles-r4.sh priorpend / pendagree on the R3 bytes
+PASS G  F5 pending: only one handoff carries it (disagree)
+     R4 GREEN: rc 3, pending None the two stand handoffs disagree on the pending VM 102 boot check: {'/tmp/claude-1000/s/980490996756/scratchpad/l126rg4-6satml9k/f5/only-one-handoff-carries/ss1': (True, ['restart-20261211T105500Z-4242']), '/tmp/claude-1000/s/980490996756/scratchpad/l126rg4-6satml9k/f5/only-one-handoff-carries/ss2': (False, [])}
+     R3: no `pending` mode; RED = run-doubles-r4.sh priorpend / pendagree on the R3 bytes
+PASS G  F5 pending: a later 'no obligation' line discharges it in both
+     R4 GREEN: rc 0, pending False []
+     R3: no `pending` mode; RED = run-doubles-r4.sh priorpend / pendagree on the R3 bytes
+PASS G  F5 pending: PENDING without a restart ID
+     R4 GREEN: rc 3, pending None a PENDING BOOT CHECK without a restart ID: the obligation cannot be linked
+     R3: no `pending` mode; RED = run-doubles-r4.sh priorpend / pendagree on the R3 bytes
+PASS G  F5 gstate boot: fresh boot after the previous arm's, Finder session
+     R4 GREEN: rc 0 (want 0) session:dima
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate boot: a stale boot (before the restart epoch)
+     R4 GREEN: rc 3 (want 3) stale boot: boottime 1796990185 is before the restart epoch 1796990785 (- 60 s) or after the guest clock 1796991085
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate boot: the previous arm's boot again (after the restart epoch)
+     R4 GREEN: rc 3 (want 3) stale boot: 11111111-0000-4000-8000-000000000001 at 1796990485 is not a boot after 11111111-0000-4000-8000-000000000001 at 1796990485
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate boot: no Finder session of the expected account
+     R4 GREEN: rc 3 (want 3) the expected account's (dima) active Finder session is not established (session:dima; scutil {'name': 'dima', 'user': 'dima', 'sessions': 1, 'on_console': 'TRUE', 'login_done': 'TRUE'}, finder 0): no workload, guarded exit, no A/B credit
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate boot: the guest clock 120 s off the host clock
+     R4 GREEN: rc 3 (want 3) the guest clock is 120 s off the host clock (more than 60 s)
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate pre: the running boot is not the arm's checked boot
+     R4 GREEN: rc 3 (want 3) the running boot 11111111-0000-4000-8000-000000000002 is not the arm's checked boot [11111111-0000-4000-8000-000000000001]
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 gstate login window only (pre-read witness, no Finder needed)
+     R4 GREEN: rc 0 (want 0) loginwindow
+     R3: no `gstate` mode; RED = run-doubles-r4.sh priorpend (no boot check linked) on the R3 bytes
+PASS G  F5 disklog: A1 baseline, one benign apfs line
+     R4 GREEN: rc 0
+     R3: no `disklog` mode
+PASS G  F5 disklog: a fault record (type F)
+     R4 GREEN: rc 3 (want 3) 1 disk-fault record(s): ['2026-12-11 10:00:01.204331 F  kernel[0:1a2] (apfs) apfs_vfsop_mount:2077: 
+     R3: no `disklog` mode
+PASS G  F5 disklog: an i/o error line
+     R4 GREEN: rc 3 (want 3) 1 disk-fault record(s): ['2026-12-11 10:00:01.204331 Df kernel[0:1a2] (apfs) apfs_vfsop_mount:2077: 
+     R3: no `disklog` mode
+PASS G  F5 disklog: a class the A1 boot lacks
+     R4 GREEN: rc 3 (want 3) 1 disk-log class(es) the A1 boot lacks: ['Df (apfs) apfs_jhash_getvnode:#: disk#s# mounting volume M
+     R3: no `disklog` mode
+PASS G  F5 disklog: the log read reported incompleteness on stderr
+     R4 GREEN: rc 3 (want 3) the disk-log read reported incompleteness: ['log: unable to read all entries']
+     R3: no `disklog` mode
+PASS G  F5 disklog: the same class set as A1
+     R4 GREEN: rc 0 (want 0) 
+     R3: no `disklog` mode
+PASS G  F5 logcount --gnow: GNOW first: the credited cutoff is recorded
+     R4 GREEN: rc 0 cutoff 1765450000
+     R3: no --gnow option (R3 c4-final has no cutoff)
+PASS G  F5 logcount --gnow: no GNOW line: the cutoff is not recorded
+     R4 GREEN: rc 3 cutoff None
+     R3: no --gnow option (R3 c4-final has no cutoff)
+SUMMARY RG pass=10/10 (RED on R3 and GREEN on R4)  G pass=21/21 (R4-only modes)  temp /tmp/claude-1000/s/980490996756/scratchpad/l126rg4-6satml9k

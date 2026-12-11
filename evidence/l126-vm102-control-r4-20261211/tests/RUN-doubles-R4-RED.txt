@@ -1,0 +1,110 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r4.MqSpcO
+UNDER TEST: seq f618e43b8a54b06e mon 25e28da160195f3e GFIX=r3 SHAPE=drive EXPECT=red
+  [mondeath] s0 -> rc 0 in 6 s
+  [mondeath] s1 -> rc 0 in 2 s
+  [mondeath] cutover -> rc 0 in 4 s
+  [mondeath] arm A1 -> rc 4 in 37 s
+PASS mondeath: the arm stops (rc 4)
+PASS RED mondeath: the in-flight burst is cancelled at the monitor's death: STOP to exit in 29 s (< 10 s)
+  [nestedssh] s0 -> rc 0 in 7 s
+  [nestedssh] s1 -> rc 0 in 2 s
+  [nestedssh] cutover -> rc 0 in 4 s
+  [nestedssh] arm A1 -> rc 4 in 9 s
+PASS nestedssh: the arm stops (rc 4) on the monitor STOP
+PASS RED nestedssh: no ssh client outlives the cancelled step (alive: [burst1:3909942])
+  [earlytrig] s0 -> rc 0 in 6 s
+  [earlytrig] s1 -> rc 0 in 2 s
+  [earlytrig] cutover -> rc 0 in 4 s
+  [earlytrig] arm A1 -> rc 4 in 9 s
+PASS earlytrig: monitor STOP on trigger.txt, arm rc 4
+PASS RED earlytrig: the fired watcher finished its snapshot (TRIGGERED, marker) before the ownership cleanup
+PASS earlytrig: the watcher invocation is not running after the arm
+  [burstfail] s0 -> rc 0 in 6 s
+  [burstfail] s1 -> rc 0 in 2 s
+  [burstfail] cutover -> rc 0 in 4 s
+  [burstfail] arm A1 -> rc 4 in 7 s
+PASS burstfail: STOP on the burst terminal (rc 4), no wake evidence
+PASS burstfail: the monitor and both owned units ended
+  [burstnoterm] s0 -> rc 0 in 6 s
+  [burstnoterm] s1 -> rc 0 in 2 s
+  [burstnoterm] cutover -> rc 0 in 4 s
+  [burstnoterm] arm A1 -> rc 4 in 7 s
+PASS burstnoterm: a burst with rc 0 but no BURST_DONE terminal is a STOP (rc 4)
+  [heldclaim] s0 -> rc 0 in 7 s
+  [heldclaim] s1 -> rc 4 in  s
+PASS heldclaim: s1 STOP (rc 4) with the claim live (lock.state held)
+  [heldclaim] exit -> rc 3 in  s
+PASS RED heldclaim: exit recovers the positively identified partial claim and releases it (rc 0)
+  [reloadfail] s0 -> rc 0 in 7 s
+  [reloadfail] s1 -> rc 0 in 2 s
+  [reloadfail] cutover -> rc 0 in 4 s
+  [reloadfail] exit -> rc 4 in 1 s
+PASS reloadfail: the first exit stops (rc 4) at the reload; claim kept
+  [reloadfail] exit -> rc 0 in 3 s
+PASS reloadfail: the retry exit rc 0, released
+PASS RED reloadfail: released only with the loaded 102 unit reloaded (NeedDaemonReload=no, 62 among its drop-ins)
+  [exitretry] s0 -> rc 0 in 6 s
+  [exitretry] s1 -> rc 0 in 2 s
+  [exitretry] cutover -> rc 0 in 4 s
+  [exitretry] arm A1 -> rc 0 in 43 s
+PASS exitretry: arm A1 rc 0
+  [exitretry] exit -> rc 4 in 2 s
+PASS exitretry: the first exit stops (rc 4) at the reload after the guarded stop; claim kept (seat hold after it: held)
+  [exitretry] exit -> rc 0 in 3 s
+PASS RED exitretry: the retry completes (rc 0, released) on the joined first stop, with the loaded unit reloaded and verified
+  [reserveedge] s0 -> rc 0 in 6 s
+  [reserveedge] s1 -> rc 0 in 2 s
+  [reserveedge] cutover -> rc 0 in 4 s
+  [reserveedge] arm A1 -> rc 4 in 91 s
+PASS reserveedge: the arm stops (rc 4)
+PASS RED reserveedge: triage ended by deadline - EXIT_RESERVE_S (ended 13 s after it)
+  [priorpend] s0 -> rc 0 in 6 s
+  [priorpend] s1 -> rc 0 in 2 s
+  [priorpend] cutover -> rc 0 in 4 s
+PASS priorpend: s0, s1, cutover rc 0
+  [priorpend] arm A1 -> rc 0 in 42 s
+PASS priorpend: arm A1 rc 0
+PASS RED priorpend: A1 linked its pre-workload boot check (console, clock, disk log) to restart-20261211T105500Z-4242 in both handoffs
+  [priorpend] exit -> rc 0 in 4 s
+PASS priorpend: exit rc 0
+usage: l126-mon.py [-h] [--armdir ARMDIR] [--arm ARM] [--seq SEQ]
+                   [--watchunit WATCHUNIT] [--watchinv WATCHINV]
+                   [--serialunit SERIALUNIT] [--serialinv SERIALINV]
+                   [--ctl CTL] [--panelstop PANELSTOP] [--seqstop SEQSTOP]
+                   [--watchlog WATCHLOG] [--out OUT] [--ad AD] [--vmid VMID]
+                   [--pin PIN] [--dropin DROPIN] [--pkg PKG] [--body BODY]
+                   [--build BUILD] [--mac MAC] [--epoch-out EPOCH_OUT]
+                   [--gfx GFX] [--map MAP] [--pat PAT] [--expect EXPECT]
+                   [--file FILE] [--pid PID] [--pstart PSTART] [--qpid QPID]
+                   [--min MIN] [--max MAX] [--timeout TIMEOUT] [--since SINCE]
+                   [--poll-s POLL_S] [--guest-every-s GUEST_EVERY_S]
+                   [--no-guest] [--icase] [--match-dir MATCH_DIR]
+                   [--prev PREV]
+                   {arm,ready,score,final,tuple-pin,tuple-check,argv,gid,drv,irqs,tools,logcount,wsrep,errclasses,frame,pngok}
+l126-mon.py: error: argument mode: invalid choice: 'pending' (choose from arm, ready, score, final, tuple-pin, tuple-check, argv, gid, drv, irqs, tools, logcount, wsrep, errclasses, frame, pngok)
+PASS RED priorpend: after the discharge both handoffs end on 'no hard-stop obligation is pending' (a later reader sees none)
+  [pendagree] s0 -> rc 0 in 6 s
+PASS RED pendagree: S0 refuses (rc 4) when the stand handoffs disagree on the pending boot check
+  [exithard] s0 -> rc 0 in 6 s
+  [exithard] s1 -> rc 0 in 2 s
+  [exithard] cutover -> rc 0 in 4 s
+  [exithard] arm A1 -> rc 0 in 43 s
+PASS exithard: arm A1 rc 0
+  [exithard] exit -> rc 0 in 4 s
+PASS exithard: exit rc 0, released
+PASS RED exithard: PENDING BOOT CHECK for the exit's restart [] in both handoffs, before the restoration and the release
+  [rtslow] s0 -> rc 0 in 6 s
+  [rtslow] s1 -> rc 0 in 2 s
+  [rtslow] cutover -> rc 0 in 4 s
+  [rtslow] arm A1 -> rc 0 in 50 s
+PASS RED rtslow: a 4 s authenticated ssh round trip fails the 3000 ms gate (rc 4, gx rt)
+  [realshape] s0 -> rc 4 in 3 s
+PASS RED realshape: S0 binds the -blockdev configured disks by full path (rc 0)
+  [altvol] s0 -> rc 0 in 7 s
+PASS RED altvol: S0 refuses a same-basename volume of another storage (rc 4)
+  [rcdrive] s0 -> rc 0 in 6 s
+PASS RED rcdrive: S0 refuses a readconfig drive outside scope C (rc 4)
+  [hookchain] s0 -> rc 0 in 6 s
+PASS RED hookchain: S0 refuses a hookscript that is not the reviewed digest (rc 4)
+SUMMARY pass=34 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r4.MqSpcO kept)
+rc=0
