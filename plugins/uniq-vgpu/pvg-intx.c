@@ -85,6 +85,11 @@ void pvg_intx_cancel_assert(PvgIntx *x)
 
 bool pvg_intx_set_mask(PvgIntx *x, bool mask)
 {
+    return pvg_intx_set_mask_pending(x, mask, false);
+}
+
+bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
+{
     if (mask) {
         x->masked = true;
         return false;
@@ -92,14 +97,18 @@ bool pvg_intx_set_mask(PvgIntx *x, bool mask)
     /* UNMASK: the client has deasserted the line (EOI) and unmasked the source. */
     x->masked = false;
     x->asserted = false;
-    if (x->raise_seq == x->signalled_seq) {
-        return false;                      /* no raise since the last assertion */
+    if (!cause_pending) {
+        if (x->raise_seq == x->signalled_seq) {
+            return false;                  /* no raise since the last assertion */
+        }
+        if (pvg_intx_all_acked(x)) {
+            x->signalled_seq = x->raise_seq;   /* the handlers read every cause: stay deasserted */
+            x->suppressed++;
+            return false;
+        }
     }
-    if (pvg_intx_all_acked(x)) {
-        x->signalled_seq = x->raise_seq;   /* the handlers read every cause: stay deasserted */
-        x->suppressed++;
-        return false;
-    }
+    /* a raise no handler has acknowledged, or (B'') a cause the guest has provably not read: a level line is still
+     * asserted after its EOI */
     x->reasserts++;
     return pvg_intx_assert(x);
 }
@@ -284,11 +293,68 @@ void pvg_irq_line_bar0_read(PvgIrqLine *l, uint32_t offset)
 
 int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred)
 {
+    return pvg_irq_line_mask_sampled(l, mask, can_signal, deferred, NULL);
+}
+
+void pvg_irq_line_reset(PvgIrqLine *l)
+{
+    pvg_intx_reset(&l->intx);
+    l->index = -1;
+    l->gen++;               /* L93 R3: a new line generation */
+    l->fail.open = false;   /* L93: the episode ends; its history is kept */
+    l->mapper_known = false;   /* B'': a new client or a reset device: the guest's observed RING_RD is not known */
+}
+
+/* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level from the value the
+ * guest last observed in RING_RD.  Only 64-bit accesses record it: the stock arm64e mapper reads and writes RING_RD
+ * with single 64-bit accesses (device_interrupt_gated @0xfffffe0008500740, its bring-up stores); a 4-byte access
+ * sees half of the counter, so the value becomes unknown and the line falls back to the raise/ack decision. */
+void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write)
+{
+    (void)is_write;   /* the value read (the guest now holds it) or written (the bring-up store) */
+    if (l->mode == PVG_IRQ_MODE_MSI || offset != PVG_INTX_ACK_RING_RD) {
+        return;
+    }
+    if (size != 8) {
+        l->mapper_known = false;
+        return;
+    }
+    l->mapper_known = true;
+    l->mapper_seen = value;
+}
+
+bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
+{
+    memset(smp, 0, sizeof(*smp));
+    if (mask || l->mode == PVG_IRQ_MODE_MSI || !l->mapper_known) {
+        return false;
+    }
+    smp->due = true;
+    smp->raise_seq = l->intx.raise_seq;
+    smp->gen = l->gen;
+    return true;
+}
+
+int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred, const PvgMapperSample *smp)
+{
+    bool pending = false;
+
     if (deferred) {
         *deferred = false;
     }
-    if (!pvg_irq_line_is_intx(l, NULL) || !pvg_intx_set_mask(&l->intx, mask)) {
+    if (!pvg_irq_line_is_intx(l, NULL)) {      /* may start a new INTx state and generation: a sample from before */
+        return 0;                             /* it is discarded below */
+    }
+    if (!mask && smp && smp->due && smp->valid && l->mapper_known && smp->gen == l->gen) {
+        /* a completion the guest has not observed; or a raise between the sample and now, whose completion the
+         * sample may have missed (QMetal advances RING_RD before raising): conservatively pending */
+        pending = smp->ring_rd > l->mapper_seen || l->intx.raise_seq != smp->raise_seq;
+    }
+    if (!pvg_intx_set_mask_pending(&l->intx, mask, pending)) {
         return 0;
+    }
+    if (pending) {
+        l->mapper_reasserts++;
     }
     if (can_signal) {
         return pvg_irq_line_note(l, l->trigger(l->host, 0), PVG_INTX_PATH_UNMASK);
@@ -298,37 +364,4 @@ int pvg_irq_line_mask(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred)
         *deferred = true;
     }
     return 0;
-}
-
-void pvg_irq_line_reset(PvgIrqLine *l)
-{
-    pvg_intx_reset(&l->intx);
-    l->index = -1;
-    l->gen++;               /* L93 R3: a new line generation */
-    l->fail.open = false;   /* L93: the episode ends; its history is kept */
-}
-
-/* D-ARM64-WAKE-WS-HANG B'' (RED commit): the API only, behaviour-neutral; the GREEN commit implements it. */
-bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
-{
-    (void)cause_pending;
-    return pvg_intx_set_mask(x, mask);
-}
-
-void pvg_irq_line_bar0_served(PvgIrqLine *l, uint32_t offset, unsigned size, uint64_t value, bool is_write)
-{
-    (void)l; (void)offset; (void)size; (void)value; (void)is_write;
-}
-
-bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
-{
-    (void)l; (void)mask;
-    memset(smp, 0, sizeof(*smp));
-    return false;
-}
-
-int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *deferred, const PvgMapperSample *smp)
-{
-    (void)smp;
-    return pvg_irq_line_mask(l, mask, can_signal, deferred);
 }

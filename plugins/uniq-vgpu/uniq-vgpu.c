@@ -655,18 +655,30 @@ static void pvg_intx_fail_log(PvgState *s, const PvgIntxFail *f)
 
 /* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  An UNMASK is the
  * client's EOI: the line is down again and re-asserts while a raise is unacknowledged (pvg-intx.h). */
+static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value);
+
 static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
     PvgState *s = g;
-    bool deferred, fail_due;
+    bool deferred, fail_due, due;
     PvgIntxFail fail;
+    PvgMapperSample smp;
 
     (void)ctx; (void)start; (void)count;
     if (!s) {
         return;
     }
+    /* D-ARM64-WAKE-WS-HANG B'': an UNMASK also re-asserts while a mapper completion is unread.  RING_RD is read
+     * from QMetal outside irq_lock, as a guest BAR read is served (this is the vfio-user thread, which also runs
+     * the guest's mapper doorbell that advances RING_RD and raises). */
     pthread_mutex_lock(&s->irq_lock);
-    (void)pvg_irq_line_mask(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred);
+    due = pvg_irq_line_mapper_sample_begin(&s->irq_line, mask, &smp);
+    pthread_mutex_unlock(&s->irq_lock);
+    if (due) {
+        smp.valid = pvg_mapper_ring_rd_sample(s, &smp.ring_rd);
+    }
+    pthread_mutex_lock(&s->irq_lock);
+    (void)pvg_irq_line_mask_sampled(&s->irq_line, mask, s->irq_gate == PVG_IRQ_OPEN, &deferred, due ? &smp : NULL);
     if (deferred && s->irq_gate == PVG_IRQ_HELD) {
         s->irq_pending = true;     /* held over a guest memory map change: the release raises it again */
     }
@@ -2792,6 +2804,35 @@ static uint64_t pvg_mmio_read64(PvgState *s, uint32_t offset)
     return call.value;
 }
 
+/* B'' (pvg_intx_state_cb): the device's RING_RD for one UNMASK decision, read like the guest's 64-bit read but
+ * not a guest access (no acknowledgement, no caller_read trace, no "access after the device stopped" report).
+ * QMetal serves it without side effects (Mapper::mmio_read REG_RING_RD).  False when the device cannot serve it;
+ * the decision then falls back to the raise/ack rule. */
+static void pvg_mapper_ring_rd_call(void *opaque)
+{
+    PvgMmioCall *call = opaque;
+
+    call->value = qmu_mmio_read(call->state->qmu_dev, call->offset, call->size);
+}
+
+static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value)
+{
+    PvgHostWork owner;
+    PvgMmioCall call = { .state = s, .offset = PVG_INTX_ACK_RING_RD, .size = 8 };
+
+    if (s->retired || !s->qmu_dev) {
+        return false;
+    }
+    owner = pvg_host_work_ref(s, true);
+    if (!owner.work) {
+        return false;
+    }
+    pvg_host_work_invoke(&owner, pvg_mapper_ring_rd_call, &call);
+    pvg_host_work_unref(&owner);
+    *value = call.value;
+    return true;
+}
+
 static void pvg_mmio_write64(PvgState *s, uint32_t offset, uint64_t value)
 {
     PvgHostWork owner;
@@ -2840,6 +2881,13 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
             q = pvg_mmio_read64(s, (uint32_t)off);
             memcpy(buf, &q, 8);
         }
+        if (s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off == PVG_INTX_ACK_RING_RD) {
+            /* D-ARM64-WAKE-WS-HANG B'': the stock mapper's 64-bit RING_RD access, after it is served: the value
+             * the guest now observes (pvg-intx.h PvgIrqLine.mapper_*) */
+            pthread_mutex_lock(&s->irq_lock);
+            pvg_irq_line_bar0_served(&s->irq_line, (uint32_t)off, 8, q, is_write);
+            pthread_mutex_unlock(&s->irq_lock);
+        }
         return (ssize_t)count;
     }
     for (size_t i = 0; i < count; i += 4) {
@@ -2857,6 +2905,12 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
             }
             v = pvg_mmio_read(s, (uint32_t)off + i);
             memcpy(buf + i, &v, 4);
+        }
+        if (s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off + i == PVG_INTX_ACK_RING_RD) {
+            /* B'': a 4-byte RING_RD access sees half of the 64-bit counter: its observed value becomes unknown */
+            pthread_mutex_lock(&s->irq_lock);
+            pvg_irq_line_bar0_served(&s->irq_line, (uint32_t)off + i, 4, v, is_write);
+            pthread_mutex_unlock(&s->irq_lock);
         }
     }
     return (ssize_t)count;
