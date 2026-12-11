@@ -1,0 +1,14 @@
+{
+ "hb": "2026-12-11T22:46:00.607Z hb irqs=39617 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(64320, 39592, 8471, 33199, 2012) journal_lines=3957 guest=off",
+ "intid_expected": 37,
+ "ok": true,
+ "pid": 1525880,
+ "qpid": 1526041,
+ "start": {
+  "how": "gpu0r: pcie.0 slot 0x2 INTA -> SPI 5 -> INTID 37",
+  "intid": 37,
+  "line": "2026-12-11T22:45:00.519Z start vm=102 qemu_pid=1526041 qdev_host_pid=1525880 unit=qdev-host-device@102-gpu0r.service intid=37 (gpu0r: pcie.0 slot 0x2 INTA -> SPI 5 -> INTID 37) plugin=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/plugins/uniq-vgpu.so window=3.0s guest=off dry_run=0",
+  "unit": "qdev-host-device@102-gpu0r.service"
+ },
+ "vgic": "0001011"
+}

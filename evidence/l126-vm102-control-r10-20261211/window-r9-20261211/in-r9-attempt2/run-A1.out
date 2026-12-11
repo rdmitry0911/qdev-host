@@ -1,0 +1,7 @@
+2026-12-11T22:40:41.229Z state: state 104: KNOWN
+2026-12-11T22:40:45.205Z restart: state 104: KNOWN
+2026-12-11T22:44:57.367Z restart: state 104: KNOWN
+2026-12-11T22:44:57.695Z restart: restart: done in 253 s: 102-gpu0r [none] -> [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1525880 17681560] exe d4bfa4a8885cfdeb; QEMU pid [] -> [1526041]; probe finished standby; final state 104 KNOWN with the guard live; guard observed nothing; restart-20261211T224046Z-1525400 stop record [not submitted]
+READY: 2026-12-11T22:45:00.519Z start vm=102 qemu_pid=1526041 qdev_host_pid=1525880 unit=qdev-host-device@102-gpu0r.service intid=37 (gpu0r: pcie.0 slot 0x2 INTA -> SPI 5 -> INTID 37) plugin=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/plugins/uniq-vgpu.so window=3.0s guest=off dry_run=0
+       2026-12-11T22:46:00.607Z hb irqs=39617 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(64320, 39592, 8471, 33199, 2012) journal_lines=3957 guest=off
+STOP: [n=$(grep -c -F 'irq: the client now triggers intx' /root/uvg/l126/arms/A1/journal-pid1525880-boot.txt) && [ "$n" -ge 1 ] && echo $n > /root/uvg/l126/arms/A1/c1-route.n] -> rc 1 (latched /root/uvg/l126/L126.STOP; claim KEPT (live L126 claim); recorded invocations stopped; read-only triage in /root/uvg/l126/seq.log; next: 'exit' if the controller is clear and 104 KNOWN, else the coordinator)

@@ -1,0 +1,19 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl
+UNDER TEST: seq 415b4dd322b39eda (RED: r9 seq 249cc6a08b50f1c3)
+fixture: 3963 lines; init lines 1; raise_irq intx lines 1084; route lines 0
+PASS RED source: R9's C1 command found in r9/l126-seq.sh [n=\$(grep -c -F 'irq: the client now triggers intx' $A/journal-pid$PID-boot.txt)]
+PASS RED: R9's marker on the real A1 journal counts 0 route lines (grep rc 1): the R9 C1 step fails -> the 22:46:02Z STOP
+PASS GREEN A1 (real): rc 0, c1-route.n [init=1 raise=1084 intid=37 hb=[2026-12-11T22:46:00.607Z hb irqs=39617 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=]
+PASS GREEN B line shape (mapper_reasserts appended): rc 0
+PASS NEG no raise_irq line (the coordinator's negative): rc 1 [C1: no INTx raise line of qdev-host[1525880] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/noraise/journal-pid1525880-boot.txt]
+PASS NEG raise lines of the MSI form only: rc 1 [C1: no INTx raise line of qdev-host[1525880] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/msiraise/journal-pid1525880-boot.txt]
+PASS NEG raise lines of the held form only: rc 1 [C1: no INTx raise line of qdev-host[1525880] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/heldraise/journal-pid1525880-boot.txt]
+PASS NEG no init line: rc 1 [C1: no INTx-only init line of qdev-host[1525880] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/noinit/journal-pid1525880-boot.txt]
+PASS NEG the auto-mode init line (MSI possible, not INTx-only): rc 1 [C1: no INTx-only init line of qdev-host[1525880] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/autoinit/journal-pid1525880-boot.txt]
+PASS NEG another PID: the A1 lines are qdev-host[1525880]'s, C1 bound to 1525881: rc 1 [C1: no INTx-only init line of qdev-host[1525881] in /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/otherpid/journal-pid1525881-boot.txt]
+PASS NEG the expected INTID differs from the watcher's (38): rc 1 [C1: ready.json is not this PID and INTID with a failure-free heartbeat]
+PASS NEG a heartbeat with INTx trigger failures: rc 1 [C1: ready.json is not this PID and INTID with a failure-free heartbeat]
+PASS NEG ready.json not ok: rc 1 [C1: ready.json is not this PID and INTID with a failure-free heartbeat]
+PASS NEG ready.json of another qdev-host PID: rc 1 [C1: ready.json is not this PID and INTID with a failure-free heartbeat]
+PASS NEG no boot journal: rc 1 [C1: pid [1525880] / INTID [37] / journal /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl/nojournal/journal-pid1525880-boot.txt]
+SUMMARY pass=15 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r10c1.6fKqpl kept)

@@ -1,0 +1,15 @@
+absence-record arm boot epoch 1797024967 (2026-12-11T21:36:07Z); read at 2026-12-11T22:36:08Z
+== long-lived (expect 3456 terminal, 3457 signal, 3520 dbus 102/qemu-display1.bus, start times unchanged)
+    PID                  STARTED COMMAND
+   3456 Wed Dec  9 23:35:20 2026 /usr/bin/python3 /usr/lib/qsm-pve-direct/direct_terminal/qsm_direct_terminal.py --instance-directory /etc/qsm-pve-direct/instances.d --runtime-directory /run/qsm-pve-d
+   3457 Wed Dec  9 23:35:20 2026 /usr/bin/python3 /usr/bin/qsm-pve-direct-signal --local-node dima-pve
+   3520 Wed Dec  9 23:35:22 2026 /usr/bin/dbus-daemon --session --nofork --nopidfile --address=unix:path=/run/qsm-pve-direct/102/qemu-display1.bus
+== media worker for vm-102 (exact identity per L126 22:3xZ)
+-- all media workers (any vmid)
+-- sessions/vm-102
+total 0
+drwx------ 2 root root 40 Dec 11 16:44 .
+drwx------ 4 root root 80 Dec 11 15:49 ..
+producer dir absent
+== journal qdev-host-device@102-gpu0r since boot
+== end rc=1

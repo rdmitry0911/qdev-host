@@ -1,0 +1,8 @@
+ARCHIVE-ATTEMPT1 2026-12-11T22:38:39Z on dima-pve
+archived: K 44 entries (52 files, 0 symlinks) and IN 6 files into /root/uvg/l126/archive-r9-attempt1-20261211T223840Z; manifests verified
+K now: archive-r9-attempt1-20261211T223840Z bin params 
+IN now: l126-mon.py l126-params-r9.sh l126-s0-r9.sh l125-stand.sh l125-procinv.py l126-seq.sh 
+IN: 6/6 pinned
+manifest sha b9bf9535cbefd607 in-r9 0442161bca64d743
+END 2026-12-11T22:38:40Z rc=0
+local rc=0

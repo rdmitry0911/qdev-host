@@ -1,0 +1,25 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r10.OCxLvM
+UNDER TEST: seq 249cc6a08b50f1c3 mon 57a8282d62fd6716 GFIX=r6 SHAPE=blockdev EXPECT=red
+  [c1silent] s0 -> rc 0 in 7 s
+  [c1silent] s1 -> rc 0 in 3 s
+  [c1silent] cutover -> rc 0 in 4 s
+  [c1silent] arm A1 -> rc 4 in 7 s
+PASS c1silent: the bound PID's boot journal has the INTx-only init line and raise_irq intx lines and no route line
+PASS RED c1silent R10 C1: A1 passes C1 on the init and raise lines and its ready heartbeat (c1-route.n: init=1, raise>=1, intid=37, a failure-free hb) and completes (rc 0)
+  [c1noraise] s0 -> rc 0 in 7 s
+  [c1noraise] s1 -> rc 0 in 3 s
+  [c1noraise] cutover -> rc 0 in 4 s
+  [c1noraise] arm A1 -> rc 0 in 53 s
+PASS RED c1noraise R10 C1: no INTx raise line of the bound PID is a STOP (rc 4) at the C1 step, before any guest step (no c1-route.n, no gx keyseen)
+  [c1init-silent] s0 -> rc 0 in 7 s
+  [c1init-silent] s1 -> rc 0 in 3 s
+  [c1init-silent] cutover -> rc 0 in 4 s
+  [c1init-silent] arm A1 -> rc 0 in 53 s
+PASS RED c1init-silent R10 C1: without the INTx-only init line of the bound PID the arm STOPs (rc 4) at the C1 step (no c1-route.n, no gx keyseen)
+  [c1init-auto] s0 -> rc 0 in 7 s
+  [c1init-auto] s1 -> rc 0 in 3 s
+  [c1init-auto] cutover -> rc 0 in 4 s
+  [c1init-auto] arm A1 -> rc 0 in 52 s
+PASS RED c1init-auto R10 C1: without the INTx-only init line of the bound PID the arm STOPs (rc 4) at the C1 step (no c1-route.n, no gx keyseen)
+SUMMARY pass=5 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r10.OCxLvM kept)
+rc=0
