@@ -189,8 +189,14 @@ static int client_attach(vfu_ctx_t *ctx, const char *path)
     struct timeval tv = { 5, 0 };
     SrvStep a = { ctx, true, 0 };
     pthread_t t;
+    int pe;
 
-    pthread_create(&t, NULL, srv_step, &a);
+    /* the server step must run before the client's exchange starts: a thread that cannot start is a setup failure,
+     * reported with its own error, and no connection is made */
+    if ((pe = pthread_create(&t, NULL, srv_step, &a)) != 0) {
+        fprintf(stderr, "client: attach: pthread_create: %s\n", strerror(pe));
+        return -pe;
+    }
     sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
     if (sock < 0 || setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
@@ -205,7 +211,7 @@ static int client_attach(vfu_ctx_t *ctx, const char *path)
     return a.err ? -a.err : 0;
 }
 
-/* The client enables (on) or disables MSI on ctx: 0, or -errno (the server's error first) */
+/* The client enables (on) or disables MSI on ctx: 0, or -errno (a setup failure or the server's error first) */
 static int client_msi(vfu_ctx_t *ctx, const char *path, bool on)
 {
     SrvStep s = { ctx, false, 0 };
@@ -215,10 +221,17 @@ static int client_msi(vfu_ctx_t *ctx, const char *path, bool on)
     if (!client_attached && (r = client_attach(ctx, path)) < 0) {
         return r;
     }
-    if (on && msi_efd < 0) {
-        msi_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    /* an enable needs its eventfd before any request: with msi_efd == -1 TRIGGER would encode DATA_NONE, count 0 (a
+     * disable), whose successful reply would read as a successful enable */
+    if (on && msi_efd < 0 && (msi_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) < 0) {
+        r = -errno;
+        fprintf(stderr, "client: MSI enable: eventfd: %s\n", strerror(-r));
+        return r;
     }
-    pthread_create(&t, NULL, srv_step, &s);
+    if ((r = pthread_create(&t, NULL, srv_step, &s)) != 0) {
+        fprintf(stderr, "client: MSI %s: pthread_create: %s\n", on ? "enable" : "disable", strerror(r));
+        return -r;
+    }
     r = TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, on ? msi_efd : -1) < 0 ? -errno : 0;
     pthread_join(t, NULL);
     return s.err ? -s.err : r;
@@ -1627,10 +1640,15 @@ int main(int argc, char **argv)
         CHECK(stamp == 0x1234, "completion stamp 0x%x written to guest memory at "
               "file offset 0x%llx (GPA 0x%llx)", stamp,
               (unsigned long long)(B_FILE_OFF + 0x100000), (unsigned long long)fifo_gpa);
-        CHECK(mdr0 >= 0 && mdr > mdr0 && get_int(&irq_calls) == irq0 && get_int(&irq_delivered) == 0 &&
+        /* the fixture's one NOP is one completion: exactly one disabled raise (re-read here, so a second one fails) */
+        if (mdr0 >= 0) {
+            mdr = report_count(ops, priv, "irq_msi_disabled_raises=");
+        }
+        CHECK(mdr0 >= 0 && mdr == mdr0 + 1 && get_int(&irq_calls) == irq0 && get_int(&irq_delivered) == 0 &&
               vfu_irq_trigger_index(ctx) == -1,
-              "IRQ raised with MSI disabled and not signalled: irq_msi_disabled_raises +%lld, %d irq_trigger calls, "
-              "trigger index %d", mdr - mdr0, get_int(&irq_calls) - irq0, vfu_irq_trigger_index(ctx));
+              "IRQ raised with MSI disabled and not signalled: irq_msi_disabled_raises +%lld (want +1), "
+              "%d irq_trigger calls, trigger index %d", mdr - mdr0, get_int(&irq_calls) - irq0,
+              vfu_irq_trigger_index(ctx));
         ev = rd(PVG_REG_EVENT_STAMPS);
         CHECK((ev & 1) && rd(PVG_REG_EVENT_STAMPS) == 0,
               "EVENT_STAMPS read-and-clear: 0x%x, then 0", ev);
@@ -1944,7 +1962,9 @@ int main(int argc, char **argv)
         nop[2] = 0x4301;
         memcpy(guest + fifo2 + 0x1000, nop, sizeof(nop));
         memset(guest + fifo2, 0, 4);
-        /* the rebooted guest's driver enables MSI again: the client's SET_IRQS(MSI, TRIGGER, eventfd) */
+        /* the client reissues the MSI enable on the same connection: SET_IRQS(MSI, TRIGGER, eventfd).  The test models
+         * the plugin's device reset only; QEMU's reset-time interrupt disable and re-enable sequence is outside its
+         * coverage. */
         const int msi2 = client_msi(ctx, sock, true);
         irq0 = get_int(&irq_delivered);
         wr(PVG_REG_FIFO_WRITE, 12);
@@ -1956,9 +1976,10 @@ int main(int argc, char **argv)
         /* The completion stamp's memory readback is NOT asserted: steps 6/7b already fail on
          * unmodified main (QMetal cbc1c006d no longer writes the NOP stamp where this selftest
          * reads it; 4 pre-existing failures), so only the MSI that signals it is checked. */
-        CHECK(msi2 == 0 && get_int(&irq_delivered) > irq0,
-              "boot 2: completion MSI delivered (+%d; client MSI enable %d, trigger index %d)",
-              get_int(&irq_delivered) - irq0, msi2, vfu_irq_trigger_index(ctx));
+        CHECK(msi2 == 0 && vfu_irq_trigger_index(ctx) == VFU_DEV_MSI_IRQ && get_int(&irq_delivered) > irq0,
+              "boot 2: completion MSI delivered (+%d; MSI enable reissued on the same connection %d, "
+              "trigger index %d, want %d)", get_int(&irq_delivered) - irq0, msi2, vfu_irq_trigger_index(ctx),
+              VFU_DEV_MSI_IRQ);
         (void)rd(PVG_REG_EVENT_STAMPS);
 
         /* a doorbell already posted inside QMetal when the host quiesces for the reset: the
