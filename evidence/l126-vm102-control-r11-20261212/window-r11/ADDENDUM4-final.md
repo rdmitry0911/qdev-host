@@ -55,7 +55,7 @@ Both records are in the lane branch under `window-r11/{a1,a2}-A1-disklog/`.
 
 ## Pin cascade, final bytes
 
-The working copy is `r11b/` on qdev-host `lane/l126-vm102-control-r11-20261212` (commit below). The desk copy is `vm102-control/stage-r11b/`, built by `l126-stage-r11b.sh prep`: **CHECK OK 6/6, MON_SHA = l126-mon.py, CTL/INV/WATCH as ruled**.
+The working copy is `r11b/` on qdev-host `lane/l126-vm102-control-r11-20261212`, commit **`5464763684597d99ed6d9ba6c094882663dc573b`** (pushed; the remote ref reads back the same SHA). The desk copy is `vm102-control/stage-r11b/`, built by `l126-stage-r11b.sh prep`: **CHECK OK 6/6, MON_SHA = l126-mon.py, CTL/INV/WATCH as ruled**.
 
 | File | R11 | Addendum 4 | Change |
 | --- | --- | --- | --- |
