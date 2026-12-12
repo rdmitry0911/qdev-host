@@ -1,0 +1,6 @@
+2026-12-12T08:48:44.639Z stop-show: no latch
+2026-12-12T08:48:45.186Z state: state 104: KNOWN
+2026-12-12T08:48:46.490Z restart: STOP restart: inventory incomplete: rc=2, last line [END rc=2], UNINSPECTABLE pid=1995948 why=[Errno_2]_No_such_file_or_directory:_'/proc/1995948/exe'
+L126 INTx control exit handoff (exit attempt /root/uvg/l126/phase/join-exit-20261212T084846Z-1995571.txt): no hard-stop obligation is pending from this window (every stop record 'not submitted', or followed by a passed boot check). Exit VM 102 terminal: NOT confirmed (controller rc 4; no ' stop record [' terminal line). Restoration is recorded separately. Joins: join-arm-A1-20261212T082432Z-1939019.txt join-exit-20261212T084846Z-1995571.txt
+STOP: RESTART_S=700 /root/uvg/l126/bin/l126-seq.sh ctl restart stopped -> rc 4 (restart evidence joined first: /root/uvg/l126/phase/join-exit-20261212T084846Z-1995571.txt) (latched /root/uvg/l126/L126.STOP; claim KEPT (live L126 claim); recorded invocations stopped; read-only triage in /root/uvg/l126/seq.log; next: 'exit' if the controller is clear and 104 KNOWN, else the coordinator)
+PHASE-RC 4 2026-12-12T08:48:49Z

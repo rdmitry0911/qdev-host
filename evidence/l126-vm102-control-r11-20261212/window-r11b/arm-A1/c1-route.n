@@ -1,0 +1,1 @@
+init=1 raise=1124 intid=37 hb=[2026-12-12T08:29:47.579Z hb irqs=39562 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(66780, 39511, 8109, 35378, 2096) journal_lines=4153 guest=off]

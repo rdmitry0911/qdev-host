@@ -1,0 +1,28 @@
+{
+ "ani": {
+  "bundle": "org.applevirgl.VmmHideAnisette",
+  "line": "129    0 0                  0x190000   0x190000   org.applevirgl.VmmHideAnisette (0.1.0) 8EF86518-2C28-35F8-94A9-9C467DD4CDBE <7 5 4 3 2 1>",
+  "uuid": "8EF86518-2C28-35F8-94A9-9C467DD4CDBE",
+  "version": "0.1.0"
+ },
+ "bridge_lines": [],
+ "bundles": {
+  "com.apple.driver.AppleParavirtGPUIOGPUFamily": {
+   "line": "85    0 0xfffffff00730aa80 0x61e0     0x61e0     com.apple.driver.AppleParavirtGPUIOGPUFamily (15.0.0) A232D9E4-57ED-32FA-B024-75DBBEA5B27D <84 82 81 75 74 25 6 5 4 3>",
+   "uuid": "A232D9E4-57ED-32FA-B024-75DBBEA5B27D",
+   "version": "15.0.0"
+  },
+  "com.apple.iokit.AppleParavirtIOSurface": {
+   "line": "75    2 0xfffffff007310c60 0x3db0     0x3db0     com.apple.iokit.AppleParavirtIOSurface (15.0.0) 7A448A27-6B72-3AEA-9B05-2E560DC5F5E0 <74 25 7 6 5 4 3 1>",
+   "uuid": "7A448A27-6B72-3AEA-9B05-2E560DC5F5E0",
+   "version": "15.0.0"
+  }
+ },
+ "gl": {
+  "bundle": "dev.uniqvgpu.armgl",
+  "line": "127    0 0                  0x168000   0x168000   dev.uniqvgpu.armgl (0.2.0) D15A5022-5A40-31F1-9FE0-72A43C6395D3 <75 74 5 4 3 1>",
+  "uuid": "D15A5022-5A40-31F1-9FE0-72A43C6395D3",
+  "version": "0.2.0"
+ },
+ "ok": true
+}

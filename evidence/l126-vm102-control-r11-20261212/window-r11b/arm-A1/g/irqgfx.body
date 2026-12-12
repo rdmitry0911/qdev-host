@@ -1,0 +1,42 @@
++-o gfx@9214000  <class AppleARMIODevice, id 0x100000199, registered, matched, active, busy 0 (563 ms), retain 8>
+  | {
+  |   "interrupt-parent" = <39000000>
+  |   "compatible" = <"paravirtualizedgraphics,gpu">
+  |   "IODeviceMemory" = (({"address"=287391744,"length"=16384}))
+  |   "interrupts" = <2500000001000000>
+  |   "role" = <"APV_GFX">
+  |   "IOReportLegendPublic" = Yes
+  |   "IOInterruptControllers" = ("IOInterruptController00000039")
+  |   "IOInterruptSpecifiers" = (<2500000001000000>)
+  |   "reg" = <00402109000000000040000000000000>
+  |   "name" = <"gfx">
+  |   "IOReportLegend" = ({"IOReportGroupName"="Interrupt Statistics (by index)","IOReportChannels"=((5291294645182005248,4295098369,"               First Level Interrupt Handler Count"),(5291294645182005249,4295098369,"              Second Level Interrupt Handler Count"),(5291294645182005250,4295098369,"        First Level Interrupt Handler Time (MATUs)"),(5291294645182005251,4295098369,"   Second Level Interrupt Handler CPU Time (MATUs)"),(5291294645182005252,4295098369,"Second Level Interrupt Handler System Time (MATUs)")),"IOReportChannelInfo"={"IOReportChannelUnit"=0},"IOReportSubGroupName"="gfx 0"})
+  | }
+  | 
+  +-o AppleParavirtGPU  <class AppleParavirtGPU, id 0x1000001cc, registered, matched, active, busy 0 (2 ms), retain 33>
+      {
+        "IOClass" = "AppleParavirtGPU"
+        "KDebugVersion" = 4294967296
+        "IOPersonalityPublisher" = "com.apple.driver.AppleParavirtGPUIOGPUFamily"
+        "IOMatchedAtBoot" = Yes
+        "IOReportLegendPublic" = Yes
+        "AGCInfo" = {"fLastSubmissionPID"=218,"fSubmissionsSinceLastCheck"=0,"fBusyCount"=0}
+        "IOProviderClass" = "AppleARMIODevice"
+        "IOGLBundleName" = "UniqVGPUGL"
+        "MetalPluginName" = "AppleParavirtGPUMetalIOGPUFamily"
+        "IOProbeScore" = 0
+        "SurfaceList" = ()
+        "IONameMatch" = "paravirtualizedgraphics,gpu"
+        "MetalPluginClassName" = "AppleParavirtDevice"
+        "SchedulerState" = {"Stamps"=(),"BusyWorkQueues"=()}
+        "CFBundleIdentifierKernel" = "com.apple.driver.AppleParavirtGPUIOGPUFamily"
+        "IOMatchCategory" = "IOAccelerator"
+        "CFBundleIdentifier" = "com.apple.driver.AppleParavirtGPUIOGPUFamily"
+        "IONameMatched" = "paravirtualizedgraphics,gpu"
+        "PerformanceStatistics" = {"lastRecoveryTime"=0,"Alloc system memory"=630243328,"In use system memory"=406696384,"In use system memory (driver)"=0,"recoveryCount"=0}
+        "IOGeneralInterest" = "IOCommand is not serializable"
+        "IOReportLegend" = ({"IOReportChannels"=((1,6442450945,"Alloc system memory"),(2,6442450945,"In use system memory"),(3,6442450945,"GPU Restart Count"),(4,6442450945,"In use system memory (driver)"),(5,6442450945,"Last GPU Restart")),"IOReportGroupName"="Internal Statistics","IOReportChannelInfo"={"IOReportChannelUnit"=0}})
+        "DisplayPortCount" = 1
+      }
+      
+

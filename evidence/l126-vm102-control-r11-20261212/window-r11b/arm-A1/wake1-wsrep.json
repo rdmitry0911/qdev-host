@@ -1,0 +1,12 @@
+{
+ "dirs": {
+  "/Library/Logs/DiagnosticReports": "present",
+  "/Users/dima/Library/Logs/DiagnosticReports": "present"
+ },
+ "find_rc": {
+  "/Library/Logs/DiagnosticReports": 0,
+  "/Users/dima/Library/Logs/DiagnosticReports": 0
+ },
+ "new_ws_reports": [],
+ "ok": true
+}

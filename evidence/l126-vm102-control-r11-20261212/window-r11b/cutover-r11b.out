@@ -1,0 +1,13 @@
+2026-12-12T08:24:08.369Z seat-hold: mf-mkdir 1 [seat] /etc/v-aux
+2026-12-12T08:24:08.402Z seat-hold: mf-put 2 [seat] /etc/v-aux/seat.conf: absent -> file:2e3715872bdc953a mode 644
+2026-12-12T08:24:08.448Z seat-hold: seat-hold: the pinned daemon [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1669 1136 /usr/bin/v-aux-seat /etc/v-aux/seat.conf] reads /etc/v-aux/seat.conf at every next/prev: SWITCH_CMD is now the no-op
+2026-12-12T08:24:08.781Z drain: drain: no client in flight
+2026-12-12T08:24:09.108Z mk-gpu0r-dropin: mk-gpu0r-dropin: /root/uvg/l126/runs/20261212T082352Z-1936602/63-l125-vm102-displays.conf; diff in /root/uvg/l126/runs/20261212T082352Z-1936602/dropin.diff (2 lines)
+2026-12-12T08:24:09.408Z mk-gpu0r-dropin: mk-gpu0r-dropin: /root/uvg/l126/runs/20261212T082352Z-1936602/63-l125-vm102-displays.conf; diff in /root/uvg/l126/runs/20261212T082352Z-1936602/dropin.diff (2 lines)
+2026-12-12T08:24:10.350Z mf-put: mf-put 3 [units] /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf: absent -> file:760192a1ff8e04c4 mode 644
+2026-12-12T08:24:10.640Z mf-rm: mf-rm 4 [units] /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf (file:20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06:640:0:0)
+2026-12-12T08:24:10.920Z mf-put: mf-put 5 [client] /usr/local/bin/qdev-panelctl: link:L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxYzMzMWI1LXFtZXRhbDg5ZjIwOWU5MS1haXI4YTJjODkxLWF2NGQxNTg0ZTBmLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTE4L3FkZXYvcWRldi1wYW5lbGN0bAo=:9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a:755:1000:1003 -> file:481d0ac1132a070f mode 755
+2026-12-12T08:24:11.140Z pin-client: pin-client: /usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 (new; waiting=1 cannot-be-probed=1)
+2026-12-12T08:24:11.749Z daemon-reload: daemon-reload: ok
+2026-12-12T08:24:12.227Z state: state 104: KNOWN
+PHASE-RC 0 2026-12-12T08:24:13Z

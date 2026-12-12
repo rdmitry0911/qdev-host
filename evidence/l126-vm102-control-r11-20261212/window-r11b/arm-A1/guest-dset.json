@@ -1,0 +1,27 @@
+{
+ "autologin_screen_locked": {
+  "rc": 1,
+  "value": "2026-12-12 10:30:59.606 defaults[1143:10527]  The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUserScreenLocked) does not exist"
+ },
+ "body_sha": "81eab394ddcbe754e8ad55b3f8b7b82e8cd443306fc14a54e9c0c72d0d843008",
+ "console_locked": "No",
+ "console_sessions": "1",
+ "console_user": "dima",
+ "displaysleep": [
+  0
+ ],
+ "idleTime": "0",
+ "idle_rc": 0,
+ "ioreg_rc": "0",
+ "lock_key": "absent",
+ "lock_record": "console_user=dima on_console=Yes screen_locked=no ioreg_rc=0 sessions=1 console_sessions=1 user_match=yes lock_key=absent console_locked=No parse=ok",
+ "lock_record_ok": true,
+ "ok": true,
+ "on_console": "Yes",
+ "parse": "ok",
+ "pmset_lines": 11,
+ "pmset_rc": 0,
+ "screen_locked": "no",
+ "sessions": "1",
+ "user_match": "yes"
+}

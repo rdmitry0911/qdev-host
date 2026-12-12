@@ -1,0 +1,85 @@
+2026-12-12T08:24:28.565Z state: state 104: KNOWN
+2026-12-12T08:24:32.565Z restart: state 104: KNOWN
+2026-12-12T08:28:44.561Z restart: state 104: KNOWN
+2026-12-12T08:28:44.837Z restart: restart: done in 252 s: 102-gpu0r [none] -> [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1940003 21184286] exe d4bfa4a8885cfdeb; QEMU pid [] -> [1940176]; probe finished standby; final state 104 KNOWN with the guard live; guard observed nothing; restart-20261212T082433Z-1939502 stop record [not submitted]
+READY: 2026-12-12T08:28:47.412Z start vm=102 qemu_pid=1940176 qdev_host_pid=1940003 unit=qdev-host-device@102-gpu0r.service intid=37 (gpu0r: pcie.0 slot 0x2 INTA -> SPI 5 -> INTID 37) plugin=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/plugins/uniq-vgpu.so window=3.0s guest=off dry_run=0
+       2026-12-12T08:29:47.579Z hb irqs=39562 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(66780, 39511, 8109, 35378, 2096) journal_lines=4153 guest=off
+C1: init=1 raise=1124 intid=37
+KEY OK: VM 102 presents the pinned key SHA256:/Piqe+nofqu652p8xpvIbfYWy+YI91VhAjJODeTv3vE
+GUEST ID OK: build 25G83 boot 6DB9805B-3336-48E2-BD9D-6B78B615858D epoch 1797063884 mac bc:24:11:a1:6b:02
+LOG OK: 0 of 0 kernel entries match 'Host command timeout' (0 self record(s) of the query dropped)
+GUEST STATE OK (boot): session:dima finder_session=True boot 6DB9805B-3336-48E2-BD9D-6B78B615858D at 1797063884 skew 0 s
+DISK LOG: all 16 raw lines (sha256 9626545e76754e08) follow; inspect every one before crediting recovery or the next arm:
+  | 2026-12-12 10:24:44.710 Df kernel[0:2a4] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 3, not a failure
+  | 2026-12-12 10:24:44.710 Df kernel[0:14e] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 7, not a failure
+  | 2026-12-12 10:24:44.710 Df kernel[0:14e] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 4, not a failure
+  | 2026-12-12 10:24:44.799 Df kernel[0:2b8] (apfs) getVolumeGroupMountFrom:10162: disk1s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+  | 2026-12-12 10:24:44.801 Df kernel[0:2ca] (apfs) getVolumeGroupMountFrom:10162: disk1s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+  | 2026-12-12 10:24:44.821 Df kernel[0:2ca] (apfs) getVolumeGroupMountFrom:10162: disk4 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+  | 2026-12-12 10:24:51.508 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:51.565 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:51.566 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:51.573 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:52.030 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:52.157 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:52.222 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:52.351 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:24:52.827 Df kernel[0:4bf] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+  | 2026-12-12 10:25:03.021 E  kernel[0:31f] [com.apple.sandbox.reporting:violation] Sandbox: logd(102) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue
+DISK LOG OK: 16 entries, 5 classes, no fault, new classes: 0
+BOOT PASS arm=A1 bootuuid=6DB9805B-3336-48E2-BD9D-6B78B615858D boot=1797063884 restart=restart-20261212T082433Z-1939502 call=1797063872 join=/root/uvg/l126/phase/join-arm-A1-20261212T082432Z-1939019.txt join_sha=0fc9a71014b51d3866939f6fdc6df5b8b22ad9d6d7ce630690bdf9fcbf439903 gstate_sha=eda883f78d27c3d270d168997966f00336e46600e630591f7aee349dad61c20f disklog_sha=0e3eabcc7107dc1035b5bc87139e9cc1ea73bf3b1d9346205f002fc8e9479d26 id_sha=a96747b139038fea843c69a46901f317b76881945e4f592372a953529e4ff022 hardstop=no prior=none prior_boots=none
+SETTINGS OK: displaysleep [0] idleTime 0 dima on console unlocked
+STOCK DRIVER OK: com.apple.driver.AppleParavirtGPUIOGPUFamily A232D9E4-57ED-32FA-B024-75DBBEA5B27D; com.apple.iokit.AppleParavirtIOSurface 7A448A27-6B72-3AEA-9B05-2E560DC5F5E0; dev.uniqvgpu.armgl (0.2.0) D15A5022-5A40-31F1-9FE0-72A43C6395D3; org.applevirgl.VmmHideAnisette (0.1.0) 8EF86518-2C28-35F8-94A9-9C467DD4CDBE recorded; no other uniq-vgpu/virgl/Graft bundle
+GUEST IRQ OK: gfx (<2500000001000000>) ("IOInterruptController00000039"); iosurface-mapper (<2500000001000000>) (same specifier: True)
+GUEST TOOLS OK: 26 digests equal to the first boot
+LOG OK: 2 of 1009 kernel entries match 'IOSurfaceRoot using IOSurfaceRootParavirtMapperInterface'
+FRAME OK: ok 1353 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 1356 off (listener inode(s) ['8704084'] held by pid 1940003)
+DISPLAY EDGE OK: off at 1797064266.743 (1 edge(s) since 1797064265.975)
+FRAME OK: ok 1714 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+DISPLAY EDGE OK: on at 1797064298.339 (1 edge(s) since 1797064297.532)
+REWATCH: 18 reads:  18 on 
+FRAME OK: ok 1969 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 1969 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 3913 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 3913 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4273 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4280 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+2026-12-12T08:36:39.745Z shot: shot A1-pre-sleep1: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+CAPTURE OK: /root/uvg/l126/run-A1-pre-sleep1-half.png 291086 bytes, fresh
+2026-12-12T08:36:51.094Z shot: shot A1-sleep1: ctl rc=0 png rc=1 [FileNotFoundError: [Errno 2] No such file or directory: '/var/lib/qdev-host/l125-A1-sleep1.ppm']
+FRAME OK: ok 4285 off (listener inode(s) ['8704084'] held by pid 1940003)
+DISPLAY EDGE OK: off at 1797064600.992 (1 edge(s) since 1797064600.043)
+FRAME OK: ok 4285 off (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4285 off (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4588 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+2026-12-12T08:38:54.571Z shot: shot A1-wake1: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+CAPTURE OK: /root/uvg/l126/run-A1-wake1-half.png 289126 bytes, fresh
+DISPLAY EDGE OK: on at 1797064722.171 (1 edge(s) since 1797064721.387)
+WS REPORTS OK: 0 new since boot (/Library/Logs/DiagnosticReports present, /Users/dima/Library/Logs/DiagnosticReports present)
+FRAME OK: ok 4592 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4748 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4756 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 4756 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 6702 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 6705 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 7018 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 7023 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+2026-12-12T08:43:15.359Z shot: shot A1-pre-sleep2: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+CAPTURE OK: /root/uvg/l126/run-A1-pre-sleep2-half.png 289054 bytes, fresh
+2026-12-12T08:43:27.722Z shot: shot A1-sleep2: ctl rc=0 png rc=1 [FileNotFoundError: [Errno 2] No such file or directory: '/var/lib/qdev-host/l125-A1-sleep2.ppm']
+FRAME OK: ok 7031 off (listener inode(s) ['8704084'] held by pid 1940003)
+DISPLAY EDGE OK: off at 1797064996.492 (1 edge(s) since 1797064995.649)
+FRAME OK: ok 7031 off (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 7031 off (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 7400 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+2026-12-12T08:45:32.107Z shot: shot A1-wake2: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+CAPTURE OK: /root/uvg/l126/run-A1-wake2-half.png 289977 bytes, fresh
+DISPLAY EDGE OK: on at 1797065119.828 (1 edge(s) since 1797065119.004)
+WS REPORTS OK: 0 new since boot (/Library/Logs/DiagnosticReports present, /Users/dima/Library/Logs/DiagnosticReports present)
+FRAME OK: ok 7404 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+FRAME OK: ok 7567 2880x1800 stride 11520 format 0x20020888 (listener inode(s) ['8704084'] held by pid 1940003)
+ERROR/FAULT CLASSES: 39740 lines, 7284 classes, 174 of the graphics/display stack (recorded, not judged)
+LOG OK: 0 of 0 kernel entries match 'Host command timeout' (0 self record(s) of the query dropped)
+2026-12-12T08:46:42.208Z state: state 104: KNOWN
+PHASE-RC 0 2026-12-12T08:46:43Z

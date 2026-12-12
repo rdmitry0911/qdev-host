@@ -1,0 +1,31 @@
+{
+ "ok": true,
+ "tools": {
+  "/bin/date": "0c7f77e19bc79013bc5bc4e67beea3b9d546d6d09a36799c2eed2693967af8c6",
+  "/sbin/ifconfig": "187af535a8300e69bf6eafda83bdd053243110f6dbe28a56c7769f83e53aa95b",
+  "/usr/bin/awk": "74eca1b2aa59d4af94ad0ba8294ddb544f7db9f1a68d4b0ade2a70ea6c533940",
+  "/usr/bin/caffeinate": "fdd1c163779f87d667b6a4049293e165f2d30b716ca8bff9bed3fe54bc6d1d07",
+  "/usr/bin/cut": "18333d7eacc3e7d01c891957ff48cebda01b4362778c2fcd3da77c5129b4a936",
+  "/usr/bin/defaults": "722121d4b40a6b141484a45e660267f9b079a39e6b9ac0a545b15ec2373ba3d3",
+  "/usr/bin/find": "9cd3b4bbb80ac290fd188172e5fcbc48a6fe10ff3374313e4f01efea0101be1b",
+  "/usr/bin/grep": "e70a05960005b01d94abb0715bddafe20473e5854a6ef461ea12915801596550",
+  "/usr/bin/head": "189b01920af37ff1defbc26fdf2ba4696fdf735f5894a0b1fc6ea3343c782dad",
+  "/usr/bin/kmutil": "2f435e8f872e75e7edcf0ec108f3360e18b1e4123451032062b7c28aa4106b43",
+  "/usr/bin/log": "2fa7b04615546f0964dd1ddedab04a07e3e026f76959e7f44cbd30bfa48a5974",
+  "/usr/bin/osascript": "7e61a052c46d860f5e74a9039b716244041a5825afaf38237bf0302af53fb924",
+  "/usr/bin/perl": "53bce3db7e095b596fa42626b55edc63e3388d7afecf45a0b1ecc5211721c812",
+  "/usr/bin/pgrep": "0d1ffd0bb78cb9e9cba51bb013d67ec48f75bb21eefeec99c7321053fe23fd19",
+  "/usr/bin/pmset": "6061af4d9144c3af682c28f30045c5987f842e3ed9bf470d358d1545d04f80a1",
+  "/usr/bin/sed": "6ac57d91d32dda62f954dbcfe29e43dd55e69946821092b542dbbbe7dca86997",
+  "/usr/bin/shasum": "0812595f981a26f813d98dc380af14d4af427626c9339eda29eb849ae13de1e3",
+  "/usr/bin/stat": "7a0f851abf47184dc85a859e17f276608f41b77259729a91829a0bce20d3b54f",
+  "/usr/bin/sw_vers": "2e5c391fb977b04bb22c360cb35145ca3a10b865db1223d2b25223134f750d77",
+  "/usr/bin/tr": "b8ac76bef7c61d9a462e6054d7887108ea632d250049aa5a2abee0ab906aefb4",
+  "/usr/bin/true": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+  "/usr/bin/wc": "ad2cb3bf11b83cc8d301de5dc0c38b9823e16c0a13a6f89b66a38f05b30a0151",
+  "/usr/bin/who": "bddac321ba6b1f38f108ce8237ea163a0b94392b92f6e7122c06fc8b17a8ebbc",
+  "/usr/sbin/ioreg": "70754e7092ff11e5f0514931ddee0cc02d02dacc5f2d8a7f619ceea4a1f31815",
+  "/usr/sbin/scutil": "91e5606342f18f31132dfcba418a2cc73f3ccb5bc60e5431302d709e0ecc3546",
+  "/usr/sbin/sysctl": "0fb3ea0ef2b943cf56f290628bb26531c36f190094b28e22609d59839f146689"
+ }
+}

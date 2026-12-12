@@ -1,0 +1,15 @@
+{
+ "boot_epoch": 1797063884,
+ "boot_uuid": "6DB9805B-3336-48E2-BD9D-6B78B615858D",
+ "cutoff_guest_epoch": 1797064252,
+ "entries": 0,
+ "icase": false,
+ "matches": 0,
+ "ok": true,
+ "pattern": "Host command timeout",
+ "proc": "kernel",
+ "proc_entries": 0,
+ "self_pred": "eventMessage CONTAINS \"Host command timeout\" AND NOT (process == \"log\" AND subsystem == \"com.apple.log\")",
+ "self_records": 0,
+ "since_guest_epoch": 1797063884.0
+}

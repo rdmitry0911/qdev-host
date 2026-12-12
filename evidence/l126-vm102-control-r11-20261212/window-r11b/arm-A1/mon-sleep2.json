@@ -1,0 +1,13 @@
+{
+ "arm": "A1",
+ "begin": 1797065007.9849677,
+ "display": {
+  "begin": "off",
+  "end": "off",
+  "transitions": []
+ },
+ "end": 1797065118.712222,
+ "phase": "sleep2",
+ "valid": false,
+ "why": "dN 540 < 600"
+}

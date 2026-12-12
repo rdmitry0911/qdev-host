@@ -1,0 +1,1 @@
+{"abs": {"burst1": "pass", "burst2": "pass", "idle1": "pass", "idle2": "pass", "postwake1": "pass", "postwake2": "pass", "sleep1": "pass", "sleep2": "unscored"}, "arm": "A1", "exposure": {"burst1": "ok", "burst2": "ok"}, "stopped": false, "violations": []}

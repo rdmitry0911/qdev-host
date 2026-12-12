@@ -1,0 +1,19 @@
+L126-BEGIN dset
+pmset rc=0
+P| System-wide power settings:
+P| Currently in use:
+P|  powernap             1
+P|  womp                 1
+P|  networkoversleep     0
+P|  sleep                0 (sleep prevented by powerd)
+P|  ttyskeepawake        1
+P|  tcpkeepalive         1
+P|  disksleep            0
+P|  standby              1
+P|  displaysleep         0
+idle rc=0 idleTime=[0]
+autolock rc=1 value=[2026-12-12 10:30:59.606 defaults[1143:10527]  The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUserScreenLocked) does not exist]
+ioreg rc=0
+"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes,"kSCSecuritySessionID"=100002,"kCGSSessionSystemSafeBoot"=No,"kCGSessionLoginDoneKey"=Yes,"kCGSSessionIDKey"=257,"kCGSSessionUserNameKey"="dima","kCGSSessionGroupIDKey"=20,"CGSSessionUniqueSessionUUID"="26BDD6E2-A748-4214-9DA2-E32A38AFD919","kCGSessionLongUserNameKey"="dima","kCGSSessionAuditIDKey"=100002,"kCGSSessionLoginwindowSafeLogin"=No,"kCGSSessionUserIDKey"=502})
+"IOConsoleLocked" = No
+L126-END dset rc=0

@@ -1,0 +1,295 @@
+2026-12-12T10:47:21.419093+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #229740: intx asserts=189507 reasserts=22959 held=63192 suppressed=5608
+2026-12-12T10:47:21.421967+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:21.424075+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:21.441111+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:21.579569+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:21.582654+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=26 pages=1 16x16 fmt=0x52474241
+2026-12-12T10:47:21.879058+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360000: intx asserts=265338 reasserts=57521 held=152183 suppressed=17889
+2026-12-12T10:47:21.905935+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.375846+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #229800: intx asserts=189562 reasserts=22965 held=63203 suppressed=5608
+2026-12-12T10:47:22.377643+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.424758+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.440721+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.472241+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #229860: intx asserts=189619 reasserts=22972 held=63213 suppressed=5609
+2026-12-12T10:47:22.474432+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.583081+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:22.842389+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml] raise_irq #13387620: intx asserts=9851592 reasserts=1673823 held=5209851 suppressed=503905
+2026-12-12T10:47:22.844831+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=64 pages=1 24x24 fmt=0x52474241
+2026-12-12T10:47:22.851561+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=80 pages=1 32x32 fmt=0x52474241
+2026-12-12T10:47:22.853606+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=81 pages=1 19x19 fmt=0x52474241
+2026-12-12T10:47:23.443497+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:23.585060+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360060: intx asserts=265388 reasserts=57539 held=152211 suppressed=17893
+2026-12-12T10:47:23.585446+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:24.032350+02:00 dima-pve uniq-vgpu-qdev-host-select[650660]: 10:47:24.032 vap-hci:   < LE  advertising reports so far: 1348948 (contents not logged)
+2026-12-12T10:47:24.109631+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=88 pages=1 38x38 fmt=0x52474241
+2026-12-12T10:47:24.119653+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=94 pages=1 16x16 fmt=0x52474241
+2026-12-12T10:47:24.122283+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=115 pages=1 38x38 fmt=0x52474241
+2026-12-12T10:47:24.124079+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=120 pages=1 19x19 fmt=0x52474241
+2026-12-12T10:47:24.125789+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=121 pages=1 32x32 fmt=0x52474241
+2026-12-12T10:47:24.126731+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml] raise_irq #13387680: intx asserts=9851648 reasserts=1673827 held=5209859 suppressed=503905
+2026-12-12T10:47:24.127994+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:24694 qmu_mapper_log: [QMU] mapper: MAP surface id=122 pages=1 24x24 fmt=0x52474241
+2026-12-12T10:47:24.337957+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.337957+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=19
+2026-12-12T10:47:24.341383+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.341383+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=15
+2026-12-12T10:47:24.344284+02:00 dima-pve kernel: qcom_geni_serial a98000.serial: serial engine reports 0 RX bytes in!
+2026-12-12T10:47:24.364939+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.365065+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=6
+2026-12-12T10:47:24.373675+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.373734+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=25
+2026-12-12T10:47:24.376784+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #229920: intx asserts=189661 reasserts=22982 held=63241 suppressed=5610
+2026-12-12T10:47:24.385451+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.385510+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=7
+2026-12-12T10:47:24.388753+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.388753+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=27
+2026-12-12T10:47:24.395984+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.396026+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=21
+2026-12-12T10:47:24.418663+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.418663+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=16
+2026-12-12T10:47:24.428559+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.428737+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=9
+2026-12-12T10:47:24.432645+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.432713+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=20
+2026-12-12T10:47:24.440017+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #229980: intx asserts=189701 reasserts=22993 held=63272 suppressed=5613
+2026-12-12T10:47:24.443181+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230040: intx asserts=189723 reasserts=23006 held=63323 suppressed=5615
+2026-12-12T10:47:24.445833+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230100: intx asserts=189755 reasserts=23026 held=63371 suppressed=5619
+2026-12-12T10:47:24.448185+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230160: intx asserts=189783 reasserts=23042 held=63419 suppressed=5622
+2026-12-12T10:47:24.451919+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230220: intx asserts=189819 reasserts=23062 held=63463 suppressed=5628
+2026-12-12T10:47:24.453671+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230280: intx asserts=189843 reasserts=23076 held=63513 suppressed=5632
+2026-12-12T10:47:24.455114+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230340: intx asserts=189848 reasserts=23080 held=63572 suppressed=5632
+2026-12-12T10:47:24.457623+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230400: intx asserts=189877 reasserts=23104 held=63627 suppressed=5632
+2026-12-12T10:47:24.460299+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230460: intx asserts=189914 reasserts=23125 held=63671 suppressed=5636
+2026-12-12T10:47:24.462348+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230520: intx asserts=189930 reasserts=23138 held=63728 suppressed=5637
+2026-12-12T10:47:24.464540+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230580: intx asserts=189956 reasserts=23156 held=63780 suppressed=5639
+2026-12-12T10:47:24.467036+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230640: intx asserts=189973 reasserts=23163 held=63830 suppressed=5641
+2026-12-12T10:47:24.469524+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230700: intx asserts=190007 reasserts=23184 held=63877 suppressed=5644
+2026-12-12T10:47:24.475639+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230760: intx asserts=190043 reasserts=23207 held=63924 suppressed=5644
+2026-12-12T10:47:24.481479+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230820: intx asserts=190073 reasserts=23225 held=63972 suppressed=5646
+2026-12-12T10:47:24.483097+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230880: intx asserts=190089 reasserts=23235 held=64026 suppressed=5646
+2026-12-12T10:47:24.486996+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #230940: intx asserts=190123 reasserts=23251 held=64068 suppressed=5649
+2026-12-12T10:47:24.493123+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231000: intx asserts=190141 reasserts=23259 held=64118 suppressed=5652
+2026-12-12T10:47:24.497315+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231060: intx asserts=190147 reasserts=23262 held=64175 suppressed=5654
+2026-12-12T10:47:24.500683+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231120: intx asserts=190163 reasserts=23270 held=64227 suppressed=5658
+2026-12-12T10:47:24.501837+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:24.501 vap-hci: > VS_0xfdd0                                        0401000201020100000000
+2026-12-12T10:47:24.501837+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:24.501 vap-hci: > LE_Set_Extended_Scan_Enable                      000000000000 [fw]
+2026-12-12T10:47:24.502132+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:24.501 vap-hci:   < CC  LE_Set_Extended_Scan_Enable                  status=0x00 [fw, not forwarded]
+2026-12-12T10:47:24.503821+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231180: intx asserts=190181 reasserts=23282 held=64281 suppressed=5658
+2026-12-12T10:47:24.505227+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231240: intx asserts=190189 reasserts=23288 held=64339 suppressed=5658
+2026-12-12T10:47:24.508710+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231300: intx asserts=190200 reasserts=23293 held=64393 suppressed=5659
+2026-12-12T10:47:24.514747+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231360: intx asserts=190217 reasserts=23300 held=64443 suppressed=5660
+2026-12-12T10:47:24.518533+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231420: intx asserts=190224 reasserts=23303 held=64499 suppressed=5661
+2026-12-12T10:47:24.519459+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231480: intx asserts=190232 reasserts=23309 held=64557 suppressed=5663
+2026-12-12T10:47:24.521456+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231540: intx asserts=190248 reasserts=23322 held=64614 suppressed=5663
+2026-12-12T10:47:24.522997+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231600: intx asserts=190256 reasserts=23329 held=64673 suppressed=5663
+2026-12-12T10:47:24.527132+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231660: intx asserts=190268 reasserts=23335 held=64727 suppressed=5664
+2026-12-12T10:47:24.529370+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231720: intx asserts=190278 reasserts=23342 held=64784 suppressed=5664
+2026-12-12T10:47:24.538191+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231780: intx asserts=190294 reasserts=23349 held=64835 suppressed=5667
+2026-12-12T10:47:24.540296+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231840: intx asserts=190321 reasserts=23363 held=64882 suppressed=5669
+2026-12-12T10:47:24.542023+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231900: intx asserts=190329 reasserts=23369 held=64940 suppressed=5671
+2026-12-12T10:47:24.542857+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #231960: intx asserts=190329 reasserts=23369 held=65000 suppressed=5671
+2026-12-12T10:47:24.547399+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232020: intx asserts=190343 reasserts=23376 held=65053 suppressed=5672
+2026-12-12T10:47:24.550750+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232080: intx asserts=190363 reasserts=23389 held=65106 suppressed=5675
+2026-12-12T10:47:24.552049+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232140: intx asserts=190382 reasserts=23404 held=65162 suppressed=5676
+2026-12-12T10:47:24.553199+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232200: intx asserts=190406 reasserts=23421 held=65215 suppressed=5679
+2026-12-12T10:47:24.555079+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232260: intx asserts=190441 reasserts=23436 held=65255 suppressed=5687
+2026-12-12T10:47:24.557336+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232320: intx asserts=190469 reasserts=23456 held=65307 suppressed=5690
+2026-12-12T10:47:24.558982+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232380: intx asserts=190502 reasserts=23473 held=65351 suppressed=5693
+2026-12-12T10:47:24.560636+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232440: intx asserts=190531 reasserts=23494 held=65403 suppressed=5696
+2026-12-12T10:47:24.562723+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232500: intx asserts=190569 reasserts=23517 held=65448 suppressed=5700
+2026-12-12T10:47:24.564794+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232560: intx asserts=190601 reasserts=23537 held=65496 suppressed=5703
+2026-12-12T10:47:24.567277+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] raise_irq #232620: intx asserts=190636 reasserts=23557 held=65541 suppressed=5707
+2026-12-12T10:47:24.569921+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.569921+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=18
+2026-12-12T10:47:24.570443+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570443+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=26
+2026-12-12T10:47:24.570524+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570524+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=11
+2026-12-12T10:47:24.570567+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570567+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=13
+2026-12-12T10:47:24.570658+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570674+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=4
+2026-12-12T10:47:24.570728+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570741+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=22
+2026-12-12T10:47:24.570915+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.570915+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=8
+2026-12-12T10:47:24.571050+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.571050+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=23
+2026-12-12T10:47:24.571097+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.571109+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=17
+2026-12-12T10:47:24.572867+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.572884+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=5
+2026-12-12T10:47:24.573096+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573110+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=1
+2026-12-12T10:47:24.573146+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573160+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=2
+2026-12-12T10:47:24.573196+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573196+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=12
+2026-12-12T10:47:24.573241+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573253+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=10
+2026-12-12T10:47:24.573408+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573420+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=24
+2026-12-12T10:47:24.573472+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.573484+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=3
+2026-12-12T10:47:24.574187+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:16787 qmu_p0_dispatch_native_child: [QMU] KICK ch3: DELETE_TASK (arm64 stock: child FIFO task lifecycle)
+2026-12-12T10:47:24.574201+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:18029 qmu_task_lifecycle_cmd: [QMU] ROOT: DELETE_TASK id=14
+2026-12-12T10:47:24.597574+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:25.605299+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360120: intx asserts=265432 reasserts=57551 held=152239 suppressed=17896
+2026-12-12T10:47:25.605910+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:26.046925+02:00 dima-pve sshd-session[1993335]: Accepted publickey for root from 10.30.0.25 port 56506 ssh2: ED25519 SHA256:vaH8xHQglS+/opisnY44vpJp6YBitEeixpnAdA9dETA
+2026-12-12T10:47:26.047763+02:00 dima-pve sshd-session[1993335]: pam_unix(sshd:session): session opened for user root(uid=0) by root(uid=0)
+2026-12-12T10:47:26.050009+02:00 dima-pve systemd-logind[1667]: New session 9204 of user root.
+2026-12-12T10:47:26.066930+02:00 dima-pve systemd[1]: Started session-9204.scope - Session 9204 of User root.
+2026-12-12T10:47:26.263412+02:00 dima-pve sshd-session[1993357]: Received disconnect from 10.30.0.25 port 56506:11: disconnected by user
+2026-12-12T10:47:26.263492+02:00 dima-pve sshd-session[1993357]: Disconnected from user root 10.30.0.25 port 56506
+2026-12-12T10:47:26.264146+02:00 dima-pve sshd-session[1993335]: pam_unix(sshd:session): session closed for user root
+2026-12-12T10:47:26.265781+02:00 dima-pve systemd[1]: session-9204.scope: Deactivated successfully.
+2026-12-12T10:47:26.266300+02:00 dima-pve systemd-logind[1667]: Session 9204 logged out. Waiting for processes to exit.
+2026-12-12T10:47:26.267045+02:00 dima-pve systemd-logind[1667]: Removed session 9204.
+2026-12-12T10:47:26.429389+02:00 dima-pve pvedaemon[1824355]: <root@pam> successful auth for user 'root@pam'
+2026-12-12T10:47:26.615208+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:26.920270+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360180: intx asserts=265476 reasserts=57565 held=152269 suppressed=17900
+2026-12-12T10:47:26.950746+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:27.629900+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:28.634162+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360240: intx asserts=265520 reasserts=57577 held=152297 suppressed=17906
+2026-12-12T10:47:28.637037+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:29.186973+02:00 dima-pve qsm-pve-direct-terminal[3456]: qsm-direct-terminal: media health video_fps=59.7 queue=0 drops=47 overflows=9 waiting_idr=0 remote_lost=0 loss_fraction=0 rtt_ms=6 bitrate_kbps=8000 maximum_kbps=8000 paced_packets=717738 paced_bytes=372917759 ui_on=1 ui_kbps=0.0 ui_pending=0 ui_clears=0 ui_decode_pending=109 ui_buffered=0 ui_gaps=0 ui_copies=0 ui_overflows=48 ui_flow_lost=0 ui_stream=219720 ui_window=65536 ui_rate=49782 ui_capacity=0 regions=1 input_leased=1 input_snapshots=1364 input_expired_keys=0 input_hold_max_ms=0 input_client_hold_max_ms=0 input_event_delay_max_ms=0 input_atomic_taps=0 input_atomic_clicks=1 input_expired_buttons=0
+2026-12-12T10:47:29.583250+02:00 dima-pve sshd-session[1993475]: Accepted publickey for root from 10.30.0.25 port 60182 ssh2: ED25519 SHA256:vaH8xHQglS+/opisnY44vpJp6YBitEeixpnAdA9dETA
+2026-12-12T10:47:29.584077+02:00 dima-pve sshd-session[1993475]: pam_unix(sshd:session): session opened for user root(uid=0) by root(uid=0)
+2026-12-12T10:47:29.585607+02:00 dima-pve systemd-logind[1667]: New session 9205 of user root.
+2026-12-12T10:47:29.591891+02:00 dima-pve systemd[1]: Started session-9205.scope - Session 9205 of User root.
+2026-12-12T10:47:29.647311+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:29.717226+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360300: intx asserts=265570 reasserts=57592 held=152322 suppressed=17910
+2026-12-12T10:47:29.814004+02:00 dima-pve sshd-session[1993494]: Received disconnect from 10.30.0.25 port 60182:11: disconnected by user
+2026-12-12T10:47:29.814099+02:00 dima-pve sshd-session[1993494]: Disconnected from user root 10.30.0.25 port 60182
+2026-12-12T10:47:29.814798+02:00 dima-pve sshd-session[1993475]: pam_unix(sshd:session): session closed for user root
+2026-12-12T10:47:29.816294+02:00 dima-pve systemd[1]: session-9205.scope: Deactivated successfully.
+2026-12-12T10:47:29.816692+02:00 dima-pve systemd-logind[1667]: Session 9205 logged out. Waiting for processes to exit.
+2026-12-12T10:47:29.817374+02:00 dima-pve systemd-logind[1667]: Removed session 9205.
+2026-12-12T10:47:30.656890+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:30.689641+02:00 dima-pve qsm-pve-direct-terminal[1906158]: QSM_DIRECT_MEDIA_HEALTH encoded_frames=11083 errors=0 display_failed=no latest_frame_published=14096 latest_frame_consumed=11083 latest_frame_dropped=3013 dmabuf_readback_samples=0 dmabuf_scanouts=0 dmabuf_updates=0 dmabuf_coalesced_scanouts=0 dmabuf_readback_mean_us=0 dmabuf_readback_max_us=0 cursor_definitions=10 cursor_moves=143 source_frames=11083 idr_requests=16 source_luma_min=0 source_luma_max=255 source_luma_mean=164 source_nonblack_samples=45424640 source_samples=45473589 video_access_units=210935 video_records=263145 video_send_failures=0 cursor_records=147 cursor_shape_records=9 audio_listener=failed audio_streams=0 audio_writes=0 audio_frames=0 audio_submissions=0 audio_rejected=0 microphone=none microphone_frames_in=0 microphone_frames_out=0 recent_error=none
+2026-12-12T10:47:31.027818+02:00 dima-pve sshd-session[1993519]: Accepted publickey for root from 10.98.0.1 port 33566 ssh2: ED25519 SHA256:i2anvU1DhSiCE+cDyG82HP9dWnZlBJ1l+R3y5jp48eI
+2026-12-12T10:47:31.028857+02:00 dima-pve sshd-session[1993519]: pam_unix(sshd:session): session opened for user root(uid=0) by root(uid=0)
+2026-12-12T10:47:31.030991+02:00 dima-pve systemd-logind[1667]: New session 9206 of user root.
+2026-12-12T10:47:31.036923+02:00 dima-pve systemd[1]: Started session-9206.scope - Session 9206 of User root.
+2026-12-12T10:47:31.063841+02:00 dima-pve kernel: GPT:Primary header thinks Alt. header is not at the end of the disk.
+2026-12-12T10:47:31.063925+02:00 dima-pve kernel: GPT:97656249 != 97656831
+2026-12-12T10:47:31.063935+02:00 dima-pve kernel: GPT:Alternate GPT header not at the end of the disk.
+2026-12-12T10:47:31.063945+02:00 dima-pve kernel: GPT:97656249 != 97656831
+2026-12-12T10:47:31.063952+02:00 dima-pve kernel: GPT: Use GNU Parted to correct GPT errors.
+2026-12-12T10:47:31.063960+02:00 dima-pve kernel:  zd128: p1 p2 p3
+2026-12-12T10:47:31.151879+02:00 dima-pve kernel: tap102i0: left allmulticast mode
+2026-12-12T10:47:31.151949+02:00 dima-pve kernel: vmbr1: port 4(tap102i0) entered disabled state
+2026-12-12T10:47:31.173250+02:00 dima-pve qmeventd[1677]: read: Connection reset by peer
+2026-12-12T10:47:31.173552+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=16 part=1 more=0] qdev-host: qmp: QEMU closed the connection; input is dropped until it is back [W6-END]
+2026-12-12T10:47:31.173914+02:00 dima-pve systemd[1]: session-8998.scope: Deactivated successfully.
+2026-12-12T10:47:31.174133+02:00 dima-pve systemd[1]: session-8998.scope: Consumed 1min 15.148s CPU time, 280.6M memory peak.
+2026-12-12T10:47:31.174429+02:00 dima-pve systemd-logind[1667]: Removed session 8998.
+2026-12-12T10:47:31.206579+02:00 dima-pve python3[1092363]: 10:47:31 guests with osxpve-xhci: ['101', '104']
+2026-12-12T10:47:31.319396+02:00 dima-pve sshd-session[1993552]: Received disconnect from 10.98.0.1 port 33566:11: disconnected by user
+2026-12-12T10:47:31.319474+02:00 dima-pve sshd-session[1993552]: Disconnected from user root 10.98.0.1 port 33566
+2026-12-12T10:47:31.320113+02:00 dima-pve sshd-session[1993519]: pam_unix(sshd:session): session closed for user root
+2026-12-12T10:47:31.321860+02:00 dima-pve systemd[1]: session-9206.scope: Deactivated successfully.
+2026-12-12T10:47:31.322974+02:00 dima-pve systemd-logind[1667]: Session 9206 logged out. Waiting for processes to exit.
+2026-12-12T10:47:31.323267+02:00 dima-pve systemd-logind[1667]: Removed session 9206.
+2026-12-12T10:47:31.370866+02:00 dima-pve uniq-vgpu-qdev-host-select[1940471]: qdev-host: v-aux: reset type 1
+2026-12-12T10:47:31.371092+02:00 dima-pve uniq-vgpu-qdev-host-select[1940317]: qdev-host: v-aux: reset type 1
+2026-12-12T10:47:31.371092+02:00 dima-pve uniq-vgpu-qdev-host-select[1940317]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371199+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] client connection lost: stopping the device
+2026-12-12T10:47:31.371199+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] quit stop phase begin
+2026-12-12T10:47:31.371199+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_gl_supervisor.inc:652 stop_and_destroy: [QMU] [GLSRV] supervisor stopped: doorbells ctl=0 ctx=0 ignored=0 page=0; ctl records=0 errors=0 sleeps=0 wakes=0; registrations=0 teardowns=0; workers spawned=0 failed=0 lost=0 crashed=0 watchdog_kills=0 shutdown=0; contexts created=0 refused=0 destroyed=0; staging registered=0 queued=0 released=0; surface requests=0 refused=0; handovers captured=0 adopted=0
+2026-12-12T10:47:31.371270+02:00 dima-pve uniq-vgpu-qdev-host-select[1940396]: qdev-host: v-airport: reset type 1
+2026-12-12T10:47:31.371270+02:00 dima-pve uniq-vgpu-qdev-host-select[1940396]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371525+02:00 dima-pve uniq-vgpu-qdev-host-select[1940282]: qdev-host: v-aux: reset type 1
+2026-12-12T10:47:31.371525+02:00 dima-pve uniq-vgpu-qdev-host-select[1940282]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371645+02:00 dima-pve uniq-vgpu-qdev-host-select[1940007]: qdev-host: v-aux: reset type 1
+2026-12-12T10:47:31.371645+02:00 dima-pve uniq-vgpu-qdev-host-select[1940007]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371745+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: qdev-host: v-airport: reset type 1
+2026-12-12T10:47:31.371745+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:31.370 vap-hci: > Reset                                            [fw: device reset]
+2026-12-12T10:47:31.371745+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:31.370 vap-hci:   < CC  Reset                                        status=0x00 [fw, not forwarded]
+2026-12-12T10:47:31.371745+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371877+02:00 dima-pve uniq-vgpu-qdev-host-select[1940351]: qdev-host: v-aux: reset type 1
+2026-12-12T10:47:31.371877+02:00 dima-pve uniq-vgpu-qdev-host-select[1940351]: qdev-host: v-aux: warning: battery: device reset: host inhibitor released
+2026-12-12T10:47:31.371877+02:00 dima-pve uniq-vgpu-qdev-host-select[1940351]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.371978+02:00 dima-pve uniq-vgpu-qdev-host-select[1940471]: qdev-host: client detached, device state kept, waiting for the next client
+2026-12-12T10:47:31.372257+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:2863 qmu_release_command_quarantines: [QMU] QUARANTINE_CLOSE where=stop task=-1 released_rows=0
+2026-12-12T10:47:31.373112+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] SUBMIT_FENCE_RECEIPT created=66 reused=170890 mirror_destroyed=0 prepare=3505 post_main=3424 one_shot=5 one_shot_returned=5
+2026-12-12T10:47:31.373112+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] SNAPSHOT_ARENA_RECEIPT slices=541886 chunks_created=2 chunks_reused=8
+2026-12-12T10:47:31.373112+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] ORDINARY_SETTER_RECEIPT calls=1194281 skips=54 moves=194 reused=739486
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] ORDINARY_PRODUCER_RECEIPT window_max=12 trims=12131 ancestry_max=54 pruned=223502
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] UBO_BIND_RECEIPT event=summary where=end direct=0 aligned_copy=0 aligned_copy_bytes=0 refused_compute=0 refused_graphics=0 refused_stage_limit=0
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] MEMORY_PLACEMENT_RECEIPT type=0 flags=0x7 blocks=3 block_mb=768 allocations=4
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] quit stop phase done ms=2
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][CORE] [QMU-VK] MEMORY_PLACEMENT_RECEIPT type=1 flags=0xf blocks=1 block_mb=64 allocations=2
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][RESOURCE] PLACEHOLDER_SET receipt when=exit render_pipelines=0
+2026-12-12T10:47:31.373152+02:00 dima-pve qdev-host[1940003]: [ML][WARN][RESOURCE] PLACEHOLDER_SET when=exit buffer=1 image_2d=1 image_3d=1 image_cube=1 allocations=4 requests=18243
+2026-12-12T10:47:31.376430+02:00 dima-pve systemd[1]: 102.scope: Deactivated successfully.
+2026-12-12T10:47:31.376667+02:00 dima-pve systemd[1]: 102.scope: Consumed 8min 28.784s CPU time, 7.9G memory peak.
+2026-12-12T10:47:31.421202+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml] exit after the lost connection (exit-on-disconnect)
+2026-12-12T10:47:31.421202+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][memory] dma_unregister iova=0x90a0000 len=0x1000 regions=1
+2026-12-12T10:47:31.421202+02:00 dima-pve qdev-host[1940003]: [uniq-vgpu-ml][memory] dma_unregister iova=0x40000000 len=0x200000000 regions=0
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=17 part=1 more=0] qdev-host: client detached; the plugin cannot serve another client (QDP_RESET_EXIT): exiting [W6-END]
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: kms: eDP-1 2880x1800@120: flips 0 (0.0/s), damage->vblank avg 0.00 ms max 0.00 ms, copy avg 0.000 ms max 0.000 ms, 0.0 MB copied
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=18 part=1 more=0] qdev-host: stats: ticks 0 (damaged 0, poll 30 Hz), compare avg 0.000 ms max 0.000 ms, process cpu 61.97s user 23.24s sys [W6-END]
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=19 part=1 more=0] qdev-host: stats: v2: frames 7705 (frame_ready 7705), seq 7706, irqs 190670 (dropped 0), dma 0 regions 0 MiB, quiesce 4, cursor 12/22, flips 7699 [W6-END]
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=20 part=1 more=0] qdev-host: stats: plugin intx_fail_total=0 intx_fail_episode=0 intx_fail_open=0 intx_fail_in_episode=0 intx_fail_last_errno=0 intx_fail_last_path=none intx_fail_last_seq=0 intx_fail_last_asserts=0 intx_asserted=0 intx_masked=0 intx_trigger_index=none intx_line_gen=4 intx_fail_last_gen=0 [W6-END]
+2026-12-12T10:47:31.421318+02:00 dima-pve qdev-host[1940003]: [W6 host level=2 seq=21 part=1 more=0] qdev-host: stats: log admission: waits 0 refused 0 max 0.000 ms [W6-END]
+2026-12-12T10:47:31.525348+02:00 dima-pve qmeventd[1993576]: Starting cleanup for 102
+2026-12-12T10:47:31.582210+02:00 dima-pve uniq-vgpu-qdev-host-select[1940351]: qdev-host: terminating
+2026-12-12T10:47:31.582241+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-bat0.service - qdev-host device 102-bat0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.600877+02:00 dima-pve systemd[1]: qdev-host-device@102-bat0.service: Deactivated successfully.
+2026-12-12T10:47:31.601047+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-bat0.service - qdev-host device 102-bat0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.601154+02:00 dima-pve systemd[1]: qdev-host-device@102-bat0.service: Consumed 2.254s CPU time, 5.1M memory peak.
+2026-12-12T10:47:31.608454+02:00 dima-pve uniq-vgpu-qdev-host-select[1940317]: qdev-host: terminating
+2026-12-12T10:47:31.608593+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-bl0.service - qdev-host device 102-bl0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.610123+02:00 dima-pve systemd[1]: qdev-host-device@102-bl0.service: Deactivated successfully.
+2026-12-12T10:47:31.610337+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-bl0.service - qdev-host device 102-bl0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.610465+02:00 dima-pve systemd[1]: qdev-host-device@102-bl0.service: Consumed 1.842s CPU time, 3.2M memory peak.
+2026-12-12T10:47:31.618680+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: qdev-host: terminating
+2026-12-12T10:47:31.618680+02:00 dima-pve uniq-vgpu-qdev-host-select[1940438]: 10:47:31.618 vap-hci: stop: 231 commands (163 vendor), ACL in 0 out 0, SCO in 0 out 0, ISO in 0 out 0, advertising reports 0
+2026-12-12T10:47:31.618662+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-bt0.service - qdev-host device 102-bt0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.666405+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:31.678592+02:00 dima-pve systemd[1]: qdev-host-device@102-bt0.service: Deactivated successfully.
+2026-12-12T10:47:31.678799+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-bt0.service - qdev-host device 102-bt0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.679004+02:00 dima-pve systemd[1]: qdev-host-device@102-bt0.service: Consumed 1.709s CPU time, 3.5M memory peak.
+2026-12-12T10:47:31.687377+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-gpu0r.service - qdev-host device 102-gpu0r (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.698753+02:00 dima-pve systemd[1]: qdev-host-device@102-gpu0r.service: Deactivated successfully.
+2026-12-12T10:47:31.698922+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-gpu0r.service - qdev-host device 102-gpu0r (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.699029+02:00 dima-pve systemd[1]: qdev-host-device@102-gpu0r.service: Consumed 1min 25.569s CPU time, 1.8G memory peak.
+2026-12-12T10:47:31.705170+02:00 dima-pve uniq-vgpu-qdev-host-select[1940282]: qdev-host: terminating
+2026-12-12T10:47:31.705253+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-kb0.service - qdev-host device 102-kb0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.713144+02:00 dima-pve systemd[1]: qdev-host-device@102-kb0.service: Deactivated successfully.
+2026-12-12T10:47:31.713333+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-kb0.service - qdev-host device 102-kb0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.713459+02:00 dima-pve systemd[1]: qdev-host-device@102-kb0.service: Consumed 1.706s CPU time, 3.3M memory peak.
+2026-12-12T10:47:31.720926+02:00 dima-pve uniq-vgpu-qdev-host-select[1940471]: qdev-host: terminating
+2026-12-12T10:47:31.721034+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-snd0.service - qdev-host device 102-snd0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.722510+02:00 dima-pve systemd[1]: qdev-host-device@102-snd0.service: Deactivated successfully.
+2026-12-12T10:47:31.722687+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-snd0.service - qdev-host device 102-snd0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.722808+02:00 dima-pve systemd[1]: qdev-host-device@102-snd0.service: Consumed 3.515s CPU time, 4.2M memory peak.
+2026-12-12T10:47:31.730344+02:00 dima-pve uniq-vgpu-qdev-host-select[1940007]: qdev-host: terminating
+2026-12-12T10:47:31.730373+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-tp0.service - qdev-host device 102-tp0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.733046+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360360: intx asserts=265612 reasserts=57613 held=152361 suppressed=17915
+2026-12-12T10:47:31.742256+02:00 dima-pve systemd[1]: qdev-host-device@102-tp0.service: Deactivated successfully.
+2026-12-12T10:47:31.742443+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-tp0.service - qdev-host device 102-tp0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.742585+02:00 dima-pve systemd[1]: qdev-host-device@102-tp0.service: Consumed 1.690s CPU time, 3M memory peak.
+2026-12-12T10:47:31.748307+02:00 dima-pve uniq-vgpu-qdev-host-select[1940396]: qdev-host: terminating
+2026-12-12T10:47:31.748356+02:00 dima-pve systemd[1]: Stopping qdev-host-device@102-wifi0.service - qdev-host device 102-wifi0 (out-of-process PCI device for a Proxmox VM)...
+2026-12-12T10:47:31.749504+02:00 dima-pve systemd[1]: qdev-host-device@102-wifi0.service: Deactivated successfully.
+2026-12-12T10:47:31.749634+02:00 dima-pve systemd[1]: Stopped qdev-host-device@102-wifi0.service - qdev-host device 102-wifi0 (out-of-process PCI device for a Proxmox VM).
+2026-12-12T10:47:31.749712+02:00 dima-pve systemd[1]: qdev-host-device@102-wifi0.service: Consumed 1.581s CPU time, 2.3M memory peak.
+2026-12-12T10:47:31.823038+02:00 dima-pve qmeventd[1993576]: Finished cleanup for 102
+2026-12-12T10:47:31.956501+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:32.181821+02:00 dima-pve sshd-session[1993597]: Accepted publickey for root from 10.98.0.1 port 33568 ssh2: ED25519 SHA256:i2anvU1DhSiCE+cDyG82HP9dWnZlBJ1l+R3y5jp48eI
+2026-12-12T10:47:32.182915+02:00 dima-pve sshd-session[1993597]: pam_unix(sshd:session): session opened for user root(uid=0) by root(uid=0)
+2026-12-12T10:47:32.184935+02:00 dima-pve systemd-logind[1667]: New session 9207 of user root.
+2026-12-12T10:47:32.192905+02:00 dima-pve systemd[1]: Started session-9207.scope - Session 9207 of User root.
+2026-12-12T10:47:32.233114+02:00 dima-pve qdev-host[650454]: [uniq-vgpu-ml] raise_irq #13387740: intx asserts=9851697 reasserts=1673836 held=5209879 suppressed=503908
+2026-12-12T10:47:32.250154+02:00 dima-pve osxpve-avp-rtc[1635]: VM 102: QEMU 1940176 ended; waiting for the next
+2026-12-12T10:47:32.426719+02:00 dima-pve pvedaemon[1401729]: <root@pam> successful auth for user 'root@pam'
+2026-12-12T10:47:32.569878+02:00 dima-pve sshd-session[1993658]: Received disconnect from 10.98.0.1 port 33568:11: disconnected by user
+2026-12-12T10:47:32.569945+02:00 dima-pve sshd-session[1993658]: Disconnected from user root 10.98.0.1 port 33568
+2026-12-12T10:47:32.570571+02:00 dima-pve sshd-session[1993597]: pam_unix(sshd:session): session closed for user root
+2026-12-12T10:47:32.571952+02:00 dima-pve systemd[1]: session-9207.scope: Deactivated successfully.
+2026-12-12T10:47:32.572332+02:00 dima-pve systemd-logind[1667]: Session 9207 logged out. Waiting for processes to exit.
+2026-12-12T10:47:32.572888+02:00 dima-pve systemd-logind[1667]: Removed session 9207.
+2026-12-12T10:47:32.679188+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=0
+2026-12-12T10:47:32.994475+02:00 dima-pve qdev-host[1887823]: [uniq-vgpu-ml] raise_irq #360420: intx asserts=265656 reasserts=57633 held=152397 suppressed=17919

@@ -1,0 +1,139 @@
+L126-BEGIN drv
+No variant specified, falling back to release
+    1  114 0                  0          0          com.apple.kpi.bsd (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    2   13 0                  0          0          com.apple.kpi.dsep (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    3  125 0                  0          0          com.apple.kpi.iokit (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    4  129 0                  0          0          com.apple.kpi.libkern (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    5  117 0                  0          0          com.apple.kpi.mach (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    6   95 0                  0          0          com.apple.kpi.private (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    7   76 0                  0          0          com.apple.kpi.unsupported (25.4.0) 40AB8DEA-A768-3807-B08E-3EB842F2795A <>
+    8   17 0xfffffff00773f5a0 0x1e9b0    0x1e9b0    com.apple.kec.corecrypto (26.0) 0B130D5E-A8AB-3ADF-ABDB-B66594F61D4F <7 6 5 4 3 1>
+    9    0 0xfffffff0071f78e0 0x51f      0x51f      com.apple.kec.AppleEncryptedArchive (1) DCD7681C-F967-35B7-865E-2E5CDEBC6A6C <8 6 5 4>
+   10    0 0xfffffff0073b66f0 0x4a0      0x4a0      com.apple.kec.Compression (1.0) 26C63897-923C-3F7D-BFD5-95EC725740A0 <8 6 5 4>
+   11    2 0xfffffff00764ffc0 0x7078     0x7078     com.apple.kec.Libm (1) 420C6DBE-F8F0-39EA-86BE-E58E80005156 <4>
+   12    0 0xfffffff0077710a0 0xd4d      0xd4d      com.apple.kec.pthread (1) 89A0C193-9EB4-31CC-9153-31B9685406A7 <7 6 5 4 3 1>
+   13    5 0xfffffff00755d660 0xbbf      0xbbf      com.apple.iokit.IOCryptoAcceleratorFamily (1.0.1) FAFDB1E1-10DB-3AF8-B5DA-62B0DF38661D <7 5 4 3 1>
+   14    2 0xfffffff0073c5d70 0x4120     0x4120     com.apple.kext.CoreTrust (1) 57E15952-9259-34DF-AF2F-2C519092329A <8 6 4>
+   15    5 0xfffffff007204520 0x1110b    0x1110b    com.apple.security.AppleImage4 (7.0.0) 08B3A680-29D7-37C6-81AA-C61A3B49C81F <14 13 8 7 6 5 4 3 2 1>
+   16    7 0xfffffff0073b6b90 0x3e67     0x3e67     com.apple.iokit.CoreAnalyticsFamily (1) 2DB7AFBD-4AD8-32A9-9C49-BE889D959F2B <7 6 5 4 3 1>
+   17   10 0xfffffff0072d9540 0x1e1a2    0x1e1a2    com.apple.driver.AppleMobileFileIntegrity (1.0.5) 4194BDA2-96B7-3224-95D8-DA796CC129D0 <16 15 14 8 7 6 5 4 3 2 1>
+   18    2 0xfffffff0072d6fa0 0x547      0x547      com.apple.kext.AppleMatch (1.0.0d1) 3DD2C0C9-3671-372B-849C-29BC488769B5 <6 4 3 1>
+   19   17 0xfffffff0075c0ce0 0x2100     0x2100     com.apple.iokit.IOStorageFamily (2.1) AA8C81ED-995B-3A0A-8879-A3B1BC904718 <7 6 5 4 3 1>
+   20    2 0xfffffff007665ab0 0x295ed    0x295ed    com.apple.security.sandbox (300.0) 3D4C8352-9B6D-3729-964E-13ABF93E924B <19 18 17 8 7 6 5 4 3 2 1>
+   21    2 0xfffffff00765a110 0xf91      0xf91      com.apple.security.quarantine (4) 2615DF7A-56E3-36CD-8218-4A5A6BB44BB5 <20 18 7 6 5 4 3 2 1>
+   22    0 0xfffffff007343ff0 0x3242     0x3242     com.apple.AppleSystemPolicy (2.0.0) ABFFD77B-457A-3F56-BB10-6AC8CA5257F4 <21 20 17 7 6 5 4 3 2 1>
+   23    9 0xfffffff0075afdc0 0xb66      0xb66      com.apple.iokit.IOReportFamily (47) B53BE23F-34ED-35B3-9E6C-12B7BECC2267 <6 5 4 3>
+   24    1 0xfffffff0075c0000 0xce0      0xce0      com.apple.iokit.IOSlowAdaptiveClockingFamily (1.0.0) 40297A9F-D16E-32E7-8449-DD899A536D5C <7 6 5 4 3 1>
+   25   25 0xfffffff0071215f0 0x102bb    0x102bb    com.apple.driver.AppleARMPlatform (1.0.2) 5DA29013-052B-37DE-83A7-BE38F6B2243F <24 23 19 7 6 5 4 3 1>
+   26    1 0xfffffff0071ccf40 0x16d3     0x16d3     com.apple.driver.AppleCallbackPowerSource (1) 9D0B3CD3-5768-33A2-89D4-4B20488EC700 <6 5 4 3 1>
+   27   15 0xfffffff007582b30 0xbaf0     0xbaf0     com.apple.iokit.IOHIDFamily (2.0.0) 229B514E-7C44-36A3-BCE3-6C21583A996D <23 16 7 6 5 4 3 2 1>
+   28   10 0xfffffff00759a9d0 0x1914     0x1914     com.apple.iokit.IONetworkingFamily (3.4) D36B64AF-E4D2-38E4-A527-C387654F0E37 <7 6 5 4 3 1>
+   29   16 0xfffffff00759dc10 0xd950     0xd950     com.apple.iokit.IOPCIFamily (2.9) E3540044-23A0-3B77-96F2-1844B7F45DD7 <7 6 5 4 3>
+   30    4 0xfffffff0075b9090 0xdd0      0xdd0      com.apple.iokit.IOSerialFamily (11) 8AC70993-EA05-37FC-932A-F09FF7ADEDF0 <7 6 5 4 3 1>
+   31    2 0xfffffff0073a5a80 0x2538     0x2538     com.apple.driver.AppleVirtIO (248) B1B54420-90EA-313C-BF52-681489729273 <30 29 28 27 19 6 5 4 3 1>
+   32    1 0xfffffff0073a7fc0 0x394c     0x394c     com.apple.iokit.AppleVirtIOStorage (1.0.0) 03A221E7-ACE4-3DF7-9C25-AF6AB2A98ABF <31 29 25 19 7 6 5 4 3 1>
+   33    1 0xfffffff00759c2f0 0x191a     0x191a     com.apple.driver.mDNSOffloadUserClient (1.0.1b8) E4AB29C2-7BA6-34A0-B865-F96EC09D4562 <28 6 4 3 1>
+   34    5 0xfffffff0075b9e60 0x5a90     0x5a90     com.apple.iokit.IOSkywalkFamily (1.0) B208E930-FBAB-3E86-A1F0-2FAFABFBCD85 <33 28 7 6 5 4 3 1>
+   35    1 0xfffffff007307320 0x20d8     0x20d8     com.apple.driver.AppleOnboardSerial (1.0) EA0CC4BD-3400-36E6-96B1-AF7A50D89A35 <34 30 7 5 4 3 1>
+   36    5 0xfffffff00751a510 0x22316    0x22316    com.apple.iokit.IOAccessoryManager (1.0.0) F1FDCFE6-077C-3359-A689-0707BC8A2E99 <35 30 27 25 7 6 5 4 3 1>
+   37    9 0xfffffff0073527c0 0xa8f      0xa8f      com.apple.driver.usb.AppleUSBCommon (1.0) 5F22D213-9C56-338A-A301-81CA7A43CFF6 <5 4 3 1>
+   38    1 0xfffffff0075fc770 0x50a1     0x50a1     com.apple.iokit.IOUSBDeviceFamily (2.0.0) 7A310939-B957-3319-A01F-C0A6AA43E0DD <37 6 5 4 3 1>
+   39    1 0xfffffff0073ab910 0x79f4     0x79f4     com.apple.driver.AppleVirtualPlatform (1) 67774D84-A3A3-3881-9B04-8806394E68A1 <38 36 32 31 30 29 27 26 25 19 17 13 8 7 6 5 4 3 1>
+   40    1 0xfffffff0073d9050 0x3f700    0x3f700    com.apple.driver.FairPlayIOKit (72.14.0) 7A54D5D6-2CBB-35DF-A748-307B73BA164F <7 6 5 4 3 1>
+   41    0 0xfffffff0071df520 0x3df0     0x3df0     com.apple.driver.AppleDiskImages2 (524.100.22) 446C3CC3-54D1-3312-ADB9-AB173F86E4B2 <19 6 5 4 3 1>
+   42    2 0xfffffff0071e3a60 0x1b04     0x1b04     com.apple.driver.AppleEffaceableStorage (1.0) 13F7B04D-6219-3DFE-B22E-EE5A4EBDA4C8 <7 5 4 3 1>
+   43    0 0xfffffff0071f7e00 0xa56      0xa56      com.apple.driver.AppleFDEKeyStore (28.30) 875F2423-A08F-3F56-B764-9A55FFFF6B72 <42 8 7 6 5 4 3 1>
+   44    1 0xfffffff0075af560 0x854      0x854      com.apple.iokit.IORSMFamily (1) 777EE8B2-210A-34E6-BD4A-25E9B8D53536 <5 4 3 1>
+   45    0 0xfffffff007317200 0xc92      0xc92      com.apple.driver.AppleRSMChannel (1) DB26E4B0-6842-32CB-8F30-EA994A7E85EE <44 6 5 4 3 1>
+   46    3 0xfffffff00755e220 0x25a0     0x25a0     com.apple.driver.IODARTFamily (1) 75BA2862-F084-3A44-9F4A-F62DFEE6DADE <25 6 5 4 3 1>
+   47    0 0xfffffff00734d210 0x1480     0x1480     com.apple.driver.AppleUIO (1) 4B0B2EFB-8A32-3214-B7C8-CC6C25E1C677 <46 29 6 5 4 3 1>
+   48    2 0xfffffff007371350 0x19fa8    0x19fa8    com.apple.driver.AppleVPCredentialManager (1.0) C2755B33-E8CD-308E-8191-731CF115B735 <8 7 6 5 4 3 1>
+   49    0 0xfffffff00738b300 0x19400    0x19400    com.apple.driver.AppleVPKeyStore (2) 3B8ECDDF-884C-3327-A995-41C9BE4CA288 <48 39 17 15 13 8 7 6 5 4 3 1>
+   50    0 0xfffffff0073cace0 0xe36d     0xe36d     com.apple.iokit.EndpointSecurity (1) 784184AB-83DC-3BC9-BBEB-FDBF276309D5 <21 17 7 6 5 4 3 2 1>
+   51    5 0xfffffff0075bf8f0 0x706      0x706      com.apple.driver.IOSlaveProcessor (1) E42A3834-7AFA-32C7-ABF3-074CAA780B00 <6 5 4 3>
+   52    3 0xfffffff00711c000 0x15bb     0x15bb     com.apple.driver.AppleA7IOP (1.0.2) AA328840-AA7A-3005-9A81-B049F4AA7742 <51 25 5 4 3 1>
+   53    1 0xfffffff00711e170 0x347f     0x347f     com.apple.driver.AppleARMPMU (1.0) D2D73661-9AA8-3F74-A57E-D256F360B21D <36 25 23 7 6 5 4 3 1>
+   54    1 0xfffffff0071f2dc0 0x3360     0x3360     com.apple.driver.AppleEmbeddedTempSensor (1.0.0) 4DF146B6-6122-3B02-BEBF-011C731C9249 <27 25 23 7 5 4 3 1>
+   55    1 0xfffffff00765b0b0 0xaa00     0xaa00     com.apple.driver.RTBuddy (1.0.0) 84F287F9-93C9-3050-A668-366A906A7B17 <52 51 25 23 16 8 7 6 5 4 3 1>
+   56    1 0xfffffff00732c2f0 0x9a97     0x9a97     com.apple.driver.AppleSMC (3.1.9) 1CD7D990-A663-3993-B78D-586F653B8299 <55 54 53 52 51 36 27 25 6 5 4 3 1>
+   57    2 0xfffffff007625120 0x6b1      0x6b1      com.apple.driver.AppleUSBHostMergeProperties (1.2) 1782E573-E461-313B-A0C0-A3532DBAB5FA <6 4 3 1>
+   58    2 0xfffffff0075ab560 0x4000     0x4000     com.apple.iokit.IOPortFamily (1.0) A9B8CB32-9858-38D1-A8E1-4F5C9A023D5A <7 6 5 4 3 1>
+   59   12 0xfffffff007601820 0x15098    0x15098    com.apple.iokit.IOUSBHostFamily (1.2) 4B70D323-00BA-3B8A-8A46-C133CAA6914B <58 57 56 37 36 25 17 7 6 5 4 3 1>
+   60    0 0xfffffff0075449c0 0xebe0     0xebe0     com.apple.iokit.IOBluetoothFamily (9.0.0) 98B74B0B-9321-3765-874C-FB74BF28FD4E <59 25 23 7 6 5 4 3 1>
+   61    1 0xfffffff007570200 0x482d     0x482d     com.apple.iokit.IOGraphicsFamily (600) 047DBAFA-C0DA-370B-81C4-22189161397E <29 7 5 4 3 1>
+   62    5 0xfffffff00757ade0 0x2136     0x2136     com.apple.driver.DiskImages (493.0.0) C34B7662-1929-3A3A-874F-187C11B0459F <19 7 6 5 4 3 1>
+   63    0 0xfffffff007590bd0 0x6a9      0x6a9      com.apple.iokit.IOKitRegistryCompatibility (1) 0DD1974C-F704-3331-8EC6-11747906EEC1 <4 3>
+   64    2 0xfffffff0075ca3f0 0xd658     0xd658     com.apple.iokit.IOTimeSyncFamily (1440.24) CD7F2587-88C1-3361-9C95-411A09DAB74F <34 28 25 6 5 4 3 1>
+   65    0 0xfffffff00762df80 0x4028     0x4028     com.apple.driver.usb.AppleUSBUserHCI (1) A8D8A8DD-84F6-32A3-AFAC-4BAE7467FF33 <59 37 6 5 4 3 1>
+   66    1 0xfffffff0075b0930 0x25f8     0x25f8     com.apple.iokit.IOSCSIArchitectureModelFamily (545.100.10) 58CA76A3-BF4F-3460-A042-E8DFC13368B8 <6 5 4 3 1>
+   67    0 0xfffffff0076492c0 0x36ee     0x36ee     com.apple.iokit.IOUSBMassStorageDriver (280) 5C7DE78C-95D5-370D-A030-3C110F84A070 <66 59 29 19 6 5 4 3 1>
+   68    0 0xfffffff00764c9b0 0x1301     0x1301     com.apple.iokit.IOUserEthernet (1.0.1) FCFE1B18-D74C-3AFC-AD19-FB15EC7DA1C9 <28 17 6 5 4 3 1>
+   69    0 0xfffffff0072d10b0 0x5eef     0x5eef     com.apple.driver.AppleM68Buttons (1.0.0d1) 55A51850-3DC0-3CC9-B08B-23A937D27A72 <27 25 7 6 5 4 3 1>
+   70    1 0xfffffff00731e5c0 0xdd2c     0xdd2c     com.apple.driver.AppleSEPManager (1.0.1) F331AD6E-CDD1-3E48-8163-EE36BC0E91EB <52 51 46 25 8 7 6 5 4 3 1>
+   71    0 0xfffffff0072d74f0 0x2042     0x2042     com.apple.driver.AppleMobileApNonce (1) 69D038C8-022C-3B2F-8758-03FEC1926606 <70 25 13 7 6 5 4 3 1>
+   72    0 0xfffffff007317ea0 0x1a51     0x1a51     com.apple.driver.AppleS8000AES (1) 1319E640-5D14-3ED1-BEC0-C54485ED412E <25 13 7 6 5 4 3 1>
+   73    0 0xfffffff00711d5c0 0xba1      0xba1      com.apple.driver.AppleARMGIC (1) 18884484-252E-3127-8A5A-F7C3E4CF23FC <59 37 25 19 7 6 5 4 3 1>
+   74    6 0xfffffff0075c35e0 0x657c     0x657c     com.apple.iokit.IOSurface (393.5.8) 60FD3F18-82B3-36C0-8DEE-7338F6454D15 <7 6 5 4 3 1>
+   75    2 0xfffffff007310c60 0x3db0     0x3db0     com.apple.iokit.AppleParavirtIOSurface (15.0.0) 7A448A27-6B72-3AEA-9B05-2E560DC5F5E0 <74 25 7 6 5 4 3 1>
+   76    2 0xfffffff007133530 0x83b      0x83b      com.apple.driver.AppleAudioClockLibs (540.3) 00C20F4D-00A7-37A9-880E-CA848075765C <7 5 4 3 1>
+   77    1 0xfffffff0072034b0 0x106c     0x106c     com.apple.driver.AppleIISController (540.4) B3A03A54-62E0-3F24-92B3-652563F9ACA0 <25 7 6 5 4 3 1>
+   78    1 0xfffffff00753d460 0x9f0      0x9f0      com.apple.iokit.IOAudio2Family (1.0) 85A57E1E-DF78-3DF4-AF30-8C614A353724 <5 4 3 1>
+   79    1 0xfffffff00755cc20 0xa36      0xa36      com.apple.iokit.IOCECFamily (1) 5A0841BF-A8E8-3412-867F-E2609E4D3E9A <4 3>
+   80    1 0xfffffff007574a30 0x63a9     0x63a9     com.apple.iokit.IOHDCPFamily (1.0.0) 131CC16F-8705-3091-98D3-DCE7A967BE9C <5 4 3>
+   81    2 0xfffffff0074f5520 0x24fe4    0x24fe4    com.apple.iokit.IOAVFamily (1.0.0) 32635BF3-B82E-3A65-8DAC-4FA220855540 <80 79 78 77 76 25 11 7 6 5 4 3 1>
+   82    1 0xfffffff007560fd0 0xbd1c     0xbd1c     com.apple.iokit.IOGPUFamily (130.16.4) 1859F9C2-097A-301E-B9EC-4710E6B60908 <74 61 29 23 17 7 6 5 4 3 1>
+   83    1 0xfffffff00721c030 0xb1775    0xb1775    com.apple.driver.AppleM2ScalerCSCDriver (265.0.0) FF6C83A6-DBC0-3DF3-AF5A-23F82A67C86B <74 46 25 16 7 6 5 4 3 1>
+   84    1 0xfffffff007591280 0x974c     0x974c     com.apple.iokit.IOMobileGraphicsFamily (343.0.0) 15101A1D-B108-3C07-9DB4-9876DE94FC2F <83 81 74 25 17 7 6 5 4 3 1>
+   85    0 0xfffffff00730aa80 0x61e0     0x61e0     com.apple.driver.AppleParavirtGPUIOGPUFamily (15.0.0) A232D9E4-57ED-32FA-B024-75DBBEA5B27D <84 82 81 75 74 25 6 5 4 3>
+   86    1 0xfffffff007637ae0 0xaf44     0xaf44     com.apple.driver.usb.AppleUSBXHCI (1.2) 305A8CF0-B643-3055-9454-62E67344DE92 <59 58 37 36 25 7 6 5 4 3 1>
+   87    0 0xfffffff007642a30 0x4df0     0x4df0     com.apple.driver.usb.AppleUSBXHCIPCI (1.2) 35382526-C1E3-36D0-AF29-1DA266054BE3 <86 59 37 29 25 7 6 5 4 3 1>
+   88    0 0xfffffff0071f8860 0xb37      0xb37      com.apple.AppleFSCompression.AppleFSCompressionTypeDataless (1.0.0d1) DB4E4C0D-03C1-3730-8EC2-7B95E9C479D5 <7 6 4 3 2 1>
+   89    0 0xfffffff0071f93a0 0x3ff7     0x3ff7     com.apple.AppleFSCompression.AppleFSCompressionTypeZlib (1.0.0) C0CF556A-96B5-369D-B4D3-6B8AB0629DD1 <6 4 3 2 1>
+   90    0 0xfffffff007342e60 0x1183     0x1183     com.apple.driver.AppleSyntheticGameController (13.4.9) 4485C5F7-C6D8-3A8B-9A20-E1F0CA72E363 <27 6 4 3>
+   91    0 0xfffffff0073b3310 0xa00      0xa00      com.apple.driver.AppleXsanScheme (3) F6946C0F-B0D2-327D-8766-2E15C8831842 <19 5 4 3 1>
+   92    4 0xfffffff0076db390 0x565ec    0x565ec    com.apple.filesystems.apfs (2811.101.1) 5AAC6989-B5D4-39FB-A04F-7006BF2FBB40 <42 19 16 15 8 7 6 5 4 3 2 1>
+   93    0 0xfffffff007360c60 0x106e9    0x106e9    com.apple.security.AppleVPBootPolicy (1) 7D82C945-7BF5-30EB-88D2-556A1DACD426 <48 15 8 6 5 4 3>
+   94    0 0xfffffff0073b4810 0x1ede     0x1ede     com.apple.BootCache (40) 859CFE87-4BF4-3F26-A259-3218461ED4C9 <7 6 5 4 3 1>
+   95    1 0xfffffff0074250e0 0xb5f      0xb5f      com.apple.filesystems.hfs.encodings.kext (1) 3FF07347-2D3E-3302-8DB1-108972DA1927 <7 6 5 4 3 1>
+   96    0 0xfffffff007418750 0xc986     0xc986     com.apple.filesystems.hfs.kext (715.100.10) 7667FF20-1572-35BB-B4E8-FB440E058CA9 <95 7 6 5 4 3 1>
+   97    0 0xfffffff0075c9b60 0x887      0x887      com.apple.IOTextEncryptionFamily (1.0.0) B49012BA-936F-3E9D-8E05-BB055183325C <40 7 5 4 3 1>
+   98    0 0xfffffff0076257e0 0x11e9     0x11e9     com.apple.driver.usb.AppleUSBHostPacketFilter (1.0) A5AC80D8-2268-365A-8D6F-F184CE37CD56 <59 37 7 6 5 4 3 1>
+   99    0 0xfffffff00775fe90 0x3f20     0x3f20     com.apple.filesystems.lifs (1) B34650AF-A02D-3EF9-A672-C507CDBF9379 <7 6 5 4 3 1>
+  100    2 0xfffffff00778e580 0x9d0      0x9d0      com.apple.kext.triggers (1.0) 7BA342D4-70DA-3FC7-8E12-20D95F924FCB <7 6 5 4 3 1>
+  101    0 0xfffffff0077669e0 0xa6bc     0xa6bc     com.apple.filesystems.nfs (1) 0DC2270D-B94C-3556-AA41-004C48BB8194 <100 8 7 6 5 4 3 1>
+  102    0 0xfffffff0071c3050 0x68a      0x68a      com.apple.driver.AppleBSDKextStarter (3) B70951CC-12B3-39AB-B3E0-C6C71DFE4617 <4 3>
+  103    0 0xfffffff00778d850 0xd2a      0xd2a      com.apple.filesystems.tmpfs (1) 600FB47A-2DA4-31EF-89E2-E91941003313 <7 6 5 4 3 1>
+  104    1 0xfffffff007657040 0x2170     0x2170     com.apple.nke.ppp (1.9) 0ABD856A-03EA-30C7-9951-07DA0DA0F79F <7 6 5 4 3 1>
+  105    0 0xfffffff00764eeb0 0x1108     0x1108     com.apple.nke.l2tp (1.9) F8A389B7-C7D6-3780-9CE7-CF5591CA0AD1 <104 7 6 5 4 3 1>
+  106    0 0xfffffff0071fd3a0 0x895      0x895      com.apple.driver.AppleFileSystemDriver (3.0.1) 8F56FD3D-EFBF-38C5-A726-548585EC8D04 <19 4 3>
+  107    4 0xfffffff00757d7a0 0xd4d      0xd4d      com.apple.driver.DiskImages.KernelBacked (493.0.0) 8058543F-2514-3871-B005-7930C82E6CDA <62 19 7 5 4 3 1>
+  108    0 0xfffffff00757cf20 0x877      0x877      com.apple.driver.DiskImages.FileBackingStore (493.0.0) 70E2A640-6A9C-36CE-A3A7-3819F0CBA11E <107 62 19 7 6 5 4 3 1>
+  109    0 0xfffffff00757e4f0 0x6a0      0x6a0      com.apple.driver.DiskImages.RAMBackingStore (493.0.0) BB1C56BD-EAB6-3488-8A2A-B9D9F8649CF8 <107 62 19 7 5 4 3 1>
+  110    0 0xfffffff00757f1b0 0x3980     0x3980     com.apple.driver.DiskImages.UDIFDiskImage (493.0.0) BC539C9C-C7A7-3277-99CB-59C88AE2C238 <107 62 19 7 5 4 3 1>
+  111    0 0xfffffff00757eb90 0x620      0x620      com.apple.driver.DiskImages.ReadWriteDiskImage (493.0.0) 87B5AB5A-E44F-3106-9353-185B976DDFF5 <107 62 19 7 5 4 3 1>
+  112    2 0xfffffff007623d50 0xc61      0xc61      com.apple.driver.usb.AppleUSBHostCompositeDevice (1.2) D303E20F-E8F7-3A71-A5F3-2ACCEECD5EB1 <59 37 6 5 4 3 1>
+  113    1 0xfffffff00753de50 0x6340     0x6340     com.apple.iokit.IOAudioFamily (740.1) 43D9195F-1ED0-3FDA-BE57-C8DE9F747E8B <5 4 3 1>
+  114    0 0xfffffff00734e690 0x3900     0x3900     com.apple.driver.AppleUSBAudio (841.2) F37882E8-DC3F-3C96-865A-D53FA0077B61 <113 112 76 59 57 29 6 5 4 3 1>
+  115    1 0xfffffff00735db10 0x848      0x848      com.apple.driver.usb.networking (5.0.0) CF7598AA-D44A-3014-92AA-04859EABE48B <59 28 6 5 4 3 1>
+  116    0 0xfffffff007351f90 0x828      0x828      com.apple.driver.usb.cdc (5.0.0) 630A11E6-7CF8-3D2E-9961-1BA0B6DE27A6 <115 112 59 5 4 3 1>
+  117    0 0xfffffff007647820 0x1a9b     0x1a9b     com.apple.driver.usb.IOUSBHostHIDDevice (1.2) FDD62FE5-CCEE-31E1-9309-1017011971D8 <59 37 27 5 4 3 1>
+  118    1 0xfffffff0075d7a50 0x24d12    0x24d12    com.apple.plugin.IOgPTPPlugin (1440.24) 6764DAA6-EED7-3F75-AB2D-CA722202CBF6 <64 34 28 27 11 6 5 4 3 1>
+  119    0 0xfffffff0074d5d00 0xc9d0     0xc9d0     com.apple.iokit.IOAVBFamily (1440.7) 39A8E866-405D-3048-9A66-B5327CFC0611 <118 64 28 6 5 4 3 1>
+  120    2 0xfffffff007738960 0x6c3b     0x6c3b     com.apple.driver.corecapture (1.0.4) 8C8314D9-2650-343F-BF0B-BDD5E365ACCA <7 6 5 4 3 1>
+  121    1 0xfffffff007425c40 0xb00c0    0xb00c0    com.apple.iokit.IO80211Family (1200.13.1) 6A768671-C06C-3D7E-8CEF-B6E0B64EE166 <120 34 28 17 16 8 7 6 5 4 3 1>
+  122    0 0                  0x1a0000   0x1a0000   org.v-airport.takt (0.1.0) B451E6B2-414C-35A9-A85B-2544A66F77CD <121 120 34 29 28 5 4 3 1>
+  123    0 0                  0x168000   0x168000   org.v-aux.VAuxKeyboard (0.1.0) 7CFA5085-F375-382B-A791-073B6AA95E44 <29 27 5 4 3 1>
+  124    0 0                  0x190000   0x190000   org.v-aux.VAuxAudio (0.1.0) 71BF6714-B6B3-3033-B901-B5B51871DC2C <29 5 4 3 1>
+  125    0 0                  0x168000   0x168000   org.v-aux.VAuxBattery (0.1.0) C60EA466-56B3-3748-8983-4AC0C9D25C3A <29 5 4 3 1>
+  126    0 0                  0x168000   0x168000   org.v-aux.VAuxBacklight (0.1.0) B827322A-7F7F-3070-AD78-8B6B9489E487 <29 27 5 4 3 1>
+  127    0 0                  0x168000   0x168000   dev.uniqvgpu.armgl (0.2.0) D15A5022-5A40-31F1-9FE0-72A43C6395D3 <75 74 5 4 3 1>
+  128    0 0                  0x168000   0x168000   org.v-airport.VAPBluetooth (0.2.0) 8D40BB1D-F734-3478-91D4-94D2EE1E58CD <29 7 5 4 3 2 1>
+  129    0 0                  0x190000   0x190000   org.applevirgl.VmmHideAnisette (0.1.0) 8EF86518-2C28-35F8-94A9-9C467DD4CDBE <7 5 4 3 2 1>
+  130    0 0                  0x168000   0x168000   org.v-aux.VAuxTrackpad (0.1.0) 7031EA66-E807-31F7-A9EB-2887F35CB223 <29 27 5 4 3 1>
+  131    1 0xfffffff0071fdc40 0xf32      0xf32      com.apple.driver.AppleFirmwareUpdateKext (1) 3DA05A83-656C-36E5-A97D-E4EE18607830 <15 8 7 6 5 4 3 1>
+  132    3 0xfffffff007215630 0x2d0a     0x2d0a     com.apple.driver.AppleInputDeviceSupport (9420.5) E7C6A4C9-F023-3634-B7C6-80DFB010F3C9 <131 51 16 6 5 4 3 1>
+  133    2 0xfffffff0072fa310 0x5a97     0x5a97     com.apple.driver.AppleMultitouchDriver (9440.9) 8122D56D-C063-3A58-986E-C6CB143502EE <132 27 23 7 6 5 4 3 1>
+  134    0 0xfffffff0071318b0 0x1c75     0x1c75     com.apple.driver.AppleActuatorDriver (9440.9) B6D805DF-3C9E-3188-A535-7F70C0747CA2 <133 132 27 23 7 6 5 4 3 1>
+  135    0 0xfffffff007347240 0x2744     0x2744     com.apple.driver.AppleTopCaseHIDEventDriver (9440.6) 1E0B28A5-C73E-32FA-801C-B6EA59828E9C <133 132 27 6 5 4 3 1>
+  136    0 0xfffffff0077348d0 0x1727     0x1727     com.apple.filesystems.autofs (3.0) 9AC43AA8-1CB8-3F75-8DE9-B138C48BD0A6 <100 7 6 5 4 3 2 1>
+L126-END drv rc=0

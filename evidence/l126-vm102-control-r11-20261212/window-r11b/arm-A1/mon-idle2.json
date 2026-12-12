@@ -1,0 +1,28 @@
+{
+ "abs": "pass",
+ "arm": "A1",
+ "begin": 1797064869.9170651,
+ "cpu_per_raise_ticks": 0.035897435897435895,
+ "dA": 6823,
+ "dH": 1830,
+ "dM": null,
+ "dN": 7800,
+ "dR": 853,
+ "dS": 232,
+ "dcpu_ticks": 280,
+ "display": {
+  "begin": "on",
+  "end": "on",
+  "transitions": []
+ },
+ "end": 1797064990.7513723,
+ "gen": "3",
+ "phase": "idle2",
+ "poll_after": 1797064995.313182,
+ "poll_before": 1797064869.966913,
+ "rate": 0.8747435897435898,
+ "t0": 1797064870.242344,
+ "t1": 1797064990.492429,
+ "valid": true,
+ "why": null
+}

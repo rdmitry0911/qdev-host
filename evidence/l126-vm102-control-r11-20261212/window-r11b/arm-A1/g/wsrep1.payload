@@ -1,0 +1,6 @@
+L126-BEGIN wsrep1
+DIR /Library/Logs/DiagnosticReports present
+FINDRC /Library/Logs/DiagnosticReports 0
+DIR /Users/dima/Library/Logs/DiagnosticReports present
+FINDRC /Users/dima/Library/Logs/DiagnosticReports 0
+L126-END wsrep1 rc=0

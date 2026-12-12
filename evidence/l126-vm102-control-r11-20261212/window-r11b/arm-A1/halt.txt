@@ -1,0 +1,1 @@
+halt=CLEAN arm=A1 mode=arm bootuuid=6DB9805B-3336-48E2-BD9D-6B78B615858D requested=1797065241 reply=[scheduled] stopped_after_s=12 cleanup=yes restaged=absent at=1797065254

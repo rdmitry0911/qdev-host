@@ -1,0 +1,6 @@
+{
+ "endpoint": "listener inode(s) ['8704084'] held by pid 1940003",
+ "ok": true,
+ "reply": "ok 1944 2880x1800 stride 11520 format 0x20020888",
+ "state": "on"
+}

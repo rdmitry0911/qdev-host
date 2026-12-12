@@ -1,0 +1,30 @@
++-o iosurface-mapper@9214230  <class AppleARMIODevice, id 0x100000198, registered, matched, active, busy 0 (558 ms), retain 9>
+  | {
+  |   "interrupt-parent" = <39000000>
+  |   "compatible" = <"paravirtualizedgraphics,iosurface">
+  |   "IODeviceMemory" = (({"address"=287392304,"length"=4152}))
+  |   "interrupts" = <2500000001000000>
+  |   "role" = <"APV_IOSFC">
+  |   "IOReportLegendPublic" = Yes
+  |   "IOInterruptControllers" = ("IOInterruptController00000039")
+  |   "IOInterruptSpecifiers" = (<2500000001000000>)
+  |   "reg" = <30422109000000003810000000000000>
+  |   "name" = <"iosurface-mapper">
+  |   "IOReportLegend" = ({"IOReportGroupName"="Interrupt Statistics (by index)","IOReportChannels"=((5291294645182005248,4295098369,"               First Level Interrupt Handler Count"),(5291294645182005249,4295098369,"              Second Level Interrupt Handler Count"),(5291294645182005250,4295098369,"        First Level Interrupt Handler Time (MATUs)"),(5291294645182005251,4295098369,"   Second Level Interrupt Handler CPU Time (MATUs)"),(5291294645182005252,4295098369,"Second Level Interrupt Handler System Time (MATUs)")),"IOReportChannelInfo"={"IOReportChannelUnit"=0},"IOReportSubGroupName"="iosurface-mapper 0"})
+  | }
+  | 
+  +-o IOSurfaceParavirtMapperDevice  <class IOSurfaceParavirtMapperDevice, id 0x1000001cb, registered, matched, active, busy 0 (495 ms), retain 48>
+      {
+        "IOProbeScore" = 3000
+        "CFBundleIdentifier" = "com.apple.iokit.AppleParavirtIOSurface"
+        "IOProviderClass" = "AppleARMIODevice"
+        "IOClass" = "IOSurfaceParavirtMapperDevice"
+        "IOPersonalityPublisher" = "com.apple.iokit.AppleParavirtIOSurface"
+        "CFBundleIdentifierKernel" = "com.apple.iokit.AppleParavirtIOSurface"
+        "IOMatchedAtBoot" = Yes
+        "IONameMatch" = "paravirtualizedgraphics,iosurface"
+        "IOMatchCategory" = "IODefaultMatchCategory"
+        "IONameMatched" = "paravirtualizedgraphics,iosurface"
+      }
+      
+

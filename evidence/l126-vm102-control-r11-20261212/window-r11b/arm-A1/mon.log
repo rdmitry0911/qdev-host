@@ -1,0 +1,10 @@
+2026-12-12T08:29:48Z A1: start pid=1940003 pstart=21184286 qpid=1940176 watch=l126-iw-102-A1/15d6a18913194b86b5025ea5a2c42fe1 serial=l126-ser-102-A1 match=None
+2026-12-12T08:34:38Z A1: burst1 closed: dA/dN 0.971 dN 41940
+2026-12-12T08:36:39Z A1: idle1 closed: dA/dN 0.898 dN 8940
+2026-12-12T08:38:44Z A1: sleep1 closed: dA/dN 0.854 dN 720
+2026-12-12T08:39:59Z A1: postwake1 closed: dA/dN 0.885 dN 3720
+2026-12-12T08:41:09Z A1: burst2 closed: dA/dN 0.977 dN 41700
+2026-12-12T08:43:15Z A1: idle2 closed: dA/dN 0.875 dN 7800
+2026-12-12T08:45:20Z A1: sleep2 closed: not scored (dN 540 < 600)
+2026-12-12T08:46:35Z A1: postwake2 closed: dA/dN 0.885 dN 3840
+2026-12-12T08:46:40Z A1: end stop=None

@@ -1,0 +1,1 @@
+FAIL: pre-submit: refs differs from the S0 pin (a drift after S0; the boot is not submitted)

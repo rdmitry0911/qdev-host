@@ -1,0 +1,76 @@
+2026-12-12T08:23:15.782Z s0-units: s0-units: recorded 6198fabe3ded1c59
+2026-12-12T08:23:16.557Z s0-pin104: s0-pin104: [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 650454 8367516] exe /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev4515083-qmetala2bc96412-air8a2c891-avbd6ad2045-bridge3BA662C3-SMOKE-20/qdev/qdev-host sha256 91703ab4b27473b4580022fc4e3a43d86d3870bb286a6a640b2a9d1ef214e62a = SMOKE-20 member; callbacks [-] [-]; argv parsed: QDEV pid=650454 start=8367516 exe=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev4515083-qmetala2bc96412-air8a2c891-avbd6ad2045-bridge3BA662C3-SMOKE-20/qdev/qdev-host sha=91703ab4b27473b4580022fc4e3a43d86d3870bb286a6a640b2a9d1ef214e62a parse=ok kms=/dev/dri/by-path/platform-ae01000.display-controller-card:eDP-1 standby=1 control=/run/qdev-host/104-gpu0r/control.sock vm=VM104-gpu0r panel_id=- slot_p2p=- oncon=- ondis=- argv=L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXY0NTE1MDgzLXFtZXRhbGEyYmM5NjQxMi1haXI4YTJjODkxLWF2YmQ2YWQyMDQ1LWJyaWRnZTNCQTY2MkMzLVNNT0tFLTIwL3FkZXYvcWRldi1ob3N0AC0tcGx1Z2luAC9vcHQvdW5pcS12Z3B1L21haW4tcGFja2FnZS1VTklRVkdQVS1BUk02NC1xZGV2NDUxNTA4My1xbWV0YWxhMmJjOTY0MTItYWlyOGEyYzg5MS1hdmJkNmFkMjA0NS1icmlkZ2UzQkE2NjJDMy1TTU9LRS0yMC9xZGV2L3BsdWdpbnMvdW5pcS12Z3B1LnNvAC0tc29ja2V0AC9ydW4vcWRldi1ob3N0LzEwNC1ncHUwci92ZmlvLnNvY2sALS1jb250cm9sAC9ydW4vcWRldi1ob3N0LzEwNC1ncHUwci9jb250cm9sLnNvY2sALS1kdW1wLWRpcgAvdmFyL2xpYi9xZGV2LWhvc3QvZHVtcC0xMDQtZ3B1MHIALS12bS1uYW1lAFZNMTA0LWdwdTByAC0tcGx1Z2luLWFyZ3MAZGV2aWNlLWlkPTB4ZWVlZSxndWVzdC1wYWdlLXNoaWZ0PTE0LGlycT1pbnR4LHhyZXM9Mjg4MCx5cmVzPTE4MDAsZGlzcGxheS1wcGk9MjEyAC0tZGlzcGxheS1wMnAAL3J1bi9xZGV2LWhvc3QvMTA0LWdwdTByL2Rpc3BsYXkuc29jawAtLWttcwAvZGV2L2RyaS9ieS1wYXRoL3BsYXRmb3JtLWFlMDEwMDAuZGlzcGxheS1jb250cm9sbGVyLWNhcmQ6ZURQLTEALS1rbXMtc3RhbmRieQ==
+2026-12-12T08:23:17.160Z s0-pin102: s0-pin102: VM 102 stopped, no 102 server; restart-102.sh 3a593bcc4797c556
+2026-12-12T08:23:22.446Z inventory: inventory -> /root/uvg/l126/inventory-082322.309273080.txt rc=0
+2026-12-12T08:23:22.638Z seat-pin: seat-pin: [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1669 1136 /usr/bin/v-aux-seat /etc/v-aux/seat.conf]: conf() re-reads /etc/v-aux/seat.conf at every next/prev (reviewed source)
+2026-12-12T08:23:22.896Z pin-client: pin-client: /usr/local/bin/qdev-panelctl 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a (pre; waiting=0 cannot-be-probed=0)
+2026-12-12T08:23:23.411Z state: state 104: KNOWN
+2026-12-12T08:23:23.772Z holders: holders s0: card2 baseline [650454 8367516]
+2026-12-12T08:23:24.466Z precheck: precheck: /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 exists and is exactly the tar (stage will reuse it)
+2026-12-12T08:23:25.216Z precheck: precheck: PASS (/root/uvg/l126/precheck-20261212T082324Z-1935852): stage, mk-disp-unit, mk-gpu0r-dropin (2 diff lines) and every S3 path precondition computed on the live files; client link:L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxYzMzMWI1LXFtZXRhbDg5ZjIwOWU5MS1haXI4YTJjODkxLWF2NGQxNTg0ZTBmLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTE4L3FkZXYvcWRldi1wYW5lbGN0bAo=:9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a:755:1000:1003
+2026-12-12T08:23:51.522Z lock-take: lock-take: claim 20261212T082351Z-1936435, lock.state=held
+2026-12-12T08:23:52.389Z run-new: run-new: /root/uvg/l126/runs/20261212T082352Z-1936602
+2026-12-12T08:23:53.419Z precheck: precheck: /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28 exists and is exactly the tar (stage will reuse it)
+2026-12-12T08:23:54.136Z precheck: precheck: PASS (/root/uvg/l126/precheck-20261212T082352Z-1936724): stage, mk-disp-unit, mk-gpu0r-dropin (2 diff lines) and every S3 path precondition computed on the live files; client link:L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxYzMzMWI1LXFtZXRhbDg5ZjIwOWU5MS1haXI4YTJjODkxLWF2NGQxNTg0ZTBmLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTE4L3FkZXYvcWRldi1wYW5lbGN0bAo=:9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a:755:1000:1003
+2026-12-12T08:23:54.772Z stage: stage: /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28 exists and is exactly /root/uvg/l125-in/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28.tar.zst (776416db37836a0b5009e6098cfe1c4e97e0fa76224bd30bf87a1688d2e9be80): entries, SHA256SUMS and the 5 receipt member hashes verified; reused
+2026-12-12T08:23:55.561Z stage: stage: /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28 exists and is exactly /root/uvg/l126-in/main-package-UNIQVGPU-ARM64-qdev3188f8e-qmetal4bb0eab1f-airf10ea3a-av64b27456b-bridge3BA662C3-SMOKE-28.tar.zst (4c1c4dd1dfa286d18af63300fa8940c588c4cc6c0ab133755485f5d947aeb014): entries, SHA256SUMS and the 5 receipt member hashes verified; reused
+2026-12-12T08:24:08.369Z seat-hold: mf-mkdir 1 [seat] /etc/v-aux
+2026-12-12T08:24:08.402Z seat-hold: mf-put 2 [seat] /etc/v-aux/seat.conf: absent -> file:2e3715872bdc953a mode 644
+2026-12-12T08:24:08.448Z seat-hold: seat-hold: the pinned daemon [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1669 1136 /usr/bin/v-aux-seat /etc/v-aux/seat.conf] reads /etc/v-aux/seat.conf at every next/prev: SWITCH_CMD is now the no-op
+2026-12-12T08:24:08.781Z drain: drain: no client in flight
+2026-12-12T08:24:09.108Z mk-gpu0r-dropin: mk-gpu0r-dropin: /root/uvg/l126/runs/20261212T082352Z-1936602/63-l125-vm102-displays.conf; diff in /root/uvg/l126/runs/20261212T082352Z-1936602/dropin.diff (2 lines)
+2026-12-12T08:24:09.408Z mk-gpu0r-dropin: mk-gpu0r-dropin: /root/uvg/l126/runs/20261212T082352Z-1936602/63-l125-vm102-displays.conf; diff in /root/uvg/l126/runs/20261212T082352Z-1936602/dropin.diff (2 lines)
+2026-12-12T08:24:10.350Z mf-put: mf-put 3 [units] /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf: absent -> file:760192a1ff8e04c4 mode 644
+2026-12-12T08:24:10.640Z mf-rm: mf-rm 4 [units] /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf (file:20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06:640:0:0)
+2026-12-12T08:24:10.920Z mf-put: mf-put 5 [client] /usr/local/bin/qdev-panelctl: link:L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxYzMzMWI1LXFtZXRhbDg5ZjIwOWU5MS1haXI4YTJjODkxLWF2NGQxNTg0ZTBmLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTE4L3FkZXYvcWRldi1wYW5lbGN0bAo=:9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a:755:1000:1003 -> file:481d0ac1132a070f mode 755
+2026-12-12T08:24:11.140Z pin-client: pin-client: /usr/local/bin/qdev-panelctl 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 (new; waiting=1 cannot-be-probed=1)
+2026-12-12T08:24:11.749Z daemon-reload: daemon-reload: ok
+2026-12-12T08:24:12.227Z state: state 104: KNOWN
+2026-12-12T08:24:28.565Z state: state 104: KNOWN
+2026-12-12T08:24:32.565Z restart: state 104: KNOWN
+restart-102.sh: VM 102: status: stopped
+restart-102.sh: units: active active  binary: /opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/qdev-host
+restart-102.sh: VM 102: status: running
+2026-12-12T08:28:44.561Z restart: state 104: KNOWN
+2026-12-12T08:28:44.837Z restart: restart: done in 252 s: 102-gpu0r [none] -> [3cf868ea-7e6b-4220-a83f-9c32b39a47cd 1940003 21184286] exe d4bfa4a8885cfdeb; QEMU pid [] -> [1940176]; probe finished standby; final state 104 KNOWN with the guard live; guard observed nothing; restart-20261212T082433Z-1939502 stop record [not submitted]
+2026-12-12T08:36:39.745Z shot: shot A1-pre-sleep1: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+2026-12-12T08:36:51.094Z shot: shot A1-sleep1: ctl rc=0 png rc=1 [FileNotFoundError: [Errno 2] No such file or directory: '/var/lib/qdev-host/l125-A1-sleep1.ppm']
+2026-12-12T08:38:54.571Z shot: shot A1-wake1: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+2026-12-12T08:43:15.359Z shot: shot A1-pre-sleep2: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+2026-12-12T08:43:27.722Z shot: shot A1-sleep2: ctl rc=0 png rc=1 [FileNotFoundError: [Errno 2] No such file or directory: '/var/lib/qdev-host/l125-A1-sleep2.ppm']
+2026-12-12T08:45:32.107Z shot: shot A1-wake2: ctl rc=0 png rc=0 [2880x1800 bytes=15552000 nonblack=1.000 mean_rgb=110,160,181]
+2026-12-12T08:46:42.208Z state: state 104: KNOWN
+2026-12-12T08:47:34.446Z halted: state 104: KNOWN
+2026-12-12T08:47:34.447Z halted: halted: VM 102 stopped from inside its guest after 1797065241 (qm status stopped, 102-gpu0r MainPID 0, no 102 control server, qmeventd cleanup and no PVE stop task since @1797065241; /root/uvg/l126/runs/20261212T082352Z-1936602/halted-1797065241-journal.txt): 102.stage d4bfa4a8885cfdeb -> absent; state 104 KNOWN
+2026-12-12T08:47:34.739Z mf-put: mf-put 6 [units] /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf: file:760192a1ff8e04c45229a1d5e33e081a371cb8be3ad0fe92c718eef6168de758:644:0:0 -> file:fe6619f270920e69 mode 644
+2026-12-12T08:47:35.049Z daemon-reload: daemon-reload: ok
+2026-12-12T08:47:35.716Z state: state 104: KNOWN
+2026-12-12T08:47:39.809Z stop-show: no latch
+2026-12-12T08:47:40.228Z inventory: inventory -> /root/uvg/l126/inventory-084740.092514762.txt rc=0
+2026-12-12T08:47:40.599Z state: state 104: KNOWN
+2026-12-12T08:48:44.639Z stop-show: no latch
+2026-12-12T08:48:45.186Z state: state 104: KNOWN
+2026-12-12T08:48:46.490Z restart: STOP restart: inventory incomplete: rc=2, last line [END rc=2], UNINSPECTABLE pid=1995948 why=[Errno_2]_No_such_file_or_directory:_'/proc/1995948/exe'
+2026-12-12T08:48:47.754Z stop-show: no latch
+2026-12-12T08:48:48.168Z inventory: inventory -> /root/uvg/l126/inventory-084848.043671677.txt rc=0
+2026-12-12T08:48:48.561Z state: state 104: KNOWN
+2026-12-12T08:49:50.906Z stop-show: no latch
+2026-12-12T08:49:51.445Z state: state 104: KNOWN
+2026-12-12T08:49:52.993Z restart: state 104: KNOWN
+2026-12-12T08:49:54.064Z restart: state 104: KNOWN
+2026-12-12T08:49:54.257Z restart: restart stopped: VM 102 stopped in 2 s; 102-gpu0r [none] gone; final state 104 KNOWN with the guard live; guard observed nothing; restart-20261212T084953Z-1997699 stop record [not submitted]
+2026-12-12T08:49:55.547Z inventory: inventory -> /root/uvg/l126/inventory-084955.283637921.txt rc=0
+2026-12-12T08:49:56.184Z mf-rollback: mf-rollback 6 [units] put /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf -> file:760192a1ff8e04c45229a1d5e33e081a371cb8be3ad0fe92c718eef6168de758:644:0:0
+2026-12-12T08:49:56.204Z mf-rollback: mf-rollback 4 [units] rm /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf -> file:20fdea549b42605bedca753a7d15107d2c54cced8e3c96ee800266fdf78a0e06:640:0:0
+2026-12-12T08:49:56.217Z mf-rollback: mf-rollback 3 [units] put /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf -> absent
+2026-12-12T08:49:56.219Z mf-rollback: mf-rollback units: 3 entries restored
+2026-12-12T08:49:56.613Z mf-rollback: mf-rollback 5 [client] put /usr/local/bin/qdev-panelctl -> link:L29wdC91bmlxLXZncHUvbWFpbi1wYWNrYWdlLVVOSVFWR1BVLUFSTTY0LXFkZXYxYzMzMWI1LXFtZXRhbDg5ZjIwOWU5MS1haXI4YTJjODkxLWF2NGQxNTg0ZTBmLWJyaWRnZTNCQTY2MkMzLVNNT0tFLTE4L3FkZXYvcWRldi1wYW5lbGN0bAo=:9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a:755:1000:1003
+2026-12-12T08:49:56.614Z mf-rollback: mf-rollback client: 1 entry restored
+2026-12-12T08:49:56.756Z mf-rollback: mf-rollback 2 [seat] put /etc/v-aux/seat.conf -> absent
+2026-12-12T08:49:56.764Z mf-rollback: mf-rollback 1 [seat] mkdir /etc/v-aux -> absent
+2026-12-12T08:49:56.765Z mf-rollback: mf-rollback seat: 2 entries restored
+2026-12-12T08:49:56.803Z mf-rollback: seat released: v-aux-seat back to its PATH qdev-panelctl
+2026-12-12T08:49:57.296Z daemon-reload: daemon-reload: ok
+2026-12-12T08:49:57.844Z pin-client: pin-client: /usr/local/bin/qdev-panelctl 9ae306a836e38dc3d5058a2f75342e89480fe947323ec5bbaf596d60e824d56a (pre; waiting=0 cannot-be-probed=0)
+2026-12-12T08:49:58.354Z state: state 104: KNOWN
+2026-12-12T08:49:59.512Z lock-release: lock-release: flock free; lock.state=released

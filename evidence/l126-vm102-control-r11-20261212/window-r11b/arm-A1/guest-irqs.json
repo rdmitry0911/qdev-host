@@ -1,0 +1,32 @@
+{
+ "gfx": {
+  "child": "AppleParavirtGPU",
+  "controllers": "(\"IOInterruptController00000039\")",
+  "route": [
+   [
+    37,
+    1
+   ]
+  ],
+  "specifiers": "(<2500000001000000>)"
+ },
+ "iosurface-mapper": {
+  "child": "IOSurfaceParavirtMapperDevice",
+  "controllers": "(\"IOInterruptController00000039\")",
+  "route": [
+   [
+    37,
+    1
+   ]
+  ],
+  "specifiers": "(<2500000001000000>)"
+ },
+ "ok": true,
+ "route_expected": [
+  [
+   37,
+   1
+  ]
+ ],
+ "shared": true
+}

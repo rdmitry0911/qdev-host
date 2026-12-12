@@ -1,0 +1,74 @@
+{
+ "arm": "A1",
+ "end": {
+  "closed_not_scored": [],
+  "closed_phases": {
+   "burst1": {
+    "dN": 41940,
+    "rate": 0.970624701955174,
+    "scored_at": 1797064478.8901284,
+    "valid": true,
+    "why": null
+   },
+   "burst2": {
+    "dN": 41700,
+    "rate": 0.977410071942446,
+    "scored_at": 1797064869.9669132,
+    "valid": true,
+    "why": null
+   },
+   "idle1": {
+    "dN": 8940,
+    "rate": 0.8984340044742729,
+    "scored_at": 1797064599.2216194,
+    "valid": true,
+    "why": null
+   },
+   "idle2": {
+    "dN": 7800,
+    "rate": 0.8747435897435898,
+    "scored_at": 1797064995.3131819,
+    "valid": true,
+    "why": null
+   },
+   "postwake1": {
+    "dN": 3720,
+    "rate": 0.8849462365591397,
+    "scored_at": 1797064799.7436547,
+    "valid": true,
+    "why": null
+   },
+   "postwake2": {
+    "dN": 3840,
+    "rate": 0.8848958333333333,
+    "scored_at": 1797065195.8645356,
+    "valid": true,
+    "why": null
+   },
+   "sleep1": {
+    "dN": 720,
+    "rate": 0.8541666666666666,
+    "scored_at": 1797064724.5509195,
+    "valid": true,
+    "why": null
+   },
+   "sleep2": {
+    "dN": null,
+    "rate": null,
+    "scored_at": 1797065120.6585019,
+    "valid": false,
+    "why": "dN 540 < 600"
+   }
+  },
+  "final_poll": "ok at 2026-12-12T08:46:40Z",
+  "mon_end_seen": "2026-12-12T08:46:40Z",
+  "relative_unscored": []
+ },
+ "ended": "2026-12-12T08:46:40Z",
+ "pid": 1940003,
+ "polls": 203,
+ "pstart": 21184286,
+ "qpid": 1940176,
+ "samples": 2670,
+ "stop": null
+}

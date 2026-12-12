@@ -1,0 +1,18 @@
+2026-12-12T08:28:47.412Z start vm=102 qemu_pid=1940176 qdev_host_pid=1940003 unit=qdev-host-device@102-gpu0r.service intid=37 (gpu0r: pcie.0 slot 0x2 INTA -> SPI 5 -> INTID 37) plugin=/opt/uniq-vgpu/main-package-UNIQVGPU-ARM64-qdevea1ad23-qmetal971c11d5b-air5979063-avfa4c6236e-bridge3BA662C3-SMOKE-28/qdev/plugins/uniq-vgpu.so window=3.0s guest=off dry_run=0
+2026-12-12T08:29:47.579Z hb irqs=39562 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(66780, 39511, 8109, 35378, 2096) journal_lines=4153 guest=off
+2026-12-12T08:30:47.663Z hb irqs=42846 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(70560, 42830, 8518, 36248, 2209) journal_lines=4394 guest=off
+2026-12-12T08:31:47.762Z hb irqs=54637 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(84420, 54604, 10143, 39959, 2709) journal_lines=5160 guest=off
+2026-12-12T08:32:47.838Z hb irqs=58135 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(88320, 58104, 10597, 40813, 2801) journal_lines=5416 guest=off
+2026-12-12T08:33:47.926Z hb irqs=74974 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(105720, 74885, 11895, 42730, 3046) journal_lines=6622 guest=off
+2026-12-12T08:34:48.006Z hb irqs=101684 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(133440, 101636, 13936, 45740, 3414) journal_lines=8531 guest=off
+2026-12-12T08:35:48.096Z hb irqs=105081 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(137220, 104989, 14364, 46595, 3506) journal_lines=8777 guest=off
+2026-12-12T08:36:48.193Z hb irqs=109459 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(142140, 109423, 14851, 47568, 3629) journal_lines=9083 guest=off
+2026-12-12T08:37:48.274Z hb irqs=109765 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(142500, 109739, 14892, 47653, 3643) journal_lines=9110 guest=off
+2026-12-12T08:38:48.366Z hb irqs=119304 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(153900, 119271, 16376, 51005, 4054) journal_lines=9696 guest=off
+2026-12-12T08:39:48.454Z hb irqs=122708 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(157680, 122626, 16808, 51862, 4148) journal_lines=9934 guest=off
+2026-12-12T08:40:48.536Z hb irqs=156036 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(191820, 155957, 19108, 54971, 4592) journal_lines=12323 guest=off
+2026-12-12T08:41:48.660Z hb irqs=166208 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(202560, 166202, 19931, 56289, 4749) journal_lines=13056 guest=off
+2026-12-12T08:42:48.746Z hb irqs=169654 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(206460, 169521, 20403, 57342, 4883) journal_lines=13290 guest=off
+2026-12-12T08:43:48.832Z hb irqs=171382 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(208500, 171373, 20597, 57724, 4935) journal_lines=13430 guest=off
+2026-12-12T08:44:48.952Z hb irqs=171621 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(208800, 171618, 20632, 57814, 4943) journal_lines=13451 guest=off
+2026-12-12T08:45:49.035Z hb irqs=184017 dropped=0 intx_fail_total=0 intx_fail_open=0 vgic=0001011 last_intx=(223560, 184016, 22330, 61874, 5462) journal_lines=14223 guest=off

@@ -1,0 +1,11 @@
+{
+ "cutoff_guest_epoch": null,
+ "entries": 1009,
+ "icase": false,
+ "matches": 2,
+ "ok": true,
+ "pattern": "IOSurfaceRoot using IOSurfaceRootParavirtMapperInterface",
+ "proc": "kernel",
+ "proc_entries": 1009,
+ "since_guest_epoch": null
+}

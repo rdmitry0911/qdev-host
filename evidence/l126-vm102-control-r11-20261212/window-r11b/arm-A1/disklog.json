@@ -1,0 +1,27 @@
+{
+ "classes": 5,
+ "entries": 16,
+ "faults": [],
+ "hardstop_before_boot": "no",
+ "mcsd": {
+  "admitted": "no",
+  "cshape_classes": 0,
+  "entries": 0,
+  "eshape": 0
+ },
+ "new_classes": [],
+ "ok": true,
+ "qualified": {
+  "Df (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/#~CLddugBQdu#L#Utp#Au#RdzA#yVm-Q#u#QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.#lNw#D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::#:Driver not present yet for region = #, not a failure [codes:  ]": "virtio storage region probe (not a failure)",
+  "Df (apfs) apfs_keybag_init:#: failed to initialize volume keybag, err = # [codes: err = 2 ]": "volume keybag ENOENT (err 2)",
+  "Df (apfs) getVolumeGroupMountFrom:#: disk# nx_get_volume_group(A#FE#-BE#-#-#A#-#CC#B) failed with error # [codes: error 2 ]": "no volume group (error 2)",
+  "Df (apfs) getVolumeGroupMountFrom:#: disk#s# nx_get_volume_group(A#FE#-BE#-#-#A#-#CC#B) failed with error # [codes: error 2 ]": "no volume group (error 2)",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: logd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue [codes:  ]": "logd sandbox deny (RoleValue)"
+ },
+ "raw_lines": 16,
+ "raw_sha256": "9626545e76754e08c71cbc6440bedf284990566ad1839dd1d30df1d856dd8dec",
+ "window": [
+  1797063884.0,
+  1797064256
+ ]
+}
