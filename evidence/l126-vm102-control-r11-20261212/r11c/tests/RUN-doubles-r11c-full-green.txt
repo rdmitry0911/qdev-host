@@ -1,0 +1,225 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.KNkRlk
+UNDER TEST: seq c9e8f33b662eb7da mon bdccef93c0bf7727 GFIX=r6 SHAPE=blockdev EXPECT=green
+PASS green: s0, s1, cutover rc 0
+PASS green: arm A1 rc 0
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green R8 (a): sleep evidence in both arms and cycles = endpoint OFF + the journal asleep edge after the sleep call (no sleep capture); wake = endpoint ON + the journal awake edge after the wake call; no sleep kind, no cmp
+PASS green R8 (b): each arm's boot read the owner's settings before workload (guest-dset ok: displaysleep 0, idleTime 0, dima unlocked; dset before burst1); no dwake session; the endpoint ON before every burst and pre-sleep capture; every phase but sleep steady ON in both arms
+PASS green R8 (c): B1's relative rule matched every phase to A1 with the same steady display (sleep phases off, the others on)
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green R9 F3: score.json carries each cycle's receipts in both arms (sleep<c>-frame OFF, sleep<c>-edge off, wake<c>-pre-frame ON, wake<c>-edge on, ok), nothing unresolved, part-1 credit full
+PASS green R9 F2: guest-dset.json in both arms holds lockstate's record (parse ok, one console session, user_match yes, lock key absent, IOConsoleLocked No, screen_locked no) and the autoLoginUserScreenLocked observation (rc 1, key absent), and the body has both root lines
+PASS green R9 F1: MON.END in both arms: every phase closed and scored, none pending, B1 relative_unscored []
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green R5: C4 from tboot and tfinal only: both ok, from the boot epoch, final cutoff after the boot-wide one
+PASS green R5: one-line BOOT PASS terminals bound to each arm's complete join; pre-submit tuples equal to S0
+PASS green R6: BOOT PASS names id_sha; both C4 records read the arm's authenticated boot (epoch and UUID = guest-id)
+PASS green R7 (W) (R8: no dwake): every capture preceded by the endpoint ON; per-phase display states recorded in both arms
+PASS green R6: each arm's watcher was quiesced before its stop: DISARMED (every thread stopped, no trigger)
+PASS green R5: the monitor sessions were reaped (no member left) and nothing of them runs
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped (R6: the watcher first)
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial if the capture has bytes, else unavailable (serial empty)
+PASS green R4: score.json carries the acceptance record (c2a PASS, part-1 credit full) and the monitor's end record
+PASS green R4: S0 tuple bound the configured disks by full path (efidisk0, virtio0), reviewed both readconfigs, scope C and the hook chain
+PASS green R4: the stock driver UUIDs, the shared <0x25 1> route and INTID 37 recorded
+PASS green R11: A1's drv admits dev.uniqvgpu.armgl and records org.applevirgl.VmmHideAnisette (0.1.0); B1 matches A1's pin
+PASS green R4: boot checks before workload in both arms (tboot C4 from the boot epoch with its cutoff, console/Finder witness, disk log)
+PASS green R4: every restart joined to its sole restart dir; B1's running-branch restart has A1's pre-read attached
+PASS green R4: the wake witness gates the ssh round trip itself and records the fence separately
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green R4: exit: the loaded 102 unit reloaded and verified; the exit handoff (no obligation) and the restoration in both STAND-STATE files
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+PASS cfgrewrite: arm A1 rc 0
+PASS cfgrewrite: the stand-in rewrite gave tb/102.cfg a new inode (3741361 -> 3742791) with identical bytes
+PASS GREEN cfgrewrite R11c (a): B1's pre-submit passes (no 'refs differs') and B1 is submitted and completes (rc 0, a second restart call)
+PASS cfgchange: arm A1 rc 0
+PASS cfgchange R11c (a): B1 stops (rc 4) in the pre-submit check (readconfig pin of tb/102.cfg) and is never submitted (one restart call: A1's)
+PASS GREEN invrace1 R11c (b): rc 2 (race) then a complete re-check: A1 rc 0; calls ... restart RACE inventory restart ...; the re-check file holds END rc=0
+PASS invrace2 R11c (b): rc 2 twice: A1 stops (rc 4); no third restart call
+PASS GREEN invrace2 R11c (b): exactly restart RACE inventory restart RACE, then no further restart
+PASS invother R11c (b): another reason (Errno 13): A1 stops (rc 4) after one restart call, no re-check inventory
+PASS invother R11c (b): the race text with rc 3: A1 stops (rc 4) after one restart call, no re-check inventory
+PASS invreinv R11c (b): A1 stops (rc 4) with one restart call
+PASS GREEN invreinv R11c (b): restart RACE inventory RACE (the re-check ran and was incomplete), no second restart
+PASS GREEN invstate R11c (b): state NOT KNOWN (race) then a complete re-check: A1 rc 0; calls ... state RACE inventory state ...
+PASS GREEN invinv R11c (b): S0 rc 0; inventory RACE inventory; the first output kept aside (ctl-first-inventory-*, END rc=2)
+PASS foreign: s0 refuses (rc 4) and latches L126.STOP
+PASS foreign: the foreign watcher is still running; nothing was stopped
+PASS foreign: no PANEL.STOP; state 104 not called without a pin; stop-show and inventory ran
+PASS foreign: bounded (< 20 s)
+PASS foreign: s1 refused after the latch (rc 3)
+PASS foreign: exit refuses: no claim was taken (rc 3)
+PASS ownstop: arm stops (rc 4) on intx_fail_total=1 via the monitor
+PASS ownstop: the 30 s burst was cancelled: STOP to exit in 2 s (< 15 s)
+PASS ownstop: only l126-iw-102-A1 and l126-ser-102-A1 stopped; the foreign intx-watch-102 runs
+PASS ownstop: the bound PID's journal collected at STOP; claim kept; no PANEL.STOP
+PASS ownstop: exit after the STOP rc 0 (guarded stop, rollback, release)
+PASS reinv: monitor STOP (not the recorded invocation)
+PASS reinv: the other invocation was not stopped; the owned serial was
+PASS trigger: monitor STOP [trigger.txt] within 15 s, arm rc 4
+PASS jeof: monitor STOP [journal follower ended] within 10 s, arm rc 4
+PASS panic: monitor STOP [panic text on the serial console] within 10 s, arm rc 4
+PASS omit: monitor STOP [stats lacks] within 10 s, arm rc 4
+PASS sleepfail: refused (rc 4): frame
+PASS samecap: refused (rc 4): did not sleep.*-> rc 9
+PASS badwake: refused (rc 4): pngok
+PASS wsfind: refused (rc 4): gx wsrep
+PASS rtfail: refused (rc 4): gx rt
+PASS partial: s1 STOP at the B stage (rc 4), claim held
+PASS partial: exit rc 0 without any restart (no slot): stopped terminal verified directly
+PASS partial: released
+PASS budget: arm refused at its first step without ARM_NEED_S above both reserves (rc 4), nothing restarted
+PASS budget: the in-flight step cut to the budget (latched < 25 s after the arm start, before both reserves; rc 4)
+PASS budget: triage's read-only calls ran bounded (stop-show, inventory, state 104 after the pin)
+PASS budget: the restart refused before submit (avail - 60 < RESTART_MIN_S)
+PASS hostkey: refused before any guest session (keyseen), rc 4
+PASS tuple: a changed immutable backing stops the arm before the restart is submitted (rc 4; R5 pre-submit)
+PASS nodisk: S0 refuses a command line without the configured virtio0 disk (rc 4)
+PASS wrongvol: S0 refuses virtio0 served from another volume (rc 4)
+PASS mondeath: the arm stops (rc 4)
+PASS GREEN mondeath: the in-flight burst is cancelled at the monitor's death: STOP to exit in 2 s (< 10 s)
+PASS nestedssh: the arm stops (rc 4) on the monitor STOP
+PASS GREEN nestedssh: no ssh client outlives the cancelled step (alive: [])
+PASS earlytrig: monitor STOP on trigger.txt, arm rc 4
+PASS GREEN earlytrig: the fired watcher finished its snapshot (TRIGGERED, marker) before the ownership cleanup
+PASS earlytrig: the watcher invocation is not running after the arm
+PASS burstfail: STOP on the burst terminal (rc 4), no wake evidence
+PASS burstfail: the monitor and both owned units ended
+PASS burstnoterm: a burst with rc 0 but no BURST_DONE terminal is a STOP (rc 4)
+PASS heldclaim: s1 STOP (rc 4) with the claim live (lock.state held)
+PASS GREEN heldclaim: exit recovers the positively identified partial claim and releases it (rc 0)
+PASS reloadfail: the first exit stops (rc 4) at the reload; claim kept
+PASS reloadfail: the retry exit rc 0, released
+PASS GREEN reloadfail: released only with the loaded 102 unit reloaded (NeedDaemonReload=no, 62 among its drop-ins)
+PASS exitretry: arm A1 rc 0
+PASS exitretry: the first exit stops (rc 4) at the reload after the guarded stop; claim kept (seat hold after it: released)
+PASS GREEN exitretry: the retry completes (rc 0, released) on the joined first stop, with the loaded unit reloaded and verified
+PASS reserveedge: the arm stops (rc 4)
+PASS GREEN reserveedge: triage ended by deadline - EXIT_RESERVE_S (ended -88 s after it)
+PASS priorpend: s0, s1, cutover rc 0
+PASS priorpend: arm A1 rc 0
+PASS GREEN priorpend: A1 linked its pre-workload boot check (console, clock, disk log) to restart-20261211T105500Z-4242 in both handoffs
+PASS priorpend: exit rc 0
+PASS GREEN priorpend: after the discharge both handoffs end on 'no hard-stop obligation is pending' (a later reader sees none)
+PASS GREEN pendagree: S0 refuses (rc 4) when the stand handoffs disagree on the pending boot check
+PASS exithard: arm A1 rc 0
+PASS exithard: exit rc 0, released
+PASS GREEN exithard: PENDING BOOT CHECK for the exit's restart [restart-20261212T094039Z-858798] in both handoffs, before the restoration and the release
+PASS GREEN rtslow: a 4 s authenticated ssh round trip fails the 3000 ms gate (rc 4, gx rt)
+PASS GREEN realshape: S0 binds the -blockdev configured disks by full path (rc 0)
+PASS GREEN altvol: S0 refuses a same-basename volume of another storage (rc 4)
+PASS GREEN rcdrive: S0 refuses a readconfig drive outside scope C (rc 4)
+PASS GREEN hookchain: S0 refuses a hookscript that is not the reviewed digest (rc 4)
+PASS monkill9: the arm stops (rc 4); the monitor's journal follower ran before the kill [881699]
+PASS GREEN monkill9: no producer of the killed monitor (journal follower, probe ssh) survives the STOP (follower: [], ssh: [])
+PASS endtrig: the arm stops (rc 4) on the trigger seen after MON.END
+PASS GREEN endtrig: the snapshot completed (TRIGGERED) before the watcher was stopped
+PASS cutalive: the arm stops (rc 4) at the cut burst; no ssh client outlives it
+PASS GREEN cutalive: the cut step and its teardown ended inside the work budget (STOP latched -8 s after the budget end)
+PASS relfail: the exit stops (rc 4) at the release; lock.state is released
+PASS GREEN relfail: the STOP record names the claim RELEASED (not kept)
+PASS GREEN relfail: the retry does only the post-release records (rc 0, exit.done, one release call)
+PASS GREEN drift: the arm stops (rc 4) and the boot was never submitted (no restart call after the drift)
+PASS joinfail: arm A1 rc 0
+PASS joinfail: B1 stops (rc 4)
+PASS GREEN joinfail: the possible hard stop stays PENDING in both handoffs (no 'nothing submitted' credit)
+PASS GREEN a1review: no passed receipt and no workload after an unreviewed A1 disk class (STOP before burst1)
+PASS a1reload: the real L117 B1 body is the reviewed one (sha 9b7a8d5c)
+PASS a1reload: A1 passes the reload class with hardstop yes and publishes the receipt (BOOT PASS, the prior clearing cited)
+PASS a1reload: B1 (no hard stop in its own restart) refuses the same class: STOP before workload, no BOOT PASS
+PASS owntrig: the trigger came at the watcher query inside ownership cleanup and the arm stops (rc 4)
+PASS GREEN owntrig: the watcher stayed alive through its snapshot (TRIGGERED present; the cleanup recorded FIRED and the drain)
+PASS owntrigx: the trigger came inside ownership cleanup; the arm stops (rc 4); the snapshot did not finish
+PASS GREEN owntrigx: the drain bound was reached: the partial snapshot is kept and the actual cleanup result recorded (watch-stop, triage-snapshot)
+PASS slowpre: the pre-submit check took about 62 s and passed; the restart was submitted
+PASS GREEN slowpre: the submitted RESTART_S (476 s) fits the restart producer's time at submission (cap 530 s - KG 6 s)
+PASS slowmin: the arm stops (rc 4) after a passed slow pre-submit check
+PASS GREEN slowmin: the restart minimum no longer fits after the check: refused before the call (no restart call)
+PASS exitpub: the exit stops (rc 4) with the claim kept
+PASS GREEN exitpub: the publication did not run inside the later exit steps' reserve (no exit handoff line; refused at pub)
+PASS exitrec: the deadline dropped inside the check step (after the panel client pin)
+PASS GREEN exitrec: the restoration record did not run inside the release/ust/mark reserve (STOP at it, claim kept, no record)
+PASS exitfacts: the exit refuses (rc 3): a bound object changed
+PASS GREEN exitfacts: no direct facts after the deadline; one deadline-aware record (facts skipped)
+PASS a1onesided: S0 read the inherited obligation (RID 154416Z, boot E7909CCD) from both handoffs
+PASS a1onesided: A1 passed its boot check; its receipt reached only the lane handoff; STOP before workload (rc 4)
+PASS a1onesided: the guarded exit runs (rc 0, released)
+PASS GREEN a1onesided: the next S0 still reads the E7909CCD obligation (RID 154416Z) from both handoffs
+PASS pendunread: the exit ran after the claim (rc 0)
+PASS GREEN pendunread: both handoffs carry a PENDING prior obligation UNKNOWN; the next S0's read cannot link it and fails closed
+PASS owntriglog: the trigger came inside ownership cleanup and reached only watch.log (no trigger.txt, no TRIGGERED, no marker)
+PASS GREEN owntriglog: no arm credit: STOP (rc 4) carrying the cleanup disposition, no completion record, no score; the inventory names the logged trigger
+PASS pendunrid: A1 stopped after its restart (rc 4); the guarded exit ran clean (rc 0, released); both last lines are UNKNOWN + a joined exit terminal RID; the exit's join records the clean stop (stop record not submitted)
+PASS GREEN pendunrid: the next S0's read refuses the UNKNOWN obligation whatever RID the line names (rc 3)
+PASS bootsleep: the display was asleep from readiness (the first journal edge after readiness is the self-sleep, off)
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.KNkRlk/bootsleep/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN bootsleep R8 (b) / R11: the endpoint OFF before cycle 0 is a STOP (rc 4) at c0-pre-frame, before any guest display action (no sleep0/uwake/burst call) and before burst1
+PASS sleepshot: the sleep capture call returned a capture (ctl rc 0) after the sleep call
+PASS GREEN sleepshot R8 (a): a successful sleep capture is a STOP (arm rc 4; the sleep step's rc 9 = the display did not sleep): no sleep credit, no wake evidence
+PASS nojournal: the endpoint went OFF after the sleep call (no capture); the journal holds cycle 0's asleep edge only (R11: off@2)
+PASS GREEN nojournal R8 (a): no journal asleep edge after the sleep call is a STOP (rc 4, dedge off), before the sleep phase
+PASS nowakeedge: the wake capture was taken
+PASS GREEN nowakeedge R8 (a): no journal awake edge after the wake call is a STOP (rc 4, dedge on); no wake credit
+PASS repeatasleep: the arm completes (rc 0) and the journal carries repeated asleep lines inside sleep1
+PASS GREEN repeatasleep R8 (d): a repeated asleep line is no edge: sleep1 and sleep2 steady OFF with no transition; display.tsv holds the real edges only (R11: cycle 0's pair + the two cycles')
+PASS dsetsleep: the arm's boot checks passed (authenticated boot)
+PASS GREEN dsetsleep R8 (b): a missing owner setting (idle display sleep is not off) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS dsetidle: the arm's boot checks passed (authenticated boot)
+PASS GREEN dsetidle R8 (b): a missing owner setting (idleTime is not 0) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS dsetlock: the arm's boot checks passed (authenticated boot)
+PASS GREEN dsetlock R8 (b): a missing owner setting (screen_locked yes) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS endframe: the failed read was burst1's end-mark read (the stand-in consumed frame.fail; disp-burst1-end.json is the failed record)
+PASS GREEN endframe R9 F1: a failed display read at burst1's end mark is a STOP (rc 4) naming the read, before the next step: no idle1 mark, no later guest call (sleep1, wake1, burst2)
+PASS dsetklock: the arm's boot checks passed (authenticated boot)
+PASS GREEN dsetklock R8 (b): a missing owner setting (screen_locked yes) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS dsetcross: the arm's boot checks passed (authenticated boot)
+PASS GREEN dsetcross R8 (b): a missing owner setting (parse=bad:dict) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS dsetspace: the arm's boot checks passed (authenticated boot)
+PASS dsetspace R8 (b): a missing owner setting (screen_locked unknown) is a STOP (rc 4) at the arm's boot, before any workload (no burst, no drv read)
+PASS c1silent: the bound PID's boot journal has the INTx-only init line and raise_irq intx lines and no route line
+PASS GREEN c1silent R10 C1: A1 passes C1 on the init and raise lines and its ready heartbeat (c1-route.n: init=1, raise>=1, intid=37, a failure-free hb) and completes (rc 0)
+PASS GREEN c1noraise R10 C1: no INTx raise line of the bound PID is a STOP (rc 4) at the C1 step, before any guest step (no c1-route.n, no gx keyseen)
+PASS GREEN c1init-silent R10 C1: without the INTx-only init line of the bound PID the arm STOPs (rc 4) at the C1 step (no c1-route.n, no gx keyseen)
+PASS GREEN c1init-auto R10 C1: without the INTx-only init line of the bound PID the arm STOPs (rc 4) at the C1 step (no c1-route.n, no gx keyseen)
+PASS haltclean: A1, B1 and the exit rc 0
+PASS GREEN haltclean R11: A1's checked boot (its BOOT PASS UUID) halted from inside before B1's restart: halt=CLEAN mode=arm, reply scheduled, cleanup seen, re-staged absent by the controller's halted <request epoch>
+PASS GREEN haltclean R11: B1's restart took the stopped branch (stop record not submitted, hard-stop no, no ACPI request, no pre-read) and B1's BOOT PASS has hardstop=no
+PASS GREEN haltclean R11: the exit halted B1's checked boot (CLEAN, mode exit) and its guarded stop took the stopped branch: hard-stop no, 'no hard-stop obligation is pending' in both handoffs, no PENDING BOOT CHECK
+PASS GREEN haltclean R11: the password reached the guest double only on stdin (never in argv) and is in no record, log or output but guest.pw
+PASS GREEN haltfb R11: A1's halt is a recorded FALLBACK (not stopped within 5 s, reply scheduled; no halted call); B1 then took R9's path (pre-read attached, ACPI expired, qm stop: hard-stop yes) and completed (rc 0)
+PASS GREEN haltboot R11: another running boot is a STOP (rc 4) at B1's halt step ('is not the arm's checked boot'), nothing scheduled, no halted call, no second restart, VM 102 still running
+PASS GREEN haltnopw R11: arm mode without guest.pw is a STOP (rc 4) at the halt step with no halt call sent; the exit's halt is a FALLBACK ('guest.pw missing') and the exit completes (rc 0) by R9's guarded stop
+PASS GREEN haltleave R11: VM 102 stopped but its 102-gpu0r still runs: a STOP (rc 4) 'not re-stageable', no halted call, no second restart
+PASS GREEN haltkey R11: another presented host key is a STOP (rc 4) at the halt step before anything is sent (no ssh halt call)
+PASS GREEN haltearly R11: A1 STOPs at gx tboot (no BOOT PASS, no gstate-boot.json); the exit halts gx id's boot (halt=CLEAN mode exit, bootuuid = guest-id.json boot_uuid), its guarded stop has hard-stop no and no PENDING BOOT CHECK; exit rc 0
+PASS GREEN haltbadpw R11: a refused sudo (complete reply, END rc=1, no 'op halt-scheduled') is a FALLBACK at once (recorded within 3 s of the request, 'sudo refused?'), and B1 completes by R9's path (hard-stop yes)
+PASS GREEN haltcut R11: a reply cut before END is unconfirmed, the stop wait finds VM 102 stopped: halt=CLEAN (reply incomplete ... unconfirmed), B1 takes the stopped branch (hard-stop no), rc 0
+PASS GREEN c4self R11: the tool's own record of the C4 query is returned (R11 predicate in its args) and dropped by the monitor: A1 rc 0, c4-boot.json ok with 0 matches and self_records 1
+PASS GREEN resleep R11 (H3): with a display that re-sleeps 4 s after every wake, A1 completes (rc 0): gx uwake 1b/1s/2b/2s recorded before the ON reads, cycle 0's re-sleep watch recorded an off read
+PASS listeners: the viewer was attached after readiness (listeners [absent] until mon.ready, then 1)
+PASS GREEN listeners R11 F1: listeners=1 after readiness is a monitor STOP (arm rc 4) AND the durable PANEL.STOP latch with the viewer reason, written before MON.STOP
+PASS GREEN listeners R11 F1: exit then refuses (rc 3, PANEL.STOP), the claim stays held, and nothing is submitted: no ghalt (no ssh call at all, no halt record), no controller stop/restart/release (the exit's controller and host calls are read-only)
+PASS GREEN listeners R11 F1 guard: with PANEL.STOP absent, the live-viewer MON.STOP still makes exit refuse (rc 3), the claim held, only read-only calls
+PASS rtboot: cycle 0's evidence was positive on the same host processes (sleep0/wake0 OFF/ON reads and journal edges ok, the re-sleep watch recorded)
+PASS GREEN rtboot R11 REWORK F2: another running boot at cycle 0's end is a STOP (rc 4) at gx rt 0, before the first measured guest action (no uwake1b/burst1 call) and before any phase mark
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.KNkRlk/c0nojournal/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nojournal R11 (P0): no journal asleep edge after gx sleep 0 is a STOP (rc 4, dedge off, sleep0-edge.json) before any measured phase
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.KNkRlk/c0nowake/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nowake R11 (P0): no journal awake edge after gx wake 0 is a STOP (rc 4, dedge on, wake0-edge.json) before the re-sleep watch and any measured phase
+PASS GREEN rtboot1 R11 (H9): gx rt 0 passes; gx rt 1 reading another boot is a STOP (rc 4) at wake 1, before the wake capture
+PASS listenersfail: the initial absence check was clean (listeners/fail_total hooks [absent/absent] until mon.ready: absent = 0)
+PASS GREEN listenersfail R11 031607Z: one reply with intx_fail_total=1 AND listeners=1 is the panel STOP (arm rc 4): PANEL.STOP names the viewer and keeps the C2a error, MON.STOP starts with the viewer text
+PASS GREEN listenersfail R11 031607Z: exit refuses (rc 3, PANEL.STOP), the claim stays held, no ghalt (no ssh halt, no halt record), no controller stop/restart/release (only read-only calls after the STOP)
+SUMMARY pass=216 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.KNkRlk kept)
+rc=0 2026-12-12T10:32:47Z
+
+[exited with code 0]

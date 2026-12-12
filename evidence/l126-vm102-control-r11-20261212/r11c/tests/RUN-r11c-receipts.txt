@@ -42,4 +42,15 @@ UNCHANGED the seq's CTL_SHA, INV_SHA and WATCH_SHA=06d5d2b5... lines (CHECK bind
    invinv (S0 STOP); refusing on both: cfgchange (readconfig pin), invother (EACCES), invrc3 (rc 3), invrace2 (rc 4),
    invreinv (rc 4)
 
-== Harness, the full default list on the r11c bytes (run-doubles-r11c.sh, EXPECT=green): FULL_RUN_RESULT
+== R11 component fixtures on the r11c bytes (from the evidence dir, TMPDIR in the scratchpad):
+   MONF=r11c/l126-mon.py tests/r11-mon-fixture.sh: GREEN legs 27/27 PASS, as in RUN-mon-fixture-R11.txt (27 GREEN);
+     its 3 RED legs need r10/l126-mon.py, which is not in this tree (rc 2: 1 FAIL, 2 vacuous PASS) - not counted
+   S0F=r11c/l126-s0-r11c.sh tests/r11-s0-gate.sh: RESULT 12 PASS, 0 FAIL (as RUN-s0-gate-R11.txt)
+   tests/r11-c4-fixture.sh: not runnable in this tree (its R10 fixture and r10/ refs are elsewhere); the C4 path
+     (tboot, G_TFINAL, logcount) is outside the r11c diff, so RUN-c4-fixture-R11.txt (32/0) applies unchanged
+
+== Harness, the full default list on the r11c bytes (run-doubles-r11c.sh, EXPECT=green, 09:12-10:32:47Z):
+   RUN-doubles-r11c-full-green.txt (a75ec809): UNDER TEST seq c9e8f33b662eb7da mon bdccef93c0bf7727;
+   SUMMARY pass=216 fail=0, rc 0 = the R11 full run's 202 checks (RUN-doubles-R11-full-38658996.txt, 202/0) + 14 new
+   R11c checks (cfgrewrite 3, cfgchange 2, invrace1 1, invrace2 2, invother 2, invreinv 2, invstate 1, invinv 1).
+   Every controller call of every scenario now goes through ctlrun (the `ctl` dispatch changed from exec).
