@@ -1,5 +1,5 @@
-TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11s0.47NO3p
-UNDER TEST: e027cb7be2a3ea8f /srv/project/_l126_vm104hang/vm102-control/stage-r11/l126-s0-r11.sh
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11s0.bqZhVW
+UNDER TEST: 673e8da2d326274b /srv/project/_l126_vm104hang/vm102-control/stage-r11/l126-s0-r11.sh
 PASS extracted: the K-listing line and the 5-line guest.pw gate
 PASS present, regular, 0600, owner as required: admitted; the content not printed [  guest.pw: regular file 600 dima dima, non-empty (stat only)]
 PASS the same file not root-owned: refused (the real gate wants root root) [rc 9]

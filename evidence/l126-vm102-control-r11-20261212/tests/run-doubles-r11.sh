@@ -16,6 +16,10 @@
 # (R10's fixtures, for RED); the ssh double's log.noself (RED only).  Cycle 0 (P0): c0nojournal / c0nowake (a STOP at
 # cycle 0's gates); the R8 regression checks moved by cycle 0: bootsleep (the STOP at c0-pre-frame), nojournal /
 # nowakeedge (the stand-in's off@2 / on@2: cycle 1's gate), repeatasleep (three off/on pairs).
+# R11 REWORK 020817Z: listeners (F1: the viewer attaches after readiness; the durable PANEL.STOP path: exit refuses, the
+# claim stays held, nothing submitted), rtboot (F2: positive cycle-0 evidence on the same host processes, another
+# guest boot: STOP at gx rt 0 before any measured action or mark), rtboot1 (H9 at wake 1; the ssh double's per-call
+# fixture guest/at.<tag>).
 # (R10 header:)
 # run-doubles-r10.sh - L126 R10 offline harness (the C1 route marker; derived from run-doubles-r9.sh, everything else
 # unchanged).  R10 scenarios: c1silent (the R9 window's A1 journal shape: init + raise lines, no route line), c1noraise
@@ -798,13 +802,35 @@ sc_resleep(){ # R11 (consultation H3): the woken display re-sleeps 4 s after eac
   C_C0_WATCH_S=8 setup resleep; echo 4 > "$S/display.resleep_s"; upto; run arm A1
   dchk "resleep R11 (H3): with a display that re-sleeps 4 s after every wake, A1 completes (rc 0): gx uwake 1b/1s/2b/2s recorded before the ON reads, cycle 0's re-sleep watch recorded an off read" "[ \$RC = 0 ] && for t in 1b 1s 2b 2s; do grep -q -x \"L126-END uwake\$t rc=0\" $K/arms/A1/g/uwake\$t.payload || exit 1; done && grep -q -P '\toff\t' $K/arms/A1/c0-rewatch.tsv"
   reap; }
-sc_listeners(){ # R11 (consultation H8): a Display1 listener attached during the arm: a monitor STOP
-  setup listeners; upto; echo 1 > "$S/listeners"; run arm A1
-  dchk "listeners R11 (H8): listeners=1 at a poll after readiness is a monitor STOP (rc 4) naming the viewer" "[ \$RC = 4 ] && grep -q 'listeners=1: a Display1 viewer is attached' $K/arms/A1/MON.STOP"
+sc_listeners(){ # R11 (consultation H8) + REWORK 020817Z F1: a Display1 viewer attaches AFTER readiness (the initial
+  # absence clean: listeners=0 until the monitor is ready): the durable panel STOP path, not the ordinary exit
+  setup listeners; upto; run arm A1 & local rp=$!
+  waitfile "$K/arms/A1/mon.ready" 60; local pre; pre=$(cat "$S/listeners" 2>/dev/null || echo absent); echo 1 > "$S/listeners"; wait $rp; local ra=$?
+  # after the arm's own STOP triage: the exit's calls must be read-only (the refusal's read-only facts: mf-show and
+  # qm status / systemctl is-active); anything else (a guest call, a controller stop/restart/lock-release/halted,
+  # systemctl stop/start/restart, qm stop/shutdown) is a submission
+  local nc; nc=$(grep -c '' "$S/ctl-calls.log"); local nsh; nsh=$(grep -c '' "$S/calls.log"); run exit; local rx=$RC
+  cp -p "$T/out-exit.txt" "$T/out-exit-1.txt"; local ro_ctl='^[0-9.]+ (mf-show|stop-show|inventory|state|holders)( |$)'
+  local ro_sh='^[0-9.]+ (qm (status|config) |systemctl (is-active|show|cat) |pvesm path )'
+  chk "listeners: the viewer was attached after readiness (listeners [$pre] until mon.ready, then 1)" "[ '$pre' = absent ] || [ '$pre' = 0 ]"
+  dchk "listeners R11 F1: listeners=1 after readiness is a monitor STOP (arm rc 4) AND the durable PANEL.STOP latch with the viewer reason, written before MON.STOP" "[ $ra = 4 ] && grep -q 'listeners=1: a Display1 viewer is attached' $K/arms/A1/MON.STOP && head -n 1 $K/PANEL.STOP | grep -q 'L126 arm A1 monitor: listeners=1: a Display1 viewer is attached' && [ \$(stat -c %Y $K/PANEL.STOP) -le \$(stat -c %Y $K/arms/A1/MON.STOP) ]"
+  dchk "listeners R11 F1: exit then refuses (rc 3, PANEL.STOP), the claim stays held, and nothing is submitted: no ghalt (no ssh call at all, no halt record), no controller stop/restart/release (the exit's controller and host calls are read-only)" "[ $rx = 3 ] && grep -q 'REFUSE exit: .*PANEL.STOP exists' $T/out-exit-1.txt && [ \"\$(cat $T/lane/lock.state)\" = held ] && [ -s $K/lock.claim ] && ! grep -q ' ssh halt' $S/calls.log && ! ls $K/arms/A1/halt*.txt > /dev/null 2>&1 && ! tail -n +$(( nc + 1 )) $S/ctl-calls.log | grep -q -v -E '$ro_ctl' && ! tail -n +$(( nsh + 1 )) $S/calls.log | grep -q -v -E '$ro_sh'"
+  # the sequence's own guard: were the PANEL.STOP write lost, the live-viewer MON.STOP alone still refuses exit
+  if [ -e "$K/PANEL.STOP" ]; then mv "$K/PANEL.STOP" "$T/PANEL.STOP.moved-by-harness"; fi; run exit; local rx2=$RC
+  dchk "listeners R11 F1 guard: with PANEL.STOP absent, the live-viewer MON.STOP still makes exit refuse (rc 3), the claim held, only read-only calls" "[ $rx2 = 3 ] && grep -q 'REFUSE exit: a live-viewer STOP in .*MON.STOP' $T/out-exit.txt && [ \"\$(cat $T/lane/lock.state)\" = held ] && ! tail -n +$(( nc + 1 )) $S/ctl-calls.log | grep -q -v -E '$ro_ctl' && ! tail -n +$(( nsh + 1 )) $S/calls.log | grep -q -v -E '$ro_sh'"
   reap; }
-sc_rtboot(){ # R11 (consultation H9): at the first wake the guest reports another boot (a panic reboot inside the same QEMU)
+sc_rtboot(){ # R11 REWORK 020817Z F2: the guest rebooted inside the same QEMU/qdev-host before the end of cycle 0: cycle 0's
+  # display and journal evidence is positive (same host processes), the running boot is another one: STOP at cycle 0's
+  # end (gx rt 0), before the first measured guest action (uwake1b, burst1) and before any phase mark
   setup rtboot; upto; echo 00000001-0000-4000-8000-000000000001 > "$S/guest/rt"; run arm A1
-  dchk "rtboot R11 (H9): gx rt reading a boot other than gx id's authenticated boot is a STOP (rc 4) at wake 1, before the wake capture" "[ \$RC = 4 ] && grep -q 'is not the arm.s authenticated boot' $T/out-arm-A1.txt && [ ! -e $K/arms/A1/wake1-pre-frame.json ]"
+  # the scenario's precondition holds only for bytes that run cycle 0 (R11); on the R10 bytes (RED) it is not checked
+  [ "$EXPECT" = red ] && echo "  [rtboot] RED: the cycle-0 precondition is not applicable (R10 runs no cycle 0)" || chk "rtboot: cycle 0's evidence was positive on the same host processes (sleep0/wake0 OFF/ON reads and journal edges ok, the re-sleep watch recorded)" "for f in sleep0-frame sleep0-edge wake0-frame wake0-edge; do grep -q '\"ok\": true' $K/arms/A1/\$f.json || exit 1; done && [ -s $K/arms/A1/c0-rewatch.tsv ]"
+  dchk "rtboot R11 REWORK F2: another running boot at cycle 0's end is a STOP (rc 4) at gx rt 0, before the first measured guest action (no uwake1b/burst1 call) and before any phase mark" "[ \$RC = 4 ] && grep -q 'gx rt 0' $K/L126.STOP && grep -q 'is not the arm.s authenticated boot' $T/out-arm-A1.txt && ! grep -q -E ' ssh (uwake1b|burst1) ' $S/calls.log && ! grep -q 'begin' $K/arms/A1/phases.tsv 2>/dev/null"
+  reap; }
+sc_rtboot1(){ # R11 (consultation H9): cycle 0's end reads the authenticated boot; at the first measured wake the guest
+  # reports another boot (a panic reboot inside the same QEMU): STOP at wake 1, before the wake capture
+  setup rtboot1; upto; echo 00000001-0000-4000-8000-000000000001 > "$S/guest/at.rt1"; run arm A1
+  dchk "rtboot1 R11 (H9): gx rt 0 passes; gx rt 1 reading another boot is a STOP (rc 4) at wake 1, before the wake capture" "[ \$RC = 4 ] && grep -q '^ssh_rt_ms=[0-9]* bootuuid=' $K/arms/A1/c0-rt.txt && grep -q 'gx rt 1' $K/L126.STOP && grep -q 'is not the arm.s authenticated boot' $T/out-arm-A1.txt && [ ! -e $K/arms/A1/wake1-pre-frame.json ]"
   reap; }
 sc_c0nojournal(){ # R11 P0: cycle 0's forced sleep shows no journal asleep edge (endpoint OFF): a STOP at cycle 0's
   # gate, before any measured phase (no burst1 phase, no uwake/burst call, no score credit)
@@ -830,7 +856,7 @@ SCEN=("$@"); [ ${#SCEN[@]} = 0 ] && SCEN=(green foreign ownstop reinv inject sle
   sleepshot nojournal nowakeedge repeatasleep dset endframe dset9 \
   c1silent c1noraise c1init \
   haltclean haltfb haltboot haltnopw haltleave haltkey haltearly haltbadpw haltcut c4self resleep listeners rtboot \
-  c0nojournal c0nowake)
+  c0nojournal c0nowake rtboot1)
 for s in "${SCEN[@]}"; do case $s in
   inject) sc_inject trigger 'echo 5 > $S/watch.snapshot_s; touch $S/watch.fire' 'trigger.txt' 15
           sc_inject jeof 'p=$(read -r m _ < $K/arms/A1/mon.pid; pgrep -P $m -x tail); kill $p' 'journal follower ended'

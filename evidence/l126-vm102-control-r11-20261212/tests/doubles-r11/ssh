@@ -54,6 +54,8 @@ if [ "$base" = halt ]; then
   else echo 'pre FAILED: not the checked boot; nothing scheduled'; printf 'L126-END %s rc=1\n' "$tag"; fi
   exit 0; fi
 G="$S/guest/$base"; [ -f "$G" ] || { echo "ssh double: no fixture for $base" >&2; exit 255; }
+# R11 REWORK F2: a per-call fixture "$S/guest/at.<tag>" (e.g. at.rt1) overrides the base one for that call only
+[ -f "$S/guest/at.$tag" ] && G="$S/guest/at.$tag"
 [ -e "$G.ignterm" ] && trap '' TERM          # R5: a producer that ignores TERM (its sleep inherits the ignore)
 [ -e "$G.delay" ] && sleep "$(cat "$G.delay")"
 [ -e "$S/display.stuck" ] || case $base in sleep) echo off > "$S/display";; wake|dwake|uwake) echo on > "$S/display";; esac   # R7: dwake = the same caffeinate -u wake; R11: uwake too

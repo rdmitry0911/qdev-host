@@ -14,6 +14,8 @@ echo "#         --proc kernel --strict (the tool's exact self record dropped; on
 echo "# R11 consultation: P0 = A1's drv (stock pair + exactly one dev.uniqvgpu.armgl, pinned), pred (IOSurfaceRoot kernel line)"
 echo "#         and cycle 0 (sleep 0 / wake 0 with OFF/ON gates + a 90 s record-only re-sleep watch; in every arm);"
 echo "#         gx uwake before each Burst's and pre-Sleep capture's ON read; gx rt re-reads the boot; errlog --end"
+echo "# R11 REWORK 020817Z: cycle 0 ends with gx rt 0 (the authenticated boot re-read) before any measured action or mark;"
+echo "#         a live viewer after readiness writes PANEL.STOP (the monitor: no dry line), so exit refuses for the coordinator"
 echo "# R10 C1: the arm's C1 step is \`l126-seq.sh c1 ARMDIR PID INTID\` (c1chk: the bound PID's INTx-only init line and >= 1"
 echo "#         raise_irq intx line in its boot journal, and ready.json's PID/INTID/failure-free heartbeat)"
 echo "# <NAME> = bound at the fresh S0 (\$K/params) or at the boot (PID, QPID, PSTART); [cap Ns c|m] = step cap and kind"

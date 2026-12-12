@@ -209,6 +209,19 @@ def dwrite(path, text, mode="w"):
         os.fsync(f.fileno())
 
 
+def platch(path, reason):
+    """R11 REWORK F1: the durable panel STOP latch in the controller's form (l125-stand.sh latch(): one "<UTC> <reason>"
+    line, appended when the latch exists): the line fsynced, then its directory"""
+    if not path:
+        raise OSError("no --panelstop path")
+    dwrite(path, f"{iso()} {reason}\n", "a")
+    fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def wjson(path, obj, mode="w"):
     dwrite(path, json.dumps(obj, indent=1, sort_keys=True) + "\n", mode)
 
@@ -560,8 +573,17 @@ class ArmMon:
             return self.stop(f"intx_fail_total={k['intx_fail_total']} (C2a)")
         # R11 (consultation H8): the viewer-absence condition held live: no Display1 listener at any poll after
         # readiness (listeners = the plugin's Display1 listener list; controller screendumps are not listeners)
+        # R11 REWORK 020817Z F1: a live viewer is a panel positive (condition 3): the durable panel STOP latch
+        # ($K/PANEL.STOP, the controller's LATCH, in its "<UTC> <reason>" line form) is written FIRST, then MON.STOP:
+        # the sequence's exit refuses on PANEL.STOP and the controller refuses every mutating op (no ghalt, no
+        # controller stop, no release); recovery is the coordinator's.  Every other monitor STOP keeps the ordinary exit
         if k["listeners"] != "0":
-            return self.stop(f"listeners={k['listeners']}: a Display1 viewer is attached (ruling condition 3)")
+            why = f"listeners={k['listeners']}: a Display1 viewer is attached (ruling condition 3)"
+            try:
+                platch(self.a.panelstop, f"L126 arm {self.a.arm} monitor: {why}; the claim stays held for coordinator recovery")
+            except OSError as e:
+                why += f" (the PANEL.STOP write FAILED: {e})"
+            return self.stop(why)
         if self.jproc is None or self.jproc.poll() is not None:
             return self.stop("the journal follower is not running")
         u = unit_show(a.watchunit)

@@ -15,10 +15,10 @@
 set -uo pipefail
 W=/srv/project/_l126_vm104hang/vm102-control; D=$W/stage-r11; H=root@10.90.10.55; IN=/root/uvg/l126-in/r11
 AV=/srv/project/apple-virgl; AVREV=0278973b9e042b9fb0c32ad624c8ace2a568c849; AVDIR=evidence/runs/l125-hdmi-display1-stand
-S0SHA=e027cb7be2a3ea8f5e70f2d478b3dd0eea1fe1ec65ccb451cd57c1921cb463b5   # stage-r11/l126-s0-r11.sh
+S0SHA=673e8da2d326274b82090271a450d21dbc0be2bf6bd2cee5e846edfbc5049549   # stage-r11/l126-s0-r11.sh
 PRSHA=487448246dbccc0b2bfe60045a883a98c54e9c3d5c92cbf33af8496b83623dfc   # stage-r9/l126-params-r9.sh (unchanged)
-PINS="8a21a38b7e35d1a7248e19197f99c19560f19cd613b3d14674c5b8965fc8598e  l126-seq.sh
-b9a2a25e8eba4f0c052884359f8d8d23e8508499e853f8abc59e776adf7031a1  l126-mon.py
+PINS="83b1dec14f446fd0258d02acc51df290c37844c233247f99f9207a43b363aca4  l126-seq.sh
+6c0e392f49cab0d80af7a5c27df7eae48c85c4730665b0ee6bf70fa11f795cc5  l126-mon.py
 e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9  l125-stand.sh
 f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1  l125-procinv.py
 $S0SHA  l126-s0-r11.sh

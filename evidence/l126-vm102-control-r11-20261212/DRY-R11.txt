@@ -1,4 +1,4 @@
-# DRY-R11: SEQ_DRY=1 output of l126-seq.sh 8a21a38b7e35d1a7248e19197f99c19560f19cd613b3d14674c5b8965fc8598e (regenerate: bash tests/dry-r11.sh)
+# DRY-R11: SEQ_DRY=1 output of l126-seq.sh 83b1dec14f446fd0258d02acc51df290c37844c233247f99f9207a43b363aca4 (regenerate: bash tests/dry-r11.sh)
 # R11 halt: before the B1/A2/B2 restart `l126-seq.sh ghalt` (the in-guest halt of the arm's checked boot, L117 iso-halt);
 #         CLEAN -> the restart's stopped branch (the dry print shows the IF line and the qm-status check); FALLBACK -> R9's path;
 #         the exit runs `ghalt exit ATTEMPT` before its guarded stop when an arm slot exists and VM 102 runs
@@ -7,6 +7,8 @@
 # R11 consultation: P0 = A1's drv (stock pair + exactly one dev.uniqvgpu.armgl, pinned), pred (IOSurfaceRoot kernel line)
 #         and cycle 0 (sleep 0 / wake 0 with OFF/ON gates + a 90 s record-only re-sleep watch; in every arm);
 #         gx uwake before each Burst's and pre-Sleep capture's ON read; gx rt re-reads the boot; errlog --end
+# R11 REWORK 020817Z: cycle 0 ends with gx rt 0 (the authenticated boot re-read) before any measured action or mark;
+#         a live viewer after readiness writes PANEL.STOP (the monitor: no dry line), so exit refuses for the coordinator
 # R10 C1: the arm's C1 step is `l126-seq.sh c1 ARMDIR PID INTID` (c1chk: the bound PID's INTx-only init line and >= 1
 #         raise_irq intx line in its boot journal, and ready.json's PID/INTID/failure-free heartbeat)
 # <NAME> = bound at the fresh S0 ($K/params) or at the boot (PID, QPID, PSTART); [cap Ns c|m] = step cap and kind
@@ -26,11 +28,11 @@
 # R9 F2: gx dset's reader is ioreg -w0 with every IOConsoleUsers/IOConsoleLocked line; the gate is lockstate()'s
 #         record (L117's witness, ported byte-identically) passed to l126-mon.py dset --lock (not shown in the dry print)
 ===== SEQ_DRY=1 l126-seq.sh s0
-ENTRY s0 (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+ENTRY s0 (work): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer or /root/uvg/l126/L126.STOP exists
 S0: the owner's guest settings (displaysleep 0, idleTime 0, dima's console session unlocked) are read at each arm's boot before workload (gx dset); a missing setting stops that arm
 [cap 10s c] [ ! -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ]
 [cap 10s c] for t in socat flock timeout setsid sha256sum journalctl qm pvesm qemu-img python3 systemd-run ssh ssh-keyscan ssh-keygen ip ping cmp; do command -v $t >/dev/null || { echo MISSING $t; exit 1; }; done
-[cap 10s c] sha256sum /root/uvg/l126/bin/l126-seq.sh /root/uvg/l126/bin/l125-stand.sh /root/uvg/l126/bin/l125-procinv.py /root/uvg/l126/bin/l126-mon.py > /root/uvg/l126/s0-bound.sha && [ "$(sha256sum < /root/uvg/l126/bin/l125-stand.sh | cut -c1-64)" = e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9 ] && [ "$(sha256sum < /root/uvg/l126/bin/l125-procinv.py | cut -c1-64)" = f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1 ] && [ "$(sha256sum < /root/uvg/l126/bin/l126-mon.py | cut -c1-64)" = b9a2a25e8eba4f0c052884359f8d8d23e8508499e853f8abc59e776adf7031a1 ]
+[cap 10s c] sha256sum /root/uvg/l126/bin/l126-seq.sh /root/uvg/l126/bin/l125-stand.sh /root/uvg/l126/bin/l125-procinv.py /root/uvg/l126/bin/l126-mon.py > /root/uvg/l126/s0-bound.sha && [ "$(sha256sum < /root/uvg/l126/bin/l125-stand.sh | cut -c1-64)" = e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9 ] && [ "$(sha256sum < /root/uvg/l126/bin/l125-procinv.py | cut -c1-64)" = f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1 ] && [ "$(sha256sum < /root/uvg/l126/bin/l126-mon.py | cut -c1-64)" = 6c0e392f49cab0d80af7a5c27df7eae48c85c4730665b0ee6bf70fa11f795cc5 ]
 [cap 10s c] [ "$(cat /root/gl-arm64-lane/lock.state)" = released ] && [ ! -e /root/gl-arm64-lane/lock.owner ] && flock -n -o /root/uvg/.stand-102.lock true
 [cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py pending --ss /root/gl-arm64-lane/STAND-STATE.txt --ss /root/uvg/STAND-STATE.txt --out /root/uvg/l126/prior-pending.json
 [cap 20s c] o=$(systemctl list-units --all --plain --no-legend --no-pager 'intx-watch-102*' 'l126-*') && [ -z "$o" ] && [ "$(sha256sum < /root/uvg/intx-watch/intx-watch.py | cut -c1-64)" = 06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931 ]
@@ -57,7 +59,7 @@ S0: the owner's guest settings (displaysleep 0, idleTime 0, dima's console sessi
 [cap 10s c] (set -C; echo "s0 recorded $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s0.done)
 ===== rc=0
 ===== SEQ_DRY=1 l126-seq.sh s1
-ENTRY s1 (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+ENTRY s1 (work): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer or /root/uvg/l126/L126.STOP exists
 [cap 10s c] [ -e /root/uvg/l126/phase/s0.done ] && [ ! -e /root/uvg/l126/phase/claim.done ] && [ ! -e /root/uvg/l126/phase/deadline ]
 [cap 10s c] (set -C; echo $(( $(date +%s) + 10500 )) > /root/uvg/l126/phase/deadline)
 [cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl lock-take 'VM 102 L126 B-double-prime INTx control (A/B/A/B SMOKE-28 vs main 3188f8e)'
@@ -71,7 +73,7 @@ ENTRY s1 (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L1
 [cap 10s c] (set -C; echo "s1 claimed and staged $(date -u +%FT%TZ)" > /root/uvg/l126/phase/s1.done)
 ===== rc=0
 ===== SEQ_DRY=1 l126-seq.sh cutover
-ENTRY cutover (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+ENTRY cutover (work): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer or /root/uvg/l126/L126.STOP exists
 [cap 10s c] [ -e /root/uvg/l126/phase/s1.done ] && [ ! -e /root/uvg/l126/phase/cutover.done ]
 [cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl seat-hold
 [cap 120s m] /root/uvg/l126/bin/l126-seq.sh ctl drain
@@ -89,7 +91,7 @@ ENTRY cutover (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l1
 [cap 10s c] (set -C; echo "63 = A installed, 62 removed, client 481d0ac1132a070f65a1eb09ddf1b2cb3075449d5148acfa37d284012b7a5ff8 pinned $(date -u +%FT%TZ)" > /root/uvg/l126/phase/cutover.done)
 ===== rc=0
 ===== SEQ_DRY=1 l126-seq.sh arm A1
-ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer or /root/uvg/l126/L126.STOP exists
 [cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = A1 ] && [ ! -e /root/uvg/l126/phase/arm-A1.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2440 - 540 )) -ge 1800 ] && mkdir /root/uvg/l126/arms/A1 /root/uvg/l126/arms/A1/g
 [cap 20s c] [ "$(sha256sum < /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/63-l125-vm102-displays.conf | cut -c1-64)" = "$(sha256sum < /root/uvg/l126/63-A.conf | cut -c1-64)" ] && [ ! -e /etc/systemd/system/qdev-host-device@102-gpu0r.service.d/62-l125-vm102-smoke22.conf ] && n=$(systemctl show -p NeedDaemonReload --value qdev-host-device@102-gpu0r) && [ "$n" = no ]
 [cap 150s c] /root/uvg/l126/bin/l126-seq.sh ctl state 104
@@ -135,6 +137,7 @@ WAIT 20 s (cancellable: monitor STOP, budget)
 WAIT 5 s (cancellable: monitor STOP, budget)
 [cap 30s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/A1/wake0-frame.json && python3 -I /root/uvg/l126/bin/l126-mon.py dedge --armdir /root/uvg/l126/arms/A1 --state on --since <T_WAKE0> --out /root/uvg/l126/arms/A1/wake0-edge.json
 [cap 130s c] /root/uvg/l126/bin/l126-seq.sh rewatch /root/uvg/l126/arms/A1 90 <PID>
+[cap 20s c] /root/uvg/l126/bin/l126-seq.sh gx rt 0 > /root/uvg/l126/arms/A1/c0-rt.txt
 [cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx uwake 1b
 [cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/A1/burst1-pre-frame.json
 PHASE-MARK begin burst1 + DISPLAY STATE: [cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect any --out /root/uvg/l126/arms/A1/disp-burst1-begin.json (R9 F1: a failed or cut read, or a monitor STOP during it, is a STOP before the next step)
@@ -201,7 +204,7 @@ WATCHER GATE: /root/uvg/l126/arms/A1/watch-stop.txt last line DISPOSITION=DISARM
 [cap 10s c] (set -C; echo "arm A1 collected $(date -u +%FT%TZ)" > /root/uvg/l126/phase/arm-A1.done)
 ===== rc=0
 ===== SEQ_DRY=1 l126-seq.sh arm B1
-ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or /root/uvg/l126/L126.STOP exists
+ENTRY arm (work): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer or /root/uvg/l126/L126.STOP exists
 [cap 10s c] [ -e /root/uvg/l126/phase/cutover.done ] && [ A1 = B1 ] && [ ! -e /root/uvg/l126/phase/arm-B1.slot ] && [ $(( $(cat /root/uvg/l126/phase/deadline) - $(date +%s) - 2440 - 540 )) -ge 2200 ] && mkdir /root/uvg/l126/arms/B1 /root/uvg/l126/arms/B1/g
 [cap 400s c] /root/uvg/l126/bin/l126-seq.sh ghalt
 IF <previous arm>/halt.txt is halt=CLEAN: no pre-read; VM 102 checked stopped (as A1); ELSE (FALLBACK): R9's pre-read
@@ -247,6 +250,7 @@ WAIT 20 s (cancellable: monitor STOP, budget)
 WAIT 5 s (cancellable: monitor STOP, budget)
 [cap 30s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/B1/wake0-frame.json && python3 -I /root/uvg/l126/bin/l126-mon.py dedge --armdir /root/uvg/l126/arms/B1 --state on --since <T_WAKE0> --out /root/uvg/l126/arms/B1/wake0-edge.json
 [cap 130s c] /root/uvg/l126/bin/l126-seq.sh rewatch /root/uvg/l126/arms/B1 90 <PID>
+[cap 20s c] /root/uvg/l126/bin/l126-seq.sh gx rt 0 > /root/uvg/l126/arms/B1/c0-rt.txt
 [cap 40s c] /root/uvg/l126/bin/l126-seq.sh gx uwake 1b
 [cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect on --out /root/uvg/l126/arms/B1/burst1-pre-frame.json
 PHASE-MARK begin burst1 + DISPLAY STATE: [cap 20s c] python3 -I /root/uvg/l126/bin/l126-mon.py frame --pid <PID> --ctl /run/qdev-host/102-gpu0r/control.sock --expect any --out /root/uvg/l126/arms/B1/disp-burst1-begin.json (R9 F1: a failed or cut read, or a monitor STOP during it, is a STOP before the next step)
@@ -313,7 +317,7 @@ WATCHER GATE: /root/uvg/l126/arms/B1/watch-stop.txt last line DISPOSITION=DISARM
 [cap 10s c] (set -C; echo "arm B1 collected $(date -u +%FT%TZ)" > /root/uvg/l126/phase/arm-B1.done)
 ===== rc=0
 ===== SEQ_DRY=1 l126-seq.sh exit
-ENTRY exit (exit): refuse if /root/uvg/l126/PANEL.STOP exists
+ENTRY exit (exit): refuse if /root/uvg/l126/PANEL.STOP exists or an arm's MON.STOP names a live viewer
 EXIT CHECKS: exit.done absent; claim.done + the L126 claim live, OR the deadline written + the L126 claim live (a partial lock-take: recovered); bound objects intact; an L126.STOP only recorded
 EXIT PLAN (cap s, XREM = the caps after the current step): own:100 show:20 s104a:150 halt:400 pre:60 restart:760 pub:10 term:30 inv:120 mf:30 rb-units:120 rb-client:120 rb-seat:120 reload:60 unit:20 pin:30 s104b:150 check:20 restored:10 release:60 ust:10 mark:10
 [cap 100s c] /root/uvg/l126/bin/l126-seq.sh own /root/uvg/l126/arms/*/own-*
@@ -375,7 +379,7 @@ FINAL: python3 -I /root/uvg/l126/bin/l126-mon.py final --ad /root/uvg/l126/arms 
 < MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/BX --arm BX --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP --match-dir /root/uvg/l126/arms/A1 ; wait for mon.ready (first poll)
 ---
 > MONITOR START: /root/uvg/l126/bin/l126-mon.py arm --armdir /root/uvg/l126/arms/BX --arm BX --pid <PID> --pstart <PSTART> --qpid <QPID> --seq /root/uvg/l126/bin/l126-seq.sh --watchunit/--watchinv (own-watch) [--serialunit/--serialinv] --ctl /run/qdev-host/102-gpu0r/control.sock --panelstop /root/uvg/l126/PANEL.STOP --seqstop /root/uvg/l126/L126.STOP --match-dir /root/uvg/l126/arms/A2 --match-dir /root/uvg/l126/arms/A1 ; wait for mon.ready (first poll)
-109c109
+110c110
 < [cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/BX --arm BX --match-dir /root/uvg/l126/arms/A1 --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/BX/score.txt
 ---
 > [cap 60s c] python3 -I /root/uvg/l126/bin/l126-mon.py score --armdir /root/uvg/l126/arms/BX --arm BX --match-dir /root/uvg/l126/arms/A2 --match-dir /root/uvg/l126/arms/A1 --seqstop /root/uvg/l126/L126.STOP > /root/uvg/l126/arms/BX/score.txt

@@ -27,6 +27,11 @@
 #   cycle 0 runs in every arm so the arms stay alike; H7 errlog bounded by --end; H8 monitor STOP on listeners != 0;
 #   H9 gx rt re-reads the boot identity at each wake; H11 tool digest + defaults/head/cut/shasum; the halt falls back at
 #   once when the guest's reply is complete without the scheduled line (a refused sudo).
+#   REWORK 020817Z (R11 refile): F1 a live Display1 viewer (listeners != 0 after readiness) is a panel positive: the
+#   monitor writes the durable PANEL.STOP latch before MON.STOP, so `exit` refuses and the controller refuses every
+#   mutating op (no ghalt, no controller stop, no release; recovery is the coordinator's); other monitor STOPs keep the
+#   ordinary guarded exit.  F2 cycle 0 ends with `gx rt 0` (the bounded authenticated boot read) in every arm, before
+#   the first uwake and phase mark: positive cycle-0 display/journal evidence on another guest boot is a STOP there.
 # R10 (R9 window attempt 2, arm A1 STOP 2026-12-11T22:46:02Z, MEASUREMENT_HARNESS; everything else is R9's ruled text):
 #   C1  the route marker is evidence the pinned plugins always emit, from the bound PID (c1chk): its INTx-only init line
 #       "intx_init OK, INTA# level (irq=intx, no MSI capability)" (uniq-vgpu.c ea1ad23 l.3598 / 3188f8e l.3678) and >= 1
@@ -159,7 +164,7 @@ PH=${1:-}; ARG=${2:-}
 K=/root/uvg/l126
 CTL_SHA=e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9   # AppleVirgl main 0278973b9e l125-stand.sh (S102 R3: + halted)
 INV_SHA=f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1   # its l125-procinv.py
-MON_SHA=b9a2a25e8eba4f0c052884359f8d8d23e8508499e853f8abc59e776adf7031a1   # l126-mon.py R11
+MON_SHA=6c0e392f49cab0d80af7a5c27df7eae48c85c4730665b0ee6bf70fa11f795cc5   # l126-mon.py R11
 WATCH=/root/uvg/intx-watch/intx-watch.py
 WATCH_SHA=06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931   # apple-virgl main scripts/stand/intx-watch
 LANED=/root/gl-arm64-lane; UST=/root/uvg/STAND-STATE.txt; FLOCKF=/root/uvg/.stand-102.lock
@@ -662,9 +667,13 @@ phase(){ pmark begin "$1"; waitc "$2"; pmark end "$1"; }
 # R8 (a): the epoch just before a sleep/wake call (the journal edge must follow it); dry: a name
 tnow(){ [ "$DRY" = 1 ] && echo "<T_$1>" || date +%s.%N; }
 entry(){ # work: no latch at all; exit: PANEL.STOP refuses, an L126.STOP is recorded and the cleanup runs
-  [ "$DRY" = 1 ] && { echo "ENTRY $PH ($1): refuse if $PSTOP exists$([ "$1" = work ] && echo " or $ISTOP exists")"; return 0; }
+  [ "$DRY" = 1 ] && { echo "ENTRY $PH ($1): refuse if $PSTOP exists or an arm's MON.STOP names a live viewer$([ "$1" = work ] && echo " or $ISTOP exists")"; return 0; }
   [ ! -e "$PSTOP" ] || { [ "$1" = exit ] && [ -d "$PD" ] && xremaining "refused: the controller latch $PSTOP exists"
     echo "REFUSE $PH: $PSTOP exists ($(head -1 "$PSTOP")): the claim and evidence stay for coordinator recovery"; exit 3; }
+  # R11 REWORK F1 (belt and braces): a monitor's live-viewer STOP is a panel positive even if its PANEL.STOP write failed
+  local v; v=$(grep -l -s -F 'a Display1 viewer is attached' "$AD"/*/MON.STOP 2>/dev/null | head -n 1)
+  [ -z "$v" ] || { [ "$1" = exit ] && [ -d "$PD" ] && xremaining "refused: a live-viewer STOP ($v) takes the panel STOP path"
+    echo "REFUSE $PH: a live-viewer STOP in $v ($(head -1 "$v")): the panel STOP path; the claim and evidence stay for coordinator recovery"; exit 3; }
   [ "$1" = exit ] || [ ! -e "$ISTOP" ] || { echo "REFUSE $PH: $ISTOP exists ($(head -1 "$ISTOP")): only 'exit' runs after a STOP"; exit 3; }
   mkdir -p "$PD" "$AD" || { echo "REFUSE $PH: mkdir"; exit 3; }; slog "entry ($1)"; }
 mark(){ step 10 c "(set -C; echo \"$2 \$(date -u +%FT%TZ)\" > $PD/$1)"; }
@@ -745,7 +754,7 @@ gx(){ local n=${1:-} e=${2:-} x lvl tag c prev=() hn ms pv
   # R11: cycle 0 = the pre-measurement display cycle (sleep 0 / wake 0); uwake CB = cycle C, before its Burst or its
   # pre-Sleep capture
   case $n in burst|rt|sleep|wake|uwake) c=$e;; wsrep) c=${3:-};; *) c=1;; esac
-  [[ $c =~ ^[12]$ ]] || { [ "$c" = 0 ] && [[ $n =~ ^(sleep|wake)$ ]]; } || { [ "$n" = uwake ] && [[ $c =~ ^[12][bs]$ ]]; } || { echo "gx $n: cycle [$c]"; exit 2; }
+  [[ $c =~ ^[12]$ ]] || { [ "$c" = 0 ] && [[ $n =~ ^(sleep|wake|rt)$ ]]; } || { [ "$n" = uwake ] && [[ $c =~ ^[12][bs]$ ]]; } || { echo "gx $n: cycle [$c]"; exit 2; }
   x=$(cat "$PD/arm-current" 2>/dev/null); case $x in A1|B1|A2|B2) A=$AD/$x;; *) gref "no current arm";; esac
   gfence "$lvl"
   case $n in
@@ -1278,6 +1287,10 @@ arm)  # one arm: restart, bind (finding 4), watcher + readiness, the arm monitor
   waitc "$WAKE_WAIT_S"
   step 30 c "python3 -I $MON frame --pid $PID --ctl $C102 --expect on --out $A/wake0-frame.json && python3 -I $MON dedge --armdir $A --state on --since $TW --out $A/wake0-edge.json"
   step "$(( C0_WATCH_S + 40 ))" c "$SELF rewatch $A $C0_WATCH_S $PID"
+  # R11 REWORK 020817Z F2: cycle 0's display/journal evidence holds for the same QEMU/qdev-host after a guest reboot, so
+  # its end re-authenticates the guest boot before any measured action or mark: the bounded authenticated round trip
+  # (gx rt 0: kern.bootsessionuuid = gx id's authenticated boot, RT_MAX_MS), as at each measured wake; else STOP
+  step 20 c "$SELF gx rt 0 > $A/c0-rt.txt"
   for c in 1 2; do
     # R8 (b): the burst runs on a displayed desktop (owner settings: no idle display sleep, no lock): the bound endpoint
     # ON before the phase begins, else STOP.  R11 (H3): a recorded user-activity wake first (gx uwake), unconditionally

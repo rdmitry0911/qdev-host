@@ -1,5 +1,5 @@
-TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11mon.ElIPDM
-UNDER TEST: mon b9a2a25e8eba4f0c (RED: r10 mon 57a8282d62fd6716)
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11mon.EqTgl5
+UNDER TEST: mon 6c0e392f49cab0d8 (RED: r10 mon 57a8282d62fd6716)
 PASS RED: the R10 monitor fails VM 102's admitted GL kext record [FAIL: a uniq-vgpu/virgl bundle is loaded: ['  175    0 0xfffffe000a120000 0x4000     0x4000     dev.uniqvgpu.armgl (1) 11111111-2222-3333-4444-555555555555 <94 7 6 3 1>']]
 PASS GREEN: the stock pair + exactly one dev.uniqvgpu.armgl record -> ok; the first boot's pin records its version and UUID [STOCK DRIVER OK: com.apple.driver.AppleParavirtGPUIOGPUFamily A232D9E4-1111-3222-8333-944455556602; com.apple.iokit.AppleParavirtIOSurface 7A448A27-1111-3222-8333-944455556603; dev.uniqvgpu.armgl (1) 11111111-2222-3333-4444-555555555555; org.applevirgl.VmmHideAnisette absent; no other uniq-vgpu/virgl/Graft bundle]
 PASS a later arm with the same armgl version/UUID -> ok

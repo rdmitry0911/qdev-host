@@ -1,0 +1,117 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.FZCenW
+UNDER TEST: seq 83b1dec14f446fd0 mon 6c0e392f49cab0d8 GFIX=r6 SHAPE=blockdev EXPECT=green
+  [green] s0 -> rc 0 in 7 s
+  [green] s1 -> rc 0 in 3 s
+  [green] cutover -> rc 0 in 4 s
+PASS green: s0, s1, cutover rc 0
+  [green] arm A1 -> rc 0 in 65 s
+PASS green: arm A1 rc 0
+  [green] arm B1 -> rc 0 in 71 s
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green R8 (a): sleep evidence in both arms and cycles = endpoint OFF + the journal asleep edge after the sleep call (no sleep capture); wake = endpoint ON + the journal awake edge after the wake call; no sleep kind, no cmp
+PASS green R8 (b): each arm's boot read the owner's settings before workload (guest-dset ok: displaysleep 0, idleTime 0, dima unlocked; dset before burst1); no dwake session; the endpoint ON before every burst and pre-sleep capture; every phase but sleep steady ON in both arms
+PASS green R8 (c): B1's relative rule matched every phase to A1 with the same steady display (sleep phases off, the others on)
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green R9 F3: score.json carries each cycle's receipts in both arms (sleep<c>-frame OFF, sleep<c>-edge off, wake<c>-pre-frame ON, wake<c>-edge on, ok), nothing unresolved, part-1 credit full
+PASS green R9 F2: guest-dset.json in both arms holds lockstate's record (parse ok, one console session, user_match yes, lock key absent, IOConsoleLocked No, screen_locked no) and the autoLoginUserScreenLocked observation (rc 1, key absent), and the body has both root lines
+PASS green R9 F1: MON.END in both arms: every phase closed and scored, none pending, B1 relative_unscored []
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green R5: C4 from tboot and tfinal only: both ok, from the boot epoch, final cutoff after the boot-wide one
+PASS green R5: one-line BOOT PASS terminals bound to each arm's complete join; pre-submit tuples equal to S0
+PASS green R6: BOOT PASS names id_sha; both C4 records read the arm's authenticated boot (epoch and UUID = guest-id)
+PASS green R7 (W) (R8: no dwake): every capture preceded by the endpoint ON; per-phase display states recorded in both arms
+PASS green R6: each arm's watcher was quiesced before its stop: DISARMED (every thread stopped, no trigger)
+PASS green R5: the monitor sessions were reaped (no member left) and nothing of them runs
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped (R6: the watcher first)
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial if the capture has bytes, else unavailable (serial empty)
+PASS green R4: score.json carries the acceptance record (c2a PASS, part-1 credit full) and the monitor's end record
+PASS green R4: S0 tuple bound the configured disks by full path (efidisk0, virtio0), reviewed both readconfigs, scope C and the hook chain
+PASS green R4: the stock driver UUIDs, the shared <0x25 1> route and INTID 37 recorded
+PASS green R11: A1's drv admits dev.uniqvgpu.armgl and records org.applevirgl.VmmHideAnisette (0.1.0); B1 matches A1's pin
+PASS green R4: boot checks before workload in both arms (tboot C4 from the boot epoch with its cutoff, console/Finder witness, disk log)
+PASS green R4: every restart joined to its sole restart dir; B1's running-branch restart has A1's pre-read attached
+PASS green R4: the wake witness gates the ssh round trip itself and records the fence separately
+  [green] exit -> rc 0 in 12 s
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green R4: exit: the loaded 102 unit reloaded and verified; the exit handoff (no obligation) and the restoration in both STAND-STATE files
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+  [listeners] s0 -> rc 0 in 7 s
+  [listeners] s1 -> rc 0 in 3 s
+  [listeners] cutover -> rc 0 in 4 s
+  [listeners] arm A1 -> rc 4 in 6 s
+  [listeners] exit -> rc 3 in  s
+PASS listeners: the viewer was attached after readiness (listeners [absent] until mon.ready, then 1)
+PASS GREEN listeners R11 F1: listeners=1 after readiness is a monitor STOP (arm rc 4) AND the durable PANEL.STOP latch with the viewer reason, written before MON.STOP
+PASS GREEN listeners R11 F1: exit then refuses (rc 3, PANEL.STOP), the claim stays held, and nothing is submitted: no ghalt (no ssh call at all, no halt record), no controller stop/restart/release (the exit's controller and host calls are read-only)
+  [listeners] exit -> rc 3 in  s
+PASS GREEN listeners R11 F1 guard: with PANEL.STOP absent, the live-viewer MON.STOP still makes exit refuse (rc 3), the claim held, only read-only calls
+  [rtboot] s0 -> rc 0 in 7 s
+  [rtboot] s1 -> rc 0 in 2 s
+  [rtboot] cutover -> rc 0 in 4 s
+  [rtboot] arm A1 -> rc 4 in 21 s
+PASS rtboot: cycle 0's evidence was positive on the same host processes (sleep0/wake0 OFF/ON reads and journal edges ok, the re-sleep watch recorded)
+PASS GREEN rtboot R11 REWORK F2: another running boot at cycle 0's end is a STOP (rc 4) at gx rt 0, before the first measured guest action (no uwake1b/burst1 call) and before any phase mark
+  [rtboot1] s0 -> rc 0 in 7 s
+  [rtboot1] s1 -> rc 0 in 3 s
+  [rtboot1] cutover -> rc 0 in 4 s
+  [rtboot1] arm A1 -> rc 4 in 37 s
+PASS GREEN rtboot1 R11 (H9): gx rt 0 passes; gx rt 1 reading another boot is a STOP (rc 4) at wake 1, before the wake capture
+  [c0nojournal] s0 -> rc 0 in 7 s
+  [c0nojournal] s1 -> rc 0 in 3 s
+  [c0nojournal] cutover -> rc 0 in 4 s
+  [c0nojournal] arm A1 -> rc 4 in 13 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.FZCenW/c0nojournal/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nojournal R11 (P0): no journal asleep edge after gx sleep 0 is a STOP (rc 4, dedge off, sleep0-edge.json) before any measured phase
+  [c0nowake] s0 -> rc 0 in 7 s
+  [c0nowake] s1 -> rc 0 in 3 s
+  [c0nowake] cutover -> rc 0 in 4 s
+  [c0nowake] arm A1 -> rc 4 in 16 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.FZCenW/c0nowake/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nowake R11 (P0): no journal awake edge after gx wake 0 is a STOP (rc 4, dedge on, wake0-edge.json) before the re-sleep watch and any measured phase
+  [resleep] s0 -> rc 0 in 7 s
+  [resleep] s1 -> rc 0 in 3 s
+  [resleep] cutover -> rc 0 in 4 s
+  [resleep] arm A1 -> rc 0 in 69 s
+PASS GREEN resleep R11 (H3): with a display that re-sleeps 4 s after every wake, A1 completes (rc 0): gx uwake 1b/1s/2b/2s recorded before the ON reads, cycle 0's re-sleep watch recorded an off read
+  [bootsleep] s0 -> rc 0 in 7 s
+  [bootsleep] s1 -> rc 0 in 3 s
+  [bootsleep] cutover -> rc 0 in 4 s
+  [bootsleep] arm A1 -> rc 4 in 12 s
+PASS bootsleep: the display was asleep from readiness (the first journal edge after readiness is the self-sleep, off)
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.FZCenW/bootsleep/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN bootsleep R8 (b) / R11: the endpoint OFF before cycle 0 is a STOP (rc 4) at c0-pre-frame, before any guest display action (no sleep0/uwake/burst call) and before burst1
+  [nojournal] s0 -> rc 0 in 7 s
+  [nojournal] s1 -> rc 0 in 3 s
+  [nojournal] cutover -> rc 0 in 4 s
+  [nojournal] arm A1 -> rc 4 in 33 s
+PASS nojournal: the endpoint went OFF after the sleep call (no capture); the journal holds cycle 0's asleep edge only (R11: off@2)
+PASS GREEN nojournal R8 (a): no journal asleep edge after the sleep call is a STOP (rc 4, dedge off), before the sleep phase
+  [nowakeedge] s0 -> rc 0 in 7 s
+  [nowakeedge] s1 -> rc 0 in 3 s
+  [nowakeedge] cutover -> rc 0 in 3 s
+  [nowakeedge] arm A1 -> rc 4 in 38 s
+PASS nowakeedge: the wake capture was taken
+PASS GREEN nowakeedge R8 (a): no journal awake edge after the wake call is a STOP (rc 4, dedge on); no wake credit
+  [repeatasleep] s0 -> rc 0 in 7 s
+  [repeatasleep] s1 -> rc 0 in 3 s
+  [repeatasleep] cutover -> rc 0 in 4 s
+  [repeatasleep] arm A1 -> rc 0 in 64 s
+PASS repeatasleep: the arm completes (rc 0) and the journal carries repeated asleep lines inside sleep1
+PASS GREEN repeatasleep R8 (d): a repeated asleep line is no edge: sleep1 and sleep2 steady OFF with no transition; display.tsv holds the real edges only (R11: cycle 0's pair + the two cycles')
+  [sleepshot] s0 -> rc 0 in 7 s
+  [sleepshot] s1 -> rc 0 in 3 s
+  [sleepshot] cutover -> rc 0 in 4 s
+  [sleepshot] arm A1 -> rc 4 in 33 s
+PASS sleepshot: the sleep capture call returned a capture (ctl rc 0) after the sleep call
+PASS GREEN sleepshot R8 (a): a successful sleep capture is a STOP (arm rc 4; the sleep step's rc 9 = the display did not sleep): no sleep credit, no wake evidence
+SUMMARY pass=58 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.FZCenW kept)
+rc=0
