@@ -1,0 +1,11 @@
+ARCHIVE-R11B 2026-12-12T10:34:21Z on dima-pve
+archived: K 85 entries (392 files, 0 symlinks) and IN 8 files into /root/uvg/l126/archive-r11b-20261212T103421Z; manifests verified
+K now: archive-pre-r9-20261211T223914Z archive-r11-attempt1-20261212T074354Z archive-r11-attempt2-20261212T080320Z archive-r11b-20261212T103421Z archive-pre-r11-20261212T074415Z archive-r10-attempt1-20261211T232256Z archive-pre-r10-20261211T231111Z archive-pre-r11b-20261212T082312Z archive-r9-attempt1-20261211T223840Z archive-pre-r11-20261212T070103Z bin archive-r9-attempt2-20261211T225010Z params 
+IN now: params l125-stand.sh l126-mon.py l126-params-r9.sh l125-procinv.py l126-s0-r11b.sh l126-seq.sh 
+IN: 6/6 pinned, params 6001eca7
+guest.pw (stat only): stat: cannot statx '/root/uvg/l126/guest.pw': No such file or directory
+manifest sha e44bd622a525a1c7 in-r11b ba3aa874241b5eed
+END 2026-12-12T10:34:21Z rc=0
+ARCHIVE-RC 0 2026-12-12T10:34:21Z
+
+[exited with code 0]

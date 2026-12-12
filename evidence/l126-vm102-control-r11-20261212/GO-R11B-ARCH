@@ -1,0 +1,4 @@
+GO L126 R11b archive (GO-R11B-ARCH) coordinator 2026-12-12T10:34:08Z: run window-r11b/archive-r11b.sh (sha256 7d71c525457625ff; committed 91e4edf4) once via ssh root@10.90.10.55 bash -s < archive-r11b.sh
+coordinator read-only witness 2026-12-12T10:34:08Z: lock=released owner=[] vm102=stopped exitdone=exit: handed over 2026-12-12T08:50:00Z  l126procs=0
+script review: mv -n into a fresh 0700 dir with manifests; refuses on any listing/pin mismatch or live L126 process; no deletion, no lock/VM/other-lane touch.
+scope: archive only; no re-stage, S0 or window (addendum 5 filed 103317Z, ruling pending).
