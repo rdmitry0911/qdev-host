@@ -1,0 +1,91 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth
+UNDER TEST: seq 415b4dd322b39eda mon 57a8282d62fd6716 GFIX=r10 SHAPE=blockdev EXPECT=red
+  [haltclean] s0 -> rc 0 in 7 s
+  [haltclean] s1 -> rc 0 in 3 s
+  [haltclean] cutover -> rc 0 in 4 s
+  [haltclean] arm A1 -> rc 0 in 52 s
+  [haltclean] arm B1 -> rc 0 in 53 s
+  [haltclean] exit -> rc 0 in 6 s
+PASS haltclean: A1, B1 and the exit rc 0
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltclean/K/arms/A1/halt.txt: No such file or directory
+PASS RED haltclean R11: A1's checked boot (its BOOT PASS UUID) halted from inside before B1's restart: halt=CLEAN mode=arm, reply scheduled, cleanup seen, re-staged absent by the controller's halted <request epoch>
+PASS RED haltclean R11: B1's restart took the stopped branch (stop record not submitted, hard-stop no, no ACPI request, no pre-read) and B1's BOOT PASS has hardstop=no
+ls: cannot access '/tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltclean/K/arms/B1/halt-exit-*.txt': No such file or directory
+PASS RED haltclean R11: the exit halted B1's checked boot (CLEAN, mode exit) and its guarded stop took the stopped branch: hard-stop no, 'no hard-stop obligation is pending' in both handoffs, no PENDING BOOT CHECK
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltclean/st/halt-stdin.log: No such file or directory
+PASS RED haltclean R11: the password reached the guest double only on stdin (never in argv) and is in no record, log or output but guest.pw
+  [haltfb] s0 -> rc 0 in 7 s
+  [haltfb] s1 -> rc 0 in 3 s
+  [haltfb] cutover -> rc 0 in 4 s
+  [haltfb] arm A1 -> rc 0 in 54 s
+  [haltfb] arm B1 -> rc 0 in 53 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltfb/K/arms/A1/halt.txt: No such file or directory
+PASS RED haltfb R11: A1's halt is a recorded FALLBACK (not stopped within 5 s, reply scheduled; no halted call); B1 then took R9's path (pre-read attached, ACPI expired, qm stop: hard-stop yes) and completed (rc 0)
+  [haltboot] s0 -> rc 0 in 7 s
+  [haltboot] s1 -> rc 0 in 3 s
+  [haltboot] cutover -> rc 0 in 4 s
+  [haltboot] arm A1 -> rc 0 in 54 s
+  [haltboot] arm B1 -> rc 0 in 54 s
+PASS RED haltboot R11: another running boot is a STOP (rc 4) at B1's halt step ('is not the arm's checked boot'), nothing scheduled, no halted call, no second restart, VM 102 still running
+  [haltnopw] s0 -> rc 0 in 7 s
+  [haltnopw] s1 -> rc 0 in 3 s
+  [haltnopw] cutover -> rc 0 in 4 s
+  [haltnopw] arm A1 -> rc 0 in 51 s
+  [haltnopw] arm B1 -> rc 0 in 54 s
+  [haltnopw] exit -> rc 0 in 6 s
+PASS RED haltnopw R11: arm mode without guest.pw is a STOP (rc 4) at the halt step with no halt call sent; the exit's halt is a FALLBACK ('guest.pw missing') and the exit completes (rc 0) by R9's guarded stop
+  [haltleave] s0 -> rc 0 in 7 s
+  [haltleave] s1 -> rc 0 in 3 s
+  [haltleave] cutover -> rc 0 in 4 s
+  [haltleave] arm A1 -> rc 0 in 52 s
+  [haltleave] arm B1 -> rc 0 in 53 s
+PASS RED haltleave R11: VM 102 stopped but its 102-gpu0r still runs: a STOP (rc 4) 'not re-stageable', no halted call, no second restart
+  [haltkey] s0 -> rc 0 in 7 s
+  [haltkey] s1 -> rc 0 in 3 s
+  [haltkey] cutover -> rc 0 in 4 s
+  [haltkey] arm A1 -> rc 0 in 54 s
+  [haltkey] arm B1 -> rc 4 in 3 s
+PASS RED haltkey R11: another presented host key is a STOP (rc 4) at the halt step before anything is sent (no ssh halt call)
+  [haltearly] s0 -> rc 0 in 7 s
+  [haltearly] s1 -> rc 0 in 3 s
+  [haltearly] cutover -> rc 0 in 4 s
+  [haltearly] arm A1 -> rc 4 in 9 s
+  [haltearly] exit -> rc 0 in 6 s
+ls: cannot access '/tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltearly/K/arms/A1/halt-exit-*.txt': No such file or directory
+PASS RED haltearly R11: A1 STOPs at gx tboot (no BOOT PASS, no gstate-boot.json); the exit halts gx id's boot (halt=CLEAN mode exit, bootuuid = guest-id.json boot_uuid), its guarded stop has hard-stop no and no PENDING BOOT CHECK; exit rc 0
+  [haltbadpw] s0 -> rc 0 in 7 s
+  [haltbadpw] s1 -> rc 0 in 3 s
+  [haltbadpw] cutover -> rc 0 in 4 s
+  [haltbadpw] arm A1 -> rc 0 in 51 s
+  [haltbadpw] arm B1 -> rc 0 in 54 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltbadpw/K/arms/A1/halt.txt: No such file or directory
+PASS RED haltbadpw R11: a refused sudo (complete reply, END rc=1, no 'op halt-scheduled') is a FALLBACK at once (recorded within 3 s of the request, 'sudo refused?'), and B1 completes by R9's path (hard-stop yes)
+  [haltcut] s0 -> rc 0 in 7 s
+  [haltcut] s1 -> rc 0 in 3 s
+  [haltcut] cutover -> rc 0 in 4 s
+  [haltcut] arm A1 -> rc 0 in 52 s
+  [haltcut] arm B1 -> rc 0 in 53 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth/haltcut/K/arms/A1/halt.txt: No such file or directory
+PASS RED haltcut R11: a reply cut before END is unconfirmed, the stop wait finds VM 102 stopped: halt=CLEAN (reply incomplete ... unconfirmed), B1 takes the stopped branch (hard-stop no), rc 0
+  [c4self] s0 -> rc 0 in 7 s
+  [c4self] s1 -> rc 0 in 3 s
+  [c4self] cutover -> rc 0 in 4 s
+  [c4self] arm A1 -> rc 4 in 9 s
+PASS RED c4self R11: the tool's own record of the C4 query is returned (R11 predicate in its args) and dropped by the monitor: A1 rc 0, c4-boot.json ok with 0 matches and self_records 1
+  [resleep] s0 -> rc 0 in 7 s
+  [resleep] s1 -> rc 0 in 3 s
+  [resleep] cutover -> rc 0 in 4 s
+  [resleep] arm A1 -> rc 4 in 31 s
+PASS RED resleep R11 (H3): with a display that re-sleeps 4 s after every wake, A1 completes (rc 0): gx uwake 1b/1s/2b/2s recorded before the ON reads, cycle 0's re-sleep watch recorded an off read
+  [listeners] s0 -> rc 0 in 7 s
+  [listeners] s1 -> rc 0 in 3 s
+  [listeners] cutover -> rc 0 in 4 s
+  [listeners] arm A1 -> rc 0 in 53 s
+PASS RED listeners R11 (H8): listeners=1 at a poll after readiness is a monitor STOP (rc 4) naming the viewer
+  [rtboot] s0 -> rc 0 in 7 s
+  [rtboot] s1 -> rc 0 in 3 s
+  [rtboot] cutover -> rc 0 in 4 s
+  [rtboot] arm A1 -> rc 0 in 54 s
+PASS RED rtboot R11 (H9): gx rt reading a boot other than gx id's authenticated boot is a STOP (rc 4) at wake 1, before the wake capture
+SUMMARY pass=17 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.Ld0Pth kept)
+rc=0

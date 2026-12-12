@@ -1,0 +1,47 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.eEW8lw
+UNDER TEST: seq 8a21a38b7e35d1a7 mon b9a2a25e8eba4f0c GFIX=r6 SHAPE=blockdev EXPECT=green
+  [bootsleep] s0 -> rc 0 in 7 s
+  [bootsleep] s1 -> rc 0 in 3 s
+  [bootsleep] cutover -> rc 0 in 4 s
+  [bootsleep] arm A1 -> rc 4 in 12 s
+PASS bootsleep: the display was asleep from readiness (the first journal edge after readiness is the self-sleep, off)
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.eEW8lw/bootsleep/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN bootsleep R8 (b) / R11: the endpoint OFF before cycle 0 is a STOP (rc 4) at c0-pre-frame, before any guest display action (no sleep0/uwake/burst call) and before burst1
+  [nojournal] s0 -> rc 0 in 7 s
+  [nojournal] s1 -> rc 0 in 3 s
+  [nojournal] cutover -> rc 0 in 4 s
+  [nojournal] arm A1 -> rc 4 in 33 s
+PASS nojournal: the endpoint went OFF after the sleep call (no capture); the journal holds cycle 0's asleep edge only (R11: off@2)
+PASS GREEN nojournal R8 (a): no journal asleep edge after the sleep call is a STOP (rc 4, dedge off), before the sleep phase
+  [nowakeedge] s0 -> rc 0 in 7 s
+  [nowakeedge] s1 -> rc 0 in 3 s
+  [nowakeedge] cutover -> rc 0 in 4 s
+  [nowakeedge] arm A1 -> rc 4 in 38 s
+PASS nowakeedge: the wake capture was taken
+PASS GREEN nowakeedge R8 (a): no journal awake edge after the wake call is a STOP (rc 4, dedge on); no wake credit
+  [repeatasleep] s0 -> rc 0 in 7 s
+  [repeatasleep] s1 -> rc 0 in 3 s
+  [repeatasleep] cutover -> rc 0 in 4 s
+  [repeatasleep] arm A1 -> rc 0 in 64 s
+PASS repeatasleep: the arm completes (rc 0) and the journal carries repeated asleep lines inside sleep1
+PASS GREEN repeatasleep R8 (d): a repeated asleep line is no edge: sleep1 and sleep2 steady OFF with no transition; display.tsv holds the real edges only (R11: cycle 0's pair + the two cycles')
+  [c0nojournal] s0 -> rc 0 in 7 s
+  [c0nojournal] s1 -> rc 0 in 3 s
+  [c0nojournal] cutover -> rc 0 in 4 s
+  [c0nojournal] arm A1 -> rc 4 in 13 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.eEW8lw/c0nojournal/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nojournal R11 (P0): no journal asleep edge after gx sleep 0 is a STOP (rc 4, dedge off, sleep0-edge.json) before any measured phase
+  [c0nowake] s0 -> rc 0 in 7 s
+  [c0nowake] s1 -> rc 0 in 3 s
+  [c0nowake] cutover -> rc 0 in 4 s
+  [c0nowake] arm A1 -> rc 4 in 16 s
+grep: /tmp/claude-1000/s/980490996756/scratchpad/l126r11.eEW8lw/c0nowake/K/arms/A1/phases.tsv: No such file or directory
+PASS GREEN c0nowake R11 (P0): no journal awake edge after gx wake 0 is a STOP (rc 4, dedge on, wake0-edge.json) before the re-sleep watch and any measured phase
+  [sleepshot] s0 -> rc 0 in 7 s
+  [sleepshot] s1 -> rc 0 in 3 s
+  [sleepshot] cutover -> rc 0 in 4 s
+  [sleepshot] arm A1 -> rc 4 in 33 s
+PASS sleepshot: the sleep capture call returned a capture (ctl rc 0) after the sleep call
+PASS GREEN sleepshot R8 (a): a successful sleep capture is a STOP (arm rc 4; the sleep step's rc 9 = the display did not sleep): no sleep credit, no wake evidence
+SUMMARY pass=12 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.eEW8lw kept)
+rc=0

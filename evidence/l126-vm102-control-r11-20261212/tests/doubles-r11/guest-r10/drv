@@ -1,0 +1,5 @@
+No variant specified, falling back to release
+Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>
+    1  168 0                  0          0          com.apple.kpi.bsd (25.2.0) 0F5A1B8E-1111-3222-8333-944455556601 <>
+  158    0 0xfffffe0007e4c000 0x2c000    0x2c000    com.apple.driver.AppleParavirtGPUIOGPUFamily (1) A232D9E4-1111-3222-8333-944455556602 <131 94 7 6 3 1>
+  159    0 0xfffffe0007e78000 0x8000     0x8000     com.apple.iokit.AppleParavirtIOSurface (1) 7A448A27-1111-3222-8333-944455556603 <94 7 6 3 1>

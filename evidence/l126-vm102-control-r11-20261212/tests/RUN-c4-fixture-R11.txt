@@ -1,0 +1,36 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11c4.UpfRdI
+UNDER TEST: seq 8a21a38b7e35d1a7, mon b9a2a25e8eba4f0c (RED: r10 seq 415b4dd322b39eda, mon 57a8282d62fd6716)
+fixture: tboot.body 3 lines; the stand's c4-boot.json [False 1 1 None]
+PASS real body: 1 entry after the compact header, the log tool's own record (process log, [com.apple.log:], 'log run noninteractively')
+PASS cause: the record's args carry R10's G_TFINAL predicate verbatim [eventMessage CONTAINS "Host command timeout"], which contains the pattern C4 counts
+PASS RED: R10 monitor on the real body -> rc 3 [False 1 1 None] = the stand's c4-boot.json
+PASS R11 predicate = R10's + [ AND NOT (process == "log" AND subsystem == "com.apple.log")]
+PASS C4_PRED is that predicate, defined once
+PASS R11 G_TFINAL (as sent) differs from R10's in the log show line only
+PASS tboot and tfinal both send G_TFINAL and both count with --self-pred "$C4_PRED" --proc kernel --strict
+PASS GREEN real body, --self-pred <the sent predicate> -> rc 0 [True 0 0 1] (the self record dropped)
+PASS GREEN predicate honoured (the record absent) -> rc 0 [True 0 0 0] 
+PASS GREEN predicate not honoured (the record returned with the R11 args) -> rc 0 [True 0 0 1] (dropped by the monitor)
+PASS kernel line + the real record: the IOSurfaceParavirtMapperDevice line still fails C4 -> rc 3 [False 1 1 1] 
+PASS kernel line alone (R11 predicate): still fails C4 -> rc 3 [False 1 1 0] 
+PASS a self record whose args lack the sent predicate (R10 args, R11 sent) still counts -> rc 3 [False 1 1 0] 
+PASS a self-shaped record with no '--predicate' argument still counts -> rc 3 [False 1 1 0] 
+PASS the record with another type (E, not Df) still counts -> rc 3 [False 1 1 0] 
+PASS another process-log com.apple.log line with the pattern still counts -> rc 3 [False 1 1 0] 
+PASS the record shape under another subsystem still counts -> rc 3 [False 1 1 0] 
+PASS --self-pred '' is refused
+PASS R11 monitor without --self-pred on the real body = R10's result -> rc 3 [False 1 1 None] 
+PASS tfinal shape: TWO self records (tboot's and tfinal's, R11 predicate) -> both dropped -> rc 0 [True 0 0 2] 
+PASS two self records + the real-form kernel line -> the kernel line still fails C4 -> rc 3 [False 1 1 2] 
+PASS a non-kernel entry with the text is not counted (kernel producers only: the stock IOSurface kext logs as process kernel) -> rc 0 [True 1 0 0] 
+PASS an unparseable body line fails closed (rc 3)
+PASS the real body with the sequence's argument shape (sent predicate) -> 0/0 -> rc 0 [True 0 0 1] 
+PASS double: R10's tboot command gets the self record with R10's predicate, as the real guest did
+PASS double RED: R10's monitor on the double's R10 output fails C4 as the real one did -> rc 3 [False 1 1 None] 
+PASS double: R11's tboot command gets no self record (predicate honoured)
+PASS double log.selfalways: R11's command gets the record with the R11 predicate
+PASS double log.selfalways + R11 monitor: C4 passes, the record dropped -> rc 0 [True 0 0 1] 
+PASS double: G_DISK (kernel / error-fault restricted) gets no self record
+PASS double: G_ERRLOG (kernel / error-fault restricted) gets no self record
+PASS double: G_PRED (kernel / error-fault restricted) gets no self record
+RESULT: 32 PASS, 0 FAIL

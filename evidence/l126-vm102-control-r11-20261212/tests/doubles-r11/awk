@@ -1,0 +1,4 @@
+#!/bin/sh
+# L126 R9 offline harness: the stand host's awk is mawk 1.3.4 20250131 (coordinator's read-only check, 2026-12-11); the
+# harness puts this first in PATH so that the sequence (lockparse included) runs under the same awk.  NOT the stand.
+exec /usr/bin/mawk "$@"

@@ -1,0 +1,4 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-11 10:00:01.870 Df kernel[0:1a2] (IOSurface) IOSurfaceRoot using IOSurfaceRootParavirtMapperInterface 0xfffffe1234567890
+2026-12-11 10:00:02.101 Df kernel[0:1a2] (AppleParavirtGPUIOGPUFamily) AppleParavirtGPU::start: device 0xeeee
+2026-12-11 10:00:02.240 Df kernel[0:1a2] (AppleParavirtIOSurface) IOSurfaceParavirtMapperDevice::start

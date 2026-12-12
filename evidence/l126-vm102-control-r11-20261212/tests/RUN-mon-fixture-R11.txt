@@ -1,0 +1,33 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11mon.ElIPDM
+UNDER TEST: mon b9a2a25e8eba4f0c (RED: r10 mon 57a8282d62fd6716)
+PASS RED: the R10 monitor fails VM 102's admitted GL kext record [FAIL: a uniq-vgpu/virgl bundle is loaded: ['  175    0 0xfffffe000a120000 0x4000     0x4000     dev.uniqvgpu.armgl (1) 11111111-2222-3333-4444-555555555555 <94 7 6 3 1>']]
+PASS GREEN: the stock pair + exactly one dev.uniqvgpu.armgl record -> ok; the first boot's pin records its version and UUID [STOCK DRIVER OK: com.apple.driver.AppleParavirtGPUIOGPUFamily A232D9E4-1111-3222-8333-944455556602; com.apple.iokit.AppleParavirtIOSurface 7A448A27-1111-3222-8333-944455556603; dev.uniqvgpu.armgl (1) 11111111-2222-3333-4444-555555555555; org.applevirgl.VmmHideAnisette absent; no other uniq-vgpu/virgl/Graft bundle]
+PASS a later arm with the same armgl version/UUID -> ok
+PASS a later arm with another armgl UUID -> fail
+PASS a later arm with another armgl version -> fail
+PASS armgl absent -> fail (the admitted tuple has three INTID 0x25 consumers)
+PASS two armgl records -> fail
+PASS dev.uniqvgpu.armbridge loaded -> fail
+PASS dev.uniqvgpu.armaccel loaded (L117 r5f s0.out's dormant G0 probe) -> fail
+PASS a loaded kext named Graft (R5f's G0 probe, bundle id not on record: matched by name) -> fail
+PASS RED: the R10 monitor fails the ESP's anisette kext record (its id contains virgl) [FAIL: a uniq-vgpu/virgl bundle is loaded: ['  175    0 0xfffffe000a120000 0x4000     0x4000     dev.uniqvgpu.armgl (1) 11111111-2222-3333-4444-555555555555 <94 7 6 3 1>', '  180    0 0xfffffe000a160000 0x4000     0x4000     org.applevirgl.VmmHideAnisette (0.1.0) 55555555-2222-3333-4444-555555555555 <94 7 6 3 1>']]
+PASS GREEN: armgl + the exact anisette record (0.1.0) -> ok, recorded not gated; the first boot's pin records its UUID
+PASS a later arm with the same anisette UUID -> ok
+PASS a later arm with another anisette UUID -> fail
+PASS a later arm without the anisette kext the first boot had -> fail
+PASS a later arm with the anisette kext the first boot lacked -> fail
+PASS the anisette kext at another version -> fail
+PASS two anisette records -> fail
+PASS another org.applevirgl.* kext -> fail (the exception is the exact id only)
+PASS a non-record line naming the anisette kext -> fail closed
+PASS a non-record line naming uniq-vgpu (a kmutil warning) -> fail closed
+PASS a *virgl* bundle -> fail
+PASS a missing stock bundle still fails (R10 rule kept)
+PASS pred: the control line from process kernel -> ok [LOG OK: 1 of 1 kernel entries match 'IOSurfaceRoot using IOSurfaceRootParavirtMapperInterface']
+PASS pred: a header-only body (the line not persisted on this boot) -> fail (P0 STOP before any measurement)
+PASS pred: the text from a non-kernel process -> fail
+PASS pred: only R10's invented 'paravirt' fixture line (no control line) -> fail
+PASS tools: the 26-tool digest (+ defaults head cut shasum) -> ok
+PASS tools: R10's 22-tool body -> fail (not the exact set)
+PASS RED: the R10 monitor fails the 26-tool body
+RESULT: 30 PASS, 0 FAIL

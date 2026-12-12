@@ -1,0 +1,83 @@
+#!/bin/bash
+# L126 R3 offline harness: a DOUBLE of the OpenSSH client for the sequence's gssh.  It refuses (rc 255, like ssh) unless
+# the argv carries -F /dev/null, -o StrictHostKeyChecking=yes, -o BatchMode=yes and -o UserKnownHostsFile=<file> whose
+# line equals the key the "guest" presents ($DBL_ST/hostkey.line).  The remote command must start with the L126-BEGIN
+# printf; the TAG is taken from it, the body comes from $DBL_ST/guest/<base> (@GNOW@ @BOOT@ @BOOTUUID@ @MAC@ filled in),
+# rc from <base>.rc (default 0), <base>.delay sleeps first, <base>.noend drops the END line.  "sleep"/"wake" set the
+# stand-in display off/on.  NOT guest evidence.
+S=${DBL_ST:?}
+args=("$@"); cmd=${args[-1]}; kh=""; strict=0; batch=0; fnull=0
+for ((i=0; i<${#args[@]}-1; i++)); do a=${args[i]}; n=${args[i+1]:-}
+  [ "$a" = -F ] && [ "$n" = /dev/null ] && fnull=1
+  if [ "$a" = -o ]; then case $n in StrictHostKeyChecking=yes) strict=1;; BatchMode=yes) batch=1;; UserKnownHostsFile=*) kh=${n#UserKnownHostsFile=};; esac; fi; done
+re="^printf 'L126-BEGIN %s\\\\n' '([^']+)'"
+[[ $cmd =~ $re ]] && tag=${BASH_REMATCH[1]} || tag="<none>"
+printf '%s ssh %s strict=%s kh=%s\n' "$(date +%s.%N)" "$tag" "$strict" "$kh" >> "$S/calls.log"
+printf '%s %s\n' "$tag" "$$" >> "$S/ssh-pids.log"     # R4: every client's pid (the harness checks none outlives a STOP)
+a=$(cat "$DBL_K/phase/arm-current" 2>/dev/null) && [ -f "$DBL_K/arms/$a/mon.pid" ] && [ ! -e "$DBL_K/arms/$a/MON.END" ] && {
+  read -r mp ms < "$DBL_K/arms/$a/mon.pid"
+  if [ -d "/proc/$mp" ] && [ "$(sed 's/.*) //' "/proc/$mp/stat" | awk '{print $20}')" = "$ms" ]; then lv=alive; else lv=dead; fi
+  printf '%s ssh %s mon=%s\n' "$(date +%s.%N)" "$tag" "$lv" >> "$S/monlive.log"; }
+[ $fnull = 1 ] && [ $strict = 1 ] && [ $batch = 1 ] && [ -n "$kh" ] || { echo "ssh double: unpinned session refused" >&2; exit 255; }
+[ "$(cat "$kh" 2>/dev/null)" = "10.99.0.131 $(cat "$S/hostkey.line")" ] || { echo "Host key verification failed." >&2; exit 255; }
+[ "$tag" != "<none>" ] || { echo "ssh double: no L126-BEGIN marker" >&2; exit 255; }
+base=${tag%%-*}; base=$(sed -E 's/[0-9][bs]?$//' <<<"$base")    # R11: also cycle 0 (sleep0/wake0) and uwake1b/1s/2b/2s
+# R11: the halt call (L117 iso-halt's guest command): the password must arrive on stdin and nowhere in argv; the boot the
+# command names is compared with the running boot (@BOOTUUID@ of the live QEMU stand-in); a match schedules the "halt":
+# with $DBL_ST/halt.clean the QEMU stand-in and the 102-gpu0r stand-in end 1 s later and qmeventd's cleanup lines are
+# appended to journal-system.txt (halt.leave: the 102-gpu0r stand-in stays; halt.nocleanup: no cleanup lines); without
+# halt.clean nothing stops (the FALLBACK at the bound).  halt.otherboot: the guest reports another boot.
+if [ "$base" = halt ]; then
+  q=$(cat "$S/qemu.pid" 2>/dev/null || echo 0); cur=$(printf '%08X-0000-4000-8000-%012X' "$q" "$q")
+  [ -e "$S/halt.otherboot" ] && cur=$(printf '%08X-0000-4000-8000-%012X' 1 1)
+  pw=$(cat); { [ -n "$pw" ] && [ "$pw" = "$(cat "$S/pw.expect" 2>/dev/null)" ] && echo "stdin=pw" || echo "stdin=other"; } >> "$S/halt-stdin.log"
+  grep -q -F -- "$(cat "$S/pw.expect" 2>/dev/null)" <<<"${args[*]}" && echo "argv=pw" >> "$S/halt-stdin.log"
+  want=$(grep -o -E "\"\\\$u\" = '[0-9A-F-]{36}'" <<<"$cmd" | grep -o -E '[0-9A-F-]{36}')
+  printf 'L126-BEGIN %s\npre bootuuid=%s\n' "$tag" "$cur"
+  # R11: a password other than the expected one: sudo refuses (nothing scheduled, rc 1, a complete reply)
+  if [ -n "$want" ] && [ "$want" = "$cur" ] && [ "$pw" != "$(cat "$S/pw.expect" 2>/dev/null)" ]; then
+    echo 'Sorry, try again.' >&2; printf 'L126-END %s rc=1\n' "$tag"; exit 0; fi
+  # R11: halt.cut: the reply is cut before its END line (the halt is still scheduled)
+  if [ -n "$want" ] && [ "$want" = "$cur" ] && [ -e "$S/halt.cut" ]; then echo "op halt-scheduled rc=0"
+    [ -e "$S/halt.clean" ] && { u=$(read -r _ p < "$S/units/qdev-host-device@102-gpu0r" && echo "$p")
+      setsid bash -c "sleep 1; kill -TERM -- -$q 2>/dev/null; kill -TERM -- -${u:-0} 2>/dev/null; sleep 0.5
+        printf '%s qmeventd[1]: Starting cleanup for 102\n%s qmeventd[1]: Finished cleanup for 102\n' \"\$(date +%s)\" \"\$(date +%s)\" >> '$S/journal-system.txt'" \
+        < /dev/null > /dev/null 2>&1 & }
+    exit 255; fi
+  if [ -n "$want" ] && [ "$want" = "$cur" ]; then echo "op halt-scheduled rc=0"; printf 'L126-END %s rc=0\n' "$tag"
+    if [ -e "$S/halt.clean" ]; then
+      u=$(read -r _ p < "$S/units/qdev-host-device@102-gpu0r" && echo "$p")
+      setsid bash -c "sleep 1; kill -TERM -- -$q 2>/dev/null; [ -e '$S/halt.leave' ] || kill -TERM -- -${u:-0} 2>/dev/null; sleep 0.5
+        [ -e '$S/halt.nocleanup' ] || printf '%s qmeventd[1]: Starting cleanup for 102\n%s qmeventd[1]: Finished cleanup for 102\n' \"\$(date +%s)\" \"\$(date +%s)\" >> '$S/journal-system.txt'" \
+        < /dev/null > /dev/null 2>&1 &
+    fi
+  else echo 'pre FAILED: not the checked boot; nothing scheduled'; printf 'L126-END %s rc=1\n' "$tag"; fi
+  exit 0; fi
+G="$S/guest/$base"; [ -f "$G" ] || { echo "ssh double: no fixture for $base" >&2; exit 255; }
+[ -e "$G.ignterm" ] && trap '' TERM          # R5: a producer that ignores TERM (its sleep inherits the ignore)
+[ -e "$G.delay" ] && sleep "$(cat "$G.delay")"
+[ -e "$S/display.stuck" ] || case $base in sleep) echo off > "$S/display";; wake|dwake|uwake) echo on > "$S/display";; esac   # R7: dwake = the same caffeinate -u wake; R11: uwake too
+# R11 (H3): display.resleep_s N: a woken display re-sleeps N s after a wake (L117 R5m A1: ~30 s), unless a later uwake
+if [ -e "$S/display.resleep_s" ] && [ ! -e "$S/display.stuck" ] && [[ $base =~ ^(wake|uwake)$ ]]; then
+  n=$(cat "$S/display.resleep_s"); g=$(date +%s%N); echo "$g" > "$S/display.wakegen"
+  setsid bash -c "sleep $n; [ \"\$(cat '$S/display.wakegen' 2>/dev/null)\" = '$g' ] && echo off > '$S/display'" < /dev/null > /dev/null 2>&1 &
+fi
+q=$(cat "$S/qemu.pid" 2>/dev/null || echo 0)
+printf 'L126-BEGIN %s\n' "$tag"
+# R11 C4: macOS `log show` records its own invocation (R10 window A1 g/tboot.body, dd70ef82: `... Df log[1065:2847]
+# [com.apple.log:] log run noninteractively, parent: 1064 (zsh), args: '/usr/bin/log' 'show' ... '--predicate' '<P>'`)
+# and returns it when the predicate admits it.  The double inserts that record after the compact header unless the
+# predicate restricts to the kernel (process == "kernel"), to error/fault types (the record is Df), or excludes the
+# tool's own record (NOT (process == "log" AND subsystem == "com.apple.log")).  Scope: this one observed record.
+# Hook $DBL_ST/log.selfalways: the exclusion clause is not honoured (the record still returned): the monitor's guard.
+# Hook $DBL_ST/log.noself (RED runs only, GFIX=r10, every scenario but c4self): no self record at all, so the R10 bytes
+# pass C4 and reach the step each R11 scenario tests (scope: a harness device, not a model of macOS).
+P=$(grep -o -E -- "--predicate '[^']*'" <<<"$cmd" | head -n 1); P=${P#--predicate \'}; P=${P%\'}; SELF=""
+if [ -n "$P" ] && [ ! -e "$S/log.noself" ] && ! grep -q -F 'process == "kernel"' <<<"$P" && ! grep -q -E '^\(?messageType == (error|fault)( OR messageType == (error|fault))?\)?$' <<<"$P" \
+   && { [ -e "$S/log.selfalways" ] || ! grep -q -F 'NOT (process == "log" AND subsystem == "com.apple.log")' <<<"$P"; }; then
+  SELF="$(date '+%Y-%m-%d %H:%M:%S.000') Df log[1065:2847] [com.apple.log:] log run noninteractively, parent: 1064 (zsh), args: '/usr/bin/log' 'show' '--style' 'compact' '--start' 'X' '--predicate' '$P'"
+  printf '%s self-record %s\n' "$(date +%s.%N)" "$tag" >> "$S/calls.log"; fi
+sed -e "s/@GNOW@/$(date +%s)/" -e "s/@BOOT@/$(cat "$S/boot.epoch" 2>/dev/null)/" -e "s/@BOOTUUID@/$(printf '%08X-0000-4000-8000-%012X' "$q" "$q")/" \
+    -e "s/@MAC@/$(cat "$S/guest.mac")/" "$G" | awk -v r="$SELF" '{print} /^Timestamp/ && r != "" {print r}'
+[ -e "$G.noend" ] || printf 'L126-END %s rc=%s\n' "$tag" "$(cat "$G.rc" 2>/dev/null || echo 0)"
+exit 0
