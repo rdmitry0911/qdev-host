@@ -86,11 +86,15 @@ def reply(verb):
     global seq
     seq += 1
     if verb == "stats":
+        lv, fv = rd('listeners', '0'), rd('fail_total', '0')
+        both = rd('stats.both', '').split()   # R11 REWORK 031607Z: "<listeners> <fail_total>" set in ONE reply at once
+        if len(both) == 2:
+            lv, fv = both
         with lock:
             toks = [f"seq={seq}", "mode=standby", f"irqs={cnt['irqs']}", "irqs_dropped=0",
                     # R11 (H8): the Display1 listener count (qdev-host.c ea1ad23 l.2321 / 3188f8e l.2546); hook listeners
-                    f"listeners={rd('listeners', '0')}", "attached=1",
-                    f"intx_fail_total={rd('fail_total', '0')}", "intx_fail_episode=0", "intx_fail_open=0",
+                    f"listeners={lv}", "attached=1",
+                    f"intx_fail_total={fv}", "intx_fail_episode=0", "intx_fail_open=0",
                     "intx_fail_in_episode=0", "intx_fail_last_errno=0", "intx_fail_last_path=none",
                     "intx_fail_last_seq=0", "intx_fail_last_asserts=0", "intx_asserted=0", "intx_masked=0",
                     f"intx_trigger_index={rd('route', 'intx')}", f"intx_line_gen={rd('gen', '1')}",

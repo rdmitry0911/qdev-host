@@ -1,0 +1,13 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.z6eeig
+UNDER TEST: seq 83b1dec14f446fd0 mon 6c0e392f49cab0d8 GFIX=r6 SHAPE=blockdev EXPECT=red
+  [listenersfail] s0 -> rc 0 in 7 s
+  [listenersfail] s1 -> rc 0 in 3 s
+  [listenersfail] cutover -> rc 0 in 4 s
+  [listenersfail] arm A1 -> rc 4 in 6 s
+  [listenersfail] exit -> rc 0 in 6 s
+PASS listenersfail: the initial absence check was clean (listeners/fail_total hooks [absent/absent] until mon.ready: absent = 0)
+head: cannot open '/tmp/claude-1000/s/980490996756/scratchpad/l126r11.z6eeig/listenersfail/K/PANEL.STOP' for reading: No such file or directory
+PASS RED listenersfail R11 031607Z: one reply with intx_fail_total=1 AND listeners=1 is the panel STOP (arm rc 4): PANEL.STOP names the viewer and keeps the C2a error, MON.STOP starts with the viewer text
+PASS RED listenersfail R11 031607Z: exit refuses (rc 3, PANEL.STOP), the claim stays held, no ghalt (no ssh halt, no halt record), no controller stop/restart/release (only read-only calls after the STOP)
+SUMMARY pass=3 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.z6eeig kept)
+rc=0

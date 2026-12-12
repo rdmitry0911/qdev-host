@@ -1,0 +1,88 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.CS0cFp
+UNDER TEST: seq 3865899683467f2e mon 81cf303d2d581a3f GFIX=r6 SHAPE=blockdev EXPECT=green
+  [listenersfail] s0 -> rc 0 in 7 s
+  [listenersfail] s1 -> rc 0 in 3 s
+  [listenersfail] cutover -> rc 0 in 4 s
+  [listenersfail] arm A1 -> rc 4 in 6 s
+  [listenersfail] exit -> rc 3 in  s
+PASS listenersfail: the initial absence check was clean (listeners/fail_total hooks [absent/absent] until mon.ready: absent = 0)
+PASS GREEN listenersfail R11 031607Z: one reply with intx_fail_total=1 AND listeners=1 is the panel STOP (arm rc 4): PANEL.STOP names the viewer and keeps the C2a error, MON.STOP starts with the viewer text
+PASS GREEN listenersfail R11 031607Z: exit refuses (rc 3, PANEL.STOP), the claim stays held, no ghalt (no ssh halt, no halt record), no controller stop/restart/release (only read-only calls after the STOP)
+  [listeners] s0 -> rc 0 in 7 s
+  [listeners] s1 -> rc 0 in 3 s
+  [listeners] cutover -> rc 0 in 4 s
+  [listeners] arm A1 -> rc 4 in 6 s
+  [listeners] exit -> rc 3 in  s
+PASS listeners: the viewer was attached after readiness (listeners [absent] until mon.ready, then 1)
+PASS GREEN listeners R11 F1: listeners=1 after readiness is a monitor STOP (arm rc 4) AND the durable PANEL.STOP latch with the viewer reason, written before MON.STOP
+PASS GREEN listeners R11 F1: exit then refuses (rc 3, PANEL.STOP), the claim stays held, and nothing is submitted: no ghalt (no ssh call at all, no halt record), no controller stop/restart/release (the exit's controller and host calls are read-only)
+  [listeners] exit -> rc 3 in  s
+PASS GREEN listeners R11 F1 guard: with PANEL.STOP absent, the live-viewer MON.STOP still makes exit refuse (rc 3), the claim held, only read-only calls
+  [ownstop] s0 -> rc 0 in 7 s
+  [ownstop] s1 -> rc 0 in 3 s
+  [ownstop] cutover -> rc 0 in 4 s
+  [ownstop] arm A1 -> rc 4 in 23 s
+PASS ownstop: arm stops (rc 4) on intx_fail_total=1 via the monitor
+PASS ownstop: the 30 s burst was cancelled: STOP to exit in 2 s (< 15 s)
+PASS ownstop: only l126-iw-102-A1 and l126-ser-102-A1 stopped; the foreign intx-watch-102 runs
+PASS ownstop: the bound PID's journal collected at STOP; claim kept; no PANEL.STOP
+  [ownstop] exit -> rc 0 in 12 s
+PASS ownstop: exit after the STOP rc 0 (guarded stop, rollback, release)
+  [c1silent] s0 -> rc 0 in 7 s
+  [c1silent] s1 -> rc 0 in 3 s
+  [c1silent] cutover -> rc 0 in 4 s
+  [c1silent] arm A1 -> rc 0 in 65 s
+PASS c1silent: the bound PID's boot journal has the INTx-only init line and raise_irq intx lines and no route line
+PASS GREEN c1silent R10 C1: A1 passes C1 on the init and raise lines and its ready heartbeat (c1-route.n: init=1, raise>=1, intid=37, a failure-free hb) and completes (rc 0)
+  [nestedssh] s0 -> rc 0 in 8 s
+  [nestedssh] s1 -> rc 0 in 3 s
+  [nestedssh] cutover -> rc 0 in 4 s
+  [nestedssh] arm A1 -> rc 4 in 25 s
+PASS nestedssh: the arm stops (rc 4) on the monitor STOP
+PASS GREEN nestedssh: no ssh client outlives the cancelled step (alive: [])
+  [green] s0 -> rc 0 in 7 s
+  [green] s1 -> rc 0 in 3 s
+  [green] cutover -> rc 0 in 4 s
+PASS green: s0, s1, cutover rc 0
+  [green] arm A1 -> rc 0 in 65 s
+PASS green: arm A1 rc 0
+  [green] arm B1 -> rc 0 in 72 s
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green R8 (a): sleep evidence in both arms and cycles = endpoint OFF + the journal asleep edge after the sleep call (no sleep capture); wake = endpoint ON + the journal awake edge after the wake call; no sleep kind, no cmp
+PASS green R8 (b): each arm's boot read the owner's settings before workload (guest-dset ok: displaysleep 0, idleTime 0, dima unlocked; dset before burst1); no dwake session; the endpoint ON before every burst and pre-sleep capture; every phase but sleep steady ON in both arms
+PASS green R8 (c): B1's relative rule matched every phase to A1 with the same steady display (sleep phases off, the others on)
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green R9 F3: score.json carries each cycle's receipts in both arms (sleep<c>-frame OFF, sleep<c>-edge off, wake<c>-pre-frame ON, wake<c>-edge on, ok), nothing unresolved, part-1 credit full
+PASS green R9 F2: guest-dset.json in both arms holds lockstate's record (parse ok, one console session, user_match yes, lock key absent, IOConsoleLocked No, screen_locked no) and the autoLoginUserScreenLocked observation (rc 1, key absent), and the body has both root lines
+PASS green R9 F1: MON.END in both arms: every phase closed and scored, none pending, B1 relative_unscored []
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green R5: C4 from tboot and tfinal only: both ok, from the boot epoch, final cutoff after the boot-wide one
+PASS green R5: one-line BOOT PASS terminals bound to each arm's complete join; pre-submit tuples equal to S0
+PASS green R6: BOOT PASS names id_sha; both C4 records read the arm's authenticated boot (epoch and UUID = guest-id)
+PASS green R7 (W) (R8: no dwake): every capture preceded by the endpoint ON; per-phase display states recorded in both arms
+PASS green R6: each arm's watcher was quiesced before its stop: DISARMED (every thread stopped, no trigger)
+PASS green R5: the monitor sessions were reaped (no member left) and nothing of them runs
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped (R6: the watcher first)
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial if the capture has bytes, else unavailable (serial empty)
+PASS green R4: score.json carries the acceptance record (c2a PASS, part-1 credit full) and the monitor's end record
+PASS green R4: S0 tuple bound the configured disks by full path (efidisk0, virtio0), reviewed both readconfigs, scope C and the hook chain
+PASS green R4: the stock driver UUIDs, the shared <0x25 1> route and INTID 37 recorded
+PASS green R11: A1's drv admits dev.uniqvgpu.armgl and records org.applevirgl.VmmHideAnisette (0.1.0); B1 matches A1's pin
+PASS green R4: boot checks before workload in both arms (tboot C4 from the boot epoch with its cutoff, console/Finder witness, disk log)
+PASS green R4: every restart joined to its sole restart dir; B1's running-branch restart has A1's pre-read attached
+PASS green R4: the wake witness gates the ssh round trip itself and records the fence separately
+  [green] exit -> rc 0 in 12 s
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green R4: exit: the loaded 102 unit reloaded and verified; the exit handoff (no obligation) and the restoration in both STAND-STATE files
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+SUMMARY pass=54 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.CS0cFp kept)
+rc=0

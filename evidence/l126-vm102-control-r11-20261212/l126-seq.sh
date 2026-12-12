@@ -32,6 +32,9 @@
 #   mutating op (no ghalt, no controller stop, no release; recovery is the coordinator's); other monitor STOPs keep the
 #   ordinary guarded exit.  F2 cycle 0 ends with `gx rt 0` (the bounded authenticated boot read) in every arm, before
 #   the first uwake and phase mark: positive cycle-0 display/journal evidence on another guest boot is a STOP there.
+#   REWORK 031607Z: the monitor takes a reply's viewer field before that reply's C1/C2a/unusable-stats returns, so one
+#   reply carrying a viewer and an INTx STOP is the panel STOP (the host error kept in the reason; MON.STOP starts with
+#   the viewer text this sequence's fallback guard reads).
 # R10 (R9 window attempt 2, arm A1 STOP 2026-12-11T22:46:02Z, MEASUREMENT_HARNESS; everything else is R9's ruled text):
 #   C1  the route marker is evidence the pinned plugins always emit, from the bound PID (c1chk): its INTx-only init line
 #       "intx_init OK, INTA# level (irq=intx, no MSI capability)" (uniq-vgpu.c ea1ad23 l.3598 / 3188f8e l.3678) and >= 1
@@ -164,7 +167,7 @@ PH=${1:-}; ARG=${2:-}
 K=/root/uvg/l126
 CTL_SHA=e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9   # AppleVirgl main 0278973b9e l125-stand.sh (S102 R3: + halted)
 INV_SHA=f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1   # its l125-procinv.py
-MON_SHA=6c0e392f49cab0d80af7a5c27df7eae48c85c4730665b0ee6bf70fa11f795cc5   # l126-mon.py R11
+MON_SHA=81cf303d2d581a3fda18c745b102712860283e840809120ac456d94f32110fdb   # l126-mon.py R11
 WATCH=/root/uvg/intx-watch/intx-watch.py
 WATCH_SHA=06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931   # apple-virgl main scripts/stand/intx-watch
 LANED=/root/gl-arm64-lane; UST=/root/uvg/STAND-STATE.txt; FLOCKF=/root/uvg/.stand-102.lock

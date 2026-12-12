@@ -16,6 +16,8 @@
 # (R10's fixtures, for RED); the ssh double's log.noself (RED only).  Cycle 0 (P0): c0nojournal / c0nowake (a STOP at
 # cycle 0's gates); the R8 regression checks moved by cycle 0: bootsleep (the STOP at c0-pre-frame), nojournal /
 # nowakeedge (the stand-in's off@2 / on@2: cycle 1's gate), repeatasleep (three off/on pairs).
+# R11 REWORK 031607Z: listenersfail (one post-ready reply with intx_fail_total=1 AND listeners=1, the stand-in's atomic
+# stats.both hook: the panel STOP path, the C2a error kept in the reason).
 # R11 REWORK 020817Z: listeners (F1: the viewer attaches after readiness; the durable PANEL.STOP path: exit refuses, the
 # claim stays held, nothing submitted), rtboot (F2: positive cycle-0 evidence on the same host processes, another
 # guest boot: STOP at gx rt 0 before any measured action or mark), rtboot1 (H9 at wake 1; the ssh double's per-call
@@ -819,6 +821,19 @@ sc_listeners(){ # R11 (consultation H8) + REWORK 020817Z F1: a Display1 viewer a
   if [ -e "$K/PANEL.STOP" ]; then mv "$K/PANEL.STOP" "$T/PANEL.STOP.moved-by-harness"; fi; run exit; local rx2=$RC
   dchk "listeners R11 F1 guard: with PANEL.STOP absent, the live-viewer MON.STOP still makes exit refuse (rc 3), the claim held, only read-only calls" "[ $rx2 = 3 ] && grep -q 'REFUSE exit: a live-viewer STOP in .*MON.STOP' $T/out-exit.txt && [ \"\$(cat $T/lane/lock.state)\" = held ] && ! tail -n +$(( nc + 1 )) $S/ctl-calls.log | grep -q -v -E '$ro_ctl' && ! tail -n +$(( nsh + 1 )) $S/calls.log | grep -q -v -E '$ro_sh'"
   reap; }
+sc_listenersfail(){ # R11 REWORK 031607Z: the initial absence check clean, then ONE post-ready reply carries a viewer
+  # AND an INTx STOP (intx_fail_total=1 listeners=1; the stand-in's atomic stats.both hook): the panel STOP path
+  # (PANEL.STOP, MON.STOP starting with the viewer text, the C2a error kept), exit refuses, the claim held, nothing submitted
+  setup listenersfail; upto; run arm A1 & local rp=$!
+  waitfile "$K/arms/A1/mon.ready" 60; local pre; pre="$(cat "$S/listeners" 2>/dev/null || echo absent)/$(cat "$S/fail_total" 2>/dev/null || echo absent)"
+  echo "1 1" > "$S/stats.both.tmp" && mv "$S/stats.both.tmp" "$S/stats.both"; wait $rp; local ra=$?
+  local nc; nc=$(grep -c '' "$S/ctl-calls.log"); local nsh; nsh=$(grep -c '' "$S/calls.log"); run exit; local rx=$RC
+  local ro_ctl='^[0-9.]+ (mf-show|stop-show|inventory|state|holders)( |$)'
+  local ro_sh='^[0-9.]+ (qm (status|config) |systemctl (is-active|show|cat) |pvesm path )'
+  chk "listenersfail: the initial absence check was clean (listeners/fail_total hooks [$pre] until mon.ready: absent = 0)" "[ '$pre' = absent/absent ]"
+  dchk "listenersfail R11 031607Z: one reply with intx_fail_total=1 AND listeners=1 is the panel STOP (arm rc 4): PANEL.STOP names the viewer and keeps the C2a error, MON.STOP starts with the viewer text" "[ $ra = 4 ] && head -n 1 $K/PANEL.STOP | grep -q 'L126 arm A1 monitor: listeners=1: a Display1 viewer is attached (ruling condition 3); the same reply also: intx_fail_total=1 (C2a)' && grep -q -E '^[^ ]+ A1: listeners=1: a Display1 viewer is attached \(ruling condition 3\); the same reply also: intx_fail_total=1 \(C2a\)' $K/arms/A1/MON.STOP"
+  dchk "listenersfail R11 031607Z: exit refuses (rc 3, PANEL.STOP), the claim stays held, no ghalt (no ssh halt, no halt record), no controller stop/restart/release (only read-only calls after the STOP)" "[ $rx = 3 ] && grep -q 'REFUSE exit: .*PANEL.STOP exists' $T/out-exit.txt && [ \"\$(cat $T/lane/lock.state)\" = held ] && [ -s $K/lock.claim ] && ! grep -q ' ssh halt' $S/calls.log && ! ls $K/arms/A1/halt*.txt > /dev/null 2>&1 && ! tail -n +$(( nc + 1 )) $S/ctl-calls.log | grep -q -v -E '$ro_ctl' && ! tail -n +$(( nsh + 1 )) $S/calls.log | grep -q -v -E '$ro_sh'"
+  reap; }
 sc_rtboot(){ # R11 REWORK 020817Z F2: the guest rebooted inside the same QEMU/qdev-host before the end of cycle 0: cycle 0's
   # display and journal evidence is positive (same host processes), the running boot is another one: STOP at cycle 0's
   # end (gx rt 0), before the first measured guest action (uwake1b, burst1) and before any phase mark
@@ -856,7 +871,7 @@ SCEN=("$@"); [ ${#SCEN[@]} = 0 ] && SCEN=(green foreign ownstop reinv inject sle
   sleepshot nojournal nowakeedge repeatasleep dset endframe dset9 \
   c1silent c1noraise c1init \
   haltclean haltfb haltboot haltnopw haltleave haltkey haltearly haltbadpw haltcut c4self resleep listeners rtboot \
-  c0nojournal c0nowake rtboot1)
+  c0nojournal c0nowake rtboot1 listenersfail)
 for s in "${SCEN[@]}"; do case $s in
   inject) sc_inject trigger 'echo 5 > $S/watch.snapshot_s; touch $S/watch.fire' 'trigger.txt' 15
           sc_inject jeof 'p=$(read -r m _ < $K/arms/A1/mon.pid; pgrep -P $m -x tail); kill $p' 'journal follower ended'

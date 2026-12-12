@@ -552,6 +552,10 @@ class ArmMon:
                 return self.stop(f"the control endpoint is not the bound qdev-host's ({why})")
         line, err = ctl_verb(a.ctl, "stats")
         k = kv(line) if line is not None else {}
+        # R11 REWORK 031607Z: the viewer field of ANY reply from the bound endpoint (also one that fails the C1/C2a
+        # rules or the stats validation below) is taken before every host-error return: a viewer is a panel positive
+        viewer = k.get("listeners") not in (None, "0")
+        host = None     # the host error this same reply carries (C1, C2a, unusable stats), kept in the STOP reason
         if line is not None:
             miss = [x for x in STATS_REQ if x not in k]
             bad = [x for x in ("irqs", "intx_line_gen", "intx_fail_total") if x in k and not k[x].isdigit()]
@@ -561,29 +565,36 @@ class ArmMon:
             with self.lock:
                 self.polls.append((t, False, None, None, None, None))
             self.f_p.write(f"{t:.6f}\t0\tNA\tNA\tNA\tNA\t{err}\n")
-            return self.stop(f"stats unavailable {err}: the live stop rules and the window generation are not observable")
-        with self.lock:
-            self.polls.append((t, True, k["intx_line_gen"], k["intx_trigger_index"], k["intx_fail_total"],
-                               int(k["irqs"])))
-        self.f_p.write(f"{t:.6f}\t1\t{k['intx_line_gen']}\t{k['intx_trigger_index']}\t{k['intx_fail_total']}\t"
-                       f"{k['irqs']}\t{line}\n")
-        if k["intx_trigger_index"] != "intx":
-            return self.stop(f"route is {k['intx_trigger_index']}, not intx (C1)")
-        if k["intx_fail_total"] != "0":
-            return self.stop(f"intx_fail_total={k['intx_fail_total']} (C2a)")
+            host = f"stats unavailable {err}: the live stop rules and the window generation are not observable"
+        else:
+            with self.lock:
+                self.polls.append((t, True, k["intx_line_gen"], k["intx_trigger_index"], k["intx_fail_total"],
+                                   int(k["irqs"])))
+            self.f_p.write(f"{t:.6f}\t1\t{k['intx_line_gen']}\t{k['intx_trigger_index']}\t{k['intx_fail_total']}\t"
+                           f"{k['irqs']}\t{line}\n")
+            if k["intx_trigger_index"] != "intx":
+                host = f"route is {k['intx_trigger_index']}, not intx (C1)"
+            elif k["intx_fail_total"] != "0":
+                host = f"intx_fail_total={k['intx_fail_total']} (C2a)"
         # R11 (consultation H8): the viewer-absence condition held live: no Display1 listener at any poll after
         # readiness (listeners = the plugin's Display1 listener list; controller screendumps are not listeners)
         # R11 REWORK 020817Z F1: a live viewer is a panel positive (condition 3): the durable panel STOP latch
         # ($K/PANEL.STOP, the controller's LATCH, in its "<UTC> <reason>" line form) is written FIRST, then MON.STOP:
         # the sequence's exit refuses on PANEL.STOP and the controller refuses every mutating op (no ghalt, no
-        # controller stop, no release); recovery is the coordinator's.  Every other monitor STOP keeps the ordinary exit
-        if k["listeners"] != "0":
+        # controller stop, no release); recovery is the coordinator's.  Every other monitor STOP keeps the ordinary exit.
+        # R11 REWORK 031607Z: this takes precedence over the same reply's host error, which the reason keeps; the
+        # MON.STOP reason starts with the viewer text the sequence's fallback guard reads
+        if viewer:
             why = f"listeners={k['listeners']}: a Display1 viewer is attached (ruling condition 3)"
+            if host:
+                why += f"; the same reply also: {host}"
             try:
                 platch(self.a.panelstop, f"L126 arm {self.a.arm} monitor: {why}; the claim stays held for coordinator recovery")
             except OSError as e:
                 why += f" (the PANEL.STOP write FAILED: {e})"
             return self.stop(why)
+        if host:
+            return self.stop(host)
         if self.jproc is None or self.jproc.poll() is not None:
             return self.stop("the journal follower is not running")
         u = unit_show(a.watchunit)

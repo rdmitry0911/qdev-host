@@ -25,8 +25,8 @@
 set -u
 [ $# = 0 ] || { echo "usage: l126-s0-r11.sh   (no arguments)" >&2; exit 2; }
 K=/root/uvg/l126; IN=/root/uvg/l126-in/r11; L=/root/gl-arm64-lane; FL=/root/uvg/.stand-102.lock
-SEQ=83b1dec14f446fd0258d02acc51df290c37844c233247f99f9207a43b363aca4   # l126-seq.sh R11 (filed)
-MON=6c0e392f49cab0d80af7a5c27df7eae48c85c4730665b0ee6bf70fa11f795cc5   # l126-mon.py R11 (filed; = the seq's MON_SHA)
+SEQ=3865899683467f2e2f32c08e7c944dc38d818dbf2ee4869ef555ec6aac242ed3   # l126-seq.sh R11 (filed)
+MON=81cf303d2d581a3fda18c745b102712860283e840809120ac456d94f32110fdb   # l126-mon.py R11 (filed; = the seq's MON_SHA)
 CTL=e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9   # l125-stand.sh, AppleVirgl main 0278973b9e (S102 R3, + halted)
 INV=f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1   # l125-procinv.py, apple-virgl 36e3bb49fa
 WATCH=06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931; WATCHP=/root/uvg/intx-watch/intx-watch.py

@@ -1,5 +1,5 @@
-TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11c4.HB9gQ7
-UNDER TEST: seq 83b1dec14f446fd0, mon 6c0e392f49cab0d8 (RED: r10 seq 415b4dd322b39eda, mon 57a8282d62fd6716)
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11c4.t14TKg
+UNDER TEST: seq 3865899683467f2e, mon 81cf303d2d581a3f (RED: r10 seq 415b4dd322b39eda, mon 57a8282d62fd6716)
 fixture: tboot.body 3 lines; the stand's c4-boot.json [False 1 1 None]
 PASS real body: 1 entry after the compact header, the log tool's own record (process log, [com.apple.log:], 'log run noninteractively')
 PASS cause: the record's args carry R10's G_TFINAL predicate verbatim [eventMessage CONTAINS "Host command timeout"], which contains the pattern C4 counts
