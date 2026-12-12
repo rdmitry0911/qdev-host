@@ -1,0 +1,20 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.8l9ha1
+UNDER TEST: seq d300b549535e4a0d mon e039ac2884f16141 GFIX=r6 SHAPE=blockdev EXPECT=red
+PASS cfgrewrite: arm A1 rc 0
+PASS cfgrewrite: the stand-in rewrite gave tb/102.cfg a new inode (3738042 -> 3739711) with identical bytes
+PASS RED cfgrewrite R11c (a): B1's pre-submit passes (no 'refs differs') and B1 is submitted and completes (rc 0, a second restart call)
+PASS cfgchange: arm A1 rc 0
+PASS cfgchange R11c (a): B1 stops (rc 4) in the pre-submit check (readconfig pin of tb/102.cfg) and is never submitted (one restart call: A1's)
+PASS RED invrace1 R11c (b): rc 2 (race) then a complete re-check: A1 rc 0; calls ... restart RACE inventory restart ...; the re-check file holds END rc=0
+PASS invrace2 R11c (b): rc 2 twice: A1 stops (rc 4); no third restart call
+PASS RED invrace2 R11c (b): exactly restart RACE inventory restart RACE, then no further restart
+PASS invother R11c (b): another reason (Errno 13): A1 stops (rc 4) after one restart call, no re-check inventory
+PASS invother R11c (b): the race text with rc 3: A1 stops (rc 4) after one restart call, no re-check inventory
+PASS invreinv R11c (b): A1 stops (rc 4) with one restart call
+PASS RED invreinv R11c (b): restart RACE inventory RACE (the re-check ran and was incomplete), no second restart
+PASS RED invstate R11c (b): state NOT KNOWN (race) then a complete re-check: A1 rc 0; calls ... state RACE inventory state ...
+PASS RED invinv R11c (b): S0 rc 0; inventory RACE inventory; the first output kept aside (ctl-first-inventory-*, END rc=2)
+SUMMARY pass=14 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.8l9ha1 kept)
+rc=0 2026-12-12T09:16:21Z
+
+[exited with code 0]

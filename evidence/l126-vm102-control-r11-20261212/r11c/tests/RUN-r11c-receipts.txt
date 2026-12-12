@@ -1,0 +1,45 @@
+L126 R11c (addendum 5) bytes: receipts (CT119, 2026-12-12T09:00-10:30Z; desk only, no stand contact)
+
+== Bytes (r11c/ working copy, committed on qdev-host lane/l126-vm102-control-r11-20261212; desk stage copy vm102-control/stage-r11c/ by `l126-stage-r11c.sh prep` = CHECK OK 6/6)
+CHANGED  l126-mon.py      e039ac2884f16141 -> bdccef93c0bf7727947749517038f00a2e462dd0c692e6ca2a0897bff633b2a9  (+20 / -2 lines: CONTENT_KEYS, ref_cmp(), its use in the tuple-pin pre-submit loop, CONTENT_KEYS in the running check)
+CHANGED  l126-seq.sh      d300b549535e4a0d -> c9e8f33b662eb7da4f2d3eeb6ec5b70cc8dd093ed3aa4b43039a406f546b0aa3  (+51 / -3 lines: MON_SHA, PH_SLEEP 240 + 2 comment lines, the INVRACE_MAX_S/ctlop/invrace/ctlrun block, `ctl` dispatch -> ctlrun)
+CHANGED  l126-s0-r11b.sh  5877773264470435 -> l126-s0-r11c.sh 58d4efc4f2344b6a89e29f276344c586fdba1e9aa98687bb154bd07fa33cb792  (SEQ/MON pins, IN /root/uvg/l126-in/r11c, s0-r11c.out, archive-pre-r11c-, usage/echo names, header)
+CHANGED  l126-stage-r11b.sh 8ab6b3fd95b6d0dd -> l126-stage-r11c.sh ae1b46c43273b4a526d048fac8a27d40cace75ba87b55735d8ba09afe2e8148f  (pins, stage-r11c/, IN r11c, sources r11c/)
+IDENTICAL l125-stand.sh   e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9  (git archive of AppleVirgl 0278973b9e, pinned by CHECK)
+IDENTICAL l125-procinv.py f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1  (same; NOT changed: the procinv-internal fix is a deferred debt of L125's file)
+IDENTICAL l126-params-r9.sh 487448246dbccc0b2bfe60045a883a98c54e9c3d5c92cbf33af8496b83623dfc
+UNCHANGED the seq's CTL_SHA, INV_SHA and WATCH_SHA=06d5d2b5... lines (CHECK binds all three)
+
+== Seq diff (diff r11b/l126-seq.sh r11c/l126-seq.sh), outside the new block 686-731 (the block is quoted in addendum 5)
+170c170
+< MON_SHA=e039ac2884f161413b12807d9e7bb8306525b71a83fe7f7974aa82bac4800c2a   # l126-mon.py R11 + addendum 4 (G-SANDBOX-MCSD-APFS-PROPS)
+---
+> MON_SHA=bdccef93c0bf7727947749517038f00a2e462dd0c692e6ca2a0897bff633b2a9   # l126-mon.py R11c (addendum 4 + addendum 5 (a))
+190c190,192
+< PH_BURST=70; PH_IDLE=120; PH_SLEEP=110; PH_POST=60; ...
+---
+> PH_BURST=70; PH_IDLE=120; PH_SLEEP=240; PH_POST=60; ...   (+ 2 comment lines)
+683a686,731   the R11c (b) block: comment, INVRACE_MAX_S=10, ctlop(), invrace(), ctlrun()
+1061c1109
+<       exec env -u L125_ROOT -u L125_PROC -u L125_INV -u L125_TEST_REC_S L125_K="$K" L125_LANE=L126 "$CTLP" "$@";;
+---
+>       ctlrun "$@"; exit $?;;          # R11c addendum 5 (b): one bounded re-check of the procinv mid-exit race
+
+== Dry plan (SEQ_DRY=1, r11b vs r11c): arm A1 differs only in "WAIT 110 s" -> "WAIT 240 s" (lines 64 and 91: sleep1,
+   sleep2); s0 only in the MON_SHA pin of the bound-object check; exit identical.  (The harness replaces the host
+   constants block, PH_SLEEP=3 there, so (c1) is checked here and by the diff, not by the doubles.)
+
+== (a) ref_cmp on the real R11b S0 refs (r11c/tests/run-refcmp.py, window-r11b/s0-tuple.json): SUMMARY 9/9 as expected
+   equal (no drift): both cfg with new ino + mtime_ns and the same bytes (the R11b A1 -> B1 rewrite); cfg on another dev
+   drift: cfg sha256; cfg size; cfg real; immutable fw ino; immutable fw mtime_ns; zvol disk ino; raw disk file ino
+
+== (b) race classifier (r11c/tests/run-invrace.sh r11c/l126-seq.sh): SUMMARY 15/15 as expected; plus the copied laptop
+   line window-r11b/laptop/l125.log:53 verbatim -> 0 (a race)
+
+== Harness, the new R11c scenarios RED on the r11b bytes (SEQF/MONF=r11b, EXPECT=red):
+   RUN-r11c-new-scenarios-RED-on-r11b.txt (f6359a3e): SUMMARY pass=14 fail=0
+   RED: cfgrewrite (B1 STOP), invrace1 (A1 STOP), invrace2 (no re-check), invreinv (no re-check), invstate (A1 STOP),
+   invinv (S0 STOP); refusing on both: cfgchange (readconfig pin), invother (EACCES), invrc3 (rc 3), invrace2 (rc 4),
+   invreinv (rc 4)
+
+== Harness, the full default list on the r11c bytes (run-doubles-r11c.sh, EXPECT=green): FULL_RUN_RESULT

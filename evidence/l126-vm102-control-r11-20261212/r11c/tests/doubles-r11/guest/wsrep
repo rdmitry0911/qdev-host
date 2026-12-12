@@ -1,0 +1,3 @@
+DIR /Library/Logs/DiagnosticReports present
+FINDRC /Library/Logs/DiagnosticReports 0
+DIR /Users/dima/Library/Logs/DiagnosticReports absent
