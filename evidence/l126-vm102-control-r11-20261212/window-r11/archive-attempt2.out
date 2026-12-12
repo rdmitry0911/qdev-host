@@ -1,0 +1,9 @@
+(GO-R11-A2-ARCH 38756e63; archive-attempt2.sh 74154fee; `ssh root@10.90.10.55 bash -s < archive-attempt2.sh`, one call, by L126; stdout verbatim, local rc=0)
+ARCHIVE-R11-ATTEMPT2 2026-12-12T08:03:19Z on dima-pve
+archived: K 66 entries (176 files, 0 symlinks) and IN 5 files into /root/uvg/l126/archive-r11-attempt2-20261212T080320Z; manifests verified
+K now: archive-pre-r9-20261211T223914Z archive-r11-attempt1-20261212T074354Z archive-r11-attempt2-20261212T080320Z archive-pre-r11-20261212T074415Z archive-r10-attempt1-20261211T232256Z archive-pre-r10-20261211T231111Z archive-r9-attempt1-20261211T223840Z archive-pre-r11-20261212T070103Z bin archive-r9-attempt2-20261211T225010Z params
+IN now: params l126-mon.py l125-procinv.py l126-seq.sh l125-stand.sh l126-s0-r11.sh l126-params-r9.sh
+IN: 6/6 pinned, params 6001eca7
+guest.pw (stat only): stat: cannot statx '/root/uvg/l126/guest.pw': No such file or directory
+manifest sha b788f243df25b055 in-r11 af887dce8cfa9e39
+END 2026-12-12T08:03:20Z rc=0

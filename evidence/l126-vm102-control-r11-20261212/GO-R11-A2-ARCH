@@ -1,0 +1,3 @@
+GO L126 R11 attempt-2 archive (GO-R11-A2-ARCH) coordinator 2026-12-12T08:03:10Z: run window-r11/archive-attempt2.sh (sha256 74154fee1b130ffe; expected 74154fee1b130ffe) once via ssh root@10.90.10.55 bash -s; it refuses before any move on any precondition miss, moves by mv -n with manifests, removes nothing.
+coordinator read-only witness 2026-12-12T08:03:10Z: lock=released owner=absent vm102=stopped exitdone=exit: handed over 2026-12-12T07:57:30Z
+scope: archive only; no re-stage, S0 or window (addendum 4 not yet filed or ruled).

@@ -1,0 +1,27 @@
+absence-record (R11 recovery, GO-R11-REC 7363b214, ruling 073704Z option (i)); A1 boot restart-20261212T070333Z-1834578; read at 2026-12-12T07:38:22Z
+(laptop root@10.90.10.55, one read-only ssh call by L126; stdout copied verbatim, lines cut at 230 chars; the line for pid 1888262 is this record's own bash -c, matched by its echo text)
+== long-lived (expect 3456 terminal, 3457 signal, 3520 dbus 102/qemu-display1.bus, start times unchanged)
+    PID                  STARTED COMMAND
+   3456 Wed Dec  9 23:35:20 2026 /usr/bin/python3 /usr/lib/qsm-pve-direct/direct_terminal/qsm_direct_terminal.py --instance-directory /etc/qsm-pve-direct/instances.d --runtime-directory /run/qsm-pve-direct-terminal/sessions --vm-r
+   3457 Wed Dec  9 23:35:20 2026 /usr/bin/python3 /usr/bin/qsm-pve-direct-signal --local-node dima-pve
+   3520 Wed Dec  9 23:35:22 2026 /usr/bin/dbus-daemon --session --nofork --nopidfile --address=unix:path=/run/qsm-pve-direct/102/qemu-display1.bus
+== media worker for vm-102
+-- all media workers (any vmid)
+-- qsm-pve-direct-terminal session processes
+   3456 Wed Dec  9 23:35:20 2026 /usr/bin/python3 /usr/lib/qsm-pve-direct/direct_terminal/qsm_direct_terminal.py --instance-directory /etc/qsm-pve-direct/instances.d --runtime-directory /run/qsm-pve-direct-terminal/sessions --vm-r
+1888262 Sat Dec 12 09:38:22 2026 bash -c export LC_ALL=C; echo "absence-record (R11 recovery, GO-R11-REC 7363b214, ruling 073704Z option (i)); A1 boot restart-20261212T070333Z-1834578; read at $(date -u +%FT%TZ)" echo "== long-liv
+pid 1878113 gone
+-- established connections of 3456/3457
+(count 0)
+-- sessions/vm-102
+total 0
+drwx------ 2 root root 40 Dec 12 09:20 .
+drwx------ 4 root root 80 Dec 11 15:49 ..
+producer dir absent
+== journal qdev-host-device@102-gpu0r since the A1 restart (07:03:33Z): viewer lines
+2026-12-12T09:20:36.420004+02:00 dima-pve qdev-host[1835095]: [W6 host level=2 seq=14 part=1 more=0] qdev-host: listener registered (Unix.Map: yes) [W6-END]
+2026-12-12T09:20:36.435233+02:00 dima-pve qdev-host[1835095]: [uniq-vgpu-ml][qmetal][INFO][GENERAL] qmu_session.cpp:11960 qmu_display_set_mode_list: [QMU] display set_mode_list: port 0 1 mode(s) (of 1), preferred 1440x67
+2026-12-12T09:20:36.439195+02:00 dima-pve qdev-host[1835095]: [W6 host level=2 seq=15 part=1 more=0] qdev-host: ui_info 1440x676 381x179mm from Display1: queued [W6-END]
+2026-12-12T09:20:43.652982+02:00 dima-pve qdev-host[1835095]: [W6 host level=2 seq=20 part=1 more=0] qdev-host: listener gone [W6-END]
+== end
+verdict: ABSENT. The one Display1 listener registered at 07:20:36.420Z and was gone at 07:20:43.653Z, with no registration after it; no media worker; 1878113 gone; 0 established connections to 3456/3457; sessions/vm-102 empty, no producer/; 3456/3457/3520 start times unchanged (Dec 9 23:35:20/20/22 local).

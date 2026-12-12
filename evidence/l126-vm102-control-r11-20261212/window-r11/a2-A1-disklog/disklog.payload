@@ -1,0 +1,67 @@
+L126-BEGIN disklog
+Timestamp               Ty Process[PID:TID]
+2026-12-12 09:46:36.313 Df kernel[0:377] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 3, not a failure
+2026-12-12 09:46:36.313 Df kernel[0:377] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 7, not a failure
+2026-12-12 09:46:36.313 Df kernel[0:377] (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/4~CLddugBQdu56L4Utp9Au5RdzA56yVm-Q5u2QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.3lNw7D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::252:Driver not present yet for region = 4, not a failure
+2026-12-12 09:46:36.874 Df kernel[0:3a8] (apfs) getVolumeGroupMountFrom:10162: disk0s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-12 09:46:36.878 Df kernel[0:3a8] (apfs) getVolumeGroupMountFrom:10162: disk0s2 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-12 09:46:36.909 Df kernel[0:3a8] (apfs) getVolumeGroupMountFrom:10162: disk4 nx_get_volume_group(A19FE379-BE62-4297-9A39-3934CC88214B) failed with error 2
+2026-12-12 09:46:44.332 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:44.371 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:44.398 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:44.406 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:44.662 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:44.969 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:45.076 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:45.131 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:45.377 Df kernel[0:4c2] (apfs) apfs_keybag_init:2776: failed to initialize volume keybag, err = 2
+2026-12-12 09:46:52.711 E  kernel[0:31d] [com.apple.sandbox.reporting:violation] Sandbox: logd(102) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue
+2026-12-12 09:52:01.895 E  kernel[0:2104] [com.apple.sandbox.reporting:violation] Sandbox: logd(102) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Protocol Characteristics
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOMediaIcon
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Ejectable
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Removable
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 1 duplicate report for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.947 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:Protocol Characteristics
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOMediaIcon
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:Ejectable
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:Removable
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.948 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 1 duplicate report for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+2026-12-12 09:52:02.949 E  kernel[0:261a] [com.apple.sandbox.reporting:violation] 2 duplicate reports for Sandbox: managedcorespotlightd(991) deny(1) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride
+L126-END disklog rc=0

@@ -1,0 +1,42 @@
+{
+ "classes": 24,
+ "entries": 64,
+ "faults": [],
+ "hardstop_before_boot": "no",
+ "new_classes": [
+  "E [com.apple.sandbox.reporting:violation] # duplicate report for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] # duplicate report for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] # duplicate reports for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] # duplicate reports for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] # duplicate reports for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] # duplicate reports for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSContainerScheme property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSMedia property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Ejectable [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOMediaIcon [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Protocol Characteristics [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:Removable [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:Ejectable [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:IOMediaIcon [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:Protocol Characteristics [codes:  ]",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:Removable [codes:  ]"
+ ],
+ "ok": false,
+ "qualified": {
+  "Df (AppleVirtIOStorage) /AppleInternal/Library/BuildRoots/#~CLddugBQdu#L#Utp#Au#RdzA#yVm-Q#u#QRXs/Library/Caches/com.apple.xbs/TemporaryDirectory.#lNw#D/Sources/AppleVirtIOStorage/Source/AppleVirtIOUtilStorageDevice.cpp::#:Driver not present yet for region = #, not a failure [codes:  ]": "virtio storage region probe (not a failure)",
+  "Df (apfs) apfs_keybag_init:#: failed to initialize volume keybag, err = # [codes: err = 2 ]": "volume keybag ENOENT (err 2)",
+  "Df (apfs) getVolumeGroupMountFrom:#: disk# nx_get_volume_group(A#FE#-BE#-#-#A#-#CC#B) failed with error # [codes: error 2 ]": "no volume group (error 2)",
+  "Df (apfs) getVolumeGroupMountFrom:#: disk#s# nx_get_volume_group(A#FE#-BE#-#-#A#-#CC#B) failed with error # [codes: error 2 ]": "no volume group (error 2)",
+  "E [com.apple.sandbox.reporting:violation] Sandbox: logd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:RoleValue [codes:  ]": "logd sandbox deny (RoleValue)"
+ },
+ "raw_lines": 64,
+ "raw_sha256": "a77aa5f1cfe0e9e92dae8d99bd459fb98e8c30162cd3fb8bbbf92db8fefc997e",
+ "why": "19 disk-log class(es) outside the reviewed VM 102 list (hard stop before this boot: no): a raw-disk review is needed; no boot-check terminal: ['E [com.apple.sandbox.reporting:violation] # duplicate report for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSSnapshot property:IOClassNameOverride [codes:  ]', 'E [com.apple.sandbox.reporting:violation] # duplicate report for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSVolume property:IOClassNameOverride [codes:  ]', 'E [com.apple.sandbox.reporting:violation] # duplicate reports for Sandbox: managedcorespotlightd(#) deny(#) iokit-get-properties iokit-class:AppleAPFSContainer property:IOClassNameOverride [codes:  ]']",
+ "window": [
+  1797061596.0,
+  1797061967
+ ]
+}

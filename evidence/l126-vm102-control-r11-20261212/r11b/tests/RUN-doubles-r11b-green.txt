@@ -1,0 +1,44 @@
+TEMP /tmp/claude-1000/s/980490996756/scratchpad/l126r11.YI8UXl
+UNDER TEST: seq d300b549535e4a0d mon e039ac2884f16141 GFIX=r6 SHAPE=blockdev EXPECT=green
+PASS green: s0, s1, cutover rc 0
+PASS green: arm A1 rc 0
+PASS green: arm B1 rc 0
+PASS green: A1 all eight phases valid, not stopped
+PASS green: A1 burst exposure ok (dN >= 1000)
+PASS green: B1 relative rule matched to A1 on every phase, pass
+PASS green: B1 mapper reasserts reported separately (dM), A1 has none
+PASS green R8 (a): sleep evidence in both arms and cycles = endpoint OFF + the journal asleep edge after the sleep call (no sleep capture); wake = endpoint ON + the journal awake edge after the wake call; no sleep kind, no cmp
+PASS green R8 (b): each arm's boot read the owner's settings before workload (guest-dset ok: displaysleep 0, idleTime 0, dima unlocked; dset before burst1); no dwake session; the endpoint ON before every burst and pre-sleep capture; every phase but sleep steady ON in both arms
+PASS green R8 (c): B1's relative rule matched every phase to A1 with the same steady display (sleep phases off, the others on)
+PASS green: wakes ok: rt, wake capture, WS reports (both arms, both cycles)
+PASS green R9 F3: score.json carries each cycle's receipts in both arms (sleep<c>-frame OFF, sleep<c>-edge off, wake<c>-pre-frame ON, wake<c>-edge on, ok), nothing unresolved, part-1 credit full
+PASS green R9 F2: guest-dset.json in both arms holds lockstate's record (parse ok, one console session, user_match yes, lock key absent, IOConsoleLocked No, screen_locked no) and the autoLoginUserScreenLocked observation (rc 1, key absent), and the body has both root lines
+PASS green R9 F1: MON.END in both arms: every phase closed and scored, none pending, B1 relative_unscored []
+PASS green: tuple, guest id/drv/irqs/tools/pred ok in both arms; B1 compared with A1's pins
+PASS green R5: C4 from tboot and tfinal only: both ok, from the boot epoch, final cutoff after the boot-wide one
+PASS green R5: one-line BOOT PASS terminals bound to each arm's complete join; pre-submit tuples equal to S0
+PASS green R6: BOOT PASS names id_sha; both C4 records read the arm's authenticated boot (epoch and UUID = guest-id)
+PASS green R7 (W) (R8: no dwake): every capture preceded by the endpoint ON; per-phase display states recorded in both arms
+PASS green R6: each arm's watcher was quiesced before its stop: DISARMED (every thread stopped, no trigger)
+PASS green R5: the monitor sessions were reaped (no member left) and nothing of them runs
+PASS green: the monitor was alive at every guest action and capture between readiness and MON.END
+PASS green: only the recorded per-arm invocations were stopped (R6: the watcher first)
+PASS green: every guest session pinned (StrictHostKeyChecking=yes, window known_hosts)
+PASS green: the bound PID's journal collected with the arm header (boot and end)
+PASS green: serial capture owned per arm; panic telemetry = serial if the capture has bytes, else unavailable (serial empty)
+PASS green R4: score.json carries the acceptance record (c2a PASS, part-1 credit full) and the monitor's end record
+PASS green R4: S0 tuple bound the configured disks by full path (efidisk0, virtio0), reviewed both readconfigs, scope C and the hook chain
+PASS green R4: the stock driver UUIDs, the shared <0x25 1> route and INTID 37 recorded
+PASS green R11: A1's drv admits dev.uniqvgpu.armgl and records org.applevirgl.VmmHideAnisette (0.1.0); B1 matches A1's pin
+PASS green R4: boot checks before workload in both arms (tboot C4 from the boot epoch with its cutoff, console/Finder witness, disk log)
+PASS green R4: every restart joined to its sole restart dir; B1's running-branch restart has A1's pre-read attached
+PASS green R4: the wake witness gates the ssh round trip itself and records the fence separately
+PASS green: exit rc 0
+PASS green: restart budgets passed as RESTART_S (arms 900, exit 700)
+PASS green: handed over: 62 restored, 63 gone, seat and client restored, claim released
+PASS green R4: exit: the loaded 102 unit reloaded and verified; the exit handoff (no obligation) and the restoration in both STAND-STATE files
+PASS green: final with two arms is INCONCLUSIVE (no score for A2, B2)
+SUMMARY pass=38 fail=0 (temp /tmp/claude-1000/s/980490996756/scratchpad/l126r11.YI8UXl kept)
+rc=0
+
+[exited with code 0]

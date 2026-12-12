@@ -1,0 +1,42 @@
+L126 R11 addendum 4 bytes: receipts (CT119, 2026-12-12T08:06-08:10Z; desk only, no stand contact)
+
+== Bytes (r11b/ working copy, committed on qdev-host lane/l126-vm102-control-r11-20261212; staged desk copy vm102-control/stage-r11b/ by `l126-stage-r11b.sh prep` = CHECK OK 6/6)
+CHANGED  l126-mon.py      81cf303d2d581a3f -> e039ac2884f161413b12807d9e7bb8306525b71a83fe7f7974aa82bac4800c2a  (+25 / -1 lines: one DISK_REVIEWED entry, MCSD_* constants, the G2(b)/(c) entry check and the G5 record in disklog())
+CHANGED  l126-seq.sh      3865899683467f2e -> d300b549535e4a0d6ab417c269edd1a8d4b91fbfe8e05433224f5b7bbf8c476a  (the MON_SHA line only)
+CHANGED  l126-s0-r11.sh   d1e62d2e1fb2fec7 -> l126-s0-r11b.sh 587777326447043549ebfc0242819d5914cfaaa5ba35cf85eded5391591d2357  (SEQ/MON pins, IN /root/uvg/l126-in/r11b, s0-r11b.out, archive-pre-r11b-, usage/echo names, header)
+CHANGED  l126-stage-r11.sh b7e557268a4aa5ed -> l126-stage-r11b.sh 8ab6b3fd95b6d0ddef98830aa43ba74aa2789a59c5fca540c0b463c24f423cbb  (pins, stage-r11b/, IN r11b, sources r11b/)
+IDENTICAL l125-stand.sh   e13fa4c160f2b680331163d42c096ff915899cfdc5e23dc9c04c442a5a4bfbe9  (cmp stage-r11 vs stage-r11b)
+IDENTICAL l125-procinv.py f0bd97456307dcf080e4217f987cce9915173385b9a93df95fa139817f2e6db1  (cmp)
+IDENTICAL l126-params-r9.sh 487448246dbccc0b2bfe60045a883a98c54e9c3d5c92cbf33af8496b83623dfc (cmp)
+UNCHANGED watcher pin: the seq's WATCH_SHA=06d5d2b5aceeccf74ff3a29d8ad4d3eeb60e3ba2a0c26c73c3ce402c7e4d4931 line is byte-identical (1 match)
+
+== Seq diff receipt (diff evidence/.../l126-seq.sh r11b/l126-seq.sh)
+170c170
+< MON_SHA=81cf303d2d581a3fda18c745b102712860283e840809120ac456d94f32110fdb   # l126-mon.py R11
+---
+> MON_SHA=e039ac2884f161413b12807d9e7bb8306525b71a83fe7f7974aa82bac4800c2a   # l126-mon.py R11 + addendum 4 (G-SANDBOX-MCSD-APFS-PROPS)
+
+== V1-V9 (shared spec SPEC-G-SANDBOX-MCSD-APFS-PROPS.txt 998af264 section 5; fixtures r11a2 7744cf98 / r11a1 0924c2ad pinned in the runner)
+runner r11b/tests/run-mcsd-vectors.py 69460ae37891137ab15c5a787e67b7e1400c0164bfbecbc0a05c80ecd1d3d01d
+command: python3 -I r11b/tests/run-mcsd-vectors.py l126-mon.py (81cf303d) r11b/l126-mon.py (e039ac28) /srv/project/_l117_products/icons-ab/fixtures/g-sandbox-mcsd-apfs-props-20261212 <scratch>/mcsd-v-<HHMMSS>
+old 81cf303d V1: STOP (rc 3; entries 64, classes 24, new left 19, body sha 7744cf98)
+old 81cf303d V2: PASS (rc 0; entries 16, classes 5, new left 0, body sha 0924c2ad)
+old 81cf303d V3: STOP (rc 3; entries 64, classes 24, new left 19, body sha 82a60ec4)
+old 81cf303d V4: STOP (rc 3; entries 64, classes 24, new left 19, body sha a15938e7)
+old 81cf303d V5: STOP (rc 3; entries 65, classes 25, new left 20, body sha c0f73188)
+old 81cf303d V6: STOP (rc 3; entries 64, classes 24, new left 19, body sha 22cd4024)
+old 81cf303d V7: STOP (rc 3; entries 64, classes 24, new left 19, body sha f9a5bb84)
+old 81cf303d V8: STOP (rc 3; entries 65, classes 25, new left 20, body sha 1db9774e)
+old 81cf303d V9: STOP (rc 3; entries 64, classes 24, new left 19, body sha 47d692d2)
+new e039ac28 V1: PASS (rc 0; entries 64, classes 24, new left 0, body sha 7744cf98, mcsd {"admitted": "yes", "cshape_classes": 19, "entries": 47, "eshape": 47})  expected PASS: OK
+new e039ac28 V2: PASS (rc 0; entries 16, classes 5, new left 0, body sha 0924c2ad, mcsd {"admitted": "no", "cshape_classes": 0, "entries": 0, "eshape": 0})  expected PASS: OK
+new e039ac28 V3: STOP (rc 3; entries 64, classes 24, new left 19, body sha 82a60ec4, mcsd {"admitted": "no", "cshape_classes": 18, "entries": 47, "eshape": 46})  expected STOP: OK
+new e039ac28 V4: STOP (rc 3; entries 64, classes 24, new left 19, body sha a15938e7, mcsd {"admitted": "no", "cshape_classes": 18, "entries": 47, "eshape": 46})  expected STOP: OK
+new e039ac28 V5: STOP (rc 3; entries 65, classes 25, new left 1, body sha c0f73188, mcsd {"admitted": "yes", "cshape_classes": 19, "entries": 47, "eshape": 47})  expected STOP: OK
+new e039ac28 V6: STOP (rc 3; entries 64, classes 24, new left 19, body sha 22cd4024, mcsd {"admitted": "no", "cshape_classes": 18, "entries": 47, "eshape": 46})  expected STOP: OK
+new e039ac28 V7: PASS (rc 0; entries 64, classes 24, new left 0, body sha f9a5bb84, mcsd {"admitted": "yes", "cshape_classes": 19, "entries": 47, "eshape": 47})  expected PASS: OK
+new e039ac28 V8: STOP (rc 3; entries 65, classes 25, new left 1, body sha 1db9774e, mcsd {"admitted": "yes", "cshape_classes": 19, "entries": 47, "eshape": 47})  expected STOP: OK
+new e039ac28 V9: STOP (rc 3; entries 64, classes 24, new left 19, body sha 47d692d2, mcsd {"admitted": "no", "cshape_classes": 19, "entries": 47, "eshape": 46})  expected STOP: OK
+SUMMARY new: 9/9 as the spec expects; old V1 RED (STOP)
+rc=0
+The left counts equal the spec's desk numbers (V3 19 = 18 C-SHAPE + the BSD Name class; V5 1; V8 1; V9 19).

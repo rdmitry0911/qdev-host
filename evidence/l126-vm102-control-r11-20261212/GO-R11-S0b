@@ -1,0 +1,4 @@
+GO L126 R11 S0 re-call (attempt b) coordinator 2026-12-12T07:00:50Z; supersedes GO-R11-S0 (0effe54c) whose single S0 call REFUSED at the gate 06:59:19Z (owner=PRESENT, nothing changed); ruling 032958Z (6c58ce8e) cond-1 ACCEPT 044350Z.
+scope: ONE S0 call /root/uvg/l126-in/r11/l126-s0-r11.sh (staged 06:58:26Z STAGED 6/6, params placed 0600 = draft 6001eca7, no drift); stop after S0 and return the S0 record; s1/claim needs GO-R11-S1.
+stand_verification (coordinator, read-only, 2026-12-12T07:00:50Z): osxpve removed its empty /root/gl-arm64-lane/lock.owner at 06:59:57Z (STAND-STATE line in both files); lock.state=released, lock.owner absent, flock /root/uvg/.stand-102.lock free, VM 102 stopped, 102-gpu0r MainPID 0, no VM 102 media worker (two on VM 101, owner's); other facts as in GO-R11-S0.
+perf_allow: none

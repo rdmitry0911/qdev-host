@@ -1,0 +1,42 @@
+{
+ "boot": 1797059024,
+ "bootuuid": "5A2F5153-EE49-47DC-8F07-586EE4DFEECA",
+ "console": "dima",
+ "finder": 1,
+ "finder_session": true,
+ "guest_now": 1797059399,
+ "host_now": 1797059399,
+ "loginwindow": {
+  "root": 0,
+  "user": 1
+ },
+ "mode": "boot",
+ "ok": true,
+ "prev": null,
+ "raw": [
+  "console=dima",
+  "boot=1797059024",
+  "bootuuid=5A2F5153-EE49-47DC-8F07-586EE4DFEECA",
+  "now=1797059399",
+  "cu_Name=dima",
+  "cu_kCGSSessionOnConsoleKey=TRUE",
+  "cu_kCGSSessionUserNameKey=dima",
+  "cu_kCGSessionLoginDoneKey=TRUE",
+  "cu_sessions=1",
+  "lw_root=0",
+  "lw_user=1",
+  "finder=1",
+  "who_console=dima"
+ ],
+ "restart_epoch": 1797059009,
+ "scutil": {
+  "login_done": "TRUE",
+  "name": "dima",
+  "on_console": "TRUE",
+  "sessions": 1,
+  "user": "dima"
+ },
+ "skew": 0,
+ "who_console": "dima",
+ "witness": "session:dima"
+}

@@ -1,0 +1,22 @@
+L126 off-stand test of window-r11/archive-attempt1.sh (sha256 2ad8bf2ca3521de70e2179aee69ff20de079e26058de393e87d309538ee89d6c), CT119, 2026-12-12T07:42:46Z
+Method: the script piped through sed to bash -s (no file written), with K, IN and /root/gl-arm64-lane mapped to a scratch tree,
+qm stubbed ("status: stopped"), lock.state "released", the params pin mapped to the empty test file's hash.  The fake K holds
+every KE name (77; arms/phase/runs/precheck-* as dirs with one file) plus bin/, params, archive-pre-x, guest.pw and
+phase/exit.done; the fake IN holds the five IE outputs, params and copies of the six staged files (stage-r11, real pins).
+Static check before the run: bash -n OK; KE equals the live K listing read on the laptop at 07:4xZ (77 entries).
+The scratch tree was removed after the run (rm -r by its exact name).
+
+== run 1 (expect rc 0)
+ARCHIVE-R11-ATTEMPT1 2026-12-12T07:42:46Z on debian-for-building
+archived: K 77 entries (78 files, 0 symlinks) and IN 5 files into <scratch>/k/archive-r11-attempt1-20261212T074246Z; manifests verified
+K now: archive-r11-attempt1-20261212T074246Z guest.pw params archive-pre-x bin
+IN now: l126-seq.sh l126-s0-r11.sh l126-params-r9.sh l126-mon.py l125-stand.sh l125-procinv.py params
+IN: 6/6 pinned, params 6001eca7
+guest.pw (stat only): regular empty file 644 dima:dima, EMPTY-OR-ABSENT    (the scratch placeholder; on the stand osxpve's file)
+manifest sha 2c54fbcdf5f8e8b6 in-r11 2d263adbcdeac829
+END 2026-12-12T07:42:46Z rc=0
+== run 2 (a second call: must refuse before any move)
+ARCHIVE-R11-ATTEMPT1 2026-12-12T07:42:46Z on debian-for-building
+REFUSE: the exit is not done or the stand is not released; nothing moved
+K after: archive-pre-x archive-r11-attempt1-20261212T074246Z bin guest.pw params
+IN after: l125-procinv.py l125-stand.sh l126-mon.py l126-params-r9.sh l126-s0-r11.sh l126-seq.sh params

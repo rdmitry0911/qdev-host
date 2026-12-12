@@ -1,0 +1,9 @@
+(GO-R11-A2-S0 61515d22 step 1; archive-attempt1.sh 2ad8bf2c; `ssh root@10.90.10.55 bash -s < archive-attempt1.sh`, one call, by L126; stdout verbatim, local rc=0)
+ARCHIVE-R11-ATTEMPT1 2026-12-12T07:43:54Z on dima-pve
+archived: K 77 entries (314 files, 0 symlinks) and IN 5 files into /root/uvg/l126/archive-r11-attempt1-20261212T074354Z; manifests verified
+K now: archive-pre-r9-20261211T223914Z archive-r11-attempt1-20261212T074354Z guest.pw archive-r10-attempt1-20261211T232256Z archive-pre-r10-20261211T231111Z archive-r9-attempt1-20261211T223840Z archive-pre-r11-20261212T070103Z bin archive-r9-attempt2-20261211T225010Z params
+IN now: params l126-mon.py l125-procinv.py l126-seq.sh l125-stand.sh l126-s0-r11.sh l126-params-r9.sh
+IN: 6/6 pinned, params 6001eca7
+guest.pw (stat only): regular file 600 root:root, non-empty
+manifest sha fcdde7d3fadc602e in-r11 a0f9e140d1a59170
+END 2026-12-12T07:43:55Z rc=0
