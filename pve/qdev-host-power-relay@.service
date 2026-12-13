@@ -1,0 +1,15 @@
+[Unit]
+Description=qdev-host power relay for VM %i (powerdown policy keys: PVE's Shutdown presses a shutdown key combination in the guest)
+Documentation=https://github.com/rdmitry0911/qdev-host
+After=pve-cluster.service
+# up before PVE starts the onboot VMs: it creates /run/qdev-host, where the VM's relay QMP socket lives
+Before=pve-guests.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/qdev-host/pve/qdev_power_relay.py %i
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

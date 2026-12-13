@@ -15,6 +15,12 @@
                                cold: an in-guest reboot (or QMP system_reset) becomes a VM-level cold restart
                                (new QEMU, new device processes); reset (default): QEMU's in-process reset.
                                Without a policy: show the configured and the running one.
+  qdevctl powerdown-policy VMID [keys|none] [--keys COMBINATION] [--hold-ms MS]
+                               keys: PVE's Shutdown (and Reboot) reaches a guest without an ACPI power button
+                               (arm64 virt macOS): QEMU's POWERDOWN presses COMBINATION (default
+                               control+option+command+power: macOS quits its apps and shuts down) through the VM's
+                               v-aux keyboard function. A pending args change: effective at the next VM start.
+                               none (default): QEMU's own powerdown. Without a policy: show it.
 
 TB bus devices are QEMU's own: --plugin tb-pci (--args 'host=0000:06:00.0', PVE's hostpciN
 syntax), tb-net (--args 'virtio,bridge=vmbr0[,tag=N]', PVE's netN syntax), tb-xhci (a USB
@@ -136,6 +142,22 @@ def cmd_reboot_policy(a):
     for m in Q.set_reboot_policy(a.vmid, a.policy):
         print(m)
 
+def cmd_powerdown_policy(a):
+    if a.policy is None:
+        if a.keys is not None or a.hold_ms is not None:
+            raise Q.QdevError("--keys/--hold-ms go with a policy: qdevctl powerdown-policy VMID keys --keys ...")
+        conf = Q.load_conf(a.vmid)
+        live = Q.live_powerdown_policy(a.vmid)
+        pol = conf.get("powerdown_policy", "none")
+        keys = (f", keys {conf.get('powerdown_keys') or 'control+option+command+power'} "
+                f"{conf.get('powerdown_hold_ms', 200)} ms") if pol == "keys" else ""
+        print(f"VM {a.vmid}: powerdown policy {pol}{keys} (args: "
+              f"{Q.args_powerdown_policy(Q.read_vm_config(a.vmid).get('args', ''), a.vmid)}"
+              + (f", running VM: {live}" if live else ", VM not running") + ")")
+        return 0
+    for m in Q.set_powerdown_policy(a.vmid, a.policy, a.keys, a.hold_ms):
+        print(m)
+
 def _target(pos, control, want_backing):
     """Resolve a device target. Forms:
         VMID ID [BACKING]            (PVE: resolve control.sock from the config)
@@ -204,6 +226,9 @@ def cmd_hook(a):
         if conf.get("reboot_policy") == "cold" or \
                 Q.args_reboot_policy(Q.read_vm_config(a.vmid).get("args", ""), a.vmid) == "cold":
             Q.ensure_relay(a.vmid)
+        if conf.get("powerdown_policy") == "keys" or \
+                Q.args_powerdown_policy(Q.read_vm_config(a.vmid).get("args", ""), a.vmid) == "keys":
+            Q.ensure_power_relay(a.vmid)
         try:
             for note in TB.pre_start(a.vmid, conf):
                 print(f"qdev-host: {note}", file=sys.stderr)
@@ -316,6 +341,12 @@ def main():
     s = sub.add_parser("reboot-policy", help="cold: an in-guest reboot becomes a VM-level cold restart; reset: in-process reset")
     s.add_argument("vmid", type=int); s.add_argument("policy", nargs="?", choices=Q.REBOOT_POLICIES)
     s.set_defaults(fn=cmd_reboot_policy)
+    s = sub.add_parser("powerdown-policy", help="keys: PVE's Shutdown/Reboot press a shutdown key combination in the "
+                                                "guest (VMs without an ACPI power button); none: QEMU's own powerdown")
+    s.add_argument("vmid", type=int); s.add_argument("policy", nargs="?", choices=Q.POWERDOWN_POLICIES)
+    s.add_argument("--keys", help="the combination, in v-aux's key-table syntax (default control+option+command+power)")
+    s.add_argument("--hold-ms", type=int, help="how long it is held (default 200)")
+    s.set_defaults(fn=cmd_powerdown_policy)
     s = sub.add_parser("tb-boot", help=argparse.SUPPRESS); s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_tb_boot)
     s = sub.add_parser("migrate-args", help="rewrite qdev-host's shared memory args of the form before 0.6.8 (size in "
                                             "args) so the size follows the VM's memory; the package runs it on upgrade")

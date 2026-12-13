@@ -72,6 +72,34 @@ qdevctl reboot-policy 118 reset    # remove it again (a running cold VM keeps it
   `ha-manager config` first: the restart goes through `qm cleanup` / `qm start`, verified only for VMs that HA
   does not manage.
 
+### Powerdown policy (`qdevctl powerdown-policy VMID keys|none`)
+
+`keys` makes PVE's *Shutdown* (and with it *Reboot*, a shutdown plus a start) work for a guest that has no ACPI
+power button: an arm64 `virt` machine without ACPI, such as macOS booted by Ambrosia with a device tree. There QEMU's
+`system_powerdown` only pulses the PL061 GPIO power key, macOS has no driver for it, and `qm shutdown` ends
+"VM quit/powerdown failed - got timeout". `none` (the default) leaves QEMU's own powerdown.
+
+```bash
+qdevctl powerdown-policy 104 keys                 # args + relay unit; effective at the next VM start
+qdevctl powerdown-policy 104 keys --keys control+option+command+eject --hold-ms 300
+qdevctl powerdown-policy 104                      # configured / args / running VM
+qdevctl powerdown-policy 104 none                 # remove it again
+```
+
+- `keys` appends `-qmp unix:/run/qdev-host/power-relay-VMID.qmp,server=on,wait=off` to the VM's `args` once (a
+  pending change while the VM runs), records `"powerdown_policy": "keys"` (and `--keys`/`--hold-ms` as
+  `powerdown_keys`/`powerdown_hold_ms`) in `/etc/qdev-host/vms/VMID.json` and enables
+  `qdev-host-power-relay@VMID.service` (before `pve-guests`; it creates `/run/qdev-host`). PVE's own QMP socket
+  is never connected to.
+- QEMU sends `POWERDOWN` on every monitor, whoever asked for it. The relay (`qdev_power_relay.py`) answers each one
+  with one line `KEYS HOLD_MS` to the VM's v-aux keyboard function, `/run/v-aux/keyboard-VMID.ctl` (the function's
+  `ctl=` FIFO): the function presses the combination in the guest and releases it after HOLD_MS, whichever VM has the
+  node's screen. The default `control+option+command+power` is macOS's "quit all apps, then shut down"; macOS then
+  powers the VM off and PVE's task completes.
+- Nothing is forced: without a v-aux keyboard function (no FIFO, nobody reading it), with a paused VM or a guest
+  that does not quit, PVE's timeout and its *force stop* option decide, as for any guest that ignores its power
+  button. The relay never waits on the FIFO.
+
 `set` (the panel's *Edit*) changes the plugin arguments, the KMS output, the
 Display1 export and persistence of a device; the device ID and plugin stay. A
 vfio-user device of a running VM gets a new process and is unplugged and plugged

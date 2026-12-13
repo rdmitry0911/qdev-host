@@ -766,6 +766,122 @@ def set_reboot_policy(vmid: int, policy: str) -> list[str]:
                      f"(the running VM keeps {live} until it stops)")
     return notes
 
+# ----------------------------------------------------------- powerdown policy
+# `keys`: PVE's Shutdown (QMP system_powerdown) reaches a guest without an ACPI power button (arm64 `virt` without
+# ACPI: QEMU pulses the PL061 GPIO key, macOS has no driver for it). The VM gets one more QMP socket of its own; the
+# relay unit (qdev_power_relay.py) reads QEMU's POWERDOWN event there and presses a key combination in the guest
+# through the VM's v-aux keyboard function (default control+option+command+power: macOS quits its apps and shuts
+# down). PVE's own QMP socket is never connected to. `none` (default): system_powerdown as QEMU does it.
+POWERDOWN_POLICIES = ("keys", "none")
+POWERDOWN_KEYS_RE = re.compile(r"^[A-Za-z0-9_:+-]{1,120}$")
+
+def power_relay_socket(vmid: int) -> Path:
+    return RUN_DIR / f"power-relay-{vmid}.qmp"
+
+def power_relay_unit(vmid: int) -> str:
+    return f"qdev-host-power-relay@{vmid}.service"
+
+def powerdown_policy_groups(vmid: int) -> str:
+    return f"-qmp unix:{power_relay_socket(vmid)},server=on,wait=off"
+
+def powerdown_policy_patterns(vmid: int) -> list[str]:
+    return [rf"-qmp\s+unix:{re.escape(str(power_relay_socket(vmid)))},\S*"]
+
+def apply_powerdown_policy_args(args: str, vmid: int, policy: str) -> str:
+    """The VM's args with the relay's QMP socket present exactly once (keys) or absent (none); everything else as it
+    was. Idempotent."""
+    if policy not in POWERDOWN_POLICIES:
+        raise QdevError(f"powerdown policy must be one of {', '.join(POWERDOWN_POLICIES)}")
+    for pattern in powerdown_policy_patterns(vmid):
+        args = _drop(args or "", pattern)
+    if policy == "keys":
+        args = (args + " " + powerdown_policy_groups(vmid)).strip()
+    return args
+
+def args_powerdown_policy(args: str, vmid: int) -> str:
+    return "keys" if all(_find(args or "", p) for p in powerdown_policy_patterns(vmid)) else "none"
+
+def live_powerdown_policy(vmid: int) -> str | None:
+    """The policy the RUNNING QEMU was started with (None when the VM does not run)."""
+    try:
+        pid = int(Path(f"/var/run/qemu-server/{vmid}.pid").read_text().strip())
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    if not vm_running(vmid):
+        return None
+    sock = str(power_relay_socket(vmid)).encode()
+    return "keys" if any(a.startswith(b"unix:" + sock + b",") for a in cmd) else "none"
+
+def ensure_power_relay(vmid: int) -> None:
+    """The relay's socket directory exists and its unit runs (pre-start of a keys-policy VM; idempotent)."""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    run(["systemctl", "start", power_relay_unit(vmid)], check=False)
+
+def set_powerdown_policy(vmid: int, policy: str, keys: str | None = None, hold_ms: int | None = None) -> list[str]:
+    """Write the policy into the VM's args (a pending change while it runs: effective at its next start), record it
+    (and the combination) in /etc/qdev-host/vms/VMID.json and enable (keys) or disable (none) the relay unit."""
+    if policy not in POWERDOWN_POLICIES:
+        raise QdevError(f"powerdown policy must be one of {', '.join(POWERDOWN_POLICIES)}")
+    if keys is not None and not POWERDOWN_KEYS_RE.match(keys):
+        raise QdevError("--keys takes one key combination of v-aux's key table (letters, digits, _ : + -), "
+                        "e.g. control+option+command+power")
+    if hold_ms is not None and not 0 <= hold_ms <= 10000:
+        raise QdevError("--hold-ms takes 0..10000")
+    node = vm_node(vmid)
+    if node and node != local_node():
+        raise QdevError(f"VM {vmid} is on node {node}; run qdevctl there")
+    check_editable(vmid)
+    cfg = vm_config(vmid)
+    conf = load_conf(vmid)
+    notes = []
+    old = cfg.get("args", "")
+    new = apply_powerdown_policy_args(old, vmid, policy)
+    if new != old:
+        qm_set(vmid, "args", new or None)
+        notes.append(f"VM {vmid} args: relay QMP socket {power_relay_socket(vmid)} "
+                     + ("added" if policy == "keys" else "removed"))
+    else:
+        notes.append(f"VM {vmid} args already carry powerdown policy {policy}")
+    if policy == "keys" and cfg.get("hookscript") and not cfg["hookscript"].endswith("/" + HOOK_NAME):
+        # a VM's own hookscript stays as it is; the relay unit, enabled at boot before pve-guests, keeps the socket
+        # directory
+        notes.append(f"VM {vmid} hookscript {cfg['hookscript']} kept (not qdev-host's)")
+    elif policy == "keys" and not cfg.get("hookscript"):
+        ensure_hookscript(vmid, cfg, conf)
+    conf["powerdown_policy"] = policy
+    if keys is not None:
+        conf["powerdown_keys"] = keys
+    if hold_ms is not None:
+        conf["powerdown_hold_ms"] = hold_ms
+    save_conf(conf)
+    if policy == "keys":
+        notes.append(f"POWERDOWN presses {conf.get('powerdown_keys') or 'control+option+command+power'} for "
+                     f"{conf.get('powerdown_hold_ms', 200)} ms through /run/v-aux/keyboard-{vmid}.ctl "
+                     "(the VM's v-aux keyboard function)")
+    unit = power_relay_unit(vmid)
+    live = live_powerdown_policy(vmid)
+    if policy == "keys":
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        run(["systemctl", "enable", "--now", unit])
+        notes.append(f"{unit} enabled and running")
+    else:
+        run(["systemctl", "disable", unit], check=False)
+        if live == "keys":
+            notes.append(f"{unit} disabled; the running VM was started with its socket: it presses nothing any more "
+                         "and exits after that QEMU is gone")
+        else:
+            run(["systemctl", "stop", unit], check=False)
+            notes.append(f"{unit} disabled and stopped")
+    if live is None:
+        notes.append(f"powerdown policy {policy}: effective at the next VM start (VM not running)")
+    elif live == policy:
+        notes.append(f"powerdown policy {policy}: in effect (the running VM was started with it)")
+    else:
+        notes.append(f"powerdown policy {policy}: armed, effective at the next VM start "
+                     f"(the running VM keeps {live} until it stops)")
+    return notes
+
 # --------------------------------------------------------------- flows
 def attach(vmid: int, dev: dict) -> str:
     """Start the device process (if needed) and hot-plug it. Returns a status line."""
