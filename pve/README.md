@@ -89,13 +89,16 @@ qdevctl powerdown-policy 104 none                 # remove it again
 - `keys` appends `-qmp unix:/run/qdev-host/power-relay-VMID.qmp,server=on,wait=off` to the VM's `args` once (a
   pending change while the VM runs), records `"powerdown_policy": "keys"` (and `--keys`/`--hold-ms` as
   `powerdown_keys`/`powerdown_hold_ms`) in `/etc/qdev-host/vms/VMID.json` and enables
-  `qdev-host-power-relay@VMID.service` (before `pve-guests`; it creates `/run/qdev-host`). PVE's own QMP socket
-  is never connected to.
+  `qdev-host-power-relay@VMID.service` (before `pve-guests`; its `ExecStartPre=` creates `/run/qdev-host` before the
+  unit counts as started). PVE's own QMP socket is never connected to. `--keys` is one combination: elements of
+  letters, digits, `_ : -`, each `+` between two of them, at most 120 characters (no blank, CR or LF).
 - QEMU sends `POWERDOWN` on every monitor, whoever asked for it. The relay (`qdev_power_relay.py`) answers each one
-  with one line `KEYS HOLD_MS` to the VM's v-aux keyboard function, `/run/v-aux/keyboard-VMID.ctl` (the function's
-  `ctl=` FIFO): the function presses the combination in the guest and releases it after HOLD_MS, whichever VM has the
-  node's screen. The default `control+option+command+power` is macOS's "quit all apps, then shut down"; macOS then
-  powers the VM off and PVE's task completes.
+  with one record `KEYS HOLD_MS` to the VM's v-aux keyboard function, `/run/v-aux/keyboard-VMID.ctl` (the function's
+  `ctl=` FIFO), and logs `POWERDOWN -> queued` (the write is all it knows): the function, if it accepts the request
+  (its own log), presses the combination in the guest and releases it after HOLD_MS, whichever VM has the node's
+  screen; QEMU's `SHUTDOWN` event (in the relay log) and PVE's task result show the guest's outcome. The default
+  `control+option+command+power` is macOS's "quit all apps, then shut down"; macOS then powers the VM off and PVE's
+  task completes.
 - Nothing is forced: without a v-aux keyboard function (no FIFO, nobody reading it), with a paused VM or a guest
   that does not quit, PVE's timeout and its *force stop* option decide, as for any guest that ignores its power
   button. The relay never waits on the FIFO.

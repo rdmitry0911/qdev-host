@@ -36,8 +36,10 @@ CONF_DIR = "/etc/qdev-host/vms"
 DEFAULT_KEYS = "control+option+command+power"
 DEFAULT_HOLD_MS = 200
 # what may go to the FIFO: v-aux's key-table function syntax (names, hid:PAGE:USAGE, KEY_*, joined by '+'); one
-# token, so a config value can never add a second line or a second field
-KEYS_RE = re.compile(r"^[A-Za-z0-9_:+-]{1,120}$")
+# token, so a config value can never add a second line or a second field. Matched with fullmatch (a '$' would let a
+# trailing LF through and split the request into two records); every '+' joins two non-empty elements.
+KEYS_RE = re.compile(r"[A-Za-z0-9_:-]+(?:\+[A-Za-z0-9_:-]+)*")
+KEYS_MAX = 120
 
 
 def relay_socket(vmid: int, sock_dir: str = SOCK_DIR) -> Path:
@@ -83,7 +85,7 @@ class Relay:
         c = self.conf()
         keys = c.get("powerdown_keys") or DEFAULT_KEYS
         hold = c.get("powerdown_hold_ms", DEFAULT_HOLD_MS)
-        if not isinstance(keys, str) or not KEYS_RE.match(keys):
+        if not isinstance(keys, str) or len(keys) > KEYS_MAX or not KEYS_RE.fullmatch(keys):
             return None, 0
         if not isinstance(hold, int) or isinstance(hold, bool) or not 0 <= hold <= 10000:
             return None, 0
@@ -118,6 +120,10 @@ class Relay:
             self.log(f"POWERDOWN: {self.fifo}: {e.strerror}: nothing pressed")
             return "open-failed"
         line = f"{keys} {hold}\n".encode()
+        if line.count(b"\n") != 1 or b"\r" in line or line.count(b" ") != 1:     # exactly one record of two fields
+            os.close(fd)
+            self.log("POWERDOWN: the request would not be one record: nothing pressed")
+            return "bad-config"
         try:
             n = os.write(fd, line)
         except OSError as e:
@@ -128,8 +134,11 @@ class Relay:
         if n != len(line):
             self.log(f"POWERDOWN: short write to {self.fifo} ({n} of {len(line)} bytes)")
             return "write-failed"
-        self.log(f"POWERDOWN -> pressed {keys} for {hold} ms in the guest (v-aux keyboard, {self.fifo})")
-        return "pressed"
+        # The writer knows only that the record is in the FIFO. Whether v-aux accepts it is in v-aux's own log; that the
+        # guest acted on it is QEMU's SHUTDOWN event (logged below) and PVE's task result.
+        self.log(f"POWERDOWN -> queued: sent \"{keys} {hold}\" to {self.fifo} (one record: combination {keys}, "
+                 f"hold {hold} ms); v-aux's log has its outcome, QEMU's SHUTDOWN the guest's")
+        return "queued"
 
     # ---------------------------------------------------------------- QMP
     def connect(self) -> socket.socket | None:
