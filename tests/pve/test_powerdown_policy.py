@@ -98,13 +98,26 @@ class QdevctlRoundTrip(unittest.TestCase):
         self.assertIn("presses control+option+command+eject for 500 ms", out)
 
     def test_bad_keys_refused_before_any_change(self):
-        for bad in ("control power", "control+power\nKEY_A", "x" * 121, ""):
+        # R2 (ruling 094011Z item 1): a trailing LF (accepted by the old '$' match), CR, and an empty element at either
+        # end or between two '+' are refused like the rest
+        for bad in ("control power", "control+power\nKEY_A", "x" * 121, "", "control+option+command+power\n",
+                    "control+option+command+power\r", "control+option+command+power+", "+control", "control++power"):
             with self.subTest(bad=bad):
                 n = Node(self, args=ARGS_ARM)
+                cpath = n.Q.CONF_DIR / f"{VMID}.json"
+                conf0 = cpath.read_bytes() if cpath.exists() else None
                 with self.assertRaises(n.Q.QdevError):
                     n.Q.set_powerdown_policy(VMID, "keys", bad)
                 self.assertEqual(n.cfg()["args"], ARGS_ARM)
+                self.assertEqual(cpath.read_bytes() if cpath.exists() else None, conf0)     # nothing recorded
                 self.assertFalse([c for c in n.calls() if c[0] == "systemctl"])
+
+    def test_valid_keys_forms_accepted(self):
+        for good in ("control+option+command+power", "eject", "hid:0x0c:0x30", "control+KEY_B", "x" * 120):
+            with self.subTest(good=good):
+                n = Node(self, args=ARGS_ARM)
+                n.Q.set_powerdown_policy(VMID, "keys", good)
+                self.assertEqual(n.conf()["powerdown_keys"], good)
 
     def test_bad_hold_refused(self):
         n = Node(self, args=ARGS_ARM)

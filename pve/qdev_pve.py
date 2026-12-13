@@ -1039,7 +1039,9 @@ def set_reboot_policy(vmid: int, policy: str) -> list[str]:
 # through the VM's v-aux keyboard function (default control+option+command+power: macOS quits its apps and shuts
 # down). PVE's own QMP socket is never connected to. `none` (default): system_powerdown as QEMU does it.
 POWERDOWN_POLICIES = ("keys", "none")
-POWERDOWN_KEYS_RE = re.compile(r"^[A-Za-z0-9_:+-]{1,120}$")
+# fullmatch only (a '$' lets a trailing LF through: two FIFO records); every '+' joins two non-empty elements
+POWERDOWN_KEYS_RE = re.compile(r"[A-Za-z0-9_:-]+(?:\+[A-Za-z0-9_:-]+)*")
+POWERDOWN_KEYS_MAX = 120
 
 def power_relay_socket(vmid: int) -> Path:
     return RUN_DIR / f"power-relay-{vmid}.qmp"
@@ -1089,7 +1091,7 @@ def set_powerdown_policy(vmid: int, policy: str, keys: str | None = None, hold_m
     (and the combination) in /etc/qdev-host/vms/VMID.json and enable (keys) or disable (none) the relay unit."""
     if policy not in POWERDOWN_POLICIES:
         raise QdevError(f"powerdown policy must be one of {', '.join(POWERDOWN_POLICIES)}")
-    if keys is not None and not POWERDOWN_KEYS_RE.match(keys):
+    if keys is not None and (len(keys) > POWERDOWN_KEYS_MAX or not POWERDOWN_KEYS_RE.fullmatch(keys)):
         raise QdevError("--keys takes one key combination of v-aux's key table (letters, digits, _ : + -), "
                         "e.g. control+option+command+power")
     if hold_ms is not None and not 0 <= hold_ms <= 10000:

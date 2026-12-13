@@ -56,7 +56,7 @@ class Env:
             f.write(FAKE_QEMU)
         self.sock = os.path.join(self.sockdir, f"power-relay-{VMID}.qmp")
         self.fifo = os.path.join(self.ctldir, f"keyboard-{VMID}.ctl")
-        self.procs, self.lines, self.reader_stop = [], [], threading.Event()
+        self.procs, self.lines, self.raw, self.reader_stop = [], [], b"", threading.Event()
         self.set_conf(conf if conf is not None else {"powerdown_policy": "keys"})
         t.addCleanup(self.close)
 
@@ -81,6 +81,7 @@ class Env:
                     time.sleep(0.02)
                     continue
                 buf += chunk
+                self.raw += chunk          # every byte the FIFO carried (R2: "no FIFO bytes" is checked on this)
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     self.lines.append(line.decode())
@@ -127,7 +128,10 @@ class PowerRelay(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         time.sleep(0.2)
         self.assertEqual(e.lines, ["control+option+command+power 200"], out)
-        self.assertIn("POWERDOWN -> pressed control+option+command+power for 200 ms", out)
+        self.assertEqual(e.raw, b"control+option+command+power 200\n", out)      # one record, nothing else
+        # R2 (ruling 094011Z item 2): the writer reports the FIFO write, never a press
+        self.assertIn('POWERDOWN -> queued: sent "control+option+command+power 200" to', out)
+        self.assertNotIn("pressed control", out)
 
     def test_configured_keys_and_hold(self):
         e = Env(self, {"powerdown_policy": "keys", "powerdown_keys": "control+option+command+eject",
@@ -184,7 +188,12 @@ class PowerRelay(unittest.TestCase):
         self.assertIn("is not a FIFO", out)
 
     def test_bad_keys_in_config_never_reach_the_fifo(self):
-        for keys, hold in (("control+power 0\nKEY_A", 200), ("control power", 200), ("", 200),
+        # R2 (ruling 094011Z item 1): a trailing LF (the old '$' match let it through: two FIFO records, the first
+        # pressed with v-aux's default hold), CR, a trailing/leading/double '+', and 121 characters are refused too
+        for keys, hold in (("control+option+command+power\n", 200), ("control+option+command+power\r", 200),
+                           ("control+option+command+power+", 200), ("+control", 200), ("control++power", 200),
+                           ("x" * 121, 200),
+                           ("control+power 0\nKEY_A", 200), ("control power", 200), ("", 200),
                            ("control+power", -1), ("control+power", 10001), ("control+power", "200"),
                            ("control+power", True), (["control"], 200)):
             with self.subTest(keys=keys, hold=hold):
@@ -197,7 +206,9 @@ class PowerRelay(unittest.TestCase):
                     self.assertEqual(e.lines, [f"control+option+command+power {hold}"], out)
                     continue
                 self.assertEqual(e.lines, [], out)
+                self.assertEqual(e.raw, b"", out)                 # not one byte reached the FIFO
                 self.assertIn("not a key combination", out)
+                self.assertNotIn("queued", out)
 
     def test_policy_switched_off_while_running(self):
         e = Env(self)
@@ -234,6 +245,61 @@ class PowerRelay(unittest.TestCase):
             src = f.read()
         self.assertNotIn("qemu-server", src.replace("/run/qemu-server/VMID.qmp is never", ""),
                          "the relay knows no path under PVE's qemu-server run directory")
+
+
+UNIT_FILE = os.path.abspath(os.path.join(HERE, "..", "..", "pve", "qdev-host-power-relay@.service"))
+
+
+def user_systemd() -> bool:
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.stdout.strip() in ("running", "degraded")
+
+
+class UnitStartOrder(unittest.TestCase):
+    """R2 (ruling 094011Z item 3): /run/qdev-host exists when the relay unit counts as started, so PVE's ordered start
+    of an opted-in VM (Before=pve-guests.service) never reaches QEMU's socket bind without the directory."""
+
+    def unit(self) -> dict:
+        keys = {}
+        with open(UNIT_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith(("#", "[")) and "=" in line:
+                    k, v = line.split("=", 1)
+                    keys.setdefault(k, []).append(v)
+        return keys
+
+    def test_unit_creates_the_socket_directory_before_it_counts_as_started(self):
+        u = self.unit()
+        self.assertEqual(u["Type"], ["simple"])
+        self.assertEqual(u["Before"], ["pve-guests.service"])
+        self.assertEqual(u["ExecStartPre"], ["/bin/mkdir -p -m 0755 /run/qdev-host"])
+        self.assertEqual(len(u["ExecStart"]), 1)
+
+    @unittest.skipUnless(user_systemd(), "no user systemd manager (the order is systemd's; checked where it runs)")
+    def test_systemd_start_job_waits_for_execstartpre_not_for_the_main_process(self):
+        """Empty-directory case under a real systemd (user manager, transient units, a temporary directory standing in
+        for /run/qdev-host): the start job returns only after ExecStartPre's mkdir, even a slow one; a mkdir in the
+        Type=simple main process (the filed head) is not there yet when the start job returns."""
+        d = tempfile.mkdtemp(prefix="relay-order-")
+        self.addCleanup(shutil.rmtree, d, True)
+        pre, main = os.path.join(d, "pre", "qdev-host"), os.path.join(d, "main", "qdev-host")
+        tag = f"{os.getpid()}-{int(time.time())}"
+        for name, props, cmd in (
+                (f"t-relay-pre-{tag}", ["-p", f"ExecStartPre=/bin/sh -c 'sleep 1; /bin/mkdir -p -m 0755 {pre}'"],
+                 ["/bin/sleep", "3"]),
+                (f"t-relay-main-{tag}", [], ["/bin/sh", "-c", f"sleep 1; /bin/mkdir -p -m 0755 {main}; sleep 2"])):
+            r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={name}", "-p", "Type=simple",
+                                *props, *cmd], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # the start job has returned: the unit counts as started
+            if name.startswith("t-relay-pre"):
+                self.assertTrue(os.path.isdir(pre), "ExecStartPre's directory exists when the start job returns")
+            else:
+                self.assertFalse(os.path.isdir(main), "the main process's mkdir is still pending (the race)")
 
 
 if __name__ == "__main__":
