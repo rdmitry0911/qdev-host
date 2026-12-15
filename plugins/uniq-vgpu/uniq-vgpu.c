@@ -2787,13 +2787,25 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
  * (IOSurfaceParavirtMapperDevice::start, AppleParavirtIOSurface 25G342 0x6ca0-0x6cd0: ldr FEATURES, str + ldr
  * DESC_ENABLE, exact compare), so an 8-byte access there is ONE 64-bit register access, served as such by QMetal
  * (qmu_mmio_read/write size 8).  Every other BAR0 range keeps 4-byte registers (an 8-byte access = two dwords). */
-#define PVG_MAPPER_WINDOW_BASE 0x1230u
-#define PVG_MAPPER_WINDOW_END  0x1268u
-
-static bool pvg_mapper_window_qword(loff_t off, size_t count)
+/* F1-P1-B: the window is at 0x3000 for the arm64 stock personality configured for 0xee or above (pvg-protocol.h
+ * pvg_mapper_window_base, the placement QMetal applies; the arm bridge places the stock mapper nub on it). */
+static uint32_t pvg_mapper_window_base_of(const PvgState *s)
 {
-    return count == 8 && (uint64_t)off >= PVG_MAPPER_WINDOW_BASE &&
-           (uint64_t)off + 8 <= PVG_MAPPER_WINDOW_END;
+    const bool arm64_stock = s->pci_device_id == UNIQ_VGPU_ML_DEVICE_ID && s->guest_page_shift == 14;
+
+    return pvg_mapper_window_base(pvg_max_protocol_version(s->pci_device_id, UNIQ_VGPU_ML_DEVICE_ID,
+                                                           s->guest_page_shift), arm64_stock);
+}
+
+/* The register name the BAR0 decisions below use (pvg-protocol.h pvg_bar0_register). */
+static uint32_t pvg_bar0_reg(const PvgState *s, uint32_t off)
+{
+    return pvg_bar0_register(off, pvg_mapper_window_base_of(s));
+}
+
+static bool pvg_mapper_window_qword(const PvgState *s, loff_t off, size_t count)
+{
+    return count == 8 && pvg_mapper_register((uint32_t)off, pvg_mapper_window_base_of(s)) != 0;
 }
 
 /* *served (optional) = the read was admitted and served (false: refused, the reply is all ones) */
@@ -2830,7 +2842,9 @@ static void pvg_mapper_ring_rd_call(void *opaque)
 static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value)
 {
     PvgHostWork owner;
-    PvgMmioCall call = { .state = s, .offset = PVG_INTX_ACK_RING_RD, .size = 8 };
+    PvgMmioCall call = { .state = s,
+                         .offset = pvg_mapper_window_base_of(s) + (PVG_INTX_ACK_RING_RD - PVG_MAPPER_WINDOW_LEGACY_BASE),
+                         .size = 8 };
 
     if (s->retired || !s->qmu_dev) {
         return false;
@@ -2885,8 +2899,8 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
         }
         return (ssize_t)count;
     }
-    if (pvg_mapper_window_qword(off, count)) {
-        bool ring_rd = s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off == PVG_INTX_ACK_RING_RD;
+    if (pvg_mapper_window_qword(s, off, count)) {
+        bool ring_rd = s->irq_mode != PVG_IRQ_MODE_MSI && pvg_bar0_reg(s, (uint32_t)off) == PVG_INTX_ACK_RING_RD;
         bool done, rb_valid = false;
         uint64_t q, rb = 0;
 
@@ -2923,16 +2937,16 @@ static ssize_t pvg_bar0_access(vfu_ctx_t *ctx, char *buf, size_t count, loff_t o
             memcpy(&v, buf + i, 4);
             pvg_mmio_write(s, (uint32_t)off + i, v);
         } else {
-            if (s->irq_mode != PVG_IRQ_MODE_MSI && pvg_intx_ack_source((uint32_t)off + i) >= 0) {
+            if (s->irq_mode != PVG_IRQ_MODE_MSI && pvg_intx_ack_source(pvg_bar0_reg(s, (uint32_t)off + i)) >= 0) {
                 /* D-ARM64-INTX: the handler's acknowledgement, recorded before the read is served */
                 pthread_mutex_lock(&s->irq_lock);
-                pvg_irq_line_bar0_read(&s->irq_line, (uint32_t)off + i);
+                pvg_irq_line_bar0_read(&s->irq_line, pvg_bar0_reg(s, (uint32_t)off + i));
                 pthread_mutex_unlock(&s->irq_lock);
             }
             v = pvg_mmio_read(s, (uint32_t)off + i);
             memcpy(buf + i, &v, 4);
         }
-        if (s->irq_mode != PVG_IRQ_MODE_MSI && (uint32_t)off + i == PVG_INTX_ACK_RING_RD) {
+        if (s->irq_mode != PVG_IRQ_MODE_MSI && pvg_bar0_reg(s, (uint32_t)off + i) == PVG_INTX_ACK_RING_RD) {
             /* B'': a 4-byte RING_RD access sees half of the 64-bit counter: its observed value becomes unknown */
             pthread_mutex_lock(&s->irq_lock);
             pvg_irq_line_mapper_partial(&s->irq_line);
@@ -3807,7 +3821,7 @@ static int pvg_create_session(PvgState *s)
         .ram_base = 0,
         .ram_size = 0,
         /* PVG-V10-UPLIFT: binary version 10 ceiling (mapper_io_surfaces era); the arm64e stock driver (0xeeee,
-         * 16 KiB pages) 31 (apple-virgl L50, ARM64-PVG-CEILING-01; pvg-protocol.h). */
+         * 16 KiB pages) 0xf5 (apple-virgl L118 F1-P7; was 31 from L50; pvg-protocol.h). */
         .max_protocol_version = pvg_max_protocol_version(s->pci_device_id, UNIQ_VGPU_ML_DEVICE_ID,
                                                          s->guest_page_shift),
         .iosfc_caps = 0x03,
