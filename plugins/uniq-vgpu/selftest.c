@@ -887,6 +887,14 @@ int main(int argc, char **argv)
      * before the mapper hand-over): the reload must be refused (-EBUSY) and the old Session keep
      * serving.  "handover": the library hands the mapper over: the reload succeeds and the new
      * Session serves the mapping. */
+    /* --arm64-route (F1-P1-B / L118): the arm64 stock route (0xeeee, 16 KiB pages) at its configured ceiling.  The
+     * mapper section then expects QMetal's arm64 placement (window 0x3000, qmu_iosurface_mapper.h ARM64_WINDOW_BASE)
+     * and GPU register 0x1234 (guestDisplayPortConnectionTypes; host 25G83 0x22c75b358: w & 3 before a version with
+     * byte 0x3b is accepted; the descriptor value is 0) where the 0x1230 window was. */
+    bool arm64_route = false;
+    for (int i = 2; i < argc; i++) {
+        arm64_route |= !strcmp(argv[i], "--arm64-route");
+    }
     const char *reload_mapper = NULL;
     for (int i = 2; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--reload-mapper")) reload_mapper = argv[i + 1];
@@ -981,7 +989,7 @@ int main(int argc, char **argv)
         }
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,device-id=0x%x,"
                  "display-ports=%u,exit-on-disconnect=off,spirv_cache_dir=%s", personality, display_ports, cache);
-    } else if (a64v_golden) {
+    } else if (a64v_golden || arm64_route) {
         /* the arm64 stock route: device id 0xeeee with 16 KiB guest pages (ARM64-PVG-CHANNEL-01) */
         snprintf(args, sizeof(args), "xres=1920,yres=1080,vram_size_mb=256,debug=0,log=host,device-id=0xeeee,"
                  "guest-page-shift=14,exit-on-disconnect=off,spirv_cache_dir=%s", cache);
@@ -1455,21 +1463,33 @@ int main(int argc, char **argv)
          * one 64-bit ldr at mapper+0x1028, writes DESC_ENABLE with one 64-bit str at mapper+0x1030, reads it back
          * with one 64-bit ldr and stops on a mismatch ("Enabled features register mismatch. Set 0000000000000001
          * but got back ffffffff00000001").  The bridge maps mapper+0x1000 to BAR0 0x1230 (QMetal's mapper window):
-         * FEATURES 0x1258, DESC_ENABLE 0x1260, DESC_BASE 0x1240.  An 8-byte access there is one 64-bit register. */
+         * FEATURES 0x1258, DESC_ENABLE 0x1260, DESC_BASE 0x1240.  An 8-byte access there is one 64-bit register.
+         * F1-P1-B: on the arm64 stock route (configured 0xf5) the window is 0x3000 and 0x1234 is a GPU register. */
+        const uint32_t mw = (a64v_golden || arm64_route) ? 0x3000u : 0x1230u;
         uint64_t features = 0xdeadbeefdeadbeefull, one = 1, back = 0xdeadbeefdeadbeefull;
         uint64_t base = 0x0000001234567000ull, got = 0, zero = 0;
 
-        bar0_cb(NULL, (char *)&features, 8, 0x1258, false);
-        CHECK((features >> 32) == 0, "8-byte read of mapper FEATURES (0x1258): 0x%016" PRIx64
-              " (a 64-bit register: no all-ones upper half)", features);
-        bar0_cb(NULL, (char *)&one, 8, 0x1260, true);
-        bar0_cb(NULL, (char *)&back, 8, 0x1260, false);
-        CHECK(back == 1, "8-byte write of 1, then 8-byte read of mapper DESC_ENABLE (0x1260): 0x%016" PRIx64, back);
-        bar0_cb(NULL, (char *)&base, 8, 0x1240, true);
-        bar0_cb(NULL, (char *)&got, 8, 0x1240, false);
-        CHECK(got == base, "8-byte mapper DESC_BASE above 4 GiB round-trips: 0x%016" PRIx64, got);
-        bar0_cb(NULL, (char *)&zero, 8, 0x1240, true);   /* restore the reset state for the later sections */
-        bar0_cb(NULL, (char *)&zero, 8, 0x1260, true);
+        bar0_cb(NULL, (char *)&features, 8, mw + 0x28, false);
+        CHECK((features >> 32) == 0, "8-byte read of mapper FEATURES (0x%x): 0x%016" PRIx64
+              " (a 64-bit register: no all-ones upper half)", mw + 0x28, features);
+        bar0_cb(NULL, (char *)&one, 8, mw + 0x30, true);
+        bar0_cb(NULL, (char *)&back, 8, mw + 0x30, false);
+        CHECK(back == 1, "8-byte write of 1, then 8-byte read of mapper DESC_ENABLE (0x%x): 0x%016" PRIx64,
+              mw + 0x30, back);
+        bar0_cb(NULL, (char *)&base, 8, mw + 0x10, true);
+        bar0_cb(NULL, (char *)&got, 8, mw + 0x10, false);
+        CHECK(got == base, "8-byte mapper DESC_BASE (0x%x) above 4 GiB round-trips: 0x%016" PRIx64, mw + 0x10, got);
+        if (mw != 0x1230u) {
+            uint64_t legacy = 0xdeadbeefdeadbeefull;
+            uint32_t types = 0xdeadbeefu;
+
+            bar0_cb(NULL, (char *)&legacy, 8, 0x1260, false);
+            CHECK(legacy == 0, "arm64 route: 0x1260 is no mapper register (8-byte read 0x%016" PRIx64 ")", legacy);
+            bar0_cb(NULL, (char *)&types, 4, 0x1234, false);
+            CHECK(types == 0, "arm64 route: GPU register 0x1234 (connection types, descriptor 0) reads 0x%x", types);
+        }
+        bar0_cb(NULL, (char *)&zero, 8, mw + 0x10, true);   /* restore the reset state for the later sections */
+        bar0_cb(NULL, (char *)&zero, 8, mw + 0x30, true);
     }
 
     /* A64V. ARM64-G2 successor guard on the real library (H-QMETAL-API; apple-virgl
@@ -1612,6 +1632,15 @@ int main(int argc, char **argv)
         _exit(failures ? 1 : 0);
     }
 #endif
+    if (arm64_route) {
+        /* --arm64-route covers the BAR0 window rules above; the FIFO sections below are the x86 4 KiB-page layout */
+        printf("SUMMARY arm64-route: %d checks, %d failures; now teardown\n", checks, failures);
+        fflush(stdout);
+        ops->teardown(priv);
+        printf("PASS teardown done\n");
+        fflush(stdout);
+        _exit(failures ? 1 : 0);
+    }
 
     /* 6. FIFO in region B (file offset != IOVA): stamps page, then ring */
     {
