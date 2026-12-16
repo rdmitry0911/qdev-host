@@ -420,6 +420,38 @@ static void pvg_table_remove_at(PvgState *s, unsigned i)
     pvg_region_unref(s, r);
 }
 
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+/* PVM-RAM-PREFAULT-01 (L124, coordinator 2026-12-16; apple-virgl analysis 20261215-FIX-CANDIDATE-STARTUP-P0-STALL-
+ * CONDITIONAL §16.10-16.11): fill this process's page tables for the whole region mapping once, at registration, with
+ * the mapping's own access (writable regions as writable PTEs).  QMetal's host-pointer chunk imports pin pages of this
+ * mapping; without it each first pin takes a minor fault per page inside the guest's first-use Exec (sprof45: ~24 % of
+ * 469 ms).  Pages the VMM has not populated yet (holes) are allocated and zero-filled here, as the VMM would on the
+ * guest's first touch.  Runs before the topology publication and holds no lock.  A refusal (kernel < 5.14: EINVAL;
+ * EFAULT / ENOMEM / EPERM) leaves the mapping lazy, as before, and is logged once per region. */
+static void pvg_region_populate(PvgState *s, PvgRegion *r, void *map, uint64_t length, int prot)
+{
+    struct timespec t0, t1;
+    int rc;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    rc = madvise(map, length, (prot & PROT_WRITE) ? MADV_POPULATE_WRITE : MADV_POPULATE_READ);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (rc != 0) {
+        pvg_log(s, "[uniq-vgpu-ml][memory][WARN] dma_register: populate iova=0x%" PRIx64 " len=0x%" PRIx64
+                " refused: %s (the mapping stays lazy)\n", r->iova, r->len, strerror(errno));
+        return;
+    }
+    pvg_log(s, "[uniq-vgpu-ml][memory] dma_register: populated iova=0x%" PRIx64 " len=0x%" PRIx64 " %s in %.1f ms\n",
+            r->iova, r->len, (prot & PROT_WRITE) ? "rw" : "r",
+            (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
+}
+
 void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
 {
     PvgMemory *m = &s->mem;
@@ -457,6 +489,7 @@ void pvg_memory_dma_register(PvgState *s, const qdp_dma_region *in)
                 r->fd = -1;
             } else {
                 r->map = (uint8_t *)map + delta;
+                pvg_region_populate(s, r, map, in->len + delta, prot);
             }
         }
     }
