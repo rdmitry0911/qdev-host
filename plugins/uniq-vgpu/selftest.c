@@ -1490,6 +1490,10 @@ int main(int argc, char **argv)
         }
         bar0_cb(NULL, (char *)&zero, 8, mw + 0x10, true);   /* restore the reset state for the later sections */
         bar0_cb(NULL, (char *)&zero, 8, mw + 0x30, true);
+        /* The enabled DESC_BASE above lets QMetal's mapper read descriptor memory at 0x1234567000 asynchronously: one
+         * "read_memory ... not in a DMA region" refusal whose log line may arrive late.  Settle it here, so section 6's
+         * refusal baseline starts after it (PVM-RAM-PREFAULT-01 shifted the arrival past that baseline in 2 of 5 runs). */
+        (void)wait_refusals(get_int(&refusals) + 1);
     }
 
     /* A64V. ARM64-G2 successor guard on the real library (H-QMETAL-API; apple-virgl
