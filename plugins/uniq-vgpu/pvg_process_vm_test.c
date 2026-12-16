@@ -1001,6 +1001,149 @@ static void test_task_va_lazy(void)
     g_free(s);
 }
 
+/* -------------------------------------- guest-RAM mapping populated at registration (PVM-RAM-PREFAULT-01) */
+/* Contract PVM-RAM-PREFAULT-01 (L124, coordinator 2026-12-16; apple-virgl analysis 20261215-FIX-CANDIDATE-STARTUP-P0-
+ * STALL-CONDITIONAL §16.10-16.11): sprof45's first-frame Exec spent ~24 % of its 469 ms host-pointer chunk imports in
+ * minor faults that bring existing guest-RAM pages into this process's own mapping of the region (pin_user_pages ->
+ * handle_mm_fault -> shmem_fault -> filemap_get_entry).  In the reference the guest RAM the no-copy buffers wrap is the
+ * VMM process's own, already-mapped memory; PG's per-buffer mapping (PGMemoryMap newRangeMapping, mach_vm_remap copy=0)
+ * itself does not populate (partial basis, stated in §16.11).  QMetal-owned host contract, not a reference oracle:
+ *   Expected: after pvg_memory_dma_register of an fd-backed region, every page of the plugin's mapping is present in
+ *   this process's page tables (/proc/self/pagemap bit 63), for a writable and for a read-only region; the region's data
+ *   is unchanged (pages the VMM wrote keep their bytes, holes read zero); unregister still releases the region.
+ *   Preconditions: Linux >= 5.14 (MADV_POPULATE_READ / _WRITE); pagemap readable (present bit needs no privilege). */
+static bool page_present(const void *address)
+{
+    static int fd = -1;
+    uint64_t entry = 0;
+
+    if (fd < 0) {
+        fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0 || pread(fd, &entry, sizeof(entry),
+                        (off_t)((uintptr_t)address / pvg_page_size() * sizeof(entry))) != (ssize_t)sizeof(entry)) {
+        abort();
+    }
+    return (entry >> 63) & 1;
+}
+
+static unsigned present_pages(const uint8_t *map, uint64_t pages)
+{
+    unsigned n = 0;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        n += page_present(map + i * pvg_page_size());
+    }
+    return n;
+}
+
+/* A sealed guest-RAM memfd of `pages` pages whose even pages the VMM (its own mapping) wrote; odd pages stay holes. */
+static int vmm_ram(const char *name, uint64_t pages, bool touch_even)
+{
+    const uint64_t page = pvg_page_size();
+    int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    uint8_t *vmm;
+
+    if (fd < 0 || ftruncate(fd, (off_t)(pages * page)) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        perror("vmm memfd fixture");
+        abort();
+    }
+    if (touch_even) {
+        vmm = mmap(NULL, pages * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (vmm == MAP_FAILED) {
+            abort();
+        }
+        for (uint64_t i = 0; i < pages; i += 2) {
+            vmm[i * page + 3] = (uint8_t)(0x40 + i);
+        }
+        munmap(vmm, pages * page);
+    }
+    return fd;
+}
+
+static void test_ram_populated(int prot)
+{
+    PvgState *s = g_new0(PvgState, 1);
+    const uint64_t page = pvg_page_size();
+    const qdp_dma_region desc = {
+        .iova = RAM_IOVA, .len = (uint64_t)RAM_PAGES * page, .vaddr = NULL,
+        .fd = -1, .fd_offset = 0, .prot = prot,
+    };
+    qdp_dma_region in = desc;
+    PvgRegion *r;
+    unsigned present, data_ok = 0;
+
+    fprintf(stderr, "== guest-RAM mapping populated at registration (%s)\n", (prot & PROT_WRITE) ? "rw" : "r");
+    pvg_memory_init(&s->mem);
+    in.fd = vmm_ram(RAM_NAME, RAM_PAGES, true);
+    pvg_memory_dma_register(s, &in);
+    close(in.fd);
+    r = ram_region(s);
+    CHECK(r && r->map);
+    if (r && r->map) {
+        present = present_pages(r->map, RAM_PAGES);
+        fprintf(stderr, "   present %u of %u pages after dma_register\n", present, RAM_PAGES);
+        CHECK(present == RAM_PAGES);
+        for (unsigned i = 0; i < RAM_PAGES; i++) {
+            data_ok += r->map[(uint64_t)i * page + 3] == ((i & 1) ? 0 : (uint8_t)(0x40 + i));
+        }
+        CHECK(data_ok == RAM_PAGES);
+    }
+    pvg_memory_dma_unregister(s, &desc);
+    CHECK(live_regions(s) == 0);
+    CHECK(count_fds(RAM_NAME) == 0);
+    g_ptr_array_free(s->mem.live, true);
+    g_free(s->mem.tab);
+    g_free(s);
+}
+
+/* PVM-RAM-PREFAULT-01 latency (host qualification, `populate-latency [MiB]`): dma_register of one region of `mib` MiB,
+ * (a) every page already written by the VMM's own mapping (a booted guest's RAM), (b) a fresh memfd (holes: the RAM of a
+ * VMM that has not started its guest; populating allocates and zero-fills).  Prints wall ms and ms/GiB. */
+static void test_populate_latency(uint64_t mib)
+{
+    const uint64_t page = pvg_page_size(), len = mib << 20;
+    const char *what[2] = { "vmm-written", "holes" };
+
+    for (int k = 0; k < 2; k++) {
+        PvgState *s = g_new0(PvgState, 1);
+        qdp_dma_region in = { .iova = RAM_IOVA, .len = len, .vaddr = NULL, .fd = -1, .fd_offset = 0,
+                              .prot = PROT_READ | PROT_WRITE };
+        struct timespec t0, t1;
+        PvgRegion *r;
+        double ms;
+
+        pvg_memory_init(&s->mem);
+        in.fd = vmm_ram("pvm-populate-latency", len / page, false);
+        if (k == 0) {
+            uint8_t *vmm = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, in.fd, 0);
+
+            if (vmm == MAP_FAILED) {
+                abort();
+            }
+            for (uint64_t i = 0; i < len; i += page) {
+                vmm[i] = 1;
+            }
+            munmap(vmm, len);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        pvg_memory_dma_register(s, &in);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        close(in.fd);
+        ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        r = ram_region(s);
+        CHECK(r && r->map);
+        fprintf(stderr, "POPULATE_LATENCY kind=%s mib=%llu dma_register_ms=%.2f ms_per_gib=%.1f present_first=%d present_last=%d\n",
+                what[k], (unsigned long long)mib, ms, ms * 1024.0 / (double)mib,
+                r && r->map ? page_present(r->map) : -1, r && r->map ? page_present(r->map + len - page) : -1);
+        pvg_memory_dma_unregister(s, &in);
+        g_ptr_array_free(s->mem.live, true);
+        g_free(s->mem.tab);
+        g_free(s);
+    }
+}
+
 /* ------------------------------------------------- guest-RAM region bounds (ML-SGR-2) */
 /* qmu_guest_ram_region_v1.h: the bounds of the region holding a GPA, taken without a pin and
  * without a log.  QMetal maps a 4 MiB chunk only when it lies inside the answer; the 4 GiB A/B
@@ -1060,8 +1203,14 @@ int main(int argc, char **argv)
         printf("%s\n", failures ? "FAIL" : "PASS");
         return failures ? 1 : 0;
     }
+    if (argc >= 2 && argc <= 3 && strcmp(argv[1], "populate-latency") == 0) { /* PVM-RAM-PREFAULT-01 qualification */
+        test_populate_latency(argc == 3 ? strtoull(argv[2], NULL, 0) : 1024);
+        fprintf(stderr, "pvg_process_vm_test populate-latency: %d checks passed, %d failed\n", passes, failures);
+        printf("%s\n", failures ? "FAIL" : "PASS");
+        return failures ? 1 : 0;
+    }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [capture-size]\n", argv[0]);
+        fprintf(stderr, "usage: %s [capture-size | populate-latency [MiB]]\n", argv[0]);
         return 2;
     }
 
@@ -1077,6 +1226,8 @@ int main(int argc, char **argv)
     test_capture_tail(4, 2);
     test_capture_hostptr_all();
     test_guest_ram_region();
+    test_ram_populated(PROT_READ | PROT_WRITE);
+    test_ram_populated(PROT_READ);
     test_task_va_lazy();
     fprintf(stderr, "pvg_process_vm_test: %d checks passed, %d failed, %d skipped groups\n",
             passes, failures, skips);
