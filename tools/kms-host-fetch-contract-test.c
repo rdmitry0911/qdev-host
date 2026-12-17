@@ -151,6 +151,7 @@ void kms_unhold(kms_t *k) { (void)k; }
  * these; this fixture's sink is open from the start and never probed or closed */
 int kms_probe(kms_t *k) { (void)k; return 0; }
 const char *kms_probe_failed(kms_t *k) { (void)k; return NULL; }
+const struct panel_list *kms_panel_list(kms_t *k) { (void)k; return NULL; }   /* L130: no panel list here */
 void kms_close(kms_t *k) { (void)k; }
 /* R8: kx_begin(KX_PROBE) and kx_done set and clear the probe's master-settled hook (never probed here) */
 void kms_set_probe_settled(kms_t *k, void (*hook)(void *), void *ctx) { (void)k; (void)hook; (void)ctx; }
