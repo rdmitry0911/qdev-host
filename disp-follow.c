@@ -11,6 +11,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "disp-follow.h"
+#include "panel-modes.h"
 #include "panel-owner.h"
 
 #define DLOG(d, fmt, ...) fprintf(stderr, "qdev-disp %s-disp%u %s: " fmt "\n", (d)->vmid, (d)->slot, (d)->connector, \
@@ -213,66 +214,9 @@ static bool read_connected(const disp_t *d)
 }
 
 /* ------------------------------------------------------------------ the probe (as lessee) and the guest list
- * The refresh, the EDID fields and the guest list rule are transferred from the UD2-W7H kms-bind provider (qdev-host
- * 61b532e): refresh = clock * 1000 / (htotal * vtotal), x2 interlace, x1/2 doublescan, /vscan; EDID serial at bytes
- * 12..15 little-endian and the product name descriptor 0xFC; the guest list without interlace or doublescan, the
- * preferred mode first, (w, h, floor(Hz * 65536 + 0.5)) duplicates dropped. */
-typedef struct { uint32_t w, h; double hz; } disp_mode_t;
-typedef struct {
-    uint32_t n;
-    disp_mode_t modes[DISP_MAX_MODES];
-    uint32_t mm_w, mm_h;
-    bool edid;
-    uint32_t serial;
-    char name[14];
-} probe_t;
-
-static double mode_hz(const drmModeModeInfo *m)
-{
-    if (!m->htotal || !m->vtotal) return m->vrefresh;
-    double num = m->clock * 1000.0, den = (double)m->htotal * m->vtotal;
-    if (m->flags & DRM_MODE_FLAG_INTERLACE) num *= 2;
-    if (m->flags & DRM_MODE_FLAG_DBLSCAN) den *= 2;
-    if (m->vscan > 1) den *= m->vscan;
-    return num / den;
-}
-
-static void edid_fields(probe_t *p, const uint8_t *e, uint32_t len)
-{
-    if (len < 128) return;
-    p->edid = true;
-    p->serial = (uint32_t)e[12] | (uint32_t)e[13] << 8 | (uint32_t)e[14] << 16 | (uint32_t)e[15] << 24;
-    for (int d = 0; d < 4; d++) {
-        const uint8_t *q = e + 54 + 18 * d;
-        if (q[0] || q[1] || q[3] != 0xFC) continue;
-        int n = 0;
-        for (int i = 5; i < 18 && q[i] != 0x0A && n < (int)sizeof(p->name) - 1; i++) p->name[n++] = (char)q[i];
-        while (n > 0 && p->name[n - 1] == ' ') n--;
-        p->name[n] = 0;
-        break;
-    }
-}
-
-static void guest_modes(probe_t *p, const drmModeConnector *c)
-{
-    int pref = -1;
-    for (int i = 0; i < c->count_modes && pref < 0; i++)
-        if ((c->modes[i].type & DRM_MODE_TYPE_PREFERRED) &&
-            !(c->modes[i].flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))) pref = i;
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < c->count_modes && p->n < DISP_MAX_MODES; i++) {
-            const drmModeModeInfo *m = &c->modes[i];
-            if ((pass == 0) != (i == pref)) continue;
-            if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) continue;
-            double hz = mode_hz(m);
-            uint32_t q = (uint32_t)floor(hz * 65536.0 + 0.5);
-            bool dup = false;
-            for (uint32_t j = 0; j < p->n && !dup; j++)
-                dup = p->modes[j].w == m->hdisplay && p->modes[j].h == m->vdisplay &&
-                      (uint32_t)floor(p->modes[j].hz * 65536.0 + 0.5) == q;
-            if (!dup) p->modes[p->n++] = (disp_mode_t){ m->hdisplay, m->vdisplay, hz };
-        }
-}
+ * The refresh, the EDID fields and the guest list rule (transferred from the UD2-W7H kms-bind provider, qdev-host
+ * 61b532e) are panel-modes.h's since L130 PANEL-MODES-01, shared with the --kms panel's probe (kms-sink.c): unchanged. */
+typedef panel_list_t probe_t;
 
 /* GETCONNECTOR with count_modes 0 from the lessee: a forced probe (drm_mode_getconnector; the lessee is current master
  * while its lessor is).  0, or -errno (the connector is not in the lease) */
@@ -289,14 +233,14 @@ static int probe(disp_t *d, probe_t *p)
         snprintf(nm, sizeof(nm), "%s-%u", drmModeGetConnectorTypeName(c->connector_type) ?: "Unknown", c->connector_type_id);
         if (!strcmp(nm, d->connector)) {
             r = 0;
-            guest_modes(p, c);
+            panel_list_modes(p, c);
             p->mm_w = c->mmWidth; p->mm_h = c->mmHeight;
             for (int j = 0; j < c->count_props && !p->edid; j++) {
                 drmModePropertyRes *pr = drmModeGetProperty(d->lfd, c->props[j]);
                 if (!pr) continue;
                 if (!strcmp(pr->name, "EDID") && c->prop_values[j]) {
                     drmModePropertyBlobRes *b = drmModeGetPropertyBlob(d->lfd, (uint32_t)c->prop_values[j]);
-                    if (b) { edid_fields(p, b->data, b->length); drmModeFreePropertyBlob(b); }
+                    if (b) { panel_list_edid(p, b->data, b->length); drmModeFreePropertyBlob(b); }
                 }
                 drmModeFreeProperty(pr);
             }

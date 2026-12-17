@@ -22,8 +22,8 @@
  *   DV-07 (L130 PANEL-MODES-01) "display-reconnect": the --kms panel's guest list (its probe's, panel-modes.h) to
  *         display_attach(0) - the primary display's monitor (qdp.h v5) - with the panel's mm, EDID serial and name;
  *         "ok reconnected <n> mode(s) ..."; no panel: "err no panel..." and nothing called; plugin results -ENOTSUP
- *         "err unsupported...", -ENODEV "err stopped", -EINVAL "err invalid..."; ABI 4: "err unsupported"; extra
- *         words: "err usage: ..."
+ *         and -ENOENT (a plugin from before: port 0 is no slot) "err unsupported...", -ENODEV "err stopped", -EINVAL
+ *         "err invalid..."; ABI 4: "err unsupported"; extra words: "err usage: ..."
  *   DV-08 the panel's list is offered once both are known - the probe's list and the plugin's setup - whichever
  *         comes last; nothing before
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -213,7 +213,8 @@ int main(void)
           "DV-07 display_attach(%u) with %u modes, %ux%u mm, serial %u, name '%s'; reply '%s'", TP.port, TP.a.nmodes,
           TP.a.width_mm, TP.a.height_mm, TP.a.serial, TP.a.name, r);
     static const struct { int ret; const char *want; } res[] = {
-        { -ENOTSUP, "err unsupported" }, { -ENODEV, "err stopped" }, { -EINVAL, "err invalid" }, { -EIO, "err " },
+        { -ENOTSUP, "err unsupported" }, { -ENOENT, "err unsupported" }, { -ENODEV, "err stopped" },
+        { -EINVAL, "err invalid" }, { -EIO, "err " },
     };
     for (size_t i = 0; i < sizeof(res) / sizeof(res[0]); i++) {
         clear(); TP.ret = res[i].ret;

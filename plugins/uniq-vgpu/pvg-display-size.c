@@ -211,3 +211,68 @@ int pvg_display_slot_attach(const qdp_display_attach *a, uint32_t port, qmu_disp
     desc->name[sizeof(desc->name) - 1] = 0;
     return 0;
 }
+
+const char *pvg_display_mode_refusal(uint32_t w, uint32_t h, uint32_t refresh_mhz)
+{
+    uint64_t refresh16;
+    unsigned __int128 clock;
+
+    if (!w || !h || w > 16384 || h > 16384) {
+        return "a side outside 1..16384";
+    }
+    if ((uint64_t)w * h > 16777216ull) {
+        return "more than 16777216 pixels (64 MiB framebuffer)";
+    }
+    /* testUpdateModeList: floor(Hz * 65536 + 0.5); 128 bits: any u32 mHz */
+    refresh16 = ((uint64_t)refresh_mhz * 65536u + 500u) / 1000u;
+    clock = (((unsigned __int128)h + 10000) * ((uint64_t)w + 10000) * refresh16 + 0x270fffffu) / 0x27100000u;
+    if (clock > 0x1000000u) {
+        return "pixel clock above the guest EDID limit";
+    }
+    if (refresh_mhz != 60000) {
+        return "only 60 Hz is offered (eee1 VBL period port E1 pending)";
+    }
+    return NULL;
+}
+
+int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes, uint32_t *count,
+                            qmu_display_settings *settings, uint32_t *dropped)
+{
+    uint32_t n = 0, out = 0;
+
+    *count = 0;
+    *dropped = 0;
+    if (!a || a->size < sizeof(qdp_display_attach) || !a->modes || a->nmodes == 0 || a->nmodes > QDP_DISPLAY_MODES_MAX) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < a->nmodes && n < QMU_DISPLAY_MODE_LIST_MAX; i++) {
+        const uint32_t w = a->modes[i].width, h = a->modes[i].height;
+        bool seen = false;
+
+        for (uint32_t j = 0; j < n && !seen; j++) {
+            seen = modes[j].width == w && modes[j].height == h;
+        }
+        if (seen) {
+            continue;
+        }
+        if (pvg_display_mode_refusal(w, h, 60000)) {
+            out++;
+            continue;
+        }
+        modes[n++] = (qmu_display_mode){ w, h, 60.0, 0 };
+    }
+    *dropped = out;
+    if (!n) {
+        return -EINVAL;
+    }
+    pvg_display_settings_base(settings);
+    if (a->width_mm && a->height_mm) {
+        settings->size_mm_width = (float)a->width_mm;
+        settings->size_mm_height = (float)a->height_mm;
+    } else {
+        settings->size_mm_width = (float)modes[0].width / 4.8f;
+        settings->size_mm_height = (float)modes[0].height / 4.8f;
+    }
+    *count = n;
+    return 0;
+}

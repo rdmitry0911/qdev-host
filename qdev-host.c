@@ -43,6 +43,7 @@
 #include "scanout-flip.h" /* IDLE-PATH-1a */
 #include "dbus/dbus-display1.h"
 #include "kms-sink.h"
+#include "panel-modes.h"
 #include "panel-owner.h"
 /* L118 U6a: the "display <k> attach|detach" verb's grammar and replies, in this translation unit (every harness that
  * includes qdev-host.c gets it without another object) */
@@ -657,6 +658,12 @@ static void vfu_log_cb(vfu_ctx_t *c, int level, const char *msg)
     else LOG_SERVICE("libvfio-user %s: %s", level <= LOG_ERR ? "error" : "warning", msg);
 }
 
+/* L130 PANEL-MODES-01 (panel_modes_offer, below) */
+static panel_list_t host_panel;                    /* the --kms panel's guest list, from its probe (main loop only) */
+static bool host_panel_known;                      /* host_panel holds the probe's record (n may be 0) */
+static bool plugin_set_up;                         /* the plugin's setup returned (setup_vfu): its ops may be called */
+static void panel_modes_ready(const char *why);
+
 static void setup_vfu(void)
 {
     unlink(opt.socket);
@@ -686,6 +693,8 @@ static void setup_vfu(void)
     __atomic_store_n(&vfu_realized, 1, __ATOMIC_RELEASE);
     vfu_watch = g_unix_fd_add(vfu_get_poll_fd(vfu), G_IO_IN, vfu_io_cb, NULL);
     LOG("vfio-user socket %s", opt.socket);
+    plugin_set_up = true;
+    panel_modes_ready("setup");                    /* L130 PANEL-MODES-01: when the probe ended first */
 }
 
 /* ---------------------------------------------------------- display core */
@@ -1462,6 +1471,68 @@ static void panel_start(void)
 static sink_t kms_sink = { "kms", kms_sink_scanout, kms_sink_update, NULL, kms_sink_flip };
 /* L124 D-KMS-OPEN-BEFORE-VFU: why this instance has no panel after its --kms probe failed ("" when it did not) */
 static char kms_probe_why[300];
+
+/* ------------------------------------------------------- L130 PANEL-MODES-01: the panel's modes to the guest
+ * The --kms panel is the primary display's monitor: its probe's guest list (panel-modes.h: the connector's modes, the
+ * preferred one first; its size; the EDID's serial and name) goes to the plugin as qdp v5 display_attach on port 0
+ * (qdp.h: the primary display's monitor), once both the probe and the plugin's setup are done, whichever ends last
+ * (panel_modes_ready), and again on the control verb "display-reconnect" - re-installing the list at runtime, without
+ * a guest reboot, the way the plugin installs any list (qmu_display_set_mode_list: a changed list re-arms the guest's
+ * display; an identical one changes nothing).  The plugin decides what the guest is offered (uniq-vgpu: each size once
+ * at 60 Hz, within the guest's limits; not with display-modes=fixed, display-ppi or panel-modes=off).  The list is the
+ * probe's: a monitor exchanged on the connector while this instance runs is not re-read (debt D-PANEL-MODES-REPROBE). */
+
+/* One offer of host_panel to display_attach(0).  Returns the plugin's result (0 or -errno), -ENOENT without a list,
+ * -ENOTSUP without the operation; out (when given) gets the control verb's reply line. */
+static int panel_modes_offer(const char *why, char *out, size_t len)
+{
+    char tmp[320];
+    if (!out) { out = tmp; len = sizeof(tmp); }
+    if (!host_panel_known || !host_panel.n) {
+        snprintf(out, len, "err no panel: %s", !opt.kms ? "no --kms" : kms_probe_why[0] ? kms_probe_why
+                 : !host_panel_known ? "the --kms probe has not ended" : "the connector has no mode");
+        return -ENOENT;
+    }
+    int (*attach_op)(void *, uint32_t, const qdp_display_attach *) = abi >= 5 ? ops->display_attach : NULL;
+    if (!attach_op) {
+        snprintf(out, len, "err unsupported: plugin ABI %u has no display_attach", abi);
+        LOG("kms: the panel's list (%s): %s", why, out);
+        return -ENOTSUP;
+    }
+    static qdp_display_mode m[QDP_DISPLAY_MODES_MAX];   /* 128 modes: off the main loop's stack */
+    uint32_t n = host_panel.n < QDP_DISPLAY_MODES_MAX ? host_panel.n : QDP_DISPLAY_MODES_MAX;
+    for (uint32_t i = 0; i < n; i++) m[i] = (qdp_display_mode){ host_panel.modes[i].w, host_panel.modes[i].h, host_panel.modes[i].hz };
+    const bool mm = host_panel.mm_w && host_panel.mm_h && host_panel.mm_w <= 0xffff && host_panel.mm_h <= 0xffff;
+    qdp_display_attach a = { .size = sizeof(a), .nmodes = n, .modes = m,
+                             .width_mm = mm ? (uint16_t)host_panel.mm_w : 0, .height_mm = mm ? (uint16_t)host_panel.mm_h : 0,
+                             .has_serial = host_panel.edid, .serial = host_panel.serial };
+    _Static_assert(sizeof(a.name) == sizeof(host_panel.name), "QDP_DISPLAY_NAME_MAX is panel_list_t's name size");
+    memcpy(a.name, host_panel.name, sizeof(a.name));
+    a.name[sizeof(a.name) - 1] = 0;
+    int r = attach_op(priv, 0, &a);
+    if (r == 0)
+        snprintf(out, len, "ok reconnected %u mode(s) to the primary display (first %ux%u@%.3f)", n, m[0].width,
+                 m[0].height, m[0].refresh_hz);
+    else if (r == -ENOTSUP)
+        snprintf(out, len, "err unsupported: the plugin does not take the panel's list (display-modes=fixed, "
+                 "display-ppi, panel-modes=off or no qmu_display_set_mode_list; see its log)");
+    else if (r == -ENOENT)                         /* a plugin from before PANEL-MODES-01: port 0 is no slot */
+        snprintf(out, len, "err unsupported: the plugin takes no list for the primary display (older plugin)");
+    else if (r == -ENODEV) snprintf(out, len, "err stopped");
+    else if (r == -EINVAL) snprintf(out, len, "err invalid: no mode of the panel the plugin can offer");
+    else snprintf(out, len, "err %s", strerror(r < 0 ? -r : EINVAL));
+    LOG("kms: the panel's list to the primary display (%s): %u mode(s), first %ux%u@%.3f, %ux%u mm, serial %s%u, "
+        "name '%s': %s", why, n, m[0].width, m[0].height, m[0].refresh_hz, a.width_mm, a.height_mm,
+        a.has_serial ? "" : "none ", a.serial, a.name, out);
+    return r;
+}
+
+/* the offer once both are known (the probe's list, the plugin's setup); a no-op before */
+static void panel_modes_ready(const char *why)
+{
+    if (!plugin_set_up || !host_panel_known) return;
+    (void)panel_modes_offer(why, NULL, 0);
+}
 /* L124 D-KMS-OPEN-BEFORE-VFU: the card is open (KX_PROBE ended, r: kms_probe's): the start goes on as it did after a
  * synchronous open - standby, or the take once the main loop serves the control socket.
  * A card that cannot be used (coordinator 2026-12-08, decision (b)): the guest keeps its device (the probe may end
@@ -1481,6 +1552,19 @@ static void panel_probe_finish(int r)
         kms_close(kms);
         kms = NULL;
         return;
+    }
+    const struct panel_list *pl = kms_panel_list(kms);   /* L130 PANEL-MODES-01: the probe's record */
+    if (pl) {
+        host_panel = *pl;
+        host_panel_known = true;
+        char pref[64] = "";
+        if (host_panel.n)
+            snprintf(pref, sizeof(pref), ", preferred %ux%u@%.3f", host_panel.modes[0].w, host_panel.modes[0].h,
+                     host_panel.modes[0].hz);
+        LOG("kms: %s: %u guest mode(s)%s, %ux%u mm, EDID %s%s%s", kms_connector_name(kms), host_panel.n, pref,
+            host_panel.mm_w, host_panel.mm_h, host_panel.edid ? "name '" : "none", host_panel.edid ? host_panel.name : "",
+            host_panel.edid ? "'" : "");
+        panel_modes_ready("probe");
     }
     if (opt.kms_standby) {
         LOG("kms: %s: standby (--kms-standby): the panel stays with its owner until \"panel take\"", kms_connector_name(kms));
@@ -2779,6 +2863,12 @@ static void ctl_command(ctl_t *c, char *line)
                 kx_begin(KX_LEASE, c);
             }
         } else ctl_reply(c, "err usage: panel take [notify] | panel release | panel status | panel lease CONNECTOR");
+    } else if (!strncmp(line, "display-reconnect", 17) && (line[17] == ' ' || line[17] == 0)) {
+        /* L130 PANEL-MODES-01: the --kms panel's list to the primary display again (panel_modes_offer) */
+        if (*g_strstrip(line + 17)) { ctl_reply(c, "err usage: display-reconnect"); return; }
+        char out[320];
+        (void)panel_modes_offer("display-reconnect", out, sizeof(out));
+        ctl_reply(c, "%s", out);
     } else if (!strncmp(line, "display", 7) && (line[7] == ' ' || line[7] == 0)) {
         /* L118 U6a DISP-SLOTS-01: a guest display slot, from this VM's per-connector display process (U4) */
         static display_verb_t v;                   /* 128 modes: off the main loop's stack */
@@ -2804,7 +2894,7 @@ static void ctl_command(ctl_t *c, char *line)
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
                   "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
-                  "panel take|release|status|lease CONNECTOR | display K attach ...|detach)");
+                  "panel take|release|status|lease CONNECTOR | display K attach ...|detach | display-reconnect)");
     }
 }
 static void ctl_process(ctl_t *c)

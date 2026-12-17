@@ -26,6 +26,7 @@
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
 #include "kms-sink.h"
+#include "panel-modes.h"
 
 #define LOG(...) do { fprintf(stderr, "kms: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
@@ -56,6 +57,7 @@ struct kms {
     drmModeModeInfo mode;
     drmModeCrtc *saved;
     uint8_t *edid; uint32_t edid_len;
+    bool panel_probed; panel_list_t panel;  /* L130 PANEL-MODES-01: the connector's guest list as kms_probe read it */
     dumb_t buf[2];
     int front;
     screen_dump_done_fn dump_done;
@@ -791,6 +793,8 @@ int kms_probe(kms_t *k)
     }
     for (int c = 0; c < res->count_crtcs; c++) if (res->crtcs[c] == k->crtc_id) k->crtc_index = (uint32_t)c;
     find_edid(k, conn);                            /* saved (the CRTC kms_close restores) is captured by the first take */
+    panel_list_from_connector(&k->panel, conn, k->edid, k->edid_len);   /* L130 PANEL-MODES-01 */
+    k->panel_probed = true;
     if (conn->count_modes) k->mode = conn->modes[0];   /* preferred first */
     for (int i = 0; i < conn->count_modes; i++) if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { k->mode = conn->modes[i]; break; }
     LOG("%s %s: crtc %u, %d modes, preferred %ux%u@%u, EDID %u bytes", k->card, k->conn_name, k->crtc_id,
@@ -859,6 +863,7 @@ kms_t *kms_open_lessee(int lfd, uint32_t connector_id, uint32_t crtc_id, bool ve
 }
 
 const uint8_t *kms_edid(kms_t *k, uint32_t *len) { *len = k->edid_len; return k->edid; }
+const struct panel_list *kms_panel_list(kms_t *k) { return k && k->panel_probed ? &k->panel : NULL; }
 const char *kms_connector_name(kms_t *k) { return k->conn_name; }
 
 const char *kms_connector_status(kms_t *k)

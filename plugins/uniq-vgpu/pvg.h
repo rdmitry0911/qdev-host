@@ -471,6 +471,14 @@ typedef struct PvgState {
     /* last accepted UI size request (host main loop only) */
     bool ui_info_accepted;
     qdp_ui_info ui_info_last;
+    /* L130 PANEL-MODES-01: panel-modes=on (default) | off.  The host's description of the primary display's monitor
+     * (qdp v5 display_attach on port 0: the --kms panel), as last installed (host main loop only): port 0's list and
+     * settings; while panel_have, a UI size request is not followed and a re-created Session gets this list. */
+    bool panel_modes;
+    bool panel_have;
+    uint32_t panel_count;
+    qmu_display_mode panel_list[QMU_DISPLAY_MODE_LIST_MAX];
+    qmu_display_settings panel_settings;
 
     /* L118 U6a display-ports=N (1..16, default 1): the device's display port count; ports 1..N-1 are slots whose
      * client display the host connects and disconnects (qdp v5).  The plugin is each slot's client: what it last

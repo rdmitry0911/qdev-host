@@ -359,11 +359,18 @@ typedef struct qdp_device_ops {
     /* Connect a display on slot `port` with the list and descriptor in `a`;
      * a slot already connected is disconnected first (replaced).  Returns 0,
      * or -ENOENT no such slot, -EINVAL a bad list or descriptor, -ENODEV the
-     * device is stopped, -ENOTSUP the backend cannot attach, -EIO refused. */
+     * device is stopped, -ENOTSUP the backend cannot attach, -EIO refused.
+     * Port 0 (L130 PANEL-MODES-01; an addition to v5, no version change: an
+     * older plugin answers -ENOENT): the host's description of the primary
+     * display's monitor (qdev-host: the --kms panel's modes, size, EDID serial
+     * and name, at start and on "display-reconnect").  The primary display is
+     * never disconnected; the plugin decides what of it the guest is offered,
+     * or refuses it (-ENOTSUP: not used by its configuration). */
     int (*display_attach)(void *priv, uint32_t port, const qdp_display_attach *a);
 
-    /* Disconnect slot `port`.  Returns 0, or -ENOENT no such slot, -ENOTCONN
-     * nothing connected on it, -ENODEV, -ENOTSUP, -EIO as above. */
+    /* Disconnect slot `port`.  Returns 0, or -ENOENT no such slot (port 0
+     * included), -ENOTCONN nothing connected on it, -ENODEV, -ENOTSUP, -EIO as
+     * above. */
     int (*display_detach)(void *priv, uint32_t port);
 
     /* (L118 U6b-1, appended to v5; optional, host main loop) get_scanout() for guest display slot `port`: fill *out

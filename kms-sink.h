@@ -138,6 +138,10 @@ void kms_hold(kms_t *k);
 void kms_unhold(kms_t *k);
 void   kms_close(kms_t *k);
 const uint8_t *kms_edid(kms_t *k, uint32_t *len);
+/* L130 PANEL-MODES-01: the connector's guest list (panel-modes.h) as kms_probe read it - its modes, physical size and
+ * EDID serial/name; NULL before the probe (or for a NULL sink).  The record stays the probe's: no DRM call here. */
+struct panel_list;
+const struct panel_list *kms_panel_list(kms_t *k);
 const char *kms_connector_name(kms_t *k);
 /* new scanout (enabled with pixels/size) or blank (enabled == false).
  * memfd/offset describe the same pixels as a file. The sink may use udmabuf to

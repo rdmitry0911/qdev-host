@@ -46,6 +46,19 @@
  *                                 requests are refused. Without a request the
  *                                 list stays xres x yres, 1440x1080, 1280x1024
  *                                 (xres x yres alone with display-ppi).
+ *   panel-modes=on                (L130 PANEL-MODES-01) on (default): the host's
+ *                                 description of the primary display's monitor
+ *                                 (qdp v5 display_attach on port 0: qdev-host's
+ *                                 --kms panel, at start and on the control verb
+ *                                 "display-reconnect") becomes the guest's list:
+ *                                 each of its sizes once, in its order (its
+ *                                 preferred mode first), at 60 Hz, within the
+ *                                 guest's limits, with its physical size; while
+ *                                 it is in force a UI size request is not
+ *                                 followed (reference QEMU apple-gfx.m: a
+ *                                 configured list, no ui_info).  Needs
+ *                                 display-modes=follow and no display-ppi; off:
+ *                                 refused (-ENOTSUP), as before.
  *   display-ppi=N                 the display's density in pixels per inch, a
  *                                 whole number >= 1 (VZMacGraphicsDisplay-
  *                                 Configuration pixelsPerInch). Given, the
@@ -3488,6 +3501,10 @@ static int pvg_parse_args(PvgState *s, const char *args)
             s->log_to_host = !strcmp(val, "host");
         } else if (!strcmp(tok, "exit-on-disconnect")) {
             ok = pvg_parse_bool(val, &s->exit_on_disconnect);
+        } else if (!strcmp(tok, "panel-modes")) {
+            /* L130 PANEL-MODES-01 */
+            ok = !strcmp(val, "on") || !strcmp(val, "off");
+            s->panel_modes = !strcmp(val, "on");
         } else if (!strcmp(tok, "display-modes")) {
             ok = !strcmp(val, "follow") || !strcmp(val, "fixed");
             s->display_modes_follow = !strcmp(val, "follow");
@@ -4005,6 +4022,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     s->vsync_enabled = true;
     s->exit_on_disconnect = true;
     s->display_modes_follow = true;
+    s->panel_modes = true;                            /* L130 PANEL-MODES-01 */
     s->fw_vendor_id = s->fw_device_id = UINT32_MAX;   /* "not given" */
     r = pvg_parse_args(s, args);
     if (!r && s->fw_identity && (s->fw_vendor_id == UINT32_MAX || s->fw_device_id == UINT32_MAX)) {
@@ -4547,34 +4565,16 @@ static void pvg_dma_unregister(void *priv, const qdp_dma_region *region)
  *   (design debt E1). */
 static const char *pvg_ui_info_refusal(const qdp_ui_info *in)
 {
-    uint64_t refresh16;
-    unsigned __int128 clock;
-
     if (in->flags) {
         return "unknown flags";
     }
-    if (!in->width || !in->height || in->width > 16384 || in->height > 16384) {
-        return "a side outside 1..16384";
-    }
-    if ((uint64_t)in->width * in->height > 16777216ull) {
-        return "more than 16777216 pixels (64 MiB framebuffer)";
-    }
-    /* testUpdateModeList: floor(Hz * 65536 + 0.5); 128 bits: any u32 mHz */
-    refresh16 = ((uint64_t)in->refresh_mhz * 65536u + 500u) / 1000u;
-    clock = (((unsigned __int128)in->height + 10000) * ((uint64_t)in->width + 10000) * refresh16 +
-             0x270fffffu) / 0x27100000u;
-    if (clock > 0x1000000u) {
-        return "pixel clock above the guest EDID limit";
-    }
-    if (in->refresh_mhz != 60000) {
-        return "only 60 Hz is offered (eee1 VBL period port E1 pending)";
-    }
-    return NULL;
+    /* L130: the size, pixel, clock and 60 Hz limits are shared with the panel's list (pvg-display-size.c) */
+    return pvg_display_mode_refusal(in->width, in->height, in->refresh_mhz);
 }
 
 typedef struct PvgModeListCall {
     PvgState *state;
-    qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_mode modes[QMU_DISPLAY_MODE_LIST_MAX];   /* L130: a panel's list (at most 128), else 1..3 */
     uint32_t count;
     qmu_display_settings settings;
     qmu_status status;
@@ -4641,6 +4641,28 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
     PvgModeListCall call = { .state = s };
     PvgHostWork owner;
 
+    if (s->panel_have) {
+        /* L130 PANEL-MODES-01: the panel's list is the client's list in force (it superseded any UI request) */
+        if (!qmu_display_set_mode_list || !s->qmu_dev) {
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s has no qmu_display_set_mode_list: the panel's mode list "
+                    "(%u mode(s)) is not re-installed\n", who, s->panel_count);
+            return -ENOSYS;
+        }
+        memcpy(call.modes, s->panel_list, sizeof(call.modes[0]) * s->panel_count);
+        call.count = s->panel_count;
+        call.settings = s->panel_settings;
+        owner = pvg_host_work_ref(s, true);
+        pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
+        pvg_host_work_unref(&owner);
+        if (call.status != QMU_OK) {
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s: re-install of the panel's mode list (%u mode(s)): "
+                    "status %d\n", who, s->panel_count, (int)call.status);
+            return -EIO;
+        }
+        pvg_log(s, "[uniq-vgpu-ml][reload] %s: the panel's mode list (%u mode(s), first %ux%u) re-installed\n", who,
+                s->panel_count, s->panel_list[0].width, s->panel_list[0].height);
+        return 0;
+    }
     if (!s->ui_info_accepted) {
         return 0;
     }
@@ -4689,6 +4711,13 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     if (!s->display_modes_follow) {
         pvg_log(s, "[uniq-vgpu-ml][display] ui_info %ux%u not followed (display-modes=fixed)\n",
                 req.width, req.height);
+        return -ENOTSUP;
+    }
+    if (s->panel_have) {
+        /* L130 PANEL-MODES-01: the attached panel's list is the display's (reference QEMU apple-gfx.m: a configured
+         * list, no ui_info handler); a UI window shows the panel's output scaled */
+        pvg_log(s, "[uniq-vgpu-ml][display] ui_info %ux%u not followed: the panel's list (%u mode(s), first %ux%u) is "
+                "in force\n", req.width, req.height, s->panel_count, s->panel_list[0].width, s->panel_list[0].height);
         return -ENOTSUP;
     }
     reason = pvg_ui_info_refusal(&req);
@@ -4852,6 +4881,62 @@ static int pvg_slots_apply(PvgState *s, const char *who)
     return 0;
 }
 
+/* L130 PANEL-MODES-01: qdp v5 display_attach on port 0 - the host's description of the primary display's monitor (the
+ * --kms panel; again on its "display-reconnect").  Port 0 always has its client display (QMetal starts every port
+ * attached; this plugin never detaches port 0), so the monitor is not attached: its list replaces port 0's, as any
+ * client list (qmu_display_set_mode_list, the port of -[_PGDisplay setModeList:]: a changed list re-arms the guest's
+ * display, an identical one changes nothing), and it stays the client's list in force: a UI size request is not
+ * followed while it is (pvg_ui_info), and every re-created Session gets it (pvg_reinstall_ui_info_mode_list).
+ * Runs on the host main loop, as ui_info.  Returns 0; -ENOTSUP when the list is not the guest's to follow
+ * (display-modes=fixed, display-ppi: VZ's single timing, panel-modes=off, no qmu_display_set_mode_list); -EINVAL for
+ * no usable size; -ENODEV without a Session; -EIO when QMetal refuses it (nothing is in force then). */
+static int pvg_panel_attach(PvgState *s, const qdp_display_attach *a)
+{
+    PvgModeListCall call = { .state = s };
+    PvgHostWork owner;
+    uint32_t dropped = 0;
+    const char *off = !s->panel_modes ? "panel-modes=off" : !s->display_modes_follow ? "display-modes=fixed"
+                    : s->display_ppi ? "display-ppi gives VZ's single timing" : NULL;
+
+    if (off) {
+        pvg_log(s, "[uniq-vgpu-ml][display] the panel's list (%u mode(s)) not used: %s\n", a->nmodes, off);
+        return -ENOTSUP;
+    }
+    if (pvg_display_panel_modes(a, call.modes, &call.count, &call.settings, &dropped) != 0) {
+        pvg_log(s, "[uniq-vgpu-ml][display][WARN] the panel's list (%u mode(s)) refused: no size the guest can take "
+                "(%u outside its limits)\n", a->nmodes, dropped);
+        return -EINVAL;
+    }
+    if (!qmu_display_set_mode_list) {
+        pvg_log(s, "[uniq-vgpu-ml][display][WARN] the panel's list refused: this libmlapi has no "
+                "qmu_display_set_mode_list\n");
+        return -ENOTSUP;
+    }
+    if (s->retired || !s->qmu_dev) {
+        return -ENODEV;
+    }
+    owner = pvg_host_work_ref(s, true);
+    if (!owner.work) {
+        return -ENODEV;
+    }
+    pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
+    pvg_host_work_unref(&owner);
+    if (call.status != QMU_OK) {
+        pvg_log(s, "[uniq-vgpu-ml][display][ERROR] qmu_display_set_mode_list: the panel's list (%u mode(s), first "
+                "%ux%u): status %d\n", call.count, call.modes[0].width, call.modes[0].height, (int)call.status);
+        return -EIO;
+    }
+    memcpy(s->panel_list, call.modes, sizeof(call.modes[0]) * call.count);
+    s->panel_count = call.count;
+    s->panel_settings = call.settings;
+    s->panel_have = true;
+    s->ui_info_accepted = false;   /* superseded: the panel's list is the client's list now */
+    pvg_log(s, "[uniq-vgpu-ml][display] the panel's list: %u mode(s) at 60 Hz (of %u; %u outside the guest's limits), "
+            "first %ux%u, %.1fx%.1f mm\n", call.count, a->nmodes, dropped, call.modes[0].width, call.modes[0].height,
+            (double)call.settings.size_mm_width, (double)call.settings.size_mm_height);
+    return 0;
+}
+
 static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attach *a)
 {
     PvgState *s = priv;
@@ -4861,6 +4946,9 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
 
     if (!s || !a || a->size < sizeof(qdp_display_attach)) {
         return -EINVAL;
+    }
+    if (port == 0) {
+        return pvg_panel_attach(s, a);
     }
     if (!pvg_slot_valid(s, port)) {
         return -ENOENT;

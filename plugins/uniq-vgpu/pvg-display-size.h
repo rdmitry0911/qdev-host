@@ -90,6 +90,20 @@ bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mod
 void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_t scan_w, uint32_t scan_h,
                                        int32_t *x, int32_t *y);
 
+/* NULL when the guest can be offered one mode of w x h pixels at refresh_mhz (millihertz), else the reason: the
+ * guest limits a UI size request is held to (uniq-vgpu.c pvg_ui_info_refusal documents their reference sources):
+ * each side 1..16384, at most 16777216 pixels, the guest edidInit pixel clock, and 60 Hz only (design debt E1). */
+const char *pvg_display_mode_refusal(uint32_t w, uint32_t h, uint32_t refresh_mhz);
+
+/* L130 PANEL-MODES-01: port 0's list from the host's description of the primary display's monitor (qdp v5
+ * display_attach on port 0: the --kms panel).  Each size of the request once, in its order (the preferred mode
+ * first), at 60 Hz, those pvg_display_mode_refusal refuses left out (*dropped counts them), at most
+ * QMU_DISPLAY_MODE_LIST_MAX; settings: the request's mm when it gives both, else the first mode at the UI path's
+ * 4.8 px/mm; serial 1, no origin, scale 0 (the primary display keeps its identity).  Returns 0, or -EINVAL for a
+ * malformed request or one without a size the guest can take (nothing is changed then). */
+int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes, uint32_t *count,
+                            qmu_display_settings *settings, uint32_t *dropped);
+
 /* L118 U6a: a display slot's QMetal mode list and descriptor from a qdp v5 attach request for slot `port`.  Returns
  * 0, or -EINVAL when the request cannot be handed to QMetal (nothing is changed then). */
 int pvg_display_slot_attach(const qdp_display_attach *a, uint32_t port, qmu_display_mode *modes,

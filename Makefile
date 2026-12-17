@@ -93,7 +93,7 @@ dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
 	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
-qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h display-verb.c display-verb.h $(VFU_DEP)
+qdev-host: qdev-host.c qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h display-verb.c display-verb.h panel-modes.h $(VFU_DEP)
 	$(CC) $(CFLAGS) -I. $(VFU_CFLAGS) $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-host.c qdp-host-async.c qdp-log-format.c kms-sink.c panel-owner.c screen-dump.c dbus/dbus-display1.c $(VFU_LIBS) $(GLIB_LIBS) $(DRM_LIBS) -ldl -lpthread
 
 # PANEL-HANDOVER-01: move the --kms panel between instances (qdev-panelctl switch VMID | status); libc only
@@ -104,12 +104,12 @@ tools/qdev-panelctl: tools/qdev-panelctl.c panel-owner.c panel-owner.h
 # the connector from this VM's gpu0r (U5), attach/detach the guest display port (U6's gpu0r verbs).  disp-follow.c has
 # no GLib; U6b-2: the binary runs a GLib main loop for the slot's Display1 receiver (disp-frames.c) and the lessee sink
 # (kms-sink.c kms_open_lessee) that scans the slot out on the leased CRTC.
-qdev-disp: qdev-disp.c disp-follow.c disp-follow.h disp-frames.c disp-frames.h kms-sink.c kms-sink.h panel-owner.c \
+qdev-disp: qdev-disp.c disp-follow.c disp-follow.h disp-frames.c disp-frames.h kms-sink.c kms-sink.h panel-modes.h panel-owner.c \
            panel-owner.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ qdev-disp.c disp-follow.c disp-frames.c kms-sink.c panel-owner.c \
 	    screen-dump.c dbus/dbus-display1.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread
 # disp-follow-test: production disp-follow.c against a stand-in gpu0r (a control-socket thread) and DRM probe doubles
-tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h panel-owner.c panel-owner.h
+tools/disp-follow-test: tools/disp-follow-test.c disp-follow.c disp-follow.h panel-modes.h panel-owner.c panel-owner.h
 	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ tools/disp-follow-test.c panel-owner.c $(DRM_LIBS) -lm -pthread
 .PHONY: disp-follow-test
 disp-follow-test: tools/disp-follow-test
