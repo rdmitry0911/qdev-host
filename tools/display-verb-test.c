@@ -23,7 +23,8 @@
  *         display_attach(0) - the primary display's monitor (qdp.h v5) - with the panel's mm, EDID serial and name;
  *         "ok reconnected <n> mode(s) ..."; no panel: "err no panel..." and nothing called; plugin results -ENOTSUP
  *         and -ENOENT (a plugin from before: port 0 is no slot) "err unsupported...", -ENODEV "err stopped", -EINVAL
- *         "err invalid..."; ABI 4: "err unsupported"; extra words: "err usage: ..."
+ *         "err invalid..."; ABI 4: "err unsupported"; a reload in progress: "err busy..." (as swap); extra words:
+ *         "err usage: ..."
  *   DV-08 the panel's list is offered once both are known - the probe's list and the plugin's setup - whichever
  *         comes last; nothing before
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -226,6 +227,11 @@ int main(void)
     r = cmd("display-reconnect");
     CHECK(TP.attaches == 0 && starts(r, "err unsupported"), "DV-07 ABI 4: '%s', nothing called", r);
     use(&tp_ops); clear();
+    reload_job = (reload_job_t *)&TP;              /* any non-NULL: a reload in progress */
+    r = cmd("display-reconnect");
+    reload_job = NULL;
+    CHECK(TP.attaches == 0 && starts(r, "err busy"), "DV-07 during a reload: '%s', nothing called", r);
+    clear();
     r = cmd("display-reconnect now");
     CHECK(TP.attaches == 0 && starts(r, "err usage:"), "DV-07 extra words: '%s', nothing called", r);
 

@@ -2866,6 +2866,7 @@ static void ctl_command(ctl_t *c, char *line)
     } else if (!strncmp(line, "display-reconnect", 17) && (line[17] == ' ' || line[17] == 0)) {
         /* L130 PANEL-MODES-01: the --kms panel's list to the primary display again (panel_modes_offer) */
         if (*g_strstrip(line + 17)) { ctl_reply(c, "err usage: display-reconnect"); return; }
+        if (reload_job) { ctl_reply(c, "err busy: a reload is in progress"); return; }   /* as swap: the plugin is quiesced */
         char out[320];
         (void)panel_modes_offer("display-reconnect", out, sizeof(out));
         ctl_reply(c, "%s", out);
