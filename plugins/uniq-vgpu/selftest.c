@@ -833,6 +833,15 @@ int main(int argc, char **argv)
      * reload shows that the plugin re-applied its detach). */
     unsigned display_ports = 0;
     const char *display_ports_golden = NULL;
+    /* --panel-modes (L130 PANEL-MODES-01): the stock personality; the host's description of the primary display's
+     * monitor (qdp v5 display_attach on port 0: the --kms panel's guest list) becomes port 0's list on the real
+     * Session, read back through the EFI mode registers (IOSFC_DATA serves port 0's list: qmetal_unified.h
+     * qmu_display_set_mode_list); a UI size request is not followed while it is in force (reference QEMU apple-gfx.m
+     * has no ui_info handler: the configured list stands); attaching it again (display-reconnect) is accepted. */
+    const bool panel_modes = argc > 2 && !strcmp(argv[2], "--panel-modes");
+    if (panel_modes) {
+        personality = 0xeeee;
+    }
     if (argc > 4 && !strcmp(argv[2], "--display-ports")) {
         display_ports = strtoul(argv[3], NULL, 0);
         display_ports_golden = argv[4];
@@ -1133,6 +1142,55 @@ int main(int argc, char **argv)
         CHECK(m[0] == ((1440u << 16) | 2560u), "mode list [2560x1440] (0x%08x)", m[0]);
         CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line with display-ppi=%u", display_ppi);
     }
+    if (panel_modes) {
+        static const qdp_display_mode pm[] = {
+            { 3840, 2160, 30.0 }, { 3840, 2160, 60.0 }, { 2560, 1440, 59.951 }, { 8192, 4320, 30.0 },
+            { 1920, 1080, 60.0 }, { 1920, 1080, 59.94 }, { 1280, 720, 60.0 },
+        };
+        const qdp_display_attach pa = { .size = sizeof(pa), .nmodes = 7, .modes = pm, .width_mm = 600,
+                                        .height_mm = 340, .has_serial = true, .serial = 16909060, .name = "DP2 PANEL" };
+        const uint32_t want[5] = { (2160u << 16) | 3840u, (1440u << 16) | 2560u, (1080u << 16) | 1920u,
+                                   (720u << 16) | 1280u, 0 };
+        const qdp_ui_info viewer = { .size = sizeof(viewer), .width = 828, .height = 386 };
+        uint32_t m[5];
+        int errors0 = get_int(&plugin_errors);
+        bool same;
+
+        CHECK(ops->abi_version >= 5 && ops->display_attach != NULL, "plugin exposes qdp v5 display_attach (abi %u)",
+              ops->abi_version);
+        r = ops->display_attach ? ops->display_attach(priv, 0, &pa) : -999;
+        same = true;
+        for (uint32_t i = 0; i < 5; i++) {
+            wr(PVG_REG_IOSFC_CMD, i);
+            m[i] = rd(PVG_REG_IOSFC_DATA);
+            same = same && m[i] == want[i];
+        }
+        CHECK(r == 0 && same, "panel on port 0: %d; mode list 3840x2160, 2560x1440, 1920x1080, 1280x720, then 0 "
+              "(IOSFC_DATA 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x)", r, m[0], m[1], m[2], m[3], m[4]);
+        r = ops->ui_info(priv, &viewer);
+        wr(PVG_REG_IOSFC_CMD, 0);
+        m[0] = rd(PVG_REG_IOSFC_DATA);
+        wr(PVG_REG_IOSFC_CMD, 4);
+        m[4] = rd(PVG_REG_IOSFC_DATA);
+        CHECK(r == -ENOTSUP && m[0] == want[0] && m[4] == 0, "a viewer's ui_info 828x386 under the panel list: %d "
+              "(want -ENOTSUP); list unchanged (0x%08x, then 0x%08x)", r, m[0], m[4]);
+        r = ops->display_attach ? ops->display_attach(priv, 0, &pa) : -999;
+        same = true;
+        for (uint32_t i = 0; i < 5; i++) {
+            wr(PVG_REG_IOSFC_CMD, i);
+            same = same && rd(PVG_REG_IOSFC_DATA) == want[i];
+        }
+        CHECK(r == 0 && same, "the panel attached again (display-reconnect): %d, the same list", r);
+        r = ops->display_detach ? ops->display_detach(priv, 0) : -999;
+        CHECK(r == -ENOENT, "port 0 is not a slot: detach %d (want -ENOENT)", r);
+        CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the panel list");
+        printf("SUMMARY panel-modes: %d checks, %d failures\n", checks, failures);
+        fflush(stdout);
+        ops->teardown(priv);
+        rm_tree(cache);
+        unlink(sock);
+        return failures ? 1 : 0;
+    }
     if (display_ports) {
         const qdp_display_mode mode = { 1920, 1080, 60.0 };
         qdp_display_attach a = { .size = sizeof(a), .nmodes = 1, .modes = &mode, .width_mm = 600, .height_mm = 340,
@@ -1177,10 +1235,12 @@ int main(int argc, char **argv)
                   "-ENOTCONN)", last, d1, dl);
             int a1 = ops->display_attach(priv, 1, &a), a1b = ops->display_attach(priv, 1, &a);
             CHECK(a1 == 0 && a1b == 0, "attach slot 1: %d; again (replaced): %d", a1, a1b);
-            int an = ops->display_attach(priv, display_ports, &a), a0 = ops->display_attach(priv, 0, &a);
+            int an = ops->display_attach(priv, display_ports, &a);
             int dn = ops->display_detach(priv, display_ports), d0 = ops->display_detach(priv, 0);
-            CHECK(an == -ENOENT && a0 == -ENOENT && dn == -ENOENT && d0 == -ENOENT, "no slot %u or 0: attach %d, %d; "
-                  "detach %d, %d (want -ENOENT)", display_ports, an, a0, dn, d0);
+            CHECK(an == -ENOENT && dn == -ENOENT && d0 == -ENOENT, "no slot %u or 0: attach %d; detach %d, %d (want "
+                  "-ENOENT)", display_ports, an, dn, d0);
+            /* L130 PANEL-MODES-01 (qdp.h v5): display_attach(0) is the primary display's monitor (port 0's list), not
+             * a slot attach; that path is --panel-modes' (the primary's list is left alone here) */
             int ae = ops->display_attach(priv, last, &none);
             CHECK(ae == -EINVAL, "attach with no mode: %d (want -EINVAL)", ae);
             CHECK(get_int(&plugin_errors) == errors0, "no plugin [ERROR] line from the slot operations");

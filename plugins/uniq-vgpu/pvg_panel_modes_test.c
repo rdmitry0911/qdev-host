@@ -1,0 +1,225 @@
+/* L130 PANEL-MODES-01: the primary display's list from the attached panel (qdp v5 display_attach on port 0).
+ *
+ * Production uniq-vgpu.c (pvg_display_attach, pvg_ui_info, pvg_reinstall_ui_info_mode_list, pvg_parse_args) before a
+ * capturing QMetal boundary double of qmu_display_set_mode_list and the host-work calls.  No Session, GPU, guest or
+ * panel: a boundary double, not E2E evidence.
+ *
+ * Contract sources (the oracle; not derived from uniq-vgpu.c):
+ *   - reference QEMU apple-gfx.m (reference/New rerference logs and driver/apple-gfx.m:2785-2833): a display's mode
+ *     list is the configured one ("display-modes" property, else the defaults), set once as PGDisplay.modeList; the
+ *     device has no ui_info handler, so a UI window never changes it.  A panel attached through --kms is that
+ *     configured display here (its EDID/connector list), so a UI size request is not followed while it is in force;
+ *   - -[_PGDisplay setNub:] (26.2 PVG 434CC774, 7ffb1405b4ef): the client keeps its modeList and hands it to every
+ *     Nub, so a re-created Session (reload) gets the client's list (D-RELOAD-MODELIST);
+ *   - qmetal_unified.h qmu_display_set_mode_list: port 0's list, first = preferred, settings with it;
+ *   - qdp.h v5 display_attach(0): the host's description of the primary display's monitor; display_detach(0) stays
+ *     refused (-ENOENT: the primary display is not a slot);
+ *   - the plugin arguments' documented defaults: display-modes=follow, panel-modes=on, no display-ppi.
+ *
+ *   PM-10 attach(0) with a panel of 9 modes installs the 5-size list on port 0 once, with the panel's mm
+ *   PM-11 a viewer's ui_info while the panel list is in force: -ENOTSUP, nothing installed
+ *   PM-12 attach(0) again (the host's display-reconnect): the list is installed again
+ *   PM-13 a re-created Session (reload) gets the panel list
+ *   PM-14 a ui_info accepted before the panel came is superseded: the panel list, and on reload the panel list
+ *   PM-15 display-modes=fixed, display-ppi, panel-modes=off: attach(0) -ENOTSUP, nothing installed; ui_info follows
+ *         as before where it did; panel-modes=maybe is refused at parsing
+ *   PM-16 QMetal refuses the list: -EIO, no panel list in force (ui_info still followed)
+ *   PM-17 port 0 is not a slot: detach(0) -ENOENT; an unusable panel list -EINVAL
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "uniq-vgpu.c"
+
+static unsigned char session_token, work_token;
+static struct {
+    unsigned calls;
+    uint32_t port, count;
+    qmu_display_mode modes[QMU_DISPLAY_MODE_LIST_MAX];
+    qmu_display_settings settings;
+    bool have_settings;
+    qmu_status ret;
+} ML;
+
+static qmu_session_work *test_acquire(qmu_session *s)
+{
+    (void)s;
+    return (qmu_session_work *)&work_token;
+}
+static qmu_session_work *test_current(qmu_session *s) { return test_acquire(s); }
+static qmu_session_work *test_retain(qmu_session_work *w) { return w; }
+static void test_release(qmu_session_work *w) { (void)w; }
+static void test_invoke(qmu_session_work *w, void (*fn)(void *), void *ctx)
+{
+    (void)w;
+    fn(ctx);
+}
+static qmu_status test_set_mode_list(qmu_session *s, uint32_t port, const qmu_display_mode *modes, uint32_t count,
+                                     const qmu_display_settings *settings)
+{
+    (void)s;
+    if (ML.ret != QMU_OK) return ML.ret;
+    ML.calls++;
+    ML.port = port;
+    ML.count = count;
+    if (count <= QMU_DISPLAY_MODE_LIST_MAX) memcpy(ML.modes, modes, sizeof(*modes) * count);
+    ML.have_settings = settings != NULL;
+    if (settings) ML.settings = *settings;
+    return QMU_OK;
+}
+
+static unsigned failures, checks;
+static void check(bool ok, const char *what)
+{
+    checks++;
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) failures++;
+}
+
+static struct pvg_qmu_vt vt = {
+    .session_acquire_host_work = test_acquire,
+    .session_current_host_work = test_current,
+    .session_retain_host_work = test_retain,
+    .session_release_host_work = test_release,
+    .session_invoke_host_work = test_invoke,
+    .display_set_mode_list = test_set_mode_list,
+};
+
+/* a device as setup leaves it: the defaults, then the arguments */
+static PvgState *dev(const char *args)
+{
+    PvgState *s = calloc(1, sizeof(*s));
+    s->display_width = 1920;
+    s->display_height = 1080;
+    s->vram_size_mb = UNIQ_VGPU_ML_DEFAULT_VRAM_MB;
+    s->display_modes_follow = true;
+    s->panel_modes = true;
+    if (args && pvg_parse_args(s, args) != 0) {
+        free(s);
+        return NULL;
+    }
+    s->qmu_dev = (qmu_session *)&session_token;
+    s->display_ports = s->display_ports ? s->display_ports : 1;
+    return s;
+}
+
+static const qdp_display_mode panel_m[] = {
+    { 3840, 2160, 30.0 },  { 3840, 2160, 60.0 }, { 2560, 1440, 59.951 }, { 8192, 4320, 30.0 },
+    { 1920, 1080, 60.0 },  { 1920, 1080, 59.94 }, { 1920, 1080, 50.0 }, { 1280, 720, 60.0 }, { 720, 480, 59.94 },
+};
+static const qdp_display_attach panel = { .size = sizeof(qdp_display_attach), .nmodes = 9, .modes = panel_m,
+                                           .width_mm = 600, .height_mm = 340, .has_serial = true,
+                                           .serial = 16909060, .name = "DP2 PANEL" };
+
+static bool is_panel_list(void)
+{
+    static const uint32_t want[][2] = { { 3840, 2160 }, { 2560, 1440 }, { 1920, 1080 }, { 1280, 720 }, { 720, 480 } };
+    if (ML.port != 0 || ML.count != 5 || !ML.have_settings) return false;
+    for (uint32_t i = 0; i < 5; i++)
+        if (ML.modes[i].width != want[i][0] || ML.modes[i].height != want[i][1] || ML.modes[i].refresh_hz != 60.0)
+            return false;
+    return ML.settings.size_mm_width == 600.0f && ML.settings.size_mm_height == 340.0f && ML.settings.serial_num == 1;
+}
+
+int main(void)
+{
+    char what[512];
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    pvg_qvt = &vt;
+    const qdp_ui_info viewer = { .size = sizeof(qdp_ui_info), .width = 828, .height = 386 };
+
+    /* PM-10 */
+    PvgState *s = dev(NULL);
+    memset(&ML, 0, sizeof(ML));
+    int r = pvg_display_attach(s, 0, &panel);
+    snprintf(what, sizeof(what), "PM-10 attach(0) with the panel's 9 modes: %d; set_mode_list x%u, port %u, %u mode(s), "
+             "first %ux%u@%g, %.0fx%.0f mm", r, ML.calls, ML.port, ML.count, ML.modes[0].width, ML.modes[0].height,
+             ML.modes[0].refresh_hz, (double)ML.settings.size_mm_width, (double)ML.settings.size_mm_height);
+    check(r == 0 && ML.calls == 1 && is_panel_list(), what);
+
+    /* PM-11 */
+    unsigned c0 = ML.calls;
+    r = pvg_ui_info(s, &viewer);
+    snprintf(what, sizeof(what), "PM-11 a viewer's ui_info 828x386 under the panel list: %d (want -ENOTSUP), "
+             "set_mode_list calls +%u", r, ML.calls - c0);
+    check(r == -ENOTSUP && ML.calls == c0 && is_panel_list(), what);
+
+    /* PM-12 */
+    r = pvg_display_attach(s, 0, &panel);
+    snprintf(what, sizeof(what), "PM-12 attach(0) again (display-reconnect): %d, set_mode_list calls +%u", r,
+             ML.calls - c0);
+    check(r == 0 && ML.calls == c0 + 1 && is_panel_list(), what);
+
+    /* PM-13 */
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_reinstall_ui_info_mode_list(s, "pm-13 successor");
+    snprintf(what, sizeof(what), "PM-13 a re-created Session gets the panel list: %d, x%u, %u mode(s)", r, ML.calls,
+             ML.count);
+    check(r == 0 && ML.calls == 1 && is_panel_list(), what);
+    free(s);
+
+    /* PM-14 */
+    s = dev(NULL);
+    memset(&ML, 0, sizeof(ML));
+    const qdp_ui_info early = { .size = sizeof(qdp_ui_info), .width = 1600, .height = 900 };
+    int r0 = pvg_ui_info(s, &early);
+    bool early_ok = r0 == 0 && ML.calls == 1 && ML.count == 1 && ML.modes[0].width == 1600;
+    r = pvg_display_attach(s, 0, &panel);
+    bool attached = r == 0 && ML.calls == 2 && is_panel_list();
+    memset(&ML, 0, sizeof(ML));
+    int rr = pvg_reinstall_ui_info_mode_list(s, "pm-14 successor");
+    snprintf(what, sizeof(what), "PM-14 ui_info 1600x900 first (%d), then the panel (%d): the panel list; a reload "
+             "re-installs the panel list (%d, %u mode(s), first %ux%u)", r0, r, rr, ML.count, ML.modes[0].width,
+             ML.modes[0].height);
+    check(early_ok && attached && rr == 0 && ML.calls == 1 && is_panel_list(), what);
+    free(s);
+
+    /* PM-15 */
+    static const struct { const char *args; bool follows; } off[] = {
+        { "display-modes=fixed", false }, { "display-ppi=72", true }, { "panel-modes=off", true },
+    };
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        s = dev(off[i].args);
+        memset(&ML, 0, sizeof(ML));
+        r = s ? pvg_display_attach(s, 0, &panel) : -999;
+        unsigned calls = ML.calls;
+        int ru = s ? pvg_ui_info(s, &viewer) : -999;
+        snprintf(what, sizeof(what), "PM-15 %s: attach(0) %d (want -ENOTSUP), no list (%u calls); ui_info %d (%s)",
+                 off[i].args, r, calls, ru, off[i].follows ? "followed: 0" : "not followed: -ENOTSUP");
+        check(s && r == -ENOTSUP && calls == 0 && (off[i].follows ? ru == 0 : ru == -ENOTSUP), what);
+        free(s);
+    }
+    s = dev("panel-modes=maybe");
+    snprintf(what, sizeof(what), "PM-15 panel-modes=maybe refused at parsing (%s)", s ? "accepted" : "refused");
+    check(s == NULL, what);
+    free(s);
+    s = dev("panel-modes=on");
+    check(s && s->panel_modes, "PM-15 panel-modes=on accepted");
+    free(s);
+
+    /* PM-16 */
+    s = dev(NULL);
+    memset(&ML, 0, sizeof(ML));
+    ML.ret = QMU_ERROR;
+    r = pvg_display_attach(s, 0, &panel);
+    ML.ret = QMU_OK;
+    int ru = pvg_ui_info(s, &viewer);
+    snprintf(what, sizeof(what), "PM-16 QMetal refuses the panel list: %d (want -EIO); ui_info then followed: %d "
+             "(%u mode(s), %ux%u)", r, ru, ML.count, ML.modes[0].width, ML.modes[0].height);
+    check(r == -EIO && ru == 0 && ML.count == 1 && ML.modes[0].width == 828, what);
+    free(s);
+
+    /* PM-17 */
+    s = dev(NULL);
+    memset(&ML, 0, sizeof(ML));
+    static const qdp_display_mode unusable[] = { { 16385, 1024, 60.0 } };
+    qdp_display_attach bad = panel;
+    bad.nmodes = 1;
+    bad.modes = unusable;
+    int rb = pvg_display_attach(s, 0, &bad), rd0 = pvg_display_detach(s, 0);
+    snprintf(what, sizeof(what), "PM-17 detach(0) %d (want -ENOENT); a list with no usable size %d (want -EINVAL), "
+             "%u calls", rd0, rb, ML.calls);
+    check(rd0 == -ENOENT && rb == -EINVAL && ML.calls == 0, what);
+    free(s);
+
+    printf("SUMMARY pvg_panel_modes_test: %u checks, %u failure(s)\n", checks, failures);
+    return failures ? 1 : 0;
+}

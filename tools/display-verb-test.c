@@ -19,6 +19,13 @@
  *   DV-04 lines that do not parse answer "err usage: ..." and call nothing
  *   DV-05 128 modes are handed over; 129 are a usage error
  *   DV-06 a plugin of ABI 4, and an ABI-5 plugin without the operations: "err unsupported", nothing called
+ *   DV-07 (L130 PANEL-MODES-01) "display-reconnect": the --kms panel's guest list (its probe's, panel-modes.h) to
+ *         display_attach(0) - the primary display's monitor (qdp.h v5) - with the panel's mm, EDID serial and name;
+ *         "ok reconnected <n> mode(s) ..."; no panel: "err no panel..." and nothing called; plugin results -ENOTSUP
+ *         "err unsupported...", -ENODEV "err stopped", -EINVAL "err invalid..."; ABI 4: "err unsupported"; extra
+ *         words: "err usage: ..."
+ *   DV-08 the panel's list is offered once both are known - the probe's list and the plugin's setup - whichever
+ *         comes last; nothing before
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -187,6 +194,53 @@ int main(void)
     use(&tp_ops_none); clear();
     r = cmd("display 1 attach 1920x1080@60.000000");
     CHECK(TP.attaches == 0 && starts(r, "err unsupported"), "DV-06 ABI 5 without the operations: '%s'", r);
+
+    /* DV-07 */
+    use(&tp_ops); clear();
+    memset(&host_panel, 0, sizeof(host_panel));
+    host_panel_known = false;
+    r = cmd("display-reconnect");
+    CHECK(TP.attaches == 0 && starts(r, "err no panel"), "DV-07 no --kms panel: '%s', nothing called", r);
+    host_panel = (panel_list_t){ .n = 3, .modes = { { 3840, 2160, 30.0 }, { 2560, 1440, 59.951 }, { 1920, 1080, 60.0 } },
+                                 .mm_w = 600, .mm_h = 340, .edid = true, .serial = 16909060, .name = "DELL U2720Q" };
+    host_panel_known = true;
+    clear();
+    r = cmd("display-reconnect");
+    CHECK(TP.attaches == 1 && TP.port == 0 && TP.a.size >= sizeof(qdp_display_attach) && TP.a.nmodes == 3 &&
+          mode_is(0, 3840, 2160, 30.0) && mode_is(1, 2560, 1440, 59.951) && mode_is(2, 1920, 1080, 60.0) &&
+          TP.a.width_mm == 600 && TP.a.height_mm == 340 && TP.a.has_serial && TP.a.serial == 16909060u &&
+          !strcmp(TP.a.name, "DELL U2720Q") && starts(r, "ok reconnected 3 mode(s)"),
+          "DV-07 display_attach(%u) with %u modes, %ux%u mm, serial %u, name '%s'; reply '%s'", TP.port, TP.a.nmodes,
+          TP.a.width_mm, TP.a.height_mm, TP.a.serial, TP.a.name, r);
+    static const struct { int ret; const char *want; } res[] = {
+        { -ENOTSUP, "err unsupported" }, { -ENODEV, "err stopped" }, { -EINVAL, "err invalid" }, { -EIO, "err " },
+    };
+    for (size_t i = 0; i < sizeof(res) / sizeof(res[0]); i++) {
+        clear(); TP.ret = res[i].ret;
+        r = cmd("display-reconnect");
+        CHECK(TP.attaches == 1 && starts(r, res[i].want) && !starts(r, "err usage"), "DV-07 plugin %d: '%s'",
+              res[i].ret, r);
+    }
+    use(&tp_ops_v4); clear();
+    r = cmd("display-reconnect");
+    CHECK(TP.attaches == 0 && starts(r, "err unsupported"), "DV-07 ABI 4: '%s', nothing called", r);
+    use(&tp_ops); clear();
+    r = cmd("display-reconnect now");
+    CHECK(TP.attaches == 0 && starts(r, "err usage:"), "DV-07 extra words: '%s', nothing called", r);
+
+    /* DV-08 */
+    use(&tp_ops); clear();
+    plugin_set_up = false;
+    panel_modes_ready("probe");
+    int before = TP.attaches;
+    plugin_set_up = true;
+    panel_modes_ready("setup");
+    CHECK(before == 0 && TP.attaches == 1 && TP.port == 0 && TP.a.nmodes == 3, "DV-08 the probe's list before the "
+          "plugin's setup: nothing (%d); after it: one display_attach(%u) with %u modes", before, TP.port, TP.a.nmodes);
+    clear();
+    host_panel_known = false;
+    panel_modes_ready("probe");
+    CHECK(TP.attaches == 0, "DV-08 no panel list: nothing offered (%d)", TP.attaches);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

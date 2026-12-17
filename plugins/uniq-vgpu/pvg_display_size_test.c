@@ -290,8 +290,86 @@ static void test_slot_attach(void)
           "SA-03 width 65536, height 0, no mode, a short request: -EINVAL");
 }
 
+/* L130 PANEL-MODES-01: port 0's list from the attached panel's (a qdp v5 display_attach(0)).  Oracles:
+ * - the guest limits the plugin already applies to a UI size (pvg_ui_info_refusal, from the reference: VZ
+ *   validateWithError: 1..16384 per side; 16777216 pixels, the 64 MiB IOFBMemorySize; the guest edidInit pixel clock
+ *   ((h+10000)(w+10000)*refresh16 + 0x270fffff) / 0x27100000 <= 0x1000000) and its 60 Hz rule (design debt E1: another
+ *   rate needs the eee1 VBL period port) - so every panel size is offered once, at 60 Hz;
+ * - qmetal_unified.h qmu_display_set_mode_list: the first mode is the preferred one; at most
+ *   QMU_DISPLAY_MODE_LIST_MAX (128) are published (-[_PGDisplayNub testUpdateModeList:]: at most 0x80 entries);
+ * - the settings: QMetal's declared default serial 1, origin 0xffff,0xffff (none), scale 0 (pvg_display_settings_base,
+ *   the primary display's identity is kept); the size the panel's EDID gives (the connector's mm), else the UI path's
+ *   4.8 px/mm of the preferred mode. */
+static void test_panel_modes(void)
+{
+    static const qdp_display_mode m[] = {
+        { 3840, 2160, 30.0 },  { 3840, 2160, 60.0 }, { 2560, 1440, 59.951 }, { 8192, 4320, 30.0 },
+        { 1920, 1080, 60.0 },  { 1920, 1080, 59.94 }, { 1920, 1080, 50.0 }, { 1280, 720, 60.0 }, { 720, 480, 59.94 },
+    };
+    qdp_display_attach a = { .size = sizeof(a), .nmodes = sizeof(m) / sizeof(m[0]), .modes = m, .width_mm = 600,
+                             .height_mm = 340, .has_serial = true, .serial = 16909060, .name = "DELL U2720Q" };
+    qmu_display_mode out[QMU_DISPLAY_MODE_LIST_MAX];
+    qmu_display_settings st;
+    uint32_t n = 0, dropped = 99;
+    static const uint32_t want[][2] = { { 3840, 2160 }, { 2560, 1440 }, { 1920, 1080 }, { 1280, 720 }, { 720, 480 } };
+
+    int r = pvg_display_panel_modes(&a, out, &n, &st, &dropped);
+    bool ok = r == 0 && n == 5 && dropped == 1;
+    for (uint32_t i = 0; ok && i < 5; i++) {
+        ok = out[i].width == want[i][0] && out[i].height == want[i][1] && out[i].refresh_hz == 60.0 && out[i].flags == 0;
+    }
+    check(ok, "PM-01 panel list: each size once, in the panel's order (preferred first), at 60 Hz; 8192x4320 dropped "
+          "(%d, %u mode(s), %u dropped; first %ux%u@%g)", r, n, dropped, out[0].width, out[0].height, out[0].refresh_hz);
+    check(r == 0 && st.size_mm_width == 600.0f && st.size_mm_height == 340.0f && st.serial_num == 1 &&
+          st.origin_x == 0xffff && st.origin_y == 0xffff && st.scale_factor == 0,
+          "PM-01 settings: the panel's 600x340 mm (%.1fx%.1f), serial 1 (%u), no origin (%u,%u), scale 0",
+          (double)st.size_mm_width, (double)st.size_mm_height, st.serial_num, st.origin_x, st.origin_y);
+
+    qdp_display_attach bare = a;
+    bare.width_mm = 0;
+    r = pvg_display_panel_modes(&bare, out, &n, &st, &dropped);
+    check(r == 0 && st.size_mm_width == 3840.0f / 4.8f && st.size_mm_height == 2160.0f / 4.8f,
+          "PM-02 no physical size: the preferred 3840x2160 at 4.8 px/mm, float32 as the UI path (%.1fx%.1f mm)",
+          (double)st.size_mm_width, (double)st.size_mm_height);
+
+    static qdp_display_mode many[200];
+    for (uint32_t i = 0; i < 200; i++) {
+        many[i] = (qdp_display_mode){ 4000 - i, 1000, 60.0 };
+    }
+    qdp_display_attach big = { .size = sizeof(big), .nmodes = 128, .modes = many };
+    static qmu_display_mode out2[QMU_DISPLAY_MODE_LIST_MAX];
+    r = pvg_display_panel_modes(&big, out2, &n, &st, &dropped);
+    check(r == 0 && n == QMU_DISPLAY_MODE_LIST_MAX && out2[0].width == 4000 && out2[127].width == 3873,
+          "PM-03 128 distinct sizes: all %u kept in order (last %u)", n, out2[127].width);
+
+    static const qdp_display_mode none_ok[] = { { 16385, 1024, 60.0 }, { 8192, 4096, 60.0 } };
+    qdp_display_attach bad = { .size = sizeof(bad), .nmodes = 2, .modes = none_ok };
+    n = 77;
+    r = pvg_display_panel_modes(&bad, out, &n, &st, &dropped);
+    check(r == -EINVAL && dropped == 2, "PM-04 no size the guest can take: -EINVAL (%d), %u dropped", r, dropped);
+    qdp_display_attach empty = a, small = a, nul = a;
+    empty.nmodes = 0;
+    small.size = sizeof(small) - 1;
+    nul.modes = NULL;
+    check(pvg_display_panel_modes(&empty, out, &n, &st, &dropped) == -EINVAL &&
+          pvg_display_panel_modes(&small, out, &n, &st, &dropped) == -EINVAL &&
+          pvg_display_panel_modes(&nul, out, &n, &st, &dropped) == -EINVAL &&
+          pvg_display_panel_modes(NULL, out, &n, &st, &dropped) == -EINVAL,
+          "PM-04 no mode, a short request, no list, no request: -EINVAL");
+
+    /* the shared guest limits (the UI path's, now pvg_display_mode_refusal) */
+    check(!pvg_display_mode_refusal(3840, 2160, 60000) && !pvg_display_mode_refusal(16384, 1024, 60000) &&
+          !pvg_display_mode_refusal(1, 1, 60000), "PM-05 3840x2160, 16384x1024, 1x1 at 60 Hz: offered");
+    const char *r1 = pvg_display_mode_refusal(16385, 1024, 60000), *r2 = pvg_display_mode_refusal(4097, 4096, 60000),
+               *r3 = pvg_display_mode_refusal(16384, 1024, 576820), *r4 = pvg_display_mode_refusal(1920, 1080, 30000);
+    check(r1 && strstr(r1, "a side outside 1..16384") && r2 && strstr(r2, "more than 16777216 pixels") && r3 &&
+          strstr(r3, "pixel clock above the guest EDID limit") && r4 && strstr(r4, "only 60 Hz is offered"),
+          "PM-05 refusals: '%s', '%s', '%s', '%s'", r1 ? r1 : "-", r2 ? r2 : "-", r3 ? r3 : "-", r4 ? r4 : "-");
+}
+
 int main(void)
 {
+    test_panel_modes();
     test_slot_attach();
     test_unset();
     test_reference_default_is_4_3();

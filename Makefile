@@ -173,6 +173,14 @@ tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms
 tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread -Wl,--wrap=fopen
 
+# L130 PANEL-MODES-01: a DRM connector's guest list (panel-modes.h: the --kms panel's probe and disp-follow), on
+# synthetic connector records; no DRM device
+tools/panel-modes-test: tools/panel-modes-test.c panel-modes.h
+	$(CC) $(CFLAGS) -I. $(DRM_CFLAGS) -o $@ $< -lm
+.PHONY: panel-modes-test
+panel-modes-test: tools/panel-modes-test
+	tools/panel-modes-test
+
 # PANEL-HANDOVER-01: one --kms panel shared by several instances, moved by qdev-panelctl.  kms-panel-test: two sinks on one
 # device with a DRM-master model (production kms-sink.c, the cursor test's doubles); panel-owner-test: the display-owner
 # file and the control-socket primitives (panel-owner.c); panel-handover-test: production qdev-host.c instances in forked
@@ -371,6 +379,7 @@ uniq-vgpu-selftest: plugins/uniq-vgpu/uniq-vgpu.so plugins/uniq-vgpu/selftest
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --personality 0xeee1
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --arm64-route
 	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --display-ppi 72
+	plugins/uniq-vgpu/selftest plugins/uniq-vgpu/uniq-vgpu.so --panel-modes
 
 # Native unit test of the process-VM provider and the ordinary physical capture
 # (production pvg-process-vm.c / pvg-memory.c / pvg-dmabuf.c; no VM, GPU or
@@ -420,6 +429,13 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
+
+# L130 PANEL-MODES-01: production primary-display list from the --kms panel (display_attach(0), ui_info, reload)
+# with a capturing QMetal boundary double; no VM or GPU.
+.PHONY: uniq-vgpu-panel-modes-test
+uniq-vgpu-panel-modes-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-panel-modes-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE="$(QMETAL_INCLUDE)" VFU_PREFIX="$(VFU_PREFIX)" bash plugins/uniq-vgpu/run_panel_modes_test.sh
 
 # Production slot attach/replacement/replay with a capturing QMetal boundary double; no VM or GPU.
 .PHONY: uniq-vgpu-slot-origin-test
