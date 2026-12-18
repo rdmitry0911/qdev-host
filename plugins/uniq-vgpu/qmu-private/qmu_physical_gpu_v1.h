@@ -11,6 +11,12 @@
  * GPU that selector names, or fails closed; it never moves to another GPU.  A selector that names no GPU, or more than
  * one, refuses the Session (qmu_create* returns NULL): there is no fallback.
  *
+ * probe_selector(sel): whether a Session created with this selector would find its GPU, without creating one: 0 when
+ * sel is none (NULL / "") or names exactly one physical device of a fresh VkInstance (created and destroyed here; no
+ * Device, no Session); -ENODEV when it names none or more than one (or no instance can be created); -EINVAL when it
+ * is malformed.  A host checks a reload target with it BEFORE it suspends or tears down the live Session, so a wrong
+ * selector never takes the guest's GPU down; the creation still decides (the device set may change in between).
+ *
  * query_identity(s, out): the Session's current physical device and its loss state.  The caller sets out->version =
  * QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION and out->struct_size = sizeof(*out); any other prefix, a NULL argument, or a
  * Session without a native layer returns -EINVAL and leaves *out untouched.  device_lost is the Device's native loss
@@ -39,6 +45,7 @@ struct qmu_physical_identity_v1 {
 struct qmu_private_physical_gpu_v1 {
     uint32_t version, struct_size;
     int (*set_thread_selector)(const char *sel);
+    int (*probe_selector)(const char *sel);
     int (*query_identity)(qmu_session *s, struct qmu_physical_identity_v1 *out);
 };
 #if defined(__GNUC__)

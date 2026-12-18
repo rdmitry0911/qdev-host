@@ -39,9 +39,6 @@ bool pvg_gpu_selector_valid(const char *sel);
  * malformed selector after ",gpu="; nothing is returned then. */
 int pvg_reload_target_split(const char *token, char **path_out, char **gpu_out);
 
-/* Superseded (G1-R-HOLD-1): still called by uniq-vgpu.c until the GREEN change; removed there. */
-void pvg_gpu_selector_apply(const char *sel, char **prev_out);
-
 /* Creates a Session on the GPU of sel: api->set_thread_selector(sel), *out = create(arg), set_thread_selector(NULL)
  * (also when create returns NULL), all on the calling thread.  sel NULL or "": create(arg) alone, api not used.
  * Returns 0 (*out = create's result), -ENOTSUP when sel is given and api is NULL (the instance has no explicit

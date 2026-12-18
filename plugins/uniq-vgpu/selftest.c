@@ -885,6 +885,12 @@ int main(int argc, char **argv)
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--reload-unloadable")) reload_unloadable = argv[i + 1];
     }
+    /* --reload-gpu (with --reload CYCLES GOLDEN, GOLDEN exporting qmu_get_private_physical_gpu_v1): step 10h,
+     * B13-G1/G4 - the reload target's ",gpu=SEL" suffix and the backend report's physical-GPU tokens. */
+    bool reload_gpu = false;
+    for (int i = 1; i < argc; i++) {
+        reload_gpu |= !strcmp(argv[i], "--reload-gpu");
+    }
     /* --reload-ppi-noexport N : boot with display-ppi=N and, in step 10g, reload to a bindable successor
      * (a copy of GOLDEN) without qmu_display_set_mode_list (D-ARM64-DISPLAY-PHYSICAL-SIZE). */
     unsigned reload_ppi_noexport = 0;
@@ -2594,6 +2600,92 @@ int main(int argc, char **argv)
                               "unloadable successor: the next transparent reload hands the live state over (rc=%d, "
                               "protocol %u, FIFO_READ %u)", rg, rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
                         free(good);
+                    }
+                    if (reload_gpu) {
+                        /* 10h. B13-G1-GPU-SELECT-01 / B13-G4-PHYS-IDENTITY-01 (lane L130): a reload target may end in
+                         * ",gpu=SEL"; the plugin passes SEL to the successor's qmu_get_private_physical_gpu_v1 as the
+                         * creating thread's selector (never the environment).  On the test ICD (one GPU): a malformed
+                         * suffix is refused before anything is loaded; a foreign deviceUUID is refused by the
+                         * successor's probe_selector before any suspend or teardown (the live Session keeps serving);
+                         * the ICD's own deviceUUID is accepted; the report names the Session's GPU throughout. */
+                        char own[64] = "", path0[512] = "", path1[512] = "", tgt[700], uu[64] = "";
+                        long rl0 = -1, rl1 = -2;
+                        const char *gp;
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        gp = strstr(rep, "gpu_uuid=");
+                        if (gp) sscanf(gp + 9, "%63s", own);
+                        CHECK(gp && strlen(own) == 36 && strstr(rep, " device_lost=0 "),
+                              "10h: the report names the Session's GPU (gpu_uuid=%s) and device_lost=0 (%.160s)", own,
+                              gp ? gp : rep);
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path0); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl0 = atol(p + 8); }
+                        const uint32_t pos = rd(PVG_REG_FIFO_READ);
+                        char m81[64], m82[64], m83[64], m84[64];
+                        char *bad = mint_instance(reload_golden, sib, 81, root, m81, sizeof(m81));
+                        snprintf(tgt, sizeof(tgt), "%s,gpu=gpu0", bad ? bad : "-");
+                        r = ops->quiesce(priv);
+                        int rm = bad ? ops->reload(priv, tgt, 0) : 0;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path1); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl1 = atol(p + 8); }
+                        CHECK(bad && rm == -EINVAL && !strcmp(path0, path1) && rl1 == rl0,
+                              "10h: a malformed ,gpu= suffix is refused before any load or teardown (rc=%d, %s, reloads "
+                              "%ld -> %ld)", rm, path1, rl0, rl1);
+                        char *foreign = mint_instance(reload_golden, sib, 82, root, m82, sizeof(m82));
+                        snprintf(tgt, sizeof(tgt), "%s,gpu=ffffffff-ffff-ffff-ffff-fffffffffffe", foreign ? foreign : "-");
+                        r = ops->quiesce(priv);
+                        int rf = foreign ? ops->reload(priv, tgt, 0) : 0;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        path1[0] = '\0';
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path1); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl1 = atol(p + 8); }
+                        gp = strstr(rep, "gpu_uuid=");
+                        uu[0] = '\0';
+                        if (gp) sscanf(gp + 9, "%63s", uu);
+                        CHECK(foreign && rf == -ENODEV && !strcmp(path0, path1) && rl1 == rl0 && !strcmp(uu, own) &&
+                              strstr(rep, "names no single GPU of the successor"),
+                              "10h: a foreign deviceUUID is refused by the successor's own matcher before any suspend or "
+                              "teardown; %s keeps serving on its GPU (rc=%d, served %s, reloads %ld -> %ld, gpu_uuid=%s)",
+                              path0, rf, path1, rl0, rl1, uu);
+                        CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos,
+                              "10h: after the refusal the state is the same (protocol %u, FIFO_READ %u, was %u)",
+                              rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), pos);
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6ffd };
+                        memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
+                        wr(PVG_REG_FIFO_WRITE, pos + 12);
+                        CHECK(wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
+                              "10h: the live Session consumes new work (FIFO_READ %u)", rd(PVG_REG_FIFO_READ));
+                        char *mine = mint_instance(reload_golden, sib, 83, root, m83, sizeof(m83));
+                        snprintf(tgt, sizeof(tgt), "%s,gpu=%s", mine ? mine : "-", own);
+                        r = ops->quiesce(priv);
+                        int ro = mine ? ops->reload(priv, tgt, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        path1[0] = '\0';
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path1); }
+                        gp = strstr(rep, "gpu_uuid=");
+                        uu[0] = '\0';
+                        if (gp) sscanf(gp + 9, "%63s", uu);
+                        char want_path[600];
+                        snprintf(want_path, sizeof(want_path), "path=%s", mine ? mine : "-");
+                        CHECK(mine && ro == 0 && !strcmp(path1, want_path) && !strcmp(uu, own) &&
+                              rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos + 12,
+                              "10h: the own deviceUUID is accepted: served %s (the path without the suffix), gpu_uuid=%s, "
+                              "state handed over (rc=%d, protocol %u, FIFO_READ %u)", path1, uu, ro,
+                              rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
+                        char *plain = mint_instance(reload_golden, sib, 84, root, m84, sizeof(m84));
+                        r = ops->quiesce(priv);
+                        int rp = plain ? ops->reload(priv, plain, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        gp = strstr(rep, "gpu_uuid=");
+                        uu[0] = '\0';
+                        if (gp) sscanf(gp + 9, "%63s", uu);
+                        CHECK(plain && rp == 0 && !strcmp(uu, own) && strstr(rep, " device_lost=0 "),
+                              "10h: a reload without a suffix keeps the live selector (rc=%d, gpu_uuid=%s)", rp, uu);
+                        free(bad); free(foreign); free(mine); free(plain);
                     }
                     if (reload_ppi_noexport) {
                         /* 10g. D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): with display-ppi a

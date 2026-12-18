@@ -29,9 +29,10 @@ static int stub_set(const char *sel)
     g_strlcpy(stub_sel, sel ? sel : "", sizeof stub_sel);
     return 0;
 }
+static int stub_probe(const char *sel) { (void)sel; return 0; }
 static int stub_query(qmu_session *s, struct qmu_physical_identity_v1 *o) { (void)s; (void)o; return -EINVAL; }
 static const struct qmu_private_physical_gpu_v1 stub_api = {
-    QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION, sizeof(struct qmu_private_physical_gpu_v1), stub_set, stub_query };
+    QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION, sizeof(struct qmu_private_physical_gpu_v1), stub_set, stub_probe, stub_query };
 static void *stub_create(void *arg)
 {
     creates++;

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <glib.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 static int hex_value(char c)
@@ -87,26 +88,39 @@ int pvg_reload_target_split(const char *token, char **path_out, char **gpu_out)
     return 0;
 }
 
-void pvg_gpu_selector_apply(const char *sel, char **prev_out)
-{
-    if (prev_out) {
-        const char *old = getenv("QMU_GPU");
-        *prev_out = old ? g_strdup(old) : NULL;
-    }
-    if (sel && *sel) setenv("QMU_GPU", sel, 1);
-    else unsetenv("QMU_GPU");
-}
-
 int pvg_gpu_create_with_selector(const struct qmu_private_physical_gpu_v1 *api, const char *sel,
                                  void *(*create)(void *arg), void *arg, void **out)
 {
-    (void)api; (void)sel; (void)create; (void)arg;   /* RED */
-    if (out) *out = NULL;
-    return -EINVAL;
+    if (!out || !create) return -EINVAL;
+    *out = NULL;
+    if (!sel || !*sel) {
+        *out = create(arg);
+        return 0;
+    }
+    if (!api) return -ENOTSUP;               /* the instance cannot select: never the default GPU instead */
+    if (!pvg_gpu_selector_valid(sel) || api->set_thread_selector(sel) != 0) return -EINVAL;
+    *out = create(arg);
+    (void)api->set_thread_selector(NULL);    /* the Session recorded it; nothing else on this thread inherits it */
+    return 0;
 }
 
 void pvg_gpu_report_tokens(const struct qmu_physical_identity_v1 *id, char *buf, size_t len)
 {
-    (void)id;   /* RED */
-    if (buf && len) buf[0] = '\0';
+    if (!buf || !len) return;
+    if (!id) {
+        g_snprintf(buf, len, "gpu_uuid=? gpu_pci=? device_lost=?");
+        return;
+    }
+    const uint8_t *u = id->device_uuid;
+    char pci[24];
+    if (id->has_pci) {
+        g_snprintf(pci, sizeof pci, "%04x:%02x:%02x.%x", id->pci_domain, id->pci_bus, id->pci_device, id->pci_function);
+    } else {
+        g_strlcpy(pci, "none", sizeof pci);
+    }
+    g_snprintf(buf, len,
+               "gpu_uuid=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x gpu_pci=%s "
+               "gpu_vendor=0x%04x gpu_device=0x%04x gpu_driver=%u/0x%08x device_lost=%u",
+               u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15],
+               pci, id->vendor_id, id->device_id, id->driver_id, id->driver_version, id->device_lost ? 1u : 0u);
 }

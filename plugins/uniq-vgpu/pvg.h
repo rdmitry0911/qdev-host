@@ -39,6 +39,7 @@
 #include "qmu-private/qmu_ordinary_physical_capture_v2.h"
 #include "qmu-private/qmu_ordinary_physical_comparison_v1.h"
 #include "qmu-private/qmu_ordinary_task_memory_v1.h"
+#include "qmu-private/qmu_physical_gpu_v1.h"
 
 /* Declared in QMetal's C++ qmu_vulkan.h, which C cannot include. Forward it
  * here so the backend vtable below can take its exact type. */
@@ -84,6 +85,7 @@ struct pvg_qmu_vt {
     __typeof__(qmu_session_retain_host_work)                          *session_retain_host_work;
     __typeof__(qmu_get_private_mapped_transport_v1)                   *get_private_mapped_transport_v1;
     __typeof__(qmu_get_private_guest_ram_region_v1)                   *get_private_guest_ram_region_v1;
+    __typeof__(qmu_get_private_physical_gpu_v1)                       *get_private_physical_gpu_v1;
     __typeof__(qmu_get_private_ordinary_physical_capture_v2)          *get_private_ordinary_physical_capture_v2;
     __typeof__(qmu_get_private_ordinary_physical_comparison_v1)       *get_private_ordinary_physical_comparison_v1;
     __typeof__(qmu_get_private_ordinary_task_memory_v1)               *get_private_ordinary_task_memory_v1;
@@ -217,6 +219,7 @@ _Static_assert(QMU_LOG_SHARED_WITH_ML_FALLBACK == PVG_QMU_LOG_SHARED_WITH_ML_FAL
 #define qmu_session_retain_host_work                         (pvg_qvt->session_retain_host_work)
 #define qmu_get_private_mapped_transport_v1                  (pvg_qvt->get_private_mapped_transport_v1)
 #define qmu_get_private_guest_ram_region_v1                  (pvg_qvt->get_private_guest_ram_region_v1)
+#define qmu_get_private_physical_gpu_v1                      (pvg_qvt->get_private_physical_gpu_v1)
 #define qmu_get_private_ordinary_physical_capture_v2         (pvg_qvt->get_private_ordinary_physical_capture_v2)
 #define qmu_get_private_ordinary_physical_comparison_v1      (pvg_qvt->get_private_ordinary_physical_comparison_v1)
 #define qmu_get_private_ordinary_task_memory_v1              (pvg_qvt->get_private_ordinary_task_memory_v1)
@@ -519,6 +522,10 @@ typedef struct PvgState {
     bool mapped_transport_installed;
     const struct qmu_private_guest_ram_region_v1 *guest_ram_region_peer;
     bool guest_ram_region_installed;
+    /* B13-G1/G4: the loaded instance's physical-GPU table (NULL: absent), and the selector a reload's new Session is
+     * created on (",gpu=SEL"; NULL: the live Session's gpu_selector), set only inside the reload body */
+    const struct qmu_private_physical_gpu_v1 *physical_gpu_peer;
+    const char *reload_gpu_selector;
 
     PvgMemory mem;
 

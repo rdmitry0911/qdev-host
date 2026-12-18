@@ -200,6 +200,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
     struct { const char *name; void **slot; } o[] = {
         { "qmu_get_private_mapped_transport_v1",              (void **)&vt->get_private_mapped_transport_v1 },
         { "qmu_get_private_guest_ram_region_v1",              (void **)&vt->get_private_guest_ram_region_v1 },
+        { "qmu_get_private_physical_gpu_v1",                  (void **)&vt->get_private_physical_gpu_v1 },
         { "qmu_get_private_ordinary_physical_capture_v2",     (void **)&vt->get_private_ordinary_physical_capture_v2 },
         { "qmu_get_private_ordinary_physical_comparison_v1",  (void **)&vt->get_private_ordinary_physical_comparison_v1 },
         { "qmu_get_private_ordinary_task_memory_v1",          (void **)&vt->get_private_ordinary_task_memory_v1 },
@@ -3046,6 +3047,18 @@ static int pvg_negotiate_peers(PvgState *s)
         }
         s->guest_ram_region_peer = api;
     }
+    /* B13-G1/G4: optional; a mismatched present table fails realize as the other peers do */
+    s->physical_gpu_peer = NULL;
+    if (qmu_get_private_physical_gpu_v1) {
+        const struct qmu_private_physical_gpu_v1 *api = qmu_get_private_physical_gpu_v1();
+
+        if (!api || api->version != QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION || api->struct_size != sizeof(*api) ||
+            !api->set_thread_selector || !api->query_identity) {
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: Mismatched private physical-GPU peer\n");
+            return -ENOTSUP;
+        }
+        s->physical_gpu_peer = api;
+    }
     return 0;
 }
 
@@ -3808,6 +3821,30 @@ typedef struct PvgSlotsRestart {
     bool handover;
 } PvgSlotsRestart;
 
+/* B13-G1: the create call pvg_gpu_create_with_selector runs with the thread's selector set */
+struct pvg_create_args {
+    PvgState *s;
+    const qmu_extended_config *config;
+    const qmu_extended_callbacks *callbacks;
+#ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
+    const qmu_display_port_callbacks *port_callbacks;
+#else
+    const void *port_callbacks;
+#endif
+};
+
+static void *pvg_create_qmu_session(void *arg)
+{
+    const struct pvg_create_args *a = arg;
+#ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
+    return a->s->slot_frames
+        ? pvg_qvt->create_extended_display_ports(a->config, a->callbacks, a->port_callbacks)
+        : qmu_create_extended(a->config, a->callbacks);
+#else
+    return qmu_create_extended(a->config, a->callbacks);
+#endif
+}
+
 static int pvg_create_session(PvgState *s)
 {
     qmu_extended_callbacks callbacks = {
@@ -3928,16 +3965,30 @@ static int pvg_create_session(PvgState *s)
     }
     /* L118 U6b-1 R2: with display-ports > 1 the per-port display callback record (slot frames) given to
      * qmu_create_extended_display_ports (L124 U3 R2); port 0's legacy members unchanged.  Otherwise, as before. */
+    struct pvg_create_args create_args = { s, &config, &callbacks, NULL };
 #ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
     qmu_display_port_callbacks port_callbacks;
     pvg_display_callbacks(s, &port_callbacks);
-    s->qmu_dev = s->slot_frames
-        ? pvg_qvt->create_extended_display_ports(&config, &callbacks, &port_callbacks)
-        : qmu_create_extended(&config, &callbacks);
+    create_args.port_callbacks = &port_callbacks;
 #else
     pvg_display_callbacks(s, NULL);
-    s->qmu_dev = qmu_create_extended(&config, &callbacks);
 #endif
+    /* B13-G1-GPU-SELECT-01: the Session opens the GPU of the reload's ",gpu=" or the live selector (gpu=), set as this
+     * thread's explicit selector around the create (never the environment: G1-R-HOLD-1) */
+    {
+        const char *sel = s->reload_gpu_selector ? s->reload_gpu_selector : s->gpu_selector;
+        void *dev = NULL;
+        const int sr = pvg_gpu_create_with_selector(s->physical_gpu_peer, sel, pvg_create_qmu_session, &create_args,
+                                                    &dev);
+        if (sr) {
+            pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: gpu=%s %s: no Session (no fallback to another GPU)\n", sel,
+                    sr == -ENOTSUP ? "needs qmu_get_private_physical_gpu_v1, which this libmlapi does not export"
+                                   : "refused by the library's selector");
+            return sr;
+        }
+        s->qmu_dev = dev;
+        if (sel && dev) pvg_log(s, "[uniq-vgpu-ml] Session created on the GPU selector %s\n", sel);
+    }
     if (!s->qmu_dev) {
         pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: Failed to create qmetal device\n");
         return -ENODEV;
@@ -4047,7 +4098,6 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         return r;
     }
     /* B13-G1-GPU-SELECT-01: the first Session's GPU; setup runs before any QMetal thread exists */
-    if (s->gpu_selector) pvg_gpu_selector_apply(s->gpu_selector, NULL);   /* else QMU_GPU stays as the host set it */
     if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) ||
         !env->host_ops || env->host_ops->size < offsetof(qdp_host_ops, log) + sizeof(env->host_ops->log) ||
         !env->host_ops->irq_trigger || !env->host_ops->frame_ready ||
@@ -6252,7 +6302,7 @@ static int pvg_reload_a64v_guard(PvgState *s, const struct pvg_qmu_vt *nvt, cons
  * display-ppi also qmu_display_set_mode_list, which every new Session then needs).  A
  * copy that dlopen'ed but failed the bind stays mapped (it is never used, and its
  * constructors already ran; this is the previous behaviour). */
-static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
+static int pvg_reload_preload(PvgState *s, const char *new_path, const char *gpu, void **ns_out,
                               struct pvg_qmu_vt *nvt, long *lmid_out)
 {
     const char *miss = NULL;
@@ -6337,6 +6387,26 @@ static int pvg_reload_preload(PvgState *s, const char *new_path, void **ns_out,
             return -ENOSYS;
         }
     }
+    /* B13-G1-GPU-SELECT-01: the successor's Session will be created on gpu (the reload's ",gpu=" or the live
+     * selector).  Its own matcher answers whether that GPU is there, here, before any suspend or teardown: a wrong
+     * selector, or a successor without the explicit selector, is refused and the live Session keeps serving (else
+     * the Session create would fail after the teardown and leave the device down). */
+    if (gpu) {
+        const struct qmu_private_physical_gpu_v1 *api =
+            nvt->get_private_physical_gpu_v1 ? nvt->get_private_physical_gpu_v1() : NULL;
+        const bool exact = api && api->version == QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION &&
+                           api->struct_size == sizeof(*api) && api->probe_selector && api->set_thread_selector &&
+                           api->query_identity;
+        const int pr = exact ? api->probe_selector(gpu) : -ENOSYS;
+        if (pr) {
+            g_snprintf(s->last_reload_error, sizeof(s->last_reload_error), "gpu=%s %s in %s", gpu,
+                       pr == -ENOSYS ? "needs qmu_get_private_physical_gpu_v1 (exact v1), absent"
+                       : pr == -EINVAL ? "is malformed for the successor" : "names no single GPU of the successor",
+                       new_path);
+            pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s\n", s->last_reload_error);
+            return pr == -ENOSYS ? -ENOSYS : -ENODEV;
+        }
+    }
     r = pvg_reload_a64v_guard(s, nvt, new_path);
     if (r) {
         return r;
@@ -6409,7 +6479,7 @@ static int pvg_reload_load_and_create(PvgState *s, const char *new_path)
     struct pvg_qmu_vt nvt;
     void *ns = NULL;
     long lmid = -1;
-    int r = pvg_reload_preload(s, new_path, &ns, &nvt, &lmid);
+    int r = pvg_reload_preload(s, new_path, s->gpu_selector, &ns, &nvt, &lmid);
 
     return r ? r : pvg_reload_adopt_and_create(s, new_path, ns, &nvt, lmid);
 }
@@ -6513,7 +6583,7 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
      * suspended or destroyed, the current Session keeps serving the guest, and the
      * reason is kept for the backend report and the host's reply. */
     s->last_reload_error[0] = '\0';
-    r = pvg_reload_preload(s, new_path, &pre_ns, &pre_vt, &pre_lmid);
+    r = pvg_reload_preload(s, new_path, gpu ? gpu : s->gpu_selector, &pre_ns, &pre_vt, &pre_lmid);
     if (r) {
         if (s->qmu_dev) {
             pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK: reload of %s refused before any teardown (%s): "
@@ -6601,22 +6671,19 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     }
     g_assert(!s->qmu_dev);
 
-    /* B13-G1-GPU-SELECT-01: the new Session opens the GPU of ",gpu=SEL"; without it QMU_GPU is left as it is, so
-     * the new Session keeps the live Session's selector */
-    char *prev_gpu = NULL;
+    /* B13-G1-GPU-SELECT-01: the new Session opens the GPU of ",gpu=SEL" (none: the live Session's selector).  The
+     * selector is cleared before any rollback, which re-creates the previous Session on its own selector. */
     if (gpu) {
-        pvg_gpu_selector_apply(gpu, &prev_gpu);
         pvg_log(s, "[uniq-vgpu-ml][reload] new Session GPU selector %s (was %s)\n", gpu,
-                prev_gpu ? prev_gpu : "default");
+                s->gpu_selector ? s->gpu_selector : "default");
     }
+    s->reload_gpu_selector = gpu;
     r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid);
-    if (r && gpu) {
-        pvg_gpu_selector_apply(prev_gpu, NULL);   /* a rollback re-creates the previous Session on its GPU */
-    } else if (!r && gpu) {
+    s->reload_gpu_selector = NULL;
+    if (!r && gpu) {
         g_free(s->gpu_selector);
         s->gpu_selector = g_strdup(gpu);
     }
-    g_free(prev_gpu);
     if (!r && blob) {
         r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
         if (r && old_path) {
@@ -6844,16 +6911,27 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      * precede the first quoted value, so qdev-host repeats them next to irqs / irqs dropped */
     pvg_irq_line_irq_report(&line, irq, sizeof(irq));
     pthread_mutex_lock(&s->backing_lock);
+    /* B13-G4-PHYS-IDENTITY-01: the Session's own physical GPU and loss latch (structured tokens, before path=) */
+    char gpu[192];
+    {
+        struct qmu_physical_identity_v1 id;
+        memset(&id, 0, sizeof id);
+        id.version = QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION;
+        id.struct_size = sizeof id;
+        const bool have = s->qmu_dev && s->physical_gpu_peer &&
+                          s->physical_gpu_peer->query_identity(s->qmu_dev, &id) == 0;
+        pvg_gpu_report_tokens(have ? &id : NULL, gpu, sizeof gpu);
+    }
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
-               " state_handover=%d handover_flush=%d %s path=%s %s banner='%s' last_reload_error='%s'",
+               " state_handover=%d handover_flush=%d %s %s path=%s %s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
                (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
                 pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               intx, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
+               intx, gpu, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }
