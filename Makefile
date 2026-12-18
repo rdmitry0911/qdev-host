@@ -36,9 +36,9 @@ QMETAL_INCLUDE ?=
 QMETAL_LIBDIR ?=
 QMETAL_RPATH ?= $(QMETAL_LIBDIR)
 UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c \
-                 pvg-display-size.c)
+                 pvg-display-size.c pvg-gpu-select.c)
 UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plugins/uniq-vgpu/pvg-intx.h \
-                 plugins/uniq-vgpu/pvg-display-size.h plugins/uniq-vgpu/pvg-protocol.h \
+                 plugins/uniq-vgpu/pvg-display-size.h plugins/uniq-vgpu/pvg-gpu-select.h plugins/uniq-vgpu/pvg-protocol.h \
                  plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h \
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
@@ -429,6 +429,11 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
+# Native test of the plugin's GPU selector (B13-G1-GPU-SELECT-01): production pvg-gpu-select.c
+plugins/uniq-vgpu/pvg_gpu_select_test: plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c plugins/uniq-vgpu/pvg-gpu-select.h
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -o $@ plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c $(GLIB_ONLY_CFLAGS) $(GLIB_ONLY_LIBS)
+uniq-vgpu-gpu-select-test: plugins/uniq-vgpu/pvg_gpu_select_test
+	plugins/uniq-vgpu/pvg_gpu_select_test
 
 # L130 PANEL-MODES-01: production primary-display list from the --kms panel (display_attach(0), ui_info, reload)
 # with a capturing QMetal boundary double; no VM or GPU.
@@ -502,4 +507,4 @@ distclean: clean
 
 PREFIX ?= /usr/local
 comma := ,
-.PHONY: all clean distclean install vfu uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test uniq-vgpu-protocol-test ui-info-reply-test qemu-audio-p2p-test
+.PHONY: all clean distclean install vfu uniq-vgpu-gpu-select-test uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test uniq-vgpu-protocol-test ui-info-reply-test qemu-audio-p2p-test
