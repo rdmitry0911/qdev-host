@@ -887,9 +887,10 @@ int main(int argc, char **argv)
     }
     /* --reload-gpu (with --reload CYCLES GOLDEN, GOLDEN exporting qmu_get_private_physical_gpu_v1): step 10h,
      * B13-G1/G4 - the reload target's ",gpu=SEL" suffix and the backend report's physical-GPU tokens. */
-    bool reload_gpu = false;
+    bool reload_gpu = false, reload_gpu_absent = false;
     for (int i = 1; i < argc; i++) {
         reload_gpu |= !strcmp(argv[i], "--reload-gpu");
+        reload_gpu_absent |= !strcmp(argv[i], "--reload-gpu-absent");   /* 10i: GOLDEN WITHOUT the table */
     }
     /* --reload-ppi-noexport N : boot with display-ppi=N and, in step 10g, reload to a bindable successor
      * (a copy of GOLDEN) without qmu_display_set_mode_list (D-ARM64-DISPLAY-PHYSICAL-SIZE). */
@@ -2686,6 +2687,49 @@ int main(int argc, char **argv)
                         CHECK(plain && rp == 0 && !strcmp(uu, own) && strstr(rep, " device_lost=0 "),
                               "10h: a reload without a suffix keeps the live selector (rc=%d, gpu_uuid=%s)", rp, uu);
                         free(bad); free(foreign); free(mine); free(plain);
+                    }
+                    if (reload_gpu_absent) {
+                        /* 10i. B13-G1/G4 degraded peer: GOLDEN does not export qmu_get_private_physical_gpu_v1 (a
+                         * libmlapi before the G1/G4 unit).  The report says it does not know the GPU; a ",gpu=" reload
+                         * is refused by the preload before any suspend or teardown (no fallback to the default GPU);
+                         * a reload without a selector works as before. */
+                        char path0[512] = "", path1[512] = "", tgt[700], m85[64], m86[64];
+                        long rl0 = -1, rl1 = -2;
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        CHECK(strstr(rep, " gpu_uuid=? gpu_pci=? device_lost=? path=") != NULL,
+                              "10i: without the table the report says gpu_uuid=? gpu_pci=? device_lost=? before path= "
+                              "(%.200s)", strstr(rep, "gpu_uuid") ? strstr(rep, "gpu_uuid") : rep);
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path0); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl0 = atol(p + 8); }
+                        const uint32_t pos = rd(PVG_REG_FIFO_READ);
+                        char *sel = mint_instance(reload_golden, sib, 85, root, m85, sizeof(m85));
+                        snprintf(tgt, sizeof(tgt), "%s,gpu=0000:01:00.0", sel ? sel : "-");
+                        r = ops->quiesce(priv);
+                        int rs = sel ? ops->reload(priv, tgt, 0) : 0;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path1); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl1 = atol(p + 8); }
+                        CHECK(sel && rs == -ENOSYS && !strcmp(path0, path1) && rl1 == rl0 &&
+                              strstr(rep, "needs qmu_get_private_physical_gpu_v1"),
+                              "10i: a ,gpu= reload to a successor without the table is refused before any suspend or "
+                              "teardown (rc=%d, %s, reloads %ld -> %ld)", rs, path1, rl0, rl1);
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6ffc };
+                        memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
+                        wr(PVG_REG_FIFO_WRITE, pos + 12);
+                        CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
+                              "10i: the live Session is untouched and consumes new work (protocol %u, FIFO_READ %u)",
+                              rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ));
+                        char *plain = mint_instance(reload_golden, sib, 86, root, m86, sizeof(m86));
+                        r = ops->quiesce(priv);
+                        int rp = plain ? ops->reload(priv, plain, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        CHECK(plain && rp == 0 && strstr(rep, " gpu_uuid=? gpu_pci=? device_lost=? path=") &&
+                              rd(PVG_REG_FIFO_READ) == pos + 12,
+                              "10i: a reload without a selector works as before (rc=%d, FIFO_READ %u)", rp,
+                              rd(PVG_REG_FIFO_READ));
+                        free(sel); free(plain);
                     }
                     if (reload_ppi_noexport) {
                         /* 10g. D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): with display-ppi a
