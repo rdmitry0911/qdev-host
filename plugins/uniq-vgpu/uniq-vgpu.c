@@ -6671,8 +6671,10 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     }
     g_assert(!s->qmu_dev);
 
-    /* B13-G1-GPU-SELECT-01: the new Session opens the GPU of ",gpu=SEL" (none: the live Session's selector).  The
-     * selector is cleared before any rollback, which re-creates the previous Session on its own selector. */
+    /* B13-G1-GPU-SELECT-01: the new Session opens the GPU of ",gpu=SEL" (none: the live Session's selector).  SEL is
+     * pending (reload_gpu_selector, this create only); s->gpu_selector stays the previous Session's until the reload
+     * succeeds, so a same-blob rollback re-creates the previous Session on its own selector (audit HOLD
+     * 20261218T013525Z, selftest 10j).  It is committed with the path and the reload count below. */
     if (gpu) {
         pvg_log(s, "[uniq-vgpu-ml][reload] new Session GPU selector %s (was %s)\n", gpu,
                 s->gpu_selector ? s->gpu_selector : "default");
@@ -6680,10 +6682,6 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     s->reload_gpu_selector = gpu;
     r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid);
     s->reload_gpu_selector = NULL;
-    if (!r && gpu) {
-        g_free(s->gpu_selector);
-        s->gpu_selector = g_strdup(gpu);
-    }
     if (!r && blob) {
         r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
         if (r && old_path) {
@@ -6737,6 +6735,10 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     s->reload_count++;
     g_free(s->qmu_path);
     s->qmu_path = g_strdup(new_path);
+    if (gpu) {
+        g_free(s->gpu_selector);
+        s->gpu_selector = g_strdup(gpu);
+    }
 
     pvg_log(s, "[uniq-vgpu-ml][reload] RELOAD #%" PRIu64 " OK -> %s lmid=%ld "
             "handshake_gen=%" PRIu64 " qmu_errors=%" PRIu64 " banner='%s'\n",
