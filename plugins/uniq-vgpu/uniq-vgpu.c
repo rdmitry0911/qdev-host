@@ -3845,6 +3845,35 @@ static void *pvg_create_qmu_session(void *arg)
 #endif
 }
 
+#ifdef UNIQ_VGPU_TEST_HOOKS
+/* L134 D-RELOAD-CREATE-FAIL-LOSES-STATE test support (selftest --reload-create-fail, via dlsym; only in the test-only
+ * plugin, L124 D-UV-TEST-HOOKS-IN-PROD): the next `count` events at `where` fail with `err` (< 0).  where 0: a Session
+ * create fails before qmu_create_extended (no Session); 1: a Session create that built the whole Session reports failure
+ * (the half-created successor); 2: a reversible stop fails before it stops anything.  count 0 disarms. */
+static unsigned pvg_test_create_failures, pvg_test_create_fail_where;
+static int pvg_test_create_fail_err;
+__attribute__((visibility("default"))) int uniq_vgpu_test_fail_session_create(unsigned count, unsigned where, int err)
+{
+    if (where > 2 || (count && err >= 0)) {
+        return -EINVAL;
+    }
+    pvg_test_create_failures = count;
+    pvg_test_create_fail_where = where;
+    pvg_test_create_fail_err = err;
+    return 0;
+}
+static bool pvg_test_inject(PvgState *s, unsigned where, const char *what)
+{
+    if (!pvg_test_create_failures || pvg_test_create_fail_where != where) {
+        return false;
+    }
+    pvg_test_create_failures--;
+    pvg_log(s, "[uniq-vgpu-ml] [ERROR] %s failed: %s (test-injected failure)\n", what,
+            strerror(-pvg_test_create_fail_err));
+    return true;
+}
+#endif
+
 static int pvg_create_session(PvgState *s)
 {
     qmu_extended_callbacks callbacks = {
@@ -3959,6 +3988,11 @@ static int pvg_create_session(PvgState *s)
                 "and qmu_display_get_attached, which this libmlapi does not export\n", s->display_ports);
         return -ENOTSUP;
     }
+#ifdef UNIQ_VGPU_TEST_HOOKS
+    if (pvg_test_inject(s, 0, "Session create (before qmu_create_extended)")) {
+        return pvg_test_create_fail_err;
+    }
+#endif
     r = pvg_negotiate_peers(s);
     if (r) {
         return r;
@@ -4045,6 +4079,11 @@ static int pvg_create_session(PvgState *s)
     qmu_set_debug_level(s->qmu_dev, (int)s->debug_level);
     pvg_install_mapped_transport(s);
     pvg_install_guest_ram_region(s);
+#ifdef UNIQ_VGPU_TEST_HOOKS
+    if (pvg_test_inject(s, 1, "Session create (the Session is built)")) {
+        return pvg_test_create_fail_err;
+    }
+#endif
     return 0;
 }
 
@@ -5964,6 +6003,11 @@ static int pvg_stop_phase_reversible(PvgState *s)
     if (!s->qmu_dev) {
         return 0;
     }
+#ifdef UNIQ_VGPU_TEST_HOOKS
+    if (pvg_test_inject(s, 2, "reversible stop")) {
+        return pvg_test_create_fail_err;
+    }
+#endif
     /* close autonomous present roots (keep the accepted-control executor) */
     pthread_mutex_lock(&s->present_lock);
     s->present_roots_stopped = true;
