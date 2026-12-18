@@ -430,8 +430,9 @@ plugins/uniq-vgpu/pvg_display_size_test: plugins/uniq-vgpu/pvg_display_size_test
 uniq-vgpu-display-size-test: plugins/uniq-vgpu/pvg_display_size_test
 	plugins/uniq-vgpu/pvg_display_size_test
 # Native test of the plugin's GPU selector (B13-G1-GPU-SELECT-01): production pvg-gpu-select.c
-plugins/uniq-vgpu/pvg_gpu_select_test: plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c plugins/uniq-vgpu/pvg-gpu-select.h
-	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -o $@ plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c $(GLIB_ONLY_CFLAGS) $(GLIB_ONLY_LIBS)
+plugins/uniq-vgpu/pvg_gpu_select_test: plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c plugins/uniq-vgpu/pvg-gpu-select.h plugins/uniq-vgpu/qmu-private/qmu_physical_gpu_v1.h
+	@test -n "$(QMETAL_INCLUDE)" || { echo "pvg_gpu_select_test needs QMETAL_INCLUDE" >&2; exit 1; }
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -pthread -Iplugins/uniq-vgpu -I$(QMETAL_INCLUDE) -o $@ plugins/uniq-vgpu/pvg_gpu_select_test.c plugins/uniq-vgpu/pvg-gpu-select.c $(GLIB_ONLY_CFLAGS) $(GLIB_ONLY_LIBS)
 uniq-vgpu-gpu-select-test: plugins/uniq-vgpu/pvg_gpu_select_test
 	plugins/uniq-vgpu/pvg_gpu_select_test
 

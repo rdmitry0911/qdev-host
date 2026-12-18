@@ -96,3 +96,17 @@ void pvg_gpu_selector_apply(const char *sel, char **prev_out)
     if (sel && *sel) setenv("QMU_GPU", sel, 1);
     else unsetenv("QMU_GPU");
 }
+
+int pvg_gpu_create_with_selector(const struct qmu_private_physical_gpu_v1 *api, const char *sel,
+                                 void *(*create)(void *arg), void *arg, void **out)
+{
+    (void)api; (void)sel; (void)create; (void)arg;   /* RED */
+    if (out) *out = NULL;
+    return -EINVAL;
+}
+
+void pvg_gpu_report_tokens(const struct qmu_physical_identity_v1 *id, char *buf, size_t len)
+{
+    (void)id;   /* RED */
+    if (buf && len) buf[0] = '\0';
+}
