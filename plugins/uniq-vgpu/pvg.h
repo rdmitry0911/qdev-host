@@ -459,6 +459,7 @@ typedef struct PvgState {
     uint32_t debug_level;
     bool direct_scanout;
     char *spirv_cache_dir;
+    char *gpu_selector;              /* B13-G1-GPU-SELECT-01: gpu= / the live Session's ",gpu=" (NULL: default) */
     bool log_to_host;
     bool exit_on_disconnect;
     /* display-modes=follow (default): a UI size request (qdp v3 ui_info)

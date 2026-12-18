@@ -22,6 +22,10 @@
  *   debug=0                       QMetal debug level
  *   vsync=on, direct_scanout=off  passed to QMetal
  *   spirv_cache_dir=PATH          SPIR-V / VkPipelineCache directory
+ *   gpu=SEL                       physical GPU of the Session (B13-G1-GPU-SELECT-01): PCI address
+ *                                 dddd:bb:dd.f / bb:dd.f or device UUID; QMetal refuses one that names
+ *                                 no GPU (no fallback).  A reload PATH may end in ",gpu=SEL"
+ *                                 (pvg-gpu-select.h)
  *   device-id=0xeee1 (x-pci-device-id=), vendor-id= (x-pci-vendor-id=)
  *   fw-vendor-id=,fw-device-id=   firmware-phase identity (both or neither):
  *                                 config space carries these ids from setup
@@ -112,6 +116,7 @@
 #include "qmu/pvg_regs.h"
 #include "pvg_backing.h"
 #include "pvg-display-size.h"
+#include "pvg-gpu-select.h"
 #include "pvg-protocol.h"
 #include "pci_caps/msi.h"
 
@@ -3464,6 +3469,13 @@ static int pvg_parse_args(PvgState *s, const char *args)
             ok = pvg_parse_bool(val, &s->vsync_enabled);
         } else if (!strcmp(tok, "direct_scanout")) {
             ok = pvg_parse_bool(val, &s->direct_scanout);
+        } else if (!strcmp(tok, "gpu")) {
+            /* B13-G1-GPU-SELECT-01: grammar checked here, the match is QMetal's at Session creation */
+            ok = *val && pvg_gpu_selector_valid(val);
+            if (ok) {
+                g_free(s->gpu_selector);
+                s->gpu_selector = g_strdup(val);
+            }
         } else if (!strcmp(tok, "spirv_cache_dir")) {
             g_free(s->spirv_cache_dir);
             s->spirv_cache_dir = g_strdup(val);
@@ -4030,9 +4042,12 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         r = -EINVAL;
     }
     if (r) {
+        g_free(s->gpu_selector);
         g_free(s);
         return r;
     }
+    /* B13-G1-GPU-SELECT-01: the first Session's GPU; setup runs before any QMetal thread exists */
+    if (s->gpu_selector) pvg_gpu_selector_apply(s->gpu_selector, NULL);   /* else QMU_GPU stays as the host set it */
     if (!env || env->size < offsetof(qdp_host_env, host_ops) + sizeof(env->host_ops) ||
         !env->host_ops || env->host_ops->size < offsetof(qdp_host_ops, log) + sizeof(env->host_ops->log) ||
         !env->host_ops->irq_trigger || !env->host_ops->frame_ready ||
@@ -6449,7 +6464,34 @@ static int pvg_resume_from_blob(PvgState *s, const void *blob, size_t len, const
     return 0;
 }
 
-static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
+static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int reset, const char *gpu);
+
+/* B13-G1-GPU-SELECT-01: the reload target is "PATH" or "PATH,gpu=SEL" (pvg-gpu-select.h).  A malformed target is
+ * refused here, before anything is loaded, suspended or torn down. */
+static int pvg_backend_reload_body(PvgState *s, const char *target, int reset)
+{
+    char *path = NULL, *gpu = NULL;
+    int r;
+
+    if (!s || !target || !*target) {
+        return -EINVAL;
+    }
+    if (pvg_reload_target_split(target, &path, &gpu) != 0) {
+        pthread_mutex_lock(&s->backing_lock);
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "reload target %.400s: empty path or malformed ,gpu= selector", target);
+        pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK: %s; refused before any teardown, the current Session continues\n",
+                s->last_reload_error);
+        pthread_mutex_unlock(&s->backing_lock);
+        return -EINVAL;
+    }
+    r = pvg_backend_reload_body_path(s, path, reset, gpu);
+    g_free(path);
+    g_free(gpu);
+    return r;
+}
+
+static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int reset, const char *gpu)
 {
     void *blob = NULL;
     size_t blob_len = 0;
@@ -6559,7 +6601,22 @@ static int pvg_backend_reload_body(PvgState *s, const char *new_path, int reset)
     }
     g_assert(!s->qmu_dev);
 
+    /* B13-G1-GPU-SELECT-01: the new Session opens the GPU of ",gpu=SEL"; without it QMU_GPU is left as it is, so
+     * the new Session keeps the live Session's selector */
+    char *prev_gpu = NULL;
+    if (gpu) {
+        pvg_gpu_selector_apply(gpu, &prev_gpu);
+        pvg_log(s, "[uniq-vgpu-ml][reload] new Session GPU selector %s (was %s)\n", gpu,
+                prev_gpu ? prev_gpu : "default");
+    }
     r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid);
+    if (r && gpu) {
+        pvg_gpu_selector_apply(prev_gpu, NULL);   /* a rollback re-creates the previous Session on its GPU */
+    } else if (!r && gpu) {
+        g_free(s->gpu_selector);
+        s->gpu_selector = g_strdup(gpu);
+    }
+    g_free(prev_gpu);
     if (!r && blob) {
         r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
         if (r && old_path) {
