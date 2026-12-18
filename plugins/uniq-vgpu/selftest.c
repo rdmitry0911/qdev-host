@@ -892,6 +892,12 @@ int main(int argc, char **argv)
         reload_gpu |= !strcmp(argv[i], "--reload-gpu");
         reload_gpu_absent |= !strcmp(argv[i], "--reload-gpu-absent");   /* 10i: GOLDEN WITHOUT the table */
     }
+    /* --reload-gpu-rollback TBL (with --reload CYCLES GOLDEN, GOLDEN WITHOUT the table, TBL a libmlapi WITH it): step
+     * 10j - a ",gpu=" successor that is created and then refuses the state rolls back under the PREVIOUS selector. */
+    const char *reload_gpu_rollback = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--reload-gpu-rollback")) reload_gpu_rollback = argv[i + 1];
+    }
     /* --reload-ppi-noexport N : boot with display-ppi=N and, in step 10g, reload to a bindable successor
      * (a copy of GOLDEN) without qmu_display_set_mode_list (D-ARM64-DISPLAY-PHYSICAL-SIZE). */
     unsigned reload_ppi_noexport = 0;
@@ -2730,6 +2736,79 @@ int main(int argc, char **argv)
                               "10i: a reload without a selector works as before (rc=%d, FIFO_READ %u)", rp,
                               rd(PVG_REG_FIFO_READ));
                         free(sel); free(plain);
+                    }
+                    if (reload_gpu_rollback) {
+                        /* 10j. B13-G1-GPU-SELECT-01 rollback (audit HOLD 20261218T013525Z): a ",gpu=SEL" successor
+                         * whose Session is created on SEL and which then refuses the suspend state must roll back to
+                         * the live library under the live selector, not SEL.  The live library here is a legacy
+                         * libmlapi without qmu_get_private_physical_gpu_v1 (GOLDEN) on no selector, so a rollback
+                         * that ran under SEL is refused (-ENOSYS) and the device dies; with one GPU the defect is
+                         * visible without a second GPU.  The successor is a copy of TBL (with the table) whose
+                         * qmu_session_will_resume export is hidden: it creates under SEL, then refuses the state.
+                         * Expect: the reload returns the resume refusal, the legacy library serves again from the
+                         * same state with the same reload count, and the next suffix-free reload to a legacy
+                         * successor is accepted (the live selector is still none: under SEL it would be refused). */
+                        char tdir[512], own[64] = "", path0[512] = "", path1[512] = "", tgt[700];
+                        char m87[64], m88[64], m89[64], m80[64];
+                        long rl0 = -1, rl1 = -2;
+                        const char *ts = strrchr(reload_gpu_rollback, '/'), *gp;
+                        snprintf(tdir, sizeof(tdir), "%.*s", ts ? (int)(ts - reload_gpu_rollback) : 1,
+                                 ts ? reload_gpu_rollback : ".");
+                        char *t1 = mint_instance(reload_gpu_rollback, tdir, 87, root, m87, sizeof(m87));
+                        r = ops->quiesce(priv);
+                        int r1 = t1 ? ops->reload(priv, t1, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        gp = strstr(rep, "gpu_uuid=");
+                        if (gp) sscanf(gp + 9, "%63s", own);
+                        CHECK(t1 && r1 == 0 && strlen(own) == 36,
+                              "10j: a table-enabled instance names the test GPU (rc=%d, gpu_uuid=%s)", r1, own);
+                        char *l1 = mint_instance(reload_golden, sib, 88, root, m88, sizeof(m88));
+                        r = ops->quiesce(priv);
+                        int r2 = l1 ? ops->reload(priv, l1, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path0); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl0 = atol(p + 8); }
+                        CHECK(l1 && r2 == 0 && strstr(rep, " gpu_uuid=? gpu_pci=? device_lost=? path="),
+                              "10j: the legacy library (no table, no selector) is live (rc=%d, %s)", r2, path0);
+                        const uint32_t pos = rd(PVG_REG_FIFO_READ);
+                        char *t2 = mint_instance(reload_gpu_rollback, tdir, 89, root, m89, sizeof(m89));
+                        int hd = t2 ? hide_dynstr_export(t2, "qmu_session_will_resume") : -1;
+                        CHECK(t2 && hd == 0, "10j: the successor copy hides qmu_session_will_resume (%d)", hd);
+                        snprintf(tgt, sizeof(tgt), "%s,gpu=%s", t2 ? t2 : "-", own);
+                        int errs_rb = get_int(&qmetal_errors);
+                        r = ops->quiesce(priv);
+                        int rr = (t2 && hd == 0) ? ops->reload(priv, tgt, 0) : 0;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        { char *p = strstr(rep, " path="); if (p) sscanf(p + 1, "%511s", path1); }
+                        { char *p = strstr(rep, "reloads="); if (p) rl1 = atol(p + 8); }
+                        CHECK(rr == -ENOSYS, "10j: the ,gpu= successor without the resume API refuses the state; the "
+                              "reload returns that refusal (rc=%d %s)", rr, strerror(rr < 0 ? -rr : 0));
+                        CHECK(!strcmp(path0, path1) && rl1 == rl0 && strstr(rep, " gpu_uuid=? gpu_pci=? device_lost=? path="),
+                              "10j: the rollback restored the legacy library on its own (no) selector (%s, reloads %ld -> "
+                              "%ld)", path1, rl0, rl1);
+                        CHECK(rd(PVG_REG_PROTOCOL_VERSION) == 6 && rd(PVG_REG_FIFO_READ) == pos,
+                              "10j: resumed from the same state (protocol %u, FIFO_READ %u, was %u)",
+                              rd(PVG_REG_PROTOCOL_VERSION), rd(PVG_REG_FIFO_READ), pos);
+                        uint32_t nop[3] = { ROOT_CMD_NOP, 12, 0x6ffb };
+                        memcpy(fifo + 0x1000 + pos, nop, sizeof(nop));
+                        wr(PVG_REG_FIFO_WRITE, pos + 12);
+                        CHECK(wait_reg(PVG_REG_FIFO_READ, pos + 12, 5.0),
+                              "10j: the restored library consumes new work (FIFO_READ %u)", rd(PVG_REG_FIFO_READ));
+                        printf("INFO 10j: QMU [ERROR] lines during the refused reload: %d (expected: the refusal)\n",
+                               get_int(&qmetal_errors) - errs_rb);
+                        char *l2 = mint_instance(reload_golden, sib, 80, root, m80, sizeof(m80));
+                        r = ops->quiesce(priv);
+                        int r3 = l2 ? ops->reload(priv, l2, 0) : -1;
+                        ops->resume(priv);
+                        ops->backend_report(priv, rep, sizeof(rep));
+                        CHECK(l2 && r3 == 0 && rd(PVG_REG_FIFO_READ) == pos + 12,
+                              "10j: the live selector is still none: a suffix-free reload to a legacy successor is "
+                              "accepted (rc=%d, FIFO_READ %u, last_reload_error=%.120s)", r3, rd(PVG_REG_FIFO_READ),
+                              strstr(rep, "last_reload_error=") ? strstr(rep, "last_reload_error=") : "?");
+                        free(t1); free(l1); free(t2); free(l2);
                     }
                     if (reload_ppi_noexport) {
                         /* 10g. D-ARM64-DISPLAY-PHYSICAL-SIZE (ruling 20261130T130421Z): with display-ppi a
