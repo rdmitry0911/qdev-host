@@ -455,6 +455,19 @@ typedef struct PvgCursor {
 
 enum { PVG_IRQ_OPEN, PVG_IRQ_HELD, PVG_IRQ_DROP };
 
+/* D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries pvg_ingress_refused gates (uniq-vgpu.c, its name table) */
+typedef enum PvgIngress {
+    PVG_INGRESS_UI_INFO,
+    PVG_INGRESS_DISPLAY_ATTACH,
+    PVG_INGRESS_DISPLAY_DETACH,
+    PVG_INGRESS_PANEL_ATTACH,
+    PVG_INGRESS_SCALER_TRANSFORM,
+    PVG_INGRESS_SCALER_HELLO,
+    PVG_INGRESS_INTX_RING_RD,
+    PVG_INGRESS_PRESENT_TICK,
+    PVG_INGRESS_ENTRIES
+} PvgIngress;
+
 typedef struct PvgState {
     /* configuration (fork qdev properties) */
     uint32_t vram_size_mb;
@@ -645,6 +658,9 @@ typedef struct PvgState {
      * Session's creation, whose setup can still fail; __atomic loads and stores (the reason: a static token) */
     bool device_unavailable;
     const char *unavailable_reason;
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries refused while the device is unavailable, per entry
+     * (PvgIngress, uniq-vgpu.c pvg_ingress_refused: the rate limit of their line); zeroed when it serves again */
+    uint64_t ingress_refusals[PVG_INGRESS_ENTRIES];
     bool realized;
 
     /* warm-swap VARIABLE backing (qdp.h v3 / pvg_backing.h, L-WARMSWAP-2).

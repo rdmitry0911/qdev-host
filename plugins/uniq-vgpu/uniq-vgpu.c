@@ -686,6 +686,7 @@ static void pvg_intx_fail_log(PvgState *s, const PvgIntxFail *f)
 /* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  An UNMASK is the
  * client's EOI: the line is down again and re-asserts while a raise is unacknowledged (pvg-intx.h). */
 static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value);
+static bool pvg_ingress_refused(PvgState *s, PvgIngress entry);
 
 static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bool mask)
 {
@@ -2407,6 +2408,11 @@ static void pvg_present_on_queue(void *opaque)
     if (!s || !s->qmu_dev || !pvg_atomic_read(&s->iosfc_bootstrap_active)) {
         return;
     }
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: the timer the Session asked for does not tick a Session that refused a reset or
+     * was partly set up; a recovery restarts the workers (no bootstrap) */
+    if (pvg_ingress_refused(s, PVG_INGRESS_PRESENT_TICK)) {
+        return;
+    }
     if (pvg_log_should_emit(&s->bootstrap_present_log_count)) {
         pvg_log(s, "[uniq-vgpu-ml] bootstrap_present_queue: iosfc_present_tick mmio_wait=%d"
                 " pending_frames=%d\n", 0, pvg_atomic_read(&s->pending_frames));
@@ -3012,10 +3018,49 @@ static const char *pvg_unavailable_reason(PvgState *s)
     return reason ? reason : "reset_failed";
 }
 
+/* D-L165-UNAVAILABLE-HOST-INGRESS (coordinator ruling 2026-12-19, hold 1): true when the device is unavailable
+ * (pvg_device_unavailable), so the host / VMM entry ENTRY must not reach the installed Session, which refused a reset
+ * or was partly set up.  The caller then gives that entry's existing refusal, makes no Session call and changes no
+ * state a later Session would need replayed.  The line is logged at refusal 1, 2, 4, 8, ... of each entry; the counts
+ * are zeroed when the device serves again (pvg_successor_available).  Any thread: the flag and the counts are atomic.
+ * The entries and their refusals: ui_info -ENODEV, display attach / detach -ENODEV, the panel's list (attach of port 0)
+ * -ENODEV, a scaler transform answered not-ready, the scaler hello not-ready, the INTx UNMASK's RING_RD sample not
+ * served (the raise/ack rule decides), the bootstrap present tick not passed on.  The backend report refuses nothing:
+ * it leaves out the Session's part (pvg_backend_report); the reload's own guard reads nothing from the Session
+ * (pvg_reload_a64v_guard). */
+static const char *const pvg_ingress_names[PVG_INGRESS_ENTRIES] = {
+    [PVG_INGRESS_UI_INFO] = "ui_info",
+    [PVG_INGRESS_DISPLAY_ATTACH] = "display_attach",
+    [PVG_INGRESS_DISPLAY_DETACH] = "display_detach",
+    [PVG_INGRESS_PANEL_ATTACH] = "panel_attach",
+    [PVG_INGRESS_SCALER_TRANSFORM] = "scaler_transform",
+    [PVG_INGRESS_SCALER_HELLO] = "scaler_hello",
+    [PVG_INGRESS_INTX_RING_RD] = "intx_unmask_ring_rd",
+    [PVG_INGRESS_PRESENT_TICK] = "present_tick",
+};
+
+static bool pvg_ingress_refused(PvgState *s, PvgIngress entry)
+{
+    uint64_t n;
+
+    if (!__atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    n = __atomic_add_fetch(&s->ingress_refusals[entry], 1, __ATOMIC_RELAXED);
+    if ((n & (n - 1)) == 0) {
+        pvg_log(s, "[uniq-vgpu-ml][ingress][WARN] host entry refused: the device is unavailable (entry=%s reason=%s); "
+                "nothing reaches its Session until a reload recovers it (%llu so far)\n", pvg_ingress_names[entry],
+                pvg_unavailable_reason(s), (unsigned long long)n);
+    }
+    return true;
+}
+
 /* D-QDEV-RESET-FAILED-REARM, D-L165-RELOAD-PARTIAL-SESSION: the one way the device stops serving the guest, for a
  * refused reset (pvg_reset, "reset_failed") and a failed reload (pvg_reload_unavailable, "reload_failed"):
  * pvg_mmio_admit refuses guest MMIO and pvg_qmetal_device_reset refuses a guest reset before any Session call, whatever
- * Session pointer is installed.  The caller logs the phase=device_unavailable line.  REASON: a static token. */
+ * Session pointer is installed; the host / VMM entries are refused as well (pvg_ingress_refused), and a recovering
+ * reload hands nothing over from that Session (pvg_backend_reload_body_path).  The caller logs the
+ * phase=device_unavailable line.  REASON: a static token. */
 static void pvg_device_unavailable(PvgState *s, const char *reason)
 {
     __atomic_store_n(&s->unavailable_reason, reason, __ATOMIC_RELEASE);
@@ -3029,15 +3074,21 @@ static void pvg_device_unavailable(PvgState *s, const char *reason)
  * each after the Session's whole setup (pvg_create_session) and the worker restart or the state hand-over.  Never at
  * a Session's creation: pvg_create_session can still fail after it installs s->qmu_dev (the configured mode list,
  * the slot replay, the private peers), and so can the hand-over and the worker restart (audit decision
- * 20261219T210925Z); every failing exit leaves the flag set.  The firmware identity is re-armed by the guest's next
- * reset, which the successor serves. */
+ * 20261219T210925Z); every failing exit leaves the flag set.  A recovering reload is a fresh one (the recovery rule,
+ * pvg_backend_reload_body_path): its RELOAD OK re-arms the firmware identity and bumps the handshake generation as a
+ * --reset reload does, and a rollback cannot follow it (nothing was suspended), so under that rule only "RELOAD #n OK"
+ * publishes; the rollback terminal keeps the call so that either successful terminal publishes by construction. */
 static void pvg_successor_available(PvgState *s, const char *terminal)
 {
     const char *reason = pvg_unavailable_reason(s);
 
     if (__atomic_exchange_n(&s->device_unavailable, false, __ATOMIC_ACQ_REL)) {
+        for (unsigned i = 0; i < PVG_INGRESS_ENTRIES; i++) {
+            __atomic_store_n(&s->ingress_refusals[i], 0, __ATOMIC_RELAXED);
+        }
         pvg_log(s, "[uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE phase=device_available (%s): a successor Session serves "
-                "the guest (unavailable since reason=%s); guest MMIO is admitted again\n", terminal, reason);
+                "the guest (unavailable since reason=%s); guest MMIO and the host entries are admitted again\n",
+                terminal, reason);
     }
 }
 
@@ -3240,7 +3291,9 @@ static void pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, cons
         pvg_scaler_not_ready(s, "the Session is being replaced (reload)");
         return;
     }
-    if (s->retired || !s->qmu_dev) {
+    if (pvg_ingress_refused(s, PVG_INGRESS_SCALER_TRANSFORM)) {
+        why = NULL;   /* D-L165-UNAVAILABLE-HOST-INGRESS: answered not-ready below; the ingress line is its one line */
+    } else if (s->retired || !s->qmu_dev) {
         why = "no live Session";
     } else if (!pvg_qvt->scaler_execute_v1) {
         why = "the bound libmlapi has no qmu_scaler_execute_v1";
@@ -3275,6 +3328,7 @@ static int32_t pvg_scaler_ready(void *opaque)
     static uint64_t count;
     struct timespec until;
     const char *why = NULL;
+    bool refused = false;
 
     if (!pvg_scaler_enter(s)) {
         why = "the device is stopping or a reload is in progress";
@@ -3284,7 +3338,9 @@ static int32_t pvg_scaler_ready(void *opaque)
     if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
         why = "the Session is being replaced (reload)";
     } else {
-        if (s->retired || !s->qmu_dev) {
+        if ((refused = pvg_ingress_refused(s, PVG_INGRESS_SCALER_HELLO))) {
+            /* D-L165-UNAVAILABLE-HOST-INGRESS: not ready; the ingress line is its one line */
+        } else if (s->retired || !s->qmu_dev) {
             why = "no live Session";
         } else if (!pvg_qvt->scaler_execute_v1) {
             why = "the bound libmlapi has no qmu_scaler_execute_v1";
@@ -3297,6 +3353,9 @@ static int32_t pvg_scaler_ready(void *opaque)
     }
     pvg_scaler_leave(s);
 out:
+    if (refused) {
+        return PVG_SCALER_NOT_READY;
+    }
     if (!why) {
         return PVG_SCALER_OK;
     }
@@ -3440,7 +3499,9 @@ static bool pvg_mapper_ring_rd_sample(PvgState *s, uint64_t *value)
                          .offset = pvg_mapper_window_base_of(s) + (PVG_INTX_ACK_RING_RD - PVG_MAPPER_WINDOW_LEGACY_BASE),
                          .size = 8 };
 
-    if (s->retired || !s->qmu_dev) {
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: the client's UNMASK does not read a Session that refused a reset or was partly
+     * set up (false: the raise/ack rule decides) */
+    if (pvg_ingress_refused(s, PVG_INGRESS_INTX_RING_RD) || s->retired || !s->qmu_dev) {
         return false;
     }
     owner = pvg_host_work_ref(s, true);
@@ -5519,7 +5580,9 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
                 "no qmu_display_set_mode_list\n", req.width, req.height);
         return -ENOTSUP;
     }
-    if (s->retired || !s->qmu_dev) {
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: -ENODEV (qdev-host: "err WxH refused: No such device", Display1.Error.Failed),
+     * nothing accepted */
+    if (pvg_ingress_refused(s, PVG_INGRESS_UI_INFO) || s->retired || !s->qmu_dev) {
         return -ENODEV;
     }
     owner = pvg_host_work_ref(s, true);
@@ -5693,7 +5756,8 @@ static int pvg_panel_attach(PvgState *s, const qdp_display_attach *a)
                 "qmu_display_set_mode_list\n");
         return -ENOTSUP;
     }
-    if (s->retired || !s->qmu_dev) {
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: -ENODEV (qdev-host: "err stopped"), no list kept */
+    if (pvg_ingress_refused(s, PVG_INGRESS_PANEL_ATTACH) || s->retired || !s->qmu_dev) {
         return -ENODEV;
     }
     owner = pvg_host_work_ref(s, true);
@@ -5740,7 +5804,8 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
     if (!qmu_display_attach || !qmu_display_detach || !qmu_display_get_attached) {
         return -ENOTSUP;
     }
-    if (s->retired || !s->qmu_dev) {
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: -ENODEV (qdev-host: "err stopped"), the slot unchanged */
+    if (pvg_ingress_refused(s, PVG_INGRESS_DISPLAY_ATTACH) || s->retired || !s->qmu_dev) {
         return -ENODEV;
     }
     next = calloc(1, sizeof(*next));
@@ -5799,7 +5864,8 @@ static int pvg_display_detach(void *priv, uint32_t port)
     if (!qmu_display_attach || !qmu_display_detach || !qmu_display_get_attached) {
         return -ENOTSUP;
     }
-    if (s->retired || !s->qmu_dev) {
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: -ENODEV (qdev-host: "err stopped"), the slot unchanged */
+    if (pvg_ingress_refused(s, PVG_INGRESS_DISPLAY_DETACH) || s->retired || !s->qmu_dev) {
         return -ENODEV;
     }
     if (pvg_slot_empty(s, port, &was) != 0) {
@@ -7003,6 +7069,19 @@ static int pvg_reload_a64v_guard(PvgState *s, const struct pvg_qmu_vt *nvt, cons
     if (abi >= PVG_A64_VERDICT_ABI_MIN) {
         return 0;
     }
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: an unavailable device's Session refused a reset or was partly set up; it is not
+     * asked (the recovery takes nothing from it).  Fail closed, as for a state that cannot be read: refused, nothing
+     * changed, the device stays unavailable. */
+    if (__atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)) {
+        g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                   "the device is unavailable (reason=%s): its Session's arm64 verdict page state is not read (counted "
+                   "as armed) and the successor %s (needs qmu_a64_verdict_abi >= %u): refused, in %s",
+                   pvg_unavailable_reason(s),
+                   nvt->a64_verdict_abi ? "reports a lower qmu_a64_verdict_abi" : "has no qmu_a64_verdict_abi",
+                   PVG_A64_VERDICT_ABI_MIN, new_path);
+        pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] %s\n", s->last_reload_error);
+        return -ENOSYS;
+    }
     q = pvg_qvt->a64_verdict_query(s->qmu_dev, &armed, &gpa, &slots);
     if (q == 0 && !armed) {
         return 0;
@@ -7306,10 +7385,14 @@ static int pvg_backend_reload_body(PvgState *s, const char *target, int reset)
  *                or a rollback's partial one), one phase=device_unavailable line with reason=reload_failed and the
  *                stage, and last_reload_error names it, which the host's reply carries (qdev-host reload_reply, "err
  *                reload: <errno> (<last_reload_error>)").  The host's plugin_resume after the reload (pvg_resume:
- *                guest-memory table and IRQ gate) calls nothing in the Session.  A later reload reaching either
- *                successful terminal recovers the device (pvg_successor_available).
- * A reload refused before that point (a malformed target, the scaler drain, the preload, willSuspend) changes nothing:
- * the current Session keeps serving if it served, and an unavailable device stays unavailable. */
+ *                guest-memory table and IRQ gate) calls nothing in the Session, and the host / VMM entries are refused
+ *                at the plugin boundary while the device is unavailable (pvg_ingress_refused).  A later reload reaching
+ *                a successful terminal recovers the device (pvg_successor_available); it takes nothing from the
+ *                unavailable Session and creates its successor fresh, as by --reset (the recovery rule, below), so that
+ *                terminal is RELOAD OK.
+ * A reload refused before that point (a malformed target, the scaler drain, the preload with its successor guards,
+ * willSuspend) changes nothing: the current Session keeps serving if it served, and an unavailable device stays
+ * unavailable. */
 static int pvg_reload_unavailable(PvgState *s, int r, const char *stage, const char *new_path)
 {
     char prior[sizeof s->last_reload_error];
@@ -7369,10 +7452,18 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
         return r;
     }
 
+    /* The recovery rule (coordinator ruling 2026-12-19, question 2): an unavailable device's Session refused a reset or
+     * was partly set up, so it is suspect and nothing is taken from it.  The successor is created fresh, as by
+     * --reset: no willSuspend / finishSuspend, no state hand-over (so no rollback either), and at RELOAD OK the
+     * firmware identity is re-armed and the handshake generation bumped, so the guest sees a reset device.  The only
+     * calls this reload makes into that Session are its stop phase and teardown. */
+    const bool recovering = __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE);
+    const bool fresh = reset || recovering;
+
     /* Transparent reload (no --reset): suspend the live Session first, while the
      * vtable is still A and before the reversible stop (whose producer quiesce
      * closes root admission for good, so a drain could not finish after it). */
-    if (s->qmu_dev && !reset && pvg_vt_can_suspend(pvg_qvt)) {
+    if (s->qmu_dev && !fresh && pvg_vt_can_suspend(pvg_qvt)) {
         void *owned = NULL;
         int q = pvg_qvt->session_will_suspend(s->qmu_dev);
         if (q != 0) {
@@ -7403,6 +7494,10 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
         } else {
             pvg_log(s, "[uniq-vgpu-ml][reload] suspend state captured: %zu bytes\n", blob_len);
         }
+    } else if (recovering) {
+        pvg_log(s, "[uniq-vgpu-ml][reload] recovering the unavailable device (reason=%s): no state hand-over from its "
+                "Session (it refused a reset or was partly set up); the successor is created fresh, as by --reset\n",
+                pvg_unavailable_reason(s));
     } else if (s->qmu_dev && !reset) {
         pvg_log(s, "[uniq-vgpu-ml][reload] current libmlapi has no suspend API: legacy reload "
                 "(guest GPU state lost)\n");
@@ -7482,7 +7577,9 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
                 g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
                            "rolled back: the successor could not resume the suspend state (%s); the previous "
                            "library serves: %s (refused: %s)", strerror(-r), old_path, new_path);
-                /* the rollback's successful-successor terminal: set up, workers restarted, resumed (didResume) */
+                /* the rollback's successful-successor terminal: set up, workers restarted, resumed (didResume).  Under
+                 * the recovery rule a rollback follows only a suspend, i.e. a reload of an AVAILABLE device, so this
+                 * publishes nothing; kept so that either successful terminal publishes by construction */
                 pvg_successor_available(s, "rollback");
             } else {
                 pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
@@ -7516,8 +7613,9 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
 
     /* In-place device reset re-handshake: re-arm the firmware identity and bump
      * the handshake generation (host-side stand-in for the guest kext's
-     * HandshakeGeneration bump; the live gate measures the real guest bump). */
-    if (reset) {
+     * HandshakeGeneration bump; the live gate measures the real guest bump).
+     * A recovery is a reset reload too (the recovery rule above). */
+    if (fresh) {
         pvg_fw_identity_rearm(s, "backend reload");
         s->handshake_generation++;
     }
@@ -7710,6 +7808,12 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      * precede the first quoted value, so qdev-host repeats them next to irqs / irqs dropped */
     pvg_irq_line_irq_report(&line, irq, sizeof(irq));
     pthread_mutex_lock(&s->backing_lock);
+    /* D-L165-UNAVAILABLE-HOST-INGRESS: an unavailable device's Session (it refused a reset or was partly set up) is
+     * not asked for its identity (gpu_uuid=? ...), and it hands no state over (the recovery rule,
+     * pvg_backend_reload_body_path): state_handover=0 handover_flush=0, so qdev-host's reload admission under an
+     * attached guest treats the recovery as the state loss it is (a fresh Session, as --reset) */
+    const bool unavailable = __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE);
+    const bool handover = !unavailable && pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt);
     /* B13-G4-PHYS-IDENTITY-01: the Session's own physical GPU and loss latch (structured tokens, before path=) */
     char gpu[192];
     {
@@ -7717,7 +7821,7 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
         memset(&id, 0, sizeof id);
         id.version = QMU_PRIVATE_PHYSICAL_GPU_V1_VERSION;
         id.struct_size = sizeof id;
-        const bool have = s->qmu_dev && s->physical_gpu_peer &&
+        const bool have = !unavailable && s->qmu_dev && s->physical_gpu_peer &&
                           s->physical_gpu_peer->query_identity(s->qmu_dev, &id) == 0;
         pvg_gpu_report_tokens(have ? &id : NULL, gpu, sizeof gpu);
     }
@@ -7726,10 +7830,8 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
                " state_handover=%d handover_flush=%d %s %s path=%s %s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
-               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns,
-               (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt)) ? 1 : 0,
-               (pvg_vt_can_suspend(pvg_qvt) && pvg_vt_can_resume(pvg_qvt) &&
-                pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
+               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, handover ? 1 : 0,
+               (handover && pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
                intx, gpu, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
