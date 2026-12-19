@@ -12,7 +12,8 @@
  *   - the type-2 zeroing byte map: S4 _IOSurfaceAcceleratorParavirtProcessGuestData 0x1a08bce80 (catalog
  *     SC-WIRE-T2c);
  *   - the caps layout: the L156 TSV (SC-CAPS-02, S1 handleGuestToHostQueueEvents 0x7978), read at run time from
- *     scaler-caps-0x288-map.tsv (a byte-identical copy, sha256 64b7e754...6788), decoded by its offsets and widths;
+ *     scaler-caps-0x288-map.tsv (the L156 TSV sha256 64b7e754...6788 with each line's trailing tab removed:
+ *     sed 's/\t$//', sha256 314ae1dc...90e9), decoded by its offsets and widths;
  *   - the advertised values: design §4.5 (policy H-CAPS), stated below by KEY NAME, not by offset.
  * Cases marked [ours] are the design's stated choices where the reference has no answer (holds named).
  *

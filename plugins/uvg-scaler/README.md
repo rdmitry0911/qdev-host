@@ -10,11 +10,15 @@ Name exception (owner, 2026-12-19): the guest class name and the PCI identity 10
 ## Build and test
 
     make vfu qdev-host            # top level: the vendored libvfio-user and the host binary (process test)
-    make uvg-scaler-test          # top level: every native test + the shipped-object gates
+    make uvg-scaler-test          # top level: every native test + the shipped-object and package-layout gates
     make -C plugins/uvg-scaler test gates SCRATCH=<dir for test sockets>
+    make -C plugins/uvg-scaler stage-check STAGE=<dir> [SYSROOT=<sysroot> LOADER="<ld.so command>"]
 
 Plugin args: `executor-sock=PATH` (mandatory), `connect-ms=0..60000` (default 5000), `irq=msix|intx|auto`.
-Without a reachable executor, setup refuses and qdev-host exits 1 before it realizes the device (design §4.3 (a)).
+Without a reachable executor, or one whose USC1 hello is not answered READY within connect-ms (the Session retired
+or being replaced, the libmlapi without `qmu_scaler_execute_v1`; `usc_exec.h`), setup refuses and qdev-host exits 1
+before it realizes the device (design §4.3 (a), (3)).  The package layout is `qdev/plugins/uvg-scaler.so` with the
+vendored `qdev/lib/libvfio-user.so.0` (`make stage`; apple-virgl `make-arm64-package.sh` stages the same file).
 
 ## Origin (clean-room; ported from these decompiles)
 
@@ -30,7 +34,8 @@ Without a reachable executor, setup refuses and qdev-host exits 1 before it real
 | `usc_exec` (USC1) | our own channel (debt D-SC-2), outcomes per design §4.3 / §4.6 |
 
 Local decompiles: `/srv/project/_l156/ghidra/<program>/` (Ghidra run l156_scaler_20261219). Test oracle for the
-caps layout: `scaler-caps-0x288-map.tsv` (a byte-identical copy of the L156 TSV, sha256 64b7e754...6788).
+caps layout: `scaler-caps-0x288-map.tsv`: the L156 TSV (sha256 64b7e754...6788) with each line's trailing tab removed
+(`sed 's/\t$//'`, sha256 314ae1dc...90e9; the same rows, the empty `const` column dropped; `git diff --check` clean).
 
 ## Holds
 

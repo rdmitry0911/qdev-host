@@ -7,6 +7,7 @@
 #   make gates    the shipped-object gates: exports exactly qdp_plugin_v1, RUNPATH $ORIGIN-only, ABI = qdp.h; no trailing
 #                 whitespace in this directory's sources and data (git diff --check)
 #   make stage STAGE=dir        the package layout: STAGE/qdev/plugins/uvg-scaler.so, STAGE/qdev/lib/libvfio-user.so.0
+#                 (VFU_LIBDIR's, RUNPATH removed with PATCHELF)
 #   make stage-check STAGE=dir  stage, then stage-check.sh: every NEEDED resolves (libvfio-user.so.0 from the stage);
 #                 SYSROOT=<target sysroot> and LOADER=<loader command prefix> for a cross stage (stage-check.sh)
 #   make clean
@@ -89,12 +90,16 @@ gates: $(BUILD)/uvg-scaler.so
 
 # The package layout (apple-virgl make-arm64-package.sh): qdev/plugins/<so>, the vendored libvfio-user in qdev/lib,
 # where the plugin's RUNPATH $$ORIGIN/../lib finds it.
+# The staged libvfio-user loses its build-tree RUNPATH (patchelf --remove-rpath, as the recipe does).
 STAGE      ?=
 SYSROOT    ?= /
 LOADER     ?=
+PATCHELF   ?= patchelf
 stage: $(BUILD)/uvg-scaler.so
 	@test -n "$(STAGE)" || { echo "make stage STAGE=<dir>" >&2; exit 1; }
 	install -D -m 0755 $(BUILD)/uvg-scaler.so $(STAGE)/qdev/plugins/uvg-scaler.so
+	install -D -m 0644 "$$(readlink -f $(VFU_LIBDIR)/libvfio-user.so.0)" $(STAGE)/qdev/lib/libvfio-user.so.0
+	$(PATCHELF) --remove-rpath $(STAGE)/qdev/lib/libvfio-user.so.0
 stage-check: stage
 	READELF=$(READELF) LOADER="$(LOADER)" bash stage-check.sh $(STAGE) $(SYSROOT)
 
