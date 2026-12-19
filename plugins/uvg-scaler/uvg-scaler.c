@@ -24,12 +24,15 @@
  *     FUN_10025ae2c) and produces no used entry.
  *
  * Safety (design §4.3): the device must never be offered unless transforms can be served.  setup() refuses
- * (-EINVAL / -errno) without an `executor-sock=` and when the executor cannot be reached within `connect-ms`;
- * qdev-host then exits 1 before it realizes the device (no "vfio-user socket" line), so the launcher adds no
- * device.  Once offered, every type-2 request is answered within T_ans = 250 ms (0xe00002d6 on timeout) and a lost
- * executor answers 0xe00002d8 (reconnect at the next request, never a device reset).  Type 1 never needs the
- * executor (SC-START-03: any type-1 answer publishes the service, so its answer does not change with the executor's
- * state; the lever is the device's presence).
+ * (-EINVAL / -errno) without an `executor-sock=` and when the executor is not reached and READY within `connect-ms`
+ * (a hello begun before connect-ms elapses still waits its own T_ans, so the refusal comes at most connect-ms +
+ * 250 ms after the start of setup); qdev-host then exits 1 before it realizes the device (no "vfio-user socket"
+ * line), so the launcher adds no device.  The plugin sets QDP_F_PUBLISH_AFTER_SETUP (qdp.h): the vfio-user socket
+ * path is published only after setup() succeeded, so nothing is at it while the handshake runs or after a refusal
+ * (design §4.3 (3a); audit decision 20261219T135556Z finding 3).  Once offered, every type-2 request is answered
+ * within T_ans = 250 ms (0xe00002d6 on timeout) and a lost executor answers 0xe00002d8 (reconnect at the next
+ * request, never a device reset).  Type 1 never needs the executor (SC-START-03: any type-1 answer publishes the
+ * service, so its answer does not change with the executor's state; the lever is the device's presence).
  *
  * Plugin args (comma separated key=value):
  *   executor-sock=PATH   mandatory: the executor's USC1 listener (uniq-vgpu `scaler-sock=`)
@@ -789,6 +792,9 @@ static const qdp_device_ops ops = {
     .setup = usc_setup,
     .teardown = usc_teardown,
     .reset = usc_reset,
+    /* design §4.3 (3a): the vfio-user socket appears only after setup() found the executor READY (qdp.h; audit
+     * decision 20261219T135556Z finding 3) */
+    .flags = QDP_F_PUBLISH_AFTER_SETUP,
     .quiesce = usc_quiesce,
     .resume = usc_resume,
     .dma_register = usc_dma_register,

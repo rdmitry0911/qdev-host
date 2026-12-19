@@ -223,6 +223,14 @@ typedef struct qdp_ui_info {
  * A host flips the plugin's memfd directly (zero-copy KMS) only for a plugin that sets this flag, and then
  * calls get_scanout() for a newer buffer only after that flip completed; without the flag it copies. */
 #define QDP_F_SCANOUT_RETAIN2 (1u << 1)
+/* D-MIRROR-PANEL-FREEZE (appended capability, no ABI version change; audit decision 20261219T135556Z finding 3): the
+ * plugin's setup() decides whether the device may be offered at all (uvg-scaler: only once its executor answered
+ * READY, design 4.3 (3a)).  The host then publishes the vfio-user socket only after setup() returned 0 and the
+ * context is realized: until then the context listens at a private name beside --socket, renamed to --socket at
+ * publication, so while setup() runs, and after it refused, nothing is at --socket (no file, nothing to connect to)
+ * and the private name is removed on the way out.  A host that does not know the flag publishes before setup(), as
+ * for any other plugin; such a plugin is packaged only with a host of the same tree. */
+#define QDP_F_PUBLISH_AFTER_SETUP (1u << 2)
 
 /* v2: returned by reset(VFU_RESET_LOST_CONN) when the device cannot serve
  * another client. The host then calls teardown() (not resume()) and exits

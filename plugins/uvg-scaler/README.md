@@ -17,8 +17,12 @@ Name exception (owner, 2026-12-19): the guest class name and the PCI identity 10
 Plugin args: `executor-sock=PATH` (mandatory), `connect-ms=0..60000` (default 5000), `irq=msix|intx|auto`.
 Without a reachable executor, or one whose USC1 hello is not answered READY within connect-ms (the Session retired
 or being replaced, the libmlapi without `qmu_scaler_execute_v1`; `usc_exec.h`), setup refuses and qdev-host exits 1
-before it realizes the device (design §4.3 (a), (3)).  The package layout is `qdev/plugins/uvg-scaler.so` with the
-vendored `qdev/lib/libvfio-user.so.0` (`make stage`; apple-virgl `make-arm64-package.sh` stages the same file).
+before it realizes the device (design §4.3 (a), (3)).  The bound is connect-ms + T_ans (250 ms): a hello begun
+before connect-ms elapses still waits its own answer.  The plugin sets `QDP_F_PUBLISH_AFTER_SETUP` (`qdp.h`):
+qdev-host publishes the vfio-user socket only after setup succeeded, so nothing is at `--socket` while the
+handshake runs or after a refusal (design §4.3 (3a)); it needs a qdev-host of the same tree.  The package layout
+is `qdev/plugins/uvg-scaler.so` with the vendored `qdev/lib/libvfio-user.so.0` (`make stage`; apple-virgl
+`make-arm64-package.sh` stages the same file).
 
 ## Origin (clean-room; ported from these decompiles)
 

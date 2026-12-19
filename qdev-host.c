@@ -671,11 +671,36 @@ static bool host_panel_known;                      /* host_panel holds the probe
 static bool plugin_set_up;                         /* the plugin's setup returned (setup_vfu): its ops may be called */
 static void panel_modes_ready(const char *why);
 
+/* QDP_F_PUBLISH_AFTER_SETUP (qdp.h; audit decision 20261219T135556Z finding 3): the private name the context listens
+ * at until publication ("" when the socket is bound at --socket itself, or once published) */
+static char vfu_pending[sizeof(((struct sockaddr_un *)0)->sun_path)];
+
+/* a start-up failure after the context exists: the private name goes with the process */
+static _Noreturn void setup_vfu_exit(void)
+{
+    if (vfu_pending[0]) unlink(vfu_pending);
+    host_log_exit(1);
+}
+
 static void setup_vfu(void)
 {
+    const bool late = abi >= 2 && (v2.flags & QDP_F_PUBLISH_AFTER_SETUP);
+    const char *bind_path = opt.socket;
+
     unlink(opt.socket);
-    vfu = vfu_create_ctx(VFU_TRANS_SOCK, opt.socket, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
-    if (!vfu) { LOG("vfu_create_ctx %s: %s", opt.socket, strerror(errno)); host_log_exit(1); }
+    if (late) {
+        const int n = snprintf(vfu_pending, sizeof vfu_pending, "%s.%d~", opt.socket, (int)getpid());
+        if (n < 0 || (size_t)n >= sizeof vfu_pending) {
+            vfu_pending[0] = 0;
+            LOG("vfio-user socket %s: no room for its private name before publication (%zu bytes of sun_path)",
+                opt.socket, sizeof vfu_pending);
+            host_log_exit(1);
+        }
+        unlink(vfu_pending);
+        bind_path = vfu_pending;
+    }
+    vfu = vfu_create_ctx(VFU_TRANS_SOCK, bind_path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
+    if (!vfu) { LOG("vfu_create_ctx %s: %s", bind_path, strerror(errno)); setup_vfu_exit(); }
     if (vfu_setup_log(vfu, vfu_log_cb, LOG_WARNING) < 0) LOG("vfu_setup_log: %s", strerror(errno));
     qdp_host_env env = { .size = sizeof(env) };
     if (kms && kprobe_wait_ok(KMS_PROBE_EDID_WAIT_MS))   /* L124 D-KMS-OPEN-BEFORE-VFU: the vfio-user socket exists */
@@ -685,18 +710,28 @@ static void setup_vfu(void)
             opt.kms, KMS_PROBE_EDID_WAIT_MS);
     if (abi >= 2) env.host_ops = &host_ops;
     int r = ops->setup(vfu, opt.plugin_args, &env, &priv);
-    if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); host_log_exit(1); }
-    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { LOG("reset cb: %s", strerror(errno)); host_log_exit(1); }
+    if (r < 0) { LOG("plugin setup failed: %s", strerror(-r)); setup_vfu_exit(); }
+    if (vfu_setup_device_reset_cb(vfu, reset_cb) < 0) { LOG("reset cb: %s", strerror(errno)); setup_vfu_exit(); }
     if (vfu_setup_device_dma(vfu, LIBVFIO_USER_MAX_DMA_REGIONS, dma_register, dma_unregister) < 0) {
-        LOG("dma setup: %s", strerror(errno)); host_log_exit(1);
+        LOG("dma setup: %s", strerror(errno)); setup_vfu_exit();
     }
     if (v2.quiesce) vfu_setup_device_quiesce_cb(vfu, quiesce_cb);
     /* D-VFU-INTX-RESAMPLEFD: offer the KVM client's INTx resamplefd only when every request, reset and quiesce
      * completes on this main loop: the host's own synchronous quiesce wrapper (it never returns EBUSY).  A plugin
      * without it (ABI 1, or no v2 quiesce) may quiesce asynchronously (vfu_device_quiesced() from its thread could
      * close the fd behind this loop's watch): its client keeps the userspace INTx path (UNMASK messages). */
-    if (v2.quiesce && vfu_setup_irq_intx_unmask_fd(vfu) < 0) { LOG("INTx resamplefd: %s", strerror(errno)); host_log_exit(1); }
-    if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); host_log_exit(1); }
+    if (v2.quiesce && vfu_setup_irq_intx_unmask_fd(vfu) < 0) { LOG("INTx resamplefd: %s", strerror(errno)); setup_vfu_exit(); }
+    if (vfu_realize_ctx(vfu) < 0) { LOG("vfu_realize_ctx: %s", strerror(errno)); setup_vfu_exit(); }
+    /* QDP_F_PUBLISH_AFTER_SETUP: the setup succeeded and the device is realized; only now does --socket exist (an
+     * atomic rename of the listening socket's name: a client finds the realized device or nothing) */
+    if (late) {
+        if (rename(vfu_pending, opt.socket) != 0) {
+            LOG("vfio-user socket %s: publication (rename from %s) failed: %s", opt.socket, vfu_pending,
+                strerror(errno));
+            setup_vfu_exit();
+        }
+        vfu_pending[0] = 0;
+    }
     __atomic_store_n(&vfu_realized, 1, __ATOMIC_RELEASE);
     vfu_watch = g_unix_fd_add(vfu_get_poll_fd(vfu), G_IO_IN, vfu_io_cb, NULL);
     LOG("vfio-user socket %s", opt.socket);
