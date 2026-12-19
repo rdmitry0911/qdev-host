@@ -20,12 +20,15 @@ stub sc_old
 # P-14: the throwing acquire double (C++, test-only)
 c++ -O1 -g -Wall -ffunction-sections -fdata-sections -c plugins/uniq-vgpu/stub_throw_acquire.cpp \
   -o "$output_dir/stub_throw_acquire.o"
+# the production admission boundary (pvg-admit.cpp, C++)
+c++ -O1 -g -Wall -ffunction-sections -fdata-sections -Iplugins/uniq-vgpu -c plugins/uniq-vgpu/pvg-admit.cpp \
+  -o "$output_dir/pvg-admit.o"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -Wno-unused-function -ffunction-sections -fdata-sections -pthread \
   -I. -Iplugins/uniq-vgpu -I"$qmetal_include" -I"$vfu_prefix/include/vfio-user" \
   $(pkg-config --cflags glib-2.0) -o "$output_dir/scaler-test" plugins/uniq-vgpu/pvg_scaler_test.c \
   plugins/uniq-vgpu/pvg-scaler.c plugins/uniq-vgpu/pvg-memory.c plugins/uniq-vgpu/pvg-process-vm.c \
   plugins/uniq-vgpu/pvg-dmabuf.c plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-display-size.c \
-  plugins/uniq-vgpu/pvg-gpu-select.c "$output_dir/stub_throw_acquire.o" \
+  plugins/uniq-vgpu/pvg-gpu-select.c "$output_dir/pvg-admit.o" "$output_dir/stub_throw_acquire.o" \
   -Wl,--gc-sections -L"$vfu_prefix/lib" -Wl,-rpath,"$vfu_prefix/lib" -lvfio-user \
   $(pkg-config --libs glib-2.0) -ldl -lm -lstdc++
 # P-09 (optional): SCALER_REAL_LIBMLAPI = a libmlapi.so with qmu_scaler_execute_v1, SCALER_OLD_LIBMLAPI = one without

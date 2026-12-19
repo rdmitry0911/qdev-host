@@ -126,6 +126,7 @@
 #include "pvg-gpu-select.h"
 #include "pvg-protocol.h"
 #include "pvg-scaler.h"
+#include "pvg-admit.h"
 #include "pci_caps/msi.h"
 
 static char *pvg_handle_path(void *h, const char *sym);
@@ -3035,8 +3036,9 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
  * MMIO access (pvg_mmio_admit).
  * Custody and bounds (rework of audit decision 20261219T110736Z finding 1, lane L157): a request passes the gate
  * (pvg_scaler_enter) and then takes backing_lock (bounded, PVG_SCALER_LOCK_MS) only for its admission -- a live
- * Session, the bound instance's export, one root host work acquired; the executor runs with no plugin lock held, and
- * the request stays past the gate until the executor has returned and its host work is released.  So:
+ * Session, the bound instance's export, one root host work acquired (behind the C-ABI boundary pvg_admit_root_work:
+ * an acquire that throws is a refusal, audit decision 20261219T135556Z finding 1); the executor runs with no plugin
+ * lock held, and the request stays past the gate until the executor has returned and its host work is released.  So:
  *   - a reload (pvg_backend_reload) first closes the gate and drains the requests past it, bounded by
  *     PVG_SCALER_DRAIN_MS; one still in execution refuses the reload with -EBUSY before any teardown, so the
  *     Session, the vtable and the instance a transform runs on are never replaced under it; a request meeting the
@@ -3155,6 +3157,23 @@ static void pvg_scaler_deadline(struct timespec *until, long ms)
     until->tv_nsec %= 1000000000L;
 }
 
+/* The root host work of a scaler request or hello, on the listener thread (C, no handler above it).  The bound
+ * qmu_session_acquire_host_work can throw (its allocation, the accepted-Work lock); pvg_admit_root_work (pvg-admit.cpp)
+ * is the C-ABI boundary that turns that into a refusal with nothing admitted (audit decision 20261219T135556Z
+ * finding 1).  Caller: under backing_lock, past the gate, s->qmu_dev live.  owner.work NULL: *why says why. */
+static PvgHostWork pvg_scaler_admit(PvgState *s, const char **why)
+{
+    PvgHostWork owner = { .state = s };
+    int escaped = 0;
+
+    owner.work = pvg_admit_root_work(qmu_session_acquire_host_work, s->qmu_dev, &escaped);
+    if (!owner.work) {
+        *why = escaped ? "the Session's host work admission threw (caught at the C boundary: nothing admitted)"
+                       : "the Session admits no host work";
+    }
+    return owner;
+}
+
 static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd, size_t tsd_size)
 {
     PvgState *s = opaque;
@@ -3179,12 +3198,10 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     } else if (!pvg_qvt->scaler_execute_v1) {
         why = "the bound libmlapi has no qmu_scaler_execute_v1";
     } else {
-        owner = pvg_host_work_ref(s, true);
+        owner = pvg_scaler_admit(s, &why);
         if (owner.work) {
             call.session = s->qmu_dev;
             call.execute = pvg_qvt->scaler_execute_v1;
-        } else {
-            why = "the Session admits no host work";
         }
     }
     pthread_mutex_unlock(&s->backing_lock);
@@ -3225,13 +3242,9 @@ static int32_t pvg_scaler_ready(void *opaque)
         } else if (!pvg_qvt->scaler_execute_v1) {
             why = "the bound libmlapi has no qmu_scaler_execute_v1";
         } else {
-            PvgHostWork owner = pvg_host_work_ref(s, true);
+            PvgHostWork owner = pvg_scaler_admit(s, &why);
 
-            if (owner.work) {
-                pvg_host_work_unref(&owner);
-            } else {
-                why = "the Session admits no host work";
-            }
+            pvg_host_work_unref(&owner);   /* the admission only (no transform): released at once */
         }
         pthread_mutex_unlock(&s->backing_lock);
     }

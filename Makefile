@@ -35,12 +35,14 @@ PLUGINS := plugins/tb-vga/tb-vga.so plugins/test-v2/test-v2.so plugins/test-v2/t
 QMETAL_INCLUDE ?=
 QMETAL_LIBDIR ?=
 QMETAL_RPATH ?= $(QMETAL_LIBDIR)
+# pvg-admit.cpp (audit decision 20261219T135556Z finding 1): the scaler listener's root host-work admission behind a
+# C-ABI boundary; the one C++ source, compiled by the same driver (by its extension) and linked with libstdc++.
 UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c \
-                 pvg-display-size.c pvg-gpu-select.c pvg-scaler.c)
+                 pvg-display-size.c pvg-gpu-select.c pvg-scaler.c pvg-admit.cpp)
 UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plugins/uniq-vgpu/pvg-intx.h \
                  plugins/uniq-vgpu/pvg-display-size.h plugins/uniq-vgpu/pvg-gpu-select.h plugins/uniq-vgpu/pvg-protocol.h \
                  plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h plugins/uniq-vgpu/pvg-scaler.h \
-                 $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
+                 plugins/uniq-vgpu/pvg-admit.h $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
 GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
 ifneq ($(QMETAL_INCLUDE),)
@@ -343,7 +345,7 @@ define uniq_vgpu_link
 	    -I$(QMETAL_INCLUDE) $(VFU_CFLAGS) $(GLIB_ONLY_CFLAGS) -o $@ $(UNIQ_VGPU_SRC) \
 	    $(VFU_LIBS) -L$(QMETAL_LIBDIR) -Wl,--no-as-needed -lmlapi -Wl,--as-needed \
 	    $(if $(QMETAL_RPATH),-Wl$(comma)-rpath$(comma)$(QMETAL_RPATH)) \
-	    $(GLIB_ONLY_LIBS) -ldl -lm
+	    $(GLIB_ONLY_LIBS) -ldl -lm -lstdc++
 endef
 plugins/uniq-vgpu/uniq-vgpu.so: $(UNIQ_VGPU_SRC) $(UNIQ_VGPU_HDR) qdp.h $(VFU_DEP)
 	$(call uniq_vgpu_link,)
