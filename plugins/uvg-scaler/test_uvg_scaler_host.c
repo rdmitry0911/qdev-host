@@ -5,15 +5,20 @@
  *   (1) no executor configured, and (2) an executor configured that does not listen:
  *       qdev-host exits 1 within the bound, logs "plugin setup failed", never logs "vfio-user socket" (the device is
  *       never realized), and a vfio-user client cannot connect to its socket path (the launcher adds no device);
- *   (3) an executor listening (a USC1 socket double: it accepts and answers nothing; no GPU, no transform):
- *       qdev-host logs "vfio-user socket", a vfio-user client reads 106b:1a0b; SIGTERM to the exact PID launched.
+ *   (3) an executor listening and READY (a USC1 socket double that speaks the handshake, usc_exec.h: it answers the
+ *       hello READY; no GPU, no transform): qdev-host logs "vfio-user socket", a vfio-user client reads 106b:1a0b;
+ *       SIGTERM to the exact PID launched;
+ *   (4) an executor reachable but not READY (the double answers the hello 0xe00002d8, as the uniq-vgpu listener does
+ *       for a retired Session or a libmlapi without the transform entry): refused as (1)/(2), "not ready" logged.
  *
  * Usage: test_uvg_scaler_host QDEV_HOST PLUGIN.so SCRATCH_DIR
  */
 #define _GNU_SOURCE
 #include "../uniq-vgpu/vfu_mini_client.h"
+#include "usc_exec.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -74,6 +79,52 @@ static bool can_connect(const char *path)
     return ok;
 }
 
+/* ---- the executor double: the USC1 socket peer, the handshake only (a request is answered 0) ---- */
+typedef struct hx { char path[108]; int lfd; pthread_t th; uint32_t hello_status; int nhello; int stop; } hx;
+static void *hx_main(void *a)
+{
+    hx *d = a;
+    while (!__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE)) {
+        struct pollfd p = { d->lfd, POLLIN, 0 };
+        if (poll(&p, 1, 50) <= 0) continue;
+        int c = accept(d->lfd, NULL, NULL);
+        if (c < 0) continue;
+        while (!__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE)) {
+            usc_exec_req r;
+            struct pollfd q = { c, POLLIN, 0 };
+            if (poll(&q, 1, 50) <= 0) continue;
+            ssize_t n = recv(c, &r, sizeof r, 0);
+            if (n <= 0) break;
+            const int hello = n == (ssize_t)sizeof(usc_exec_hello);
+            usc_exec_rsp rsp = { USC_EXEC_MAGIC, sizeof rsp, r.seq, hello ? (int32_t)d->hello_status : 0 };
+            if (hello) __atomic_add_fetch(&d->nhello, 1, __ATOMIC_SEQ_CST);
+            send(c, &rsp, sizeof rsp, MSG_NOSIGNAL);
+            if (hello && d->hello_status != USC_EXEC_READY) break;
+        }
+        close(c);
+    }
+    return NULL;
+}
+static int hx_start(hx *d, const char *path, uint32_t hello_status)
+{
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    memset(d, 0, sizeof *d);
+    snprintf(d->path, sizeof d->path, "%s", path);
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    unlink(path);
+    d->hello_status = hello_status;
+    d->lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (d->lfd < 0 || bind(d->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(d->lfd, 4) < 0) return -1;
+    return pthread_create(&d->th, NULL, hx_main, d);
+}
+static void hx_stop(hx *d)
+{
+    __atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(d->th, NULL);
+    close(d->lfd);
+    unlink(d->path);
+}
+
 static void refused_case(const char *name, const char *host, const char *plugin, const char *args, const char *dir, int bound_ms)
 {
     char dev[108], log[256];
@@ -96,6 +147,8 @@ static void refused_case(const char *name, const char *host, const char *plugin,
           !file_has(log, "vfio-user socket"),
           "%s: \"plugin setup failed\" + the plugin's refusal logged, never \"vfio-user socket\" (not realized)", name);
     check(!can_connect(dev), "%s: no vfio-user client can connect to %s (no device for the launcher to add)", name, dev);
+    if (strstr(name, "NOT_READY"))
+        check(file_has(log, "not ready within"), "%s: the refusal names the executor not ready", name);
     unlink(dev);
     unlink(log);
 }
@@ -110,19 +163,22 @@ int main(int argc, char **argv)
     snprintf(args, sizeof args, "executor-sock=%s/usc-none-%d.sock,connect-ms=300,irq=intx", dir, (int)getpid());
     refused_case("T-SAFE-H2 executor not listening", host, plugin, args, dir, 10000);
 
+    /* T-SAFE-H4: an executor reachable but not READY -> refused, as H1/H2 */
+    snprintf(xpath, sizeof xpath, "%s/usc-hx-%d.sock", dir, (int)getpid());
+    hx x;
+    if (hx_start(&x, xpath, USC_IORET_NOT_READY) != 0) { check(false, "executor double listener"); return 1; }
+    snprintf(args, sizeof args, "executor-sock=%s,connect-ms=300,irq=intx", xpath);
+    refused_case("T-SAFE-H4 executor reachable, hello answered NOT_READY", host, plugin, args, dir, 10000);
+    check(__atomic_load_n(&x.nhello, __ATOMIC_SEQ_CST) >= 2,
+          "T-SAFE-H4 the plugin sent hellos and kept retrying within connect-ms (%d hellos)", x.nhello);
+    hx_stop(&x);
+
     /* T-SAFE-H3: an executor listening -> the device is offered */
     snprintf(xpath, sizeof xpath, "%s/usc-hx-%d.sock", dir, (int)getpid());
     snprintf(dev, sizeof dev, "%s/usc-host-%d.sock", dir, (int)getpid());
     snprintf(log, sizeof log, "%s/usc-host-%d.log", dir, (int)getpid());
-    unlink(xpath);
     unlink(dev);
-    struct sockaddr_un sa = { .sun_family = AF_UNIX };
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", xpath);
-    int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (lfd < 0 || bind(lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(lfd, 4) < 0) {
-        check(false, "executor double listener");
-        return 1;
-    }
+    if (hx_start(&x, xpath, USC_EXEC_READY) != 0) { check(false, "executor double listener"); return 1; }
     snprintf(args, sizeof args, "executor-sock=%s,connect-ms=2000,irq=intx", xpath);
     int64_t t0 = now_ms();
     pid_t pid = spawn(host, plugin, args, dev, log);
@@ -133,7 +189,8 @@ int main(int argc, char **argv)
         if (waitpid(pid, &st, WNOHANG) == pid) { pid = -1; break; }
         usleep(10000);
     }
-    check(up && file_has(log, "106b:1a0b up"), "T-SAFE-H3 executor listening: \"vfio-user socket\" logged, the plugin up (%lld ms)",
+    check(up && file_has(log, "106b:1a0b up") && __atomic_load_n(&x.nhello, __ATOMIC_SEQ_CST) >= 1,
+          "T-SAFE-H3 executor listening and READY: the hello answered, \"vfio-user socket\" logged, the plugin up (%lld ms)",
           (long long)(now_ms() - t0));
     if (up) {
         uint8_t c[256];
@@ -152,8 +209,7 @@ int main(int argc, char **argv)
         if (!gone) { kill(pid, SIGKILL); waitpid(pid, &st, 0); }
         check(gone, "T-SAFE-H3 qdev-host ends on SIGTERM (%lld ms)", (long long)(now_ms() - t1));
     }
-    close(lfd);
-    unlink(xpath);
+    hx_stop(&x);
     unlink(dev);
     unlink(log);
     printf("test_uvg_scaler_host: %d checks, %d failures\n", checks, failures);

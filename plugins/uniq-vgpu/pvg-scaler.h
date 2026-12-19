@@ -8,13 +8,22 @@
  *       u32 magic 'USC1' (0x31435355);  u32 len = 0x1c8;  u64 seq;  u32 src_id;  u32 dst_id;  u8 tsd[0x1b0]
  *   response (executor -> client), 0x14 bytes:
  *       u32 magic 'USC1';  u32 len = 0x14;  u64 seq (the request's);  i32 status (an IOReturn, 0 = done)
+ *   hello    (client -> executor), 0x18 bytes, the handshake (uvg-scaler usc_exec.h, the channel's spec):
+ *       u32 magic 'USC1';  u32 len = 0x18;  u64 seq = 0;  u32 version = 1;  u32 flags = 0
+ * A record's kind is its len, equal to the datagram's size: 0x18 hello, 0x1c8 request.
  * Executor rules (this file):
+ *   - the handshake (design 4.3 (3): the device is offered only while transforms can be served): a hello is answered
+ *     with its seq and the ready callback's status: 0 READY (the connection then carries requests) or 0xe00002d8
+ *     NOT_READY, after which the connection is closed; version != 1 answers 0xe00002c7 and flags != 0 answers
+ *     0xe00002c2, both closing it.  A request before a READY hello on its connection answers 0xe00002c2 and closes
+ *     it (a client without the handshake fails closed).  A hello on a READY connection is answered again;
  *   - one connection is served at a time; its requests run one at a time, in their order, and every request
  *     received is answered (one outstanding request per connection, VZ SC-VZ-02; the client never sends a second
  *     before the first's answer, and one it sends anyway waits in the socket);
  *   - a malformed request (datagram size, magic or len) is answered with 0xe00002c2 (its seq when the datagram holds
  *     one, else 0), reported in the device log, and the connection is closed: the stream is no longer USC1;
- *   - the transform itself is the exec callback's (uniq-vgpu.c: the Session's qmu_scaler_execute_v1).
+ *   - the transform itself is the exec callback's (uniq-vgpu.c: the Session's qmu_scaler_execute_v1), and the
+ *     hello's readiness the ready callback's (uniq-vgpu.c: a live Session, the export bound, host work admitted).
  * The file has no QMetal or plugin-state dependency, so the native test drives it with a stub executor.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef PVG_SCALER_H
@@ -31,9 +40,15 @@
 #define PVG_SCALER_BAD_ARGUMENT     ((int32_t)0xe00002c2u)   /* kIOReturnBadArgument */
 #define PVG_SCALER_NOT_READY        ((int32_t)0xe00002d8u)   /* kIOReturnNotReady */
 
+#define PVG_SCALER_UNSUPPORTED     ((int32_t)0xe00002c7u)   /* kIOReturnUnsupported */
+#define PVG_SCALER_HELLO_SIZE      0x18u
+#define PVG_SCALER_VERSION         1u
+
 /* The transform: src/dst mapping IDs and the 0x1b0-byte processed TSD.  Returns the status answered. */
 typedef int32_t (*pvg_scaler_exec_fn)(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd,
                                       size_t tsd_size);
+/* A hello: PVG_SCALER_OK when transforms can be served now, else PVG_SCALER_NOT_READY. */
+typedef int32_t (*pvg_scaler_ready_fn)(void *opaque);
 /* One device-log line (no trailing newline). */
 typedef void (*pvg_scaler_log_fn)(void *opaque, const char *line);
 
@@ -44,13 +59,16 @@ typedef struct PvgScalerStats {
     uint64_t requests;      /* well-formed requests executed */
     uint64_t malformed;     /* malformed requests (each closed its connection) */
     uint64_t answer_errors; /* answers that could not be sent */
+    uint64_t hellos;        /* hellos answered */
+    uint64_t not_ready;     /* hellos answered other than READY (each closed its connection) */
+    uint64_t no_hello;      /* requests before a READY hello (each answered 0xe00002c2, closed its connection) */
 } PvgScalerStats;
 
 /* Bind and listen at `path`, start the listener thread.  A stale socket file at the path (no listener behind it) is
  * replaced; a live listener there is -EADDRINUSE, any other file -EEXIST (left untouched); a path that does not fit
  * sun_path -ENAMETOOLONG.  0 and *out, or -errno. */
-int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_log_fn log, void *opaque,
-                     PvgScaler **out);
+int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready_fn ready, pvg_scaler_log_fn log,
+                     void *opaque, PvgScaler **out);
 
 /* Stop: the thread ends after the request in execution (if any) is answered; the connection and listener are closed
  * and the socket file is removed (if it is still the one bound).  NULL is ignored. */

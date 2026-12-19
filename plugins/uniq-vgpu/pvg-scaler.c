@@ -25,6 +25,7 @@ struct PvgScaler {
     int conn_fd;               /* -1: no connection */
     int wake_fd;               /* eventfd: stop */
     pvg_scaler_exec_fn exec;
+    pvg_scaler_ready_fn ready;
     pvg_scaler_log_fn log;
     void *opaque;
     pthread_t thread;
@@ -168,15 +169,15 @@ static void *scaler_thread(void *opaque)
     return NULL;
 }
 
-int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_log_fn log, void *opaque,
-                     PvgScaler **out)
+int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready_fn ready, pvg_scaler_log_fn log,
+                     void *opaque, PvgScaler **out)
 {
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     struct stat st;
     PvgScaler *x;
     int r;
 
-    if (!path || !*path || !exec || !out) {
+    if (!path || !*path || !exec || !ready || !out) {
         return -EINVAL;
     }
     if (strlen(path) >= sizeof sa.sun_path) {
@@ -210,6 +211,7 @@ int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_log_f
     }
     memcpy(x->path, path, strlen(path) + 1);
     x->exec = exec;
+    x->ready = ready;   /* RED: the hello is not implemented yet */
     x->log = log;
     x->opaque = opaque;
     x->conn_fd = -1;
