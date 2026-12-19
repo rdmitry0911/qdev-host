@@ -34,6 +34,6 @@ caps layout: `scaler-caps-0x288-map.tsv` (a byte-identical copy of the L156 TSV,
 
 ## Holds
 
-H1c (the wire constants are the 26.3 driver's; VM102 runs 26.4.1), H-CAPS (ScalerVersion 0), H-FMT (BGRA8 only),
+H1c is CLOSED (the 26.4.1 driver VM102 runs has the 26.3 wire contract; usc_wire.h).  Open: H-CAPS (ScalerVersion 0), H-FMT (BGRA8 only),
 H-QC-OPTS (TSD flag bits counted, not interpreted), H-SYNC (the executor's), H-VZ-NIL (IDs outside 1..8191 ->
 0xe00002c2). Each has a refusal path or a stated choice; see the file headers.
