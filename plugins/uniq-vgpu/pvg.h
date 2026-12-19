@@ -178,6 +178,12 @@ struct pvg_qmu_vt {
      * (the plugin builds against an older QMetal include); NULL on an instance that does not export it -> no call, every
      * dual-sink line keeps its two copies, as before. */
     void (*log_declare_shared_sink)(unsigned int flags);
+    /* Optional (D-MIRROR-PANEL-FREEZE B2, lane L158; QMetal include/qmu/qmu_scaler.h): the paravirtual scaler's
+     * transform on two IOSurfaceParavirt mapping IDs with the processed 0x1b0-byte TSD; returns the IOReturn the
+     * scaler device answers.  Plain pointer type (the plugin builds against an older QMetal include); NULL on an
+     * instance that does not export it -> scaler-sock= opens no listener (setup) / requests answer 0xe00002d8. */
+    int32_t (*scaler_execute_v1)(qmu_session *s, uint32_t src_mapping_id, uint32_t dst_mapping_id, const void *tsd,
+                                 size_t tsd_size);
     /* identity of the instance this vtable was bound from */
     void       *handle;        /* dlopen/dlmopen handle (base = the LM_ID_BASE copy) */
     long        lmid;          /* link-map namespace id (LM_ID_BASE for the base)    */
@@ -470,6 +476,8 @@ typedef struct PvgState {
     bool direct_scanout;
     char *spirv_cache_dir;
     char *gpu_selector;              /* B13-G1-GPU-SELECT-01: gpu= / the live Session's ",gpu=" (NULL: default) */
+    char *scaler_sock;               /* D-MIRROR-PANEL-FREEZE B2: scaler-sock= (NULL: no scaler executor listener) */
+    struct PvgScaler *scaler;        /* its listener (pvg-scaler.h), NULL when not open */
     bool log_to_host;
     bool exit_on_disconnect;
     /* display-modes=follow (default): a UI size request (qdp v3 ui_info)
