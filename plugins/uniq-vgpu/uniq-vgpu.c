@@ -2990,7 +2990,7 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
 {
     static bool reported;
 
-    if (!s->retired && s->qmu_dev) {
+    if (!s->retired && !__atomic_load_n(&s->reset_unavailable, __ATOMIC_ACQUIRE) && s->qmu_dev) {
         *owner = pvg_host_work_ref(s, true);
         if (owner->work) {
             return true;
@@ -2998,10 +2998,21 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
     }
     if (!reported) {
         reported = true;
-        pvg_log(s, "[uniq-vgpu-ml][mmio][ERROR] access after the device stopped; "
+        pvg_log(s, "[uniq-vgpu-ml][mmio][ERROR] access after the device stopped or a refused reset; "
                 "reads return all-ones, writes are dropped\n");
     }
     return false;
+}
+
+/* D-QDEV-RESET-FAILED-REARM: a successor Session was installed (pvg_create_session: realize, device-reload or its
+ * rollback); a device a refused reset left unavailable (pvg_reset) serves the guest again.  The firmware identity is
+ * re-armed by the guest's next reset, which the successor serves. */
+static void pvg_session_installed(PvgState *s)
+{
+    if (__atomic_exchange_n(&s->reset_unavailable, false, __ATOMIC_ACQ_REL)) {
+        pvg_log(s, "[uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE phase=device_available: a successor Session is installed; "
+                "guest MMIO is admitted again\n");
+    }
 }
 
 static uint32_t pvg_mmio_read(PvgState *s, uint32_t offset)
@@ -4571,6 +4582,7 @@ static int pvg_create_session(PvgState *s)
             return sr;
         }
         s->qmu_dev = dev;
+        if (dev) pvg_session_installed(s);
         if (sel && dev) pvg_log(s, "[uniq-vgpu-ml] Session created on the GPU selector %s\n", sel);
         if (dev && pvg_declares_eee1(s)) {
             pvg_log(s, create_args.declared_personality
@@ -4942,24 +4954,39 @@ static void pvg_qmetal_device_reset_call(void *opaque)
     call->status = qmu_session_reset_for_device_reset(call->state->qmu_dev);
 }
 
-/* The QMetal PGDevice-reset boundary for a guest-visible device reset.  Runs
- * under host-work admission like an MMIO access.  A failure is reported loudly
- * but never aborts the reset path (the identity re-arm still has to happen). */
-static void pvg_qmetal_device_reset(PvgState *s, vfu_reset_type_t type)
+/* pvg_qmetal_device_reset's outcomes besides the qmu_status the Session returned (qmu_status values are >= 0) */
+enum {
+    PVG_RESET_NO_ENTRY = -1,      /* this libmlapi has no qmu_session_reset_for_device_reset */
+    PVG_RESET_STOPPED = -2,       /* the device is stopped (stop phase, no Session or no host work) */
+    PVG_RESET_UNAVAILABLE = -3,   /* an earlier reset was refused and no successor Session is installed */
+};
+
+/* The QMetal PGDevice-reset boundary for a guest-visible device reset.  Runs under host-work admission like an MMIO
+ * access and returns the Session's qmu_status, or a PVG_RESET_* outcome when no Session reset was made.
+ * D-QDEV-RESET-FAILED-REARM: the reference reset cannot fail (-[PGDevice reset], host decompile
+ * ParavirtualizedGraphics-host-lc.c 50724-50743); its closest terminal is a refusal to the caller with nothing
+ * served (25G83 -[_PGDevice willResume...] 0x22c75ba18).  So a failure here is no longer followed by the identity
+ * re-arm: pvg_reset refuses the reset and leaves the device unavailable (QMU_NOT_SUPPORTED, the native_eeee_source
+ * hold, keeps today's re-arm; its change needs its own ruling). */
+static int pvg_qmetal_device_reset(PvgState *s, vfu_reset_type_t type)
 {
     PvgResetCall call = { .state = s, .status = QMU_INVALID_ARGUMENT };
     PvgHostWork owner;
 
     if (!qmu_session_reset_for_device_reset) {
         pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] type=%d: this libmlapi has no "
-                "qmu_session_reset_for_device_reset; the PGDevice reset is NOT applied and the "
-                "guest's next boot sequence will stall\n", (int)type);
-        return;
+                "qmu_session_reset_for_device_reset; the PGDevice reset is NOT applied\n", (int)type);
+        return PVG_RESET_NO_ENTRY;
+    }
+    if (__atomic_load_n(&s->reset_unavailable, __ATOMIC_ACQUIRE)) {
+        pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] type=%d: the device is unavailable since an earlier refused reset; "
+                "QMetal reset not applied\n", (int)type);
+        return PVG_RESET_UNAVAILABLE;
     }
     if (!pvg_mmio_admit(s, &owner)) {
         pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] type=%d: device stopped, QMetal reset not applied\n",
                 (int)type);
-        return;
+        return PVG_RESET_STOPPED;
     }
     /* The host runs reset() quiesced: this thread holds the guest-memory table
      * write lock (pvg_memory_quiesce) until resume.  QMetal's reset drains work
@@ -5002,6 +5029,7 @@ static void pvg_qmetal_device_reset(PvgState *s, vfu_reset_type_t type)
                 "phase=qmu_reset_failed%s\n", (int)type, (int)call.status,
                 call.status == QMU_NOT_SUPPORTED ? " (native_eeee_source session: reset unqualified)" : "");
     }
+    return (int)call.status;
 }
 
 static int pvg_reset(void *priv, vfu_reset_type_t type)
@@ -5044,7 +5072,28 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
      * never enter pvg_reset, and LOST_CONN returned above. */
     pvg_log(s, "[uniq-vgpu-ml] device reset type=%d\n", (int)type);
     if (type == VFU_RESET_DEVICE || type == VFU_RESET_PCI_FLR) {
-        pvg_qmetal_device_reset(s, type);
+        const int status = pvg_qmetal_device_reset(s, type);
+
+        if (status != QMU_OK && status != QMU_NOT_SUPPORTED) {
+            /* D-QDEV-RESET-FAILED-REARM: the Session cannot serve the guest.  Refused to the reset caller: libvfio-user
+             * answers VFIO_USER_DEVICE_RESET with this errno and fails an FLR's config write with it (third_party
+             * libvfio-user.c device_reset / handle_request, pci_caps.c handle_px_pxdc_write); QEMU's vfio-user client
+             * reports it and goes on (hw/vfio-user/device.c vfio_user_device_reset, hw/vfio/pci.c
+             * vfio_pci_write_config).  No re-arm; guest MMIO stays refused (pvg_mmio_admit) until a successor Session
+             * (pvg_session_installed); the Session itself is left as it is (it already refuses guest work). */
+            __atomic_store_n(&s->reset_unavailable, true, __ATOMIC_RELEASE);
+            pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] DEVICE_RESET_LIFECYCLE type=%d qmu_status=%d%s "
+                    "phase=device_unavailable: the QMetal Session cannot serve the guest; the firmware identity is "
+                    "not re-armed; %s\n", (int)type, status,
+                    status == PVG_RESET_NO_ENTRY      ? " (no qmu_session_reset_for_device_reset)"
+                    : status == PVG_RESET_STOPPED     ? " (device stopped)"
+                    : status == PVG_RESET_UNAVAILABLE ? " (unavailable since an earlier refused reset)"
+                                                      : "",
+                    status == PVG_RESET_STOPPED ? "the stopped device serves no guest"
+                                                : "a successor Session (device-reload) is required");
+            errno = EIO;
+            return -1;
+        }
         pvg_fw_identity_rearm(s, type == VFU_RESET_DEVICE ? "device reset" : "FLR");
     }
     return 0;

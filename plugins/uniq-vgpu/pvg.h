@@ -637,6 +637,10 @@ typedef struct PvgState {
     bool exiting;
     bool stop_phase_done;
     bool retired;                 /* after the stop phase: no more MMIO */
+    /* D-QDEV-RESET-FAILED-REARM: a guest-visible reset the Session could not serve left the device unavailable (no
+     * MMIO, the firmware identity not re-armed) until a successor Session is installed (pvg_session_installed);
+     * __atomic loads and stores */
+    bool reset_unavailable;
     bool realized;
 
     /* warm-swap VARIABLE backing (qdp.h v3 / pvg_backing.h, L-WARMSWAP-2).

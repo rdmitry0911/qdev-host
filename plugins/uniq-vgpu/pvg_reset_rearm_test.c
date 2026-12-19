@@ -16,8 +16,9 @@
  * Reference (spec section 3): -[PGDevice reset] cannot fail (host decompile ParavirtualizedGraphics-host-lc.c
  * 50724-50743); the closest reference terminal is a refusal to the caller with nothing served (25G83 -[_PGDevice
  * willResume...] 0x22c75ba18, "Host device fails to provide requested capabilities.").
+ * Cases R-1 device reset, R-2 FLR, R-3 a repeated reset, R-4 no reset entry point, R-5 a stopped device.
  * Controls: P-1 QMU_OK (re-armed, MMIO admitted, no terminal line); P-2 QMU_NOT_SUPPORTED, the native_eeee_source
- * hold (today's behaviour: re-armed with the "reset unqualified" line).
+ * hold (today's behaviour: re-armed with the "reset unqualified" line); P-3 the recovery by a successor Session.
  *
  * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write and
  * host-work acquire/invoke/release.  libvfio-user is the real library: one context with a PCI config space, never
@@ -228,6 +229,37 @@ static void refused_stopped(void)
              "(%u)", o.value, o.reads, o.writes, o.unavailable);
 }
 
+/* P-3: the recovery - a successor Session (pvg_create_session's install step, pvg_session_installed) makes the
+ * device a refused reset left unavailable serve again; the guest's next reset, served by it, re-arms the identity */
+static void successor(void)
+{
+    static int successor_token;
+    PvgState *s = fresh(QMU_ERROR);
+    Outcome refusedo = reset_then_mmio(s, VFU_RESET_DEVICE);
+    Outcome o;
+    uint32_t value;
+    unsigned r0;
+
+    s->qmu_dev = (qmu_session *)(void *)&successor_token;
+    pvg_session_installed(s);
+    r0 = stub_reads;
+    value = pvg_mmio_read(s, PROBE_REG);
+    rr_check(refusedo.rc == -1 && value == (0x5a5a0000u | PROBE_REG) && stub_reads - r0 == 1 &&
+                 log_count(s, "phase=device_available") == 1,
+             "P-3 a successor Session after a refused reset: guest MMIO admitted (read 0x%08x, %u calls), one "
+             "phase=device_available line (%u)", value, stub_reads - r0, log_count(s, "phase=device_available"));
+    stub_status = QMU_OK;
+    o = reset_then_mmio(s, VFU_RESET_DEVICE);
+    rr_check(o.rc == 0 && o.resets == 2 && o.armed && o.vid == FW_VID && o.did == FW_DID && o.unavailable == 1,
+             "P-3 the next reset, served: 0 (got %d), Session reset calls %u, re-armed (armed=%d, %04x:%04x), no "
+             "further phase=device_unavailable line (%u in all)", o.rc, o.resets, o.armed, o.vid, o.did,
+             o.unavailable);
+    pvg_session_installed(s);
+    rr_check(log_count(s, "phase=device_available") == 1,
+             "P-3 a Session install on an available device logs nothing (phase=device_available lines %u)",
+             log_count(s, "phase=device_available"));
+}
+
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
 static void served(const char *id, qmu_status status, const char *what, const char *line)
 {
@@ -273,6 +305,7 @@ int main(int argc, char **argv)
     refused_again();
     refused_no_entry();
     refused_stopped();
+    successor();
     served("P-1", QMU_OK, "QMU_OK", "phase=qmu_reset_complete");
     served("P-2", QMU_NOT_SUPPORTED, "QMU_NOT_SUPPORTED (native_eeee_source hold)",
            "(native_eeee_source session: reset unqualified)");
