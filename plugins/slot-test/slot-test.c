@@ -1,5 +1,5 @@
-/* slot-test - a minimal qdp ABI v5 test plugin: one guest display slot (port 1) for the cross-process slot test
- * (tools/disp-xproc-test.c, L118 D-U6B-XPROC-TEST).  Test-only; not a product plugin.
+/* slot-test - a minimal qdp test plugin (ABI v5; v6 with its header: L152): one guest display slot (port 1) for the
+ * cross-process slot test (tools/disp-xproc-test.c, L118 D-U6B-XPROC-TEST).  Test-only; not a product plugin.
  *
  * Port 1 is a 48x32 x8r8g8b8 scanout in one memfd of SLOT_BUFFERS (4) buffers SLOT_SPACING apart, with the RETAIN2 rule
  * of plugins/uniq-vgpu (pvg_slot_back / pvg_get_scanout_port): the plugin never writes the buffer of its latest frame
@@ -11,6 +11,11 @@
  * thread ends).  Every fetch and write is a line of the log (log=PATH), flushed:
  *   fetch buf=B seq=S      get_scanout_port(1) returned buffer B (the frame of seq S)
  *   write buf=B seq=S      frame S written into buffer B (before frame_ready_port)
+ * L152 DISP-SLOT-CURSOR-01 (qdp v6, built with a v6 header): port 1's cursor plane, "cursor PX PY" (a new 16x16 image,
+ * hotspot 2,3, visible, the pointer at PX,PY) and "move PX PY" (the pointer only), each announced with the host's
+ * cursor_changed_port(1); its get_cursor_port(1) calls are lines too:
+ *   cursor_get serial=S x=X y=Y   get_cursor_port(1) returned the image of serial S, top-left X,Y (the pointer - hot)
+ * Built with a v5 header, "cursor" and "move" log "cursor unsupported" and do nothing.
  * The BAR0 region exists only so that vfio-user realizes the device; nothing reads it.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
@@ -44,7 +49,16 @@ typedef struct {
     uint64_t seq, buf_seq[SLOT_BUFFERS];
     pthread_t reader;
     int stop;
+    /* L152: port 1's cursor plane (under m) */
+    bool cur_visible;
+    int32_t cur_px, cur_py;
+    uint64_t cur_serial;
+    uint32_t cur_img[16 * 16];
 } st_t;
+#define CUR_W 16
+#define CUR_H 16
+#define CUR_HX 2
+#define CUR_HY 3
 
 static void st_log(st_t *d, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void st_log(st_t *d, const char *fmt, ...)
@@ -94,6 +108,27 @@ static void disable(st_t *d)
     d->host->frame_ready_port(d->host->host, 1, &f);
 }
 
+/* L152: "cursor PX PY" (define: true) / "move PX PY" */
+static void cursor_cmd(st_t *d, const char *args, bool define)
+{
+#if QDP_ABI_VERSION >= 6
+    int px, py;
+    if (sscanf(args, "%d %d", &px, &py) != 2) return;
+    pthread_mutex_lock(&d->m);
+    if (define) {
+        d->cur_serial++;
+        for (size_t i = 0; i < CUR_W * CUR_H; i++) d->cur_img[i] = 0xff000000u | (uint32_t)(d->cur_serial << 8) | (uint32_t)i;
+        d->cur_visible = true;
+    }
+    d->cur_px = px; d->cur_py = py;
+    pthread_mutex_unlock(&d->m);
+    if (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(d->host)) d->host->cursor_changed_port(d->host->host, 1);
+#else
+    (void)args; (void)define;
+    st_log(d, "cursor unsupported (qdp ABI %d)", QDP_ABI_VERSION);
+#endif
+}
+
 static void *reader(void *a)
 {
     st_t *d = a;
@@ -111,6 +146,8 @@ static void *reader(void *a)
             *nl = 0;
             if (!strcmp(buf, "produce")) produce(d);
             else if (!strcmp(buf, "disable")) disable(d);
+            else if (!strncmp(buf, "cursor ", 7)) cursor_cmd(d, buf + 7, true);
+            else if (!strncmp(buf, "move ", 5)) cursor_cmd(d, buf + 5, false);
             else if (!strcmp(buf, "quit")) __atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
             size_t used = (size_t)(nl + 1 - buf);
             memmove(buf, nl + 1, n - used + 1);
@@ -197,6 +234,26 @@ static bool st_get_scanout_port(void *priv, uint32_t port, qdp_scanout *out)
     return true;
 }
 
+#if QDP_ABI_VERSION >= 6
+static bool st_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
+{
+    st_t *d = priv;
+    memset(out, 0, sizeof(*out));
+    if (port != 1) return false;
+    pthread_mutex_lock(&d->m);
+    out->visible = d->cur_visible;
+    out->serial = d->cur_serial;
+    if (d->cur_serial) {
+        out->width = CUR_W; out->height = CUR_H; out->hot_x = CUR_HX; out->hot_y = CUR_HY; out->pixels = d->cur_img;
+    }
+    out->x = d->cur_px - (int32_t)out->hot_x;
+    out->y = d->cur_py - (int32_t)out->hot_y;
+    st_log(d, "cursor_get serial=%llu x=%d y=%d", (unsigned long long)out->serial, out->x, out->y);
+    pthread_mutex_unlock(&d->m);
+    return true;
+}
+#endif
+
 static const qdp_device_ops ops = {
     .abi_version = QDP_ABI_VERSION,
     .name = "slot-test",
@@ -206,6 +263,9 @@ static const qdp_device_ops ops = {
     .get_scanout = st_get_scanout,
     .flags = QDP_F_PLUGIN_DAMAGE | QDP_F_SCANOUT_RETAIN2,
     .get_scanout_port = st_get_scanout_port,
+#if QDP_ABI_VERSION >= 6
+    .get_cursor_port = st_get_cursor_port,                 /* L152 */
+#endif
 };
 
 const qdp_device_ops *qdp_plugin_v1(void) { return &ops; }

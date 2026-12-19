@@ -31,9 +31,9 @@
  *   per-port API and the host frame_ready_port (else refused, logged); port 0 and every port that stays attached
  *   behave as before; a detached slot exports nothing.
  *
- *  SE-01 display-ports 3, per-port API, a v5 host: a qmu_display_port_callbacks record (its ABI prefix) with
- *        mode_change, new_frame_signal and render_frame_complete; the cursor, present_frame, frame_completed and
- *        live-takeover members unset (they stay legacy-only)
+ *  SE-01 display-ports 3, per-port API, a host with frame_ready_port: a qmu_display_port_callbacks record (its ABI
+ *        prefix) with mode_change, new_frame_signal and render_frame_complete; the present_frame, frame_completed and
+ *        live-takeover members unset (they stay legacy-only); the cursor members: SE-01 (amended, L152) below
  *  SE-02 no record with display-ports 1, without qmu_vk_prepare_owned_display_frame_port, without
  *        qmu_create_extended_display_ports or qmu_display_publish_mode_target_port, or with a host without
  *        frame_ready_port; the last three are logged
@@ -61,6 +61,38 @@
  *        DMA_BUF_IOCTL_SYNC START|WRITE .. END|WRITE that ends before that slot's frame_ready_port (the writer-side
  *        bracket of qdev-host 67e0b339 KMS-ZC-CACHE-01 R2, applied to the slots' buffers; Linux uapi dma-buf.h,
  *        Documentation/driver-api/dma-buf.rst "CPU Access to DMA Buffer Objects"); needs /dev/udmabuf
+ *
+ * L152 DISP-SLOT-CURSOR-01 (each slot's cursor plane).  Oracle (independent of this implementation):
+ * - reference (apple-virgl analysis/20261219-L152-HDMI-TV-CURSOR-PRESENT-FIX-CANDIDATE.md section 2: the arm64 25G342
+ *   AppleParavirtGPUIOGPUFamily glyph and doorbell paths, -[_PGDisplayNub doorbell], QEMU hw/display/apple-gfx.m): the
+ *   cursor glyph (APVCmdDisplayCursorGlyph display_index), its visibility and the pointer position (the port's shared
+ *   state +0xe00, (y << 16) | x in that display's pixels, the port's 0x1220 doorbell) are per display port and handled
+ *   by that port's own display client; apple-gfx.m set_cursor_glyph converts each 32-bit glyph pixel p[0..3] (rows at
+ *   the glyph's bytesPerRow) to (p[3] << 24) | (p[0] << 16) | (p[1] << 8) | p[2], update_cursor reports the pointer at
+ *   cursorPosition with cursor_show; a cursor-only change is no frame (cursorMoveHandler / cursorShowHandler run
+ *   update_cursor alone);
+ * - QMetal qmetal_unified.h DISP-PORT-FRAMES-01 (7cecb5d3f): a cursor_glyph / cursor_move / cursor_show member set in
+ *   qmu_display_port_callbacks receives every port's event, port 0's included, and the legacy member none; the legacy
+ *   cursor_move / cursor_show display_id is the port on every physical display FIFO; qmu_get_display_cursor_position
+ *   (display_id = the port) reads that port's +0xe00 mirror;
+ * - qdp.h v6: get_cursor_port(port) is false for port 0, a port at or past the port count, or when the plugin exports
+ *   no slot cursor; qdp_cursor x, y = the pointer minus the hotspot in the slot's scanout pixels; a new serial with no
+ *   pixels means no image; cursor_changed_port(port) announces a slot's change, cursor_changed() stays port 0's; the
+ *   plugin uses cursor_changed_port only when the host's qdp_host_ops covers it.
+ *  SE-01 (amended by L152; its earlier "cursor unset" clause was the U6b-1 unit's scope, not a reference) with a host
+ *        that has cursor_changed_port: cursor_glyph, cursor_move and cursor_show set in the record too
+ *  SC-01 a host without cursor_changed_port (a v5 host): the frame members registered, no cursor member (port 0's
+ *        legacy cursor as before), logged
+ *  SC-02 cursor_glyph(1, 56x80 with row padding, hot 10,10), cursor_show(1, 1), cursor_move(1) with port 1's packed
+ *        position (1742 << 16) | 606: get_cursor_port(1) gives that image (apple-gfx.m's conversion), visible, x 596,
+ *        y 1732, a new serial; cursor_changed_port(1) announced, cursor_changed (port 0) not; port 1's position read;
+ *        no frame of the slot (no frame_ready_port, no prepare); get_cursor (port 0) unchanged
+ *  SC-03 port 0 through the per-port members: port 0's legacy state (get_cursor) and cursor_changed; slot 1 untouched
+ *  SC-04 cursor_show(1, 0): slot 1 hidden, port 0 still visible; then slot 1 shown and port 0 hidden: each its own
+ *  SC-05 display_detach(1) and a device reset (slot 2): get_cursor_port gives not visible, no pixels, a new serial,
+ *        announced with cursor_changed_port
+ *  SC-06 get_cursor_port false for ports 0, 3 (the port count), 16, UINT32_MAX, and for every port when the slot
+ *        cursors are not exported (display-ports 1; a host without cursor_changed_port)
  */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -155,7 +187,18 @@ static void h_frame_ready_port(void *host, uint32_t port, const qdp_frame_info *
     pthread_mutex_unlock(&hlock);
 }
 static int h_irq_trigger(void *host, uint32_t index) { (void)host; (void)index; return 0; }
-static void h_cursor_changed(void *host) { (void)host; }
+/* L152: the cursor announcements, per port (17: any other) */
+static unsigned cursor0, cursor_port[17];
+static void h_cursor_changed(void *host) { (void)host; pthread_mutex_lock(&hlock); cursor0++; pthread_mutex_unlock(&hlock); }
+#if QDP_ABI_VERSION >= 6
+static void h_cursor_changed_port(void *host, uint32_t port)
+{
+    (void)host;
+    pthread_mutex_lock(&hlock); cursor_port[port < 16 ? port : 16]++; pthread_mutex_unlock(&hlock);
+}
+#endif
+static unsigned cc0(void) { pthread_mutex_lock(&hlock); unsigned n = cursor0; pthread_mutex_unlock(&hlock); return n; }
+static unsigned ccp(uint32_t port) { pthread_mutex_lock(&hlock); unsigned n = cursor_port[port]; pthread_mutex_unlock(&hlock); return n; }
 static void ann(uint32_t port, unsigned *done, unsigned *open)
 {
     pthread_mutex_lock(&block); *done = ann_done[port]; *open = ann_open[port]; pthread_mutex_unlock(&block);
@@ -170,8 +213,22 @@ static void h_log(void *host, int level, const char *fmt, ...)
     va_end(ap);
     pthread_mutex_unlock(&hlock);
 }
+/* L152: the complete host of this header (qdp v6: cursor_changed_port too; a v5 header's host ends at frame_ready_port) */
 static qdp_host_ops hops = { .size = sizeof(qdp_host_ops), .frame_ready = h_frame_ready, .log = h_log,
-                             .frame_ready_port = h_frame_ready_port };
+                             .frame_ready_port = h_frame_ready_port, .cursor_changed = h_cursor_changed,
+#if QDP_ABI_VERSION >= 6
+                             .cursor_changed_port = h_cursor_changed_port,
+#endif
+                           };
+/* L152 SC-01: a v5 host (frame_ready_port, no cursor_changed_port: its qdp_host_ops ends there) */
+static qdp_host_ops hops_v5 = {
+#if QDP_ABI_VERSION >= 6
+                                .size = offsetof(qdp_host_ops, cursor_changed_port),
+#else
+                                .size = sizeof(qdp_host_ops),
+#endif
+                                .frame_ready = h_frame_ready, .log = h_log, .frame_ready_port = h_frame_ready_port,
+                                .cursor_changed = h_cursor_changed };
 /* a host before U6b-1: its qdp_host_ops ends at log */
 static qdp_host_ops hops_old = { .size = offsetof(qdp_host_ops, frame_ready_port), .frame_ready = h_frame_ready,
                                  .log = h_log };
@@ -334,6 +391,18 @@ static qmu_status d_get_attached(qmu_session *s, uint32_t port, bool *attached)
     (void)s; *attached = port < 16 && slot_attached[port]; return QMU_OK;
 }
 static qmu_status d_detach(qmu_session *s, uint32_t port) { (void)s; if (port < 16) slot_attached[port] = false; return QMU_OK; }
+/* L152: qmu_get_display_cursor_position(session, display_id, &packed): port display_id's +0xe00 mirror (QMU_INVALID_ARGUMENT at
+ * or past the port count); the ports asked are counted */
+static uint32_t cpos[17];
+static unsigned cpos_asked[17];
+static qmu_status d_cursor_pos(qmu_session *s, uint32_t port, uint32_t *packed)
+{
+    (void)s;
+    pthread_mutex_lock(&qlock); cpos_asked[port < 16 ? port : 16]++; pthread_mutex_unlock(&qlock);
+    if (port >= 3) return QMU_INVALID_ARGUMENT;
+    *packed = cpos[port];
+    return QMU_OK;
+}
 static qmu_status d_attach(qmu_session *s, uint32_t port, const qmu_display_mode *m, uint32_t n,
                            const qmu_display_descriptor *d)
 {
@@ -380,6 +449,7 @@ static PvgState *create_state(uint32_t ports, int port_api, const qdp_host_ops *
     vt.display_get_attached = d_get_attached;
     vt.display_attach = d_attach;
     vt.display_detach = d_detach;
+    vt.get_display_cursor_position = d_cursor_pos;
     pvg_qvt = &vt;
     (void)d_publish(NULL, 32, 32, (qmu_display_target **)&t0);   /* port 0's mode target */
     s->display_target = (struct qmu_display_target *)t0;
@@ -478,9 +548,9 @@ static void case_registration(void)
     check(pcb.mode_change == pvg_mode_change_port && pcb.new_frame_signal == pvg_new_frame_signal_port &&
           pcb.render_frame_complete == pvg_render_frame_complete_port,
           "SE-01 the record's mode_change, new_frame_signal and render_frame_complete are the per-port handlers");
-    check(!pcb.cursor_glyph && !pcb.cursor_move && !pcb.cursor_show && !pcb.present_frame && !pcb.frame_completed &&
-          !pcb.display_live_takeover,
-          "SE-01 cursor, present_frame, frame_completed and live takeover unset in the record: legacy-only (port 0)");
+    check(!pcb.present_frame && !pcb.frame_completed && !pcb.display_live_takeover,
+          "SE-01 present_frame, frame_completed and live takeover unset in the record: legacy-only (port 0); the cursor "
+          "members: SE-01 (amended) in cursor-registration");
     destroy_state(s);
 }
 
@@ -714,6 +784,175 @@ static void case_slot_frames(void)
     destroy_state(s);
 }
 
+/* ------------------------------------------------------------------ L152 DISP-SLOT-CURSOR-01 */
+/* the plugin's qdp v6 get_cursor_port (its ops table); a v5 build has none: false */
+static bool gcp(PvgState *s, uint32_t port, qdp_cursor *c)
+{
+    memset(c, 0x5a, sizeof(*c));
+#if QDP_ABI_VERSION >= 6
+    return ops.get_cursor_port && ops.get_cursor_port(s, port, c);
+#else
+    (void)s; (void)port;
+    memset(c, 0, sizeof(*c));
+    return false;
+#endif
+}
+static bool gc0(PvgState *s, qdp_cursor *c) { memset(c, 0x5a, sizeof(*c)); return pvg_get_cursor(s, c); }
+/* a 32-bit glyph of w x h pixels, rows `stride` bytes apart (padding 0xee), pixel bytes {0x11 + x, 0x22, 0x33 + y, 0x44} */
+static uint8_t *glyph(uint32_t w, uint32_t h, uint32_t stride)
+{
+    uint8_t *g = g_malloc((size_t)stride * h);
+    memset(g, 0xee, (size_t)stride * h);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t *p = g + (size_t)y * stride + (size_t)x * 4;
+            p[0] = (uint8_t)(0x11 + x); p[1] = 0x22; p[2] = (uint8_t)(0x33 + y); p[3] = 0x44;
+        }
+    return g;
+}
+/* apple-gfx.m set_cursor_glyph's QEMUCursor pixel of that glyph */
+static uint32_t glyph_px(uint32_t x, uint32_t y) { return 0x44000000u | ((0x11u + x) & 0xff) << 16 | 0x2200u | ((0x33u + y) & 0xff); }
+static bool cursor_image_is(const qdp_cursor *c, uint32_t w, uint32_t h)
+{
+    if (!c->pixels || c->width != w || c->height != h) return false;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            if (c->pixels[(size_t)y * w + x] != glyph_px(x, y)) return false;
+    return true;
+}
+/* QMetal delivers the per-port cursor events from its display queue (a thread of its own); the device loop runs the
+ * plugin's jobs in order: drain() after them */
+static void qglyph(PvgState *s, uint32_t port, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy)
+{
+    const uint32_t stride = w * 4 + 8;
+    uint8_t *g = glyph(w, h, stride);
+    if (pcb.cursor_glyph) pcb.cursor_glyph(s, port, g, (uint64_t)stride * (h - 1) + (uint64_t)w * 4, stride, w, h, hx, hy, 0x1234);
+    g_free(g);
+}
+static void qshow(PvgState *s, uint32_t port, int v) { if (pcb.cursor_show) pcb.cursor_show(s, port, v); }
+static void qmove(PvgState *s, uint32_t port, uint32_t x, uint32_t y)
+{
+    pthread_mutex_lock(&qlock); cpos[port] = (y << 16) | x; pthread_mutex_unlock(&qlock);
+    if (pcb.cursor_move) pcb.cursor_move(s, port);
+}
+static bool pcb_cursor_set(void) { return pcb.cursor_glyph && pcb.cursor_move && pcb.cursor_show; }
+static bool pcb_cursor_unset(void) { return !pcb.cursor_glyph && !pcb.cursor_move && !pcb.cursor_show; }
+
+static void case_cursor_registration(void)
+{
+    g_string_truncate(hlog, 0);
+    PvgState *s = create_state(3, 1, &hops);
+    check(s->slot_frames && pcb_cursor_set() && !pcb.present_frame && !pcb.frame_completed && !pcb.display_live_takeover,
+          "SE-01 (amended, L152) a host with cursor_changed_port: cursor_glyph, cursor_move and cursor_show set in the "
+          "record (%d %d %d); present_frame, frame_completed and live takeover unset", pcb.cursor_glyph != NULL,
+          pcb.cursor_move != NULL, pcb.cursor_show != NULL);
+#if QDP_ABI_VERSION >= 6
+    check(pcb.cursor_glyph == pvg_cursor_glyph_port && pcb.cursor_move == pvg_cursor_move_port &&
+          pcb.cursor_show == pvg_cursor_show_port, "SE-01 (amended) the record's cursor members are the per-port handlers");
+#endif
+    destroy_state(s);
+
+    g_string_truncate(hlog, 0);
+    s = create_state(3, 1, &hops_v5);
+    qdp_cursor c;
+    check(s->slot_frames && pcb.new_frame_signal && pcb_cursor_unset() && log_has("cursor_changed_port"),
+          "SC-01 a host without cursor_changed_port: frame members registered (%d), no cursor member (%d), logged (%d)",
+          s->slot_frames, pcb_cursor_unset(), log_has("cursor_changed_port"));
+    check(!gcp(s, 1, &c) && !gcp(s, 2, &c), "SC-06 slot cursors not exported (a host without cursor_changed_port): "
+          "get_cursor_port(1), (2) false");
+    destroy_state(s);
+
+    s = create_state(1, 1, &hops);
+    check(!gcp(s, 1, &c) && pcb_cursor_unset(), "SC-06 display-ports 1: get_cursor_port(1) false, no cursor member");
+    destroy_state(s);
+}
+
+static void case_cursor(void)
+{
+    PvgState *s = create_state(3, 1, &hops);
+    qdp_cursor c, c0, c1;
+
+    /* SC-06 */
+    bool refused = !gcp(s, 0, &c) && !gcp(s, 3, &c) && !gcp(s, 16, &c) && !gcp(s, UINT32_MAX, &c);
+    check(refused, "SC-06 get_cursor_port false for ports 0, 3, 16, UINT32_MAX");
+    bool b1 = gcp(s, 1, &c1);
+    check(b1 && !c1.visible && !c1.pixels, "SC-06 slot 1 before any cursor event: true, not visible, no image (%d)", b1);
+
+    /* SC-02 */
+    const unsigned a1 = ccp(1), z0 = cc0(), f1 = rp(1), pp1 = q(&port_prepares[1]), ask1 = q(&cpos_asked[1]);
+    const uint64_t serial0 = c1.serial;
+    qglyph(s, 1, 56, 80, 10, 10);
+    qshow(s, 1, 1);
+    qmove(s, 1, 606, 1742);
+    drain(s);
+    b1 = gcp(s, 1, &c1);
+    check(b1 && cursor_image_is(&c1, 56, 80) && c1.hot_x == 10 && c1.hot_y == 10 && c1.serial != serial0,
+          "SC-02 get_cursor_port(1): the 56x80 glyph (apple-gfx.m's conversion, its row padding skipped), hot 10,10, a new "
+          "serial (%" PRIu64 " -> %" PRIu64 ")", serial0, c1.serial);
+    check(b1 && c1.visible && c1.x == 606 - 10 && c1.y == 1742 - 10, "SC-02 visible (%d), top-left = port 1's pointer "
+          "(606, 1742) - the hotspot: %d,%d", c1.visible, c1.x, c1.y);
+    check(ccp(1) > a1 && cc0() == z0 && q(&cpos_asked[1]) > ask1, "SC-02 cursor_changed_port(1) announced (%u), "
+          "cursor_changed (port 0) not (%u); port 1's position read (%u)", ccp(1) - a1, cc0() - z0, q(&cpos_asked[1]) - ask1);
+    check(rp(1) == f1 && q(&port_prepares[1]) == pp1, "SC-02 the cursor is no frame: no frame_ready_port(1) (%u), no "
+          "prepare (%u)", rp(1) - f1, q(&port_prepares[1]) - pp1);
+    bool g0 = gc0(s, &c0);
+    check(g0 && !c0.pixels && !c0.visible && c0.serial == 0, "SC-02 get_cursor (port 0) unchanged: no image, not visible");
+
+    /* SC-03 */
+    const unsigned a1b = ccp(1);
+    const qdp_cursor before1 = c1;
+    qglyph(s, 0, 16, 16, 1, 1);
+    qshow(s, 0, 1);
+    qmove(s, 0, 30, 20);
+    drain(s);
+    g0 = gc0(s, &c0);
+    check(g0 && cursor_image_is(&c0, 16, 16) && c0.visible && c0.x == 29 && c0.y == 19 && cc0() >= z0 + 3 &&
+          s->cursor_display_id == 0, "SC-03 port 0 through the per-port members: port 0's legacy state (16x16, visible, "
+          "%d,%d, display 0) and cursor_changed (%u)", c0.x, c0.y, cc0() - z0);
+    b1 = gcp(s, 1, &c1);
+    check(b1 && ccp(1) == a1b && c1.serial == before1.serial && c1.x == before1.x && c1.y == before1.y && c1.visible &&
+          c1.width == 56, "SC-03 slot 1 untouched (no cursor_changed_port, its serial, position and image kept)");
+
+    /* SC-04 */
+    unsigned a = ccp(1);
+    qshow(s, 1, 0);
+    drain(s);
+    b1 = gcp(s, 1, &c1);
+    g0 = gc0(s, &c0);
+    check(b1 && !c1.visible && g0 && c0.visible && ccp(1) == a + 1, "SC-04 cursor_show(1, 0): slot 1 hidden (%d), port 0 "
+          "still visible (%d), announced (%u)", !c1.visible, c0.visible, ccp(1) - a);
+    qshow(s, 1, 1);
+    qshow(s, 0, 0);
+    drain(s);
+    b1 = gcp(s, 1, &c1);
+    g0 = gc0(s, &c0);
+    check(b1 && c1.visible && g0 && !c0.visible, "SC-04 then slot 1 shown and port 0 hidden: slot 1 visible (%d), port 0 "
+          "hidden (%d): each port its own visibility", c1.visible, !c0.visible);
+
+    /* SC-05 */
+    slot_attached[1] = true;
+    s->slots[1].attached = true;
+    uint64_t sr = c1.serial;
+    a = ccp(1);
+    int r = pvg_display_detach(s, 1);
+    drain(s);
+    b1 = gcp(s, 1, &c1);
+    check(r == 0 && b1 && !c1.visible && !c1.pixels && c1.serial != sr && ccp(1) == a + 1, "SC-05 display_detach(1) %d: "
+          "slot 1's cursor not visible, no image, a new serial, announced (%u)", r, ccp(1) - a);
+    qglyph(s, 2, 8, 8, 0, 0);
+    qshow(s, 2, 1);
+    drain(s);
+    qdp_cursor c2;
+    bool b2 = gcp(s, 2, &c2);
+    sr = c2.serial;
+    const unsigned a2 = ccp(2);
+    pvg_loop_run_sync(s, pvg_display_release_call, s);
+    bool b2b = gcp(s, 2, &c2);
+    check(b2 && b2b && !c2.visible && !c2.pixels && c2.serial != sr && ccp(2) == a2 + 1, "SC-05 a device reset's display "
+          "release: slot 2's cursor not visible, no image, a new serial, announced (%u)", ccp(2) - a2);
+    destroy_state(s);
+}
+
 static int run(const char *name, void (*fn)(void))
 {
     pid_t p;
@@ -742,6 +981,8 @@ int main(void)
     r |= run("registration", case_registration);
     r |= run("not-registered", case_not_registered);
     r |= run("slot-frames", case_slot_frames);
+    r |= run("cursor-registration", case_cursor_registration);
+    r |= run("cursor", case_cursor);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }

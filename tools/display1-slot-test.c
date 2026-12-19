@@ -41,6 +41,29 @@
  *        SetUIInfo still reaches ui_info
  *  DS-11 without --display-slot-p2p: no slot socket, get_scanout_port never called; frame_ready_port dropped
  *  DS-12 a plugin without get_scanout_port (ABI 4): no slot socket; port 0's listener served as before
+ *
+ * L152 DISP-SLOT-CURSOR-01 (each slot's cursor plane, qdp v6).  Oracle (not derived from qdev-host.c): the reference
+ * (apple-virgl analysis/20261219-L152-HDMI-TV-CURSOR-PRESENT-FIX-CANDIDATE.md section 2; QEMU hw/display/apple-gfx.m):
+ * a display port's cursor glyph, visibility and pointer are that port's and presented on that port's output,
+ * independent of its frames (cursorMoveHandler / cursorShowHandler -> update_cursor -> dpy_mouse_set alone; a glyph ->
+ * dpy_cursor_define + dpy_mouse_set); org.qemu.Display1 Listener CursorDefine(width, height, hot_x, hot_y, data) and
+ * MouseSet(x, y, on) carry them (QEMU ui/dbus-listener.c); qdp.h v6: get_cursor_port(port) / cursor_changed_port(port)
+ * are a slot's get_cursor() / cursor_changed() (qdp_cursor x, y = the pointer minus the hotspot; a new serial with no
+ * pixels: no image, nothing presented), port 0 stays get_cursor() / cursor_changed(); the host reads no v6 member of
+ * an older plugin (it touches only the fields of the plugin's version).
+ *  DS-C1 cursor_changed_port(1), a v6 plugin double's slot 1 cursor (4x3, hot 1,2, top-left 10,20): display1's listener
+ *        gets CursorDefine(4, 3, 1, 2, the image) and MouseSet(11, 22, 1); port 0's and display2's listeners nothing;
+ *        get_cursor_port(1) asked once, no get_scanout_port and no get_cursor (port 0) call
+ *  DS-C2 a move (same serial): MouseSet only, no CursorDefine
+ *  DS-C3 a later listener on display1.sock gets the slot's current cursor (CursorDefine + MouseSet) at registration
+ *  DS-C4 a new serial without pixels: no CursorDefine, MouseSet on 0 (nothing presented); a new image: both again
+ *  DS-C5 cursor_changed_port(0 / 3 / 16 / UINT32_MAX): no listener gets anything, no get_cursor_port; port 0's
+ *        cursor_changed: port 0's listener only (its path unchanged), no slot listener
+ *  DS-C6 five cursor_changed_port(1) before the main loop runs: one get_cursor_port(1) (a batch per port)
+ *  QC-01 mixed versions: a qdp v5 plugin double whose qdp_device_ops ends at get_scanout_port, the next page
+ *        unmapped (PROT_NONE): the host adopts and serves it (reading any v6 member would fault): its slots exported,
+ *        its frames delivered, no cursor sent to a slot listener; cursor_changed_port(1) for it reads nothing
+ *  QC-02 this host's services: qdp_host_ops covers frame_ready_port (a v5 plugin's check) and cursor_changed_port
  * Boundary doubles: the plugin and the Display1 client; no device, guest, QEMU, GPU or monitor: not E2E evidence.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
@@ -131,9 +154,40 @@ static bool d_get_scanout_port(void *c, uint32_t port, qdp_scanout *out)
     return p_out(p, out);
 }
 static int d_ui_info(void *c, const qdp_ui_info *i) { (void)c; (void)i; ui_info_calls++; return 0; }
+/* L152: the double's cursor planes, [0] port 0's (get_cursor), [1], [2] the slots' (qdp v6 get_cursor_port) */
+typedef struct { bool visible; int32_t x, y; uint32_t hot_x, hot_y, w, h; uint64_t serial; uint32_t px[16]; bool img; } pcur_t;
+static pcur_t pc[3];
+static unsigned cur_asked[QDP_DISPLAY_PORTS_MAX + 4], cur0_calls;
+static void pc_out(const pcur_t *c, qdp_cursor *out)
+{
+    *out = (qdp_cursor){ .visible = c->visible, .x = c->x, .y = c->y, .hot_x = c->hot_x, .hot_y = c->hot_y,
+                         .width = c->img ? c->w : 0, .height = c->img ? c->h : 0, .pixels = c->img ? c->px : NULL,
+                         .serial = c->serial };
+}
+static bool d_get_cursor(void *c, qdp_cursor *out) { (void)c; cur0_calls++; pc_out(&pc[0], out); return true; }
+static G_GNUC_UNUSED bool d_get_cursor_port(void *c, uint32_t port, qdp_cursor *out)
+{
+    (void)c;
+    if (port < G_N_ELEMENTS(cur_asked)) cur_asked[port]++;
+    memset(out, 0, sizeof(*out));
+    if (port == 0 || port >= 3) return false;
+    pc_out(&pc[port], out);
+    return true;
+}
 static const qdp_device_ops dplugin = {
     .abi_version = 5, .name = "slot-double", .version = "test", .get_scanout = d_get_scanout,
     .flags = QDP_F_PLUGIN_DAMAGE | QDP_F_SCANOUT_RETAIN2, .ui_info = d_ui_info, .get_scanout_port = d_get_scanout_port,
+};
+/* L152: a qdp v6 plugin double (cursor planes: get_cursor and get_cursor_port); built with a v5 header it is a v5 one */
+static const qdp_device_ops dplugin6 = {
+#if QDP_ABI_VERSION >= 6
+    .abi_version = 6, .get_cursor_port = d_get_cursor_port,
+#else
+    .abi_version = 5,
+#endif
+    .name = "slot-double-v6", .version = "test", .get_scanout = d_get_scanout,
+    .flags = QDP_F_PLUGIN_DAMAGE | QDP_F_SCANOUT_RETAIN2, .ui_info = d_ui_info, .get_scanout_port = d_get_scanout_port,
+    .get_cursor = d_get_cursor,
 };
 static const qdp_device_ops dplugin_v4 = {
     .abi_version = 4, .name = "slot-double-v4", .version = "test", .get_scanout = d_get_scanout,
@@ -162,6 +216,23 @@ static void produce(uint32_t port, uint32_t v, uint32_t x, uint32_t y, uint32_t 
     else if (host_ops.size >= offsetof(qdp_host_ops, frame_ready_port) + sizeof(void *) && host_ops.frame_ready_port)
         host_ops.frame_ready_port(host_ops.host, port, &f);
     pump(60);
+}
+
+/* L152: the plugin announces a slot's cursor change through the host service (qdp v6), port 0's with cursor_changed */
+static void cursor_announce(uint32_t port, bool run)
+{
+#if QDP_ABI_VERSION >= 6
+    if (port != 0 && QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(&host_ops)) host_ops.cursor_changed_port(host_ops.host, port);
+#endif
+    if (port == 0) host_ops.cursor_changed(host_ops.host);
+    if (run) pump(60);
+}
+static void pc_set(uint32_t port, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy, int32_t x, int32_t y, uint32_t v)
+{
+    pcur_t *c = &pc[port];
+    c->w = w; c->h = h; c->hot_x = hx; c->hot_y = hy; c->x = x; c->y = y; c->visible = true; c->img = true;
+    for (uint32_t i = 0; i < w * h && i < G_N_ELEMENTS(c->px); i++) c->px[i] = v + i;
+    c->serial++;
 }
 
 /* ------------------------------------------------------------------ the Display1 client (child process) */
@@ -245,6 +316,18 @@ static void on_call(GDBusConnection *conn, const gchar *sender, const gchar *pat
         gsize n = 0;
         const uint8_t *b = g_variant_get_fixed_array(d, &n, 1);
         ev(c, "Update x=%d y=%d w=%d h=%d px=%08x", x, y, w, hh, n >= 4 ? *(const uint32_t *)b : 0);
+    } else if (!strcmp(method, "CursorDefine")) {     /* L152 */
+        gint32 w, hh, hx, hy;
+        g_autoptr(GVariant) d = NULL;
+        g_variant_get(p, "(iiii@ay)", &w, &hh, &hx, &hy, &d);
+        gsize n = 0;
+        const uint8_t *b = g_variant_get_fixed_array(d, &n, 1);
+        ev(c, "CursorDefine w=%d h=%d hx=%d hy=%d n=%zu px=%08x", w, hh, hx, hy, (size_t)n,
+           n >= 4 ? *(const uint32_t *)b : 0);
+    } else if (!strcmp(method, "MouseSet")) {
+        gint32 x, y, on;
+        g_variant_get(p, "(iii)", &x, &y, &on);
+        ev(c, "MouseSet x=%d y=%d on=%d", x, y, on);
     } else {
         ev(c, "%s", method);
     }
@@ -1622,6 +1705,144 @@ static int scenario_v4(void)
     return failures ? 1 : 0;
 }
 
+/* L152 DISP-SLOT-CURSOR-01 */
+static int scenario_cursor(void)
+{
+    plugin_init();
+    memset(pc, 0, sizeof(pc)); memset(cur_asked, 0, sizeof(cur_asked)); cur0_calls = 0;
+    host_start(&dplugin6, true);
+    client_start();
+    g_autofree char *c0 = ask("\n", "connect p0 unix:path=%s/port0.sock", dir);
+    g_autofree char *c1 = ask("\n", "connect s1 unix:path=%s/display1.sock", dir);
+    g_autofree char *c2 = ask("\n", "connect s2 unix:path=%s/display2.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");          /* the registrations' scanouts */
+    /* DS-C1 */
+    const unsigned a1 = asked[1], g0 = get0_calls;
+    pc_set(1, 4, 3, 1, 2, 10, 20, 0x80c0ff00);
+    cursor_announce(1, true);
+    g_autofree char *d1 = ask("end\n", "dump");
+    g_autofree char *e0 = only(d1, "p0"), *e1 = only(d1, "s1"), *e2 = only(d1, "s2");
+    info("DS-C1 s1", e1);
+    check(has(e1, "CursorDefine w=4 h=3 hx=1 hy=2 n=48 px=80c0ff00\nMouseSet x=11 y=22 on=1\n"),
+          "DS-C1 cursor_changed_port(1): display1's listener gets CursorDefine(4, 3, 1, 2, the image) and MouseSet(11, "
+          "22, 1)");
+    check(!has(e0, "Cursor") && !has(e0, "Mouse") && !has(e2, "Cursor") && !has(e2, "Mouse"),
+          "DS-C1 port 0's and display2's listeners get no CursorDefine / MouseSet (%s|%s)", e0, e2);
+    check(cur_asked[1] == 1 && asked[1] == a1 && get0_calls == g0 && cur0_calls == 0, "DS-C1 get_cursor_port(1) asked "
+          "once (%u); no get_scanout_port (%u), get_scanout or get_cursor (port 0) call: no frame", cur_asked[1],
+          asked[1] - a1, cur0_calls);
+    /* DS-C2 */
+    pc[1].x = 30; pc[1].y = 5;
+    cursor_announce(1, true);
+    g_autofree char *d2 = ask("end\n", "dump");
+    g_autofree char *f1 = only(d2, "s1");
+    check(has(f1, "MouseSet x=31 y=7 on=1") && !has(f1, "CursorDefine") && asked[1] == a1,
+          "DS-C2 a move: MouseSet(31, 7, 1) only, no CursorDefine, no fetch (%s)", f1);
+    /* DS-C3 */
+    g_autofree char *c3 = ask("\n", "connect s1b unix:path=%s/display1.sock", dir);
+    g_autofree char *d3 = ask("end\n", "dump");
+    g_autofree char *h3 = only(d3, "s1b");
+    info("DS-C3 s1b", h3);
+    check(has(h3, "CursorDefine w=4 h=3 hx=1 hy=2 n=48 px=80c0ff00") && has(h3, "MouseSet x=31 y=7 on=1") &&
+          !has(only(d3, "p0"), "Cursor"), "DS-C3 a later listener on display1.sock gets the slot's current cursor at "
+          "registration (%s)", h3);
+    /* DS-C4 */
+    pc[1].img = false; pc[1].serial++;
+    cursor_announce(1, true);
+    g_autofree char *d4 = ask("end\n", "dump");
+    g_autofree char *k1 = only(d4, "s1");
+    check(has(k1, "MouseSet x=31 y=7 on=0") && !has(k1, "CursorDefine"), "DS-C4 a new serial without pixels: no "
+          "CursorDefine, MouseSet on 0 (nothing presented) (%s)", k1);
+    pc_set(1, 2, 2, 0, 0, 40, 41, 0x11223300);
+    cursor_announce(1, true);
+    g_autofree char *d4b = ask("end\n", "dump");
+    g_autofree char *k2 = only(d4b, "s1");
+    check(has(k2, "CursorDefine w=2 h=2 hx=0 hy=0 n=16 px=11223300\nMouseSet x=40 y=41 on=1"),
+          "DS-C4 a new image: CursorDefine and MouseSet again (%s)", k2);
+    /* DS-C5 */
+    const unsigned q0 = cur_asked[0], q3 = cur_asked[3];
+    cursor_announce(3, false);
+#if QDP_ABI_VERSION >= 6
+    host_ops.cursor_changed_port(host_ops.host, 0);
+    host_ops.cursor_changed_port(host_ops.host, 16);
+    host_ops.cursor_changed_port(host_ops.host, UINT32_MAX);
+#endif
+    pump(60);
+    g_autofree char *d5 = ask("end\n", "dump");
+    check((!*d5 || !strcmp(d5, "end\n")) && cur_asked[0] == q0 && cur_asked[3] == q3 && cur0_calls == 0,
+          "DS-C5 cursor_changed_port(0 / 3 / 16 / UINT32_MAX): nothing to any listener, no get_cursor_port / get_cursor "
+          "(%s)", d5);
+    pc_set(0, 2, 1, 1, 0, 3, 4, 0x0a0b0c00);
+    cursor_announce(0, true);
+    g_autofree char *d5b = ask("end\n", "dump");
+    g_autofree char *m0 = only(d5b, "p0"), *m1 = only(d5b, "s1"), *m1b = only(d5b, "s1b"), *m2 = only(d5b, "s2");
+    check(has(m0, "CursorDefine w=2 h=1 hx=1 hy=0 n=8 px=0a0b0c00\nMouseSet x=4 y=4 on=1") && !*m1 && !*m1b && !*m2 &&
+          cur0_calls == 1, "DS-C5 port 0's cursor_changed: port 0's listener only, as before (%s); no slot listener "
+          "(%s|%s|%s)", m0, m1, m1b, m2);
+    /* DS-C6 */
+    const unsigned b1 = cur_asked[1];
+    pc[1].x = 50;
+    for (int i = 0; i < 5; i++) cursor_announce(1, false);
+    pump(60);
+    g_autofree char *d6 = ask("end\n", "dump");
+    check(cur_asked[1] == b1 + 1 && has(only(d6, "s1"), "MouseSet x=50 y=41 on=1"), "DS-C6 five cursor_changed_port(1) "
+          "before the loop ran: one get_cursor_port(1) (%u), one MouseSet", cur_asked[1] - b1);
+    (void)c0; (void)c1; (void)c2; (void)c3; (void)d0;
+    client_stop();
+    printf("SUMMARY cursor: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+/* L152 QC: a qdp v5 plugin on this (v6) host */
+static int scenario_abi_compat(void)
+{
+    plugin_init();
+    memset(pc, 0, sizeof(pc)); memset(cur_asked, 0, sizeof(cur_asked)); cur0_calls = 0;
+    /* the v5 prefix of the ops (a v5 plugin's whole qdp_device_ops) ends at the page end; the next page is unmapped */
+#if QDP_ABI_VERSION >= 6
+    const size_t v5_size = offsetof(qdp_device_ops, get_cursor_port);
+#else
+    const size_t v5_size = sizeof(qdp_device_ops);
+#endif
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect(m + pg, pg, PROT_NONE) < 0) { perror("mmap"); return 2; }
+    qdp_device_ops v5 = dplugin;      /* abi_version 5, get_scanout_port, no cursor */
+    v5.get_cursor = d_get_cursor;
+    memcpy(m + pg - v5_size, &v5, v5_size);
+    const qdp_device_ops *o5 = (const qdp_device_ops *)(m + pg - v5_size);
+    host_start(o5, true);
+    check(abi == 5 && exists("display1.sock") && exists("display2.sock"), "QC-01 a v5 plugin (its qdp_device_ops ends "
+          "at get_scanout_port, the next page unmapped) adopted: ABI %u, its slots exported", abi);
+#if QDP_ABI_VERSION >= 6
+    check(v6.get_cursor_port == NULL, "QC-01 no v6 member read from it (get_cursor_port not adopted)");
+#endif
+    client_start();
+    g_autofree char *c1 = ask("\n", "connect s1 unix:path=%s/display1.sock", dir);
+    g_autofree char *d0 = ask("end\n", "dump");
+    produce(1, 0x0000b131, 0, 0, 0, 0);
+#if QDP_ABI_VERSION >= 6
+    host_ops.cursor_changed_port(host_ops.host, 1);   /* what a v5 plugin cannot call: here it must read nothing */
+#endif
+    pump(60);
+    g_autofree char *d1 = ask("end\n", "dump");
+    g_autofree char *e1 = only(d1, "s1");
+    check(has(e1, "px=0000b131") && !has(e1, "Cursor") && !has(e1, "Mouse"), "QC-01 its frames delivered to the slot "
+          "listener (%s), no cursor sent", e1);
+    client_stop();
+    /* QC-02 */
+#if QDP_ABI_VERSION >= 6
+    check(host_ops.size == sizeof(qdp_host_ops) && QDP_HOST_OPS_HAS_FRAME_READY_PORT(&host_ops) &&
+          QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(&host_ops), "QC-02 this host's services cover frame_ready_port (a v5 "
+          "plugin's check) and cursor_changed_port (size %u)", host_ops.size);
+#else
+    check(false, "QC-02 this host's qdp_host_ops has no cursor_changed_port (qdp ABI %d)", QDP_ABI_VERSION);
+#endif
+    (void)c1; (void)d0;
+    printf("SUMMARY abi-compat: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 static int run(const char *name, int (*fn)(void))
 {
     snprintf(dir, sizeof(dir), "/tmp/display1-slot-test-%d-%s", getpid(), name);
@@ -1653,6 +1874,7 @@ int main(int argc, char **argv)
         { "plain-reply", scenario_plain_reply }, { "terminal", scenario_terminal },
         { "orphan-lease", scenario_orphan_lease },
         { "port0", scenario_port0 }, { "port0-liveness", scenario_port0_liveness },
+        { "cursor", scenario_cursor }, { "abi-compat", scenario_abi_compat },   /* L152 DISP-SLOT-CURSOR-01 */
     };
     const char *only_one = getenv("DISPLAY1_SLOT_TEST_ONLY");   /* one scenario by name (local reruns) */
     int r = 0;

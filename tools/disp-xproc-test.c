@@ -84,6 +84,27 @@
  *   XP-11 SIGKILL (numbered past L118's XP-06..10): the receiver process registered with a frame flipped and released,
  *         then SIGKILL (no Off can come): the producer reports the close as not acknowledged off, then the receiver's
  *         exit as the slot's terminal, and the next frame is fetched
+ *
+ * L152 DISP-SLOT-CURSOR-01 (qdp v6: a slot's cursor plane).  Oracle (not qdev-host.c or disp-frames.c): the reference
+ * (apple-virgl analysis/20261219-L152-HDMI-TV-CURSOR-PRESENT-FIX-CANDIDATE.md section 2; QEMU hw/display/apple-gfx.m):
+ * a display port's cursor is presented on that port's output, independent of its frames (a cursor-only change is no
+ * frame); qdp.h v6 (get_cursor_port / cursor_changed_port, qdp_cursor: top-left = the pointer - the hotspot); the DRM
+ * legacy cursor uAPI (drm_mode.h drm_mode_cursor2: SetCursor2 shows a cursor buffer with its hotspot on the CRTC,
+ * MoveCursor places its top-left; the kms-lessee double's leased CRTC has its own cursor plane, drm_lease.c
+ * fill_object_idr).  Each case against a fresh producer and a fresh in-process receiver:
+ *   XP-C1 the slot test plugin's port-1 cursor ("cursor 20 12": a 16x16 image, hotspot 2,3, cursor_changed_port(1)):
+ *         the receiver's sink shows it on the leased CRTC's cursor plane (SetCursor2 on that CRTC, hotspot 2,3) and
+ *         MoveCursor places it at the pointer - the hotspot; no frame is fetched or written for it
+ *   XP-C2 a receiver that registers later (the first gone) gets the slot's current cursor at once: SetCursor2 and the
+ *         MoveCursor of the current pointer without a new cursor event from the plugin
+ *   XP-C3 60 pointer moves ("move", one at a time) and no frame: 60 MoveCursor calls, the last at its pointer -
+ *         hotspot, no SetCursor2 again, no fetch and no write: the cursor is independent of the slot's frames
+ * L152 mixed qdp versions (optional argv 3 and 4: an older qdev-host binary and an older slot-test.so, built from a
+ * qdp v5 tree), the production binaries of both versions:
+ *   XP-V1 this (v6) qdev-host with the v5 plugin: loaded ("ABI 5"), served: the receiver registers and scans its slot,
+ *         a new frame is fetched and scanned; no cursor reaches the sink
+ *   XP-V2 the v5 qdev-host with this (v6) plugin: refused at load with the defined error ("ABI 6, host supports
+ *         1..5"), exit status 1, no socket served
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -340,7 +361,8 @@ static bool host_start(void)
     cmd_fd = open(fifo, O_WRONLY | O_CLOEXEC);   /* the plugin holds it open read-write */
     bool up = false;
     for (double t0 = now_ms(); !(up = access(sock, F_OK) == 0) && now_ms() - t0 < 5000;) g_usleep(10000);
-    return up && cmd_fd >= 0 && host_has("plugin slot-test 0.1 (ABI 5");
+    /* L152: the plugin's ABI is its header's (5, or 6 with qdp v6); XP-V1 checks an older one's explicitly */
+    return up && cmd_fd >= 0 && host_has("plugin slot-test 0.1 (ABI ");
 }
 
 /* R6: the receiver process (the production qdev-disp main), its log, its exit */
@@ -529,6 +551,116 @@ static xp_race_t race_case(bool in_flight)
     r.sends_after = slot_sends() - sends0;
     kl_done(k);
     return r;
+}
+
+/* ------------------------------------------------------------------ L152 DISP-SLOT-CURSOR-01 */
+static void cmd(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
+static void cmd(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    g_autofree char *line = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    g_autofree char *nl = g_strdup_printf("%s\n", line);
+    if (write(cmd_fd, nl, strlen(nl)) != (ssize_t)strlen(nl)) perror("fifo");
+}
+static int cursor_gets(void) { g_autofree char *s = slurp(plog); return count_of(s, "cursor_get "); }
+static int want_gets;
+static bool got_cursor(void) { return cursor_gets() >= want_gets; }
+/* one cursor command, then the plugin's get_cursor_port for it (the host fetched it) and its calls through the receiver */
+static bool cursor_step(const char *verb, int px, int py)
+{
+    want_gets = cursor_gets() + 1;
+    cmd("%s %d %d", verb, px, py);
+    bool ok = run_until(got_cursor, 1000);
+    run_for(5);
+    return ok;
+}
+#define XP_HX 2                            /* plugins/slot-test/slot-test.c CUR_HX, CUR_HY */
+#define XP_HY 3
+typedef struct { bool setup, c1, c2, c3; } xp_cursor_t;
+static xp_cursor_t cursor_cases(void)
+{
+    xp_cursor_t r = { 0 };
+    host_stop();
+    if (!host_start()) return r;
+    kms_t *k = kl_open(true);
+    if (!k) return r;
+    dframes_t *f = dframes_new(sock, k, "xproc-cursor");
+    reg_f = f;
+    bool reg = run_until(reg_done, 5000);
+    want_scan = 0;
+    bool a_on = run_until(scanning, 3000);
+    run_for(200);
+    r.setup = reg && a_on;
+    /* XP-C1 */
+    const int f0 = fetches(), w0 = writes(), s0 = T.n_setcursor2;
+    bool g1 = cursor_step("cursor", 20, 12);
+    run_for(200);
+    r.c1 = g1 && T.n_setcursor2 > s0 && T.s2_crtc == KL_CRTC && T.bound != 0 && T.s2_hx == XP_HX && T.s2_hy == XP_HY &&
+           T.mx == k->ox + 20 - XP_HX && T.my == k->oy + 12 - XP_HY && fetches() == f0 && writes() == w0;
+    CHECK(r.setup && r.c1, "XP-C1 the plugin's port-1 cursor (cursor_get seen %d): on the leased CRTC's cursor plane "
+          "(SetCursor2 %d -> %d on CRTC %u, bound %u, hotspot %d,%d), MoveCursor at %d,%d (want %d,%d: the pointer 20,12 - "
+          "the hotspot); fetches %d -> %d, writes %d -> %d (no frame); setup %d", g1, s0, T.n_setcursor2, T.s2_crtc,
+          T.bound, T.s2_hx, T.s2_hy, T.mx, T.my, k->ox + 20 - XP_HX, k->oy + 12 - XP_HY, f0, fetches(), w0, writes(),
+          r.setup);
+    /* XP-C2 */
+    dframes_free(f);
+    run_for(300);
+    const int gets2 = cursor_gets(), s2 = T.n_setcursor2;
+    T.mx = T.my = -1;
+    dframes_t *g = dframes_new(sock, k, "xproc-cursor-late");
+    reg_f = g;
+    bool reg2 = run_until(reg_done, 5000);
+    run_for(300);
+    r.c2 = reg2 && T.n_setcursor2 > s2 && T.bound != 0 && T.mx == k->ox + 20 - XP_HX && T.my == k->oy + 12 - XP_HY &&
+           cursor_gets() == gets2;
+    CHECK(r.c2, "XP-C2 a receiver registered later gets the slot's current cursor at once: SetCursor2 %d -> %d (bound "
+          "%u), MoveCursor at %d,%d (want %d,%d), no new cursor event from the plugin (cursor_get %d -> %d)", s2,
+          T.n_setcursor2, T.bound, T.mx, T.my, k->ox + 20 - XP_HX, k->oy + 12 - XP_HY, gets2, cursor_gets());
+    /* XP-C3 */
+    const int f3 = fetches(), w3 = writes(), s3 = T.n_setcursor2, m3 = T.n_move;
+    int ok = 0, px = 0, py = 0;
+    for (int i = 0; i < 60; i++) {
+        px = 30 + i; py = 40 + (i % 7);
+        if (!cursor_step("move", px, py)) break;
+        ok++;
+    }
+    run_for(200);
+    r.c3 = ok == 60 && T.n_move - m3 == 60 && T.n_setcursor2 == s3 && T.mx == k->ox + px - XP_HX &&
+           T.my == k->oy + py - XP_HY && fetches() == f3 && writes() == w3;
+    CHECK(r.c3, "XP-C3 60 pointer moves (%d fetched by the host) and no frame: MoveCursor +%d (want 60), the last at "
+          "%d,%d (want %d,%d), SetCursor2 +%d (want 0), fetches +%d, writes +%d (want 0: independent of the frames)", ok,
+          T.n_move - m3, T.mx, T.my, k->ox + px - XP_HX, k->oy + py - XP_HY, T.n_setcursor2 - s3, fetches() - f3,
+          writes() - w3);
+    dframes_free(g);
+    run_for(200);
+    kl_done(k);
+    host_stop();
+    return r;
+}
+
+/* L152 XP-V2: start qdev (argv 3's) with plugin p; its exit status within 5 s (-1: still running, killed) */
+static int host_exit_status(const char *qdev, const char *p)
+{
+    g_autofree char *pargs = g_strdup_printf("fifo=%s,log=%s", fifo, plog);
+    unlink(sock);
+    fflush(NULL);
+    pid_t h = fork();
+    if (h == 0) {
+        setenv("DISP_XPROC_CHILD", "1", 1);
+        int fd = open(hlog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) _exit(126);
+        dup2(fd, 1); dup2(fd, 2);
+        execl(qdev, qdev, "--plugin", p, "--plugin-args", pargs, "--socket", devsock, "--display-slot-p2p", dir, "-v",
+              (char *)NULL);
+        _exit(127);
+    }
+    if (h < 0) return -1;
+    int st = -1;
+    for (int i = 0; i < 500 && waitpid(h, &st, WNOHANG) != h; i++) g_usleep(10000);
+    if (waitpid(h, &st, WNOHANG) == 0) { kill(h, SIGKILL); waitpid(h, NULL, 0); return -1; }
+    return st;
 }
 
 int main(int argc, char **argv)
@@ -769,6 +901,61 @@ int main(int argc, char **argv)
           "(%d, expected 1), and the next frame fetched (%d)", s.setup, (unsigned)s.st, s.ms, s.gone, s.orphans, s.exits,
           s.progress);
     if (failures > fail10) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-11)\n%s----\n", ds); }
+
+    /* XP-C1..3 (L152) */
+    const int fail11 = failures;
+    xp_cursor_t xc = cursor_cases();
+    (void)xc;
+    if (failures > fail11) {
+        g_autofree char *hs = slurp(hlog), *ps = slurp(plog);
+        printf("---- host log (XP-C)\n%s---- plugin log (XP-C)\n%s----\n", hs, ps);
+    }
+    /* XP-V1, XP-V2 (L152): with an older qdev-host and slot-test.so */
+    if (argc > 4) {
+        const char *new_plugin = plugin_path;
+        const int failc = failures;
+        plugin_path = argv[4];
+        host_stop();
+        bool up1 = host_start();
+        bool v5 = host_has("plugin slot-test 0.1 (ABI 5");
+        kms_t *kv = up1 ? kl_open(true) : NULL;
+        bool served = false, next = false;
+        int sv0 = T.n_setcursor2;
+        if (kv) {
+            dframes_t *fv = dframes_new(sock, kv, "xproc-v5");
+            reg_f = fv;
+            want_scan = 0;
+            served = run_until(reg_done, 5000) && run_until(scanning, 3000);
+            run_for(200);
+            const int fv0 = fetches();
+            bool pv = produce_wait();
+            want_fetches = fv0 + 1;
+            bool fvb = run_until(fetched, 2000);
+            int vb = -1; unsigned long long vs = 0;
+            nth("fetch", fv0, &vb, &vs);
+            run_for(200);
+            settle(kv);
+            want_scan = vb;
+            next = pv && fvb && vb > 0 && run_until(scanning, 2000);
+            cmd("cursor 20 12");              /* the v5 plugin knows no cursor: "cursor unsupported" */
+            run_for(300);
+            dframes_free(fv);
+            run_for(200);
+            kl_done(kv);
+        }
+        CHECK(up1 && v5 && served && next && T.n_setcursor2 == sv0, "XP-V1 this qdev-host (qdp v6) with the v5 plugin %s: "
+              "loaded with ABI 5 (%d), served (registered, its slot scanned: %d), a new frame fetched and scanned (%d), "
+              "no cursor on the sink (SetCursor2 +%d)", argv[4], v5, served, next, T.n_setcursor2 - sv0);
+        host_stop();
+        plugin_path = new_plugin;
+        int st = host_exit_status(argv[3], new_plugin);
+        bool defined = host_has("ABI 6, host supports 1..5");
+        CHECK(st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 1 && defined && access(sock, F_OK) != 0,
+              "XP-V2 the v5 qdev-host %s with this (v6) plugin: refused at load with the defined error \"ABI 6, host "
+              "supports 1..5\" (%d), exit status %d (want 1), no socket served", argv[3], defined,
+              st >= 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        if (failures > failc) { g_autofree char *hs = slurp(hlog); printf("---- host log (XP-V)\n%s----\n", hs); }
+    }
 
     if (failures) {
         g_autofree char *hs = slurp(hlog), *ps = slurp(plog);
