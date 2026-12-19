@@ -76,6 +76,15 @@ ifneq ($(VIDEOTOOLBOX),)
 PLUGINS += $(VT_DIR)/apple-videotoolbox.so
 endif
 
+# uvg-scaler (the paravirt scaler device, PCI 106b:1a0b, that the stock arm64 guest kext AppleM2ScalerParavirtDriver
+# binds; apple-virgl lane L156 block B1).  Not in `all` and not in any package: built and tested on its own with
+#   make uvg-scaler          (plugins/uvg-scaler/uvg-scaler.so)
+#   make uvg-scaler-test     (its native tests: wire, virtqueue, executor client, the plugin on libvfio-user, the
+#                             plugin in the real qdev-host process; no VM, no GPU)
+USC_DIR := plugins/uvg-scaler
+USC_SRC := $(addprefix $(USC_DIR)/,uvg-scaler.c usc_wire.c usc_virtq.c usc_exec.c usc_wire.h usc_virtq.h usc_exec.h) \
+           plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-intx.h
+
 all: qdev-host $(PLUGINS) tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client pve/libqdev-vugpu-guard.so tools/qdev-panelctl qdev-disp
 
 vfu: $(VFU_LOCAL)/lib/libvfio-user.so.0
@@ -496,6 +505,16 @@ $(VT_DIR)/apple-videotoolbox.so: $(VT_SRC) $(VT_HDR) qdp.h $(VFU_DEP)
 apple-videotoolbox-test:
 	$(MAKE) -C $(VT_DIR) test
 
+# uvg-scaler: explicit rule (overrides the generic plugins/%.so single-source rule); the plugin's own Makefile
+# builds it (exports qdp_plugin_v1 only, RUNPATH $$ORIGIN-only) and `make -C $(USC_DIR) gates` checks that.
+.PHONY: uvg-scaler uvg-scaler-test
+$(USC_DIR)/uvg-scaler.so: $(USC_SRC) qdp.h $(VFU_DEP)
+	$(MAKE) -C $(USC_DIR) VFU_LIBDIR=$(VFU_LIBDIR) plugin
+	cp $(USC_DIR)/build/uvg-scaler.so $@
+uvg-scaler: $(USC_DIR)/uvg-scaler.so
+uvg-scaler-test: qdev-host $(VFU_DEP)
+	$(MAKE) -C $(USC_DIR) VFU_LIBDIR=$(VFU_LIBDIR) test gates
+
 install: all
 	install -D -m 755 qdev-host $(DESTDIR)$(PREFIX)/bin/qdev-host
 	install -D -m 755 tools/qdev-panelctl $(DESTDIR)$(PREFIX)/bin/qdev-panelctl
@@ -509,7 +528,7 @@ clean:
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test tools/vfu-erom-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
 	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so
-	rm -rf $(VT_DIR)/build
+	rm -rf $(VT_DIR)/build $(USC_DIR)/build
 
 distclean: clean
 	rm -rf build
