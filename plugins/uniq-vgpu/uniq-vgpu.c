@@ -3032,16 +3032,96 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
  * D-MIRROR-PANEL-FREEZE block B2 (lane L158; apple-virgl design 20261219-L156-ARM64-PARAVIRT-SCALER-DESIGN.md 4.3,
  * 4.6): scaler-sock=PATH opens the USC1 listener (pvg-scaler.h) the uvg-scaler device process connects to.  Each
  * well-formed request runs the Session's qmu_scaler_execute_v1 on the listener thread, admitted as host work like an
- * MMIO access (pvg_mmio_admit).  backing_lock is held across the call: a reload (which holds it for its whole teardown
- * and re-creation) never replaces the Session or the bound instance under a running transform, and a request that
- * meets a reload answers 0xe00002d8 (kIOReturnNotReady, a transient executor loss: design 4.3 (4)) after
- * PVG_SCALER_LOCK_MS, inside the client's answer bound T_ans (250 ms). */
+ * MMIO access (pvg_mmio_admit).
+ * Custody and bounds (rework of audit decision 20261219T110736Z finding 1, lane L157): a request passes the gate
+ * (pvg_scaler_enter) and then takes backing_lock (bounded, PVG_SCALER_LOCK_MS) only for its admission -- a live
+ * Session, the bound instance's export, one root host work acquired; the executor runs with no plugin lock held, and
+ * the request stays past the gate until the executor has returned and its host work is released.  So:
+ *   - a reload (pvg_backend_reload) first closes the gate and drains the requests past it, bounded by
+ *     PVG_SCALER_DRAIN_MS; one still in execution refuses the reload with -EBUSY before any teardown, so the
+ *     Session, the vtable and the instance a transform runs on are never replaced under it; a request meeting the
+ *     closed gate answers 0xe00002d8 at once (a transient executor loss: design 4.3 (4));
+ *   - teardown (pvg_scaler_close) closes the gate for good and stops the listener within PVG_SCALER_STOP_MS; a
+ *     transform still in execution is not interrupted: the listener answers it when the executor returns, and its root
+ *     host work holds the Session -- the stop phase's producer quiesce (pvg_quit_stop) waits for the root host work
+ *     to return, under the quit watchdog (AGFX_QUIT_STOP_LIMIT_MS), and the Session is never destroyed (process exit).
+ *   - backend_report and warm swap, the other backing_lock holders on the host's main loop, never wait for a
+ *     transform. */
 #define PVG_SCALER_LOCK_MS 100
 #define PVG_SCALER_STOP_MS 500     /* teardown's bound on the listener's stop (2 x T_ans) */
 #define PVG_SCALER_DRAIN_MS 1000   /* a reload's bound on the transforms in execution (4 x T_ans) */
 
+/* The admission gate (see above).  pvg_scaler_open initialises it; without a listener there is nothing to gate. */
+static bool pvg_scaler_enter(PvgState *s)
+{
+    bool open;
+
+    pthread_mutex_lock(&s->scaler_lock);
+    open = !s->scaler_stopping && s->scaler_holds == 0;
+    if (open) {
+        s->scaler_inflight++;
+    }
+    pthread_mutex_unlock(&s->scaler_lock);
+    return open;
+}
+
+static void pvg_scaler_leave(PvgState *s)
+{
+    pthread_mutex_lock(&s->scaler_lock);
+    if (--s->scaler_inflight == 0) {
+        pthread_cond_broadcast(&s->scaler_cond);
+    }
+    pthread_mutex_unlock(&s->scaler_lock);
+}
+
+/* A reload, before it changes anything: close the gate, then wait at most PVG_SCALER_DRAIN_MS for the requests past
+ * it.  0: none left (the gate stays closed until pvg_scaler_drain_end).  -EBUSY: a transform is still in execution;
+ * the reload is refused before any teardown (last_reload_error says so).  pvg_scaler_drain_end follows either way. */
+static int pvg_scaler_drain_begin(PvgState *s)
+{
+    struct timespec until;
+    unsigned left;
+
+    if (!s->scaler_gate_init) {
+        return 0;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_nsec += PVG_SCALER_DRAIN_MS * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&s->scaler_lock);
+    s->scaler_holds++;
+    while (s->scaler_inflight && pthread_cond_timedwait(&s->scaler_cond, &s->scaler_lock, &until) != ETIMEDOUT) {
+    }
+    left = s->scaler_inflight;
+    pthread_mutex_unlock(&s->scaler_lock);
+    if (!left) {
+        return 0;
+    }
+    pthread_mutex_lock(&s->backing_lock);   /* held only briefly by the transform path (its admission) */
+    g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+               "a scaler transform is still in execution after %d ms (%u admitted); its Session and host work stay "
+               "held until it ends", PVG_SCALER_DRAIN_MS, left);
+    pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK: %s; refused before any teardown, the current Session continues\n",
+            s->last_reload_error);
+    pthread_mutex_unlock(&s->backing_lock);
+    return -EBUSY;
+}
+
+static void pvg_scaler_drain_end(PvgState *s)
+{
+    if (!s->scaler_gate_init) {
+        return;
+    }
+    pthread_mutex_lock(&s->scaler_lock);
+    s->scaler_holds--;
+    pthread_mutex_unlock(&s->scaler_lock);
+}
+
 typedef struct PvgScalerCall {
     PvgState *state;
+    qmu_session *session;            /* admitted under backing_lock */
+    int32_t (*execute)(qmu_session *, uint32_t, uint32_t, const void *, size_t);
     uint32_t src_id, dst_id;
     const uint8_t *tsd;
     size_t tsd_size;
@@ -3052,8 +3132,7 @@ static void pvg_scaler_execute_call(void *opaque)
 {
     PvgScalerCall *call = opaque;
 
-    call->status = pvg_qvt->scaler_execute_v1(call->state->qmu_dev, call->src_id, call->dst_id, call->tsd,
-                                              call->tsd_size);
+    call->status = call->execute(call->session, call->src_id, call->dst_id, call->tsd, call->tsd_size);
 }
 
 /* listener thread only */
@@ -3085,8 +3164,13 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     struct timespec until;
     const char *why = NULL;
 
+    if (!pvg_scaler_enter(s)) {
+        pvg_scaler_not_ready(s, "the device is stopping or a reload is in progress");
+        return PVG_SCALER_NOT_READY;
+    }
     pvg_scaler_deadline(&until, PVG_SCALER_LOCK_MS);
     if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
+        pvg_scaler_leave(s);
         pvg_scaler_not_ready(s, "the Session is being replaced (reload)");
         return PVG_SCALER_NOT_READY;
     }
@@ -3097,13 +3181,20 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     } else {
         owner = pvg_host_work_ref(s, true);
         if (owner.work) {
-            pvg_host_work_invoke(&owner, pvg_scaler_execute_call, &call);
-            pvg_host_work_unref(&owner);
+            call.session = s->qmu_dev;
+            call.execute = pvg_qvt->scaler_execute_v1;
         } else {
             why = "the Session admits no host work";
         }
     }
     pthread_mutex_unlock(&s->backing_lock);
+    /* No plugin lock across the executor (it waits for queue order and its fence).  The gate keeps a reload from
+     * replacing the Session or pvg_qvt (whose invoke/release the host work uses) until pvg_scaler_leave. */
+    if (owner.work) {
+        pvg_host_work_invoke(&owner, pvg_scaler_execute_call, &call);
+        pvg_host_work_unref(&owner);
+    }
+    pvg_scaler_leave(s);
     if (why) {
         pvg_scaler_not_ready(s, why);
     }
@@ -3121,6 +3212,10 @@ static int32_t pvg_scaler_ready(void *opaque)
     struct timespec until;
     const char *why = NULL;
 
+    if (!pvg_scaler_enter(s)) {
+        why = "the device is stopping or a reload is in progress";
+        goto out;
+    }
     pvg_scaler_deadline(&until, PVG_SCALER_LOCK_MS);
     if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
         why = "the Session is being replaced (reload)";
@@ -3140,6 +3235,8 @@ static int32_t pvg_scaler_ready(void *opaque)
         }
         pthread_mutex_unlock(&s->backing_lock);
     }
+    pvg_scaler_leave(s);
+out:
     if (!why) {
         return PVG_SCALER_OK;
     }
@@ -3149,18 +3246,6 @@ static int32_t pvg_scaler_ready(void *opaque)
                 "(%llu so far)\n", why, (unsigned long long)n);
     }
     return PVG_SCALER_NOT_READY;
-}
-
-/* RED (rework 20261219T110736Z finding 1): the reload's drain gate is not implemented yet. */
-static int pvg_scaler_drain_begin(PvgState *s)
-{
-    (void)s;
-    return 0;
-}
-
-static void pvg_scaler_drain_end(PvgState *s)
-{
-    (void)s;
 }
 
 static void pvg_scaler_log_line(void *opaque, const char *line)
@@ -3180,6 +3265,19 @@ static void pvg_scaler_open(PvgState *s)
     if (!s->scaler_sock) {
         return;
     }
+    if (!s->scaler_gate_init) {
+        pthread_condattr_t ca;
+
+        pthread_mutex_init(&s->scaler_lock, NULL);
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&s->scaler_cond, &ca);
+        pthread_condattr_destroy(&ca);
+        s->scaler_gate_init = true;
+    }
+    pthread_mutex_lock(&s->scaler_lock);
+    s->scaler_stopping = false;
+    pthread_mutex_unlock(&s->scaler_lock);
     if (!pvg_qvt->scaler_execute_v1) {
         pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] scaler-sock=%s: the bound libmlapi has no qmu_scaler_execute_v1; "
                 "no executor listener\n", s->scaler_sock);
@@ -3194,12 +3292,25 @@ static void pvg_scaler_open(PvgState *s)
     pvg_log(s, "[uniq-vgpu-ml][scaler] executor listener on %s (USC1)\n", s->scaler_sock);
 }
 
-/* Teardown, before the Session stops: the transform in execution (if any) is answered first. */
+/* Teardown, before the Session stops: the gate closes for good (every later request or hello answers 0xe00002d8 at
+ * once), then the listener stops within PVG_SCALER_STOP_MS.  A transform still in execution keeps its custody (see
+ * the section comment): the listener answers it when the executor returns. */
 static void pvg_scaler_close(PvgState *s)
 {
-    if (s->scaler) {
-        (void)pvg_scaler_stop(s->scaler, PVG_SCALER_STOP_MS);
-        s->scaler = NULL;
+    int r;
+
+    if (!s->scaler) {
+        return;
+    }
+    pthread_mutex_lock(&s->scaler_lock);
+    s->scaler_stopping = true;
+    pthread_mutex_unlock(&s->scaler_lock);
+    r = pvg_scaler_stop(s->scaler, PVG_SCALER_STOP_MS);
+    s->scaler = NULL;
+    if (r == -ETIMEDOUT) {
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] a transform is still in execution %d ms into teardown: the listener "
+                "answers it when the executor returns; its root host work keeps the Session until then (the stop "
+                "phase's quiesce waits for it, under the quit watchdog)\n", PVG_SCALER_STOP_MS);
     }
 }
 
@@ -7292,7 +7403,13 @@ int pvg_backend_reload(PvgState *s, const char *new_path, int reset)
     if (was_quiesced) {
         pvg_memory_resume(s);
     }
-    r = pvg_backend_reload_body(s, new_path, reset);
+    /* D-MIRROR-PANEL-FREEZE B2 (audit 20261219T110736Z finding 1): no scaler transform runs across the reload; the
+     * drain waits with the memory table open, since a transform's guest-memory lookups need it. */
+    r = pvg_scaler_drain_begin(s);
+    if (r == 0) {
+        r = pvg_backend_reload_body(s, new_path, reset);
+    }
+    pvg_scaler_drain_end(s);
     if (was_quiesced) {
         pvg_memory_quiesce(s);
     }

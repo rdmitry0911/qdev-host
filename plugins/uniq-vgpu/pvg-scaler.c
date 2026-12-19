@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 struct PvgScaler {
@@ -30,9 +31,21 @@ struct PvgScaler {
     pvg_scaler_log_fn log;
     void *opaque;
     pthread_t thread;
-    pthread_mutex_t lock;      /* stats */
+    pthread_mutex_t lock;      /* stats, finished, abandoned */
+    pthread_cond_t done;       /* CLOCK_MONOTONIC: finished */
+    bool finished;             /* the thread has closed its connection and is returning */
+    bool abandoned;            /* stop timed out: the thread frees x itself */
     PvgScalerStats stats;
 };
+
+static void scaler_free(PvgScaler *x)
+{
+    close(x->listen_fd);
+    close(x->wake_fd);
+    pthread_cond_destroy(&x->done);
+    pthread_mutex_destroy(&x->lock);
+    free(x);
+}
 
 static void scaler_log(PvgScaler *x, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void scaler_log(PvgScaler *x, const char *fmt, ...)
@@ -213,6 +226,14 @@ static void *scaler_thread(void *opaque)
         }
     }
     close_connection(x);
+    pthread_mutex_lock(&x->lock);
+    x->finished = true;
+    const bool abandoned = x->abandoned;
+    pthread_cond_broadcast(&x->done);
+    pthread_mutex_unlock(&x->lock);
+    if (abandoned) {
+        scaler_free(x);   /* pvg_scaler_stop gave up waiting (detached): nobody else refers to x */
+    }
     return NULL;
 }
 
@@ -264,6 +285,11 @@ int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready
     x->conn_fd = -1;
     x->wake_fd = -1;
     pthread_mutex_init(&x->lock, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&x->done, &ca);
+    pthread_condattr_destroy(&ca);
     x->listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (x->listen_fd < 0) {
         r = -errno;
@@ -306,6 +332,7 @@ fail:
     if (x->listen_fd >= 0) {
         close(x->listen_fd);
     }
+    pthread_cond_destroy(&x->done);
     pthread_mutex_destroy(&x->lock);
     free(x);
     return r;
@@ -314,22 +341,36 @@ fail:
 int pvg_scaler_stop(PvgScaler *x, int bound_ms)
 {
     struct stat st;
+    struct timespec until;
     const uint64_t one = 1;
 
-    (void)bound_ms;   /* RED (finding 1): the join is not bounded yet */
     if (!x) {
         return 0;
     }
-    while (write(x->wake_fd, &one, sizeof one) < 0 && errno == EINTR) {
-    }
-    pthread_join(x->thread, NULL);
-    close(x->listen_fd);
-    close(x->wake_fd);
+    /* no new client from here on: the socket file goes first (only if it is still the one bound) */
     if (lstat(x->path, &st) == 0 && st.st_dev == x->dev && st.st_ino == x->ino) {
         unlink(x->path);
     }
-    pthread_mutex_destroy(&x->lock);
-    free(x);
+    while (write(x->wake_fd, &one, sizeof one) < 0 && errno == EINTR) {
+    }
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_nsec += (long)(bound_ms > 0 ? bound_ms : 0) * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&x->lock);
+    while (!x->finished && pthread_cond_timedwait(&x->done, &x->lock, &until) != ETIMEDOUT) {
+    }
+    if (!x->finished) {
+        /* a request still in execution: never interrupted; the thread answers it, then frees x */
+        const pthread_t thread = x->thread;
+        x->abandoned = true;
+        pthread_mutex_unlock(&x->lock);
+        pthread_detach(thread);
+        return -ETIMEDOUT;
+    }
+    pthread_mutex_unlock(&x->lock);
+    pthread_join(x->thread, NULL);
+    scaler_free(x);
     return 0;
 }
 
