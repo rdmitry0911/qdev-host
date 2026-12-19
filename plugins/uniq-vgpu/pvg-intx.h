@@ -12,14 +12,33 @@
  *     vfio_pci_intx_eoi() on the first BAR access after the assertion).
  * A level device re-asserts after UNMASK while its condition is still pending.  Here the condition is "a raise
  * the guest's interrupt handler has not acknowledged".  The acknowledgement is the read the stock handlers do,
- * the same registers the MSI path relies on: the GPU reads the read-and-clear status registers 0x1014
- * (DISPLAY_IRQ) and 0x1018 (EVENT_STAMPS); the mapper reads its ring read counter 0x1250 (RING_RD).  An ack is
- * recorded before the read is served, so it covers exactly the raises whose causes that read can return.
+ * the same registers the MSI path relies on, and each read-and-clear register is a DISTINCT cause: the GPU
+ * reads DISPLAY_IRQ 0x1014 (PVG_INTX_ACK_DISPLAY) and EVENT_STAMPS 0x1018 (PVG_INTX_ACK_STAMPS); the mapper
+ * reads its ring read counter 0x1250 (PVG_INTX_ACK_MAPPER).  Reading one register does not clear another's
+ * cause, so each is a separate ack source.  An ack is recorded before the read is served, so it covers exactly
+ * the raises whose cause that read can return.
  *
- * Raises are not attributed to a source (QMetal raises vector 0 for both), so after UNMASK the line stays
- * deasserted only if every source that has ever acknowledged has acknowledged after the last raise; otherwise it
- * re-asserts.  A re-assert needs a raise after the previous assertion: an unanswered line never re-fires by
- * itself (no storm), and no raise is left without an interrupt after it (no loss).
+ * The GPU and the mapper raise the one shared INTx line through DISTINCT QMetal callbacks (.raise_irq for the GPU,
+ * .iosfc_raise_irq for the IOSurface mapper; apple-gfx-pci.m fans the single line out to both stock drivers), so a
+ * raise IS attributed to a sub-line: pvg_intx_raise_cause(..., gpu) advances gpu_raise_seq or mapper_raise_seq.
+ * The line level is the OR of the two sub-lines, each cleared by its own handler read:
+ *   - GPU pending  = a GPU raise newer than its read-and-clear acks.  The GPU ISR reads DISPLAY_IRQ 0x1014
+ *     (PVG_INTX_ACK_DISPLAY) and EVENT_STAMPS 0x1018 (PVG_INTX_ACK_STAMPS) every interrupt; reading one does not
+ *     clear the other, so the GPU is serviced only once every cause the guest has ever read is read at/after the
+ *     last GPU raise.  An unread GPU cause (nothing read yet, or a stamp that landed just after the 0x1018 read)
+ *     re-asserts -- the fix for R19 / ~1 s VM102 GravityMark stalls, where the earlier "needs a raise after the
+ *     last assertion" guard dropped the EVENT_STAMPS edge.
+ *   - MAPPER pending = the B'' peek (the device's RING_RD 0x1250 above the value the guest last read).  RING_RD is
+ *     a MONOTONIC COUNTER, not a read-and-clear cause, so its level is this peek, not an ack.  Until the guest has
+ *     established a baseline (a served 64-bit RING_RD read or the bring-up zero store; mapper_ever_known) the peek
+ *     has no reference, so an unacknowledged mapper raise (mapper_raise_seq above the baseline's mapper_ack_seq)
+ *     re-asserts on its own -- the fix for the first-frame mapper completion main drops with no guest timeout
+ *     (WindowServer hang, no ~1 s recovery; the mapper analogue of R19).
+ * Attributing the raise keeps a mapper completion from re-asserting a serviced GPU interrupt (and the reverse):
+ * each sub-line clears only on its own handler's read.  The only thing that clears a condition is the guest
+ * reading the register (no masking, no guess); no loss (a cause stays pending until read); no storm beyond
+ * reference (the line re-fires only on UNMASK, and once its sub-line is serviced it stays down).
+ * (D-ARM64-INTX-REASSERT and the mapper first-frame case, fixed 2026-12-19.)
  *
  * Pure state, no locking: the caller serializes every call (uniq-vgpu: irq_lock).
  */
@@ -31,7 +50,17 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-enum pvg_intx_ack_src { PVG_INTX_ACK_GPU = 0, PVG_INTX_ACK_MAPPER = 1, PVG_INTX_ACK_COUNT };
+/* Each read-and-clear cause register is its own ack source (0x1014 and 0x1018 are DISTINCT GPU causes: a read of
+ * one must not acknowledge the other).  PVG_INTX_ACK_GPU is the apple-videotoolbox device's single read-to-clear
+ * ISR status register (it has no split 0x1014/0x1018); it is aliased onto STAMPS so the GPU-pending scan
+ * (DISPLAY..STAMPS) sees VideoToolbox's acknowledgement. */
+enum pvg_intx_ack_src {
+    PVG_INTX_ACK_DISPLAY = 0,
+    PVG_INTX_ACK_STAMPS  = 1,
+    PVG_INTX_ACK_MAPPER  = 2,
+    PVG_INTX_ACK_COUNT,
+    PVG_INTX_ACK_GPU     = PVG_INTX_ACK_STAMPS,
+};
 
 /* BAR0 offsets whose guest read is a handler acknowledgement */
 #define PVG_INTX_ACK_DISPLAY_IRQ   0x1014u   /* PVG_REG_DISPLAY_IRQ, read-and-clear */
@@ -41,9 +70,12 @@ enum pvg_intx_ack_src { PVG_INTX_ACK_GPU = 0, PVG_INTX_ACK_MAPPER = 1, PVG_INTX_
 typedef struct PvgIntx {
     bool masked;                           /* the client masked the source (MASK), or automask after ASSERT */
     bool asserted;                         /* ASSERT signalled and no UNMASK since */
-    uint64_t raise_seq;                    /* raises so far */
-    uint64_t signalled_seq;                /* raise_seq at the last ASSERT */
-    uint64_t ack_seq[PVG_INTX_ACK_COUNT];  /* raise_seq when that source's last ack read started */
+    uint64_t raise_seq;                    /* raises so far (any source: for assert/held bookkeeping) */
+    uint64_t signalled_seq;                /* raise_seq at the last ASSERT (diagnostic) */
+    uint64_t gpu_raise_seq;                /* GPU-cause raises so far (.raise_irq): the GPU sub-line's sequence */
+    uint64_t mapper_raise_seq;             /* mapper-cause raises so far (.iosfc_raise_irq): the mapper sub-line's */
+    uint64_t mapper_ack_seq;               /* mapper_raise_seq at the last served 64-bit RING_RD read (mapper ack) */
+    uint64_t ack_seq[PVG_INTX_ACK_COUNT];  /* gpu_raise_seq when that GPU source's last ack read started */
     bool acked[PVG_INTX_ACK_COUNT];        /* the source has acknowledged at least once */
     uint64_t asserts, reasserts, suppressed, held; /* counters for the device log */
 } PvgIntx;
@@ -51,8 +83,12 @@ typedef struct PvgIntx {
 /* The state the client starts INTx in: line deasserted, source unmasked, no history. */
 void pvg_intx_reset(PvgIntx *x);
 
-/* A device raise.  Returns true when the caller must ASSERT now (signal the INTx eventfd). */
+/* A device raise.  Returns true when the caller must ASSERT now (signal the INTx eventfd).  pvg_intx_raise() is a
+ * GPU-cause raise; pvg_intx_raise_cause(x, false) is a mapper-cause raise (the IOSurface mapper's .iosfc_raise_irq,
+ * on the one shared INTx line).  The cause selects which sub-line sequence advances (gpu_raise_seq vs
+ * mapper_raise_seq); both advance raise_seq and assert the shared line identically. */
 bool pvg_intx_raise(PvgIntx *x);
+bool pvg_intx_raise_cause(PvgIntx *x, bool gpu);
 
 /* The guest is about to read the ack register of src (call before the read is served). */
 void pvg_intx_ack(PvgIntx *x, enum pvg_intx_ack_src src);
@@ -124,6 +160,12 @@ typedef struct PvgIrqLine {
      * completion is pending exactly while the device's RING_RD is above the last value the guest observed. */
     bool mapper_known;            /* the guest's RING_RD is known: a served 64-bit read or the confirmed zero
                                    * initialization since init/reset (pvg_irq_line_mapper_load/_store) */
+    bool mapper_ever_known;       /* a mapper baseline has been established at least once since the last line reset
+                                   * (a served 64-bit read or the bring-up zero store).  Until it is, the B'' peek
+                                   * has no baseline, so an unacknowledged mapper raise must re-assert on its own
+                                   * (first-frame mapper completion; main drops it -> WindowServer hang with no
+                                   * ~1 s recovery).  Once a baseline exists, a transient loss (a 4-byte read, a
+                                   * device that cannot serve the sample) defers to the peer peek, main's decision. */
     uint64_t mapper_seen;         /* that value (the guest's this+0x150 after its read; its bring-up zero store) */
     uint64_t mapper_reasserts;    /* additional re-assert decisions: UNMASKs that re-asserted only because a mapper
                                    * completion was unread; counted at the decision, before signalling, so a
@@ -162,6 +204,10 @@ int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx);
 
 /* pvg_irq_line_raise() with the INTx path recorded for a failure (PVG_INTX_PATH_*); the wrapper above uses RAISE. */
 int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path);
+
+/* One device raise attributed to a source on the shared INTx line.  gpu = true: the GPU (.raise_irq / vector 0 GPU
+ * causes).  gpu = false: the IOSurface mapper (.iosfc_raise_irq).  pvg_irq_line_raise() is the gpu = true form. */
+int pvg_irq_line_raise_cause(PvgIrqLine *l, uint32_t vector, bool *intx, bool gpu);
 
 /* The release of the device interrupts held over a guest memory map change: when pending, the held raise is made
  * now (vector 0, path RELEASE).  Returns the trigger's result, or 0 when nothing was pending (*intx = false). */
