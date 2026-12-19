@@ -70,6 +70,8 @@ typedef struct xdbl {
     int32_t status;
     int nreq;
     usc_exec_req last;
+    uint32_t hello_status;   /* its answer to a hello (0 READY; another status also closes the connection) */
+    int nhello;
     int stop;
 } xdbl;
 static xdbl X;
@@ -88,6 +90,16 @@ static void *x_main(void *arg)
             if (poll(&q, 1, 50) <= 0) continue;
             ssize_t n = recv(c, &r, sizeof r, 0);
             if (n <= 0) break;
+            if (n == (ssize_t)sizeof(usc_exec_hello)) {   /* the handshake (usc_exec.h) */
+                pthread_mutex_lock(&d->m);
+                d->nhello++;
+                uint32_t hs = d->hello_status;
+                pthread_mutex_unlock(&d->m);
+                usc_exec_rsp a = { USC_EXEC_MAGIC, sizeof a, r.seq, (int32_t)hs };
+                send(c, &a, sizeof a, MSG_NOSIGNAL);
+                if (hs != USC_EXEC_READY) break;
+                continue;
+            }
             pthread_mutex_lock(&d->m);
             d->last = r;
             d->nreq++;
@@ -516,6 +528,22 @@ int main(int argc, char **argv)
               (long long)s.setup_ms, rc);
         if (rc == 0) srv_end(&s);
         if (x_start(xpath) != 0) { check(false, "executor double start"); return finish(); }
+        /* T-SAFE-4: reachable, but the executor is not READY (the Session retired, the transform entry missing) */
+        pthread_mutex_lock(&X.m);
+        X.hello_status = USC_IORET_NOT_READY;
+        X.nhello = 0;
+        pthread_mutex_unlock(&X.m);
+        snprintf(args, sizeof args, "executor-sock=%s,connect-ms=300", xpath);
+        rc = srv_start(&s, dir, args);
+        pthread_mutex_lock(&X.m);
+        int nh = X.nhello;
+        X.hello_status = USC_EXEC_READY;
+        pthread_mutex_unlock(&X.m);
+        check(rc < 0 && s.setup_ms >= 280 && s.setup_ms < 1000 && nh >= 2 &&
+              log_has("refusing to offer the device: executor") && log_has("not ready within 300 ms"),
+              "T-SAFE-4 executor reachable but NOT_READY: setup refused after the bounded wait (%lld ms, rc %d, %d hellos)",
+              (long long)s.setup_ms, rc, nh);
+        if (rc == 0) srv_end(&s);
         const char *badv[] = { "connect-ms=abc", "connect-ms=60001", "connect-ms=", "irq=foo" };
         for (size_t i = 0; i < sizeof badv / sizeof badv[0]; i++) {
             snprintf(args, sizeof args, "executor-sock=%s,%s", xpath, badv[i]);
@@ -691,6 +719,11 @@ int main(int argc, char **argv)
         t2_at(G_REQ, 3, 4, 0, 0, false);
         ok = one_answer(0x610, 0x610, &ul, NULL, 2000);
         check(ok && usc_ld32(G(G_RSP) + 4) == 0xe00002c2u, "T-TX-1 an executor status (0xe00002c2) reaches +4 unchanged");
+        x_set(X_ANSWER, 0, 0xe00002cau);   /* QMetal L158 r2: submitted, then failed (kIOReturnIOError) */
+        t2_at(G_REQ, 3, 4, 0, 0, false);
+        ok = one_answer(0x610, 0x610, &ul, NULL, 2000);
+        check(ok && usc_ld32(G(G_RSP) + 4) == 0xe00002cau && !(dev_status() & 0x40),
+              "T-TX-1 the executor's 0xe00002ca (submitted, then failed) reaches +4 unchanged, no reset");
         n0 = x_nreq();
         t2_at(G_REQ, 3, 4, 1, 0, false);
         ok = one_answer(0x610, 0x610, &ul, NULL, 2000);

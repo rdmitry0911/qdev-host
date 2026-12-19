@@ -3103,6 +3103,13 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     return call.status;
 }
 
+/* RED (rework 20261219T110736Z finding 2): the hello's readiness is not implemented yet. */
+static int32_t pvg_scaler_ready(void *opaque)
+{
+    (void)opaque;
+    return PVG_SCALER_OK;
+}
+
 static void pvg_scaler_log_line(void *opaque, const char *line)
 {
     pvg_log(opaque, "%s\n", line);
@@ -3123,7 +3130,7 @@ static void pvg_scaler_open(PvgState *s)
                 "no executor listener\n", s->scaler_sock);
         return;
     }
-    r = pvg_scaler_start(s->scaler_sock, pvg_scaler_exec, pvg_scaler_log_line, s, &s->scaler);
+    r = pvg_scaler_start(s->scaler_sock, pvg_scaler_exec, pvg_scaler_ready, pvg_scaler_log_line, s, &s->scaler);
     if (r) {
         pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] scaler-sock=%s: no executor listener: %s\n", s->scaler_sock,
                 strerror(-r));

@@ -50,8 +50,8 @@ $(BUILD)/test-uvg-scaler: test_uvg_scaler.c usc_wire.c $(CORE_HDR) ../uniq-vgpu/
 
 # design §4.3 (a) at the process boundary: the real qdev-host binary with the plugin (make -C ../.. qdev-host)
 QDEV_HOST  ?= ../../qdev-host
-$(BUILD)/test-uvg-scaler-host: test_uvg_scaler_host.c ../uniq-vgpu/vfu_mini_client.h | $(BUILD)
-	$(CC) $(CFLAGS) -Wno-missing-field-initializers $(VFU_INC) -o $@ test_uvg_scaler_host.c
+$(BUILD)/test-uvg-scaler-host: test_uvg_scaler_host.c usc_exec.h usc_wire.h ../uniq-vgpu/vfu_mini_client.h | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-missing-field-initializers -pthread $(VFU_INC) -o $@ test_uvg_scaler_host.c
 
 plugin: $(BUILD)/uvg-scaler.so
 

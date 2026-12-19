@@ -35,6 +35,14 @@
  *   P-09 (when given) a real libmlapi bound by the production binder: its qmu_scaler_execute_v1 is bound and answers
  *        without a Session (no Session 0xe00002d8, a short TSD 0xe00002c2, its own status map); an older real
  *        libmlapi (QMetal 4a7520464) binds without it.  The real library's entry, never a transform (no Session).
+ * Rework of audit decision 20261219T110736Z finding 2 (lane L157), oracle: the handshake of uvg-scaler usc_exec.h
+ * (design 4.3 (3): the device is offered only while transforms can be served):
+ *   L-09 the hello at the listener: READY (then requests), NOT_READY (closed, no exec), version 2 (0xe00002c7), flags
+ *        (0xe00002c2), a request before the hello (0xe00002c2, closed, no exec), a second hello re-evaluated, a hello
+ *        record of the wrong size.
+ *   P-10 the hello through the plugin's readiness: READY with a live Session (one host work acquired and released,
+ *        no transform); NOT_READY (closed) when retired, without qmu_dev, without the export, when the Session admits
+ *        no host work, and within the bound when backing_lock is held.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -60,7 +68,7 @@ static int64_t now_ms(void)
 }
 
 /* ---- the client side (an independent encoder of the record table above) ---- */
-typedef struct { uint32_t magic, len; uint64_t seq; int32_t status; } Rsp;
+typedef struct Rsp_ { uint32_t magic, len; uint64_t seq; int32_t status; } Rsp;
 
 static int client(const char *path)
 {
@@ -73,6 +81,48 @@ static int client(const char *path)
         const int e = errno;
         close(fd);
         return -e;
+    }
+    return fd;
+}
+
+static bool send_hello_raw(int fd, uint32_t len, uint64_t seq, uint32_t version, uint32_t flags, size_t total)
+{
+    uint8_t q[0x20];
+    const uint32_t magic = 0x31435355u;
+
+    memset(q, 0, sizeof q);
+    memcpy(q + 0, &magic, 4);
+    memcpy(q + 4, &len, 4);
+    memcpy(q + 8, &seq, 8);
+    memcpy(q + 16, &version, 4);
+    memcpy(q + 20, &flags, 4);
+    return send(fd, q, total, MSG_NOSIGNAL) == (ssize_t)total;
+}
+
+static bool send_hello(int fd)
+{
+    return send_hello_raw(fd, 0x18u, 0, 1, 0, 0x18);
+}
+
+/* connect + the handshake: the fd of a READY connection, or < 0 */
+static int client_ready(const char *path)
+{
+    const int fd = client(path);
+    uint8_t b[64];
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    uint64_t seq;
+    int32_t status;
+
+    if (fd < 0) return fd;
+    if (!send_hello(fd) || poll(&p, 1, 2000) <= 0 || recv(fd, b, sizeof b, MSG_DONTWAIT) != 0x14) {
+        close(fd);
+        return -EPROTO;
+    }
+    memcpy(&seq, b + 8, 8);
+    memcpy(&status, b + 16, 4);
+    if (seq != 0 || status != 0) {
+        close(fd);
+        return -EAGAIN;
     }
     return fd;
 }
@@ -104,7 +154,7 @@ static bool send_req(int fd, uint64_t seq, uint32_t src, uint32_t dst, const uin
 }
 
 /* 1: an answer (exactly 0x14 bytes, decoded), 0: none within ms, -1: the connection closed, -2: a wrong-size answer */
-static int recv_rsp(int fd, int ms, Rsp *r)
+static int recv_rsp(int fd, int ms, struct Rsp_ *r)
 {
     struct pollfd p = { .fd = fd, .events = POLLIN };
     uint8_t b[64];
@@ -135,7 +185,9 @@ typedef struct {
     uint8_t tsd[0x1b0];
     size_t tsd_size;
     int32_t status;
-    char log[4096];
+    int32_t ready_status;   /* the hello's answer (stub_ready) */
+    unsigned ready_calls;
+    char log[16384];
 } Stub;
 
 static int32_t stub_exec(void *o, uint32_t src, uint32_t dst, const uint8_t *tsd, size_t tsd_size)
@@ -149,8 +201,24 @@ static int32_t stub_exec(void *o, uint32_t src, uint32_t dst, const uint8_t *tsd
     x->tsd_size = tsd_size;
     memcpy(x->tsd, tsd, tsd_size < sizeof x->tsd ? tsd_size : sizeof x->tsd);
     pthread_cond_broadcast(&x->c);
-    while (x->gate_closed) pthread_cond_wait(&x->c, &x->m);
+    /* a slow executor: in execution while the gate is closed, at most 3 s (so a RED unbounded stop ends) */
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 3;
+    while (x->gate_closed && pthread_cond_timedwait(&x->c, &x->m, &until) == 0) {
+    }
     const int32_t st = x->status;
+    pthread_mutex_unlock(&x->m);
+    return st;
+}
+
+static int32_t stub_ready(void *o)
+{
+    Stub *x = o;
+
+    pthread_mutex_lock(&x->m);
+    x->ready_calls++;
+    const int32_t st = x->ready_status;
     pthread_mutex_unlock(&x->m);
     return st;
 }
@@ -176,7 +244,7 @@ static unsigned stub_calls(Stub *x)
 static void part_l(const char *dir)
 {
     Stub x = { .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER };
-    char path[256], what[256];
+    char path[256], what[512];
     uint8_t tsd[0x1b0];
     PvgScaler *l = NULL;
     struct stat st;
@@ -184,13 +252,16 @@ static void part_l(const char *dir)
 
     snprintf(path, sizeof path, "%s/scaler.sock", dir);
     /* L-01 */
-    check(pvg_scaler_start(path, stub_exec, stub_log, &x, &l) == 0 && l && lstat(path, &st) == 0 && S_ISSOCK(st.st_mode),
+    check(pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &l) == 0 && l && lstat(path, &st) == 0 && S_ISSOCK(st.st_mode),
           "L-01 start: 0, a socket at the path");
     if (!l) return;
     /* L-02 */
-    int fd = client(path);
-    const int32_t statuses[] = { 0, (int32_t)0xe00002c2u, (int32_t)0xe00002c7u, (int32_t)0xe00002d8u };
-    for (unsigned i = 0; i < 4; i++) {
+    int fd = client_ready(path);
+    check(fd >= 0 && x.ready_calls == 1, "L-02 the hello answered READY (the ready callback asked once)");
+    /* 0xe00002ca: the executor's "submitted, then failed" (QMetal L158 r2 7c9a588c7) passes through as any status */
+    const int32_t statuses[] = { 0, (int32_t)0xe00002c2u, (int32_t)0xe00002c7u, (int32_t)0xe00002d8u,
+                                 (int32_t)0xe00002cau };
+    for (unsigned i = 0; i < 5; i++) {
         tsd_pattern(tsd, (uint8_t)i);
         x.status = statuses[i];
         const unsigned before = stub_calls(&x);
@@ -211,7 +282,7 @@ static void part_l(const char *dir)
     };
     for (unsigned i = 0; i < 4; i++) {
         const unsigned before = stub_calls(&x);
-        fd = client(path);
+        fd = client_ready(path);
         const bool sent = fd >= 0 && send_raw(fd, bad[i].magic, bad[i].len, bad[i].seq, 1, 2, tsd, bad[i].total);
         const int got = sent ? recv_rsp(fd, 2000, &r) : 0;
         const int after = got == 1 ? recv_rsp(fd, 2000, &(Rsp){ 0 }) : 0;
@@ -226,7 +297,7 @@ static void part_l(const char *dir)
     check(stats.malformed == 4 && strstr(x.log, "[uniq-vgpu-ml][scaler][ERROR] malformed USC1 request"),
           "L-03 the malformed requests are counted (4) and reported as [ERROR]");
     /* L-04 */
-    fd = client(path);
+    fd = client_ready(path);
     x.status = 0;
     pthread_mutex_lock(&x.m);
     x.gate_closed = true;
@@ -248,16 +319,19 @@ static void part_l(const char *dir)
           "L-04 after the first completes: both answered in order (seq 1, seq 2), each executed once");
     /* L-05 */
     if (fd >= 0) close(fd);
-    fd = client(path);
+    fd = client_ready(path);
     sent = fd >= 0 && send_req(fd, 1, 9, 10, tsd);
     check(sent && recv_rsp(fd, 2000, &r) == 1 && rsp_is(&r, 1, 0), "L-05 a new connection after the client closed: served");
     /* L-06 */
     const int fd_b = client(path);
-    const bool sent_b = fd_b >= 0 && send_req(fd_b, 1, 11, 12, tsd);
+    const bool sent_b = fd_b >= 0 && send_hello(fd_b) && send_req(fd_b, 1, 11, 12, tsd);
     const int b_early = sent_b ? recv_rsp(fd_b, 300, &r) : 1;
     if (fd >= 0) close(fd);
-    check(sent_b && b_early == 0 && recv_rsp(fd_b, 2000, &r) == 1 && rsp_is(&r, 1, 0) && x.src == 11,
-          "L-06 a second client while the first is connected: served after the first closes");
+    Rsp rh = { 0 };
+    const int bh = sent_b ? recv_rsp(fd_b, 2000, &rh) : 0;
+    check(sent_b && b_early == 0 && bh == 1 && rsp_is(&rh, 0, 0) && recv_rsp(fd_b, 2000, &r) == 1 && rsp_is(&r, 1, 0) &&
+          x.src == 11, "L-06 a second client while the first is connected: its hello and request served after the "
+          "first closes");
     /* L-07 */
     const int64_t t0 = now_ms();
     pvg_scaler_stop(l);
@@ -276,11 +350,11 @@ static void part_l(const char *dir)
         fclose(f);
     }
     PvgScaler *e = NULL;
-    check(pvg_scaler_start(file, stub_exec, stub_log, &x, &e) == -EEXIST && !e && lstat(file, &st) == 0 &&
+    check(pvg_scaler_start(file, stub_exec, stub_ready, stub_log, &x, &e) == -EEXIST && !e && lstat(file, &st) == 0 &&
           S_ISREG(st.st_mode) && st.st_size == 4, "L-08 a regular file at the path: -EEXIST, the file untouched");
     PvgScaler *live = NULL;
-    const int live_r = pvg_scaler_start(path, stub_exec, stub_log, &x, &live);
-    check(live_r == 0 && pvg_scaler_start(path, stub_exec, stub_log, &x, &e) == -EADDRINUSE && !e,
+    const int live_r = pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &live);
+    check(live_r == 0 && pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &e) == -EADDRINUSE && !e,
           "L-08 a live listener at the path: -EADDRINUSE");
     pvg_scaler_stop(live);
     {   /* a stale socket file: bound by a socket that has gone */
@@ -289,8 +363,8 @@ static void part_l(const char *dir)
         snprintf(sa.sun_path, sizeof sa.sun_path, "%.100s", path);
         const bool bound = s0 >= 0 && bind(s0, (struct sockaddr *)&sa, sizeof sa) == 0;
         if (s0 >= 0) close(s0);
-        const int stale_r = bound ? pvg_scaler_start(path, stub_exec, stub_log, &x, &e) : -1;
-        fd = stale_r == 0 ? client(path) : -1;
+        const int stale_r = bound ? pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &e) : -1;
+        fd = stale_r == 0 ? client_ready(path) : -1;
         x.status = 0;
         check(bound && stale_r == 0 && fd >= 0 && send_req(fd, 3, 1, 2, tsd) && recv_rsp(fd, 2000, &r) == 1 &&
               rsp_is(&r, 3, 0), "L-08 a stale socket file (its listener gone): replaced, the new listener serves");
@@ -302,28 +376,85 @@ static void part_l(const char *dir)
     memset(lng, 'a', sizeof lng - 1);
     lng[0] = '/';
     lng[sizeof lng - 1] = 0;
-    check(pvg_scaler_start(lng, stub_exec, NULL, NULL, &e) == -ENAMETOOLONG &&
-          pvg_scaler_start(path, NULL, NULL, NULL, &e) == -EINVAL && pvg_scaler_start("", stub_exec, NULL, NULL, &e) ==
-          -EINVAL && !e, "L-08 a path longer than sun_path: -ENAMETOOLONG; no exec or an empty path: -EINVAL");
+    check(pvg_scaler_start(lng, stub_exec, stub_ready, NULL, NULL, &e) == -ENAMETOOLONG &&
+          pvg_scaler_start(path, NULL, stub_ready, NULL, NULL, &e) == -EINVAL &&
+          pvg_scaler_start(path, stub_exec, NULL, NULL, NULL, &e) == -EINVAL &&
+          pvg_scaler_start("", stub_exec, stub_ready, NULL, NULL, &e) == -EINVAL && !e,
+          "L-08 a path longer than sun_path: -ENAMETOOLONG; no exec, no ready or an empty path: -EINVAL");
+
+    /* L-09 the handshake at the listener */
+    PvgScaler *h = NULL;
+    check(pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &h) == 0 && h, "L-09 a listener");
+    x.status = 0;
+    x.ready_status = 0;
+    unsigned rc0 = x.ready_calls, c0 = stub_calls(&x);
+    fd = client(path);
+    Rsp a1 = { 0 }, a2 = { 0 };
+    bool ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 0, 0) &&
+              send_req(fd, 2, 3, 4, tsd) && recv_rsp(fd, 2000, &a2) == 1 && rsp_is(&a2, 2, 0);
+    check(ok && x.ready_calls == rc0 + 1 && stub_calls(&x) == c0 + 1,
+          "L-09 hello {USC1, 0x18, seq 0, version 1, flags 0}: READY {seq 0, 0}; then a request is served");
+    x.ready_status = PVG_SCALER_NOT_READY;
+    ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 0, PVG_SCALER_NOT_READY) &&
+         recv_rsp(fd, 2000, &a2) == -1;
+    check(ok && x.ready_calls == rc0 + 2, "L-09 a second hello on a READY connection is re-evaluated: NOT_READY, closed");
+    if (fd >= 0) close(fd);
+    c0 = stub_calls(&x);
+    fd = client(path);
+    ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 0, PVG_SCALER_NOT_READY) &&
+         recv_rsp(fd, 2000, &a2) == -1;
+    check(ok && stub_calls(&x) == c0, "L-09 the ready callback says NOT_READY: {seq 0, 0xe00002d8}, the connection "
+          "closed, no exec");
+    if (fd >= 0) close(fd);
+    x.ready_status = 0;
+    rc0 = x.ready_calls;
+    struct { const char *name; uint32_t len, version, flags; size_t total; int32_t want; } hb[] = {
+        { "version 2", 0x18, 2, 0, 0x18, PVG_SCALER_UNSUPPORTED },
+        { "flags 1", 0x18, 1, 1, 0x18, PVG_SCALER_BAD_ARGUMENT },
+        { "len 0x1c8 in a 0x18-byte datagram", 0x1c8, 1, 0, 0x18, PVG_SCALER_BAD_ARGUMENT },
+        { "len 0x18 in a 0x20-byte datagram", 0x18, 1, 0, 0x20, PVG_SCALER_BAD_ARGUMENT },
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        fd = client(path);
+        ok = fd >= 0 && send_hello_raw(fd, hb[i].len, 0, hb[i].version, hb[i].flags, hb[i].total) &&
+             recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 0, hb[i].want) && recv_rsp(fd, 2000, &a2) == -1;
+        snprintf(what, sizeof what, "L-09 a hello with %s: 0x%08x, closed, the ready callback not asked", hb[i].name,
+                 (uint32_t)hb[i].want);
+        check(ok && x.ready_calls == rc0, what);
+        if (fd >= 0) close(fd);
+    }
+    c0 = stub_calls(&x);
+    fd = client(path);
+    ok = fd >= 0 && send_req(fd, 9, 1, 2, tsd) && recv_rsp(fd, 2000, &a1) == 1 &&
+         rsp_is(&a1, 9, PVG_SCALER_BAD_ARGUMENT) && recv_rsp(fd, 2000, &a2) == -1;
+    pvg_scaler_stats(h, &stats);
+    check(ok && stub_calls(&x) == c0 && stats.no_hello == 1 && stats.hellos >= 3 && stats.not_ready == 2 &&
+          strstr(x.log, "[uniq-vgpu-ml][scaler][ERROR] request before the hello"),
+          "L-09 a request before the hello: {its seq, 0xe00002c2}, closed, no exec, counted and reported [ERROR]");
+    if (fd >= 0) close(fd);
+
+    pvg_scaler_stop(h);
 }
 
 /* ---- part P: the plugin (uniq-vgpu.c) ---- */
 static unsigned hw_acquire, hw_invoke, hw_release;
+static bool hw_refuse;   /* the Session admits no root host work (acquire returns NULL) */
 static int hw_token;
 static qmu_session_work *rec_acquire(qmu_session *s)
 {
-    hw_acquire++;
-    return (qmu_session_work *)(void *)&hw_token;
+    __atomic_add_fetch(&hw_acquire, 1, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&hw_refuse, __ATOMIC_SEQ_CST) ? NULL : (qmu_session_work *)(void *)&hw_token;
 }
 static void rec_invoke(qmu_session_work *w, void (*fn)(void *), void *opaque)
 {
-    hw_invoke += w == (qmu_session_work *)(void *)&hw_token;
+    __atomic_add_fetch(&hw_invoke, w == (qmu_session_work *)(void *)&hw_token, __ATOMIC_SEQ_CST);
     fn(opaque);
 }
 static void rec_release(qmu_session_work *w)
 {
-    hw_release += w == (qmu_session_work *)(void *)&hw_token;
+    __atomic_add_fetch(&hw_release, w == (qmu_session_work *)(void *)&hw_token, __ATOMIC_SEQ_CST);
 }
+static unsigned hw(unsigned *c) { return __atomic_load_n(c, __ATOMIC_SEQ_CST); }
 
 typedef struct {
     void *h;
@@ -390,7 +521,7 @@ static void *hold_lock(void *o)
 static void part_p(const char *dir)
 {
     Lib a, n;
-    char path[256], what[256];
+    char path[256], what[512];
     uint8_t tsd[0x1b0];
     struct stat sb;
     int qmu_token;
@@ -432,11 +563,11 @@ static void part_p(const char *dir)
     /* P-04 */
     pvg_qvt = &a.vt;
     pvg_scaler_open(&st);
-    int fd = st.scaler ? client(path) : -1;
+    int fd = st.scaler ? client_ready(path) : -1;
     check(st.scaler && fd >= 0 && log_has("[uniq-vgpu-ml][scaler] executor listener on "),
-          "P-04 an instance with the export: the listener is open (logged)");
-    const int32_t statuses[] = { (int32_t)0xe00002c7u, 0 };
-    for (unsigned i = 0; i < 2; i++) {
+          "P-04 an instance with the export: the listener is open (logged), its hello READY");
+    const int32_t statuses[] = { (int32_t)0xe00002c7u, (int32_t)0xe00002cau, 0 };
+    for (unsigned i = 0; i < 3; i++) {
         tsd_pattern(tsd, (uint8_t)(0x10 + i));
         *a.status = statuses[i];
         const unsigned calls = *a.calls, acq = hw_acquire, inv = hw_invoke, rel = hw_release;
@@ -492,6 +623,63 @@ static void part_p(const char *dir)
     check(!st.scaler && eof == -1 && lstat(path, &sb) != 0 && client(path) < 0,
           "P-08 close: the connection closed, the socket file removed, no listener");
     if (fd >= 0) close(fd);
+
+    /* P-10 the hello through the plugin's readiness (pvg_scaler_ready) */
+    pvg_scaler_open(&st);
+    Rsp h1 = { 0 }, h2 = { 0 };
+    unsigned acq = hw(&hw_acquire), rel = hw(&hw_release), inv = hw(&hw_invoke);
+    calls = *a.calls;
+    fd = st.scaler ? client(path) : -1;
+    bool ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 0, 0);
+    check(ok && hw(&hw_acquire) == acq + 1 && hw(&hw_release) == rel + 1 && hw(&hw_invoke) == inv && *a.calls == calls,
+          "P-10 a live Session with the export: hello READY; one root host work acquired and released (admission), "
+          "nothing invoked, no transform");
+    if (fd >= 0) close(fd);
+    struct { const char *name; int what; } nr[] = {
+        { "retired", 0 }, { "no qmu_dev", 1 }, { "an instance without the export (reload)", 2 },
+        { "the Session admits no host work", 3 },
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        qmu_session *keep = st.qmu_dev;
+        if (nr[i].what == 0) st.retired = true;
+        if (nr[i].what == 1) st.qmu_dev = NULL;
+        if (nr[i].what == 2) pvg_qvt = &n.vt;
+        if (nr[i].what == 3) __atomic_store_n(&hw_refuse, true, __ATOMIC_SEQ_CST);
+        calls = *a.calls;
+        acq = hw(&hw_acquire);
+        rel = hw(&hw_release);
+        fd = client(path);
+        ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 0, PVG_SCALER_NOT_READY) &&
+             recv_rsp(fd, 2000, &h2) == -1;
+        const unsigned da = hw(&hw_acquire) - acq, dl = hw(&hw_release) - rel;
+        st.retired = false;
+        st.qmu_dev = keep;
+        pvg_qvt = &a.vt;
+        __atomic_store_n(&hw_refuse, false, __ATOMIC_SEQ_CST);
+        snprintf(what, sizeof what, "P-10 %s: hello NOT_READY (0xe00002d8), the connection closed, no transform, "
+                 "host work balanced", nr[i].name);
+        check(ok && *a.calls == calls && (nr[i].what == 3 ? da == 1 && dl == 0 : da == 0 && dl == 0), what);
+        if (fd >= 0) close(fd);
+    }
+    check(log_has("[uniq-vgpu-ml][scaler][ERROR] hello answered 0xe00002d8"),
+          "P-10 a NOT_READY hello is reported [ERROR] with its reason");
+    {
+        Holder hh = { &st.backing_lock, 600, false };
+        pthread_t ht2;
+        pthread_create(&ht2, NULL, hold_lock, &hh);
+        while (!__atomic_load_n(&hh.locked, __ATOMIC_SEQ_CST)) usleep(1000);
+        fd = client(path);
+        const int64_t h0 = now_ms();
+        ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 0, PVG_SCALER_NOT_READY);
+        const int64_t hdt = now_ms() - h0;
+        pthread_join(ht2, NULL);
+        snprintf(what, sizeof what, "P-10 backing_lock held (a reload): hello NOT_READY after %lld ms (90..400)",
+                 (long long)hdt);
+        check(ok && hdt >= 90 && hdt <= 400, what);
+        if (fd >= 0) close(fd);
+    }
+
+    pvg_scaler_close(&st);
 }
 
 /* P-09: real libraries (paths may be empty: the case is then not run, and says so) */
