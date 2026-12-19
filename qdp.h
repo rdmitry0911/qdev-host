@@ -1,5 +1,5 @@
 /*
- * qdp.h - qdev-host plugin ABI, versions 1, 2 and 3
+ * qdp.h - qdev-host plugin ABI, versions 1 to 6
  *
  * A plugin implements one PCI device for a stock QEMU through vfio-user.
  * The host owns the libvfio-user context, the socket, the main loop and the
@@ -10,7 +10,7 @@
  * ABI rules: this header only; the plugin links against libvfio-user and
  * nothing of the host. New fields are appended; abi_version bumps on
  * incompatible changes. The host loads plugins of every version it knows
- * (1 to 3) and touches only the fields of the plugin's version.
+ * (1 to QDP_ABI_VERSION) and touches only the fields of the plugin's version.
  *
  * Version 2 (GPU plugins) adds:
  *  - guest RAM regions with their backing fd and file offset (dma_register /
@@ -29,6 +29,12 @@
  * and each slot's frames, get_scanout_port() and the host service frame_ready_port() (U6b-1, appended to v5 before
  * any release: a plugin built against the U6a header has no get_scanout_port member and must be rebuilt).
  *
+ * Version 6 (lane L152 DISP-SLOT-CURSOR-01) adds each guest display slot's cursor plane: get_cursor_port() and the
+ * host service cursor_changed_port(), the per-slot forms of get_cursor() / cursor_changed().  A host of this header
+ * loads plugins of versions 1 to 6 and reads no v6 member of an older one; a host of an older header refuses a v6
+ * plugin at load ("ABI 6, host supports 1..5") and exits.  A v6 plugin uses cursor_changed_port() only when the host's
+ * qdp_host_ops covers it (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef QDP_H
@@ -39,7 +45,7 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-#define QDP_ABI_VERSION 5
+#define QDP_ABI_VERSION 6
 #define QDP_ABI_VERSION_MIN 1
 
 /* ---------------------------------------------------------------- ABI v5
@@ -174,9 +180,21 @@ typedef struct qdp_host_ops {
      * soon after, as it calls get_scanout() after frame_ready().  A port the host exports nothing for is dropped.
      * Any plugin thread, as frame_ready(). */
     void (*frame_ready_port)(void *host, uint32_t port, const qdp_frame_info *frame);
+
+    /* ------------------------------------------------------------ v6 (L152 DISP-SLOT-CURSOR-01)
+     * Appended: a plugin uses it only when size covers it (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT) and it is not NULL;
+     * an older host has none, and the plugin then exports no slot cursor (it says so in its log).
+     * The cursor of guest display slot `port` changed (shape, visibility or position): cursor_changed() for a slot
+     * (port 1 .. the device's port count - 1; port 0 stays cursor_changed()'s).  The host batches per port and calls
+     * get_cursor_port(port) on its main loop soon after, as it calls get_cursor() after cursor_changed().  The cursor is
+     * independent of the slot's frames: a change needs no frame_ready_port() and causes no get_scanout_port().  A port
+     * the host exports nothing for is dropped.  Any plugin thread, as cursor_changed(). */
+    void (*cursor_changed_port)(void *host, uint32_t port);
 } qdp_host_ops;
 #define QDP_HOST_OPS_HAS_FRAME_READY_PORT(o) \
     ((o) && (o)->size >= offsetof(qdp_host_ops, frame_ready_port) + sizeof(void (*)(void)) && (o)->frame_ready_port)
+#define QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(o) \
+    ((o) && (o)->size >= offsetof(qdp_host_ops, cursor_changed_port) + sizeof(void (*)(void)) && (o)->cursor_changed_port)
 
 /* ---------------------------------------------------------------- ABI v3 */
 
@@ -382,6 +400,16 @@ typedef struct qdp_device_ops {
      * calls for that port.  Scanout custody per port as get_scanout()'s, QDP_F_SCANOUT_RETAIN2 included: the host
      * reads only the buffer of its latest get_scanout_port(port) result, on the main loop. */
     bool (*get_scanout_port)(void *priv, uint32_t port, qdp_scanout *out);
+
+    /* ------------------------------------------------------------ v6 (L152 DISP-SLOT-CURSOR-01)
+     * (optional, host main loop; the host reads it only when abi_version >= 6) get_cursor() for guest display slot
+     * `port`: fill *out with that slot's cursor plane, with get_cursor()'s qdp_cursor semantics in the slot's own
+     * scanout pixels (the scanout get_scanout_port(port) returns) and a serial of the slot's own.  Returns false when
+     * `port` is not a slot whose cursor the plugin exports (port 0 - get_cursor()'s -, a port at or past the device's
+     * port count, or a backend or host that cannot export slot cursors); true otherwise.  The host calls it after each
+     * batch of cursor_changed_port(port) calls for a slot it exports (get_scanout_port), and keeps the last state for
+     * that slot's later listeners; pixels stay valid until the next get_cursor_port(port) call. */
+    bool (*get_cursor_port)(void *priv, uint32_t port, qdp_cursor *out);
 } qdp_device_ops;
 
 /* The single exported symbol of a plugin shared object. */

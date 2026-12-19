@@ -2511,6 +2511,7 @@ typedef struct PvgCursorGlyphJob {
     uint8_t *pixels;
     uint64_t mapped_length, stride;
     uint32_t width, height, hot_x, hot_y, sum;
+    uint32_t port;               /* L152: the display port (0: the legacy job) */
 } PvgCursorGlyphJob;
 
 typedef struct PvgCursorJob {
@@ -2537,13 +2538,11 @@ static void pvg_update_cursor(PvgState *s, uint32_t display_id)
     }
 }
 
-static void pvg_cursor_glyph_bh(void *opaque)
+/* the glyph's packed ARGB copy (g_free) */
+static uint32_t *pvg_cursor_glyph_argb(const PvgCursorGlyphJob *job)
 {
-    PvgCursorGlyphJob *job = opaque;
-    PvgState *s = job->state;
-    uint32_t *data;
+    uint32_t *data = g_new(uint32_t, (size_t)job->width * job->height);
 
-    data = g_new(uint32_t, (size_t)job->width * job->height);
     /* Reference copy_GuestBGRA_ToHostBGRA: row y at y * stride, packed rows;
      * QMetal validated (height - 1) * stride + width * 4 <= mapped_length.
      * Same channel conversion as the fork's QEMUCursor (apple-gfx.m). */
@@ -2557,6 +2556,16 @@ static void pvg_cursor_glyph_bh(void *opaque)
             src += 4;
         }
     }
+    return data;
+}
+
+static void pvg_cursor_glyph_bh(void *opaque)
+{
+    PvgCursorGlyphJob *job = opaque;
+    PvgState *s = job->state;
+    uint32_t *data;
+
+    data = pvg_cursor_glyph_argb(job);
     pvg_log(s, "[uniq-vgpu-ml] cursor_glyph: %ux%u stride=%" PRIu64 " hot=%u,%u sum=0x%08x\n",
             job->width, job->height, job->stride, job->hot_x, job->hot_y, job->sum);
     pthread_mutex_lock(&s->cursor.lock);
@@ -2649,6 +2658,195 @@ static void pvg_cursor_move(void *ctx, uint32_t display_id)
     job->state = s;
     job->display_id = display_id;
     pvg_schedule_host_bh(s, pvg_cursor_move_bh, job);
+}
+
+/* ---- L152 DISP-SLOT-CURSOR-01: QMetal's per-port cursor callbacks (qmu_display_port_callbacks cursor_glyph,
+ * cursor_move, cursor_show; registered by pvg_display_callbacks).  Reference (apple-virgl
+ * analysis/20261219-L152-HDMI-TV-CURSOR-PRESENT-FIX-CANDIDATE.md section 2): the guest's cursor glyph
+ * (APVCmdDisplayCursorGlyph display_index), visibility and position (the port's shared state +0xe00, its 0x1220
+ * doorbell) are per display port, and each port's own client handles them (-[_PGDisplayNub doorbell]).  QMetal
+ * (qmetal_unified.h DISP-PORT-FRAMES-01): a member set in the record receives every port's event, port 0's included,
+ * and the legacy member none; the legacy display_id is the port on every physical display FIFO.  So port 0 goes to
+ * the unchanged handlers above with display_id 0, and a slot k >= 1 to its own cursor plane (s->slot_cursor[k]),
+ * announced with the host's qdp v6 cursor_changed_port(k) and read with get_cursor_port(k).  Device loop, as port 0's. */
+static bool pvg_slot_port_ok(const PvgState *s, uint32_t port);
+static bool pvg_slot_cursor_port_ok(const PvgState *s, uint32_t port)
+{
+    return pvg_slot_port_ok(s, port) && s->slot_cursors;
+}
+
+static void pvg_slot_cursor_announce(PvgState *s, uint32_t port)
+{
+    if (pvg_host_open(s) && QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(s->host_ops)) {
+        s->host_ops->cursor_changed_port(s->host_ops->host, port);
+    }
+}
+
+/* port k's pointer position (QMetal's mirror of the port's +0xe00, committed by its doorbell) and visibility */
+static void pvg_slot_update_cursor(PvgState *s, uint32_t port)
+{
+    PvgCursor *c = &s->slot_cursor[port];
+    uint32_t packed = 0xffffffffu;
+    bool have = s->qmu_dev && qmu_get_display_cursor_position(s->qmu_dev, port, &packed) == QMU_OK;
+
+    pthread_mutex_lock(&c->lock);
+    if (have) {
+        c->x = (int16_t)(packed & 0xffffu);
+        c->y = (int16_t)((packed >> 16) & 0xffffu);
+    }
+    c->visible = pvg_atomic_read(&s->slot_cursor_show[port]) != 0;
+    pthread_mutex_unlock(&c->lock);
+    pvg_slot_cursor_announce(s, port);
+}
+
+static void pvg_slot_cursor_glyph_bh(void *opaque)
+{
+    PvgCursorGlyphJob *job = opaque;
+    PvgState *s = job->state;
+    const uint32_t port = job->port;
+
+    if (pvg_slot_cursor_port_ok(s, port)) {
+        PvgCursor *c = &s->slot_cursor[port];
+        uint32_t *data = pvg_cursor_glyph_argb(job);
+
+        pvg_log(s, "[uniq-vgpu-ml] cursor_glyph: port=%u %ux%u stride=%" PRIu64 " hot=%u,%u sum=0x%08x\n", port,
+                job->width, job->height, job->stride, job->hot_x, job->hot_y, job->sum);
+        pthread_mutex_lock(&c->lock);
+        g_free(c->data);
+        c->data = data;
+        c->width = job->width;
+        c->height = job->height;
+        c->hot_x = job->hot_x;
+        c->hot_y = job->hot_y;
+        c->defined = true;
+        c->serial++;
+        pthread_mutex_unlock(&c->lock);
+        pvg_slot_update_cursor(s, port);
+    }
+    g_free(job->pixels);
+    g_free(job);
+}
+
+static void pvg_slot_cursor_show_bh(void *opaque)
+{
+    PvgCursorJob *job = opaque;
+    PvgState *s = job->state;
+
+    if (pvg_slot_cursor_port_ok(s, job->display_id)) {
+        pvg_log(s, "[uniq-vgpu-ml] cursor_show: port=%u visible=%d\n", job->display_id, job->visible ? 1 : 0);
+        pvg_slot_update_cursor(s, job->display_id);
+    }
+    g_free(job);
+}
+
+static void pvg_slot_cursor_move_bh(void *opaque)
+{
+    PvgCursorJob *job = opaque;
+    PvgState *s = job->state;
+    const uint32_t port = job->display_id;
+
+    if (pvg_slot_cursor_port_ok(s, port)) {
+        if (pvg_log_should_emit(&s->slot_cursor_moves[port])) {   /* moves follow the pointer: counted, logged sparsely */
+            pvg_log(s, "[uniq-vgpu-ml] cursor_move: port=%u moves=%" PRIu64 "\n", port, s->slot_cursor_moves[port]);
+        }
+        pvg_slot_update_cursor(s, port);
+    }
+    g_free(job);
+}
+
+static G_GNUC_UNUSED void pvg_cursor_glyph_port(void *ctx, uint32_t port, const void *pixels, uint64_t mapped_length,
+                                                uint64_t stride, uint32_t width, uint32_t height, uint32_t hot_x,
+                                                uint32_t hot_y, uint32_t sum)
+{
+    PvgState *s = ctx;
+    PvgCursorGlyphJob *job;
+
+    if (port == 0) {
+        pvg_cursor_glyph(ctx, pixels, mapped_length, stride, width, height, hot_x, hot_y, sum);
+        return;
+    }
+    if (!pvg_slot_cursor_port_ok(s, port) || !pixels || mapped_length == 0) {
+        return;
+    }
+    job = g_new0(PvgCursorGlyphJob, 1);
+    job->state = s;
+    job->port = port;
+    job->pixels = g_memdup2(pixels, mapped_length);
+    job->mapped_length = mapped_length;
+    job->stride = stride;
+    job->width = width;
+    job->height = height;
+    job->hot_x = hot_x;
+    job->hot_y = hot_y;
+    job->sum = sum;
+    pvg_schedule_host_bh(s, pvg_slot_cursor_glyph_bh, job);
+}
+
+static G_GNUC_UNUSED void pvg_cursor_show_port(void *ctx, uint32_t port, int visible)
+{
+    PvgState *s = ctx;
+    PvgCursorJob *job;
+
+    if (port == 0) {
+        pvg_cursor_show(ctx, 0, visible);
+        return;
+    }
+    if (!pvg_slot_cursor_port_ok(s, port)) {
+        return;
+    }
+    /* publish before scheduling: a pending update reads the current flag (port 0's rule, per slot) */
+    pvg_atomic_set(&s->slot_cursor_show[port], visible != 0);
+    job = g_new0(PvgCursorJob, 1);
+    job->state = s;
+    job->display_id = port;
+    job->visible = visible != 0;
+    pvg_schedule_host_bh(s, pvg_slot_cursor_show_bh, job);
+}
+
+static G_GNUC_UNUSED void pvg_cursor_move_port(void *ctx, uint32_t port)
+{
+    PvgState *s = ctx;
+    PvgCursorJob *job;
+
+    if (port == 0) {
+        pvg_cursor_move(ctx, 0);
+        return;
+    }
+    if (!pvg_slot_cursor_port_ok(s, port)) {
+        return;
+    }
+    job = g_new0(PvgCursorJob, 1);
+    job->state = s;
+    job->display_id = port;
+    pvg_schedule_host_bh(s, pvg_slot_cursor_move_bh, job);
+}
+
+/* device loop (pvg_slot_output_release): slot `port`'s display is gone, so is its cursor: not visible, no image, a new
+ * serial (qdp_cursor: the host presents nothing until a later image), announced */
+static void pvg_slot_cursor_release(PvgState *s, uint32_t port)
+{
+    PvgCursor *c;
+    bool had;
+
+    if (!pvg_slot_cursor_port_ok(s, port)) {
+        return;
+    }
+    c = &s->slot_cursor[port];
+    pvg_atomic_set(&s->slot_cursor_show[port], 0);
+    pthread_mutex_lock(&c->lock);
+    had = c->defined || c->visible;
+    if (had) {
+        g_free(c->data);
+        c->data = NULL;
+        c->width = c->height = c->hot_x = c->hot_y = 0;
+        c->defined = false;
+        c->visible = false;
+        c->serial++;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (had) {
+        pvg_slot_cursor_announce(s, port);
+    }
 }
 
 /* =========================================================== VRAM */
@@ -4548,6 +4746,45 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
     return true;
 }
 
+/* qdp v6 get_cursor_port (L152 DISP-SLOT-CURSOR-01), host main loop: slot `port`'s cursor plane.  A slot's scanout is
+ * its mode's size (pvg_slot_mode_change: the port's target and buffers at the mode QMetal reported for it) and its
+ * pointer position is in that mode's pixels (the port's +0xe00), so the point maps 1:1 (port 0's D-CURSOR-1X-EDGE
+ * mapping concerns the mode list this plugin installs for port 0).  The serial and visibility are reported with or
+ * without an image (a released slot: a new serial, no pixels, not visible). */
+static bool pvg_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
+{
+    PvgState *s = priv;
+    PvgCursor *c;
+
+    memset(out, 0, sizeof(*out));
+    if (!pvg_slot_cursor_port_ok(s, port)) {
+        return false;
+    }
+    c = &s->slot_cursor[port];
+    pthread_mutex_lock(&c->lock);
+    out->visible = c->visible;
+    out->serial = c->serial;
+    if (c->defined && c->data) {
+        size_t n = (size_t)c->width * c->height;
+
+        if (c->host_copy_len < n) {
+            g_free(c->host_copy);
+            c->host_copy = g_new(uint32_t, n);
+            c->host_copy_len = n;
+        }
+        memcpy(c->host_copy, c->data, n * sizeof(uint32_t));
+        out->width = c->width;
+        out->height = c->height;
+        out->hot_x = c->hot_x;
+        out->hot_y = c->hot_y;
+        out->pixels = c->host_copy;
+    }
+    out->x = c->x - (int32_t)out->hot_x;
+    out->y = c->y - (int32_t)out->hot_y;
+    pthread_mutex_unlock(&c->lock);
+    return true;
+}
+
 /* Host main loop, before a guest memory map change. */
 static int pvg_quiesce(void *priv)
 {
@@ -5111,8 +5348,9 @@ static int pvg_display_detach(void *priv, uint32_t port)
  * flight; signals meanwhile merge into one more frame after it (port 0's chain, apple-gfx.m newFrameEventHandler).  A
  * mode's black surface and every frame are written inside the KMS-ZC-CACHE-01 R2 dma-buf bracket.  Registered only
  * when the backend has the per-port frame API and the host frame_ready_port; else the slots export nothing (logged):
- * QMetal then delivers a slot's events to nobody (legacy members serve port 0 only).  Not exported: a slot's cursor
- * (the cursor pairs stay legacy, port 0's), DISP-D1 destinations (slots use the copy path), the frame diagnostics. */
+ * QMetal then delivers a slot's events to nobody (legacy members serve port 0 only).  L152 DISP-SLOT-CURSOR-01: a
+ * slot's cursor is exported too (pvg_cursor_*_port, qdp v6 get_cursor_port / cursor_changed_port) when the host has
+ * cursor_changed_port.  Not exported: DISP-D1 destinations (slots use the copy path), the frame diagnostics. */
 static bool pvg_slot_port_ok(const PvgState *s, uint32_t port)
 {
     return s && s->slot_frames && port >= 1 && port < s->display_ports && port < G_N_ELEMENTS(s->slot_out);
@@ -5130,6 +5368,7 @@ static void pvg_slots_output_init(PvgState *s)
         for (unsigned i = 0; i < PVG_SLOT_BUFFERS; i++) {
             sc->sync_fd[i] = -1;
         }
+        pthread_mutex_init(&s->slot_cursor[k].lock, NULL);   /* L152: the slot's cursor plane */
     }
 }
 
@@ -5398,6 +5637,7 @@ static void pvg_slot_output_release(PvgState *s, uint32_t port, const char *why)
         pvg_log(s, "[uniq-vgpu-ml][display] slot %u: nothing shown (%s)\n", port, why);
         pvg_slot_publish(s, port, -1, 0, 0, 0);
     }
+    pvg_slot_cursor_release(s, port);   /* L152 DISP-SLOT-CURSOR-01: its cursor goes with it */
 }
 
 typedef struct PvgSlotSignal {
@@ -5677,14 +5917,17 @@ static G_GNUC_UNUSED void pvg_render_frame_complete_port(void *ctx, uint32_t por
  * port's events, port 0's included, and its legacy member none; the frame family as a whole).  Filled, with its ABI
  * prefix, only with display-ports > 1 and when the backend has the per-port Session creation, the per-port mode target
  * and the per-port owned frame, and the host frame_ready_port: mode_change, new_frame_signal and render_frame_complete,
- * which hand port 0's events to its unchanged handlers; cursor, present_frame, frame_completed and live takeover stay
- * legacy (port 0).  Otherwise the record names no member and the Session is created as before.  s->slot_frames
- * records the decision. */
+ * which hand port 0's events to its unchanged handlers; present_frame, frame_completed and live takeover stay legacy
+ * (port 0).  L152 DISP-SLOT-CURSOR-01: with those, and only when the host has the qdp v6 cursor_changed_port,
+ * cursor_glyph, cursor_move and cursor_show too (pvg_cursor_*_port: port 0 to its unchanged handlers); without it the
+ * cursor stays legacy (port 0 only), logged.  Otherwise the record names no member and the Session is created as
+ * before.  s->slot_frames and s->slot_cursors record the decisions. */
 static void pvg_display_callbacks(PvgState *s, struct qmu_display_port_callbacks *pcb)
 {
     const char *why = NULL;
 
     s->slot_frames = false;
+    s->slot_cursors = false;
 #ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
     memset(pcb, 0, sizeof(*pcb));
     pcb->abi_magic = QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC;
@@ -5708,6 +5951,17 @@ static void pvg_display_callbacks(PvgState *s, struct qmu_display_port_callbacks
         s->slot_frames = true;
         pvg_log(s, "[uniq-vgpu-ml][display] slot frames: per-port display callbacks registered for %u slot(s)\n",
                 s->display_ports - 1);
+        if (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT(s->host_ops)) {
+            pcb->cursor_glyph = pvg_cursor_glyph_port;
+            pcb->cursor_move = pvg_cursor_move_port;
+            pcb->cursor_show = pvg_cursor_show_port;
+            s->slot_cursors = true;
+            pvg_log(s, "[uniq-vgpu-ml][display] slot cursors: per-port cursor callbacks registered for %u slot(s)\n",
+                    s->display_ports - 1);
+        } else {
+            pvg_log(s, "[uniq-vgpu-ml][display][WARN] display-ports=%u: the slots' cursors are not exported: the host "
+                    "has no qdp v6 cursor_changed_port\n", s->display_ports);
+        }
         return;
     }
 #else
@@ -6960,6 +7214,7 @@ static const qdp_device_ops ops = {
     .display_attach = pvg_display_attach,                /* qdp v5 (L118 U6a) */
     .display_detach = pvg_display_detach,
     .get_scanout_port = pvg_get_scanout_port,            /* qdp v5 (L118 U6b-1) */
+    .get_cursor_port = pvg_get_cursor_port,              /* qdp v6 (L152 DISP-SLOT-CURSOR-01) */
 };
 
 __attribute__((visibility("default")))

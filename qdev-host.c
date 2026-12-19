@@ -385,6 +385,10 @@ static struct {
 static struct {
     bool (*get_scanout_port)(void *, uint32_t, qdp_scanout *);
 } v5;
+/* v6 fields (L152 DISP-SLOT-CURSOR-01), likewise zero for an older plugin */
+static struct {
+    bool (*get_cursor_port)(void *, uint32_t, qdp_cursor *);
+} v6;
 
 /* counters shown by SIGUSR2/--stats-interval and the control socket "stats";
  * the irq ones are bumped from plugin threads (atomics) */
@@ -498,6 +502,7 @@ static void host_frame_ready(void *h, const qdp_frame_info *f)
 }
 
 static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *f);
+static void host_cursor_changed_port(void *h, uint32_t port);
 
 static void host_cursor_changed(void *h)
 {
@@ -523,6 +528,7 @@ static const qdp_host_ops host_ops = {
     .size = sizeof(qdp_host_ops), .host = &host_token, .irq_trigger = host_irq_trigger,
     .frame_ready = host_frame_ready, .cursor_changed = host_cursor_changed, .log = host_log,
     .frame_ready_port = host_frame_ready_port,   /* v5, L118 U6b-1 */
+    .cursor_changed_port = host_cursor_changed_port,   /* v6, L152 DISP-SLOT-CURSOR-01 */
 };
 
 /* D-VFU-INTX-RESAMPLEFD: the KVM client's INTx resamplefd (libvfio-user vfu_irq_intx_unmask_fd).  KVM signals it at
@@ -598,6 +604,7 @@ static void adopt_plugin_ops(const qdp_device_ops *o)
     if (abi >= 3) { v2.abi_tag = ops->abi_tag; v2.swap = ops->swap; }
     if (abi >= 4) { v2.reload = ops->reload; v2.backend_report = ops->backend_report; }
     if (abi >= 5) v5.get_scanout_port = ops->get_scanout_port;
+    if (abi >= 6) v6.get_cursor_port = ops->get_cursor_port;
 }
 
 static void load_plugin(void)
@@ -726,12 +733,24 @@ static struct {
     bool zc_wait;
 } disp;
 
+/* L152 DISP-SLOT-CURSOR-01 (qdp v6): a slot's cursor plane, the last get_cursor_port() result (port 0's is `cur`):
+ * CursorDefine when the image changes (serial), MouseSet when anything changes, kept for the slot's later listeners */
+typedef struct slot_cursor {
+    bool have, visible;
+    int32_t x, y;               /* the image's top-left, slot scanout pixels */
+    uint32_t hot_x, hot_y, w, h;
+    uint64_t serial;
+    GBytes *img;                /* w*h*4 bytes, ARGB8888 host order; NULL: no image (nothing shown) */
+} slot_cursor_t;
+
 /* L118 U6b-1 (DISP-SLOT-EXPORT-01): a guest display slot whose frames the plugin exports (qdp v5 get_scanout_port /
  * frame_ready_port), shown on its own Display1 p2p server (--display-slot-p2p DIR: DIR/display<k>.sock): one Console
- * (head 0) whose scanout is the slot's, no input, cursor, clipboard or audio.  The slot's display is the guest's, its
- * monitor the client's (the VM's per-connector display process); the --kms panel, screendumps, the cursor plane and
- * the control socket's frame/screendump stay port 0's.  Main loop only, except the frame_ready_port() batch (hs_*),
- * which is under hs_lock.  slot_disps[k] is set once, before the main loop runs, and never freed. */
+ * (head 0) whose scanout is the slot's, no input, clipboard or audio.  L152 DISP-SLOT-CURSOR-01 (qdp v6): the slot's
+ * cursor plane goes to the slot's listeners (get_cursor_port, after cursor_changed_port), independent of its frames.
+ * The slot's display is the guest's, its monitor the client's (the VM's per-connector display process); the --kms
+ * panel, screendumps, port 0's cursor plane and the control socket's frame/screendump stay port 0's.  Main loop only,
+ * except the frame_ready_port() and cursor_changed_port() batches (hs_*), which are under hs_lock.  slot_disps[k] is
+ * set once, before the main loop runs, and never freed. */
 typedef struct slot_disp {
     uint32_t port;
     char *path;
@@ -745,9 +764,14 @@ typedef struct slot_disp {
     uint64_t hs_seq;
     uint32_t hs_x0, hs_y0, hs_x1, hs_y1;
     unsigned custody_orphans;   /* L118 U6b-1 R4: custody listeners closed here while they held a scanout */
+    slot_cursor_t cursor;       /* L152: the slot's cursor plane (main loop) */
+    bool hs_cursor;             /* under hs_lock: the cursor_changed_port() batch */
+    uint64_t cursor_calls;      /* under hs_lock: cursor_changed_port() calls */
+    uint64_t cursor_sent;       /* main loop: cursor changes sent to the slot's listeners */
 } slot_disp_t;
 static slot_disp_t *slot_disps[QDP_DISPLAY_PORTS_MAX];   /* [k] for each exported slot k >= 1; [0] stays NULL */
 static uint64_t slot_frame_drops;                         /* frame_ready_port() for a port without an export */
+static uint64_t slot_cursor_drops;                        /* L152: cursor_changed_port() for a port without an export */
 static void disp_presented(uint64_t seq);
 static bool ctl_shots_pending(void);
 
@@ -984,6 +1008,16 @@ static void print_stats(bool reset)
             hstat.frames, __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), disp.seq,
             __atomic_load_n(&hstat.irq_ok, __ATOMIC_RELAXED), __atomic_load_n(&hstat.irq_drop, __ATOMIC_RELAXED),
             g_hash_table_size(dma_map), dma_bytes >> 20, hstat.quiesce, hstat.cursor_sent, __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), disp.flips);
+    /* L152 DISP-SLOT-CURSOR-01: each exported slot's frames and cursor (sent / cursor_changed_port calls) */
+    for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX; k++) {
+        slot_disp_t *sd = slot_disps[k];
+        if (!sd) continue;
+        pthread_mutex_lock(&hs_lock);
+        uint64_t calls = sd->cursor_calls;
+        pthread_mutex_unlock(&hs_lock);
+        LOG("stats: slot %u: frames %" PRIu64 ", seq %" PRIu64 ", cursor %" PRIu64 "/%" PRIu64, k, sd->frames, sd->seq,
+            sd->cursor_sent, calls);
+    }
     char intx[1024];
     if (*plugin_intx_tokens(intx, sizeof(intx))) LOG("stats: plugin %s", intx);
     uint64_t lw, lr, lmax;   /* D9: what the bounded admission wait of qdev-host's own records cost (process total) */
@@ -2625,10 +2659,25 @@ static void ctl_command(ctl_t *c, char *line)
         struct rusage ru; getrusage(RUSAGE_SELF, &ru);
         char intx[1024];
         plugin_intx_tokens(intx, sizeof(intx));     /* L93: the plugin's intx_* report tokens, appended */
+        /* L152 DISP-SLOT-CURSOR-01: each exported slot's frames and cursor, before the plugin's tokens */
+        char slots[512];
+        size_t sn = 0;
+        slots[0] = 0;
+        for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX && sn < sizeof(slots); k++) {
+            slot_disp_t *sd = slot_disps[k];
+            if (!sd) continue;
+            pthread_mutex_lock(&hs_lock);
+            uint64_t calls = sd->cursor_calls;
+            pthread_mutex_unlock(&hs_lock);
+            int w = snprintf(slots + sn, sizeof(slots) - sn, " slot%u_frames=%" PRIu64 " slot%u_cursor_calls=%" PRIu64
+                             " slot%u_cursor_sent=%" PRIu64, k, sd->frames, k, calls, k, sd->cursor_sent);
+            if (w < 0 || (size_t)w >= sizeof(slots) - sn) { slots[sn] = 0; break; }
+            sn += (size_t)w;
+        }
         ctl_reply(c, "ok seq=%" PRIu64 " mode=%ux%u frames=%" PRIu64 " frame_calls=%" PRIu64 " ticks=%" PRIu64 " damaged=%" PRIu64
                   " idle_s=%.1f irqs=%" PRIu64 " irqs_dropped=%" PRIu64 " dma_regions=%u dma_mib=%" PRIu64 " dma_maps=%" PRIu64
                   " dma_unmaps=%" PRIu64 " quiesce=%" PRIu64 " cursor_calls=%" PRIu64 " cursor_sent=%" PRIu64 " listeners=%u"
-                  " attached=%d cpu_s=%.2f%s%s",
+                  " attached=%d cpu_s=%.2f%s%s%s",
                   disp.seq, s->enabled ? s->width : 0, s->enabled ? s->height : 0, hstat.frames,
                   __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), tstat.ticks, tstat.damaged,
                   last_present_t ? now_s() - last_present_t : -1.0,
@@ -2636,7 +2685,7 @@ static void ctl_command(ctl_t *c, char *line)
                   dma_map ? g_hash_table_size(dma_map) : 0, dma_bytes >> 20, hstat.dma_maps, hstat.dma_unmaps, hstat.quiesce,
                   __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), hstat.cursor_sent, listeners->len, attached,
                   ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6,
-                  *intx ? " " : "", intx);
+                  slots, *intx ? " " : "", intx);
     } else if (!strncmp(line, "uiinfo", 6) && (line[6] == ' ' || line[6] == 0)) {
         uint32_t v[4] = { 0, 0, 0, 0 };
         int n = 0;
@@ -3479,10 +3528,12 @@ static void listener_send_cursor(listener_t *l, bool define)
     qemu_dbus_display1_listener_call_mouse_set(l->proxy, cur.x + (int32_t)cur.hot_x, cur.y + (int32_t)cur.hot_y,
         cur.visible, G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
 }
-/* a new listener: the cursor plane's current state (port 0's only) */
+static void slot_listener_send_cursor(listener_t *l, bool define);
+/* a new listener: the cursor plane's current state (port 0's; L152: a slot listener its slot's) */
 static void listener_cursor_initial(listener_t *l)
 {
     if (cur.have && !l->slot) listener_send_cursor(l, true);
+    else if (l->slot && l->slot->cursor.have) slot_listener_send_cursor(l, true);
 }
 
 static void cursor_update(void)
@@ -3537,8 +3588,9 @@ static void disp_take_frame(void)
 }
 
 static void slots_take_frames(void);
+static void slots_take_cursors(void);
 
-/* main loop side of frame_ready()/cursor_changed() (and L118 U6b-1 frame_ready_port()) */
+/* main loop side of frame_ready()/cursor_changed() (and L118 U6b-1 frame_ready_port(), L152 cursor_changed_port()) */
 static gboolean wake_cb(gint fd, GIOCondition cond, gpointer data)
 {
     uint64_t v;
@@ -3550,6 +3602,7 @@ static gboolean wake_cb(gint fd, GIOCondition cond, gpointer data)
     disp_take_frame();
     slots_take_frames();
     if (cursor) cursor_update();
+    slots_take_cursors();
     return G_SOURCE_CONTINUE;
 }
 
@@ -4342,6 +4395,75 @@ static void host_frame_ready_port(void *h, uint32_t port, const qdp_frame_info *
         sd->hs_x1 = MAX(sd->hs_x1, f->x + f->w); sd->hs_y1 = MAX(sd->hs_y1, f->y + f->h);
     }
     sd->hs_seq = f->seq; sd->hs_frame = true;
+    pthread_mutex_unlock(&hs_lock);
+    if (kick) wake_main();
+}
+
+/* ------------------------------------------------ the slots' cursor planes (L152 DISP-SLOT-CURSOR-01, qdp v6)
+ * Reference (apple-virgl analysis/20261219-L152-HDMI-TV-CURSOR-PRESENT-FIX-CANDIDATE.md section 2): a display port's
+ * cursor glyph, visibility and position are that port's (APVCmdDisplayCursorGlyph display_index, the port's shared
+ * state +0xe00, its 0x1220 doorbell), presented on that port's output and independent of its frames (QEMU apple-gfx.m:
+ * a cursor-only change is no new frame).  Here, as port 0's cursor_update / listener_send_cursor: CursorDefine when the
+ * image changes (serial), MouseSet(top-left + hotspot) when anything changes, to the slot's own listeners only; the
+ * slot's frames, its custody and its fetches are not involved.  A slot cursor without an image (a new serial, pixels
+ * NULL, or one larger than 1024x1024) presents nothing (qdp_cursor): its MouseSet says not visible until an image. */
+static void slot_listener_send_cursor(listener_t *l, bool define)
+{
+    const slot_cursor_t *c = &l->slot->cursor;
+    if (l->retiring || !l->proxy) return;   /* L118 D-U6B-ORDERLY-CUSTODY-RACE: nothing is sent after its Off */
+    if (define && c->img)
+        qemu_dbus_display1_listener_call_cursor_define(l->proxy, c->w, c->h, c->hot_x, c->hot_y,
+            g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, c->img, TRUE),
+            G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
+    qemu_dbus_display1_listener_call_mouse_set(l->proxy, c->x + (int32_t)c->hot_x, c->y + (int32_t)c->hot_y,
+        c->visible && c->img, G_DBUS_CALL_FLAGS_NONE, DBUS_TIMEOUT, NULL, NULL, NULL);
+}
+
+/* main loop: slot sd's cursor_changed_port() batch -> get_cursor_port -> its listeners */
+static void slot_cursor_update(slot_disp_t *sd)
+{
+    qdp_cursor c;
+    memset(&c, 0, sizeof(c));
+    if (!v6.get_cursor_port || !v6.get_cursor_port(priv, sd->port, &c)) return;
+    slot_cursor_t *k = &sd->cursor;
+    bool define = !k->have || c.serial != k->serial;
+    if (define) {
+        g_clear_pointer(&k->img, g_bytes_unref);
+        if (c.pixels && c.width && c.height && c.width <= 1024 && c.height <= 1024)
+            k->img = g_bytes_new(c.pixels, (size_t)c.width * c.height * 4);
+        k->w = c.width; k->h = c.height; k->hot_x = c.hot_x; k->hot_y = c.hot_y; k->serial = c.serial;
+    }
+    bool changed = define || c.visible != k->visible || c.x != k->x || c.y != k->y;
+    k->visible = c.visible; k->x = c.x; k->y = c.y; k->have = true;
+    if (!changed) return;
+    for (guint i = 0; i < sd->listeners->len; i++) slot_listener_send_cursor(g_ptr_array_index(sd->listeners, i), define);
+    sd->cursor_sent++;
+}
+
+static void slots_take_cursors(void)
+{
+    for (uint32_t k = 1; k < QDP_DISPLAY_PORTS_MAX; k++) {
+        slot_disp_t *sd = slot_disps[k];
+        if (!sd) continue;
+        pthread_mutex_lock(&hs_lock);
+        bool cursor = sd->hs_cursor;
+        sd->hs_cursor = false;
+        pthread_mutex_unlock(&hs_lock);
+        if (cursor) slot_cursor_update(sd);
+    }
+}
+
+/* qdp v6 host service: any plugin thread; batched per port like cursor_changed() (hs), the main loop fetches */
+static void host_cursor_changed_port(void *h, uint32_t port)
+{
+    slot_disp_t *sd = port < QDP_DISPLAY_PORTS_MAX ? __atomic_load_n(&slot_disps[port], __ATOMIC_ACQUIRE) : NULL;
+    if (!sd) {                         /* port 0 (cursor_changed's), a port beyond the device's, or no export */
+        __atomic_add_fetch(&slot_cursor_drops, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    pthread_mutex_lock(&hs_lock);
+    bool kick = !sd->hs_cursor;        /* as port 0's: a frame the slot's custody holds back does not hold the cursor */
+    sd->hs_cursor = true; sd->cursor_calls++;
     pthread_mutex_unlock(&hs_lock);
     if (kick) wake_main();
 }

@@ -602,6 +602,13 @@ typedef struct PvgState {
     PvgCursor cursor;
     uint32_t cursor_display_id;
     int cursor_show;              /* atomic */
+    /* L152 DISP-SLOT-CURSOR-01: each slot's cursor plane, slot_cursor[k] for k >= 1 ([0] unused: port 0 is `cursor`),
+     * served with qdp v6 get_cursor_port(k).  slot_cursors: QMetal's per-port cursor callbacks are registered (the
+     * slots' frames are exported and the host has cursor_changed_port); fixed at the Session's creation */
+    bool slot_cursors;
+    PvgCursor slot_cursor[16];
+    int slot_cursor_show[16];          /* atomic, as cursor_show */
+    uint64_t slot_cursor_moves[16];    /* device loop: cursor_move events per slot (counted, logged sparsely) */
 
     /* lifecycle */
     bool exiting;
