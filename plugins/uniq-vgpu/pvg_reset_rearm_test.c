@@ -73,14 +73,96 @@
  *   U-5 refused before any change (a missing library; willSuspend refused): the current Session serves, no line;
  *   U-6 refused before any change on an unavailable device: it stays unavailable, nothing published.
  *
+ * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1): while the device is unavailable no autonomous
+ * worker or timer path takes Session work: each checks availability before its first acquisition, and the work it
+ * accepted before the transition is released (not run).  On a library without the optional reset export, so that the
+ * refused reset leaves the display workers running (pvg_qmetal_device_reset returns before it stops them):
+ *   T-1 the guest's admitted IOSFC MAP_ADDR write arms the present timer (its ticks reach the Session); a refused reset
+ *       makes the device unavailable with the timer armed and no tick in flight: over three and more periods the
+ *       timer makes no Session call (no acquisition, invoke, release or tick), its first expiry is refused with one
+ *       "(entry=present_tick ...)" line and the timer stops;
+ *   A-1 QMetal's new-frame signal (port 0 and a slot): no device-loop job, no host work taken;
+ *   A-2 QMetal's cursor callbacks (show, move, glyph; a slot's move): no job, no Session call, the shown flag unchanged;
+ *   A-3 a new-frame handler job queued before the transition: no Session call, no frame started;
+ *   A-4 a frame completion with a frame chained behind it (accepted before the transition): the chained frame is not
+ *       started, its deferred host work is released (the one Session call), pending_frames back to 0;
+ *   T-R / A-R after a recovery reload the timer arms on the successor and ticks again, the cursor and the frame signal
+ *       reach its device loop, with no refusal line;
+ *   T-2 a present source merged (its root acquired, as a tick does) just before the next transition is released and
+ *       not run: one release, no invoke, tick or acquisition; one refusal line and the timer stops.
+ *
+ * D-L165-WORKER-UNWIND (the same decision, blocker 2): a display-worker launch that fails after others started.  The
+ * reload's worker restart fails at a later launch; every worker it started is joined on that failure path (none is
+ * recorded as running), the device is unavailable (stage=worker_restart), and the recovery reload runs on its own
+ * fresh workers (no stale handle) and publishes the device once over the failure and the recovery:
+ *   W-1 the second render worker's launch fails;  W-2 the present worker's launch fails (both render workers started).
+ * The starts and joins are observed by a double of pthread_create / pthread_join for the code of uniq-vgpu.c only
+ * (macros below): it records the display workers (pvg_render_thread, pvg_present_thread) and fails the n-th launch.
+ *
  * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write,
  * host-work acquire/invoke/release and the reload teardown's quiesce/destroy; for the reload cases, stand-in libmlapi
  * shared objects (stub_reset_successor.c, its build variants) that the production reload loads, binds and creates a
  * token Session on.  libvfio-user is the real library: one context with a PCI config space, never attached (its
  * socket is in the given directory; vfu_destroy_ctx removes it).  No GPU, Vulkan, QMetal Session, guest or QEMU.
  * SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE   /* as uniq-vgpu.c defines it, before the first system header */
+#include <pthread.h>
+/* the display workers' launches and joins, observed (and a launch failed) at the libc boundary of uniq-vgpu.c */
+static int wt_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg);
+static int wt_join(pthread_t t, void **ret);
+#define pthread_create wt_create
+#define pthread_join wt_join
 #define UNIQ_VGPU_TEST_HOOKS 1   /* the production slot-replay failure hook (uniq_vgpu_test_fail_slot_replays) */
 #include "uniq-vgpu.c"
+#undef pthread_create
+#undef pthread_join
+
+enum { WT_MAX = 256 };
+static struct {
+    pthread_t t;
+    bool joined;
+} wt_workers[WT_MAX];
+static unsigned wt_started, wt_fail_at;   /* wt_fail_at: the n-th display-worker launch from now fails (0: none) */
+static bool wt_is_worker(void *(*fn)(void *))
+{
+    return fn == pvg_render_thread || fn == pvg_present_thread;
+}
+static int wt_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
+{
+    int r;
+
+    if (wt_is_worker(fn) && wt_fail_at && --wt_fail_at == 0) {
+        return EAGAIN;   /* as pthread_create without the resources for another thread */
+    }
+    r = pthread_create(t, attr, fn, arg);
+    if (r == 0 && wt_is_worker(fn)) {
+        if (wt_started >= WT_MAX) { fprintf(stderr, "wt_create: more than %d workers\n", WT_MAX); exit(2); }
+        wt_workers[wt_started].t = *t;
+        wt_workers[wt_started].joined = false;
+        wt_started++;
+    }
+    return r;
+}
+static int wt_join(pthread_t t, void **ret)
+{
+    int r = pthread_join(t, ret);
+
+    for (unsigned i = 0; r == 0 && i < wt_started; i++) {
+        if (!wt_workers[i].joined && pthread_equal(wt_workers[i].t, t)) {
+            wt_workers[i].joined = true;   /* a live thread's id is never reused: the first unjoined match is it */
+            break;
+        }
+    }
+    return r;
+}
+/* the display workers started since launch FROM and not joined */
+static unsigned wt_unjoined_since(unsigned from)
+{
+    unsigned n = 0;
+
+    for (unsigned i = from; i < wt_started; i++) n += !wt_workers[i].joined;
+    return n;
+}
 
 static unsigned rr_checks, rr_failures;
 static void rr_check(bool ok, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
@@ -878,6 +960,253 @@ static void ingress_cases(void)
     reload_device_end(s);
 }
 
+/* ---- D-L165-AUTONOMOUS-WORK: the autonomous paths of an unavailable device (T-1, A-1 .. A-4, T-R, A-R, T-2) ---- */
+static char lib_noreset[PATH_MAX];
+
+/* the host works the current instance holds: roots acquired and children retained, not yet released */
+static long work_outstanding(PvgState *s)
+{
+    return (long)inst_get(s, "stub_succ_work_acquires") + (long)inst_get(s, "stub_succ_work_retains") -
+           (long)inst_get(s, "stub_succ_work_releases");
+}
+
+typedef struct {
+    unsigned calls, acquires, retains, invokes, releases, ticks, mark;
+} WorkMark;
+static WorkMark work_begin(PvgState *s)
+{
+    return (WorkMark){ .calls = inst_get(s, "stub_succ_session_calls"),
+                       .acquires = inst_get(s, "stub_succ_work_acquires"),
+                       .retains = inst_get(s, "stub_succ_work_retains"),
+                       .invokes = inst_get(s, "stub_succ_work_invokes"),
+                       .releases = inst_get(s, "stub_succ_work_releases"),
+                       .ticks = inst_get(s, "stub_succ_present_ticks"), .mark = log_len(s) };
+}
+/* the change of the current instance's counter NAME since the mark (FIELD: its WorkMark field) */
+#define WD(s, m, field, name) (inst_get((s), (name)) - (m).field)
+
+/* wait (at most 2 s) for the current instance's Nth present tick */
+static bool ticks_reach(PvgState *s, unsigned n)
+{
+    for (int i = 0; i < 200 && inst_get(s, "stub_succ_present_ticks") < n; i++) usleep(10000);
+    return inst_get(s, "stub_succ_present_ticks") >= n;
+}
+/* with present_lock held: wait (at most 2 s) until a tick in flight (run and released outside the lock) is done, so the
+ * instance holds EXPECT host works and the present queue holds none */
+static bool present_quiet_locked(PvgState *s, long expect)
+{
+    for (int i = 0; i < 2000 && work_outstanding(s) != expect; i++) usleep(1000);
+    return work_outstanding(s) == expect;
+}
+static bool timer_active(PvgState *s)
+{
+    bool a;
+
+    pthread_mutex_lock(&s->present_lock);
+    a = s->present_timer_active;
+    pthread_mutex_unlock(&s->present_lock);
+    return a;
+}
+static unsigned refusal_lines(PvgState *s, unsigned mark, const char *entry)
+{
+    char tok[96];
+
+    snprintf(tok, sizeof tok, "(entry=%s reason=reset_failed)", entry);
+    return log_count_from(s, mark, tok);
+}
+
+static void autonomous_cases(void)
+{
+    static const uint8_t glyph[16];
+    PvgState *s = reload_device();
+    PvgFrameJob *job;
+    WorkMark m;
+    bool armed, quiet, accepted;
+    unsigned t0, mark;
+    int rc, r, err;
+
+    rc = pvg_backend_reload(s, lib_noreset, 0);   /* the first Session has no suspend API: a legacy reload */
+    rr_check(rc == 0 && s->present_started && s->render_started && !pvg_qvt->session_reset_for_device_reset,
+             "T setup: the library without the optional reset export serves (%d), its display workers run", rc);
+
+    /* T-1: the timer, armed through its real admission path */
+    t0 = inst_get(s, "stub_succ_present_ticks");
+    pvg_mmio_write(s, PVG_REG_IOSFC_MAP_ADDR, 0x10000);
+    rr_check(ticks_reach(s, t0 + 2), "T-1 the admitted IOSFC MAP_ADDR write arms the present timer: its ticks reach "
+             "the Session (%u)", inst_get(s, "stub_succ_present_ticks") - t0);
+    /* A-4's work accepted before the transition: a frame in flight and one chained behind it (pvg_new_frame_handler_bh's
+     * chain-only branch keeps the signal's host work) */
+    s->deferred_frame_owner = pvg_host_work_ref(s, false);
+    pvg_atomic_set(&s->pending_frames, 2);
+    pthread_mutex_lock(&s->present_lock);
+    quiet = present_quiet_locked(s, 1);   /* the deferred host work only: no tick in flight */
+    armed = s->present_timer_active && s->present_next_fire_us != 0 && pvg_atomic_read(&s->iosfc_bootstrap_active);
+    m = work_begin(s);
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);   /* no reset export: refused before any Session call, the workers left running */
+    err = errno;
+    pthread_mutex_unlock(&s->present_lock);
+    usleep(350000);   /* three and more timer periods (AGFX_DISPLAY_FRAME_INTERVAL_MS) */
+    rr_check(r == -1 && err == EIO && log_count_from(s, m.mark, "no qmu_session_reset_for_device_reset") >= 1 &&
+                 log_count_from(s, m.mark, "phase=device_unavailable reason=reset_failed") == 1,
+             "T-1 the guest reset is refused (%d errno %d): no reset export, the device unavailable", r, err);
+    rr_check(armed && quiet, "T-1 at the transition the timer is armed (%d) and no tick is in flight (%d)", armed, quiet);
+    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0,
+             "T-1 the armed timer of the unavailable device makes no Session call over 350 ms: %u calls (%u acquires, "
+             "%u invokes, %u releases, %u ticks)", WD(s, m, calls, "stub_succ_session_calls"),
+             WD(s, m, acquires, "stub_succ_work_acquires"), WD(s, m, invokes, "stub_succ_work_invokes"),
+             WD(s, m, releases, "stub_succ_work_releases"), WD(s, m, ticks, "stub_succ_present_ticks"));
+    rr_check(refusal_lines(s, m.mark, "present_tick") == 1 && !timer_active(s),
+             "T-1 its first expiry is refused (%u line(s) 'entry=present_tick') and the timer stops (active %d)",
+             refusal_lines(s, m.mark, "present_tick"), timer_active(s));
+
+    /* A-1: QMetal's new-frame signal, port 0 and slot 1 */
+    s->slot_frames = s->slot_cursors = true;   /* the slot callbacks' port check (pvg_slot_port_ok) */
+    m = work_begin(s);
+    pvg_new_frame_signal(s);
+    pvg_slot_new_frame_signal(s, 1);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);   /* what the device loop was given has run */
+    rr_check(WD(s, m, acquires, "stub_succ_work_acquires") == 0 && WD(s, m, retains, "stub_succ_work_retains") == 0 &&
+                 WD(s, m, invokes, "stub_succ_work_invokes") == 0 &&
+                 log_count_from(s, m.mark, "new_frame_handler_bh") == 0 && s->slot_out[1].signals == 0,
+             "A-1 the new-frame signals take no host work (%u retains, %u invokes) and queue no device-loop job",
+             WD(s, m, retains, "stub_succ_work_retains"), WD(s, m, invokes, "stub_succ_work_invokes"));
+    rr_check(refusal_lines(s, m.mark, "frame_signal") == 2, "A-1 2 refusal lines 'entry=frame_signal' (%u)",
+             refusal_lines(s, m.mark, "frame_signal"));
+
+    /* A-2: QMetal's cursor callbacks */
+    m = work_begin(s);
+    pvg_cursor_show(s, 0, 1);
+    pvg_cursor_move(s, 0);
+    pvg_cursor_glyph(s, glyph, sizeof glyph, 8, 2, 2, 0, 0, 0);
+    pvg_cursor_move_port(s, 1);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0 && !pvg_atomic_read(&s->cursor_show),
+             "A-2 the cursor callbacks make no Session call (%u) and change nothing (shown %d)",
+             WD(s, m, calls, "stub_succ_session_calls"), pvg_atomic_read(&s->cursor_show));
+    rr_check(refusal_lines(s, m.mark, "cursor") == 3, "A-2 refusals 1, 2 and 4 logged: 3 lines 'entry=cursor' (%u)",
+             refusal_lines(s, m.mark, "cursor"));
+    s->slot_frames = s->slot_cursors = false;
+
+    /* A-3: a new-frame handler job the device loop took before the transition */
+    m = work_begin(s);
+    pvg_new_frame_handler_bh(s);
+    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0 && pvg_atomic_read(&s->pending_frames) == 2 &&
+                 refusal_lines(s, m.mark, "frame_signal") == 0,   /* refusal 3 of the entry: not logged */
+             "A-3 the handler queued before the transition makes no Session call (%u) and starts no frame (pending %d)",
+             WD(s, m, calls, "stub_succ_session_calls"), pvg_atomic_read(&s->pending_frames));
+
+    /* A-4: a frame completion with a frame chained behind it */
+    m = work_begin(s);
+    job = g_new0(PvgFrameJob, 1);
+    job->state = s;
+    pvg_frame_completed_bh(job);   /* the device loop's leaf (frees the job) */
+    rr_check(!s->deferred_frame_owner.state && pvg_atomic_read(&s->pending_frames) == 0 &&
+                 WD(s, m, releases, "stub_succ_work_releases") == 1 && WD(s, m, calls, "stub_succ_session_calls") == 1 &&
+                 WD(s, m, invokes, "stub_succ_work_invokes") == 0,
+             "A-4 the chained frame is not started: its deferred host work released (%u releases, %u Session calls, %u "
+             "invokes), pending_frames %d", WD(s, m, releases, "stub_succ_work_releases"),
+             WD(s, m, calls, "stub_succ_session_calls"), WD(s, m, invokes, "stub_succ_work_invokes"),
+             pvg_atomic_read(&s->pending_frames));
+    rr_check(refusal_lines(s, m.mark, "render") == 1 && work_outstanding(s) == 0,
+             "A-4 one refusal line 'entry=render' (%u); the instance holds no host work (%ld)",
+             refusal_lines(s, m.mark, "render"), work_outstanding(s));
+
+    /* T-R, A-R: the recovery; the timer, the cursor and the frame signal reach the successor again */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_noreset, 0);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "T-R the recovery reload completes (%d), one phase=device_available", rc);
+    t0 = inst_get(s, "stub_succ_present_ticks");
+    pvg_mmio_write(s, PVG_REG_IOSFC_MAP_ADDR, 0x10000);
+    rr_check(ticks_reach(s, t0 + 2), "T-R the timer arms on the successor and its ticks reach it (%u)",
+             inst_get(s, "stub_succ_present_ticks") - t0);
+    m = work_begin(s);
+    pvg_cursor_move(s, 0);
+    pvg_new_frame_signal(s);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    rr_check(WD(s, m, retains, "stub_succ_work_retains") == 2 && log_count_from(s, m.mark, "new_frame_handler_bh") == 1 &&
+                 log_count_from(s, mark, "[ingress][WARN]") == 0,
+             "A-R the cursor move and the frame signal reach the successor's device loop (%u retains, the handler ran "
+             "%u), no refusal line since the recovery", WD(s, m, retains, "stub_succ_work_retains"),
+             log_count_from(s, m.mark, "new_frame_handler_bh"));
+
+    /* T-2: a present source merged just before the next transition */
+    pthread_mutex_lock(&s->present_lock);
+    quiet = present_quiet_locked(s, 0);
+    armed = s->present_timer_active && s->present_next_fire_us != 0;
+    accepted = !s->present_source_pending;
+    pvg_present_merge_source_locked(s, true);   /* the tick's own merge, its root acquired while the device serves */
+    accepted = accepted && s->present_source_pending && s->present_source_owner.work && work_outstanding(s) == 1;
+    m = work_begin(s);
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);
+    err = errno;
+    pthread_mutex_unlock(&s->present_lock);
+    usleep(350000);
+    rr_check(r == -1 && err == EIO && quiet && armed && accepted,
+             "T-2 setup: a source merged with the timer armed (quiet %d, armed %d, merged %d), then the reset refused "
+             "(%d errno %d)", quiet, armed, accepted, r, err);
+    rr_check(WD(s, m, releases, "stub_succ_work_releases") == 1 && WD(s, m, calls, "stub_succ_session_calls") == 1 &&
+                 WD(s, m, acquires, "stub_succ_work_acquires") == 0 && WD(s, m, invokes, "stub_succ_work_invokes") == 0 &&
+                 WD(s, m, ticks, "stub_succ_present_ticks") == 0 && work_outstanding(s) == 0,
+             "T-2 the source accepted before the transition is released, not run: %u releases, %u Session calls (%u "
+             "acquires, %u invokes, %u ticks), %ld host works held", WD(s, m, releases, "stub_succ_work_releases"),
+             WD(s, m, calls, "stub_succ_session_calls"), WD(s, m, acquires, "stub_succ_work_acquires"),
+             WD(s, m, invokes, "stub_succ_work_invokes"), WD(s, m, ticks, "stub_succ_present_ticks"),
+             work_outstanding(s));
+    rr_check(refusal_lines(s, m.mark, "present_tick") == 1 && !timer_active(s),
+             "T-2 one refusal line 'entry=present_tick' (%u), the timer stops (active %d)",
+             refusal_lines(s, m.mark, "present_tick"), timer_active(s));
+    reload_device_end(s);
+}
+
+/* ---- D-L165-WORKER-UNWIND: a display-worker launch that fails after others started (W-1, W-2) ---- */
+static void worker_case(PvgState *s, const char *id, unsigned fail_at, unsigned before)
+{
+    const unsigned all = log_len(s);
+    unsigned from, mark;
+    int rc;
+
+    from = wt_started;
+    mark = log_len(s);
+    wt_fail_at = fail_at;
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    wt_fail_at = 0;
+    rr_check(rc == -EAGAIN && wt_started - from == before,
+             "%s launch %u fails (the reload %d, want %d) after %u display worker(s) started (want %u)", id, fail_at, rc,
+             -EAGAIN, wt_started - from, before);
+    rr_check(wt_unjoined_since(from) == 0 && !s->render_started && !s->present_started,
+             "%s every worker it started is joined on the failure path (%u not joined), none recorded as running "
+             "(render %d, present %d)", id, wt_unjoined_since(from), s->render_started, s->present_started);
+    unavailable_after_reload(s, id, mark, "worker_restart");
+    still_unavailable(s, id, mark);
+
+    from = wt_started;
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    rr_check(rc == 0 && s->render_started && s->present_started && wt_started - from == PVG_RENDER_THREADS + 1 &&
+                 wt_unjoined_since(0) == PVG_RENDER_THREADS + 1,
+             "%s the recovery reload completes (%d) on its own %u fresh workers; no other worker left unjoined (%u "
+             "running, want %d)", id, rc, wt_started - from, wt_unjoined_since(0), PVG_RENDER_THREADS + 1);
+    available_again(s, id, mark, "OK -> ");
+    rr_check(log_count_from(s, all, "phase=device_available") == 1,
+             "%s the device is published once over the failure and the recovery (%u)", id,
+             log_count_from(s, all, "phase=device_available"));
+}
+
+static void worker_cases(void)
+{
+    PvgState *s = reload_device();
+
+    worker_case(s, "W-1", 2, 1);                                       /* the second render worker's launch */
+    worker_case(s, "W-2", PVG_RENDER_THREADS + 1, PVG_RENDER_THREADS);   /* the present worker's launch */
+    reload_device_end(s);
+    rr_check(wt_started > 0 && wt_unjoined_since(0) == 0,
+             "W every display worker this run started was joined (%u started, %u not joined)", wt_started,
+             wt_unjoined_since(0));
+}
+
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
 static void served(const char *id, qmu_status status, const char *what, const char *line)
 {
@@ -915,6 +1244,7 @@ int main(int argc, char **argv)
     snprintf(lib_refuse_arm, sizeof lib_refuse_arm, "%.*s/fixture/succ_refuse_arm.so", PATH_MAX - 64, dir);
     snprintf(lib_missing, sizeof lib_missing, "%.*s/fixture/no-such-libmlapi.so", PATH_MAX - 64, dir);
     snprintf(lib_ingress, sizeof lib_ingress, "%.*s/fixture/succ_ingress.so", PATH_MAX - 64, dir);
+    snprintf(lib_noreset, sizeof lib_noreset, "%.*s/fixture/succ_noreset.so", PATH_MAX - 64, dir);
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         printf("FAIL setup: a libvfio-user context at %s: %s\n", path, strerror(errno));
@@ -941,6 +1271,8 @@ int main(int argc, char **argv)
     reload_cases();
     reload_failure_cases();
     ingress_cases();
+    autonomous_cases();
+    worker_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);

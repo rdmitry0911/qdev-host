@@ -20,10 +20,15 @@
  *   STUB_SUCC_INGRESS          the host-ingress exports (D-L165-UNAVAILABLE-HOST-INGRESS): qmu_display_set_mode_list
  *                              (ui_info, the panel's list), qmu_scaler_execute_v1 (the scaler listener) and the physical
  *                              GPU peer's query_identity (the backend report), each counted
+ *   STUB_SUCC_NO_RESET         no qmu_session_reset_for_device_reset (an optional export): a guest reset of this
+ *                              instance's device is refused before any Session call (pvg_qmetal_device_reset
+ *                              PVG_RESET_NO_ENTRY), with the display workers left running (D-L165-AUTONOMOUS-WORK)
  * Observed by the test (dlsym on the instance's handle): stub_succ_creates, stub_succ_destroys, stub_succ_resets,
  * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes, stub_succ_suspend_calls (will_suspend and
  * finish_suspend: a state hand-over taken from this instance's Session), stub_succ_session_calls (every call of an export
- * that takes the Session or one of its host works, D-L165-RELOAD-PARTIAL-SESSION), with STUB_SUCC_INGRESS
+ * that takes the Session or one of its host works, D-L165-RELOAD-PARTIAL-SESSION), the host-work calls by kind
+ * (stub_succ_work_acquires: a root acquired, stub_succ_work_retains: a child retained, stub_succ_work_invokes,
+ * stub_succ_work_releases) and stub_succ_present_ticks (qmu_iosfc_present_tick), with STUB_SUCC_INGRESS
  * stub_succ_mode_lists, stub_succ_scaler_execs, stub_succ_identity_queries; set by the test:
  * stub_succ_reset_status, stub_succ_quiesce_status (qmu_session_quiesce_host_callback_producers_deferred, so a reload's
  * stop phase fails on this instance), stub_succ_will_suspend_status (STUB_SUCC_SUSPEND: will_suspend refuses). */
@@ -38,10 +43,13 @@
 
 EXPORT unsigned stub_succ_creates, stub_succ_destroys, stub_succ_resets, stub_succ_mmio_reads, stub_succ_mmio_writes,
     stub_succ_will_resumes, stub_succ_suspend_calls, stub_succ_session_calls;
+EXPORT unsigned stub_succ_work_acquires, stub_succ_work_retains, stub_succ_work_invokes, stub_succ_work_releases,
+    stub_succ_present_ticks;
 EXPORT int stub_succ_reset_status;   /* qmu_status of qmu_session_reset_for_device_reset (0 = QMU_OK) */
 EXPORT int stub_succ_quiesce_status; /* qmu_status of qmu_session_quiesce_host_callback_producers_deferred */
 EXPORT int stub_succ_will_suspend_status;   /* STUB_SUCC_SUSPEND: qmu_session_will_suspend's return */
-#define SESSION_CALL() (stub_succ_session_calls++)
+/* atomic: the plugin's present, render and device-loop threads call the exports too */
+#define SESSION_CALL() (__atomic_fetch_add(&stub_succ_session_calls, 1, __ATOMIC_SEQ_CST))
 
 static char session_token, work_token, receipt_token;
 static bool port_attached[16];
@@ -81,12 +89,40 @@ EXPORT int qmu_session_quiesce_host_callback_producers_deferred(void *s)
 EXPORT void qmu_session_rethrow_quiesce(void *s) { (void)s; SESSION_CALL(); }
 EXPORT int qmu_session_finish_retirement_for_exit(void *s) { (void)s; SESSION_CALL(); return 0; }
 EXPORT void *qmu_session_get_vulkan(void *s) { (void)s; SESSION_CALL(); return NULL; }
-EXPORT void *qmu_session_acquire_host_work(void *s) { (void)s; SESSION_CALL(); return &work_token; }
+EXPORT void *qmu_session_acquire_host_work(void *s)
+{
+    (void)s;
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_work_acquires, 1, __ATOMIC_SEQ_CST);
+    return &work_token;
+}
 EXPORT void *qmu_session_current_host_work(void *s) { (void)s; SESSION_CALL(); return &work_token; }
-EXPORT void qmu_session_invoke_host_work(void *w, void (*fn)(void *), void *ctx) { (void)w; SESSION_CALL(); fn(ctx); }
-EXPORT void qmu_session_release_host_work(void *w) { (void)w; SESSION_CALL(); }
-EXPORT void *qmu_session_retain_host_work(void *w) { SESSION_CALL(); return w; }
-EXPORT int qmu_iosfc_present_tick(void *s) { (void)s; SESSION_CALL(); return 0; }
+EXPORT void qmu_session_invoke_host_work(void *w, void (*fn)(void *), void *ctx)
+{
+    (void)w;
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_work_invokes, 1, __ATOMIC_SEQ_CST);
+    fn(ctx);
+}
+EXPORT void qmu_session_release_host_work(void *w)
+{
+    (void)w;
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_work_releases, 1, __ATOMIC_SEQ_CST);
+}
+EXPORT void *qmu_session_retain_host_work(void *w)
+{
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_work_retains, 1, __ATOMIC_SEQ_CST);
+    return w;
+}
+EXPORT int qmu_iosfc_present_tick(void *s)
+{
+    (void)s;
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_present_ticks, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
 EXPORT int qmu_display_copy_selected_current_target(void *f, void *t, void *px, uint32_t w, uint32_t h, uint32_t st,
                                                     void *md)
 {
@@ -119,6 +155,7 @@ EXPORT int qmu_vk_prepare_owned_display_frame(void *vk, void *t, void *done, voi
 }
 
 /* ---- the optional exports this fixture serves ---- */
+#ifndef STUB_SUCC_NO_RESET
 EXPORT int qmu_session_reset_for_device_reset(void *s)
 {
     (void)s;
@@ -126,6 +163,7 @@ EXPORT int qmu_session_reset_for_device_reset(void *s)
     stub_succ_resets++;
     return stub_succ_reset_status;
 }
+#endif
 /* display-ports=2: the slot exports pvg_reload_preload requires and pvg_slots_apply calls */
 EXPORT int qmu_display_get_attached(void *s, uint32_t port, bool *attached)
 {
