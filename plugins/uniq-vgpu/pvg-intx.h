@@ -28,20 +28,20 @@
  *     last GPU raise.  An unread GPU cause (nothing read yet, or a stamp that landed just after the 0x1018 read)
  *     re-asserts -- the fix for R19 / ~1 s VM102 GravityMark stalls, where the earlier "needs a raise after the
  *     last assertion" guard dropped the EVENT_STAMPS edge.
- *   - MAPPER pending = the B'' peek (the device's RING_RD 0x1250 above the value the guest last read), WHEN a valid
- *     full observation exists (mapper_known from a served 64-bit read or the bring-up zero store, same generation).
- *     RING_RD is a MONOTONIC COUNTER, not a read-and-clear cause, so its level is this peek, not an ack.  When no
- *     valid full observation exists -- no baseline yet (mapper_ever_known false; the first-frame case), OR a baseline
- *     existed but the current observation is invalid (a 4-byte read that saw half the counter, a refused/unavailable
- *     read, a stale-generation sample) -- the peek has no usable reference, so the sub-line falls back to the
- *     sequence rule: an unacknowledged mapper raise (mapper_raise_seq above the baseline's mapper_ack_seq) re-asserts
- *     on its own and is NEVER read as "nothing pending".  The fallback is the peek computed from the per-cause
- *     counters (1:1 mapper raise : RING_RD completion), so it agrees with the device peek whenever the peek is valid
- *     and is conservative-correct when it is not.  This fixes the first-frame mapper completion main drops with no
- *     guest timeout (WindowServer hang, the mapper analogue of R19) AND the r3 regression that dropped a held mapper
- *     completion after a partial RING_RD read (mapper_known false, mapper_ever_known true; auditor HOLD
- *     20261219T103138Z).  mapper_ever_known remains an observable (whether a baseline was ever set) but no longer
- *     gates the fallback.
+ *   - MAPPER pending = the B'' peek, the exact device state the stock handler reads: RING_RD 0x1250 above the value
+ *     the guest last stored to its mirror this+0x150 (25G342 device_interrupt_gated @0x6fc0: 64-bit load 0x6fd0,
+ *     compare 0x6fd4, store 0x6fe0).  RING_RD is a MONOTONIC COUNTER advanced once per ring completion
+ *     (Mapper::run_ring), not a read-and-clear cause, so its level is this peek, not an ack.  The stock guest makes
+ *     ONLY 64-bit RING_RD accesses, so a non-stock access -- a 4-byte read, a refused 64-bit read -- CANNOT change
+ *     the guest mirror and leaves the saved observation UNCHANGED (R5); the peek keeps governing.  The peek is immune
+ *     to legacy iosfc raises (EFI MAP_ADDR / resume), which raise through .iosfc_raise_irq without advancing RING_RD.
+ *     The sequence fallback (unacknowledged mapper raise: mapper_raise_seq > mapper_ack_seq) applies ONLY where no
+ *     device peek is available: no baseline yet (first-frame; unreachable under the stock order), an UNSERVED sample
+ *     (the device could not read RING_RD now), or a STALE-generation sample (INTx re-enable between sample and
+ *     decision).  Each such state ends at the next served 64-bit read.  This closes the first-frame WindowServer hang
+ *     (the mapper analogue of R19), the r3 held-completion drop after a partial read (HOLD 20261219T103138Z), and the
+ *     r4 over-assert that counted legacy MAP_ADDR raises as ring work (HOLD 20261219T105747Z).  mapper_ever_known
+ *     stays an observable but does not gate the decision.
  * Attributing the raise keeps a mapper completion from re-asserting a serviced GPU interrupt (and the reverse):
  * each sub-line clears only on its own handler's read.  The only thing that clears a condition is the guest
  * reading the register (no masking, no guess); no loss (a cause stays pending until read); no storm beyond
@@ -170,14 +170,19 @@ typedef struct PvgIrqLine {
                                    * initialization since init/reset (pvg_irq_line_mapper_load/_store) */
     bool mapper_ever_known;       /* a mapper baseline has been established at least once since the last line reset
                                    * (a served 64-bit read or the bring-up zero store).  Until it is, the B'' peek
-                                   * has no baseline, so an unacknowledged mapper raise must re-assert on its own
-                                   * (first-frame mapper completion; main drops it -> WindowServer hang with no
-                                   * ~1 s recovery).  Once a baseline exists, a transient loss (a 4-byte read, a
-                                   * device that cannot serve the sample) defers to the peer peek, main's decision. */
+                                   * has no baseline, so an unacknowledged mapper raise re-asserts on its own via the
+                                   * seq fallback (first-frame mapper completion; main drops it -> WindowServer hang
+                                   * with no ~1 s recovery).  R5: a non-stock access (a 4-byte read, a refused 64-bit
+                                   * read) leaves the observation UNCHANGED -- it does not clear mapper_known -- so
+                                   * the exact peek keeps governing; only a line reset forgets the observation. */
     uint64_t mapper_seen;         /* that value (the guest's this+0x150 after its read; its bring-up zero store) */
     uint64_t mapper_reasserts;    /* additional re-assert decisions: UNMASKs that re-asserted only because a mapper
                                    * completion was unread; counted at the decision, before signalling, so a
                                    * deferred or failed signal is included */
+    uint64_t mapper_partial_reads;       /* R20e (log-only): non-stock 4-byte RING_RD accesses (expect 0) */
+    uint64_t mapper_refused_reads;       /* R20e (log-only): non-stock refused qword RING_RD reads (expect 0) */
+    uint64_t mapper_raise_ring_unchanged;/* R20e (log-only): mapper raises with no RING_RD advance since the last
+                                          * served read -- legacy iosfc callbacks (EFI MAP_ADDR / resume) (expect 0) */
 } PvgIrqLine;
 
 /* A sample of the device's RING_RD for one UNMASK decision (pvg_irq_line_mask_sampled).  The caller reads RING_RD

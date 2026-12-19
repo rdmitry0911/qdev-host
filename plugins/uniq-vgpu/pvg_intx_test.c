@@ -1239,6 +1239,17 @@ static void x_contract_hook(Dev *d)
     pthread_mutex_unlock(&d->lock);
     d->sample_hook = NULL;
 }
+/* T5: an INTx re-enable observed between the sample and the decision.  Making the line's last-seen index stale forces
+ * the decision's pvg_irq_line_is_intx() to treat the trigger index as newly (re-)enabled: it bumps the generation
+ * (so the sample is stale) and resets the INTx seqs -- exactly a guest INTx re-enable.  The mapper mirror (mapper_seen,
+ * the guest's this+0x150) is a PvgIrqLine field and is NOT reset, so the device observation survives (R5). */
+static void t5_stalegen_hook(Dev *d)
+{
+    pthread_mutex_lock(&d->lock);
+    d->line.index = -1;                                  /* != VFU_DEV_INTX_IRQ: the next is_intx sees a re-enable */
+    pthread_mutex_unlock(&d->lock);
+    d->sample_hook = NULL;
+}
 
 static void part_x_state(void)
 {
@@ -1303,11 +1314,15 @@ static void part_x_state(void)
         check(l.mapper_known && l.mapper_seen == 9,
               "XS8b ignored, non-zero and refused stores leave the last valid observation (9): %" PRIu64, l.mapper_seen);
         pvg_irq_line_mapper_load(&l, false, ~0ull);
-        check(!l.mapper_known, "XS8c a refused 64-bit read (all-ones reply) is no counter value: unknown");
+        check(l.mapper_known && l.mapper_seen == 9 && l.mapper_refused_reads == 1,
+              "XS8c a refused 64-bit read (all-ones reply) is no stock access (25G342 reads +0x1020 only at 0x6fd0 "
+              "ldr x): it leaves the last valid observation (9) unchanged; counted (R5)");
         pvg_irq_line_mapper_store(&l, true, 0, true, 0);
         check(l.mapper_known && l.mapper_seen == 0, "XS8d the zero initialization with a zero readback: observed 0");
         pvg_irq_line_mapper_partial(&l);
-        check(!l.mapper_known, "XS9 a 4-byte RING_RD access: the 64-bit counter is not observed whole, unknown again");
+        check(l.mapper_known && l.mapper_seen == 0 && l.mapper_partial_reads == 1,
+              "XS9 a 4-byte RING_RD access is never the stock handler (25G342 touches +0x1020 only 64-bit: 0x6e60 "
+              "str, 0x6fd0 ldr; mirror written at 0x6fe0): the observed value (0) is unchanged; counted (R5)");
         pvg_irq_line_mapper_load(&l, true, 3);
         pvg_irq_line_reset(&l);
         check(!l.mapper_known, "XS10 a line reset (device reset or new client) forgets the observed value");
@@ -1423,19 +1438,19 @@ static void part_x_mapper(const char *dir)
     (void)take(ei);
     (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the shared interrupt (both regs) */
     (void)rd(0, 0x1014, 4);
-    check(!l.mapper_known && eoi_resample(d, rfd) && take(ei) == 1,
-          "X9 the GPU serviced, after a 4-byte RING_RD read the mapper value is unknown: the held completion "
-          "re-ASSERTs via the sequence fallback (a partial read sees half the 64-bit counter and does NOT "
-          "acknowledge the completion).  R4 corrects r3's 'down' -- the auditor masked-mapper control and MM2");
+    check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 1,
+          "X9 the GPU serviced; a 4-byte RING_RD read did NOT change the observation (R5: 25G342 reads +0x1020 "
+          "64-bit only at 0x6fd0, mirror at 0x6fe0), so the subsequent ring completion is seen by the exact B'' "
+          "peek and re-ASSERTs (RING_RD > this+0x150)");
     (void)rd64(0x1250);
     l = x_line(d);
     check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
     l = x_line(d);
     check(l.mapper_reasserts == 6, "X9c mapper_reasserts counts every re-assert the GPU raise/ack rule would not "
-          "have made -- the mapper completion was pending while the GPU sub-line was not: X2, X4, X5, X8b, and (R4) "
-          "X8 and X9, where the host-side RING_RD observation was unavailable/partial and the sequence fallback "
-          "carried the held completion.  X2 is counted because, with the raise attributed to the mapper sub-line, "
-          "no GPU raise means the GPU rule does not fire: %" PRIu64, l.mapper_reasserts);
+          "have made -- the mapper completion was pending while the GPU sub-line was not: X2, X4, X5, X8b, X8 "
+          "(unserved sample -> seq fallback) and X9 (the kept observation's exact peek saw the new ring completion). "
+          "X2 is counted because, with the raise attributed to the mapper sub-line, no GPU raise means the GPU rule "
+          "does not fire: %" PRIu64, l.mapper_reasserts);
 
     close(ei);
     (void)stop_dev(d);
@@ -1480,8 +1495,9 @@ static void part_x_terminal(const char *dir)
     __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
     v = rd64(0x1250);
     l = x_line(d);
-    check(v == ~0ull && !l.mapper_known,
-          "XT4 a refused qword RING_RD read keeps its all-ones reply and is no counter value: unknown");
+    check(v == ~0ull && l.mapper_known && l.mapper_seen == 1 && x_line(d).mapper_refused_reads == 1,
+          "XT4 a refused qword RING_RD read keeps its all-ones reply and is no stock access (25G342 0x6fd0 reads the "
+          "counter 64-bit only): the last valid observation (1) is unchanged; counted (R5)");
     __atomic_store_n(&d->bar_refused, false, __ATOMIC_RELEASE);
     check(rd64(0x1250) == 1 && x_line(d).mapper_known && eoi_resample(d, rfd) && take(ei) == 0,
           "XT4b served again: observed 1, EOI down");
@@ -1585,14 +1601,16 @@ static void part_x_firstframe(const char *dir)
     (void)stop_dev(d);
 }
 
-/* R4 masked-mapper adversarial matrix (auditor HOLD 20261219T103138Z, D-ARM64-WAKE-WS-HANG).  r3 (f280eab) gated the
- * mapper sequence fallback on !mapper_ever_known, so once a baseline existed an INVALID RING_RD observation (a 4-byte
- * partial read, a refused qword read, a stale-generation sample) hit neither the precise-peek branch nor the
- * fallback, and a held mapper completion was DROPPED on EOI (eventfd=0 vs main's 1).  r4 broadens the fallback to
- * fire for every non-valid-full observation: mapper pending = mapper_raise_seq > mapper_ack_seq, never "nothing
- * pending".  These enumerate (observation-state x raise-source x mask-state x EOI-order); the full table is in the
- * run receipt.  The positive cases (MM1,MM2,MM3,MM6) are RED on f280eab (eventfd=0) and GREEN on r4; the negative
- * controls (MM4,MM5) are GREEN on both (a serviced mapper must not replay). */
+/* Masked-mapper adversarial matrix over (observation-state x raise-source x mask-state x EOI-order); the full table
+ * is in the run receipt.  History: r3 (HOLD 103138Z) dropped a held completion after a partial read; r4 (HOLD
+ * 105747Z) then over-asserted for a legacy EFI MAP_ADDR callback because its seq fallback could not tell a legacy
+ * iosfc raise (no RING_RD advance) from ring work.  R5 (consult 20261219 F1-min) makes the mapper level the exact
+ * device peek the stock handler reads (RING_RD 0x1250 > the guest mirror this+0x150; 25G342 device_interrupt_gated
+ * 0x6fc0, 64-bit load 0x6fd0, compare 0x6fd4, store 0x6fe0): a non-stock access (a 4-byte read, a refused 64-bit
+ * read) leaves the saved observation UNCHANGED, so the peek keeps governing and is immune to legacy raises.  MM1-MM6
+ * cover the held-completion / partial / refused / serviced / GPU-mixed cells; T3-T7 add the legacy-callback (S6) and
+ * stale-generation (T5) cells.  Against r4 (70f7ac9d) logic the corrected oracles and T7 are RED; all are GREEN on
+ * R5.  MM4/MM5 (serviced -> no replay) are GREEN on both. */
 static Dev *r4_begin(const char *dir, const char *sock, int *ei, int *rfd)
 {
     Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, sock);
@@ -1623,15 +1641,17 @@ static void part_x_r4_masked_mapper(const char *dir)
     wr64(0x1250, 0);
     check(x_line(d).mapper_known && x_line(d).mapper_seen == 0, "MM1a 64-bit zero store establishes the baseline");
     (void)rd(0, 0x1250, 4);
-    check(!x_line(d).mapper_known && x_line(d).mapper_ever_known,
-          "MM1b a 4-byte RING_RD read invalidates the observation (mapper_known false; baseline still ever-known)");
+    check(x_line(d).mapper_known && x_line(d).mapper_seen == 0 && x_line(d).mapper_partial_reads == 1,
+          "MM1b a 4-byte RING_RD read is not a stock access and leaves the observation UNCHANGED (mapper_known true, "
+          "seen 0; R5: 25G342 reads +0x1020 64-bit only at 0x6fd0, mirror at 0x6fe0); counted");
     x_complete(d);
     check(take(ei) == 1, "MM1c first mapper completion asserts and automasks");
     x_complete(d);
     check(take(ei) == 0 && x_line(d).intx.held == 1, "MM1d second completion latches while the line is automasked");
     check(eoi_resample(d, rfd) && take(ei) == 1,
-          "MM1 partial observation BEFORE the completions: the held completion re-ASSERTs on EOI (eventfd=1; auditor "
-          "masked-mapper control, RED on f280eab eventfd=0, GREEN on r4)");
+          "MM1 held completions after a 4-byte read: the exact B'' peek (RING_RD 2 > seen 0) re-ASSERTs on EOI "
+          "(eventfd=1; the partial read did not disturb the observation -- R5 via the peek, not r4's seq fallback; "
+          "auditor masked-mapper control)");
     check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0,
           "MM1e the 64-bit read observes both completions and the line stays down");
     r4_end(d, ei, rfd);
@@ -1644,10 +1664,12 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 0 && x_line(d).intx.held == 1, "MM2b second completion latches while masked");
     (void)rd(0, 0x1250, 4);
-    check(!x_line(d).mapper_known, "MM2c the 4-byte read AFTER the completions invalidates the observation");
+    check(x_line(d).mapper_known && x_line(d).mapper_seen == 0 && x_line(d).mapper_partial_reads == 1,
+          "MM2c the 4-byte read AFTER the completions leaves the observation UNCHANGED (mapper_known true, seen 0; "
+          "R5); counted");
     check(eoi_resample(d, rfd) && take(ei) == 1,
-          "MM2 partial observation AFTER the completions: the held completion re-ASSERTs on EOI (eventfd=1; "
-          "coordinator variant, RED on f280eab, GREEN on r4)");
+          "MM2 held completions, then a 4-byte read: the exact peek (RING_RD 2 > seen 0) re-ASSERTs (eventfd=1; "
+          "R5 via the peek; coordinator variant)");
     check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0, "MM2e the full read services both, down");
     r4_end(d, ei, rfd);
 
@@ -1659,11 +1681,14 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 0, "MM3b second completion latches");
     __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
-    check(rd64(0x1250) == ~0ull && !x_line(d).mapper_known,
-          "MM3c a refused qword RING_RD read keeps its all-ones reply and invalidates the observation");
+    check(rd64(0x1250) == ~0ull && x_line(d).mapper_known && x_line(d).mapper_seen == 0 &&
+          x_line(d).mapper_refused_reads == 1,
+          "MM3c a refused qword RING_RD read keeps its all-ones reply and leaves the observation UNCHANGED "
+          "(mapper_known true, seen 0; R5); counted");
     __atomic_store_n(&d->bar_refused, false, __ATOMIC_RELEASE);
     check(eoi_resample(d, rfd) && take(ei) == 1,
-          "MM3 refused-read observation: the held completion re-ASSERTs on EOI (eventfd=1; RED on f280eab, GREEN "
+          "MM3 held completions, then a refused read: the exact peek (RING_RD 2 > seen 0) re-ASSERTs (eventfd=1; R5). "
+          "RED on f280eab, GREEN "
           "on r4)");
     check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0, "MM3e served full read, down");
     r4_end(d, ei, rfd);
@@ -1704,6 +1729,92 @@ static void part_x_r4_masked_mapper(const char *dir)
           "MM6 GPU serviced but the mapper held under a partial read: the mapper sub-line re-ASSERTs independently "
           "(eventfd=1; RED on f280eab which drops it with no GPU cause pending, GREEN on r4)");
     check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0, "MM6e the mapper reads RING_RD, down");
+    r4_end(d, ei, rfd);
+
+    /* ---- R5 (consult 20261219 F1-min) legacy-callback (S6) and stale-generation (T5) coverage ----
+     * A legacy iosfc callback (EFI MAP_ADDR / resume) raises through .iosfc_raise_irq WITHOUT advancing RING_RD:
+     * dev_raise_mapper() models it (a mapper-cause raise, no x_complete).  The exact device peek is immune to it
+     * (RING_RD does not move); only the bounded seq-fallback windows (no baseline / unserved / stale-gen) can see it,
+     * and each ends at the next served 64-bit read.  All three R20e counters are exercised here. */
+
+    /* T3 obs=no-baseline, src=legacy: bounded re-assert via the seq fallback until the first served read. */
+    d = r4_begin(dir, "r5-t3-legacy-nobaseline.sock", &ei, &rfd);
+    check(!x_line(d).mapper_ever_known, "T3a no mapper baseline has been established yet");
+    dev_raise_mapper(d, &intx);
+    check(take(ei) == 1, "T3b a legacy iosfc callback with no baseline asserts");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "T3 legacy callback before any baseline: bounded re-assert via the seq fallback (no device peek reference "
+          "yet -- the first-frame window); ends at the first served 64-bit read");
+    check(rd64(0x1250) == 0 && x_line(d).mapper_ever_known && x_line(d).mapper_raise_ring_unchanged == 1,
+          "T3c the first served 64-bit read (RING_RD 0) establishes the baseline and acks; the legacy raise had no "
+          "ring advance -> counted (mapper_raise_ring_unchanged)");
+    check(eoi_resample(d, rfd) && take(ei) == 0, "T3d baseline up to date (RING_RD 0 == seen 0), EOI: down");
+    r4_end(d, ei, rfd);
+
+    /* T4 obs=unserved, src=legacy: bounded re-assert via the seq fallback; ends at the next served read. */
+    d = r4_begin(dir, "r5-t4-legacy-unserved.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    dev_raise_mapper(d, &intx);
+    check(take(ei) == 1, "T4a legacy callback asserts (baseline 0 established)");
+    __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "T4 legacy callback + an unserved sample: bounded re-assert via the seq fallback (the device cannot be "
+          "peeked now); ends at the next served read");
+    __atomic_store_n(&d->ring_unserved, false, __ATOMIC_RELEASE);
+    check(rd64(0x1250) == 0 && x_line(d).mapper_raise_ring_unchanged == 1,
+          "T4b a served 64-bit read (RING_RD 0 == seen 0) acks; the legacy raise had no ring advance -> counted");
+    check(eoi_resample(d, rfd) && take(ei) == 0, "T4c RING_RD 0 == seen 0, EOI: down");
+    r4_end(d, ei, rfd);
+
+    /* T5 obs=stale-generation, src=ring (held): the device observation survives an INTx re-enable; must not drop. */
+    d = r4_begin(dir, "r5-t5-stalegen.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);                                       /* a held ring completion: RING_RD 1 > seen 0, unread */
+    check(take(ei) == 1, "T5a ring completion asserts");
+    d->sample_hook = t5_stalegen_hook;                   /* an INTx re-enable between the sample and the decision */
+    check(eoi_resample(d, rfd) && take(ei) == 0 && x_line(d).mapper_known && x_line(d).mapper_seen == 0,
+          "T5 a stale-generation sample at the re-enable is not applied and the line is reset, but the device "
+          "observation (mapper_seen 0, the guest mirror this+0x150) SURVIVES the re-enable (R5: is_intx resets the "
+          "INTx seqs, not the PvgIrqLine mapper mirror)");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "T5b the next UNMASK re-derives the held completion from the surviving observation via the exact peek "
+          "(RING_RD 1 > seen 0): the completion is NOT dropped across the generation change");
+    check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0, "T5c the guest reads RING_RD (1), EOI: down");
+    r4_end(d, ei, rfd);
+
+    /* T6 obs=partial, src=ring(held)+legacy mixed: the peek re-asserts the REAL ring work, not the legacy raise. */
+    d = r4_begin(dir, "r5-t6-mixed.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);                                       /* a ring completion: RING_RD 1 (real ring work) */
+    check(take(ei) == 1, "T6a ring completion asserts");
+    dev_raise_mapper(d, &intx);                          /* a legacy callback, held under automask (no ring advance) */
+    check(take(ei) == 0, "T6b legacy callback while asserted: held");
+    (void)rd(0, 0x1250, 4);                              /* a 4-byte read: the observation is UNCHANGED */
+    check(x_line(d).mapper_known && x_line(d).mapper_seen == 0, "T6c the 4-byte read leaves the observation unchanged");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "T6 held ring completion + a legacy callback + a 4-byte read: the exact peek (RING_RD 1 > seen 0) re-ASSERTs "
+          "the REAL ring work; the legacy raise does not add ring work (R5)");
+    check(rd64(0x1250) == 1 && x_line(d).mapper_raise_ring_unchanged == 1 && x_line(d).mapper_partial_reads == 1,
+          "T6d the full read (RING_RD 1) acks the ring completion; the legacy raise had no ring advance -> counted; "
+          "the 4-byte access -> counted");
+    check(eoi_resample(d, rfd) && take(ei) == 0, "T6e RING_RD 1 == seen 1, EOI: down");
+    r4_end(d, ei, rfd);
+
+    /* T7 THE HOLD 20261219T105747Z regression, directly: a legacy callback after a 4-byte read, NO ring completion.
+     * R5 peeks the device (RING_RD 0 == seen 0) and stays DOWN; r4 marked the observation unknown and its seq
+     * fallback counted the legacy raise as ring work, re-asserting at every EOI.  Discriminator: RED (1/1) on r4. */
+    d = r4_begin(dir, "r5-t7-legacy-after-partial.sock", &ei, &rfd);
+    wr64(0x1250, 0);                                     /* baseline seen=0, device RING_RD stays 0 (no completion) */
+    (void)rd(0, 0x1250, 4);                              /* a 4-byte read: observation UNCHANGED (R5) */
+    dev_raise_mapper(d, &intx);                          /* a legacy iosfc callback, no RING_RD advance */
+    check(take(ei) == 1, "T7a legacy callback asserts");
+    check(eoi_resample(d, rfd) && take(ei) == 0,
+          "T7 legacy callback after a 4-byte read, NO ring completion: the exact peek (RING_RD 0 == seen 0) is DOWN "
+          "(R5). r4 re-asserted here -- the legacy MAP_ADDR over-assert, HOLD 20261219T105747Z");
+    check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
+          "T7b repeated EOIs: still down (no storm; the legacy callback created no ring work)");
+    check(x_line(d).mapper_raise_ring_unchanged == 0 && x_line(d).mapper_partial_reads == 1,
+          "T7c no served read yet acked the legacy raise, so it is not yet attributed; the 4-byte access is counted");
     r4_end(d, ei, rfd);
 }
 

@@ -719,6 +719,7 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
     int index_now = INT_MIN;
     PvgIntx intx_state = { 0 };
     uint64_t mapper_reasserts = 0;
+    uint64_t mapper_partial_reads = 0, mapper_refused_reads = 0, mapper_raise_ring_unchanged = 0;
     bool fail_due = false;
     PvgIntxFail fail;
 
@@ -737,6 +738,9 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
         rc = pvg_irq_line_raise_cause(&s->irq_line, vector, &intx, gpu);
         intx_state = s->irq_line.intx;
         mapper_reasserts = s->irq_line.mapper_reasserts;
+        mapper_partial_reads = s->irq_line.mapper_partial_reads;
+        mapper_refused_reads = s->irq_line.mapper_refused_reads;
+        mapper_raise_ring_unchanged = s->irq_line.mapper_raise_ring_unchanged;
         fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     } else if (gate == PVG_IRQ_HELD) {
         s->irq_pending = true;
@@ -757,9 +761,11 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
             /* mapper_reasserts (B''): the reasserts made for an unread mapper completion, a subset of reasserts;
              * appended last (scripts/stand/intx-watch RAISE_RE matches the prefix) */
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: intx asserts=%" PRIu64 " reasserts=%" PRIu64
-                    " held=%" PRIu64 " suppressed=%" PRIu64 " mapper_reasserts=%" PRIu64 "\n", (unsigned long)n,
+                    " held=%" PRIu64 " suppressed=%" PRIu64 " mapper_reasserts=%" PRIu64
+                    " mapper_partial_reads=%" PRIu64 " mapper_refused_reads=%" PRIu64
+                    " mapper_raise_ring_unchanged=%" PRIu64 "\n", (unsigned long)n,
                     intx_state.asserts, intx_state.reasserts, intx_state.held, intx_state.suppressed,
-                    mapper_reasserts);
+                    mapper_reasserts, mapper_partial_reads, mapper_refused_reads, mapper_raise_ring_unchanged);
         } else if (gate == PVG_IRQ_OPEN) {
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: msi_enabled=%d\n",
                     (unsigned long)n, rc == 0);

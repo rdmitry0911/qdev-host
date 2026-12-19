@@ -338,24 +338,46 @@ void pvg_irq_line_reset(PvgIrqLine *l)
     l->mapper_ever_known = false;   /* ... and no mapper baseline has been established since this reset */
 }
 
-/* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level from the RING_RD value
- * the guest holds.  The stock arm64e mapper reads and writes RING_RD with single 64-bit accesses
- * (device_interrupt_gated @0xfffffe0008500740, its bring-up stores of 0).  An observation is taken only on the
- * applicable MMIO terminal (12-11 ruling condition 1): a served 64-bit read, or the bring-up zero store that QMetal
- * accepted (admitted, and the readback is 0: Mapper::mmio_write(REG_RING_RD) stores only while no ring is mapped).
- * A refused read (its all-ones reply is no counter value) or a 4-byte access (half of the counter) makes the value
- * unknown, so the line falls back to the raise/ack decision; any other store leaves the observation unchanged. */
+/* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level IS the device state the
+ * stock arm64e handler reads -- RING_RD (0x1250) above the value it last stored to its mirror this+0x150.  25G342
+ * IOSurfaceParavirtMapperDevice device_interrupt_gated @0x6fc0 does ONE 64-bit RING_RD load (0x6fd0), compares it with
+ * this+0x150 (0x6fd4 b.ls return), and updates the mirror (0x6fe0 str) only when it advanced; the bring-up zero store
+ * is 0x6e60 (`str xzr`).  An observation is taken only on the applicable MMIO terminal (12-11 ruling condition 1): a
+ * served 64-bit read, or the bring-up zero store QMetal accepted (admitted, readback 0: Mapper::mmio_write(REG_RING_RD)
+ * stores only while no ring is mapped).  The stock guest makes NO other RING_RD access, so a refused 64-bit read and a
+ * 4-byte access -- which no stock handler issues -- leave the last valid observation UNCHANGED (R5, consult
+ * 20261219 F1-min; supersedes r3/r4's "unknown", which let the seq fallback count legacy iosfc raises as ring work).
+ * Any other store leaves the observation unchanged. */
 void pvg_irq_line_mapper_load(PvgIrqLine *l, bool served, uint64_t value)
 {
     if (l->mode == PVG_IRQ_MODE_MSI) {
         return;
     }
-    l->mapper_known = served;
-    if (served) {
-        l->mapper_seen = value;
-        l->mapper_ever_known = true;                 /* a baseline exists now; the B'' peek has a reference */
-        l->intx.mapper_ack_seq = l->intx.mapper_raise_seq;   /* the guest read RING_RD: the mapper sub-line is acked */
+    if (!served) {
+        /* R5: a refused 64-bit read (all-ones reply) is no counter value and no stock access: the last valid
+         * observation stands.  Log-only (behavior-neutral): count the non-stock refused read (R20e expects 0). */
+        l->mapper_refused_reads++;
+        return;
     }
+    /* R20e log-only (behavior-neutral): mapper raises since the last served read that did NOT advance RING_RD are
+     * legacy iosfc callbacks (EFI MAP_ADDR 0x121C / resume replay; they raise through .iosfc_raise_irq with no ring
+     * completion -- qmu_session.cpp:37595/37664, :36661).  Each ring completion is 1 raise : 1 RING_RD advance
+     * (Mapper::run_ring: ring_rd_counter_ += 1; raise), so (raises since the last ack) - (RING_RD advance since the
+     * last observation) is the legacy count.  Computed before the ack/observation update (mapper_seen and
+     * mapper_ack_seq both start at 0, so the first served read counts pre-baseline legacy raises too); RING_RD is
+     * monotonic, so value >= mapper_seen outside a reset window.  R20e expects 0. */
+    if (value >= l->mapper_seen) {
+        uint64_t raises = l->intx.mapper_raise_seq - l->intx.mapper_ack_seq;
+        uint64_t advance = value - l->mapper_seen;
+
+        if (raises > advance) {
+            l->mapper_raise_ring_unchanged += raises - advance;
+        }
+    }
+    l->mapper_known = true;
+    l->mapper_seen = value;
+    l->mapper_ever_known = true;                 /* a baseline exists now; the B'' peek has a reference */
+    l->intx.mapper_ack_seq = l->intx.mapper_raise_seq;   /* the guest read RING_RD: the mapper sub-line is acked */
 }
 
 void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, bool readback_valid, uint64_t readback)
@@ -371,9 +393,15 @@ void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, boo
 
 void pvg_irq_line_mapper_partial(PvgIrqLine *l)
 {
-    if (l->mode != PVG_IRQ_MODE_MSI) {
-        l->mapper_known = false;
+    if (l->mode == PVG_IRQ_MODE_MSI) {
+        return;
     }
+    /* R5 (consult 20261219 F1-min): a 4-byte RING_RD access is never the stock handler -- 25G342 touches +0x1020
+     * only with 64-bit accesses (0x6e60 `str xzr` bring-up, 0x6fd0 `ldr x` in device_interrupt_gated) and writes its
+     * mirror this+0x150 only at 0x6fe0.  A half-counter read cannot change the guest-stored observation, so the saved
+     * value is UNCHANGED (no "unknown").  Log-only (behavior-neutral): count the non-stock 4-byte access (R20e
+     * expects 0). */
+    l->mapper_partial_reads++;
 }
 
 bool pvg_irq_line_mapper_sample_begin(PvgIrqLine *l, bool mask, PvgMapperSample *smp)
@@ -404,19 +432,22 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
          * GPU raise/ack rule below. */
         pending = smp->ring_rd > l->mapper_seen;
     } else if (!mask) {
-        /* No valid full RING_RD observation is available for the precise peek: either no baseline has ever been
-         * established (no served 64-bit read, no bring-up zero store -- the first-frame WindowServer hang, the mapper
-         * analogue of R19), OR a baseline existed but the current observation is not a valid full one (a 4-byte read
-         * that saw half the 64-bit counter -> pvg_irq_line_mapper_partial; a refused/unavailable read ->
-         * pvg_irq_line_mapper_load(served=false); a stale sample from a prior generation -> gen mismatch; mapper_known
-         * false for any reason).  R4 (D-ARM64-WAKE-WS-HANG, auditor HOLD 20261219T103138Z): the mapper sub-line must
-         * never read "nothing pending" here.  Fall back to the sequence rule -- a mapper raise the guest has not
-         * acknowledged by the RING_RD read that would set/advance the baseline (mapper_raise_seq > mapper_ack_seq) is
-         * still asserted on its own level sub-line.  This is exactly the precise peek computed from the per-cause
-         * counters (1:1 mapper raise : RING_RD completion) instead of the device value, so it agrees with the peek
-         * whenever the peek is valid and is conservative-correct (never drops a held completion) when it is not.  The
-         * r3 regression dropped a held mapper completion after a partial read because the old guard required
-         * !mapper_ever_known; carrying the unread-mapper condition through every invalid-observation path closes it. */
+        /* No valid full RING_RD observation for the precise peek.  R5 keeps the saved observation across non-stock
+         * accesses (a 4-byte read and a refused 64-bit read no longer clear mapper_known; only a line reset does),
+         * so this branch is reached ONLY for:
+         *   - no baseline yet (mapper_ever_known false; the first-frame WindowServer hang, the mapper analogue of
+         *     R19) -- unreachable under the stock order (the bring-up zero store at 0x6e60 precedes the mapper IES
+         *     enable);
+         *   - an UNSERVED sample (smp->valid false: a retired / no-host-work device could not read RING_RD now);
+         *   - a STALE-generation sample (smp->gen != l->gen: an INTx re-enable between the sample and the decision).
+         * Fall back to the sequence rule -- a mapper raise the guest has not acknowledged by the RING_RD read that
+         * would set/advance the baseline (mapper_raise_seq > mapper_ack_seq) is still asserted on its own sub-line.
+         * Each of these states ends at the next served 64-bit read (which sets mapper_ack_seq, pvg-intx.c mapper_load).
+         * This count cannot distinguish a legacy iosfc raise (EFI MAP_ADDR / resume; no RING_RD advance) from a ring
+         * completion and so may over-assert in these bounded windows; the exact device peek above is immune and
+         * governs the steady state.  (R5 fix for the r4 legacy-callback over-assert, auditor HOLD 20261219T105747Z:
+         * r4 reached this fallback after every partial/refused observation and counted legacy MAP_ADDR raises as ring
+         * work, re-asserting at every EOI.) */
         pending = l->intx.mapper_raise_seq > l->intx.mapper_ack_seq;
     }
     by_rule = l->intx.gpu_raise_seq != 0 && !pvg_intx_gpu_acked(&l->intx);
