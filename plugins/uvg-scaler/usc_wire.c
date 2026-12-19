@@ -117,7 +117,10 @@ uint32_t usc_prepare_transform(uint8_t req[USC_T2_LEN], usc_transform *out)
         return USC_IORET_BAD_ARGUMENT;
     }
     if (req[USC_T2_HAS_COMM_OFF] == 1) {
-        usc_set_status(req, USC_IORET_UNSUPPORTED);           /* [ours] debt: comm params not served */
+        /* [ours] debt: comm params not served.  The guest packs them only when the caps HDREnable byte (0x184 ->
+         * driver +0x24c) is set, which usc_caps_encode never does.  26.4.1 (S1' validateAndInitializeCommAPI
+         * 0x8ce0) packs one more hcuApi unit than 26.3 ('aset' 0x61736574, 4 bytes, optional) - unreachable here. */
+        usc_set_status(req, USC_IORET_UNSUPPORTED);
         return USC_IORET_UNSUPPORTED;
     }
     memset(tsd + 0x00, 0, 8);                                 /* DV-SC-2: VZ's host IOSurface IDs */

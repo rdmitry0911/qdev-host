@@ -14,11 +14,14 @@
  *   S4  IOSurfaceAccelerator.framework, DSC 25G83 arm64e
  *   S5  VirtualMachine.arm64e XPC service (host VZ), macOS 26.2 25C56, sha256 f7e6d24b...a478a80
  *
- * HOLD H1c: every wire constant here is the 26.3 guest driver's (S1).  VM102's Boot KC carries the KDK 26.4.1
- * (25E253) build, LC_UUID F8D630A8-E48A-3BAD-BF13-0EA9F70534B1, executable sha256
- * 0a398ef769c2557d38ebee22472d1d5d6593cb29af2026ba57556dc9caf9b6dd (osx B0, 2026-12-19).  Its 461 imported
- * symbols equal the 26.3 build's; its wire constants are not yet diffed (the binary is not on the decompile host).
- * Constants marked [H1c] are the ones that diff must confirm.
+ * H1c CLOSED (2026-12-19): the constants were taken from the 26.3 guest driver (S1); VM102's Boot KC carries the
+ * KDK 26.4.1 (25E253) build S1', LC_UUID F8D630A8-E48A-3BAD-BF13-0EA9F70534B1, executable sha256
+ * 0a398ef769c2557d38ebee22472d1d5d6593cb29af2026ba57556dc9caf9b6dd (Ghidra run l157_scaler_2641_20261219, 327/327
+ * functions).  Diffed against S1: request sizes 0x20 / 0x610 / TSD 0x1b0, the 0x288 caps layout (138 keys in order,
+ * every blob offset), start / probe / initializeDevice, the 12-entry user-client selector table, every IOReturn code
+ * and the timeouts are identical; S1' addresses: start 0x704c, handleGuestToHostQueueEvents 0x778c,
+ * submitTransformTransaction 0x8940.  One difference, outside this device's reach: see USC_T2_HAS_COMM_OFF.
+ * Constants marked [H1c] are the ones that diff confirmed.
  */
 #ifndef USC_WIRE_H
 #define USC_WIRE_H
