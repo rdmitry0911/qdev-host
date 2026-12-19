@@ -56,13 +56,20 @@
  *        answers its own status; a reload with nothing outstanding proceeds past the drain (to the preload).
  *   P-13 the drain gate (pvg_scaler_drain_begin / _end, the reload's): while closed a request answers 0xe00002d8 at
  *        once (no lock wait, no executor call, no host work) and a hello NOT_READY; reopened, served again.
+ * Rework of audit decision 20261219T135556Z (lane L157 r2c):
+ *   P-14 (finding 1) the root host-work admission throws on the listener thread (stub_throw_acquire.cpp in the
+ *        vtable's acquire slot: std::bad_alloc, as QMetal's acquire can): a hello and a transform answer 0xe00002d8,
+ *        backing_lock and the gate slot released, the Session unchanged, nothing invoked or released, no executor
+ *        call; then a transform and a hello are served (in a child process: a RED std::terminate ends only it).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
 
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what)
@@ -577,6 +584,130 @@ static void *hold_lock(void *o)
     return NULL;
 }
 
+/* P-14 (rework of audit decision 20261219T135556Z finding 1): the listener thread's root host-work admission throws.
+ * stub_throw_acquire.cpp (in the vtable's acquire slot) throws std::bad_alloc as QMetal's acquire can; the listener
+ * thread is C with no handler above it.  Run in a child process, so a RED std::terminate ends the child only; the
+ * child's check counts come back through the pipe.  Wanted (the decision's fix): a refused admission answers
+ * 0xe00002d8, backing_lock is released, the gate slot is released, the Session pointer is unchanged, nothing is
+ * invoked or released and the executor is not called -- for a hello and for a transform; afterwards a transform and a
+ * hello with the healthy acquire are served. */
+extern unsigned stub_throw_acquire_calls;
+qmu_session_work *stub_throw_acquire(qmu_session *s);
+
+static bool p14_custody_free(void)
+{
+    const bool lock_free = pthread_mutex_trylock(&st.backing_lock) == 0;
+    unsigned inflight;
+
+    if (lock_free) pthread_mutex_unlock(&st.backing_lock);
+    pthread_mutex_lock(&st.scaler_lock);
+    inflight = st.scaler_inflight;
+    pthread_mutex_unlock(&st.scaler_lock);
+    return lock_free && inflight == 0;
+}
+
+static void __attribute__((noreturn)) p14_child(Lib *a, const char *path, int wfd)
+{
+    char what[512], counts[64];
+    uint8_t tsd[0x1b0];
+    Rsp h1, h2;
+
+    checks = failures = 0;
+    tsd_pattern(tsd, 0x14);
+    *a->status = 0;
+    pvg_scaler_open(&st);
+    qmu_session *const dev = st.qmu_dev;
+    /* a hello */
+    a->vt.session_acquire_host_work = stub_throw_acquire;
+    unsigned thrown = __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST);
+    unsigned calls = *a->calls, inv = hw(&hw_invoke), rel = hw(&hw_release);
+    int fd = st.scaler ? client(path) : -1;
+    bool ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 0, PVG_SCALER_NOT_READY) &&
+              recv_rsp(fd, 2000, &h2) == -1;
+    snprintf(what, sizeof what, "P-14 the admission throws at a hello: NOT_READY (0xe00002d8), the connection closed; "
+             "backing_lock and the gate slot released, the Session unchanged, nothing invoked or released, no transform "
+             "(acquire threw %u time(s))", __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST) - thrown);
+    check(ok && __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST) == thrown + 1 && p14_custody_free() &&
+          st.qmu_dev == dev && *a->calls == calls && hw(&hw_invoke) == inv && hw(&hw_release) == rel, what);
+    if (fd >= 0) close(fd);
+    /* a transform on a READY connection (its hello admitted with the healthy acquire) */
+    a->vt.session_acquire_host_work = rec_acquire;
+    fd = client_ready(path);
+    a->vt.session_acquire_host_work = stub_throw_acquire;
+    thrown = __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST);
+    calls = *a->calls;
+    inv = hw(&hw_invoke);
+    rel = hw(&hw_release);
+    ok = fd >= 0 && send_req(fd, 90, 0x91, 0x92, tsd) && recv_rsp(fd, 2000, &h1) == 1 &&
+         rsp_is(&h1, 90, PVG_SCALER_NOT_READY);
+    snprintf(what, sizeof what, "P-14 the admission throws at a transform: {seq 90, 0xe00002d8}; backing_lock and the "
+             "gate slot released, the Session unchanged, nothing invoked or released, the executor not called (acquire "
+             "threw %u time(s))", __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST) - thrown);
+    check(ok && __atomic_load_n(&stub_throw_acquire_calls, __ATOMIC_SEQ_CST) == thrown + 1 && p14_custody_free() &&
+          st.qmu_dev == dev && *a->calls == calls && hw(&hw_invoke) == inv && hw(&hw_release) == rel, what);
+    /* the healthy acquire again: the same connection's next transform is served, then a new connection's hello */
+    a->vt.session_acquire_host_work = rec_acquire;
+    const unsigned acq = hw(&hw_acquire);
+    ok = fd >= 0 && send_req(fd, 91, 0x93, 0x94, tsd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 91, 0);
+    check(ok && *a->calls == calls + 1 && *a->src == 0x93 && *a->dst == 0x94 && hw(&hw_acquire) == acq + 1 &&
+          hw(&hw_invoke) == inv + 1 && hw(&hw_release) == rel + 1 && p14_custody_free(),
+          "P-14 after the failed admissions: the next transform on the same connection is served (seq 91, 0) under one "
+          "host work (acquire, invoke, release)");
+    if (fd >= 0) close(fd);
+    fd = client_ready(path);
+    check(fd >= 0, "P-14 after the failed admissions: a new connection's hello READY");
+    if (fd >= 0) close(fd);
+    pvg_scaler_close(&st);
+    snprintf(counts, sizeof counts, "%u %u\n", checks, failures);
+    if (write(wfd, counts, strlen(counts)) < 0) _exit(3);
+    _exit(0);
+}
+
+static void part_admission_fault(Lib *a, const char *path)
+{
+    int pfd[2];
+    char buf[64] = "";
+    int status = 0;
+    unsigned c = 0, f = 0;
+
+    if (pipe(pfd) != 0) {
+        check(false, "P-14 harness: pipe");
+        return;
+    }
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        p14_child(a, path, pfd[1]);
+    }
+    close(pfd[1]);
+    bool done = false;
+    for (int i = 0; i < 2000 && pid > 0; i++) {
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            done = true;
+            break;
+        }
+        usleep(10 * 1000);
+    }
+    if (!done && pid > 0) {
+        kill(pid, SIGKILL);   /* the exact child this test forked */
+        waitpid(pid, &status, 0);
+    }
+    const ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+    close(pfd[0]);
+    if (n > 0) {
+        buf[n] = 0;
+        if (sscanf(buf, "%u %u", &c, &f) != 2) c = f = 0;
+    }
+    checks += c;
+    failures += f;
+    char what[256];
+    snprintf(what, sizeof what, "P-14 the child ran its checks to the end: exit %d, signal %d (6: std::terminate, an "
+             "exception crossed the C listener thread), %u checks, %u failed", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+             WIFSIGNALED(status) ? WTERMSIG(status) : 0, c, f);
+    check(done && WIFEXITED(status) && WEXITSTATUS(status) == 0 && c == 4, what);
+}
+
 static void part_p(const char *dir)
 {
     Lib a, n;
@@ -829,6 +960,9 @@ static void part_p(const char *dir)
     pvg_scaler_close(&st);
     check(fd >= 0 && recv_rsp(fd, 2000, &h1) == -1 && !st.scaler, "P-13 close: the connection closed, no listener");
     if (fd >= 0) close(fd);
+
+    /* P-14 the admission throws (a child process; see part_admission_fault) */
+    part_admission_fault(&a, path);
 }
 
 /* P-09: real libraries (paths may be empty: the case is then not run, and says so) */
