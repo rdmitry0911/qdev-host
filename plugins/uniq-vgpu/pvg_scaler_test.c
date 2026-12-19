@@ -32,6 +32,9 @@
  *   P-06 backing_lock held (a reload in progress): 0xe00002d8 within the bound, without a call.
  *   P-07 the instance re-bound to one without the export (a reload): 0xe00002d8.
  *   P-08 close: the listener gone, the socket file removed.
+ *   P-09 (when given) a real libmlapi bound by the production binder: its qmu_scaler_execute_v1 is bound and answers
+ *        without a Session (no Session 0xe00002d8, a short TSD 0xe00002c2, its own status map); an older real
+ *        libmlapi (QMetal 4a7520464) binds without it.  The real library's entry, never a transform (no Session).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -491,15 +494,47 @@ static void part_p(const char *dir)
     if (fd >= 0) close(fd);
 }
 
+/* P-09: real libraries (paths may be empty: the case is then not run, and says so) */
+static void part_real(const char *with, const char *without)
+{
+    char what[512];
+
+    if (with && *with) {
+        struct pvg_qmu_vt vt;
+        const char *miss = NULL;
+        void *h = dlopen(with, RTLD_NOW | RTLD_LOCAL);
+        const bool bound = h && pvg_qmu_vt_bind(&vt, h, LM_ID_BASE, &miss) && vt.scaler_execute_v1;
+        uint8_t tsd[0x1b0] = { 0 };
+        const int32_t no_session = bound ? vt.scaler_execute_v1(NULL, 1, 2, tsd, sizeof tsd) : 0;
+        const int32_t short_tsd = bound ? vt.scaler_execute_v1(NULL, 1, 2, tsd, sizeof tsd - 1) : 0;
+        snprintf(what, sizeof what, "P-09 real libmlapi %s: qmu_scaler_execute_v1 bound by the production binder; no "
+                 "Session -> 0x%08x (want 0xe00002d8), a 0x1af-byte TSD -> 0x%08x (want 0xe00002c2)%s%s", with,
+                 (uint32_t)no_session, (uint32_t)short_tsd, h ? "" : " dlopen: ", h ? "" : dlerror());
+        check(bound && no_session == (int32_t)0xe00002d8u && short_tsd == (int32_t)0xe00002c2u, what);
+    } else {
+        printf("NOTE P-09 not run: no real libmlapi with qmu_scaler_execute_v1 given\n");
+    }
+    if (without && *without) {
+        struct pvg_qmu_vt vt;
+        const char *miss = NULL;
+        void *h = dlopen(without, RTLD_NOW | RTLD_LOCAL);
+        const bool bound = h && pvg_qmu_vt_bind(&vt, h, LM_ID_BASE, &miss);
+        snprintf(what, sizeof what, "P-09 older real libmlapi %s: binds, scaler_execute_v1 NULL%s%s", without,
+                 h ? "" : " dlopen: ", h ? "" : dlerror());
+        check(bound && !vt.scaler_execute_v1, what);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <fixture dir> <scratch dir>\n", argv[0]);
+        fprintf(stderr, "usage: %s <fixture dir> <scratch dir> [real libmlapi [older real libmlapi]]\n", argv[0]);
         return 2;
     }
     fixture = argv[1];
     part_l(argv[2]);
     part_p(argv[2]);
+    part_real(argc > 3 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL);
     printf("pvg_scaler_test: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

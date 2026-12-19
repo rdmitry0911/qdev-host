@@ -25,4 +25,7 @@ cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -Wno-unused-function -ffunction
   plugins/uniq-vgpu/pvg-gpu-select.c \
   -Wl,--gc-sections -L"$vfu_prefix/lib" -Wl,-rpath,"$vfu_prefix/lib" -lvfio-user \
   $(pkg-config --libs glib-2.0) -ldl -lm
-timeout --signal=TERM --kill-after=3s 60s "$output_dir/scaler-test" "$output_dir/fixture" "$output_dir/scratch"
+# P-09 (optional): SCALER_REAL_LIBMLAPI = a libmlapi.so with qmu_scaler_execute_v1, SCALER_OLD_LIBMLAPI = one without
+# (each with its dependencies resolvable, e.g. by its RUNPATH); /dev/dri is the caller's to hide (no Session is made).
+timeout --signal=TERM --kill-after=3s 60s "$output_dir/scaler-test" "$output_dir/fixture" "$output_dir/scratch" \
+  "${SCALER_REAL_LIBMLAPI:-}" "${SCALER_OLD_LIBMLAPI:-}"
