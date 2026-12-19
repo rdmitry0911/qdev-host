@@ -3004,14 +3004,19 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
     return false;
 }
 
-/* D-QDEV-RESET-FAILED-REARM: a successor Session was installed (pvg_create_session: realize, device-reload or its
- * rollback); a device a refused reset left unavailable (pvg_reset) serves the guest again.  The firmware identity is
- * re-armed by the guest's next reset, which the successor serves. */
-static void pvg_session_installed(PvgState *s)
+/* D-QDEV-RESET-FAILED-REARM: a device a refused reset left unavailable (pvg_reset) serves the guest again only when a
+ * successor Session serves it: called at exactly the reload's two successful-successor terminals,
+ * pvg_backend_reload_body_path's "RELOAD #n OK" and its "ROLLBACK OK" (the previous library re-created and resumed),
+ * each after the Session's whole setup (pvg_create_session) and the worker restart or the state hand-over.  Never at
+ * a Session's creation: pvg_create_session can still fail after it installs s->qmu_dev (the configured mode list,
+ * the slot replay, the private peers), and so can the hand-over and the worker restart (audit decision
+ * 20261219T210925Z); every failing exit leaves the flag set.  The firmware identity is re-armed by the guest's next
+ * reset, which the successor serves. */
+static void pvg_successor_available(PvgState *s, const char *terminal)
 {
     if (__atomic_exchange_n(&s->reset_unavailable, false, __ATOMIC_ACQ_REL)) {
-        pvg_log(s, "[uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE phase=device_available: a successor Session is installed; "
-                "guest MMIO is admitted again\n");
+        pvg_log(s, "[uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE phase=device_available (%s): a successor Session serves "
+                "the guest; guest MMIO is admitted again\n", terminal);
     }
 }
 
@@ -4582,7 +4587,6 @@ static int pvg_create_session(PvgState *s)
             return sr;
         }
         s->qmu_dev = dev;
-        if (dev) pvg_session_installed(s);
         if (sel && dev) pvg_log(s, "[uniq-vgpu-ml] Session created on the GPU selector %s\n", sel);
         if (dev && pvg_declares_eee1(s)) {
             pvg_log(s, create_args.declared_personality
@@ -5080,7 +5084,8 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
              * libvfio-user.c device_reset / handle_request, pci_caps.c handle_px_pxdc_write); QEMU's vfio-user client
              * reports it and goes on (hw/vfio-user/device.c vfio_user_device_reset, hw/vfio/pci.c
              * vfio_pci_write_config).  No re-arm; guest MMIO stays refused (pvg_mmio_admit) until a successor Session
-             * (pvg_session_installed); the Session itself is left as it is (it already refuses guest work). */
+             * serves the guest (a reload's successful terminal, pvg_successor_available); the Session itself is left
+             * as it is (it already refuses guest work). */
             __atomic_store_n(&s->reset_unavailable, true, __ATOMIC_RELEASE);
             pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] DEVICE_RESET_LIFECYCLE type=%d qmu_status=%d%s "
                     "phase=device_unavailable: the QMetal Session cannot serve the guest; the firmware identity is "
@@ -7402,6 +7407,8 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
                 s->qmu_path = g_strdup(old_path);
                 pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK OK: %s resumed, reload of %s refused\n",
                         old_path, new_path);
+                /* the rollback's successful-successor terminal: set up, workers restarted, resumed (didResume) */
+                pvg_successor_available(s, "rollback");
             } else {
                 pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
             }
@@ -7446,6 +7453,8 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
             "handshake_gen=%" PRIu64 " qmu_errors=%" PRIu64 " banner='%s'\n",
             s->reload_count, new_path, s->qmu_lmid, s->handshake_generation,
             s->qmu_error_count, s->backend_banner);
+    /* the reload's successful-successor terminal: set up, then resumed (hand-over) or its workers restarted */
+    pvg_successor_available(s, "reload");
     pthread_mutex_unlock(&s->backing_lock);
     return 0;
 }

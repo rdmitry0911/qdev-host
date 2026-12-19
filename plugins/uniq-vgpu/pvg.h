@@ -638,8 +638,9 @@ typedef struct PvgState {
     bool stop_phase_done;
     bool retired;                 /* after the stop phase: no more MMIO */
     /* D-QDEV-RESET-FAILED-REARM: a guest-visible reset the Session could not serve left the device unavailable (no
-     * MMIO, the firmware identity not re-armed) until a successor Session is installed (pvg_session_installed);
-     * __atomic loads and stores */
+     * MMIO, the firmware identity not re-armed) until a successor Session serves the guest: cleared only at a
+     * reload's successful-successor terminal ("RELOAD #n OK" or "ROLLBACK OK", pvg_successor_available), never at a
+     * Session's creation, whose setup can still fail; __atomic loads and stores */
     bool reset_unavailable;
     bool realized;
 
