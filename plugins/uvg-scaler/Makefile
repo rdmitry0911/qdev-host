@@ -4,7 +4,11 @@
 #
 #   make test     build + run every native test (no VM, no GPU; the executor is a USC1 socket double)
 #   make plugin   build build/uvg-scaler.so
-#   make gates    the shipped-object gates: exports exactly qdp_plugin_v1, RUNPATH $ORIGIN-only, ABI = qdp.h
+#   make gates    the shipped-object gates: exports exactly qdp_plugin_v1, RUNPATH $ORIGIN-only, ABI = qdp.h; no trailing
+#                 whitespace in this directory's sources and data (git diff --check)
+#   make stage STAGE=dir        the package layout: STAGE/qdev/plugins/uvg-scaler.so, STAGE/qdev/lib/libvfio-user.so.0
+#   make stage-check STAGE=dir  stage, then stage-check.sh: every NEEDED resolves (libvfio-user.so.0 from the stage);
+#                 SYSROOT=<target sysroot> and LOADER=<loader command prefix> for a cross stage (stage-check.sh)
 #   make clean
 #
 # Cross (aarch64): CC="clang-20 --target=aarch64-linux-gnu --sysroot=..." VFU_LIBDIR=<aarch64 libvfio-user> make plugin
@@ -25,7 +29,7 @@ RUNPATH    := $$ORIGIN/../lib:$$ORIGIN/..:$$ORIGIN/../../uniq-vgpu/qdev/lib
 CORE_HDR   := usc_wire.h usc_virtq.h usc_exec.h
 PLUGIN_SRC := uvg-scaler.c usc_wire.c usc_virtq.c usc_exec.c ../uniq-vgpu/pvg-intx.c
 
-.PHONY: all test plugin gates clean
+.PHONY: all test plugin gates stage stage-check clean
 all: test
 
 $(BUILD):
@@ -78,7 +82,21 @@ gates: $(BUILD)/uvg-scaler.so
 	 for e in $${rp//:/ }; do case "$$e" in '$$ORIGIN'*) ;; *) echo "GATE FAIL: RUNPATH entry '$$e'"; exit 1;; esac; done; \
 	 echo "GATE PASS: RUNPATH $$rp (\$$ORIGIN-only)"; \
 	 abi=$$(sed -n 's/^#define QDP_ABI_VERSION \([0-9]*\)$$/\1/p' ../../qdp.h); \
-	 echo "GATE INFO: built against qdp.h QDP_ABI_VERSION $$abi (ops.abi_version = QDP_ABI_VERSION)"
+	 echo "GATE INFO: built against qdp.h QDP_ABI_VERSION $$abi (ops.abi_version = QDP_ABI_VERSION)"; \
+	 ws=$$(grep -nE '[[:blank:]]+$$' *.c *.h *.tsv *.md *.sh Makefile); \
+	 [ -z "$$ws" ] || { echo "GATE FAIL: trailing whitespace ($$(printf '%s\n' "$$ws" | wc -l) lines, first: $$(printf '%s\n' "$$ws" | head -1 | cut -c1-80))"; exit 1; }; \
+	 echo "GATE PASS: no trailing whitespace in the sources and data"
+
+# The package layout (apple-virgl make-arm64-package.sh): qdev/plugins/<so>, the vendored libvfio-user in qdev/lib,
+# where the plugin's RUNPATH $$ORIGIN/../lib finds it.
+STAGE      ?=
+SYSROOT    ?= /
+LOADER     ?=
+stage: $(BUILD)/uvg-scaler.so
+	@test -n "$(STAGE)" || { echo "make stage STAGE=<dir>" >&2; exit 1; }
+	install -D -m 0755 $(BUILD)/uvg-scaler.so $(STAGE)/qdev/plugins/uvg-scaler.so
+stage-check: stage
+	READELF=$(READELF) LOADER="$(LOADER)" bash stage-check.sh $(STAGE) $(SYSROOT)
 
 clean:
 	rm -rf $(BUILD)

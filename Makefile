@@ -80,7 +80,8 @@ endif
 # binds; apple-virgl lane L156 block B1).  Not in `all` and not in any package: built and tested on its own with
 #   make uvg-scaler          (plugins/uvg-scaler/uvg-scaler.so)
 #   make uvg-scaler-test     (its native tests: wire, virtqueue, executor client, the plugin on libvfio-user, the
-#                             plugin in the real qdev-host process; no VM, no GPU)
+#                             plugin in the real qdev-host process; no VM, no GPU; then the shipped-object gates and
+#                             the package-layout gate on plugins/uvg-scaler/build/stage)
 USC_DIR := plugins/uvg-scaler
 USC_SRC := $(addprefix $(USC_DIR)/,uvg-scaler.c usc_wire.c usc_virtq.c usc_exec.c usc_wire.h usc_virtq.h usc_exec.h) \
            plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-intx.h
@@ -521,7 +522,7 @@ $(USC_DIR)/uvg-scaler.so: $(USC_SRC) qdp.h $(VFU_DEP)
 	cp $(USC_DIR)/build/uvg-scaler.so $@
 uvg-scaler: $(USC_DIR)/uvg-scaler.so
 uvg-scaler-test: qdev-host $(VFU_DEP)
-	$(MAKE) -C $(USC_DIR) VFU_LIBDIR=$(VFU_LIBDIR) test gates
+	$(MAKE) -C $(USC_DIR) VFU_LIBDIR=$(VFU_LIBDIR) test gates stage-check STAGE=$(CURDIR)/$(USC_DIR)/build/stage
 
 install: all
 	install -D -m 755 qdev-host $(DESTDIR)$(PREFIX)/bin/qdev-host
