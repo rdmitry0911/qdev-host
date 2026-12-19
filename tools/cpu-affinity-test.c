@@ -38,7 +38,8 @@ static char dir[64];
 /* ROOT/REL with the parent directories, one line of content */
 static void put(const char *root, const char *rel, const char *fmt, ...)
 {
-    char path[512], text[256];
+    static char text[32768];   /* the read-boundary fixtures write records past 8 * CPU_SETSIZE bytes */
+    char path[512];
     va_list ap;
     snprintf(path, sizeof(path), "%s/%s", root, rel);
     for (char *s = path + strlen(root) + 1; (s = strchr(s, '/')); s++) {
@@ -67,12 +68,19 @@ static const char *fixture(const char *name)
 #define CPU "sys/devices/system/cpu"
 
 /* the X2 Elite laptop; FLAGS drop parts of it */
-enum { X2_NO_CAPACITY = 1, X2_NO_CAP_CPU9 = 2, X2_NO_CACHE = 4, X2_NO_CLUSTER = 8 };
+enum { X2_NO_CAPACITY = 1, X2_NO_CAP_CPU9 = 2, X2_NO_CACHE = 4, X2_NO_CLUSTER = 8, X2_LONG_ONLINE = 16 };
 static const char *x2elite(const char *name, int flags)
 {
     static const char *grp[3] = { "0-5", "6-11", "12-17" };
+    static char longer[16384];
     const char *r = fixture(name);
-    put(r, CPU "/online", "0-17");
+    if (flags & X2_LONG_ONLINE) {   /* "0-17" then ",17" until past 8 * CPU_SETSIZE bytes: an incomplete read */
+        size_t n = (size_t)snprintf(longer, sizeof(longer), "0-17");
+        while (n < 9000) n += (size_t)snprintf(longer + n, sizeof(longer) - n, ",17");
+        put(r, CPU "/online", "%s", longer);
+    } else {
+        put(r, CPU "/online", "0-17");
+    }
     put(r, CPU "/possible", "0-17");
     for (int c = 0; c < 18; c++) {
         char rel[128];
@@ -185,6 +193,78 @@ static const char *biglittle(const char *name, const int cap[8], const char *con
         }
     }
     return r;
+}
+
+/* "FIRST,FIRST+STEP,..,LAST" (a sparse kernel cpulist) */
+static void seq(char *buf, size_t len, int first, int last, int step)
+{
+    size_t n = 0;
+    buf[0] = 0;
+    for (int c = first; c <= last && n < len; c += step) n += snprintf(buf + n, len - n, "%s%d", n ? "," : "", c);
+}
+
+/* the review case (decision 20261219T173058Z): online = the even CPUs 2..190 (95, a 329-byte record); capacity 1024
+ * on 2,4 and 188,190 (one L2 each pair), 512 elsewhere (L2 per core) */
+static const char *sparse_online(const char *name)
+{
+    static char list[4096];
+    const char *r = fixture(name);
+    seq(list, sizeof(list), 2, 190, 2);
+    put(r, CPU "/online", "%s", list);
+    for (int c = 2; c <= 190; c += 2) {
+        char rel[128], l2[16];
+        bool fast = c == 2 || c == 4 || c == 188 || c == 190;
+        if (c <= 4) snprintf(l2, sizeof(l2), "2,4");
+        else if (c >= 188) snprintf(l2, sizeof(l2), "188,190");
+        else snprintf(l2, sizeof(l2), "%d", c);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cpu_capacity", c); put(r, rel, "%d", fast ? 1024 : 512);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/level", c); put(r, rel, "1");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/type", c); put(r, rel, "Data");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/shared_cpu_list", c); put(r, rel, "%d", c);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/level", c); put(r, rel, "2");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/type", c); put(r, rel, "Unified");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/shared_cpu_list", c); put(r, rel, "%s", l2);
+    }
+    return r;
+}
+
+/* a cache-sharing mask across the same boundary: online 0-191, capacity 512 on 0-95 and 1024 on 96-191, L2 per core,
+ * two interleaved L3s: the even CPUs 0..190 and the odd CPUs 1..191 (329-byte records).  LONGODD: every odd CPU's L3
+ * record is longer than any canonical list of CPU IDs below CPU_SETSIZE (the odd list, then ",191" repeated) */
+static const char *interleaved_l3(const char *name, bool longodd)
+{
+    static char even[4096], odd[4096], longer[16384];
+    const char *r = fixture(name);
+    seq(even, sizeof(even), 0, 190, 2);
+    seq(odd, sizeof(odd), 1, 191, 2);
+    size_t n = (size_t)snprintf(longer, sizeof(longer), "%s", odd);
+    while (n + 5 < sizeof(longer) && n < 9000) n += (size_t)snprintf(longer + n, sizeof(longer) - n, ",191");
+    put(r, CPU "/online", "0-191");
+    for (int c = 0; c < 192; c++) {
+        char rel[128];
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cpu_capacity", c); put(r, rel, "%d", c < 96 ? 512 : 1024);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/level", c); put(r, rel, "1");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/type", c); put(r, rel, "Data");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/shared_cpu_list", c); put(r, rel, "%d", c);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/level", c); put(r, rel, "2");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/type", c); put(r, rel, "Unified");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/shared_cpu_list", c); put(r, rel, "%d", c);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/level", c); put(r, rel, "3");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/type", c); put(r, rel, "Unified");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/shared_cpu_list", c);
+        put(r, rel, "%s", c % 2 ? (longodd ? longer : odd) : even);
+    }
+    return r;
+}
+
+/* the parser on TEXT: accepted, and then the set it gives as a cpulist in GOT */
+static bool parses(const char *text, char *got, size_t len)
+{
+    cpu_set_t s;
+    got[0] = 0;
+    if (!cpu_affinity_parse_list(text, &s)) return false;
+    cpu_affinity_format_list(&s, got, len);
+    return true;
 }
 
 typedef struct { bool set; char got[CPU_AFFINITY_TEXT]; cpu_affinity_plan_t p; } outcome_t;
@@ -325,6 +405,84 @@ int main(void)
     cpu_affinity_plan(x2, NULL, NULL, EPERM, 18, &o.p);
     CHECK(!o.p.set && !strcmp(o.p.msg, "unable to query cpu affinity: Operation not permitted"),
           "CA-12 no current set: logged, unchanged (got '%s')", o.p.msg);
+
+    /* ---- read boundary (review decision 20261219T173058Z): every sysfs mask is used only from a complete record, over
+     * the whole CPU ID range (CPU_SETSIZE); display text is separate from the input. */
+    char evens[4096], odds[4096], txt[4096];
+    cpu_set_t ex;
+    seq(evens, sizeof(evens), 0, 190, 2);
+    seq(odds, sizeof(odds), 97, 191, 2);
+
+    /* CA-13 the review's sparse online list: 95 CPUs, 329 bytes; the max-capacity groups 2,4 and 188,190 */
+    seq(txt, sizeof(txt), 2, 190, 2);
+    o = plan(sparse_online("sparse-online"), NULL, txt, 95);
+    CHECK(o.set && !strcmp(o.got, "188,190"), "CA-13 sparse online (2,4,..,190): the highest-numbered group 188,190 (got set=%d %s)",
+          o.set, o.got);
+    CHECK(!strcmp(o.p.why, "max cpu_capacity 1024, min 512: 2,4,188,190; the highest-numbered of 2 L2 groups"),
+          "CA-13 the reason names all four max-capacity CPUs and both groups (got '%s')", o.p.why);
+
+    /* CA-14 a cache-sharing mask across the same boundary: two interleaved L3s of 96 CPUs (329-byte records) */
+    o = plan(interleaved_l3("interleaved-l3", false), NULL, "0-191", 192);
+    if (!cpu_affinity_parse_list(odds, &ex)) CPU_ZERO(&ex);
+    CHECK(o.set && CPU_EQUAL(&o.p.want, &ex), "CA-14 interleaved L3 records: the odd group 97..191 (48 CPUs) (got set=%d %d CPUs %s)",
+          o.set, o.set ? CPU_COUNT(&o.p.want) : 0, o.got);
+    CHECK(strstr(o.p.why, "the highest-numbered of 2 L3 groups") != NULL, "CA-14 two L3 groups (got '%s')", o.p.why);
+
+    /* CA-15 an incomplete record (longer than any canonical list of CPU IDs below CPU_SETSIZE): unknown, the set
+     * unchanged, a line logged; for cpu/online and for a shared_cpu_list */
+    o = plan(x2elite("x2-long-online", X2_LONG_ONLINE), NULL, "0-17", 18);
+    CHECK(!o.set && strstr(o.p.msg, "cpu affinity unchanged (") == o.p.msg && strstr(o.p.msg, "incomplete") &&
+          strstr(o.p.msg, "/sys/devices/system/cpu/online"),
+          "CA-15 incomplete cpu/online: unchanged, logged with the record (got set=%d %s '%s')", o.set, o.got, o.p.msg);
+    o = plan(interleaved_l3("interleaved-l3-long", true), NULL, "0-191", 192);
+    CHECK(!o.set && strstr(o.p.msg, "incomplete") && strstr(o.p.msg, "/cache/index2/shared_cpu_list"),
+          "CA-15 incomplete shared_cpu_list: unchanged, logged with the record (got set=%d %s '%s')", o.set, o.got, o.p.msg);
+
+    /* CA-16 the parser: the kernel's cpulist grammar only (decimal IDs, a-b with a <= b, ',' between items, an
+     * optional final newline); a trailing comma, an empty item, signs, spaces or IDs >= CPU_SETSIZE are refused */
+    static const char *const bad[] = { "0-3,", "0-3,\n", "0,,1", ",0", "0-", "-1", " 1", "+1", "1 ", "1-+3", "1- 3",
+                                       "a", "3-1", "1024", "0-1024", "", "\n", "1\n2" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char g[64];
+        bool ok = parses(bad[i], g, sizeof(g));
+        CHECK(!ok, "CA-16 parser refuses '%s' (got %s)", bad[i][0] == '\n' ? "\\n" : bad[i], ok ? g : "refused");
+    }
+    static const char *const good[][2] = { { "0-3\n", "0-3" }, { "0,2-3,5", "0,2-3,5" }, { "1023", "1023" },
+                                           { "5,1-2", "1-2,5" } };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        char g[64];
+        bool ok = parses(good[i][0], g, sizeof(g));
+        CHECK(ok && !strcmp(g, good[i][1]), "CA-16 parser accepts '%s' as %s (got %s)", good[i][1], good[i][1], ok ? g : "refused");
+    }
+    o = plan(x2, "0-3,", "0-17", 18);
+    CHECK(!o.set && !strcmp(o.p.msg, "cpu affinity unchanged: bad cpu list '0-3,' (QDEV_CPU_AFFINITY)"),
+          "CA-16 QDEV_CPU_AFFINITY='0-3,': a bad list (got set=%d %s '%s')", o.set, o.got, o.p.msg);
+
+    /* CA-17 long lists given or read in full: QDEV_CPU_AFFINITY and the P-cores' cpu_core/cpus of 329 bytes set every
+     * CPU of the list; the display text is abbreviated ("...") but the mask is not */
+    if (!cpu_affinity_parse_list(evens, &ex)) CPU_ZERO(&ex);
+    o = plan(x2, evens, "0-17", 18);
+    CHECK(o.set && CPU_EQUAL(&o.p.want, &ex), "CA-17 QDEV_CPU_AFFINITY of 96 even CPUs: all 96 (got set=%d %d CPUs)",
+          o.set, o.set ? CPU_COUNT(&o.p.want) : 0);
+    size_t ln = strlen(o.p.list);
+    CHECK(ln >= 3 && !strcmp(o.p.list + ln - 3, "..."), "CA-17 its display text is marked abbreviated (got '%s')", o.p.list);
+    const char *hl = fixture("hybrid-long");
+    put(hl, "sys/devices/cpu_core/cpus", "%s", evens);
+    put(hl, CPU "/online", "0-191");
+    o = plan(hl, NULL, "0-191", 192);
+    CHECK(o.set && CPU_EQUAL(&o.p.want, &ex) && !strcmp(o.p.why, "P-cores, /sys/devices/cpu_core/cpus"),
+          "CA-17 cpu_core/cpus of 96 even CPUs: all 96 P-cores (got set=%d %d CPUs '%s')", o.set,
+          o.set ? CPU_COUNT(&o.p.want) : 0, o.p.why);
+
+    /* CA-18 display: a set that does not fit its text buffer ends in "...", one that fits is exact */
+    char small[32];
+    cpu_affinity_format_list(&ex, small, sizeof(small));
+    ln = strlen(small);
+    CHECK(ln < sizeof(small) && ln >= 3 && !strcmp(small + ln - 3, "..."), "CA-18 an abbreviated display ends in '...' (got '%s')", small);
+    cpu_set_t few;
+    if (!cpu_affinity_parse_list("0-3,8", &few)) CPU_ZERO(&few);
+    cpu_affinity_format_list(&few, small, sizeof(small));
+    CHECK(!strcmp(small, "0-3,8"), "CA-18 a display that fits is exact (got '%s')", small);
 
     printf("cpu-affinity-test: %d checks, %d failed\n", checks, failures);
     const char *keep = getenv("QDEV_TEST_KEEP_DIR");
