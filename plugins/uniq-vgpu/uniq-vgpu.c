@@ -97,6 +97,13 @@
  *                                 qmu_display_publish_mode_target_port) and
  *                                 the host frame_ready_port; otherwise not
  *                                 (logged).
+ *   scaler-sock=PATH              (D-MIRROR-PANEL-FREEZE B2) the paravirtual
+ *                                 scaler's executor: a SOCK_SEQPACKET listener
+ *                                 at PATH (USC1 records, pvg-scaler.h) for the
+ *                                 uvg-scaler device process; each transform
+ *                                 runs QMetal's qmu_scaler_execute_v1. Not
+ *                                 given (default): no listener. A libmlapi
+ *                                 without that export: no listener (logged).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -229,6 +236,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_a64_verdict_query",                            (void **)&vt->a64_verdict_query },
         { "qmu_a64_verdict_abi",                              (void **)&vt->a64_verdict_abi },
         { "qmu_log_declare_shared_sink",                      (void **)&vt->log_declare_shared_sink },
+        { "qmu_scaler_execute_v1",                            (void **)&vt->scaler_execute_v1 },
     };
 
     (void)dlerror();
@@ -3000,19 +3008,117 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
     pvg_host_work_unref(&owner);
 }
 
-/* =========================================================== scaler executor (RED stub) */
+/* =========================================================== scaler executor
+ * D-MIRROR-PANEL-FREEZE block B2 (lane L158; apple-virgl design 20261219-L156-ARM64-PARAVIRT-SCALER-DESIGN.md 4.3,
+ * 4.6): scaler-sock=PATH opens the USC1 listener (pvg-scaler.h) the uvg-scaler device process connects to.  Each
+ * well-formed request runs the Session's qmu_scaler_execute_v1 on the listener thread, admitted as host work like an
+ * MMIO access (pvg_mmio_admit).  backing_lock is held across the call: a reload (which holds it for its whole teardown
+ * and re-creation) never replaces the Session or the bound instance under a running transform, and a request that
+ * meets a reload answers 0xe00002d8 (kIOReturnNotReady, a transient executor loss: design 4.3 (4)) after
+ * PVG_SCALER_LOCK_MS, inside the client's answer bound T_ans (250 ms). */
+#define PVG_SCALER_LOCK_MS 100
+
+typedef struct PvgScalerCall {
+    PvgState *state;
+    uint32_t src_id, dst_id;
+    const uint8_t *tsd;
+    size_t tsd_size;
+    int32_t status;
+} PvgScalerCall;
+
+static void pvg_scaler_execute_call(void *opaque)
+{
+    PvgScalerCall *call = opaque;
+
+    call->status = pvg_qvt->scaler_execute_v1(call->state->qmu_dev, call->src_id, call->dst_id, call->tsd,
+                                              call->tsd_size);
+}
+
+/* listener thread only */
+static void pvg_scaler_not_ready(PvgState *s, const char *why)
+{
+    static uint64_t count;
+    const uint64_t n = ++count;
+
+    if ((n & (n - 1)) == 0) {
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] transform answered 0xe00002d8: %s (%llu so far)\n", why,
+                (unsigned long long)n);
+    }
+}
+
+static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd, size_t tsd_size)
+{
+    PvgState *s = opaque;
+    PvgScalerCall call = { .state = s, .src_id = src_id, .dst_id = dst_id, .tsd = tsd, .tsd_size = tsd_size,
+                           .status = PVG_SCALER_NOT_READY };
+    PvgHostWork owner = { 0 };
+    struct timespec until;
+    const char *why = NULL;
+
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += PVG_SCALER_LOCK_MS * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
+        pvg_scaler_not_ready(s, "the Session is being replaced (reload)");
+        return PVG_SCALER_NOT_READY;
+    }
+    if (s->retired || !s->qmu_dev) {
+        why = "no live Session";
+    } else if (!pvg_qvt->scaler_execute_v1) {
+        why = "the bound libmlapi has no qmu_scaler_execute_v1";
+    } else {
+        owner = pvg_host_work_ref(s, true);
+        if (owner.work) {
+            pvg_host_work_invoke(&owner, pvg_scaler_execute_call, &call);
+            pvg_host_work_unref(&owner);
+        } else {
+            why = "the Session admits no host work";
+        }
+    }
+    pthread_mutex_unlock(&s->backing_lock);
+    if (why) {
+        pvg_scaler_not_ready(s, why);
+    }
+    return call.status;
+}
+
+static void pvg_scaler_log_line(void *opaque, const char *line)
+{
+    pvg_log(opaque, "%s\n", line);
+}
+
 /* End of setup (the Session exists, the host log is open).  Off unless scaler-sock= is given.  A libmlapi without the
  * executor opens no listener: the scaler process then cannot connect and the scaler device is not presented (design
  * 4.3 (3): never present the device unless transforms can be served). */
 static void pvg_scaler_open(PvgState *s)
 {
-    (void)s;   /* RED stub */
+    int r;
+
+    if (!s->scaler_sock) {
+        return;
+    }
+    if (!pvg_qvt->scaler_execute_v1) {
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] scaler-sock=%s: the bound libmlapi has no qmu_scaler_execute_v1; "
+                "no executor listener\n", s->scaler_sock);
+        return;
+    }
+    r = pvg_scaler_start(s->scaler_sock, pvg_scaler_exec, pvg_scaler_log_line, s, &s->scaler);
+    if (r) {
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] scaler-sock=%s: no executor listener: %s\n", s->scaler_sock,
+                strerror(-r));
+        return;
+    }
+    pvg_log(s, "[uniq-vgpu-ml][scaler] executor listener on %s (USC1)\n", s->scaler_sock);
 }
 
 /* Teardown, before the Session stops: the transform in execution (if any) is answered first. */
 static void pvg_scaler_close(PvgState *s)
 {
-    (void)s;   /* RED stub */
+    if (s->scaler) {
+        pvg_scaler_stop(s->scaler);
+        s->scaler = NULL;
+    }
 }
 
 /* D-ARM64-MAPPER-64: QMetal's IOSurface-mapper window (QMetal src/unified/qmu_iosurface_mapper.h WINDOW_BASE/END;
@@ -3703,6 +3809,13 @@ static int pvg_parse_args(PvgState *s, const char *args)
             if (ok) {
                 g_free(s->gpu_selector);
                 s->gpu_selector = g_strdup(val);
+            }
+        } else if (!strcmp(tok, "scaler-sock")) {
+            /* D-MIRROR-PANEL-FREEZE B2: the scaler executor's listener path (opened at the end of setup) */
+            ok = *val != 0;
+            if (ok) {
+                g_free(s->scaler_sock);
+                s->scaler_sock = g_strdup(val);
             }
         } else if (!strcmp(tok, "spirv_cache_dir")) {
             g_free(s->spirv_cache_dir);
