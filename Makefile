@@ -185,6 +185,14 @@ tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms
 tools/kms-zc-scale-test: tools/kms-zc-scale-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -lm -pthread -Wl,--wrap=fopen
 
+# L165 CPU-AFFINITY: the device process's CPU set at startup (cpu-affinity.h cpu_affinity_plan, as qdev-host.c
+# setup_cpu_affinity applies it) on sysfs fixture trees (X2 Elite, x86 symmetric / multi-L3 / hybrid Intel, big.LITTLE)
+tools/cpu-affinity-test: tools/cpu-affinity-test.c cpu-affinity.h
+	$(CC) $(CFLAGS) -I. -o $@ $<
+.PHONY: cpu-affinity-test
+cpu-affinity-test: tools/cpu-affinity-test
+	tools/cpu-affinity-test
+
 # L130 PANEL-MODES-01: a DRM connector's guest list (panel-modes.h: the --kms panel's probe and disp-follow), on
 # synthetic connector records; no DRM device
 tools/panel-modes-test: tools/panel-modes-test.c panel-modes.h
@@ -538,7 +546,7 @@ clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_intx_xnu_model_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test tools/vfu-erom-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
-	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so
+	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so tools/cpu-affinity-test
 	rm -rf $(VT_DIR)/build $(USC_DIR)/build
 
 distclean: clean
