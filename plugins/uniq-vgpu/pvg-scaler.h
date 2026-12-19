@@ -57,10 +57,10 @@ typedef struct PvgScaler PvgScaler;
 typedef struct PvgScalerStats {
     uint64_t connections;   /* accepted */
     uint64_t requests;      /* well-formed requests executed */
-    uint64_t malformed;     /* malformed requests (each closed its connection) */
+    uint64_t malformed;     /* malformed records, unusable hellos included (each closed its connection) */
     uint64_t answer_errors; /* answers that could not be sent */
     uint64_t hellos;        /* hellos answered */
-    uint64_t not_ready;     /* hellos answered other than READY (each closed its connection) */
+    uint64_t not_ready;     /* hellos the ready callback answered other than READY (each closed its connection) */
     uint64_t no_hello;      /* requests before a READY hello (each answered 0xe00002c2, closed its connection) */
 } PvgScalerStats;
 

@@ -3066,6 +3066,14 @@ static void pvg_scaler_not_ready(PvgState *s, const char *why)
     }
 }
 
+static void pvg_scaler_deadline(struct timespec *until, long ms)
+{
+    clock_gettime(CLOCK_REALTIME, until);
+    until->tv_nsec += ms * 1000000L;
+    until->tv_sec += until->tv_nsec / 1000000000L;
+    until->tv_nsec %= 1000000000L;
+}
+
 static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd, size_t tsd_size)
 {
     PvgState *s = opaque;
@@ -3075,10 +3083,7 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     struct timespec until;
     const char *why = NULL;
 
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += PVG_SCALER_LOCK_MS * 1000000L;
-    until.tv_sec += until.tv_nsec / 1000000000L;
-    until.tv_nsec %= 1000000000L;
+    pvg_scaler_deadline(&until, PVG_SCALER_LOCK_MS);
     if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
         pvg_scaler_not_ready(s, "the Session is being replaced (reload)");
         return PVG_SCALER_NOT_READY;
@@ -3103,11 +3108,45 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     return call.status;
 }
 
-/* RED (rework 20261219T110736Z finding 2): the hello's readiness is not implemented yet. */
+/* The USC1 hello (rework of audit decision 20261219T110736Z finding 2; design 4.3 (3): the scaler device is offered
+ * only while transforms can be served): READY when a transform would be admitted now -- a live Session, the bound
+ * instance's qmu_scaler_execute_v1, and a root host work admitted (acquired and released at once: the admission
+ * pvg_scaler_exec makes, without a transform).  Listener thread only. */
 static int32_t pvg_scaler_ready(void *opaque)
 {
-    (void)opaque;
-    return PVG_SCALER_OK;
+    PvgState *s = opaque;
+    static uint64_t count;
+    struct timespec until;
+    const char *why = NULL;
+
+    pvg_scaler_deadline(&until, PVG_SCALER_LOCK_MS);
+    if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
+        why = "the Session is being replaced (reload)";
+    } else {
+        if (s->retired || !s->qmu_dev) {
+            why = "no live Session";
+        } else if (!pvg_qvt->scaler_execute_v1) {
+            why = "the bound libmlapi has no qmu_scaler_execute_v1";
+        } else {
+            PvgHostWork owner = pvg_host_work_ref(s, true);
+
+            if (owner.work) {
+                pvg_host_work_unref(&owner);
+            } else {
+                why = "the Session admits no host work";
+            }
+        }
+        pthread_mutex_unlock(&s->backing_lock);
+    }
+    if (!why) {
+        return PVG_SCALER_OK;
+    }
+    const uint64_t n = ++count;
+    if ((n & (n - 1)) == 0) {
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] hello answered 0xe00002d8: %s; the scaler device is not offered "
+                "(%llu so far)\n", why, (unsigned long long)n);
+    }
+    return PVG_SCALER_NOT_READY;
 }
 
 static void pvg_scaler_log_line(void *opaque, const char *line)
@@ -3117,7 +3156,9 @@ static void pvg_scaler_log_line(void *opaque, const char *line)
 
 /* End of setup (the Session exists, the host log is open).  Off unless scaler-sock= is given.  A libmlapi without the
  * executor opens no listener: the scaler process then cannot connect and the scaler device is not presented (design
- * 4.3 (3): never present the device unless transforms can be served). */
+ * 4.3 (3): never present the device unless transforms can be served).  A listener whose Session later cannot serve
+ * (retired, a reload onto an instance without the export) answers the scaler process's hello NOT_READY
+ * (pvg_scaler_ready), so its setup refuses too. */
 static void pvg_scaler_open(PvgState *s)
 {
     int r;

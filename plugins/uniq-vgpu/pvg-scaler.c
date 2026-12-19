@@ -23,6 +23,7 @@ struct PvgScaler {
     ino_t ino;
     int listen_fd;
     int conn_fd;               /* -1: no connection */
+    bool conn_ready;           /* its hello was answered READY */
     int wake_fd;               /* eventfd: stop */
     pvg_scaler_exec_fn exec;
     pvg_scaler_ready_fn ready;
@@ -68,6 +69,15 @@ static void close_connection(PvgScaler *x)
         close(x->conn_fd);
         x->conn_fd = -1;
     }
+    x->conn_ready = false;
+}
+
+static uint64_t count_up(PvgScaler *x, uint64_t *counter)
+{
+    pthread_mutex_lock(&x->lock);
+    const uint64_t n = ++*counter;
+    pthread_mutex_unlock(&x->lock);
+    return n;
 }
 
 static bool answer(PvgScaler *x, uint64_t seq, int32_t status)
@@ -82,14 +92,41 @@ static bool answer(PvgScaler *x, uint64_t seq, int32_t status)
     if (send(x->conn_fd, r, sizeof r, MSG_NOSIGNAL) == (ssize_t)sizeof r) {
         return true;
     }
-    pthread_mutex_lock(&x->lock);
-    const uint64_t n = ++x->stats.answer_errors;
-    pthread_mutex_unlock(&x->lock);
+    const uint64_t n = count_up(x, &x->stats.answer_errors);
     if ((n & (n - 1)) == 0) {
         scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] answer to seq %llu not sent (%s); connection closed (%llu so far)",
                    (unsigned long long)seq, strerror(errno), (unsigned long long)n);
     }
     return false;
+}
+
+/* A well-sized hello: false when the connection is to be closed. */
+static bool serve_hello(PvgScaler *x, const uint8_t *q, uint64_t seq)
+{
+    const uint32_t version = load32(q + 16), flags = load32(q + 20);
+
+    count_up(x, &x->stats.hellos);
+    if (version != PVG_SCALER_VERSION || flags != 0) {
+        const int32_t status = version != PVG_SCALER_VERSION ? PVG_SCALER_UNSUPPORTED : PVG_SCALER_BAD_ARGUMENT;
+        const uint64_t n = count_up(x, &x->stats.malformed);
+        if ((n & (n - 1)) == 0) {
+            scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] unusable USC1 hello (version %u, flags 0x%x): answered "
+                       "0x%08x, connection closed (%llu malformed so far)", version, flags, (uint32_t)status,
+                       (unsigned long long)n);
+        }
+        (void)answer(x, seq, status);
+        return false;
+    }
+    const int32_t status = x->ready(x->opaque);   /* its reason, when not READY, is the callback's to report */
+    if (!answer(x, seq, status)) {
+        return false;
+    }
+    if (status != PVG_SCALER_OK) {
+        count_up(x, &x->stats.not_ready);
+        return false;
+    }
+    x->conn_ready = true;
+    return true;
 }
 
 /* One message from the connection: false when the connection is to be closed. */
@@ -104,13 +141,13 @@ static bool serve_one(PvgScaler *x)
     if (n <= 0) {
         return false;   /* the peer closed (or a socket error): the next connection is accepted */
     }
-    const bool sized = (size_t)n == PVG_SCALER_REQUEST_SIZE;
     const uint32_t magic = (size_t)n >= 4 ? load32(q) : 0, len = (size_t)n >= 8 ? load32(q + 4) : 0;
     const uint64_t seq = (size_t)n >= 16 ? load64(q + 8) : 0;
-    if (!sized || magic != PVG_SCALER_MAGIC || len != PVG_SCALER_REQUEST_SIZE) {
-        pthread_mutex_lock(&x->lock);
-        const uint64_t count = ++x->stats.malformed;
-        pthread_mutex_unlock(&x->lock);
+    const bool hello = (size_t)n == PVG_SCALER_HELLO_SIZE && magic == PVG_SCALER_MAGIC && len == PVG_SCALER_HELLO_SIZE;
+    const bool request = (size_t)n == PVG_SCALER_REQUEST_SIZE && magic == PVG_SCALER_MAGIC &&
+                         len == PVG_SCALER_REQUEST_SIZE;
+    if (!hello && !request) {
+        const uint64_t count = count_up(x, &x->stats.malformed);
         if ((count & (count - 1)) == 0) {
             scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] malformed USC1 request (%zd bytes, magic 0x%08x, len 0x%x, "
                        "seq %llu): answered 0x%08x, connection closed (%llu so far)", n, magic, len,
@@ -119,10 +156,21 @@ static bool serve_one(PvgScaler *x)
         (void)answer(x, seq, PVG_SCALER_BAD_ARGUMENT);
         return false;
     }
+    if (hello) {
+        return serve_hello(x, q, seq);
+    }
+    if (!x->conn_ready) {
+        const uint64_t count = count_up(x, &x->stats.no_hello);
+        if ((count & (count - 1)) == 0) {
+            scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] request before the hello (seq %llu): answered 0x%08x, "
+                       "connection closed (%llu so far)", (unsigned long long)seq, (uint32_t)PVG_SCALER_BAD_ARGUMENT,
+                       (unsigned long long)count);
+        }
+        (void)answer(x, seq, PVG_SCALER_BAD_ARGUMENT);
+        return false;
+    }
     const int32_t status = x->exec(x->opaque, load32(q + 16), load32(q + 20), q + 24, PVG_SCALER_TSD_SIZE);
-    pthread_mutex_lock(&x->lock);
-    x->stats.requests++;
-    pthread_mutex_unlock(&x->lock);
+    count_up(x, &x->stats.requests);
     return answer(x, seq, status);
 }
 
@@ -152,9 +200,8 @@ static void *scaler_thread(void *opaque)
             const int fd = accept4(x->listen_fd, NULL, NULL, SOCK_CLOEXEC);
             if (fd >= 0) {
                 x->conn_fd = fd;
-                pthread_mutex_lock(&x->lock);
-                const uint64_t n = ++x->stats.connections;
-                pthread_mutex_unlock(&x->lock);
+                x->conn_ready = false;
+                const uint64_t n = count_up(x, &x->stats.connections);
                 if ((n & (n - 1)) == 0) {
                     scaler_log(x, "[uniq-vgpu-ml][scaler] client connected (connection %llu)", (unsigned long long)n);
                 }
@@ -211,7 +258,7 @@ int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready
     }
     memcpy(x->path, path, strlen(path) + 1);
     x->exec = exec;
-    x->ready = ready;   /* RED: the hello is not implemented yet */
+    x->ready = ready;
     x->log = log;
     x->opaque = opaque;
     x->conn_fd = -1;

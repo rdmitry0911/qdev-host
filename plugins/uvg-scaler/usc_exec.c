@@ -28,6 +28,7 @@ int usc_exec_init(usc_exec *x, const char *path)
     memset(x, 0, sizeof *x);
     x->fd = -1;
     x->next_seq = 1;
+    x->hello_status = USC_EXEC_HELLO_NONE;
     if (!n || n >= sizeof x->path) return -EINVAL;
     memcpy(x->path, path, n + 1);
     return 0;
@@ -63,18 +64,6 @@ static int try_connect(usc_exec *x)
     x->outstanding = 0;
     x->connects++;
     return 0;
-}
-
-int usc_exec_connect(usc_exec *x, int wait_ms)
-{
-    const int64_t end = mono_ms() + (wait_ms > 0 ? wait_ms : 0);
-    for (;;) {
-        int rc = try_connect(x);
-        int64_t left = end - mono_ms();
-        if (rc == 0) return 0;
-        if (left <= 0) return rc;
-        usleep((useconds_t)((left < 20 ? left : 20) * 1000));
-    }
 }
 
 /* The answer to seq before end_ms.  0 (*status set), 1 (no answer in time), -1 (connection closed or a malformed
@@ -114,6 +103,53 @@ disconnected:
     return -1;
 }
 
+/* The hello on the fresh connection, answered before end_ms (usc_exec.h, the handshake).  0: READY.  Else the
+ * connection is closed: -EAGAIN NOT_READY, -EPROTO another status or a malformed answer, -ETIMEDOUT no answer in time,
+ * -errno the connection failed. */
+static int hello(usc_exec *x, int64_t end_ms)
+{
+    const usc_exec_hello h = { USC_EXEC_MAGIC, sizeof h, 0, USC_EXEC_VERSION, 0 };
+    const uint64_t protocol_errors = x->protocol_errors;
+    int32_t st = 0;
+    int rc;
+
+    x->hello_status = USC_EXEC_HELLO_NONE;
+    x->hellos++;
+    if (send(x->fd, &h, sizeof h, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)sizeof h) {
+        rc = -errno;
+        x->disconnects++;
+        usc_exec_close(x);
+        x->hellos_refused++;
+        return rc;
+    }
+    rc = await(x, 0, end_ms, &st);
+    if (rc != 0) {
+        if (rc > 0) usc_exec_close(x);   /* unanswered: a late answer must not meet the next record */
+        x->hellos_refused++;
+        return rc > 0 ? -ETIMEDOUT : x->protocol_errors != protocol_errors ? -EPROTO : -ECONNRESET;
+    }
+    x->hello_status = (uint32_t)st;
+    if ((uint32_t)st == USC_EXEC_READY) return 0;
+    usc_exec_close(x);
+    x->hellos_refused++;
+    return (uint32_t)st == USC_IORET_NOT_READY ? -EAGAIN : -EPROTO;
+}
+
+int usc_exec_connect(usc_exec *x, int wait_ms)
+{
+    const int64_t end = mono_ms() + (wait_ms > 0 ? wait_ms : 0);
+    if (x->fd >= 0) return 0;
+    for (;;) {
+        int rc = try_connect(x);
+        int64_t left;
+        if (rc == 0) rc = hello(x, mono_ms() + USC_EXEC_ANSWER_MS);
+        if (rc == 0) return 0;
+        left = end - mono_ms();
+        if (left <= 0) return rc;
+        usleep((useconds_t)((left < 20 ? left : 20) * 1000));
+    }
+}
+
 uint32_t usc_exec_call(usc_exec *x, const usc_transform *t, int answer_ms)
 {
     const int64_t end = mono_ms() + (answer_ms > 0 ? answer_ms : 0);
@@ -121,7 +157,7 @@ uint32_t usc_exec_call(usc_exec *x, const usc_transform *t, int answer_ms)
     int32_t st = 0;
     int rc;
 
-    if (x->fd < 0 && try_connect(x) < 0) {
+    if (x->fd < 0 && (try_connect(x) < 0 || hello(x, end) < 0)) {   /* a connection carries requests once READY */
         x->not_ready++;
         return USC_IORET_NOT_READY;
     }

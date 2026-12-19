@@ -629,8 +629,21 @@ static int usc_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         usc_free(d);
         return -EINVAL;
     }
-    /* design §4.3 (a): no device unless the executor is reachable now */
+    /* design §4.3 (a) and (3): no device unless the executor is reachable and READY now (the USC1 hello) */
     rc = usc_exec_connect(&d->x, d->connect_ms);
+    if (rc == -EAGAIN || rc == -EPROTO || rc == -ETIMEDOUT) {
+        char why[64];
+        if (rc == -ETIMEDOUT)
+            snprintf(why, sizeof why, "hello unanswered within %d ms", USC_EXEC_ANSWER_MS);
+        else if (d->x.hello_status == USC_EXEC_HELLO_NONE)
+            snprintf(why, sizeof why, "malformed hello answer");
+        else
+            snprintf(why, sizeof why, "hello answered 0x%08x", d->x.hello_status);
+        usc_log(d, 0, "refusing to offer the device: executor %s not ready within %d ms (%s)", sock, d->connect_ms,
+                why);
+        usc_free(d);
+        return rc;
+    }
     if (rc < 0) {
         usc_log(d, 0, "refusing to offer the device: executor %s not reachable within %d ms (%s)", sock,
                 d->connect_ms, strerror(-rc));
@@ -745,13 +758,14 @@ static const char *usc_backend_report(void *priv, char *buf, size_t len)
     pthread_mutex_lock(&d->m);
     n = (size_t)snprintf(buf, len,
         "uvg-scaler=%s executor=%s exec_sent=%llu exec_answered=%llu exec_timeouts=%llu exec_not_ready=%llu "
-        "exec_protocol_errors=%llu exec_disconnects=%llu exec_connects=%llu exec_drained=%llu caps=%llu "
-        "caps_refused=%llu transforms=%llu transform_status_nonzero=%llu echo=%llu resets=%llu stale=%llu "
-        "needs_reset=%u",
+        "exec_protocol_errors=%llu exec_disconnects=%llu exec_connects=%llu exec_drained=%llu exec_hellos=%llu "
+        "exec_hellos_refused=%llu exec_hello_status=0x%08x caps=%llu caps_refused=%llu transforms=%llu "
+        "transform_status_nonzero=%llu echo=%llu resets=%llu stale=%llu needs_reset=%u",
         USC_VERSION, usc_exec_connected(&d->xs) ? "connected" : "down",
         (unsigned long long)d->xs.sent, (unsigned long long)d->xs.answered, (unsigned long long)d->xs.timeouts,
         (unsigned long long)d->xs.not_ready, (unsigned long long)d->xs.protocol_errors,
         (unsigned long long)d->xs.disconnects, (unsigned long long)d->xs.connects, (unsigned long long)d->xs.drained,
+        (unsigned long long)d->xs.hellos, (unsigned long long)d->xs.hellos_refused, d->xs.hello_status,
         (unsigned long long)d->n_caps, (unsigned long long)d->n_caps_refused, (unsigned long long)d->n_transform,
         (unsigned long long)d->n_tx_status_nonzero, (unsigned long long)d->n_echo, (unsigned long long)d->n_resets,
         (unsigned long long)d->n_dropped_stale, d->needs_reset);
