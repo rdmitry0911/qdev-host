@@ -503,6 +503,16 @@ uniq-vgpu-scaler-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-scaler-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_scaler_test.sh
 
+# D-QDEV-RESET-FAILED-REARM (lane L165): pvg_reset after a failed QMetal device reset (refused to the caller, the
+# firmware identity not re-armed, guest MMIO refused) on the production uniq-vgpu.c, with libmlapi doubles and a real
+# libvfio-user context.  No VM, GPU, Session or libmlapi; QMetal headers only.
+.PHONY: uniq-vgpu-reset-rearm-test
+uniq-vgpu-reset-rearm-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-reset-rearm-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	mkdir -p build/uniq-vgpu-reset-rearm-test
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) OUTPUT_DIR=$(CURDIR)/build/uniq-vgpu-reset-rearm-test \
+	    bash plugins/uniq-vgpu/run_reset_rearm_test.sh
+
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
 plugins/uniq-vgpu/pvg_protocol_test: plugins/uniq-vgpu/pvg_protocol_test.c plugins/uniq-vgpu/pvg-protocol.h
