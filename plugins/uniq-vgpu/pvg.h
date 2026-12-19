@@ -466,9 +466,10 @@ typedef enum PvgIngress {
     PVG_INGRESS_SCALER_HELLO,
     PVG_INGRESS_INTX_RING_RD,
     PVG_INGRESS_PRESENT_TICK,     /* the present queue: the timer's tick, a merged source, a queued command */
-    PVG_INGRESS_FRAME_SIGNAL,     /* a new-frame signal (port 0, a slot) and its handler job */
-    PVG_INGRESS_RENDER,           /* the next frame a completion would start (port 0's chain, a slot's again) */
-    PVG_INGRESS_CURSOR,           /* the cursor callbacks (port 0, a slot) */
+    PVG_INGRESS_FRAME_SIGNAL,     /* a new-frame signal (port 0, a slot) and its handler job at its dispatch */
+    PVG_INGRESS_RENDER,           /* the next frame a completion would start (port 0's chain, a slot's again), and a
+                                   * prepared frame a render worker dequeues (D-L165-DISPATCH-ENVELOPE) */
+    PVG_INGRESS_CURSOR,           /* the cursor callbacks (port 0, a slot) and their jobs at their dispatch */
     PVG_INGRESS_ENTRIES
 } PvgIngress;
 

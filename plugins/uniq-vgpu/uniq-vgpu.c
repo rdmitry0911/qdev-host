@@ -571,6 +571,10 @@ struct PvgJob {
     void *opaque;
     /* one transferred terminal reference spans the leaf's return */
     qmu_owned_display_frame *terminal_frame;
+    /* D-L165-DISPATCH-ENVELOPE: a start job (pvg_schedule_start_bh) has DISCARD, which frees OPAQUE when the job is
+     * refused under ENTRY at its dispatch (pvg_loop_thread); every other job is run */
+    void (*discard)(void *opaque);
+    PvgIngress entry;
     /* synchronous call from a non-loop thread */
     bool sync;
     bool done;
@@ -590,6 +594,18 @@ static void pvg_loop_enqueue(PvgState *s, PvgJob *job)
     pthread_mutex_unlock(&s->loop_lock);
 }
 
+static bool pvg_ingress_refused(PvgState *s, PvgIngress entry);
+
+/* D-L165-DISPATCH-ENVELOPE (audit decision 20261219T231809Z): the device loop's dispatch is the envelope of the work a
+ * job carries.  A start job (pvg_schedule_start_bh: a new-frame handler, a cursor update) is work the plugin begins on
+ * its own; dequeued while the device is unavailable it is refused here, before any Session call: its function is not
+ * run (no qmu_session_invoke_host_work), DISCARD frees its argument, and the host work it retained while the device
+ * served is released, once.  Every other job runs, unavailable or not: a terminal of work accepted before the
+ * transition (a frame completion, an owned-frame done envelope with its terminal reference, QMetal's display
+ * completion, which QMetal calls exactly once and whose own work its retirement waits for), a synchronous call of a
+ * control path, and the plugin-local jobs that take no host work (the scanout's settle and owed copy, a slot's
+ * release).  What a terminal would start anew is refused where it is dispatched (pvg_frame_completed_bh's chain,
+ * pvg_slot_frame_completed_bh's again). */
 static void *pvg_loop_thread(void *opaque)
 {
     PvgState *s = opaque;
@@ -611,7 +627,12 @@ static void *pvg_loop_thread(void *opaque)
         }
         pthread_mutex_unlock(&s->loop_lock);
 
-        pvg_host_work_invoke(&job->owner, job->fn, job->opaque);
+        if (job->discard && pvg_ingress_refused(s, job->entry)) {
+            g_assert(!job->terminal_frame);   /* a start job carries no terminal reference */
+            job->discard(job->opaque);
+        } else {
+            pvg_host_work_invoke(&job->owner, job->fn, job->opaque);
+        }
         if (job->terminal_frame) {
             qmu_owned_display_frame_release(job->terminal_frame);
             job->terminal_frame = NULL;
@@ -639,6 +660,27 @@ static void pvg_schedule_host_bh(PvgState *s, void (*fn)(void *), void *opaque)
     job->fn = fn;
     job->opaque = opaque;
     pvg_loop_enqueue(s, job);
+}
+
+/* D-L165-DISPATCH-ENVELOPE: pvg_schedule_host_bh for a start job, refused under ENTRY at its dispatch while the device
+ * is unavailable (pvg_loop_thread); DISCARD (device loop) then frees OPAQUE and accounts the drop as FN would */
+static void pvg_schedule_start_bh(PvgState *s, PvgIngress entry, void (*fn)(void *), void *opaque,
+                                  void (*discard)(void *))
+{
+    PvgJob *job = g_new0(PvgJob, 1);
+
+    job->owner = pvg_host_work_ref(s, false);
+    job->fn = fn;
+    job->opaque = opaque;
+    job->discard = discard;
+    job->entry = entry;
+    pvg_loop_enqueue(s, job);
+}
+
+/* a start job's DISCARD for an argument it does not own (port 0's handler: the device state) */
+static void pvg_start_discard_none(void *opaque)
+{
+    (void)opaque;
 }
 
 /* Run fn on the device loop outside any Session work and wait for it. */
@@ -1784,6 +1826,26 @@ static void pvg_render_submit_call(void *opaque)
     pvg_frame_completed(s, 0);
 }
 
+/* D-L165-DISPATCH-ENVELOPE (audit decision 20261219T231809Z, the render worker): a prepared frame dequeued while the
+ * device is unavailable is not encoded.  It is definitely unsubmitted (QMetal include/qmu/qmu_owned_display_frame.h:
+ * a prepared frame owes a native callback only after a positive encode), so its prepared reference is released here
+ * and no done will come; its completion envelope, preowned at the kick with its host work retained, goes to the device
+ * loop as that frame's no-pixel terminal (no terminal reference, frame_expected 0), where the frame's accounting
+ * lives: port 0's pvg_frame_completed_bh takes it off pending_frames and releases a frame chained behind it, a slot's
+ * pvg_slot_frame_completed_bh clears busy and releases its again.  The same accounting as an encode that returns
+ * nonpositive (pvg_render_submit_call), without a new host work: the render worker is outside any Session scope here.
+ * Then pvg_render_job_destroy releases the job's own host work. */
+static void pvg_render_job_refused(PvgState *s, PvgRenderJob *job)
+{
+    PvgJob *completion = job->completion;
+
+    g_assert(completion && !completion->terminal_frame && !completion->discard);
+    qmu_owned_display_frame_release(job->prepared_frame);
+    job->prepared_frame = NULL;
+    job->completion = NULL;
+    pvg_loop_enqueue(s, completion);
+}
+
 static void *pvg_render_thread(void *opaque)
 {
     PvgState *s = opaque;
@@ -1804,7 +1866,12 @@ static void *pvg_render_thread(void *opaque)
             s->render_tail = NULL;
         }
         pthread_mutex_unlock(&s->render_lock);
-        pvg_host_work_invoke(&job->owner, pvg_render_submit_call, job);
+        /* the dispatch envelope: refused before any Session call (pvg_render_job_refused) */
+        if (pvg_ingress_refused(s, PVG_INGRESS_RENDER)) {
+            pvg_render_job_refused(s, job);
+        } else {
+            pvg_host_work_invoke(&job->owner, pvg_render_submit_call, job);
+        }
         pvg_render_job_destroy(job);
         pthread_mutex_lock(&s->render_lock);
     }
@@ -2260,11 +2327,9 @@ static void pvg_new_frame_handler_bh(void *opaque)
     struct qmu_vulkan_ctx *vk;
     int pending;
 
+    /* D-L165-DISPATCH-ENVELOPE: a start job; one dequeued while the device is unavailable is refused at its dispatch
+     * (pvg_loop_thread) and never reaches this function */
     if (!s || !s->qmu_dev) {
-        return;
-    }
-    /* D-L165-AUTONOMOUS-WORK: a handler queued before the device became unavailable starts no frame */
-    if (pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
         return;
     }
     vk = qmu_session_get_vulkan(s->qmu_dev);
@@ -2303,32 +2368,50 @@ static void pvg_new_frame_handler_bh(void *opaque)
     pvg_kick_display_render(s, vk);
 }
 
+/* D-L165-DISPATCH-ENVELOPE (audit decision 20261219T231809Z, the frame signals): acknowledge to QMetal the signal this
+ * new_frame_signal callback delivers.  Where and when (QMetal main ea8209d40): include/qmu/qmetal_unified.h:401-406,
+ * qmu_vk_consume_current_frame_signal from new_frame_signal is "the required recursive-lock signal acknowledgement and
+ * must finish before the callback returns" (it is the one QMetal display call a display callback may make
+ * synchronously); src/unified/qmu_vulkan.cpp qmu_vk_signal_current_frame (63749) merges each later signal of a source
+ * still pending in the same delivery epoch into a re-signal, with no callback, and qmu_vk_consume_current_frame_signal
+ * (63887) clears it or delivers that re-signal once.  So it is made in every delivery, refused or not, after the
+ * availability check and before the callback returns: a refused delivery that skipped it would leave that source of
+ * the Session silent for the rest of its delivery epoch (for a successor between its worker restart and RELOAD OK,
+ * still refused, after RELOAD OK too).  It takes no host work and starts nothing of the plugin's.  The context comes
+ * from the accessor qmu_session_get_vulkan (qmu_session.cpp:9804-9808: returns the Session's context, no admission,
+ * lock or state); a copy kept by the plugin could name a context a QMetal reset replaced (H-DEVLOST-B,
+ * qmu_session.cpp:36107-36148). */
+static void pvg_frame_signal_ack(PvgState *s)
+{
+    struct qmu_vulkan_ctx *vk = s->qmu_dev ? qmu_session_get_vulkan(s->qmu_dev) : NULL;
+
+    if (vk) {
+        qmu_vk_consume_current_frame_signal(vk);
+    }
+}
+
 /* fork qemu_new_frame_signal: PGDisplay newFrameEventHandler analogue */
 static void pvg_new_frame_signal(void *ctx)
 {
     PvgState *s = ctx;
-    struct qmu_vulkan_ctx *vk = NULL;
+    bool refused;
 
     if (!s) {
         return;
     }
-    if (s->qmu_dev) {
-        vk = qmu_session_get_vulkan(s->qmu_dev);
-    }
-    /* acknowledge the merged signal before the callback returns */
-    if (vk) {
-        qmu_vk_consume_current_frame_signal(vk);
-    }
-    /* D-L165-AUTONOMOUS-WORK: acknowledged as always (QMetal's callback contract), but an unavailable device queues no
-     * handler: no host work is retained */
-    if (pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
+    /* D-L165-AUTONOMOUS-WORK, D-L165-DISPATCH-ENVELOPE: the availability check comes before any Session call; the
+     * signal is acknowledged either way (pvg_frame_signal_ack); an unavailable device queues no handler and retains no
+     * host work */
+    refused = pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL);
+    pvg_frame_signal_ack(s);
+    if (refused) {
         return;
     }
     if (pvg_log_should_emit(&s->new_frame_signal_log_count)) {
         pvg_log(s, "[uniq-vgpu-ml] new_frame_signal: enqueue pending_frames=%d mmio_wait=%d\n",
                 pvg_atomic_read(&s->pending_frames), 0);
     }
-    pvg_schedule_host_bh(s, pvg_new_frame_handler_bh, s);
+    pvg_schedule_start_bh(s, PVG_INGRESS_FRAME_SIGNAL, pvg_new_frame_handler_bh, s, pvg_start_discard_none);
 }
 
 /* fork qemu_schedule_display_completion: the serial PGDisplay queue; each
@@ -2633,6 +2716,16 @@ static uint32_t *pvg_cursor_glyph_argb(const PvgCursorGlyphJob *job)
     return data;
 }
 
+/* D-L165-DISPATCH-ENVELOPE: a cursor job is a start job (it reads the Session's cursor position); refused at its
+ * dispatch, its copy is freed and the cursor stays as it was */
+static void pvg_cursor_glyph_job_free(void *opaque)
+{
+    PvgCursorGlyphJob *job = opaque;
+
+    g_free(job->pixels);
+    g_free(job);
+}
+
 static void pvg_cursor_glyph_bh(void *opaque)
 {
     PvgCursorGlyphJob *job = opaque;
@@ -2701,7 +2794,7 @@ static void pvg_cursor_glyph(void *ctx, const void *pixels, uint64_t mapped_leng
     job->hot_x = hot_x;
     job->hot_y = hot_y;
     job->sum = sum;
-    pvg_schedule_host_bh(s, pvg_cursor_glyph_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_cursor_glyph_bh, job, pvg_cursor_glyph_job_free);
 }
 
 static void pvg_cursor_show(void *ctx, uint32_t display_id, int visible)
@@ -2718,7 +2811,7 @@ static void pvg_cursor_show(void *ctx, uint32_t display_id, int visible)
     job->state = s;
     job->display_id = display_id;
     job->visible = visible != 0;
-    pvg_schedule_host_bh(s, pvg_cursor_show_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_cursor_show_bh, job, g_free);
 }
 
 static void pvg_cursor_move(void *ctx, uint32_t display_id)
@@ -2732,7 +2825,7 @@ static void pvg_cursor_move(void *ctx, uint32_t display_id)
     job = g_new0(PvgCursorJob, 1);
     job->state = s;
     job->display_id = display_id;
-    pvg_schedule_host_bh(s, pvg_cursor_move_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_cursor_move_bh, job, g_free);
 }
 
 /* ---- L152 DISP-SLOT-CURSOR-01: QMetal's per-port cursor callbacks (qmu_display_port_callbacks cursor_glyph,
@@ -2855,7 +2948,7 @@ static G_GNUC_UNUSED void pvg_cursor_glyph_port(void *ctx, uint32_t port, const 
     job->hot_x = hot_x;
     job->hot_y = hot_y;
     job->sum = sum;
-    pvg_schedule_host_bh(s, pvg_slot_cursor_glyph_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_slot_cursor_glyph_bh, job, pvg_cursor_glyph_job_free);
 }
 
 static G_GNUC_UNUSED void pvg_cursor_show_port(void *ctx, uint32_t port, int visible)
@@ -2876,7 +2969,7 @@ static G_GNUC_UNUSED void pvg_cursor_show_port(void *ctx, uint32_t port, int vis
     job->state = s;
     job->display_id = port;
     job->visible = visible != 0;
-    pvg_schedule_host_bh(s, pvg_slot_cursor_show_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_slot_cursor_show_bh, job, g_free);
 }
 
 static G_GNUC_UNUSED void pvg_cursor_move_port(void *ctx, uint32_t port)
@@ -2894,7 +2987,7 @@ static G_GNUC_UNUSED void pvg_cursor_move_port(void *ctx, uint32_t port)
     job = g_new0(PvgCursorJob, 1);
     job->state = s;
     job->display_id = port;
-    pvg_schedule_host_bh(s, pvg_slot_cursor_move_bh, job);
+    pvg_schedule_start_bh(s, PVG_INGRESS_CURSOR, pvg_slot_cursor_move_bh, job, g_free);
 }
 
 /* device loop (pvg_slot_output_release): slot `port`'s display is gone, so is its cursor: not visible, no image, a new
@@ -3067,28 +3160,42 @@ static const char *pvg_unavailable_reason(PvgState *s)
  * served (the raise/ack rule decides).  The backend report refuses nothing: it leaves out the Session's part
  * (pvg_backend_report); the reload's own guard reads nothing from the Session (pvg_reload_a64v_guard).
  *
- * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1): the same check closes every autonomous worker and
- * timer path BEFORE it takes Session work (a root acquired, a child retained, a host work invoked, a frame prepared),
- * and work it accepted before the transition is released, not run.  The paths (the class):
- *   present_tick  the present worker: the timer's expiry and a SCHEDULE's re-merge (pvg_present_merge_source_locked,
- *                 refused before the root is acquired; the timer stops), a source merged before the transition and a
- *                 queued command (released by the worker without being run; pvg_present_on_queue checks too);
- *   frame_signal  QMetal's new-frame signal, port 0 (pvg_new_frame_signal) and a slot (pvg_slot_new_frame_signal):
- *                 acknowledged to QMetal as before, then no device-loop job (no host work retained); a handler job
- *                 queued before the transition (pvg_new_frame_handler_bh, pvg_slot_frame_handler_bh) starts nothing;
- *   render        the next frame a completion would start (port 0's chain in pvg_frame_completed_bh, a slot's again in
- *                 pvg_slot_frame_completed_bh): not started, the deferred host work released.  These, with the
- *                 handlers above, are every caller of pvg_kick_display_render and pvg_slot_kick, so no render job is
- *                 made; the render workers acquire nothing (each job's host work was retained when it was made) and
- *                 run out what was queued before the transition;
- *   cursor        QMetal's cursor callbacks (glyph, show, move; port 0 and a slot): no job, nothing changed.
- * The scaler listener (scaler_transform, scaler_hello) and the INTx sample (intx_unmask_ring_rd) are refused above.
- * Not refused, by design: a completion or terminal of work accepted before the transition (pvg_frame_completed,
- * pvg_render_frame_complete, pvg_slot_frame_failed, the owned-frame done envelopes, pvg_schedule_display_completion,
- * pvg_display_live_takeover's cancel, pvg_mode_change): each runs under the host work it holds and releases it, and the
- * recovery's producer quiesce waits for that work.  The device loop, the scanout final-release thread, the log thread
- * and the quit threads take no Session work of their own.  Between a recovering reload's worker restart and its RELOAD
- * OK the successor's own signals are refused too (the device is not yet published; the guest cannot reach it). */
+ * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1) and D-L165-DISPATCH-ENVELOPE (audit decision
+ * 20261219T231809Z): the same check closes every autonomous path BEFORE it takes Session work (a root acquired, a child
+ * retained, a host work invoked, a frame prepared or encoded), at the point where the work is dispatched, not in the
+ * function it would run; work accepted before the transition is released there, not run.  Every dequeue / dispatch
+ * point of the plugin (the class):
+ *   present worker (pvg_present_thread), entry present_tick: a queued command is released without being run; a source
+ *                 merged before the transition is cancelled (its root released); the timer's expiry and a SCHEDULE's
+ *                 re-merge are refused in pvg_present_merge_source_locked before the root is acquired, and the timer
+ *                 stops (pvg_present_on_queue checks too).  The present worker's wait is the plugin's only timer;
+ *   device loop (pvg_loop_thread), entries frame_signal and cursor: a start job (pvg_schedule_start_bh: port 0's and a
+ *                 slot's new-frame handler, the cursor glyph / show / move jobs of port 0 and a slot) dequeued while
+ *                 unavailable is not run: its argument is freed (a slot's signal counted dropped), its retained host
+ *                 work released.  The device loop's other jobs run: terminals of work accepted before the transition
+ *                 (pvg_frame_completed_bh from pvg_frame_completed / pvg_render_frame_complete / a refused render job,
+ *                 pvg_slot_frame_completed_bh from pvg_slot_frame_failed / a refused render job, the owned-frame done
+ *                 envelopes with their terminal reference, QMetal's display completions), synchronous control calls,
+ *                 and the plugin-local scanout / slot-release jobs, which take no host work;
+ *   chained starts inside those terminals, entry render: port 0's chain (pvg_frame_completed_bh) and a slot's again
+ *                 (pvg_slot_frame_completed_bh) are refused immediately before their invoke, the retained host work
+ *                 released.  With the handlers above these are every caller of pvg_kick_display_render and
+ *                 pvg_slot_kick: no frame is prepared while unavailable;
+ *   render workers (pvg_render_thread), entry render: a prepared frame dequeued while unavailable is not encoded: its
+ *                 prepared reference is released and its preowned completion runs on the device loop as the frame's
+ *                 no-pixel terminal (pending_frames, a slot's busy and again: pvg_render_job_refused);
+ *   QMetal's callbacks: the new-frame signals (port 0, a slot), entry frame_signal, are checked first, acknowledged to
+ *                 QMetal in every delivery as its contract requires (pvg_frame_signal_ack: the context accessor and the
+ *                 acknowledgement, no host work), and queue nothing; the cursor callbacks, entry cursor, queue nothing
+ *                 and change nothing.  A completion or terminal callback (pvg_frame_completed, pvg_render_frame_complete,
+ *                 the owned-frame done, pvg_schedule_display_completion, pvg_display_live_takeover's cancel,
+ *                 pvg_mode_change) is not refused: it queues or runs the terminal of work QMetal accepted, under the
+ *                 host work it holds, and the recovery's producer quiesce waits for that work;
+ *   scaler listener and INTx: refused above (scaler_transform, scaler_hello, intx_unmask_ring_rd).
+ * The scanout final-release thread, the log thread and the quit threads take no Session work.  A start dispatched just
+ * before the transition runs as work accepted before it; what it queues is refused at the next dispatch point.  Between
+ * a recovering reload's worker restart and its RELOAD OK the successor's own signals are refused too (the device is not
+ * yet published; the guest cannot reach it), and acknowledged. */
 static const char *const pvg_ingress_names[PVG_INGRESS_ENTRIES] = {
     [PVG_INGRESS_UI_INFO] = "ui_info",
     [PVG_INGRESS_DISPLAY_ATTACH] = "display_attach",
@@ -6477,9 +6584,9 @@ static void pvg_slot_frame_handler_bh(void *opaque)
 
     g_free(sig);
     o->signals++;
-    /* no mode yet, or the display is gone; D-L165-AUTONOMOUS-WORK: or a handler queued before the device became
-     * unavailable (it starts no frame and retains nothing) */
-    if (!s->qmu_dev || !o->target || pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
+    /* no mode yet, or the display is gone.  D-L165-DISPATCH-ENVELOPE: a start job; one dequeued while the device is
+     * unavailable is refused at its dispatch (pvg_slot_signal_dropped) and never reaches this function */
+    if (!s->qmu_dev || !o->target) {
         o->dropped++;
         return;
     }
@@ -6493,24 +6600,36 @@ static void pvg_slot_frame_handler_bh(void *opaque)
     pvg_slot_kick(s, port);
 }
 
+/* D-L165-DISPATCH-ENVELOPE, device loop: the DISCARD of a slot's handler refused at its dispatch: the signal is counted
+ * dropped, as pvg_slot_frame_handler_bh counts one it cannot serve */
+static void pvg_slot_signal_dropped(void *opaque)
+{
+    PvgSlotSignal *sig = opaque;
+    PvgSlotOut *o = &sig->state->slot_out[sig->port];
+
+    g_free(sig);
+    o->signals++;
+    o->dropped++;
+}
+
 /* any QMetal thread, inside the Session's host work: port k's new frame signal */
 static void pvg_slot_new_frame_signal(PvgState *s, uint32_t port)
 {
-    struct qmu_vulkan_ctx *vk = s->qmu_dev ? qmu_session_get_vulkan(s->qmu_dev) : NULL;
     PvgSlotSignal *sig;
+    bool refused;
 
-    /* acknowledge the port's merged signal before the callback returns (QMetal selects the callback's source) */
-    if (vk) {
-        qmu_vk_consume_current_frame_signal(vk);
-    }
-    /* D-L165-AUTONOMOUS-WORK: acknowledged, but an unavailable device queues no handler (as port 0) */
-    if (!pvg_slot_port_ok(s, port) || pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
+    /* D-L165-AUTONOMOUS-WORK, D-L165-DISPATCH-ENVELOPE: the availability check first; the port's merged signal is
+     * acknowledged before the callback returns, refused or not (pvg_frame_signal_ack; QMetal selects the callback's
+     * source); an unavailable device queues no handler (as port 0) */
+    refused = pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL);
+    pvg_frame_signal_ack(s);
+    if (refused || !pvg_slot_port_ok(s, port)) {
         return;
     }
     sig = g_new0(PvgSlotSignal, 1);
     sig->state = s;
     sig->port = port;
-    pvg_schedule_host_bh(s, pvg_slot_frame_handler_bh, sig);
+    pvg_schedule_start_bh(s, PVG_INGRESS_FRAME_SIGNAL, pvg_slot_frame_handler_bh, sig, pvg_slot_signal_dropped);
 }
 
 /* ---- QMetal's per-port display callbacks: port 0 to its unchanged path, a slot here */
