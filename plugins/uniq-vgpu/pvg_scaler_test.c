@@ -61,6 +61,11 @@
  *        vtable's acquire slot: std::bad_alloc, as QMetal's acquire can): a hello and a transform answer 0xe00002d8,
  *        backing_lock and the gate slot released, the Session unchanged, nothing invoked or released, no executor
  *        call; then a transform and a hello are served (in a child process: a RED std::terminate ends only it).
+ *   P-15 / P-16 (finding 2) the real stop orchestration -- pvg_teardown (qdev-host's host_exit, then _exit) and the
+ *        lost-client route pvg_reset(VFU_RESET_LOST_CONN) -- with a transform in execution, the Work-zero barrier
+ *        double in the stop phase's quiesce slot and the answer held at the send (--wrap=send): ingress closed on
+ *        the route; while the answer is held the orchestration has not completed and the root host work is held;
+ *        the answer (the executor's own status) is sent before the orchestration completes; the Session unchanged.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -85,6 +90,101 @@ static int64_t now_ms(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* ---- P-15/P-16: the deterministic pause at the executor-return-to-answer boundary ----
+ * The test binary is linked with -Wl,--wrap=send (run_scaler_test.sh), so every send() of the objects linked here,
+ * the listener's answer included, goes through __wrap_send.  Armed for one seq, the first 0x14-byte record (a USC1
+ * answer: only the listener sends records of that size) with that seq waits (<= 10 s) for the test's release before
+ * it is sent: the point after the executor has returned and before its answer leaves.  Everything else passes. */
+ssize_t __real_send(int fd, const void *buf, size_t len, int flags);
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    bool armed, paused, release;
+    uint64_t seq;
+    int64_t sent_us;   /* when the held answer's send returned */
+} sp = { .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER };
+
+ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
+{
+    bool held = false;
+
+    if (len == 0x14) {
+        uint64_t seq;
+
+        memcpy(&seq, (const uint8_t *)buf + 8, 8);
+        pthread_mutex_lock(&sp.m);
+        if (sp.armed && seq == sp.seq) {
+            struct timespec until;
+
+            held = true;
+            sp.armed = false;
+            sp.paused = true;
+            pthread_cond_broadcast(&sp.c);
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 10;
+            while (!sp.release && pthread_cond_timedwait(&sp.c, &sp.m, &until) == 0) {
+            }
+            sp.paused = false;
+        }
+        pthread_mutex_unlock(&sp.m);
+    }
+    const ssize_t r = __real_send(fd, buf, len, flags);
+    if (held) {
+        pthread_mutex_lock(&sp.m);
+        sp.sent_us = now_us();
+        pthread_mutex_unlock(&sp.m);
+    }
+    return r;
+}
+
+static void sp_arm(uint64_t seq)
+{
+    pthread_mutex_lock(&sp.m);
+    sp.armed = true;
+    sp.paused = sp.release = false;
+    sp.seq = seq;
+    sp.sent_us = 0;
+    pthread_mutex_unlock(&sp.m);
+}
+
+static bool sp_wait_paused(int ms)
+{
+    const int64_t end = now_ms() + ms;
+    bool p;
+
+    do {
+        pthread_mutex_lock(&sp.m);
+        p = sp.paused;
+        pthread_mutex_unlock(&sp.m);
+        if (!p) usleep(1000);
+    } while (!p && now_ms() < end);
+    return p;
+}
+
+static void sp_release(void)
+{
+    pthread_mutex_lock(&sp.m);
+    sp.release = true;
+    pthread_cond_broadcast(&sp.c);
+    pthread_mutex_unlock(&sp.m);
+}
+
+static int64_t sp_sent_us(void)
+{
+    pthread_mutex_lock(&sp.m);
+    const int64_t t = sp.sent_us;
+    pthread_mutex_unlock(&sp.m);
+    return t;
 }
 
 /* ---- the client side (an independent encoder of the record table above) ---- */
@@ -500,12 +600,18 @@ static void part_l(const char *dir)
 
 /* ---- part P: the plugin (uniq-vgpu.c) ---- */
 static unsigned hw_acquire, hw_invoke, hw_release;
+static unsigned hw_admitted;   /* acquires that admitted a root (outstanding = hw_admitted - hw_release) */
 static bool hw_refuse;   /* the Session admits no root host work (acquire returns NULL) */
+static bool hw_closed;   /* root admission closed (the Work-zero barrier double below closes it) */
 static int hw_token;
+static pthread_mutex_t hw_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hw_c = PTHREAD_COND_INITIALIZER;
 static qmu_session_work *rec_acquire(qmu_session *s)
 {
     __atomic_add_fetch(&hw_acquire, 1, __ATOMIC_SEQ_CST);
-    return __atomic_load_n(&hw_refuse, __ATOMIC_SEQ_CST) ? NULL : (qmu_session_work *)(void *)&hw_token;
+    if (__atomic_load_n(&hw_refuse, __ATOMIC_SEQ_CST) || __atomic_load_n(&hw_closed, __ATOMIC_SEQ_CST)) return NULL;
+    __atomic_add_fetch(&hw_admitted, 1, __ATOMIC_SEQ_CST);
+    return (qmu_session_work *)(void *)&hw_token;
 }
 static void rec_invoke(qmu_session_work *w, void (*fn)(void *), void *opaque)
 {
@@ -514,9 +620,42 @@ static void rec_invoke(qmu_session_work *w, void (*fn)(void *), void *opaque)
 }
 static void rec_release(qmu_session_work *w)
 {
+    pthread_mutex_lock(&hw_m);
     __atomic_add_fetch(&hw_release, w == (qmu_session_work *)(void *)&hw_token, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&hw_c);
+    pthread_mutex_unlock(&hw_m);
 }
 static unsigned hw(unsigned *c) { return __atomic_load_n(c, __ATOMIC_SEQ_CST); }
+static unsigned hw_outstanding(void) { return hw(&hw_admitted) - hw(&hw_release); }
+
+/* P-15/P-16: the Session's Work-zero barrier, a boundary double in the vtable's
+ * qmu_session_quiesce_host_callback_producers_deferred slot.  Origin of the behaviour: QMetal main 2dc06d46f
+ * qmu_session.cpp qmu_session_quiesce_host_callback_producers (6279: begin_shutdown closes root admission) and
+ * qmu_wait_accepted_work_roots (6249: waits until no admitted root lineage is left).  Here: root admission closed
+ * (rec_acquire refuses), then a wait (<= 10 s, a timeout counted, never hidden) until no root is outstanding.
+ * The rethrow and the exit retirement are no-ops returning QMU_OK. */
+static unsigned q_entered, q_returned, q_timeouts;
+static qmu_status rec_quiesce(qmu_session *s)
+{
+    struct timespec until;
+    bool zero;
+
+    (void)s;
+    __atomic_store_n(&hw_closed, true, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&q_entered, 1, __ATOMIC_SEQ_CST);
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 10;
+    pthread_mutex_lock(&hw_m);
+    while (hw_outstanding() != 0 && pthread_cond_timedwait(&hw_c, &hw_m, &until) == 0) {
+    }
+    zero = hw_outstanding() == 0;
+    pthread_mutex_unlock(&hw_m);
+    if (!zero) __atomic_add_fetch(&q_timeouts, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&q_returned, 1, __ATOMIC_SEQ_CST);
+    return QMU_OK;
+}
+static void rec_rethrow(qmu_session *s) { (void)s; }
+static qmu_status rec_finish(qmu_session *s) { (void)s; return QMU_OK; }
 
 typedef struct {
     void *h;
@@ -706,6 +845,106 @@ static void part_admission_fault(Lib *a, const char *path)
              "exception crossed the C listener thread), %u checks, %u failed", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
              WIFSIGNALED(status) ? WTERMSIG(status) : 0, c, f);
     check(done && WIFEXITED(status) && WEXITSTATUS(status) == 0 && c == 4, what);
+}
+
+/* P-15 / P-16 (rework of audit decision 20261219T135556Z finding 2): the real stop orchestration with a transform in
+ * execution.  P-15: pvg_teardown (qdev-host's host_exit calls it, then _exit); P-16: the lost-client route,
+ * pvg_reset(VFU_RESET_LOST_CONN).  The doubles: the stand-in executor blocks until released, the Work-zero barrier
+ * double (rec_quiesce) is in the stop phase's quiesce slot, and the listener's answer is held at the send
+ * (__wrap_send).  Wanted: ingress closed on the route (the socket file gone, nothing connectable); while the
+ * executor has returned and its answer is held, the orchestration has NOT completed and the transform's root host
+ * work is still held; once released, the answer reaches the client (the executor's own status) and only then does the
+ * orchestration complete; the Session pointer is unchanged (custody: never destroyed); the barrier never timed out. */
+typedef struct { int route; int done; int64_t done_us; int rc; } StopRun;
+static void *stop_run(void *o)
+{
+    StopRun *r = o;
+
+    if (r->route == 0) {
+        pvg_teardown(&st);
+    } else {
+        r->rc = pvg_reset(&st, VFU_RESET_LOST_CONN);
+    }
+    __atomic_store_n(&r->done_us, now_us(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void stop_route(Lib *a, const char *path, int route)
+{
+    const char *name = route == 0 ? "P-15 teardown (pvg_teardown)" : "P-16 lost client (pvg_reset VFU_RESET_LOST_CONN)";
+    const uint64_t seq = 100 + (uint64_t)route;
+    char what[640];
+    uint8_t tsd[0x1b0];
+    struct stat sb;
+    Rsp r1, r2;
+
+    /* a fresh device world for the route (test-owned state the previous route's stop phase set) */
+    st.stop_phase_done = st.retired = st.exiting = false;
+    st.present_roots_stopped = st.present_worker_stop = false;
+    st.log_started = false;   /* no log thread here (pvg_teardown's pvg_log_stop joins one); lines go to stderr */
+    __atomic_store_n(&hw_closed, false, __ATOMIC_SEQ_CST);
+    const unsigned qe = hw(&q_entered), qr = hw(&q_returned), qt = hw(&q_timeouts);
+    a->vt.session_quiesce_host_callback_producers_deferred = rec_quiesce;
+    a->vt.session_rethrow_quiesce = rec_rethrow;
+    a->vt.session_finish_retirement_for_exit = rec_finish;
+    qmu_session *const dev = st.qmu_dev;
+    pvg_scaler_open(&st);
+    int fd = st.scaler ? client_ready(path) : -1;
+    tsd_pattern(tsd, (uint8_t)(0x50 + route));
+    *a->status = (int32_t)0xe00002c7u;
+    __atomic_store_n(a->release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(a->block_ms, 5000, __ATOMIC_SEQ_CST);
+    const unsigned out0 = hw_outstanding();
+    const bool sent = fd >= 0 && send_req(fd, seq, 0x51, 0x52, tsd);
+    for (int i = 0; i < 2000 && !__atomic_load_n(a->in_call, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    const bool admitted = __atomic_load_n(a->in_call, __ATOMIC_SEQ_CST) == 1 && hw_outstanding() == out0 + 1;
+    sp_arm(seq);
+    StopRun run = { .route = route };
+    pthread_t t;
+    pthread_create(&t, NULL, stop_run, &run);
+    for (int i = 0; i < 3000 && hw(&q_entered) == qe; i++) usleep(1000);
+    const bool in_barrier = hw(&q_entered) == qe + 1 && hw(&q_returned) == qr;
+    const bool gone = lstat(path, &sb) != 0 && errno == ENOENT;
+    const int probe = client(path);
+    if (probe >= 0) close(probe);
+    snprintf(what, sizeof what, "%s: a transform admitted (seq %llu, root work outstanding %u -> %u); the "
+             "orchestration reaches the Work-zero barrier with ingress closed: the socket file gone %d, a new client "
+             "refused %d", name, (unsigned long long)seq, out0, hw_outstanding(), gone ? 1 : 0, probe < 0 ? 1 : 0);
+    check(sent && admitted && out0 == 0 && in_barrier && gone && probe < 0, what);
+    /* the executor returns; its answer is held at the send */
+    __atomic_store_n(a->release, 1, __ATOMIC_SEQ_CST);
+    const bool paused = sp_wait_paused(2000);
+    usleep(300 * 1000);   /* time for an orchestration that does not wait for the answer to complete */
+    const bool held_done = __atomic_load_n(&run.done, __ATOMIC_SEQ_CST) != 0;
+    const unsigned held_out = hw_outstanding();
+    snprintf(what, sizeof what, "%s: the executor returned, its answer held at the send: the orchestration has not "
+             "completed (done %d) and the transform's root host work is still held (outstanding %u), the barrier "
+             "waits (returned %u)", name, held_done ? 1 : 0, held_out, hw(&q_returned) - qr);
+    check(paused && !held_done && held_out == 1 && hw(&q_returned) == qr, what);
+    sp_release();
+    const int got = fd >= 0 ? recv_rsp(fd, 2000, &r1) : 0;
+    for (int i = 0; i < 3000 && !__atomic_load_n(&run.done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    const bool done = __atomic_load_n(&run.done, __ATOMIC_SEQ_CST) != 0;
+    if (done) pthread_join(t, NULL);
+    const int64_t sent_us = sp_sent_us(), done_us = __atomic_load_n(&run.done_us, __ATOMIC_SEQ_CST);
+    const int eof = got == 1 ? recv_rsp(fd, 2000, &r2) : 0;
+    snprintf(what, sizeof what, "%s: released, the client gets the executor's own answer {seq %llu, 0xe00002c7} "
+             "(got %d, status 0x%08x) and then the close (%d); the orchestration completes after the send (send "
+             "returned %lld us before the end; done %d); no root work outstanding (%u), the barrier never timed out "
+             "(%u), the Session unchanged", name, (unsigned long long)seq, got, got == 1 ? (uint32_t)r1.status : 0u,
+             eof, (long long)(done_us - sent_us), done ? 1 : 0, hw_outstanding(), hw(&q_timeouts) - qt);
+    check(got == 1 && rsp_is(&r1, seq, (int32_t)0xe00002c7u) && eof == -1 && done && sent_us > 0 &&
+          sent_us <= done_us && hw_outstanding() == 0 && hw(&q_timeouts) == qt && st.qmu_dev == dev && !st.scaler,
+          what);
+    if (!done) {
+        pthread_detach(t);   /* still blocked: reported above; the process ends with the test */
+    }
+    if (st.scaler) {
+        pvg_scaler_close(&st);   /* a route that left the listener open (RED): no listener for the next case */
+    }
+    if (fd >= 0) close(fd);
+    __atomic_store_n(a->block_ms, 0, __ATOMIC_SEQ_CST);
 }
 
 static void part_p(const char *dir)
@@ -963,6 +1202,10 @@ static void part_p(const char *dir)
 
     /* P-14 the admission throws (a child process; see part_admission_fault) */
     part_admission_fault(&a, path);
+
+    /* P-15 / P-16 the real stop orchestration with a transform in execution (see stop_route) */
+    stop_route(&a, path, 0);
+    stop_route(&a, path, 1);
 }
 
 /* P-09: real libraries (paths may be empty: the case is then not run, and says so) */

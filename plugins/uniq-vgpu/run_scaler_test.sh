@@ -17,6 +17,7 @@ stub() {   # stub NAME [extra sources]
 }
 stub sc_new plugins/uniq-vgpu/stub_scaler.c
 stub sc_old
+# P-15/P-16: -Wl,--wrap=send (below) routes the listener's answers through the test's __wrap_send (a held send).
 # P-14: the throwing acquire double (C++, test-only)
 c++ -O1 -g -Wall -ffunction-sections -fdata-sections -c plugins/uniq-vgpu/stub_throw_acquire.cpp \
   -o "$output_dir/stub_throw_acquire.o"
@@ -29,7 +30,7 @@ cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -Wno-unused-function -ffunction
   plugins/uniq-vgpu/pvg-scaler.c plugins/uniq-vgpu/pvg-memory.c plugins/uniq-vgpu/pvg-process-vm.c \
   plugins/uniq-vgpu/pvg-dmabuf.c plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-display-size.c \
   plugins/uniq-vgpu/pvg-gpu-select.c "$output_dir/pvg-admit.o" "$output_dir/stub_throw_acquire.o" \
-  -Wl,--gc-sections -L"$vfu_prefix/lib" -Wl,-rpath,"$vfu_prefix/lib" -lvfio-user \
+  -Wl,--gc-sections -Wl,--wrap=send -L"$vfu_prefix/lib" -Wl,-rpath,"$vfu_prefix/lib" -lvfio-user \
   $(pkg-config --libs glib-2.0) -ldl -lm -lstdc++
 # P-09 (optional): SCALER_REAL_LIBMLAPI = a libmlapi.so with qmu_scaler_execute_v1, SCALER_OLD_LIBMLAPI = one without
 # (each with its dependencies resolvable, e.g. by its RUNPATH); /dev/dri is the caller's to hide (no Session is made).
