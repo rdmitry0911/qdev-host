@@ -24,6 +24,10 @@
  * Elite the measured 12-17 (VM102 GravityMark 3559 vs 3429 on 6-17 and 3378-3427 unpinned; the translate thread moved
  * between the clusters on 6-17).  Every qdev-host of one host takes the same group: give a second instance its own
  * QDEV_CPU_AFFINITY.
+ * Inputs: a sysfs record is used only when read to its end (up to CPU_AFFINITY_RECORD bytes, every canonical cpulist
+ * of CPU IDs below CPU_SETSIZE) and, for a mask, only when it is a valid cpulist (cpu_affinity_parse_list: no trailing
+ * comma, no empty item, digits only); an incomplete record leaves the set unchanged and is logged.  Lists are parsed
+ * from their whole text; log lines show them as display text, abbreviated with "..." (never parsed).
  * Header only (the other qdev-host.c test builds include qdev-host.c and need no new object); needs _GNU_SOURCE before
  * the first system header (cpu_set_t).
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -36,91 +40,152 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CPU_AFFINITY_TEXT 256
+#define CPU_AFFINITY_TEXT 256   /* display text only (log lines); never parsed */
+/* an input record: a canonical cpulist of CPU IDs below CPU_SETSIZE (each CPU at most once, ascending) takes at most
+ * 5 bytes per CPU ("1023," or a share of "a-b,"), so 8 * CPU_SETSIZE holds every one with room; a longer record is
+ * incomplete (review decision 20261219T173058Z: the 255-byte fgets prefix of a sparse online list was taken as the
+ * list) */
+#define CPU_AFFINITY_RECORD (8 * CPU_SETSIZE)
 
 typedef struct cpu_affinity_plan {
     bool set;                          /* true: sched_setaffinity(want), then log "cpu affinity <result> (<why>)" */
     cpu_set_t want;
-    char list[CPU_AFFINITY_TEXT];      /* set: the list as given or read (the failure line names it) */
+    char list[CPU_AFFINITY_TEXT];      /* set: the list as given or read, display text (the failure line names it) */
     char why[2 * CPU_AFFINITY_TEXT];   /* set: the reason */
     char msg[5 * CPU_AFFINITY_TEXT];   /* !set: the line to log; "" = none (a host the rules do not apply to) */
 } cpu_affinity_plan_t;
 
-/* "0-11" / "0-5,8,10-11", the kernel's cpulist format; false if malformed or empty */
+/* where the records come from: ROOT ("" = /sys) and the first record that was read incomplete ("" = none) */
+typedef struct cpu_affinity_src {
+    const char *root;
+    char incomplete[CPU_AFFINITY_TEXT];
+} cpu_affinity_src_t;
+
+/* one decimal CPU ID below CPU_SETSIZE at *S (digits only: no sign, no space); *S moves past it */
+static inline bool cpu_affinity_id(const char **s, unsigned long *v)
+{
+    const char *p = *s;
+    unsigned long x = 0;
+    if (*p < '0' || *p > '9') return false;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        x = x * 10 + (unsigned long)(*p - '0');
+        if (x >= CPU_SETSIZE) return false;
+    }
+    *s = p;
+    *v = x;
+    return true;
+}
+
+/* the kernel's cpulist grammar ("0-11", "0-5,8,10-11"): ITEM (',' ITEM)*, ITEM = ID | ID '-' ID with the first <= the
+ * second, IDs decimal below CPU_SETSIZE, then at most one final newline and nothing after it.  false if malformed or
+ * empty (a trailing comma, an empty item, a sign or a space included) */
 static inline bool cpu_affinity_parse_list(const char *s, cpu_set_t *set)
 {
     CPU_ZERO(set);
-    while (*s && *s != '\n') {
-        char *end;
-        unsigned long a = strtoul(s, &end, 10), b = a;
-        if (end == s) return false;
-        if (*end == '-') {
-            s = end + 1;
-            b = strtoul(s, &end, 10);
-            if (end == s || b < a) return false;
+    for (;;) {
+        unsigned long a, b;
+        if (!cpu_affinity_id(&s, &a)) return false;
+        b = a;
+        if (*s == '-') {
+            s++;
+            if (!cpu_affinity_id(&s, &b) || b < a) return false;
         }
-        if (b >= CPU_SETSIZE) return false;
         for (unsigned long c = a; c <= b; c++) CPU_SET(c, set);
-        s = end;
-        if (*s == ',') s++;
-        else if (*s && *s != '\n') return false;
+        if (*s == ',') {
+            s++;
+            continue;
+        }
+        if (*s == '\n') s++;
+        return *s == 0;
     }
-    return CPU_COUNT(set) > 0;
 }
 
+/* SET as a cpulist in BUF, display text: one that does not fit ends in "..." (the mask itself is never cut) */
 static inline void cpu_affinity_format_list(const cpu_set_t *set, char *buf, size_t len)
 {
     size_t n = 0;
+    if (!len) return;
     buf[0] = 0;
-    for (int c = 0; c < CPU_SETSIZE && n < len; c++) {
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        char item[32];
+        int e = c, more = 0, k;
         if (!CPU_ISSET(c, set)) continue;
-        int e = c;
         while (e + 1 < CPU_SETSIZE && CPU_ISSET(e + 1, set)) e++;
-        if (e > c) n += snprintf(buf + n, len - n, "%s%d-%d", n ? "," : "", c, e);
-        else       n += snprintf(buf + n, len - n, "%s%d", n ? "," : "", c);
+        for (int d = e + 1; d < CPU_SETSIZE && !more; d++) more = CPU_ISSET(d, set);
+        if (e > c) k = snprintf(item, sizeof(item), "%s%d-%d", n ? "," : "", c, e);
+        else       k = snprintf(item, sizeof(item), "%s%d", n ? "," : "", c);
+        if (n + (size_t)k + (more ? 3 : 0) >= len) {   /* this item (and room for "..." after it) does not fit */
+            if (len > 3) snprintf(buf + (n + 3 < len ? n : len - 4), 4, "...");
+            return;
+        }
+        memcpy(buf + n, item, (size_t)k + 1);
+        n += (size_t)k;
         c = e;
     }
 }
 
-/* the first line of ROOT + PATH without its newline; false if it cannot be opened or is empty */
-static inline bool cpu_affinity_read(const char *root, const char *path, char *buf, size_t len)
+/* TEXT as display text in DST: one that does not fit ends in "..." */
+static inline void cpu_affinity_display(char *dst, size_t len, const char *text)
+{
+    size_t n = strlen(text);
+    if (n < len) {
+        memcpy(dst, text, n + 1);
+    } else if (len > 3) {
+        memcpy(dst, text, len - 4);
+        memcpy(dst + len - 4, "...", 4);
+    } else if (len) {
+        dst[0] = 0;
+    }
+}
+
+/* the record SRC->root + PATH in BUF (CPU_AFFINITY_RECORD bytes), its one final newline dropped: true only for a
+ * complete, non-empty record (the whole file read to its end).  A longer record is noted in SRC->incomplete (the
+ * planner then leaves the set unchanged and logs it); an unreadable file or one with a NUL byte is false */
+static inline bool cpu_affinity_read(cpu_affinity_src_t *src, const char *path, char *buf)
 {
     char full[512];
-    if ((size_t)snprintf(full, sizeof(full), "%s%s", root ? root : "", path) >= sizeof(full)) return false;
+    if ((size_t)snprintf(full, sizeof(full), "%s%s", src->root ? src->root : "", path) >= sizeof(full)) return false;
     FILE *f = fopen(full, "r");
     if (!f) return false;
-    bool ok = fgets(buf, (int)len, f) != NULL;
+    size_t n = fread(buf, 1, CPU_AFFINITY_RECORD - 1, f);
+    bool longer = n == CPU_AFFINITY_RECORD - 1 && fgetc(f) != EOF, err = ferror(f) != 0;
     fclose(f);
-    if (ok) buf[strcspn(buf, "\n")] = 0;
-    return ok;
+    buf[n] = 0;
+    if (longer) {
+        if (!src->incomplete[0]) cpu_affinity_display(src->incomplete, sizeof(src->incomplete), path);
+        return false;
+    }
+    if (err || !n || strlen(buf) != n) return false;
+    if (buf[n - 1] == '\n') buf[--n] = 0;
+    return n > 0;
 }
 
 /* cpu_affinity_read of a printf-formatted PATH */
-static inline bool cpu_affinity_readf(const char *root, char *buf, size_t len, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static inline bool cpu_affinity_readf(const char *root, char *buf, size_t len, const char *fmt, ...)
+static inline bool cpu_affinity_readf(cpu_affinity_src_t *src, char *buf, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static inline bool cpu_affinity_readf(cpu_affinity_src_t *src, char *buf, const char *fmt, ...)
 {
     char path[256];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(path, sizeof(path), fmt, ap);
     va_end(ap);
-    return n > 0 && (size_t)n < sizeof(path) && cpu_affinity_read(root, path, buf, len);
+    return n > 0 && (size_t)n < sizeof(path) && cpu_affinity_read(src, path, buf);
 }
 
 enum { CPU_AFFINITY_CAP_UNKNOWN, CPU_AFFINITY_CAP_SYMMETRIC, CPU_AFFINITY_CAP_ASYMMETRIC };
 
 /* the online CPUs (*ONLINE; cpu/online) and their cpu_capacity: the max-capacity ones in *FAST, the range in *MIN and
  * *MAX.  UNKNOWN when cpu/online, or the cpu_capacity of any online CPU, cannot be read */
-static inline int cpu_affinity_capacity(const char *root, cpu_set_t *online, cpu_set_t *fast, unsigned long *min,
-                                        unsigned long *max)
+static inline int cpu_affinity_capacity(cpu_affinity_src_t *src, cpu_set_t *online, cpu_set_t *fast,
+                                        unsigned long *min, unsigned long *max)
 {
     static const char sys[] = "/sys/devices/system/cpu";
-    char buf[CPU_AFFINITY_TEXT];
+    char buf[CPU_AFFINITY_RECORD];
     unsigned long cap[CPU_SETSIZE];
 
     CPU_ZERO(fast);
-    if (!cpu_affinity_readf(root, buf, sizeof(buf), "%s/online", sys) || !cpu_affinity_parse_list(buf, online)) {
+    if (!cpu_affinity_readf(src, buf, "%s/online", sys) || !cpu_affinity_parse_list(buf, online)) {
         CPU_ZERO(online);
         return CPU_AFFINITY_CAP_UNKNOWN;
     }
@@ -129,9 +194,10 @@ static inline int cpu_affinity_capacity(const char *root, cpu_set_t *online, cpu
     for (int c = 0; c < CPU_SETSIZE; c++) {
         char *end;
         if (!CPU_ISSET(c, online)) continue;
-        if (!cpu_affinity_readf(root, buf, sizeof(buf), "%s/cpu%d/cpu_capacity", sys, c)) return CPU_AFFINITY_CAP_UNKNOWN;
+        if (!cpu_affinity_readf(src, buf, "%s/cpu%d/cpu_capacity", sys, c)) return CPU_AFFINITY_CAP_UNKNOWN;
+        if (buf[0] < '0' || buf[0] > '9') return CPU_AFFINITY_CAP_UNKNOWN;
         cap[c] = strtoul(buf, &end, 10);
-        if (end == buf || *end) return CPU_AFFINITY_CAP_UNKNOWN;
+        if (*end) return CPU_AFFINITY_CAP_UNKNOWN;
         if (cap[c] < *min) *min = cap[c];
         if (cap[c] > *max) *max = cap[c];
     }
@@ -142,19 +208,18 @@ static inline int cpu_affinity_capacity(const char *root, cpu_set_t *online, cpu
 
 /* the cache group of CPU C (see the header comment) in *G with its kind: the cache level (*LEVEL > 0), or 0 for
  * topology/cluster_cpus_list; false if neither can be read */
-static inline bool cpu_affinity_group(const char *root, int c, cpu_set_t *g, int *level)
+static inline bool cpu_affinity_group(cpu_affinity_src_t *src, int c, cpu_set_t *g, int *level)
 {
     static const char sys[] = "/sys/devices/system/cpu";
-    char buf[CPU_AFFINITY_TEXT], type[32];
+    char buf[CPU_AFFINITY_RECORD];
     int top = 0;
 
     for (int i = 0; i < 16; i++) {   /* cache/index0.. are numbered without a gap */
         cpu_set_t s;
-        if (!cpu_affinity_readf(root, buf, sizeof(buf), "%s/cpu%d/cache/index%d/level", sys, c, i)) break;
+        if (!cpu_affinity_readf(src, buf, "%s/cpu%d/cache/index%d/level", sys, c, i)) break;
         int lv = atoi(buf);
-        if (cpu_affinity_readf(root, type, sizeof(type), "%s/cpu%d/cache/index%d/type", sys, c, i) &&
-            !strcmp(type, "Instruction")) continue;
-        if (lv > top && cpu_affinity_readf(root, buf, sizeof(buf), "%s/cpu%d/cache/index%d/shared_cpu_list", sys, c, i) &&
+        if (cpu_affinity_readf(src, buf, "%s/cpu%d/cache/index%d/type", sys, c, i) && !strcmp(buf, "Instruction")) continue;
+        if (lv > top && cpu_affinity_readf(src, buf, "%s/cpu%d/cache/index%d/shared_cpu_list", sys, c, i) &&
             cpu_affinity_parse_list(buf, &s)) {
             top = lv;
             *g = s;
@@ -165,13 +230,13 @@ static inline bool cpu_affinity_group(const char *root, int c, cpu_set_t *g, int
         return true;
     }
     *level = 0;
-    return cpu_affinity_readf(root, buf, sizeof(buf), "%s/cpu%d/topology/cluster_cpus_list", sys, c) &&
-           cpu_affinity_parse_list(buf, g);
+    return cpu_affinity_readf(src, buf, "%s/cpu%d/topology/cluster_cpus_list", sys, c) && cpu_affinity_parse_list(buf, g);
 }
 
 /* CAND split into cache groups: their number (0 if a candidate has no group), the group of the highest-numbered
  * candidate (within CAND) in *PICK, the groups' kind in KIND ("L2", "L3", "cluster"; "cache" if they differ) */
-static inline int cpu_affinity_split(const char *root, const cpu_set_t *cand, cpu_set_t *pick, char *kind, size_t klen)
+static inline int cpu_affinity_split(cpu_affinity_src_t *src, const cpu_set_t *cand, cpu_set_t *pick, char *kind,
+                                     size_t klen)
 {
     cpu_set_t left = *cand;
     int top = -1, n = 0, kl = -1;
@@ -183,7 +248,7 @@ static inline int cpu_affinity_split(const char *root, const cpu_set_t *cand, cp
         cpu_set_t g;
         int lv;
         if (!CPU_ISSET(c, &left)) continue;
-        if (!cpu_affinity_group(root, c, &g, &lv)) return 0;
+        if (!cpu_affinity_group(src, c, &g, &lv)) return 0;
         CPU_SET(c, &g);
         CPU_AND(&g, &g, cand);
         for (int d = 0; d < CPU_SETSIZE; d++)
@@ -205,7 +270,8 @@ static inline void cpu_affinity_plan(const char *root, const char *env, const cp
                                      long online, cpu_affinity_plan_t *p)
 {
     const char *why = "QDEV_CPU_AFFINITY", *opt = "";
-    char have[CPU_AFFINITY_TEXT], pcores[CPU_AFFINITY_TEXT], from[CPU_AFFINITY_TEXT + 64], kind[16];
+    char have[CPU_AFFINITY_TEXT], pcores[CPU_AFFINITY_RECORD], from[CPU_AFFINITY_TEXT + 64], kind[16];
+    cpu_affinity_src_t src = { .root = root, .incomplete = "" };
     cpu_set_t cand, onl, pick;
     bool cluster = env && !strcmp(env, "cluster");
     int groups;
@@ -220,19 +286,30 @@ static inline void cpu_affinity_plan(const char *root, const char *env, const cp
         return;
     }
     cpu_affinity_format_list(cur, have, sizeof(have));
-    bool hybrid = cpu_affinity_read(root, "/sys/devices/cpu_core/cpus", pcores, sizeof(pcores));   /* P-cores; only on a hybrid CPU */
-    if ((env && *env && !cluster) || (hybrid && !cluster)) {
-        if (env && *env) {
-            snprintf(p->list, sizeof(p->list), "%s", env);
-        } else {
-            snprintf(p->list, sizeof(p->list), "%s", pcores);
-            if (CPU_COUNT(cur) < online) {
-                snprintf(p->msg, sizeof(p->msg), "cpu affinity %s kept (already restricted; P-cores %s)", have, p->list);
-                return;
-            }
-            why = "P-cores, /sys/devices/cpu_core/cpus";
+    if (env && *env && !cluster) {   /* an explicit list: parsed from the whole text, shown as display text */
+        cpu_affinity_display(p->list, sizeof(p->list), env);
+        if (!cpu_affinity_parse_list(env, &p->want)) {
+            snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged: bad cpu list '%s' (%s)", p->list, why);
+            return;
         }
-        if (!cpu_affinity_parse_list(p->list, &p->want)) {
+        snprintf(p->why, sizeof(p->why), "%s", why);
+        p->set = true;
+        return;
+    }
+    bool hybrid = cpu_affinity_read(&src, "/sys/devices/cpu_core/cpus", pcores);   /* P-cores; only on a hybrid CPU */
+    if (src.incomplete[0]) {
+        snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged (incomplete sysfs record %s: over %d bytes)",
+                 src.incomplete, CPU_AFFINITY_RECORD - 1);
+        return;
+    }
+    if (hybrid) cpu_affinity_display(p->list, sizeof(p->list), pcores);
+    if (hybrid && !cluster) {
+        if (CPU_COUNT(cur) < online) {
+            snprintf(p->msg, sizeof(p->msg), "cpu affinity %s kept (already restricted; P-cores %s)", have, p->list);
+            return;
+        }
+        why = "P-cores, /sys/devices/cpu_core/cpus";
+        if (!cpu_affinity_parse_list(pcores, &p->want)) {
             snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged: bad cpu list '%s' (%s)", p->list, why);
             return;
         }
@@ -246,13 +323,18 @@ static inline void cpu_affinity_plan(const char *root, const char *env, const cp
     if (hybrid) {
         if (!cpu_affinity_parse_list(pcores, &cand)) {
             snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged: bad cpu list '%s' (%sP-cores, /sys/devices/cpu_core/cpus)",
-                     pcores, opt);
+                     p->list, opt);
             return;
         }
-        snprintf(from, sizeof(from), "P-cores %s (/sys/devices/cpu_core/cpus)", pcores);
+        snprintf(from, sizeof(from), "P-cores %s (/sys/devices/cpu_core/cpus)", p->list);
     } else {
         unsigned long min = 0, max = 0;
-        int cap = cpu_affinity_capacity(root, &onl, &cand, &min, &max);
+        int cap = cpu_affinity_capacity(&src, &onl, &cand, &min, &max);
+        if (src.incomplete[0]) {
+            snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged (incomplete sysfs record %s: over %d bytes)",
+                     src.incomplete, CPU_AFFINITY_RECORD - 1);
+            return;
+        }
         if (cap == CPU_AFFINITY_CAP_ASYMMETRIC) {
             cpu_affinity_format_list(&cand, p->list, sizeof(p->list));
             snprintf(from, sizeof(from), "max cpu_capacity %lu, min %lu: %s", max, min, p->list);
@@ -270,7 +352,12 @@ static inline void cpu_affinity_plan(const char *root, const char *env, const cp
 
     /* one cache group of them */
     CPU_ZERO(&pick);
-    groups = cpu_affinity_split(root, &cand, &pick, kind, sizeof(kind));
+    groups = cpu_affinity_split(&src, &cand, &pick, kind, sizeof(kind));
+    if (src.incomplete[0]) {
+        snprintf(p->msg, sizeof(p->msg), "cpu affinity unchanged (incomplete sysfs record %s: over %d bytes)",
+                 src.incomplete, CPU_AFFINITY_RECORD - 1);
+        return;
+    }
     p->want = groups > 1 ? pick : cand;
     if (!groups) snprintf(p->why, sizeof(p->why), "%s%s; cache groups unknown", opt, from);
     else if (groups == 1) snprintf(p->why, sizeof(p->why), "%s%s; one %s group", opt, from, kind);
