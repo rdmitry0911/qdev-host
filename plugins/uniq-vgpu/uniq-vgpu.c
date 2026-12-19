@@ -2990,7 +2990,7 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
 {
     static bool reported;
 
-    if (!s->retired && !__atomic_load_n(&s->reset_unavailable, __ATOMIC_ACQUIRE) && s->qmu_dev) {
+    if (!s->retired && !__atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE) && s->qmu_dev) {
         *owner = pvg_host_work_ref(s, true);
         if (owner->work) {
             return true;
@@ -2998,14 +2998,33 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
     }
     if (!reported) {
         reported = true;
-        pvg_log(s, "[uniq-vgpu-ml][mmio][ERROR] access after the device stopped or a refused reset; "
-                "reads return all-ones, writes are dropped\n");
+        pvg_log(s, "[uniq-vgpu-ml][mmio][ERROR] access after the device stopped or became unavailable (a refused "
+                "reset or a failed reload); reads return all-ones, writes are dropped\n");
     }
     return false;
 }
 
-/* D-QDEV-RESET-FAILED-REARM: a device a refused reset left unavailable (pvg_reset) serves the guest again only when a
- * successor Session serves it: called at exactly the reload's two successful-successor terminals,
+/* the reason the device is unavailable (pvg_device_unavailable), a static token */
+static const char *pvg_unavailable_reason(PvgState *s)
+{
+    const char *reason = __atomic_load_n(&s->unavailable_reason, __ATOMIC_ACQUIRE);
+
+    return reason ? reason : "reset_failed";
+}
+
+/* D-QDEV-RESET-FAILED-REARM, D-L165-RELOAD-PARTIAL-SESSION: the one way the device stops serving the guest, for a
+ * refused reset (pvg_reset, "reset_failed") and a failed reload (pvg_reload_unavailable, "reload_failed"):
+ * pvg_mmio_admit refuses guest MMIO and pvg_qmetal_device_reset refuses a guest reset before any Session call, whatever
+ * Session pointer is installed.  The caller logs the phase=device_unavailable line.  REASON: a static token. */
+static void pvg_device_unavailable(PvgState *s, const char *reason)
+{
+    __atomic_store_n(&s->unavailable_reason, reason, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->device_unavailable, true, __ATOMIC_RELEASE);
+}
+
+/* D-QDEV-RESET-FAILED-REARM: a device a refused reset or a failed reload left unavailable (pvg_device_unavailable)
+ * serves the guest again only when a successor Session serves it: called at exactly the reload's two
+ * successful-successor terminals,
  * pvg_backend_reload_body_path's "RELOAD #n OK" and its "ROLLBACK OK" (the previous library re-created and resumed),
  * each after the Session's whole setup (pvg_create_session) and the worker restart or the state hand-over.  Never at
  * a Session's creation: pvg_create_session can still fail after it installs s->qmu_dev (the configured mode list,
@@ -3014,9 +3033,11 @@ static bool pvg_mmio_admit(PvgState *s, PvgHostWork *owner)
  * reset, which the successor serves. */
 static void pvg_successor_available(PvgState *s, const char *terminal)
 {
-    if (__atomic_exchange_n(&s->reset_unavailable, false, __ATOMIC_ACQ_REL)) {
+    const char *reason = pvg_unavailable_reason(s);
+
+    if (__atomic_exchange_n(&s->device_unavailable, false, __ATOMIC_ACQ_REL)) {
         pvg_log(s, "[uniq-vgpu-ml] DEVICE_RESET_LIFECYCLE phase=device_available (%s): a successor Session serves "
-                "the guest; guest MMIO is admitted again\n", terminal);
+                "the guest (unavailable since reason=%s); guest MMIO is admitted again\n", terminal, reason);
     }
 }
 
@@ -4982,9 +5003,9 @@ static int pvg_qmetal_device_reset(PvgState *s, vfu_reset_type_t type)
                 "qmu_session_reset_for_device_reset; the PGDevice reset is NOT applied\n", (int)type);
         return PVG_RESET_NO_ENTRY;
     }
-    if (__atomic_load_n(&s->reset_unavailable, __ATOMIC_ACQUIRE)) {
-        pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] type=%d: the device is unavailable since an earlier refused reset; "
-                "QMetal reset not applied\n", (int)type);
+    if (__atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)) {
+        pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] type=%d: the device is unavailable (reason=%s, an earlier refused "
+                "reset or failed reload); QMetal reset not applied\n", (int)type, pvg_unavailable_reason(s));
         return PVG_RESET_UNAVAILABLE;
     }
     if (!pvg_mmio_admit(s, &owner)) {
@@ -5086,14 +5107,19 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
              * vfio_pci_write_config).  No re-arm; guest MMIO stays refused (pvg_mmio_admit) until a successor Session
              * serves the guest (a reload's successful terminal, pvg_successor_available); the Session itself is left
              * as it is (it already refuses guest work). */
-            __atomic_store_n(&s->reset_unavailable, true, __ATOMIC_RELEASE);
+            /* an unavailable device keeps the reason it became unavailable for (a refused reset or a failed reload) */
+            const char *reason = __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE) ? pvg_unavailable_reason(s)
+                                                                                          : "reset_failed";
+
+            pvg_device_unavailable(s, reason);
             pvg_log(s, "[uniq-vgpu-ml][reset][ERROR] DEVICE_RESET_LIFECYCLE type=%d qmu_status=%d%s "
-                    "phase=device_unavailable: the QMetal Session cannot serve the guest; the firmware identity is "
-                    "not re-armed; %s\n", (int)type, status,
+                    "phase=device_unavailable reason=%s: the QMetal Session cannot serve the guest; the firmware "
+                    "identity is not re-armed; %s\n", (int)type, status,
                     status == PVG_RESET_NO_ENTRY      ? " (no qmu_session_reset_for_device_reset)"
                     : status == PVG_RESET_STOPPED     ? " (device stopped)"
-                    : status == PVG_RESET_UNAVAILABLE ? " (unavailable since an earlier refused reset)"
+                    : status == PVG_RESET_UNAVAILABLE ? " (the device is unavailable)"
                                                       : "",
+                    reason,
                     status == PVG_RESET_STOPPED ? "the stopped device serves no guest"
                                                 : "a successor Session (device-reload) is required");
             errno = EIO;
@@ -7268,6 +7294,45 @@ static int pvg_backend_reload_body(PvgState *s, const char *target, int reset)
     return r;
 }
 
+/* D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19, extending D-QDEV-RESET-FAILED-REARM r2): every exit of
+ * pvg_backend_reload_body_path is one of three outcomes.
+ *   RELOAD OK    the successor serves (set up, resumed or its workers restarted): returns 0;
+ *   ROLLBACK OK  the successor could not take the suspend state; the previous library, re-created and resumed from
+ *                it, serves: returns the successor's error, last_reload_error names the rollback;
+ *   unavailable  any other exit after the previous Session stopped serving as it was (willSuspend accepted, or the
+ *                stop phase begun): this function.  The device becomes unavailable as after a refused reset
+ *                (pvg_device_unavailable: guest MMIO refused, a guest reset -1 EIO before any Session call, whatever
+ *                Session pointer is left installed - the previous one with its producers quiesced, or a successor's
+ *                or a rollback's partial one), one phase=device_unavailable line with reason=reload_failed and the
+ *                stage, and last_reload_error names it, which the host's reply carries (qdev-host reload_reply, "err
+ *                reload: <errno> (<last_reload_error>)").  The host's plugin_resume after the reload (pvg_resume:
+ *                guest-memory table and IRQ gate) calls nothing in the Session.  A later reload reaching either
+ *                successful terminal recovers the device (pvg_successor_available).
+ * A reload refused before that point (a malformed target, the scaler drain, the preload, willSuspend) changes nothing:
+ * the current Session keeps serving if it served, and an unavailable device stays unavailable. */
+static int pvg_reload_unavailable(PvgState *s, int r, const char *stage, const char *new_path)
+{
+    char prior[sizeof s->last_reload_error];
+
+    g_strlcpy(prior, s->last_reload_error, sizeof prior);
+    pvg_device_unavailable(s, "reload_failed");
+    g_snprintf(s->last_reload_error, sizeof s->last_reload_error, "device unavailable: %s failed (%s)%s%s", stage,
+               strerror(-r), prior[0] ? "; " : "", prior);
+    pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] DEVICE_RESET_LIFECYCLE phase=device_unavailable reason=reload_failed "
+            "stage=%s error=%d: the reload of %s failed after the previous Session stopped serving; guest MMIO is "
+            "refused and a guest reset is refused (-1 EIO) without reaching a Session; a successful reload or "
+            "rollback recovers the device\n", stage, r, new_path);
+    return r;
+}
+
+/* the log tail of a reload refused before any change */
+static const char *pvg_reload_unchanged(PvgState *s)
+{
+    return __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)
+               ? "nothing changed: the device stays unavailable"
+               : "the current Session continues unchanged";
+}
+
 static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int reset, const char *gpu)
 {
     void *blob = NULL;
@@ -7294,7 +7359,7 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     if (r) {
         if (s->qmu_dev) {
             pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK: reload of %s refused before any teardown (%s): "
-                    "the current Session (%s) continues unchanged\n", new_path, s->last_reload_error,
+                    "%s (%s)\n", new_path, s->last_reload_error, pvg_reload_unchanged(s),
                     s->qmu_path ? s->qmu_path : "?");
         } else {
             pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] reload of %s refused (%s): the device was already "
@@ -7319,7 +7384,7 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
              * DISCRIMINATOR).  The caller replies "err reload: Device or resource busy"; use a cold
              * restart to change the library. */
             pvg_log(s, "[uniq-vgpu-ml][reload] suspend refused (%d) by the loaded library: reload of %s "
-                    "refused, the current Session continues unchanged (cold restart to change it)\n", q, new_path);
+                    "refused, %s (cold restart to change it)\n", q, new_path, pvg_reload_unchanged(s));
             pthread_mutex_unlock(&s->backing_lock);
             return -EBUSY;
         }
@@ -7360,12 +7425,16 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
         }
     }
 
+    /* From here the previous Session no longer serves as it was (it is suspended, or its stop phase begins): every
+     * exit below is RELOAD OK, ROLLBACK OK or unavailable (pvg_reload_unavailable). */
     /* On a re-entry after a FAILED reload the Session is already NULL (dead
      * device): skip the stop + teardown and go straight to loading a (rollback)
      * instance.  Otherwise do the reversible quiesce + symmetric teardown. */
     if (s->qmu_dev) {
         r = pvg_stop_phase_reversible(s);
         if (r) {
+            /* the previous Session stays installed with its present roots closed (and suspended, with a state) */
+            (void)pvg_reload_unavailable(s, r, "stop_phase", new_path);
             pthread_mutex_unlock(&s->backing_lock);
             g_free(blob);
             g_free(old_path);
@@ -7389,7 +7458,9 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     s->reload_gpu_selector = gpu;
     r = pvg_reload_adopt_and_create(s, new_path, pre_ns, &pre_vt, pre_lmid);
     s->reload_gpu_selector = NULL;
+    const char *stage = "session_create";   /* the step an unavailable exit below names */
     if (!r && blob) {
+        stage = "state_handover";
         r = pvg_resume_from_blob(s, blob, blob_len, new_path);   /* starts the workers itself */
         if (r && old_path) {
             /* Rollback (plan section 3 step 5): B refused the state; re-create A and
@@ -7407,10 +7478,15 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
                 s->qmu_path = g_strdup(old_path);
                 pvg_log(s, "[uniq-vgpu-ml][reload] ROLLBACK OK: %s resumed, reload of %s refused\n",
                         old_path, new_path);
+                /* the reason first: last_reload_error is 512 bytes, so a long path is what gets cut */
+                g_snprintf(s->last_reload_error, sizeof(s->last_reload_error),
+                           "rolled back: the successor could not resume the suspend state (%s); the previous "
+                           "library serves: %s (refused: %s)", strerror(-r), old_path, new_path);
                 /* the rollback's successful-successor terminal: set up, workers restarted, resumed (didResume) */
                 pvg_successor_available(s, "rollback");
             } else {
                 pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
+                (void)pvg_reload_unavailable(s, rb, "rollback", new_path);
             }
             pthread_mutex_unlock(&s->backing_lock);
             g_free(blob);
@@ -7419,10 +7495,13 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
         }
     }
     if (r) {
+        /* the successor's setup failed (no Session, or a partial one installed), or its state hand-over failed with
+         * no previous library to roll back to */
+        (void)pvg_reload_unavailable(s, r, stage, new_path);
         pthread_mutex_unlock(&s->backing_lock);
         g_free(blob);
         g_free(old_path);
-        return r;   /* device dead; caller rolls back */
+        return r;   /* device unavailable; a later reload recovers it */
     }
     /* a hand-over started the workers before didResume (pvg_resume_from_blob) */
     r = blob ? 0 : pvg_restart_workers(s);
@@ -7430,6 +7509,7 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
     g_free(old_path);
     if (r) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] restart workers failed: %s\n", strerror(-r));
+        (void)pvg_reload_unavailable(s, r, "worker_restart", new_path);
         pthread_mutex_unlock(&s->backing_lock);
         return r;
     }

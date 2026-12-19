@@ -637,11 +637,14 @@ typedef struct PvgState {
     bool exiting;
     bool stop_phase_done;
     bool retired;                 /* after the stop phase: no more MMIO */
-    /* D-QDEV-RESET-FAILED-REARM: a guest-visible reset the Session could not serve left the device unavailable (no
-     * MMIO, the firmware identity not re-armed) until a successor Session serves the guest: cleared only at a
+    /* D-QDEV-RESET-FAILED-REARM, D-L165-RELOAD-PARTIAL-SESSION: the device does not serve the guest (no MMIO, a guest
+     * reset refused without reaching a Session, the firmware identity not re-armed) after a guest-visible reset the
+     * Session could not serve (unavailable_reason "reset_failed") or a reload exit other than its two successful
+     * terminals ("reload_failed", pvg_reload_unavailable).  Set by pvg_device_unavailable; cleared only at a
      * reload's successful-successor terminal ("RELOAD #n OK" or "ROLLBACK OK", pvg_successor_available), never at a
-     * Session's creation, whose setup can still fail; __atomic loads and stores */
-    bool reset_unavailable;
+     * Session's creation, whose setup can still fail; __atomic loads and stores (the reason: a static token) */
+    bool device_unavailable;
+    const char *unavailable_reason;
     bool realized;
 
     /* warm-swap VARIABLE backing (qdp.h v3 / pvg_backing.h, L-WARMSWAP-2).
