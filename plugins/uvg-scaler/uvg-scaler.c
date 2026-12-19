@@ -37,7 +37,7 @@
  *   irq=msix|intx|auto   default msix (as the VT plugin)
  *
  * Holds this file depends on (none guessed; each has a refusal path or a stated choice):
- *   H1c      every wire constant is the 26.3 driver's; VM102 runs the 26.4.1 build (usc_wire.h)
+ *   H1c      CLOSED: the 26.4.1 build VM102 runs has the 26.3 wire contract (usc_wire.h)
  *   H-CAPS   ScalerVersion 0 (usc_caps_encode)
  *   H-FMT    BGRA8 only advertised (usc_caps_encode); the executor validates the surfaces (B2)
  *   H-QC-OPTS the TSD flag bits are counted per bit (backend report flagbit<N>=), not interpreted here
