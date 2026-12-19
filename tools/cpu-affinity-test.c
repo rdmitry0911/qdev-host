@@ -150,6 +150,9 @@ static const char *hybrid(const char *name, bool cap)
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/level", c); put(r, rel, "1");
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/type", c); put(r, rel, "Data");
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index0/shared_cpu_list", c); put(r, rel, "%s", l1);
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/level", c); put(r, rel, "1");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/type", c); put(r, rel, "Instruction");
+        snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index1/shared_cpu_list", c); put(r, rel, "%s", l1);
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/level", c); put(r, rel, "2");
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/type", c); put(r, rel, "Unified");
         snprintf(rel, sizeof(rel), CPU "/cpu%d/cache/index2/shared_cpu_list", c); put(r, rel, "%s", l2);
