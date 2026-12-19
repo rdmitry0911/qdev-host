@@ -33,6 +33,24 @@
  *   R-7 a rollback that fails (the previous library's re-creation fails at its slot replay, its Session installed):
  *       no phase=device_available; MMIO refused; reset -1 errno EIO, not reaching the partial Session, not re-armed.
  *
+ * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
+ * reload exit is one of: RELOAD OK (the successor serves), ROLLBACK OK (the previous library re-created and resumed
+ * serves), or - past the point where the previous Session stops serving as it was - unavailable: one
+ * "phase=device_unavailable reason=reload_failed" line, guest MMIO refused, a guest reset -1 errno EIO reaching no
+ * Session, the host's plugin quiesce/resume (qdev-host plugin_resume, called after every reload) calling nothing in the
+ * Session, the operator's reply naming it (backend report last_reload_error, as qdev-host reload_reply reads it), and
+ * a later successful reload re-opening the device exactly once.  A reload refused before any change (preload,
+ * willSuspend) changes nothing: the current Session keeps serving.
+ *   U-1 the stop phase fails (the current Session's producer quiesce): unavailable; recovered by a reload;
+ *   U-2 the successor's setup fails at its slot replay, no rollback (the current library has no suspend API):
+ *       unavailable, the partial Session unreachable; recovered by a reload;
+ *   U-3 the successor refuses the suspend state, the rollback restores the previous library: it serves (MMIO, reset
+ *       served and re-armed), no unavailable line, nothing republished, the reply names the rollback;
+ *   U-4 the successor refuses the state and the rollback's re-creation fails at its slot replay: unavailable, the
+ *       partial Session unreachable; recovered by a hand-over reload;
+ *   U-5 refused before any change (a missing library; willSuspend refused): the current Session serves, no line;
+ *   U-6 refused before any change on an unavailable device: it stays unavailable, nothing published.
+ *
  * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write,
  * host-work acquire/invoke/release and the reload teardown's quiesce/destroy; for the reload cases, stand-in libmlapi
  * shared objects (stub_reset_successor.c, its build variants) that the production reload loads, binds and creates a
@@ -249,24 +267,39 @@ static void refused_stopped(void)
 static char lib_plain[PATH_MAX], lib_susp[PATH_MAX], lib_refuse[PATH_MAX], lib_refuse_arm[PATH_MAX];
 static pthread_t loop_thread;
 
-/* the first Session's teardown on the test vtable (pvg_stop_phase_reversible, pvg_reload_teardown) */
-static qmu_status vt_quiesce(qmu_session *d) { (void)d; return QMU_OK; }
-static void vt_rethrow(qmu_session *d) { (void)d; }
-static void vt_destroy(qmu_session *d) { (void)d; }
+/* the first Session's teardown on the test vtable (pvg_stop_phase_reversible, pvg_reload_teardown); U-1 makes its
+ * producer quiesce fail */
+static qmu_status vt_quiesce_status = QMU_OK;
+static unsigned vt_calls;
+static qmu_status vt_quiesce(qmu_session *d) { (void)d; vt_calls++; return vt_quiesce_status; }
+static void vt_rethrow(qmu_session *d) { (void)d; vt_calls++; }
+static void vt_destroy(qmu_session *d) { (void)d; vt_calls++; }
 static void vt_target_release(qmu_display_target *t) { (void)t; }
 
-/* a stand-in instance's counter or knob, read through the current instance's handle (pvg_reload_preload's dlopen) */
+/* a stand-in instance's counter or knob, read through the current instance's handle (pvg_reload_preload's dlopen); on
+ * the first Session (the test vtable, no instance handle) the test vtable's own counters */
 static unsigned inst_get(PvgState *s, const char *name)
 {
     const unsigned *p = s->qmu_ns ? dlsym(s->qmu_ns, name) : NULL;
 
+    if (!s->qmu_ns) {
+        if (!strcmp(name, "stub_succ_mmio_reads")) return stub_reads;
+        if (!strcmp(name, "stub_succ_mmio_writes")) return stub_writes;
+        if (!strcmp(name, "stub_succ_resets")) return stub_resets;
+        if (!strcmp(name, "stub_succ_session_calls"))
+            return stub_reads + stub_writes + stub_resets + stub_acquires + stub_releases + vt_calls;
+    }
     return p ? *p : 0xdeadu;
+}
+static void inst_set(PvgState *s, const char *name, int value)
+{
+    int *p = s->qmu_ns ? dlsym(s->qmu_ns, name) : NULL;
+
+    if (p) *p = value;
 }
 static void inst_set_reset_status(PvgState *s, int status)
 {
-    int *p = s->qmu_ns ? dlsym(s->qmu_ns, "stub_succ_reset_status") : NULL;
-
-    if (p) *p = status;
+    inst_set(s, "stub_succ_reset_status", status);
 }
 
 static unsigned log_len(PvgState *s)
@@ -327,6 +360,17 @@ static PvgState *reload_device(void)
     return s;
 }
 
+/* stop the workers a reload started, then the device loop */
+static void reload_device_end(PvgState *s)
+{
+    if (s->present_started || s->render_started) (void)pvg_stop_phase_reversible(s);
+    pthread_mutex_lock(&s->loop_lock);
+    s->loop_stop = true;
+    pthread_cond_broadcast(&s->loop_cond);
+    pthread_mutex_unlock(&s->loop_lock);
+    pthread_join(loop_thread, NULL);
+}
+
 typedef struct {
     uint32_t value;
     unsigned reads, writes;
@@ -341,16 +385,18 @@ static InstOutcome inst_mmio_then_reset(PvgState *s)
 {
     vfu_pci_config_space_t *cs = vfu_pci_get_config_space(ctx);
     const unsigned r0 = inst_get(s, "stub_succ_mmio_reads"), w0 = inst_get(s, "stub_succ_mmio_writes");
+    unsigned z0;
     InstOutcome o = { 0 };
 
     o.value = pvg_mmio_read(s, PROBE_REG);
     pvg_mmio_write(s, PROBE_REG, 1);
     o.reads = inst_get(s, "stub_succ_mmio_reads") - r0;
     o.writes = inst_get(s, "stub_succ_mmio_writes") - w0;
+    z0 = inst_get(s, "stub_succ_resets");
     errno = 0;
     o.rc = pvg_reset(s, VFU_RESET_DEVICE);
     o.err = errno;
-    o.resets = inst_get(s, "stub_succ_resets");
+    o.resets = inst_get(s, "stub_succ_resets") - z0;   /* the reset calls this reset made */
     o.armed = s->fw_identity_armed;
     o.vid = cs->hdr.id.vid;
     o.did = cs->hdr.id.did;
@@ -376,17 +422,11 @@ static void still_unavailable(PvgState *s, const char *id, unsigned mark)
              o.armed, o.vid, o.did);
 }
 
-/* the contract after a successful successor terminal TERMINAL: one publication, after that line; MMIO admitted; the
- * next guest reset served by the successor and re-armed */
-static void available_again(PvgState *s, const char *id, unsigned mark, const char *terminal)
+/* the current Session serves: MMIO admitted; the next guest reset served by it and re-armed */
+static void serving(PvgState *s, const char *id)
 {
-    const int term_at = log_find(s, mark, terminal), avail_at = log_find(s, mark, "phase=device_available");
-    const unsigned avail = log_count_from(s, mark, "phase=device_available");
     InstOutcome o;
 
-    rr_check(avail == 1 && term_at >= 0 && avail_at > term_at,
-             "%s one phase=device_available (%u), published after the terminal '%s' (lines %d, %d)", id, avail,
-             terminal, term_at, avail_at);
     inst_set_reset_status(s, QMU_OK);
     o = inst_mmio_then_reset(s);
     rr_check(o.value == (0x5a5a0000u | PROBE_REG) && o.reads == 1 && o.writes == 1,
@@ -395,6 +435,18 @@ static void available_again(PvgState *s, const char *id, unsigned mark, const ch
              "%s the next guest reset: served (%d, successor reset calls %u), re-armed (armed=%d, config space "
              "%04x:%04x)", id, o.rc, o.resets, o.armed, o.vid, o.did);
     pvg_fw_identity_bar0(s, PROBE_REG, false);   /* the rebooted guest's first BAR0 access ends the identity */
+}
+
+/* the contract after a successful successor terminal TERMINAL: one publication, after that line; then serving */
+static void available_again(PvgState *s, const char *id, unsigned mark, const char *terminal)
+{
+    const int term_at = log_find(s, mark, terminal), avail_at = log_find(s, mark, "phase=device_available");
+    const unsigned avail = log_count_from(s, mark, "phase=device_available");
+
+    rr_check(avail == 1 && term_at >= 0 && avail_at > term_at,
+             "%s one phase=device_available (%u), published after the terminal '%s' (lines %d, %d)", id, avail,
+             terminal, term_at, avail_at);
+    serving(s, id);
 }
 
 static void reload_cases(void)
@@ -463,13 +515,144 @@ static void reload_cases(void)
              "R-7 the successor refuses the suspend state and the rollback's re-creation fails at its slot replay with "
              "its Session installed (reload %d, Session %p)", rc, (void *)s->qmu_dev);
     still_unavailable(s, "R-7", mark);
+    reload_device_end(s);
+}
 
-    if (s->present_started || s->render_started) (void)pvg_stop_phase_reversible(s);
-    pthread_mutex_lock(&s->loop_lock);
-    s->loop_stop = true;
-    pthread_cond_broadcast(&s->loop_cond);
-    pthread_mutex_unlock(&s->loop_lock);
-    pthread_join(loop_thread, NULL);
+/* ---- D-L165-RELOAD-PARTIAL-SESSION: a failed reload of an available device (U-1 .. U-6) ---- */
+static char lib_missing[PATH_MAX];
+
+/* the reason the operator's reply gives: the backend report's last_reload_error, cut as qdev-host reload_reply cuts
+ * it (from "last_reload_error='" to the report's last quote) */
+static const char *operator_reason(PvgState *s)
+{
+    static char rep[16384], why[1024];
+    const char *e, *q;
+
+    why[0] = '\0';
+    if (!pvg_backend_report(s, rep, sizeof rep) || !(e = strstr(rep, "last_reload_error='"))) return why;
+    e += strlen("last_reload_error='");
+    q = strrchr(e, '\'');
+    if (q && q > e) snprintf(why, sizeof why, "%.*s", (int)(q - e), e);
+    return why;
+}
+
+/* the contract right after a reload exit that left the device unavailable (STAGE: the line's stage= token) */
+static void unavailable_after_reload(PvgState *s, const char *id, unsigned mark, const char *stage)
+{
+    char tok[64];
+    const char *why;
+    unsigned c0;
+
+    snprintf(tok, sizeof tok, "reason=reload_failed stage=%s", stage);
+    rr_check(log_count_from(s, mark, "phase=device_unavailable") == 1 && log_count_from(s, mark, tok) == 1,
+             "%s one phase=device_unavailable line, '%s' (%u lines, %u with it)", id, tok,
+             log_count_from(s, mark, "phase=device_unavailable"), log_count_from(s, mark, tok));
+    why = operator_reason(s);
+    rr_check(strstr(why, "unavailable") != NULL, "%s the operator's reply names the unavailable device: '%s'", id, why);
+    c0 = inst_get(s, "stub_succ_session_calls");
+    pvg_quiesce(s);   /* qdev-host reload_run: quiesce_cb, the reload, then plugin_resume -> v2.resume */
+    pvg_resume(s);
+    rr_check(inst_get(s, "stub_succ_session_calls") == c0,
+             "%s the host's plugin quiesce / resume after the failed reload call nothing in the Session (%u calls)", id,
+             inst_get(s, "stub_succ_session_calls") - c0);
+}
+
+static void reload_failure_cases(void)
+{
+    PvgState *s = reload_device();
+    unsigned mark;
+    int rc;
+
+    /* U-1: the stop phase fails on an available device (its producer quiesce), the previous Session not torn down */
+    vt_quiesce_status = QMU_ERROR;
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    vt_quiesce_status = QMU_OK;
+    rr_check(rc == -EIO && s->qmu_dev == (qmu_session *)(void *)&session_token && !s->qmu_ns,
+             "U-1 the stop phase fails: the reload fails (%d, want %d), the previous Session stays installed", rc, -EIO);
+    unavailable_after_reload(s, "U-1", mark, "stop_phase");
+    still_unavailable(s, "U-1", mark);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    rr_check(rc == 0, "U-1 the recovery reload completes (%d)", rc);
+    available_again(s, "U-1", mark, "OK -> ");
+
+    /* U-2: the successor's setup fails at its slot replay, no rollback (the current library has no suspend API) */
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(rc == -EIO && s->qmu_dev && inst_get(s, "stub_succ_creates") == 1 &&
+                 log_count_from(s, mark, "(test-injected failure)") == 1,
+             "U-2 the successor's setup fails at its slot replay with its Session installed (reload %d)", rc);
+    unavailable_after_reload(s, "U-2", mark, "session_create");
+    still_unavailable(s, "U-2", mark);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    rr_check(rc == 0, "U-2 the recovery reload completes (%d)", rc);
+    available_again(s, "U-2", mark, "OK -> ");
+
+    /* U-3: the successor refuses the suspend state; the rollback restores the previous library, which serves */
+    rc = pvg_backend_reload(s, lib_susp, 0);   /* the current library has no suspend API: a legacy reload */
+    rr_check(rc == 0, "U-3 setup: the suspend-capable library serves (%d)", rc);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_refuse, 0);
+    rr_check(rc == -EPROTO && log_count_from(s, mark, "ROLLBACK OK") == 1 && s->qmu_path &&
+                 !strcmp(s->qmu_path, lib_susp),
+             "U-3 the successor refuses the state: the reload fails (%d, want %d), ROLLBACK OK, path %s", rc, -EPROTO,
+             s->qmu_path ? s->qmu_path : "?");
+    rr_check(log_count_from(s, mark, "phase=device_unavailable") == 0 &&
+                 log_count_from(s, mark, "phase=device_available") == 0,
+             "U-3 the rolled-back device was never unavailable: no phase=device_unavailable (%u), nothing republished "
+             "(%u)", log_count_from(s, mark, "phase=device_unavailable"),
+             log_count_from(s, mark, "phase=device_available"));
+    rr_check(strstr(operator_reason(s), "rolled back") != NULL, "U-3 the operator's reply names the rollback: '%s'",
+             operator_reason(s));
+    serving(s, "U-3");
+
+    /* U-4: the successor refuses the state and the rollback's re-creation fails at its slot replay */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_refuse_arm, 0);
+    rr_check(rc == -EPROTO && log_count_from(s, mark, "rollback failed") == 1 &&
+                 log_count_from(s, mark, "(test-injected failure)") == 1 && s->qmu_dev &&
+                 inst_get(s, "stub_succ_creates") == 1,
+             "U-4 the rollback's re-creation fails at its slot replay with its Session installed (reload %d)", rc);
+    unavailable_after_reload(s, "U-4", mark, "rollback");
+    still_unavailable(s, "U-4", mark);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_susp, 0);   /* a hand-over reload */
+    rr_check(rc == 0 && log_count_from(s, mark, "suspend state captured") == 1,
+             "U-4 the recovery reload (a state hand-over) completes (%d)", rc);
+    available_again(s, "U-4", mark, "OK -> ");
+
+    /* U-5: refused before any change: the current Session keeps serving */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_missing, 0);
+    rr_check(rc != 0 && log_count_from(s, mark, "refused before any teardown") == 1 &&
+                 log_count_from(s, mark, "phase=device_unavailable") == 0,
+             "U-5 a missing library: refused before any teardown (%d), no phase=device_unavailable (%u)", rc,
+             log_count_from(s, mark, "phase=device_unavailable"));
+    serving(s, "U-5 (missing library)");
+    inst_set(s, "stub_succ_will_suspend_status", 1);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    inst_set(s, "stub_succ_will_suspend_status", 0);
+    rr_check(rc == -EBUSY && log_count_from(s, mark, "phase=device_unavailable") == 0,
+             "U-5 willSuspend refused: the reload is refused (%d, want %d), no phase=device_unavailable (%u)", rc,
+             -EBUSY, log_count_from(s, mark, "phase=device_unavailable"));
+    serving(s, "U-5 (willSuspend refused)");
+
+    /* U-6: refused before any change on an unavailable device: it stays unavailable */
+    inst_set_reset_status(s, QMU_ERROR);
+    errno = 0;
+    rc = pvg_reset(s, VFU_RESET_DEVICE);
+    rr_check(rc == -1 && errno == EIO, "U-6 setup: a refused reset (%d)", rc);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_missing, 0);
+    rr_check(rc != 0 && log_count_from(s, mark, "phase=device_available") == 0,
+             "U-6 a missing library on the unavailable device: refused (%d), nothing published", rc);
+    still_unavailable(s, "U-6", mark);
+    reload_device_end(s);
 }
 
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
@@ -507,6 +690,7 @@ int main(int argc, char **argv)
     snprintf(lib_susp, sizeof lib_susp, "%.*s/fixture/succ_susp.so", PATH_MAX - 64, dir);
     snprintf(lib_refuse, sizeof lib_refuse, "%.*s/fixture/succ_refuse.so", PATH_MAX - 64, dir);
     snprintf(lib_refuse_arm, sizeof lib_refuse_arm, "%.*s/fixture/succ_refuse_arm.so", PATH_MAX - 64, dir);
+    snprintf(lib_missing, sizeof lib_missing, "%.*s/fixture/no-such-libmlapi.so", PATH_MAX - 64, dir);
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         printf("FAIL setup: a libvfio-user context at %s: %s\n", path, strerror(errno));
@@ -531,6 +715,7 @@ int main(int argc, char **argv)
     rr_check(stub_acquires == stub_releases, "host work: every acquired root released (%u acquired, %u released)",
              stub_acquires, stub_releases);
     reload_cases();
+    reload_failure_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);

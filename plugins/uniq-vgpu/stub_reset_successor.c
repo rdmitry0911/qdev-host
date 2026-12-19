@@ -18,7 +18,10 @@
  *                              test executable), so the rollback's re-creation of the previous library fails at its
  *                              slot replay with its Session pointer installed
  * Observed by the test (dlsym on the instance's handle): stub_succ_creates, stub_succ_destroys, stub_succ_resets,
- * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes; set by the test: stub_succ_reset_status. */
+ * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes, stub_succ_session_calls (every call of an export
+ * that takes the Session or one of its host works, D-L165-RELOAD-PARTIAL-SESSION); set by the test:
+ * stub_succ_reset_status, stub_succ_quiesce_status (qmu_session_quiesce_host_callback_producers_deferred, so a reload's
+ * stop phase fails on this instance), stub_succ_will_suspend_status (STUB_SUCC_SUSPEND: will_suspend refuses). */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,8 +32,11 @@
 #define EXPORT __attribute__((visibility("default")))
 
 EXPORT unsigned stub_succ_creates, stub_succ_destroys, stub_succ_resets, stub_succ_mmio_reads, stub_succ_mmio_writes,
-    stub_succ_will_resumes;
+    stub_succ_will_resumes, stub_succ_session_calls;
 EXPORT int stub_succ_reset_status;   /* qmu_status of qmu_session_reset_for_device_reset (0 = QMU_OK) */
+EXPORT int stub_succ_quiesce_status; /* qmu_status of qmu_session_quiesce_host_callback_producers_deferred */
+EXPORT int stub_succ_will_suspend_status;   /* STUB_SUCC_SUSPEND: qmu_session_will_suspend's return */
+#define SESSION_CALL() (stub_succ_session_calls++)
 
 static char session_token, work_token, receipt_token;
 static bool port_attached[16];
@@ -43,32 +49,39 @@ EXPORT void *qmu_create_extended(const void *cfg, const void *cb)
     memset(port_attached, 0, sizeof(port_attached));
     return &session_token;
 }
-EXPORT void qmu_destroy(void *s) { (void)s; stub_succ_destroys++; }
-EXPORT void qmu_set_debug_level(void *s, int level) { (void)s; (void)level; }
+EXPORT void qmu_destroy(void *s) { (void)s; SESSION_CALL(); stub_succ_destroys++; }
+EXPORT void qmu_set_debug_level(void *s, int level) { (void)s; (void)level; SESSION_CALL(); }
 EXPORT void qmu_log_set_callback(void *fn, void *ctx) { (void)fn; (void)ctx; }
 EXPORT const char *qmu_log_category_name(int c) { (void)c; return "stub"; }
 EXPORT const char *qmu_log_level_name(int l) { (void)l; return "stub"; }
 EXPORT uint64_t qmu_mmio_read(void *s, uint32_t offset, unsigned size)
 {
     (void)s; (void)size;
+    SESSION_CALL();
     stub_succ_mmio_reads++;
     return 0x5a5a0000u | offset;
 }
 EXPORT void qmu_mmio_write(void *s, uint32_t offset, uint64_t value, unsigned size)
 {
     (void)s; (void)offset; (void)value; (void)size;
+    SESSION_CALL();
     stub_succ_mmio_writes++;
 }
-EXPORT int qmu_session_quiesce_host_callback_producers_deferred(void *s) { (void)s; return 0; }
-EXPORT void qmu_session_rethrow_quiesce(void *s) { (void)s; }
-EXPORT int qmu_session_finish_retirement_for_exit(void *s) { (void)s; return 0; }
-EXPORT void *qmu_session_get_vulkan(void *s) { (void)s; return NULL; }
-EXPORT void *qmu_session_acquire_host_work(void *s) { (void)s; return &work_token; }
-EXPORT void *qmu_session_current_host_work(void *s) { (void)s; return &work_token; }
-EXPORT void qmu_session_invoke_host_work(void *w, void (*fn)(void *), void *ctx) { (void)w; fn(ctx); }
-EXPORT void qmu_session_release_host_work(void *w) { (void)w; }
-EXPORT void *qmu_session_retain_host_work(void *w) { return w; }
-EXPORT int qmu_iosfc_present_tick(void *s) { (void)s; return 0; }
+EXPORT int qmu_session_quiesce_host_callback_producers_deferred(void *s)
+{
+    (void)s;
+    SESSION_CALL();
+    return stub_succ_quiesce_status;
+}
+EXPORT void qmu_session_rethrow_quiesce(void *s) { (void)s; SESSION_CALL(); }
+EXPORT int qmu_session_finish_retirement_for_exit(void *s) { (void)s; SESSION_CALL(); return 0; }
+EXPORT void *qmu_session_get_vulkan(void *s) { (void)s; SESSION_CALL(); return NULL; }
+EXPORT void *qmu_session_acquire_host_work(void *s) { (void)s; SESSION_CALL(); return &work_token; }
+EXPORT void *qmu_session_current_host_work(void *s) { (void)s; SESSION_CALL(); return &work_token; }
+EXPORT void qmu_session_invoke_host_work(void *w, void (*fn)(void *), void *ctx) { (void)w; SESSION_CALL(); fn(ctx); }
+EXPORT void qmu_session_release_host_work(void *w) { (void)w; SESSION_CALL(); }
+EXPORT void *qmu_session_retain_host_work(void *w) { SESSION_CALL(); return w; }
+EXPORT int qmu_iosfc_present_tick(void *s) { (void)s; SESSION_CALL(); return 0; }
 EXPORT int qmu_display_copy_selected_current_target(void *f, void *t, void *px, uint32_t w, uint32_t h, uint32_t st,
                                                     void *md)
 {
@@ -86,6 +99,7 @@ EXPORT void qmu_display_target_release(void *t) { (void)t; }
 EXPORT int qmu_get_display_cursor_position(void *s, uint32_t id, uint32_t *pos)
 {
     (void)s; (void)id;
+    SESSION_CALL();
     *pos = 0;
     return 1;
 }
@@ -103,6 +117,7 @@ EXPORT int qmu_vk_prepare_owned_display_frame(void *vk, void *t, void *done, voi
 EXPORT int qmu_session_reset_for_device_reset(void *s)
 {
     (void)s;
+    SESSION_CALL();
     stub_succ_resets++;
     return stub_succ_reset_status;
 }
@@ -110,18 +125,21 @@ EXPORT int qmu_session_reset_for_device_reset(void *s)
 EXPORT int qmu_display_get_attached(void *s, uint32_t port, bool *attached)
 {
     (void)s;
+    SESSION_CALL();
     *attached = port < 16 && port_attached[port];
     return 0;
 }
 EXPORT int qmu_display_attach(void *s, uint32_t port, const void *modes, uint32_t count, const void *desc)
 {
     (void)s; (void)modes; (void)count; (void)desc;
+    SESSION_CALL();
     if (port < 16) port_attached[port] = true;
     return 0;
 }
 EXPORT int qmu_display_detach(void *s, uint32_t port)
 {
     (void)s;
+    SESSION_CALL();
     if (port < 16) port_attached[port] = false;
     return 0;
 }
@@ -130,11 +148,12 @@ EXPORT int qmu_display_detach(void *s, uint32_t port)
 static void *peer_prepare(qmu_session *s, const struct qmu_ordinary_physical_handoff_v2 *h)
 {
     (void)s; (void)h;
+    SESSION_CALL();
     return &receipt_token;
 }
-static uint32_t peer_install(void *r) { (void)r; return QMU_ORDINARY_PHYSICAL_V2_INSTALLED; }
-static bool peer_dispose(void *r) { (void)r; return true; }
-static bool peer_destroy(void *r, qmu_session *s) { (void)r; (void)s; return true; }
+static uint32_t peer_install(void *r) { (void)r; SESSION_CALL(); return QMU_ORDINARY_PHYSICAL_V2_INSTALLED; }
+static bool peer_dispose(void *r) { (void)r; SESSION_CALL(); return true; }
+static bool peer_destroy(void *r, qmu_session *s) { (void)r; (void)s; SESSION_CALL(); return true; }
 static const struct qmu_private_ordinary_physical_capture_v2 peer = {
     .version = QMU_PRIVATE_ORDINARY_PHYSICAL_CAPTURE_V2_VERSION,
     .struct_size = sizeof(peer),
@@ -149,10 +168,11 @@ EXPORT const struct qmu_private_ordinary_physical_capture_v2 *qmu_get_private_or
 }
 
 #ifdef STUB_SUCC_SUSPEND
-EXPORT int qmu_session_will_suspend(void *s) { (void)s; return 0; }
+EXPORT int qmu_session_will_suspend(void *s) { (void)s; SESSION_CALL(); return stub_succ_will_suspend_status; }
 EXPORT int qmu_session_finish_suspend(void *s, void **blob, size_t *length)
 {
     (void)s;
+    SESSION_CALL();
     *blob = calloc(1, 16);
     *length = 16;
     return *blob ? 0 : 1;
@@ -164,6 +184,7 @@ extern void uniq_vgpu_test_fail_slot_replays(unsigned n) __attribute__((weak));
 EXPORT int qmu_session_will_resume(void *s, const void *blob, size_t length, uint32_t *code)
 {
     (void)s; (void)blob; (void)length;
+    SESSION_CALL();
     stub_succ_will_resumes++;
 #ifdef STUB_SUCC_RESUME_REFUSE
 #ifdef STUB_SUCC_ARM_REPLAY_FAILURE
@@ -176,5 +197,5 @@ EXPORT int qmu_session_will_resume(void *s, const void *blob, size_t length, uin
     return 0;
 #endif
 }
-EXPORT int qmu_session_did_resume(void *s) { (void)s; return 0; }
+EXPORT int qmu_session_did_resume(void *s) { (void)s; SESSION_CALL(); return 0; }
 #endif
