@@ -41,7 +41,8 @@
  * completion; shutdown and reload stay bounded):
  *   L-09 the hello at the listener: READY (then requests), NOT_READY (closed, no exec), version 2 (0xe00002c7), flags
  *        (0xe00002c2), a request before the hello (0xe00002c2, closed, no exec), a second hello re-evaluated, a hello
- *        record of the wrong size.
+ *        record of the wrong size, a hello with a seq other than 0 (0xe00002c2, closed, no readiness callback, no
+ *        transform; audit decision 20261219T135556Z finding 4).
  *   L-10 stop with a request in execution (a slow stub executor): -ETIMEDOUT within the bound, the socket file gone at
  *        once; the request is still answered with the executor's status when it completes, then the connection closes.
  *   P-10 the hello through the plugin's readiness: READY with a live Session (one host work acquired and released,
@@ -435,6 +436,21 @@ static void part_l(const char *dir)
         check(ok && x.ready_calls == rc0, what);
         if (fd >= 0) close(fd);
     }
+    /* L-09 (rework of audit decision 20261219T135556Z finding 4; oracle usc_exec.h: "the first record on every
+     * connection is a hello with seq 0", a malformed record answers 0xe00002c2 and closes): a hello with seq 5, then
+     * a request on the same connection.  (The request goes after the answer: one queued unread at the close would
+     * make the close a reset, which hides the answer from the client.) */
+    c0 = stub_calls(&x);
+    fd = client(path);
+    ok = fd >= 0 && send_hello_raw(fd, 0x18, 5, 1, 0, 0x18) && recv_rsp(fd, 2000, &a1) == 1 &&
+         rsp_is(&a1, 5, PVG_SCALER_BAD_ARGUMENT);
+    if (fd >= 0) (void)send_req(fd, 6, 1, 2, tsd);
+    ok = ok && recv_rsp(fd, 2000, &a2) == -1;
+    usleep(50 * 1000);
+    check(ok && x.ready_calls == rc0 && stub_calls(&x) == c0,
+          "L-09 a hello with seq 5: {seq 5, 0xe00002c2}, the connection closed, the ready callback not asked, a "
+          "request sent after it never executed");
+    if (fd >= 0) close(fd);
     c0 = stub_calls(&x);
     fd = client(path);
     ok = fd >= 0 && send_req(fd, 9, 1, 2, tsd) && recv_rsp(fd, 2000, &a1) == 1 &&
