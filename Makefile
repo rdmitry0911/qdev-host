@@ -36,10 +36,10 @@ QMETAL_INCLUDE ?=
 QMETAL_LIBDIR ?=
 QMETAL_RPATH ?= $(QMETAL_LIBDIR)
 UNIQ_VGPU_SRC := $(addprefix plugins/uniq-vgpu/,uniq-vgpu.c pvg-memory.c pvg-process-vm.c pvg-dmabuf.c pvg-intx.c \
-                 pvg-display-size.c pvg-gpu-select.c)
+                 pvg-display-size.c pvg-gpu-select.c pvg-scaler.c)
 UNIQ_VGPU_HDR := plugins/uniq-vgpu/pvg.h plugins/uniq-vgpu/pvg-process-vm.h plugins/uniq-vgpu/pvg-intx.h \
                  plugins/uniq-vgpu/pvg-display-size.h plugins/uniq-vgpu/pvg-gpu-select.h plugins/uniq-vgpu/pvg-protocol.h \
-                 plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h \
+                 plugins/uniq-vgpu/pvg_backing.h plugins/uniq-vgpu/pvg_mapper_bridge.h plugins/uniq-vgpu/pvg-scaler.h \
                  $(wildcard plugins/uniq-vgpu/qmu-private/*.h)
 GLIB_ONLY_CFLAGS = $(shell $(PKG_CONFIG) --cflags glib-2.0)
 GLIB_ONLY_LIBS   = $(shell $(PKG_CONFIG) --libs glib-2.0)
@@ -484,6 +484,14 @@ uniq-vgpu-personality-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-personality-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_personality_test.sh
 
+# D-MIRROR-PANEL-FREEZE B2 (lane L158): the scaler executor listener (scaler-sock=, production pvg-scaler.c) and the
+# production uniq-vgpu.c's arg, binder, open/close and dispatch hunks, against a stub executor and stand-in libmlapi
+# objects bound by the production binder.  No VM, GPU or libmlapi; QMetal headers only.
+.PHONY: uniq-vgpu-scaler-test
+uniq-vgpu-scaler-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-scaler-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_scaler_test.sh
+
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
 plugins/uniq-vgpu/pvg_protocol_test: plugins/uniq-vgpu/pvg_protocol_test.c plugins/uniq-vgpu/pvg-protocol.h
@@ -535,4 +543,4 @@ distclean: clean
 
 PREFIX ?= /usr/local
 comma := ,
-.PHONY: all clean distclean install vfu uniq-vgpu-gpu-select-test uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test uniq-vgpu-protocol-test ui-info-reply-test qemu-audio-p2p-test
+.PHONY: all clean distclean install vfu uniq-vgpu-scaler-test uniq-vgpu-gpu-select-test uniq-vgpu-selftest uniq-vgpu-pvm-test uniq-vgpu-capture-size-test uniq-vgpu-intx-test uniq-vgpu-display-size-test uniq-vgpu-protocol-test ui-info-reply-test qemu-audio-p2p-test

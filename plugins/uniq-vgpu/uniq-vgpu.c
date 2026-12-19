@@ -118,6 +118,7 @@
 #include "pvg-display-size.h"
 #include "pvg-gpu-select.h"
 #include "pvg-protocol.h"
+#include "pvg-scaler.h"
 #include "pci_caps/msi.h"
 
 static char *pvg_handle_path(void *h, const char *sym);
@@ -3019,6 +3020,21 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
     pvg_host_work_unref(&owner);
 }
 
+/* =========================================================== scaler executor (RED stub) */
+/* End of setup (the Session exists, the host log is open).  Off unless scaler-sock= is given.  A libmlapi without the
+ * executor opens no listener: the scaler process then cannot connect and the scaler device is not presented (design
+ * 4.3 (3): never present the device unless transforms can be served). */
+static void pvg_scaler_open(PvgState *s)
+{
+    (void)s;   /* RED stub */
+}
+
+/* Teardown, before the Session stops: the transform in execution (if any) is answered first. */
+static void pvg_scaler_close(PvgState *s)
+{
+    (void)s;   /* RED stub */
+}
+
 /* D-ARM64-MAPPER-64: QMetal's IOSurface-mapper window (QMetal src/unified/qmu_iosurface_mapper.h WINDOW_BASE/END;
  * the arm bridge maps the stock mapper's register page +0x1000 onto BAR0 0x1230) holds 64-bit registers at an
  * 8-byte stride.  The stock arm64e mapper accesses them with single 64-bit loads and stores
@@ -4356,6 +4372,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     }
     if (r) {
         g_free(s->gpu_selector);
+        g_free(s->scaler_sock);
         g_free(s);
         return r;
     }
@@ -4499,6 +4516,7 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
      * host log. (The scanout is set up earlier in realize; the values are unchanged.) */
     pvg_log(s, "[uniq-vgpu-ml][display] DISP-D1 dest=%d dmabuf=%d final_release=%d (UVG_DISP_D1_DEST)\n",
             pvg_disp_d1_dest_enabled(), s->scan.dmabuf_fd, pvg_qvt->display_frame_attach_destination_notify != NULL);
+    pvg_scaler_open(s);   /* D-MIRROR-PANEL-FREEZE B2: scaler-sock= */
     *priv = s;
     return 0;
 
@@ -4518,6 +4536,7 @@ static void pvg_teardown(void *priv)
     if (!s) {
         return;
     }
+    pvg_scaler_close(s);   /* D-MIRROR-PANEL-FREEZE B2: no transform from here on */
     /* teardown closes the host-services window: no IRQ, frame, cursor or
      * host-log call from here on (the VM is going away with the host) */
     pvg_irq_drop(s);

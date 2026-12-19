@@ -1,0 +1,61 @@
+/* pvg-scaler.h - the scaler executor's listener (D-MIRROR-PANEL-FREEZE block B2, lane L158; apple-virgl design
+ * /srv/project/_l156/20261219-L156-ARM64-PARAVIRT-SCALER-DESIGN.md 4.3, 4.6; channel debt D-SC-2).
+ *
+ * The uvg-scaler device process (block B1) asks the executor to perform a type-2 transform on two IOSurfaceParavirt
+ * mapping IDs' surfaces.  Channel USC1: an AF_UNIX SOCK_SEQPACKET listener at the plugin arg scaler-sock=PATH; one
+ * record per message, every field little-endian, packed:
+ *   request  (client -> executor), 0x1c8 bytes:
+ *       u32 magic 'USC1' (0x31435355);  u32 len = 0x1c8;  u64 seq;  u32 src_id;  u32 dst_id;  u8 tsd[0x1b0]
+ *   response (executor -> client), 0x14 bytes:
+ *       u32 magic 'USC1';  u32 len = 0x14;  u64 seq (the request's);  i32 status (an IOReturn, 0 = done)
+ * Executor rules (this file):
+ *   - one connection is served at a time; its requests run one at a time, in their order, and every request
+ *     received is answered (one outstanding request per connection, VZ SC-VZ-02; the client never sends a second
+ *     before the first's answer, and one it sends anyway waits in the socket);
+ *   - a malformed request (datagram size, magic or len) is answered with 0xe00002c2 (its seq when the datagram holds
+ *     one, else 0), reported in the device log, and the connection is closed: the stream is no longer USC1;
+ *   - the transform itself is the exec callback's (uniq-vgpu.c: the Session's qmu_scaler_execute_v1).
+ * The file has no QMetal or plugin-state dependency, so the native test drives it with a stub executor.
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef PVG_SCALER_H
+#define PVG_SCALER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define PVG_SCALER_MAGIC            0x31435355u   /* "USC1" in memory order */
+#define PVG_SCALER_TSD_SIZE         0x1b0u
+#define PVG_SCALER_REQUEST_SIZE     0x1c8u
+#define PVG_SCALER_RESPONSE_SIZE    0x14u
+#define PVG_SCALER_OK               0
+#define PVG_SCALER_BAD_ARGUMENT     ((int32_t)0xe00002c2u)   /* kIOReturnBadArgument */
+#define PVG_SCALER_NOT_READY        ((int32_t)0xe00002d8u)   /* kIOReturnNotReady */
+
+/* The transform: src/dst mapping IDs and the 0x1b0-byte processed TSD.  Returns the status answered. */
+typedef int32_t (*pvg_scaler_exec_fn)(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd,
+                                      size_t tsd_size);
+/* One device-log line (no trailing newline). */
+typedef void (*pvg_scaler_log_fn)(void *opaque, const char *line);
+
+typedef struct PvgScaler PvgScaler;
+
+typedef struct PvgScalerStats {
+    uint64_t connections;   /* accepted */
+    uint64_t requests;      /* well-formed requests executed */
+    uint64_t malformed;     /* malformed requests (each closed its connection) */
+    uint64_t answer_errors; /* answers that could not be sent */
+} PvgScalerStats;
+
+/* Bind and listen at `path`, start the listener thread.  A stale socket file at the path (no listener behind it) is
+ * replaced; a live listener there is -EADDRINUSE, any other file -EEXIST (left untouched); a path that does not fit
+ * sun_path -ENAMETOOLONG.  0 and *out, or -errno. */
+int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_log_fn log, void *opaque,
+                     PvgScaler **out);
+
+/* Stop: the thread ends after the request in execution (if any) is answered; the connection and listener are closed
+ * and the socket file is removed (if it is still the one bound).  NULL is ignored. */
+void pvg_scaler_stop(PvgScaler *x);
+
+void pvg_scaler_stats(PvgScaler *x, PvgScalerStats *out);
+
+#endif /* PVG_SCALER_H */
