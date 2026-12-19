@@ -83,9 +83,15 @@
  *       "(entry=present_tick ...)" line and the timer stops;
  *   A-1 QMetal's new-frame signal (port 0 and a slot): no device-loop job, no host work taken;
  *   A-2 QMetal's cursor callbacks (show, move, glyph; a slot's move): no job, no Session call, the shown flag unchanged;
- *   A-3 a new-frame handler job queued before the transition: no Session call, no frame started;
- *   A-4 a frame completion with a frame chained behind it (accepted before the transition): the chained frame is not
- *       started, its deferred host work is released (the one Session call), pending_frames back to 0;
+ *   A-3 (r2, audit decision 20261219T231809Z: through the real FIFO, queued before the transition and dequeued after)
+ *       the device loop is held behind an ownerless barrier job while the real callbacks queue, with the device
+ *       serving, the two frame handlers (port 0, slot 1) and four cursor jobs (show, move, glyph; slot 1's move), each
+ *       with its retained host work; the reset is refused, the barrier released and the same FIFO drained: no start
+ *       job runs (no Session invoke, no cursor position read, no leaf line), each one's host work is released once,
+ *       the slot's signal is counted dropped, one refusal line per entry at its next power of two;
+ *   A-4 in the same FIFO behind them, a terminal accepted before the transition, QMetal's frame_completed of the frame
+ *       in flight with a frame chained behind it: it runs exactly once (the one invoke), the chained frame is not
+ *       started, its deferred host work is released, pending_frames back to 0;
  *   T-R / A-R after a recovery reload the timer arms on the successor and ticks again, the cursor and the frame signal
  *       reach its device loop, with no refusal line;
  *   T-2 a present source merged (its root acquired, as a tick does) just before the next transition is released and
@@ -98,6 +104,27 @@
  *   W-1 the second render worker's launch fails;  W-2 the present worker's launch fails (both render workers started).
  * The starts and joins are observed by a double of pthread_create / pthread_join for the code of uniq-vgpu.c only
  * (macros below): it records the display workers (pvg_render_thread, pvg_present_thread) and fails the n-th launch.
+ *
+ * D-L165-DISPATCH-ENVELOPE (audit decision 20261219T231809Z): work queued while the device served and dequeued after
+ * the transition, at the dispatch points themselves.  On a library without the reset export whose stand-in has a
+ * Vulkan context token, owned frames and an encode (STUB_SUCC_VULKAN), the render workers held at their launch (the
+ * pthread_create double starts them behind a gate the test opens):
+ *   D-1 the served device: each of four new-frame signals (port 0 twice, slot 1 twice) is acknowledged exactly once on
+ *       the Session's context before its callback returns (QMetal's frame-signal contract), and queues its handler;
+ *       the handlers prepare one frame per port into the render queue (port 0's second signal chained behind it, the
+ *       slot's merged as its again), nothing encoded;
+ *   D-1r after the refused reset, two signals (port 0, slot 1): each still acknowledged once on that context, with no
+ *       host work (no acquisition, retain, invoke or release), one Session call each (the accessor of the context), no
+ *       job;
+ *   D-2 the render workers let go: the two prepared frames, queued before the transition, are dequeued after it and not
+ *       encoded; each prepared reference is released exactly once and its completion runs on the device loop as that
+ *       frame's no-pixel terminal: port 0 leaves pending_frames at 0 with its chained frame's host work released, slot 1
+ *       is no longer busy with its again's host work released; the only invokes are those two terminals; nothing held;
+ *   D-R the recovery reload: the successor's signal is acknowledged and its frame prepared and encoded;
+ *   D-3 terminals of work accepted before the next transition, queued behind the held device loop and drained after
+ *       it: port 0's owned-frame done envelope (QMetal's done adopting the terminal reference) and a QMetal display
+ *       completion (schedule_display_completion) each run exactly once under their host work, the terminal reference
+ *       is released exactly once, pending_frames back to 0, nothing held.
  *
  * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write,
  * host-work acquire/invoke/release and the reload teardown's quiesce/destroy; for the reload cases, stand-in libmlapi
@@ -127,14 +154,37 @@ static bool wt_is_worker(void *(*fn)(void *))
 {
     return fn == pvg_render_thread || fn == pvg_present_thread;
 }
+/* D-cases: a render worker launched while wt_render_held is set waits at its start until the test lets it go, so the
+ * jobs given to the render queue meanwhile stay queued (the production queue, the production worker after the gate) */
+static pthread_mutex_t wt_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wt_gate_cond = PTHREAD_COND_INITIALIZER;
+static bool wt_render_held;
+static void *wt_render_gate(void *arg)
+{
+    pthread_mutex_lock(&wt_gate_lock);
+    while (wt_render_held) pthread_cond_wait(&wt_gate_cond, &wt_gate_lock);
+    pthread_mutex_unlock(&wt_gate_lock);
+    return pvg_render_thread(arg);
+}
+static void wt_render_hold(bool hold)
+{
+    pthread_mutex_lock(&wt_gate_lock);
+    wt_render_held = hold;
+    pthread_cond_broadcast(&wt_gate_cond);
+    pthread_mutex_unlock(&wt_gate_lock);
+}
 static int wt_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
 {
+    bool gated;
     int r;
 
     if (wt_is_worker(fn) && wt_fail_at && --wt_fail_at == 0) {
         return EAGAIN;   /* as pthread_create without the resources for another thread */
     }
-    r = pthread_create(t, attr, fn, arg);
+    pthread_mutex_lock(&wt_gate_lock);
+    gated = fn == pvg_render_thread && wt_render_held;
+    pthread_mutex_unlock(&wt_gate_lock);
+    r = pthread_create(t, attr, gated ? wt_render_gate : fn, arg);
     if (r == 0 && wt_is_worker(fn)) {
         if (wt_started >= WT_MAX) { fprintf(stderr, "wt_create: more than %d workers\n", WT_MAX); exit(2); }
         wt_workers[wt_started].t = *t;
@@ -972,6 +1022,7 @@ static long work_outstanding(PvgState *s)
 
 typedef struct {
     unsigned calls, acquires, retains, invokes, releases, ticks, mark;
+    unsigned acks, gets, prepares, encodes, frames;   /* STUB_SUCC_VULKAN only */
 } WorkMark;
 static WorkMark work_begin(PvgState *s)
 {
@@ -980,7 +1031,10 @@ static WorkMark work_begin(PvgState *s)
                        .retains = inst_get(s, "stub_succ_work_retains"),
                        .invokes = inst_get(s, "stub_succ_work_invokes"),
                        .releases = inst_get(s, "stub_succ_work_releases"),
-                       .ticks = inst_get(s, "stub_succ_present_ticks"), .mark = log_len(s) };
+                       .ticks = inst_get(s, "stub_succ_present_ticks"), .mark = log_len(s),
+                       .acks = inst_get(s, "stub_succ_signal_acks"), .gets = inst_get(s, "stub_succ_vk_gets"),
+                       .prepares = inst_get(s, "stub_succ_prepares"), .encodes = inst_get(s, "stub_succ_encodes"),
+                       .frames = inst_get(s, "stub_succ_frame_releases") };
 }
 /* the change of the current instance's counter NAME since the mark (FIELD: its WorkMark field) */
 #define WD(s, m, field, name) (inst_get((s), (name)) - (m).field)
@@ -1015,14 +1069,86 @@ static unsigned refusal_lines(PvgState *s, unsigned mark, const char *entry)
     return log_count_from(s, mark, tok);
 }
 
+/* The device loop held behind an ownerless barrier job (as the auditor's focused check of decision 20261219T231809Z):
+ * loop_hold returns once the loop runs the barrier, so every job queued after it waits in the production FIFO;
+ * loop_release lets it go and waits until the loop has run all of them. */
+typedef struct {
+    GMutex gate;
+    int entered;
+    PvgJob job;
+} LoopHold;
+static void loop_hold_fn(void *opaque)
+{
+    LoopHold *h = opaque;
+
+    __atomic_store_n(&h->entered, 1, __ATOMIC_SEQ_CST);
+    g_mutex_lock(&h->gate);
+    g_mutex_unlock(&h->gate);
+}
+static bool loop_hold(PvgState *s, LoopHold *h)
+{
+    memset(h, 0, sizeof(*h));
+    g_mutex_init(&h->gate);
+    g_mutex_lock(&h->gate);
+    h->job.fn = loop_hold_fn;
+    h->job.opaque = h;
+    h->job.sync = true;   /* the loop leaves it to its owner, as pvg_loop_run_sync's */
+    pvg_loop_enqueue(s, &h->job);
+    for (int i = 0; i < 2000 && !__atomic_load_n(&h->entered, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    return __atomic_load_n(&h->entered, __ATOMIC_SEQ_CST);
+}
+static void loop_release(PvgState *s, LoopHold *h)
+{
+    g_mutex_unlock(&h->gate);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);   /* behind everything queued while held */
+    g_mutex_clear(&h->gate);
+}
+/* the jobs in the device loop's FIFO and in the render queue, not yet dequeued */
+static unsigned loop_queued(PvgState *s)
+{
+    unsigned n = 0;
+
+    pthread_mutex_lock(&s->loop_lock);
+    for (PvgJob *j = s->loop_head; j; j = j->next) n++;
+    pthread_mutex_unlock(&s->loop_lock);
+    return n;
+}
+static unsigned render_queued(PvgState *s)
+{
+    unsigned n = 0;
+
+    pthread_mutex_lock(&s->render_lock);
+    for (PvgRenderJob *j = s->render_head; j; j = j->next) n++;
+    pthread_mutex_unlock(&s->render_lock);
+    return n;
+}
+/* wait (at most 2 s) until the current instance holds no host work */
+static bool work_drained(PvgState *s)
+{
+    for (int i = 0; i < 2000 && work_outstanding(s) != 0; i++) usleep(1000);
+    return work_outstanding(s) == 0;
+}
+/* wait (at most 2 s) for the current instance's counter NAME to reach N */
+static bool inst_reach(PvgState *s, const char *name, unsigned n)
+{
+    for (int i = 0; i < 2000 && inst_get(s, name) < n; i++) usleep(1000);
+    return inst_get(s, name) >= n;
+}
+static unsigned leaf_lines(PvgState *s, unsigned mark)
+{
+    return log_count_from(s, mark, "cursor_show:") + log_count_from(s, mark, "cursor_move:") +
+           log_count_from(s, mark, "cursor_glyph:");
+}
+
 static void autonomous_cases(void)
 {
     static const uint8_t glyph[16];
     PvgState *s = reload_device();
-    PvgFrameJob *job;
-    WorkMark m;
-    bool armed, quiet, accepted;
-    unsigned t0, mark;
+    LoopHold hold;
+    WorkMark m, q;
+    bool armed, quiet, accepted, held;
+    unsigned t0, mark, queued;
+    uint64_t signals, dropped;
     int rc, r, err;
 
     rc = pvg_backend_reload(s, lib_noreset, 0);   /* the first Session has no suspend API: a legacy reload */
@@ -1038,8 +1164,23 @@ static void autonomous_cases(void)
      * chain-only branch keeps the signal's host work) */
     s->deferred_frame_owner = pvg_host_work_ref(s, false);
     pvg_atomic_set(&s->pending_frames, 2);
+    /* A-3 / A-4: the device loop held; with the device serving, the real callbacks queue six start jobs and QMetal's
+     * frame_completed the terminal of the frame in flight, each with its retained host work (pvg_schedule_host_bh) */
+    s->slot_frames = s->slot_cursors = true;   /* the slot callbacks' port check (pvg_slot_port_ok) */
+    held = loop_hold(s, &hold);
+    q = work_begin(s);
+    pvg_new_frame_signal(s);
+    pvg_slot_new_frame_signal(s, 1);
+    pvg_cursor_show(s, 0, 1);
+    pvg_cursor_move(s, 0);
+    pvg_cursor_glyph(s, glyph, sizeof glyph, 8, 2, 2, 0, 0, 0);
+    pvg_cursor_move_port(s, 1);
+    pvg_frame_completed(s, 0);
+    queued = loop_queued(s);
+    signals = s->slot_out[1].signals;
+    dropped = s->slot_out[1].dropped;
     pthread_mutex_lock(&s->present_lock);
-    quiet = present_quiet_locked(s, 1);   /* the deferred host work only: no tick in flight */
+    quiet = present_quiet_locked(s, 8);   /* the deferred host work and the seven jobs': no tick in flight */
     armed = s->present_timer_active && s->present_next_fire_us != 0 && pvg_atomic_read(&s->iosfc_bootstrap_active);
     m = work_begin(s);
     errno = 0;
@@ -1059,58 +1200,63 @@ static void autonomous_cases(void)
     rr_check(refusal_lines(s, m.mark, "present_tick") == 1 && !timer_active(s),
              "T-1 its first expiry is refused (%u line(s) 'entry=present_tick') and the timer stops (active %d)",
              refusal_lines(s, m.mark, "present_tick"), timer_active(s));
+    rr_check(held && queued == 7 && WD(s, q, retains, "stub_succ_work_retains") == 7 &&
+                 WD(s, q, acquires, "stub_succ_work_acquires") == 0 && WD(s, q, invokes, "stub_succ_work_invokes") == 0,
+             "A-3 setup: before the transition the callbacks queued %u jobs behind the held device loop (held %d), each "
+             "with its retained host work (%u retains, %u invokes)", queued, held,
+             WD(s, q, retains, "stub_succ_work_retains"), WD(s, q, invokes, "stub_succ_work_invokes"));
 
-    /* A-1: QMetal's new-frame signal, port 0 and slot 1 */
-    s->slot_frames = s->slot_cursors = true;   /* the slot callbacks' port check (pvg_slot_port_ok) */
+    /* A-1: QMetal's new-frame signal, port 0 and slot 1, after the transition */
     m = work_begin(s);
     pvg_new_frame_signal(s);
     pvg_slot_new_frame_signal(s, 1);
-    pvg_loop_run_sync(s, pvg_test_noop, NULL);   /* what the device loop was given has run */
     rr_check(WD(s, m, acquires, "stub_succ_work_acquires") == 0 && WD(s, m, retains, "stub_succ_work_retains") == 0 &&
-                 WD(s, m, invokes, "stub_succ_work_invokes") == 0 &&
-                 log_count_from(s, m.mark, "new_frame_handler_bh") == 0 && s->slot_out[1].signals == 0,
-             "A-1 the new-frame signals take no host work (%u retains, %u invokes) and queue no device-loop job",
-             WD(s, m, retains, "stub_succ_work_retains"), WD(s, m, invokes, "stub_succ_work_invokes"));
+                 WD(s, m, invokes, "stub_succ_work_invokes") == 0 && loop_queued(s) == 7 &&
+                 s->slot_out[1].signals == signals,
+             "A-1 the new-frame signals take no host work (%u retains, %u invokes) and queue no device-loop job (%u "
+             "queued)", WD(s, m, retains, "stub_succ_work_retains"), WD(s, m, invokes, "stub_succ_work_invokes"),
+             loop_queued(s));
     rr_check(refusal_lines(s, m.mark, "frame_signal") == 2, "A-1 2 refusal lines 'entry=frame_signal' (%u)",
              refusal_lines(s, m.mark, "frame_signal"));
 
-    /* A-2: QMetal's cursor callbacks */
+    /* A-2: QMetal's cursor callbacks, after the transition */
     m = work_begin(s);
-    pvg_cursor_show(s, 0, 1);
+    pvg_cursor_show(s, 0, 0);
     pvg_cursor_move(s, 0);
     pvg_cursor_glyph(s, glyph, sizeof glyph, 8, 2, 2, 0, 0, 0);
     pvg_cursor_move_port(s, 1);
-    pvg_loop_run_sync(s, pvg_test_noop, NULL);
-    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0 && !pvg_atomic_read(&s->cursor_show),
-             "A-2 the cursor callbacks make no Session call (%u) and change nothing (shown %d)",
-             WD(s, m, calls, "stub_succ_session_calls"), pvg_atomic_read(&s->cursor_show));
+    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0 && pvg_atomic_read(&s->cursor_show) == 1 &&
+                 loop_queued(s) == 7,
+             "A-2 the cursor callbacks make no Session call (%u), queue no job (%u queued) and change nothing (shown %d, "
+             "as the show accepted before the transition left it)", WD(s, m, calls, "stub_succ_session_calls"),
+             loop_queued(s), pvg_atomic_read(&s->cursor_show));
     rr_check(refusal_lines(s, m.mark, "cursor") == 3, "A-2 refusals 1, 2 and 4 logged: 3 lines 'entry=cursor' (%u)",
              refusal_lines(s, m.mark, "cursor"));
-    s->slot_frames = s->slot_cursors = false;
 
-    /* A-3: a new-frame handler job the device loop took before the transition */
+    /* A-3 / A-4: the same FIFO drained after the transition */
     m = work_begin(s);
-    pvg_new_frame_handler_bh(s);
-    rr_check(WD(s, m, calls, "stub_succ_session_calls") == 0 && pvg_atomic_read(&s->pending_frames) == 2 &&
-                 refusal_lines(s, m.mark, "frame_signal") == 0,   /* refusal 3 of the entry: not logged */
-             "A-3 the handler queued before the transition makes no Session call (%u) and starts no frame (pending %d)",
-             WD(s, m, calls, "stub_succ_session_calls"), pvg_atomic_read(&s->pending_frames));
-
-    /* A-4: a frame completion with a frame chained behind it */
-    m = work_begin(s);
-    job = g_new0(PvgFrameJob, 1);
-    job->state = s;
-    pvg_frame_completed_bh(job);   /* the device loop's leaf (frees the job) */
+    loop_release(s, &hold);
+    rr_check(WD(s, m, invokes, "stub_succ_work_invokes") == 1 && leaf_lines(s, m.mark) == 0 &&
+                 s->slot_out[1].signals == signals + 1 && s->slot_out[1].dropped == dropped + 1,
+             "A-3 no start job queued before the transition runs after it: %u invoke(s) (the terminal's alone), %u "
+             "cursor leaf line(s), the slot's signal counted dropped (signals +%u, dropped +%u)",
+             WD(s, m, invokes, "stub_succ_work_invokes"), leaf_lines(s, m.mark),
+             (unsigned)(s->slot_out[1].signals - signals), (unsigned)(s->slot_out[1].dropped - dropped));
+    rr_check(WD(s, m, releases, "stub_succ_work_releases") == 8 && WD(s, m, calls, "stub_succ_session_calls") == 9,
+             "A-3 each queued job's host work is released once and nothing else reaches the Session: %u releases (6 "
+             "start jobs, the terminal and its chained frame), %u Session calls (those and the terminal's invoke; no "
+             "cursor position read)", WD(s, m, releases, "stub_succ_work_releases"),
+             WD(s, m, calls, "stub_succ_session_calls"));
+    rr_check(refusal_lines(s, m.mark, "frame_signal") == 1 && refusal_lines(s, m.mark, "cursor") == 1,
+             "A-3 the start jobs are refused under their entries: refusal 4 of 'entry=frame_signal' (%u line) and 8 of "
+             "'entry=cursor' (%u line) logged", refusal_lines(s, m.mark, "frame_signal"),
+             refusal_lines(s, m.mark, "cursor"));
     rr_check(!s->deferred_frame_owner.state && pvg_atomic_read(&s->pending_frames) == 0 &&
-                 WD(s, m, releases, "stub_succ_work_releases") == 1 && WD(s, m, calls, "stub_succ_session_calls") == 1 &&
-                 WD(s, m, invokes, "stub_succ_work_invokes") == 0,
-             "A-4 the chained frame is not started: its deferred host work released (%u releases, %u Session calls, %u "
-             "invokes), pending_frames %d", WD(s, m, releases, "stub_succ_work_releases"),
-             WD(s, m, calls, "stub_succ_session_calls"), WD(s, m, invokes, "stub_succ_work_invokes"),
-             pvg_atomic_read(&s->pending_frames));
-    rr_check(refusal_lines(s, m.mark, "render") == 1 && work_outstanding(s) == 0,
-             "A-4 one refusal line 'entry=render' (%u); the instance holds no host work (%ld)",
-             refusal_lines(s, m.mark, "render"), work_outstanding(s));
+                 refusal_lines(s, m.mark, "render") == 1 && work_outstanding(s) == 0,
+             "A-4 the terminal ran once: the chained frame is not started (its deferred host work released, one "
+             "'entry=render' line: %u), pending_frames %d; the instance holds no host work (%ld)",
+             refusal_lines(s, m.mark, "render"), pvg_atomic_read(&s->pending_frames), work_outstanding(s));
+    s->slot_frames = s->slot_cursors = false;
 
     /* T-R, A-R: the recovery; the timer, the cursor and the frame signal reach the successor again */
     mark = log_len(s);
@@ -1207,6 +1353,187 @@ static void worker_cases(void)
              wt_unjoined_since(0));
 }
 
+/* ---- D-L165-DISPATCH-ENVELOPE: the dispatch points with a Vulkan context, owned frames and the render queue ---- */
+static char lib_vk[PATH_MAX];
+
+typedef struct {
+    PvgState *state;
+    uint32_t port, width, height;
+} SlotModeCall;
+/* device loop: QMetal's mode change of a slot (its own mode target) */
+static void slot_mode_call(void *opaque)
+{
+    SlotModeCall *c = opaque;
+
+    pvg_slot_mode_change(c->state, c->port, c->width, c->height);
+}
+static unsigned display_completions;
+static void display_completion(void *opaque)
+{
+    (void)opaque;
+    __atomic_add_fetch(&display_completions, 1, __ATOMIC_SEQ_CST);
+}
+static void *inst_pointer(PvgState *s, const char *name)
+{
+    void **p = s->qmu_ns ? dlsym(s->qmu_ns, name) : NULL;
+
+    return p ? __atomic_load_n(p, __ATOMIC_SEQ_CST) : NULL;
+}
+
+static void dispatch_cases(void)
+{
+    static char terminal_frame;   /* the terminal reference QMetal's done transfers (a token) */
+    PvgState *s = reload_device();
+    PvgSlotOut *o = &s->slot_out[1];
+    SlotModeCall mode = { .state = s, .port = 1, .width = 32, .height = 32 };
+    qmu_render_frame_completion done_info;
+    LoopHold hold;
+    WorkMark m;
+    unsigned acks, mark, releases, encodes, completions;
+    bool each = true, held, drained;
+    void *done_ctx;
+    int rc, r, err;
+
+    wt_render_hold(true);
+    rc = pvg_backend_reload(s, lib_vk, 0);
+    rr_check(rc == 0 && s->render_started && s->present_started && !pvg_qvt->session_reset_for_device_reset &&
+                 pvg_qvt->vk_prepare_owned_display_frame_port,
+             "D setup: the Vulkan stand-in without the reset export serves (%d), its display workers launched", rc);
+    if (rc) {
+        wt_render_hold(false);
+        reload_device_end(s);
+        return;
+    }
+    s->slot_frames = true;   /* the slot callbacks' port check (pvg_slot_port_ok) */
+    pvg_loop_run_sync(s, slot_mode_call, &mode);
+
+    /* D-1: four signals of the served device */
+    m = work_begin(s);
+    for (int i = 0; i < 4; i++) {
+        acks = inst_get(s, "stub_succ_signal_acks");
+        if (i < 2) {
+            pvg_new_frame_signal(s);
+        } else {
+            pvg_slot_new_frame_signal(s, 1);
+        }
+        each = each && inst_get(s, "stub_succ_signal_acks") == acks + 1;   /* made before the callback returned */
+        pvg_loop_run_sync(s, pvg_test_noop, NULL);                         /* its handler has run */
+    }
+    rr_check(each && WD(s, m, acks, "stub_succ_signal_acks") == 4 && inst_get(s, "stub_succ_foreign_acks") == 0,
+             "D-1 each of the 4 signals is acknowledged exactly once on the Session's Vulkan context before its callback "
+             "returns (%u acknowledgements, %u on another pointer)", WD(s, m, acks, "stub_succ_signal_acks"),
+             inst_get(s, "stub_succ_foreign_acks"));
+    rr_check(WD(s, m, prepares, "stub_succ_prepares") == 2 && render_queued(s) == 2 &&
+                 inst_get(s, "stub_succ_encodes") == 0 && pvg_atomic_read(&s->pending_frames) == 2 &&
+                 s->deferred_frame_owner.state && o->busy && o->again && work_outstanding(s) == 6,
+             "D-1 one frame per port prepared into the held render queue (%u prepared, %u queued, %u encoded), port 0's "
+             "second chained (pending_frames %d), the slot's merged as its again (busy %d, again %d); %ld host works",
+             WD(s, m, prepares, "stub_succ_prepares"), render_queued(s), inst_get(s, "stub_succ_encodes"),
+             pvg_atomic_read(&s->pending_frames), o->busy, o->again, work_outstanding(s));
+
+    /* the transition */
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);
+    err = errno;
+    rr_check(r == -1 && err == EIO && __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE),
+             "D the guest reset is refused (%d errno %d), the device unavailable with both frames queued", r, err);
+
+    /* D-1r: signals of the unavailable device */
+    m = work_begin(s);
+    pvg_new_frame_signal(s);
+    pvg_slot_new_frame_signal(s, 1);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    rr_check(WD(s, m, acks, "stub_succ_signal_acks") == 2 && inst_get(s, "stub_succ_foreign_acks") == 0,
+             "D-1r each refused signal is still acknowledged once on the Session's context (%u)",
+             WD(s, m, acks, "stub_succ_signal_acks"));
+    rr_check(WD(s, m, acquires, "stub_succ_work_acquires") == 0 && WD(s, m, retains, "stub_succ_work_retains") == 0 &&
+                 WD(s, m, invokes, "stub_succ_work_invokes") == 0 && WD(s, m, releases, "stub_succ_work_releases") == 0 &&
+                 WD(s, m, calls, "stub_succ_session_calls") == 2 && WD(s, m, gets, "stub_succ_vk_gets") == 2 &&
+                 WD(s, m, prepares, "stub_succ_prepares") == 0,
+             "D-1r no host work (%u acquires, %u retains, %u invokes, %u releases) and no job; the only Session calls "
+             "are the context accessor's (%u calls, %u accessor)", WD(s, m, acquires, "stub_succ_work_acquires"),
+             WD(s, m, retains, "stub_succ_work_retains"), WD(s, m, invokes, "stub_succ_work_invokes"),
+             WD(s, m, releases, "stub_succ_work_releases"), WD(s, m, calls, "stub_succ_session_calls"),
+             WD(s, m, gets, "stub_succ_vk_gets"));
+
+    /* D-2: the render workers dequeue the two frames queued before the transition */
+    m = work_begin(s);
+    wt_render_hold(false);
+    drained = inst_reach(s, "stub_succ_frame_releases", m.frames + 2) && work_drained(s);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    rr_check(drained && WD(s, m, encodes, "stub_succ_encodes") == 0 &&
+                 WD(s, m, frames, "stub_succ_frame_releases") == 2 && render_queued(s) == 0,
+             "D-2 neither prepared frame is encoded after the transition (%u encodes); each prepared reference is "
+             "released exactly once (%u)", WD(s, m, encodes, "stub_succ_encodes"),
+             WD(s, m, frames, "stub_succ_frame_releases"));
+    rr_check(pvg_atomic_read(&s->pending_frames) == 0 && !s->deferred_frame_owner.state && !o->busy && !o->again &&
+                 log_count_from(s, m.mark, "slot 1 frame dropped before completion") == 1,
+             "D-2 each completion runs as its frame's no-pixel terminal: pending_frames %d, port 0's chained frame "
+             "released (%d), slot 1 not busy (%d) and its again released (%d)", pvg_atomic_read(&s->pending_frames),
+             !s->deferred_frame_owner.state, o->busy, o->again);
+    rr_check(WD(s, m, invokes, "stub_succ_work_invokes") == 2 && work_outstanding(s) == 0 &&
+                 refusal_lines(s, m.mark, "render") == 3,
+             "D-2 the only invokes are the two terminals' (%u); no host work held (%ld); 4 refusals of 'entry=render' "
+             "(2 dequeued frames, the chained frame, the again): %u lines", WD(s, m, invokes, "stub_succ_work_invokes"),
+             work_outstanding(s), refusal_lines(s, m.mark, "render"));
+
+    /* D-R: the recovery reload; the successor's frame is prepared and encoded */
+    s->slot_frames = false;   /* as the test set it: a successor without qmu_create_extended_display_ports exports none */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_vk, 0);
+    m = work_begin(s);
+    pvg_new_frame_signal(s);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    drained = inst_reach(s, "stub_succ_encodes", 1) && work_drained(s);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1 && drained &&
+                 WD(s, m, acks, "stub_succ_signal_acks") == 1 && WD(s, m, prepares, "stub_succ_prepares") == 1 &&
+                 WD(s, m, encodes, "stub_succ_encodes") == 1 && pvg_atomic_read(&s->pending_frames) == 0,
+             "D-R after the recovery reload (%d) the successor's signal is acknowledged (%u), its frame prepared (%u) and "
+             "encoded (%u); pending_frames %d", rc, WD(s, m, acks, "stub_succ_signal_acks"),
+             WD(s, m, prepares, "stub_succ_prepares"), WD(s, m, encodes, "stub_succ_encodes"),
+             pvg_atomic_read(&s->pending_frames));
+    if (rc) {
+        printf("D-R reload error: %s\n", operator_reason(s));
+        reload_device_end(s);
+        return;
+    }
+
+    /* D-3: terminals queued before the next transition */
+    inst_set(s, "stub_succ_encode_status", 1);   /* the encode owns QMetal's done */
+    m = work_begin(s);
+    pvg_new_frame_signal(s);
+    pvg_loop_run_sync(s, pvg_test_noop, NULL);
+    drained = inst_reach(s, "stub_succ_encodes", m.encodes + 1) && inst_reach(s, "stub_succ_frame_releases", m.frames + 1);
+    done_ctx = inst_pointer(s, "stub_succ_last_done_ctx");
+    held = loop_hold(s, &hold);
+    memset(&done_info, 0, sizeof(done_info));   /* a no-pixel terminal (frame_expected 0) */
+    pvg_owned_display_done(done_ctx, (qmu_owned_display_frame *)&terminal_frame, &done_info);   /* QMetal's thread */
+    pvg_schedule_display_completion(s, display_completion, NULL);
+    completions = display_completions;
+    rr_check(drained && held && done_ctx && loop_queued(s) == 2 && pvg_atomic_read(&s->pending_frames) == 1,
+             "D-3 setup: a frame encoded (its done QMetal's), then behind the held device loop its done envelope and a "
+             "display completion (%u queued), pending_frames %d", loop_queued(s), pvg_atomic_read(&s->pending_frames));
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);
+    err = errno;
+    m = work_begin(s);
+    releases = m.frames;
+    encodes = m.encodes;
+    loop_release(s, &hold);
+    rr_check(r == -1 && err == EIO && WD(s, m, invokes, "stub_succ_work_invokes") == 2 &&
+                 display_completions == completions + 1 && inst_get(s, "stub_succ_frame_releases") == releases + 1,
+             "D-3 after the refused reset (%d errno %d) both terminals run exactly once under their host work (%u "
+             "invokes; the display completion %u time(s)); the terminal reference released exactly once (%u)", r, err,
+             WD(s, m, invokes, "stub_succ_work_invokes"), display_completions - completions,
+             inst_get(s, "stub_succ_frame_releases") - releases);
+    rr_check(pvg_atomic_read(&s->pending_frames) == 0 && work_outstanding(s) == 0 &&
+                 inst_get(s, "stub_succ_encodes") == encodes,
+             "D-3 pending_frames %d, no host work held (%ld), nothing encoded since (%u)",
+             pvg_atomic_read(&s->pending_frames), work_outstanding(s), inst_get(s, "stub_succ_encodes") - encodes);
+    reload_device_end(s);
+}
+
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
 static void served(const char *id, qmu_status status, const char *what, const char *line)
 {
@@ -1245,6 +1572,7 @@ int main(int argc, char **argv)
     snprintf(lib_missing, sizeof lib_missing, "%.*s/fixture/no-such-libmlapi.so", PATH_MAX - 64, dir);
     snprintf(lib_ingress, sizeof lib_ingress, "%.*s/fixture/succ_ingress.so", PATH_MAX - 64, dir);
     snprintf(lib_noreset, sizeof lib_noreset, "%.*s/fixture/succ_noreset.so", PATH_MAX - 64, dir);
+    snprintf(lib_vk, sizeof lib_vk, "%.*s/fixture/succ_vk.so", PATH_MAX - 64, dir);
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         printf("FAIL setup: a libvfio-user context at %s: %s\n", path, strerror(errno));
@@ -1273,6 +1601,7 @@ int main(int argc, char **argv)
     ingress_cases();
     autonomous_cases();
     worker_cases();
+    dispatch_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);

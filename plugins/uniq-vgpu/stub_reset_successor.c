@@ -23,6 +23,15 @@
  *   STUB_SUCC_NO_RESET         no qmu_session_reset_for_device_reset (an optional export): a guest reset of this
  *                              instance's device is refused before any Session call (pvg_qmetal_device_reset
  *                              PVG_RESET_NO_ENTRY), with the display workers left running (D-L165-AUTONOMOUS-WORK)
+ *   STUB_SUCC_VULKAN           a Vulkan context token (qmu_session_get_vulkan, counted stub_succ_vk_gets), the
+ *                              frame-signal acknowledgement counted on it (stub_succ_signal_acks; on any other pointer
+ *                              stub_succ_foreign_acks), mode targets (tokens, port 0 and qmu_display_publish_mode_target_
+ *                              port), owned display frames (qmu_vk_prepare_owned_display_frame and its _port form: rc 1
+ *                              and a frame token, stub_succ_prepares; the last done and its context kept for the test,
+ *                              which calls it as QMetal's thread), the encode (stub_succ_encodes, returning
+ *                              stub_succ_encode_status, set by the test; -1 unsubmitted by default) and every frame
+ *                              reference released (stub_succ_frame_releases, NULL not counted).  No frame is rendered.
+ *                              (D-L165-DISPATCH-ENVELOPE, audit decision 20261219T231809Z)
  * Observed by the test (dlsym on the instance's handle): stub_succ_creates, stub_succ_destroys, stub_succ_resets,
  * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes, stub_succ_suspend_calls (will_suspend and
  * finish_suspend: a state hand-over taken from this instance's Session), stub_succ_session_calls (every call of an export
@@ -88,7 +97,22 @@ EXPORT int qmu_session_quiesce_host_callback_producers_deferred(void *s)
 }
 EXPORT void qmu_session_rethrow_quiesce(void *s) { (void)s; SESSION_CALL(); }
 EXPORT int qmu_session_finish_retirement_for_exit(void *s) { (void)s; SESSION_CALL(); return 0; }
+#ifdef STUB_SUCC_VULKAN
+static char vk_token, target_tokens[16], frame_token;
+EXPORT unsigned stub_succ_vk_gets, stub_succ_signal_acks, stub_succ_foreign_acks, stub_succ_prepares, stub_succ_encodes,
+    stub_succ_frame_releases;
+EXPORT int stub_succ_encode_status = -1;
+EXPORT void *stub_succ_last_done, *stub_succ_last_done_ctx;
+EXPORT void *qmu_session_get_vulkan(void *s)
+{
+    (void)s;
+    SESSION_CALL();
+    __atomic_fetch_add(&stub_succ_vk_gets, 1, __ATOMIC_SEQ_CST);
+    return &vk_token;
+}
+#else
 EXPORT void *qmu_session_get_vulkan(void *s) { (void)s; SESSION_CALL(); return NULL; }
+#endif
 EXPORT void *qmu_session_acquire_host_work(void *s)
 {
     (void)s;
@@ -129,6 +153,21 @@ EXPORT int qmu_display_copy_selected_current_target(void *f, void *t, void *px, 
     (void)f; (void)t; (void)px; (void)w; (void)h; (void)st; (void)md;
     return 1;
 }
+#ifdef STUB_SUCC_VULKAN
+/* a mode target token per port (status OK) */
+EXPORT int qmu_display_publish_mode_target(void *vk, uint32_t w, uint32_t h, void **out)
+{
+    (void)vk; (void)w; (void)h;
+    *out = &target_tokens[0];
+    return 0;
+}
+EXPORT int qmu_display_publish_mode_target_port(void *vk, uint32_t port, uint32_t w, uint32_t h, void **out)
+{
+    (void)vk; (void)w; (void)h;
+    *out = port < 16 ? &target_tokens[port] : NULL;
+    return port < 16 ? 0 : 3;
+}
+#else
 /* no mode target (a nil physical owner, status OK), as after an allocation failure */
 EXPORT int qmu_display_publish_mode_target(void *vk, uint32_t w, uint32_t h, void **out)
 {
@@ -136,6 +175,7 @@ EXPORT int qmu_display_publish_mode_target(void *vk, uint32_t w, uint32_t h, voi
     *out = NULL;
     return 0;
 }
+#endif
 EXPORT void qmu_display_target_release(void *t) { (void)t; }
 EXPORT int qmu_get_display_cursor_position(void *s, uint32_t id, uint32_t *pos)
 {
@@ -144,6 +184,40 @@ EXPORT int qmu_get_display_cursor_position(void *s, uint32_t id, uint32_t *pos)
     *pos = 0;
     return 1;
 }
+#ifdef STUB_SUCC_VULKAN
+EXPORT void qmu_owned_display_frame_release(void *f)
+{
+    if (f) __atomic_fetch_add(&stub_succ_frame_releases, 1, __ATOMIC_SEQ_CST);
+}
+EXPORT void qmu_vk_consume_current_frame_signal(void *vk)
+{
+    __atomic_fetch_add(vk == &vk_token ? &stub_succ_signal_acks : &stub_succ_foreign_acks, 1, __ATOMIC_SEQ_CST);
+}
+EXPORT int qmu_vk_encode_submit_owned_display_frame(void *f)
+{
+    (void)f;
+    __atomic_fetch_add(&stub_succ_encodes, 1, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&stub_succ_encode_status, __ATOMIC_SEQ_CST);
+}
+static int prepare(void *done, void *ctx, void **out)
+{
+    __atomic_store_n(&stub_succ_last_done, done, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&stub_succ_last_done_ctx, ctx, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&stub_succ_prepares, 1, __ATOMIC_SEQ_CST);
+    *out = &frame_token;
+    return 1;
+}
+EXPORT int qmu_vk_prepare_owned_display_frame(void *vk, void *t, void *done, void *ctx, void **out)
+{
+    (void)vk; (void)t;
+    return prepare(done, ctx, out);
+}
+EXPORT int qmu_vk_prepare_owned_display_frame_port(void *vk, uint32_t port, void *t, void *done, void *ctx, void **out)
+{
+    (void)vk; (void)port; (void)t;
+    return prepare(done, ctx, out);
+}
+#else
 EXPORT void qmu_owned_display_frame_release(void *f) { (void)f; }
 EXPORT void qmu_vk_consume_current_frame_signal(void *vk) { (void)vk; }
 EXPORT int qmu_vk_encode_submit_owned_display_frame(void *f) { (void)f; return -1; }
@@ -153,6 +227,7 @@ EXPORT int qmu_vk_prepare_owned_display_frame(void *vk, void *t, void *done, voi
     *out = NULL;
     return -1;
 }
+#endif
 
 /* ---- the optional exports this fixture serves ---- */
 #ifndef STUB_SUCC_NO_RESET
