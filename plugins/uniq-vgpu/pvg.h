@@ -478,6 +478,14 @@ typedef struct PvgState {
     char *gpu_selector;              /* B13-G1-GPU-SELECT-01: gpu= / the live Session's ",gpu=" (NULL: default) */
     char *scaler_sock;               /* D-MIRROR-PANEL-FREEZE B2: scaler-sock= (NULL: no scaler executor listener) */
     struct PvgScaler *scaler;        /* its listener (pvg-scaler.h), NULL when not open */
+    /* its admission gate (uniq-vgpu.c pvg_scaler_enter / pvg_scaler_drain_begin; audit 20261219T110736Z finding 1):
+     * scaler_lock guards the four below; initialised by the first pvg_scaler_open (scaler_gate_init) */
+    pthread_mutex_t scaler_lock;
+    pthread_cond_t scaler_cond;      /* CLOCK_MONOTONIC; scaler_inflight reached 0 */
+    unsigned scaler_inflight;        /* transforms and hellos past the gate and not yet terminal */
+    unsigned scaler_holds;           /* > 0: closed while a reload drains and runs */
+    bool scaler_stopping;            /* closed for good: teardown */
+    bool scaler_gate_init;
     bool log_to_host;
     bool exit_on_disconnect;
     /* display-modes=follow (default): a UI size request (qdp v3 ui_info)
