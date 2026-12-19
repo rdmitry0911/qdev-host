@@ -190,6 +190,44 @@ static void refused_again(void)
     rr_check(o.unavailable == 2, "R-3 a phase=device_unavailable line for each refused reset (got %u)", o.unavailable);
 }
 
+/* R-4: a libmlapi without qmu_session_reset_for_device_reset (the PGDevice reset cannot be applied: the old epoch
+ * stays and the guest's next boot stalls at its first host wait) - refused like a failed reset */
+static void refused_no_entry(void)
+{
+    PvgState *s = fresh(QMU_OK);
+    Outcome o;
+
+    vt.session_reset_for_device_reset = NULL;
+    o = reset_then_mmio(s, VFU_RESET_DEVICE);
+    vt.session_reset_for_device_reset = stub_reset;
+    rr_check(o.rc == -1 && o.err == EIO, "R-4 no reset entry point: refused, -1 errno EIO (got %d errno %d)", o.rc,
+             o.err);
+    rr_check(!o.armed && o.vid == DEV_VID && o.did == DEV_DID,
+             "R-4 no reset entry point: not re-armed (armed=%d, config space %04x:%04x)", o.armed, o.vid, o.did);
+    rr_check(o.value == 0xffffffffu && o.reads == 0 && o.writes == 0 && o.unavailable == 1,
+             "R-4 no reset entry point: guest MMIO refused (read 0x%08x, %u/%u calls), one phase=device_unavailable "
+             "line (%u)", o.value, o.reads, o.writes, o.unavailable);
+}
+
+/* R-5: a reset of a device after its stop phase (the client connection was lost and a new client connected: "a new
+ * client gets a dead device") - refused, no Session call, no re-arm */
+static void refused_stopped(void)
+{
+    PvgState *s = fresh(QMU_OK);
+    Outcome o;
+
+    s->retired = true;
+    o = reset_then_mmio(s, VFU_RESET_DEVICE);
+    rr_check(o.rc == -1 && o.err == EIO && o.resets == 0,
+             "R-5 stopped device: refused, -1 errno EIO, no Session reset call (got %d errno %d, %u calls)", o.rc,
+             o.err, o.resets);
+    rr_check(!o.armed && o.vid == DEV_VID && o.did == DEV_DID,
+             "R-5 stopped device: not re-armed (armed=%d, config space %04x:%04x)", o.armed, o.vid, o.did);
+    rr_check(o.value == 0xffffffffu && o.reads == 0 && o.writes == 0 && o.unavailable == 1,
+             "R-5 stopped device: guest MMIO refused (read 0x%08x, %u/%u calls), one phase=device_unavailable line "
+             "(%u)", o.value, o.reads, o.writes, o.unavailable);
+}
+
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
 static void served(const char *id, qmu_status status, const char *what, const char *line)
 {
@@ -233,6 +271,8 @@ int main(int argc, char **argv)
     refused("R-1", VFU_RESET_DEVICE, "device reset");
     refused("R-2", VFU_RESET_PCI_FLR, "FLR");
     refused_again();
+    refused_no_entry();
+    refused_stopped();
     served("P-1", QMU_OK, "QMU_OK", "phase=qmu_reset_complete");
     served("P-2", QMU_NOT_SUPPORTED, "QMU_NOT_SUPPORTED (native_eeee_source hold)",
            "(native_eeee_source session: reset unqualified)");
