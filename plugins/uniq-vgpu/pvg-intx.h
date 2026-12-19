@@ -12,14 +12,21 @@
  *     vfio_pci_intx_eoi() on the first BAR access after the assertion).
  * A level device re-asserts after UNMASK while its condition is still pending.  Here the condition is "a raise
  * the guest's interrupt handler has not acknowledged".  The acknowledgement is the read the stock handlers do,
- * the same registers the MSI path relies on: the GPU reads the read-and-clear status registers 0x1014
- * (DISPLAY_IRQ) and 0x1018 (EVENT_STAMPS); the mapper reads its ring read counter 0x1250 (RING_RD).  An ack is
- * recorded before the read is served, so it covers exactly the raises whose causes that read can return.
+ * the same registers the MSI path relies on, and each read-and-clear register is a DISTINCT cause: the GPU
+ * reads DISPLAY_IRQ 0x1014 (PVG_INTX_ACK_DISPLAY) and EVENT_STAMPS 0x1018 (PVG_INTX_ACK_STAMPS); the mapper
+ * reads its ring read counter 0x1250 (PVG_INTX_ACK_MAPPER).  Reading one register does not clear another's
+ * cause, so each is a separate ack source.  An ack is recorded before the read is served, so it covers exactly
+ * the raises whose cause that read can return.
  *
  * Raises are not attributed to a source (QMetal raises vector 0 for both), so after UNMASK the line stays
- * deasserted only if every source that has ever acknowledged has acknowledged after the last raise; otherwise it
- * re-asserts.  A re-assert needs a raise after the previous assertion: an unanswered line never re-fires by
- * itself (no storm), and no raise is left without an interrupt after it (no loss).
+ * deasserted only if every source that has ever acknowledged has acknowledged at/after the last raise;
+ * otherwise it re-asserts.  The re-assert does NOT depend on a raise arriving after the previous assertion: a
+ * level line stays pending on the asserted raise's own unread cause.  The only thing that clears the condition
+ * is the guest reading the cause register (no masking, no guess).  No loss: a cause stays pending until its
+ * register is read.  No storm beyond reference: the line re-fires only on UNMASK, and once every acknowledging
+ * source has read at/after the last raise it stays down (D-ARM64-INTX-REASSERT, fixed 2026-12-19; the earlier
+ * "needs a raise after the last assertion" guard dropped the EVENT_STAMPS edge that landed just after the
+ * guest's 0x1018 read — R19, ~1 s VM102 GravityMark stalls).
  *
  * Pure state, no locking: the caller serializes every call (uniq-vgpu: irq_lock).
  */
@@ -31,7 +38,9 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-enum pvg_intx_ack_src { PVG_INTX_ACK_GPU = 0, PVG_INTX_ACK_MAPPER = 1, PVG_INTX_ACK_COUNT };
+/* Each read-and-clear cause register is its own ack source (0x1014 and 0x1018 are DISTINCT GPU causes: a read of
+ * one must not acknowledge the other). */
+enum pvg_intx_ack_src { PVG_INTX_ACK_DISPLAY = 0, PVG_INTX_ACK_STAMPS = 1, PVG_INTX_ACK_MAPPER = 2, PVG_INTX_ACK_COUNT };
 
 /* BAR0 offsets whose guest read is a handler acknowledgement */
 #define PVG_INTX_ACK_DISPLAY_IRQ   0x1014u   /* PVG_REG_DISPLAY_IRQ, read-and-clear */

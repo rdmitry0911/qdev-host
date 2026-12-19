@@ -48,8 +48,9 @@ int pvg_intx_ack_source(uint32_t bar0_offset)
 {
     switch (bar0_offset) {
     case PVG_INTX_ACK_DISPLAY_IRQ:
+        return PVG_INTX_ACK_DISPLAY;    /* 0x1014: display cause only */
     case PVG_INTX_ACK_EVENT_STAMPS:
-        return PVG_INTX_ACK_GPU;
+        return PVG_INTX_ACK_STAMPS;     /* 0x1018: completion-stamp cause only */
     case PVG_INTX_ACK_RING_RD:
         return PVG_INTX_ACK_MAPPER;
     default:
@@ -57,18 +58,25 @@ int pvg_intx_ack_source(uint32_t bar0_offset)
     }
 }
 
-/* Every source that has ever acknowledged did so after the last raise (and at least one has). */
+/* Every GPU read-and-clear cause (DISPLAY 0x1014, STAMPS 0x1018) that has ever been read did so at/after the last
+ * raise, and at least one has.  The GPU's 0x1014 and 0x1018 are two DISTINCT read-and-clear causes: reading one
+ * does not acknowledge the other (R19 / D-INTX-ACK-SOURCE-MERGE).  The mapper's RING_RD (0x1250) is a MONOTONIC
+ * COUNTER, not a read-and-clear cause (decompile: AppleParavirtIOSurface device_interrupt_gated
+ * @0xfffffe0008500740 compares it to a guest last-seen), so its level is the B'' peek
+ * (pvg_irq_line_mask_sampled / cause_pending), never this read-and-clear level: it is EXCLUDED here so a stale
+ * mapper ack cannot by itself re-assert a serviced GPU interrupt (D-ARM64-WAKE-WS-HANG B'').  An unread GPU cause
+ * (nothing read yet, or a stamp that landed after the handler's read) is not acknowledged and re-asserts. */
 static bool pvg_intx_all_acked(const PvgIntx *x)
 {
     bool any = false;
 
-    for (int i = 0; i < PVG_INTX_ACK_COUNT; i++) {
+    for (int i = PVG_INTX_ACK_DISPLAY; i <= PVG_INTX_ACK_STAMPS; i++) {   /* GPU read-and-clear causes only */
         if (!x->acked[i]) {
             continue;
         }
         any = true;
         if (x->ack_seq[i] < x->raise_seq) {
-            return false;
+            return false;                                 /* that GPU cause is unread for the last raise */
         }
     }
     return any;
@@ -94,15 +102,18 @@ bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
         x->masked = true;
         return false;
     }
-    /* UNMASK: the client has deasserted the line (EOI) and unmasked the source. */
+    /* UNMASK: the client has deasserted the line (EOI) and unmasked the source.  A level line stays asserted
+     * while its condition is pending -- a raise no source has acknowledged -- independent of whether a newer
+     * raise arrived after the last assertion: the asserted raise's own cause can still be unread (e.g. an
+     * EVENT_STAMPS edge that landed just after the guest's 0x1018 read; R19, D-ARM64-INTX-REASSERT). */
     x->masked = false;
     x->asserted = false;
     if (!cause_pending) {
-        if (x->raise_seq == x->signalled_seq) {
-            return false;                  /* no raise since the last assertion */
+        if (x->raise_seq == 0) {
+            return false;                  /* nothing has ever been raised: nothing pending */
         }
         if (pvg_intx_all_acked(x)) {
-            x->signalled_seq = x->raise_seq;   /* the handlers read every cause: stay deasserted */
+            x->signalled_seq = x->raise_seq;   /* every GPU read-and-clear cause was read at/after the last raise */
             x->suppressed++;
             return false;
         }
@@ -367,7 +378,7 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
          * the raise/ack rule below. */
         pending = smp->ring_rd > l->mapper_seen;
     }
-    by_rule = l->intx.raise_seq != l->intx.signalled_seq && !pvg_intx_all_acked(&l->intx);
+    by_rule = l->intx.raise_seq != 0 && !pvg_intx_all_acked(&l->intx);
     if (!pvg_intx_set_mask_pending(&l->intx, mask, pending)) {
         return 0;
     }
