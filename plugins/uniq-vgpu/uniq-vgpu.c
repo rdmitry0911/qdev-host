@@ -3037,6 +3037,8 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
  * meets a reload answers 0xe00002d8 (kIOReturnNotReady, a transient executor loss: design 4.3 (4)) after
  * PVG_SCALER_LOCK_MS, inside the client's answer bound T_ans (250 ms). */
 #define PVG_SCALER_LOCK_MS 100
+#define PVG_SCALER_STOP_MS 500     /* teardown's bound on the listener's stop (2 x T_ans) */
+#define PVG_SCALER_DRAIN_MS 1000   /* a reload's bound on the transforms in execution (4 x T_ans) */
 
 typedef struct PvgScalerCall {
     PvgState *state;
@@ -3149,6 +3151,18 @@ static int32_t pvg_scaler_ready(void *opaque)
     return PVG_SCALER_NOT_READY;
 }
 
+/* RED (rework 20261219T110736Z finding 1): the reload's drain gate is not implemented yet. */
+static int pvg_scaler_drain_begin(PvgState *s)
+{
+    (void)s;
+    return 0;
+}
+
+static void pvg_scaler_drain_end(PvgState *s)
+{
+    (void)s;
+}
+
 static void pvg_scaler_log_line(void *opaque, const char *line)
 {
     pvg_log(opaque, "%s\n", line);
@@ -3184,7 +3198,7 @@ static void pvg_scaler_open(PvgState *s)
 static void pvg_scaler_close(PvgState *s)
 {
     if (s->scaler) {
-        pvg_scaler_stop(s->scaler);
+        (void)pvg_scaler_stop(s->scaler, PVG_SCALER_STOP_MS);
         s->scaler = NULL;
     }
 }

@@ -35,14 +35,26 @@
  *   P-09 (when given) a real libmlapi bound by the production binder: its qmu_scaler_execute_v1 is bound and answers
  *        without a Session (no Session 0xe00002d8, a short TSD 0xe00002c2, its own status map); an older real
  *        libmlapi (QMetal 4a7520464) binds without it.  The real library's entry, never a transform (no Session).
- * Rework of audit decision 20261219T110736Z finding 2 (lane L157), oracle: the handshake of uvg-scaler usc_exec.h
- * (design 4.3 (3): the device is offered only while transforms can be served):
+ * Rework of audit decision 20261219T110736Z (lane L157), oracle: the handshake of uvg-scaler usc_exec.h (design 4.3
+ * (3): the device is offered only while transforms can be served; finding 2) and the custody rule of the decision's
+ * finding 1 (an admitted transform keeps the Session, its host work and the MAP holds until its terminal
+ * completion; shutdown and reload stay bounded):
  *   L-09 the hello at the listener: READY (then requests), NOT_READY (closed, no exec), version 2 (0xe00002c7), flags
  *        (0xe00002c2), a request before the hello (0xe00002c2, closed, no exec), a second hello re-evaluated, a hello
  *        record of the wrong size.
+ *   L-10 stop with a request in execution (a slow stub executor): -ETIMEDOUT within the bound, the socket file gone at
+ *        once; the request is still answered with the executor's status when it completes, then the connection closes.
  *   P-10 the hello through the plugin's readiness: READY with a live Session (one host work acquired and released,
  *        no transform); NOT_READY (closed) when retired, without qmu_dev, without the export, when the Session admits
  *        no host work, and within the bound when backing_lock is held.
+ *   P-11 shutdown (pvg_scaler_close) with an admitted transform outstanding (the stand-in's slow executor): returns
+ *        within PVG_SCALER_STOP_MS + slack; the host work is NOT released before the executor returns; the client then
+ *        gets the executor's own answer and the close.
+ *   P-12 reload with an admitted transform outstanding: refused -EBUSY within PVG_SCALER_DRAIN_MS + slack, before any
+ *        teardown (the Session unchanged, last_reload_error says why, the host work still held); the transform then
+ *        answers its own status; a reload with nothing outstanding proceeds past the drain (to the preload).
+ *   P-13 the drain gate (pvg_scaler_drain_begin / _end, the reload's): while closed a request answers 0xe00002d8 at
+ *        once (no lock wait, no executor call, no host work) and a hello NOT_READY; reopened, served again.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -334,12 +346,12 @@ static void part_l(const char *dir)
           "first closes");
     /* L-07 */
     const int64_t t0 = now_ms();
-    pvg_scaler_stop(l);
+    const int stop_r = pvg_scaler_stop(l, 500);
     const int64_t dt = now_ms() - t0;
     const int eof = recv_rsp(fd_b, 2000, &r);
-    snprintf(what, sizeof what, "L-07 stop with a connected client: returns in %lld ms (< 1000), the socket file is "
-             "removed, the client sees the close", (long long)dt);
-    check(dt < 1000 && lstat(path, &st) != 0 && errno == ENOENT && eof == -1, what);
+    snprintf(what, sizeof what, "L-07 stop with a connected idle client: 0 (%d) in %lld ms (< 1000), the socket file "
+             "is removed, the client sees the close", stop_r, (long long)dt);
+    check(stop_r == 0 && dt < 1000 && lstat(path, &st) != 0 && errno == ENOENT && eof == -1, what);
     if (fd_b >= 0) close(fd_b);
     /* L-08 */
     char file[256];
@@ -356,7 +368,7 @@ static void part_l(const char *dir)
     const int live_r = pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &live);
     check(live_r == 0 && pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &e) == -EADDRINUSE && !e,
           "L-08 a live listener at the path: -EADDRINUSE");
-    pvg_scaler_stop(live);
+    pvg_scaler_stop(live, 500);
     {   /* a stale socket file: bound by a socket that has gone */
         struct sockaddr_un sa = { .sun_family = AF_UNIX };
         const int s0 = socket(AF_UNIX, SOCK_SEQPACKET, 0);
@@ -369,7 +381,7 @@ static void part_l(const char *dir)
         check(bound && stale_r == 0 && fd >= 0 && send_req(fd, 3, 1, 2, tsd) && recv_rsp(fd, 2000, &r) == 1 &&
               rsp_is(&r, 3, 0), "L-08 a stale socket file (its listener gone): replaced, the new listener serves");
         if (fd >= 0) close(fd);
-        pvg_scaler_stop(e);
+        pvg_scaler_stop(e, 500);
         e = NULL;
     }
     char lng[200];
@@ -433,7 +445,34 @@ static void part_l(const char *dir)
           "L-09 a request before the hello: {its seq, 0xe00002c2}, closed, no exec, counted and reported [ERROR]");
     if (fd >= 0) close(fd);
 
-    pvg_scaler_stop(h);
+    /* L-10 stop with a request in execution (the stub blocks while gate_closed) */
+    fd = client_ready(path);
+    x.status = (int32_t)0xe00002c7u;
+    pthread_mutex_lock(&x.m);
+    x.gate_closed = true;
+    pthread_mutex_unlock(&x.m);
+    c0 = stub_calls(&x);
+    sent = fd >= 0 && send_req(fd, 77, 1, 2, tsd);
+    for (int i = 0; i < 2000 && stub_calls(&x) == c0; i++) usleep(1000);
+    const int64_t s0 = now_ms();
+    const int sr = pvg_scaler_stop(h, 300);
+    const int64_t sdt = now_ms() - s0;
+    const bool gone = lstat(path, &st) != 0 && errno == ENOENT && client(path) < 0;
+    const int before_answer = fd >= 0 ? recv_rsp(fd, 0, &a1) : 1;
+    snprintf(what, sizeof what, "L-10 stop with a request in execution: -ETIMEDOUT (%d) after %lld ms (300..600), the "
+             "socket file removed at once, the request not answered yet", sr, (long long)sdt);
+    check(sent && stub_calls(&x) == c0 + 1 && sr == -ETIMEDOUT && sdt >= 290 && sdt < 600 && gone && before_answer == 0,
+          what);
+    pthread_mutex_lock(&x.m);
+    x.gate_closed = false;
+    pthread_cond_broadcast(&x.c);
+    pthread_mutex_unlock(&x.m);
+    const int late = fd >= 0 ? recv_rsp(fd, 2000, &a1) : 0;
+    const int late_eof = late == 1 ? recv_rsp(fd, 2000, &a2) : 0;
+    check(late == 1 && rsp_is(&a1, 77, (int32_t)0xe00002c7u) && late_eof == -1,
+          "L-10 the executor returns: its own status answered (seq 77, 0xe00002c7), then the connection closes (the "
+          "listener ended and freed itself)");
+    if (fd >= 0) close(fd);
 }
 
 /* ---- part P: the plugin (uniq-vgpu.c) ---- */
@@ -465,6 +504,7 @@ typedef struct {
     uint8_t *tsd;
     size_t *tsd_size;
     int32_t *status;
+    int *block_ms, *release, *in_call;
 } Lib;
 
 static const char *fixture;
@@ -488,6 +528,9 @@ static bool lib_bind(Lib *l, const char *name)
     l->tsd = dlsym(l->h, "stub_scaler_tsd");
     l->tsd_size = dlsym(l->h, "stub_scaler_tsd_size");
     l->status = dlsym(l->h, "stub_scaler_status");
+    l->block_ms = dlsym(l->h, "stub_scaler_block_ms");
+    l->release = dlsym(l->h, "stub_scaler_release");
+    l->in_call = dlsym(l->h, "stub_scaler_in_call");
     l->vt.session_acquire_host_work = rec_acquire;   /* the stand-in's own are no-ops */
     l->vt.session_invoke_host_work = rec_invoke;
     l->vt.session_release_host_work = rec_release;
@@ -679,7 +722,97 @@ static void part_p(const char *dir)
         if (fd >= 0) close(fd);
     }
 
+    /* P-11 shutdown with an admitted transform outstanding (the stand-in's slow executor) */
+    fd = client_ready(path);
+    *a.status = (int32_t)0xe00002c7u;
+    __atomic_store_n(a.release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(a.block_ms, 3000, __ATOMIC_SEQ_CST);
+    calls = *a.calls;
+    rel = hw(&hw_release);
+    sent = fd >= 0 && send_req(fd, 60, 0x61, 0x62, tsd);
+    for (int i = 0; i < 2000 && !__atomic_load_n(a.in_call, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    const bool admitted = __atomic_load_n(a.in_call, __ATOMIC_SEQ_CST) == 1;
+    int64_t c0 = now_ms();
     pvg_scaler_close(&st);
+    int64_t cdt = now_ms() - c0;
+    const bool held = __atomic_load_n(a.in_call, __ATOMIC_SEQ_CST) == 1 && hw(&hw_release) == rel;
+    snprintf(what, sizeof what, "P-11 shutdown with a transform in execution: pvg_scaler_close returns after %lld ms "
+             "(%d..%d), no listener, the socket file removed; the transform still in execution and its host work NOT "
+             "released (custody)", (long long)cdt, PVG_SCALER_STOP_MS - 10, PVG_SCALER_STOP_MS + 300);
+    check(sent && admitted && cdt >= PVG_SCALER_STOP_MS - 10 && cdt < PVG_SCALER_STOP_MS + 300 && held && !st.scaler &&
+          lstat(path, &sb) != 0 && client(path) < 0, what);
+    check(log_has("[uniq-vgpu-ml][scaler][ERROR] a transform is still in execution"),
+          "P-11 reported [ERROR]: the transform keeps the Session until it ends (the stop phase's quiesce waits for it)");
+    __atomic_store_n(a.release, 1, __ATOMIC_SEQ_CST);
+    int gr = fd >= 0 ? recv_rsp(fd, 2000, &h1) : 0;
+    int eof2 = gr == 1 ? recv_rsp(fd, 2000, &h2) : 0;
+    for (int i = 0; i < 1000 && hw(&hw_release) == rel; i++) usleep(1000);
+    check(gr == 1 && rsp_is(&h1, 60, (int32_t)0xe00002c7u) && eof2 == -1 && hw(&hw_release) == rel + 1 &&
+          *a.calls == calls + 1, "P-11 the executor returns: its host work released then, the device gets the "
+          "executor's own answer (seq 60, 0xe00002c7) and the close");
+    if (fd >= 0) close(fd);
+    __atomic_store_n(a.block_ms, 0, __ATOMIC_SEQ_CST);
+
+    /* P-12 reload with an admitted transform outstanding */
+    pvg_scaler_open(&st);
+    fd = st.scaler ? client_ready(path) : -1;
+    *a.status = 0;
+    __atomic_store_n(a.release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(a.block_ms, 3000, __ATOMIC_SEQ_CST);
+    calls = *a.calls;
+    rel = hw(&hw_release);
+    qmu_session *const live = st.qmu_dev;
+    sent = fd >= 0 && send_req(fd, 70, 0x71, 0x72, tsd);
+    for (int i = 0; i < 2000 && !__atomic_load_n(a.in_call, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    c0 = now_ms();
+    int rr = pvg_backend_reload(&st, "/nonexistent-l157-r2/libmlapi.so", 0);
+    cdt = now_ms() - c0;
+    snprintf(what, sizeof what, "P-12 reload with a transform in execution: %d (want -EBUSY) after %lld ms (%d..%d), "
+             "refused before any teardown: the Session unchanged, the host work still held, last_reload_error '%.80s'",
+             rr, (long long)cdt, PVG_SCALER_DRAIN_MS - 10, PVG_SCALER_DRAIN_MS + 400, st.last_reload_error);
+    check(sent && rr == -EBUSY && cdt >= PVG_SCALER_DRAIN_MS - 10 && cdt < PVG_SCALER_DRAIN_MS + 400 &&
+          st.qmu_dev == live && __atomic_load_n(a.in_call, __ATOMIC_SEQ_CST) == 1 && hw(&hw_release) == rel &&
+          strstr(st.last_reload_error, "scaler transform") && log_has("refused before any teardown"), what);
+    __atomic_store_n(a.release, 1, __ATOMIC_SEQ_CST);
+    gr = fd >= 0 ? recv_rsp(fd, 2000, &h1) : 0;
+    check(gr == 1 && rsp_is(&h1, 70, 0) && hw(&hw_release) == rel + 1 && *a.calls == calls + 1,
+          "P-12 the transform then completes with its own answer (seq 70, 0), its host work released");
+    __atomic_store_n(a.block_ms, 0, __ATOMIC_SEQ_CST);
+    c0 = now_ms();
+    rr = pvg_backend_reload(&st, "/nonexistent-l157-r2/libmlapi.so", 0);
+    cdt = now_ms() - c0;
+    snprintf(what, sizeof what, "P-12 reload with nothing outstanding: proceeds past the drain to the preload, which "
+             "refuses the missing file (%d, want -ENOENT; %lld ms; '%.60s')", rr, (long long)cdt, st.last_reload_error);
+    check(rr == -ENOENT && cdt < 300 && strstr(st.last_reload_error, "cannot copy"), what);
+    calls = *a.calls;
+    sent = fd >= 0 && send_req(fd, 71, 1, 2, tsd);
+    check(sent && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 71, 0) && *a.calls == calls + 1,
+          "P-12 after the reload returns: transforms are served again");
+
+    /* P-13 the drain gate */
+    const int dr = pvg_scaler_drain_begin(&st);
+    calls = *a.calls;
+    acq = hw(&hw_acquire);
+    c0 = now_ms();
+    sent = fd >= 0 && send_req(fd, 80, 1, 2, tsd);
+    gr = sent ? recv_rsp(fd, 2000, &h1) : 0;
+    cdt = now_ms() - c0;
+    snprintf(what, sizeof what, "P-13 the gate closed (a reload in progress): a request answers 0xe00002d8 after %lld "
+             "ms (< 60, no lock wait), no executor call, no host work", (long long)cdt);
+    check(dr == 0 && gr == 1 && rsp_is(&h1, 80, PVG_SCALER_NOT_READY) && cdt < 60 && *a.calls == calls &&
+          hw(&hw_acquire) == acq, what);
+    ok = fd >= 0 && send_hello(fd) && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 0, PVG_SCALER_NOT_READY) &&
+         recv_rsp(fd, 2000, &h2) == -1;
+    check(ok, "P-13 the gate closed: a hello answers NOT_READY and closes the connection");
+    if (fd >= 0) close(fd);
+    pvg_scaler_drain_end(&st);
+    fd = client_ready(path);
+    sent = fd >= 0 && send_req(fd, 1, 1, 2, tsd);
+    check(sent && recv_rsp(fd, 2000, &h1) == 1 && rsp_is(&h1, 1, 0) && *a.calls == calls + 1,
+          "P-13 the gate reopened: hello READY, a transform served");
+    pvg_scaler_close(&st);
+    check(fd >= 0 && recv_rsp(fd, 2000, &h1) == -1 && !st.scaler, "P-13 close: the connection closed, no listener");
+    if (fd >= 0) close(fd);
 }
 
 /* P-09: real libraries (paths may be empty: the case is then not run, and says so) */
