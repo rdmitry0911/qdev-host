@@ -336,10 +336,29 @@ static void case_r3_session(void)
     g_free(succ);
 }
 
+/* G-11 (D-L165-UNAVAILABLE-HOST-INGRESS, coordinator ruling 2026-12-19): an UNAVAILABLE device's Session (it refused a
+ * reset, or a failed reload left it partly set up) is suspect, so the guard does not ask it: its page state counts as
+ * unreadable (fail closed, as G-6), and an unsupported successor is refused before any change even though the stub's
+ * page reads unarmed (an available device with this predecessor proceeds: G-4). */
+static void case_g11(void)
+{
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so");
+    if (!load_predecessor(&f, "pred_unarmed.so")) { failures++; return; }
+    f.s->device_unavailable = true;
+    f.s->unavailable_reason = "reset_failed";
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    check(o.query == 0, "G-11 the unavailable device's Session is not asked for its page state (%u queries)", o.query);
+    expect_refused("G-11 unavailable device + successor without qmu_a64_verdict_abi (fail closed):", &o, "unavailable",
+                   "qmu_a64_verdict_abi");
+    check(f.s->device_unavailable, "G-11 the device stays unavailable");
+    g_free(succ);
+}
+
 int main(int argc, char **argv)
 {
     static void (*const cases[])(void) = { case_g1, case_g2, case_g3, case_g4, case_g5, case_g6, case_g7, case_g8,
-                                           case_r3_guest, case_r3_session };
+                                           case_r3_guest, case_r3_session, case_g11 };
     unsigned bad_children = 0;
 
     if (argc < 2) {

@@ -28,10 +28,31 @@
  *   P-3 the host's recovery reload, a successor that completes: one phase=device_available, after the reload's
  *       terminal line; MMIO admitted; the next guest reset served and re-armed; a --reset reload of the available
  *       device re-arms and publishes nothing;
- *   P-4 the rollback terminal that restores service (a successor refuses the suspend state, the previous library is
- *       re-created and resumed from it): one phase=device_available after "ROLLBACK OK"; MMIO admitted; reset served;
- *   R-7 a rollback that fails (the previous library's re-creation fails at its slot replay, its Session installed):
- *       no phase=device_available; MMIO refused; reset -1 errno EIO, not reaching the partial Session, not re-armed.
+ *   P-4 (reworked by the recovery rule below; r2's P-4 was a hand-over from the refused-reset Session ending in ROLLBACK
+ *       OK): a suspend-capable library refuses a reset; the recovery reload onto a successor that would refuse a
+ *       hand-over takes nothing from the unavailable Session (no willSuspend / finishSuspend), creates the successor
+ *       fresh (no willResume), re-arms the firmware identity and bumps the handshake generation as a --reset reload
+ *       does; RELOAD OK publishes one phase=device_available; MMIO admitted; reset served;
+ *   R-7 (reworked likewise; r2's R-7, a failed rollback, is reachable only from an available device now: U-4) the
+ *       recovery of an unavailable suspend-capable device whose successor's setup fails at its slot replay: still no
+ *       hand-over and no rollback (stage=session_create); no phase=device_available; MMIO refused; reset -1 errno EIO.
+ *
+ * The recovery rule (coordinator ruling 2026-12-19, question 2): recovering an unavailable device hands NO state over
+ * from the installed Session, which is suspect (it refused a reset or was partly set up): the successor is created
+ * fresh, as by --reset, so the guest sees a reset device.  P-4, R-7, and the U-4 recovery below check it.
+ *
+ * D-L165-UNAVAILABLE-HOST-INGRESS (the same ruling, hold 1): while the device is unavailable every host / VMM entry
+ * that would reach the installed Session is refused at the plugin boundary with that entry's existing refusal and one
+ * rate-limited "[ingress][WARN] ... (entry=<entry> reason=<reason>)" line, making no Session call and changing no state
+ * a later Session would need replayed.  On a suspend-capable library that refused a reset:
+ *   I-1 ui_info: -ENODEV, nothing accepted;  I-2 display attach of slot 1: -ENODEV, the slot unchanged;
+ *   I-3 display detach of slot 1: -ENODEV, still attached;  I-4 the panel's list (port 0): -ENODEV, none kept;
+ *   I-5 a scaler transform: answered not-ready, the executor not called;  I-6 the scaler hello: not ready;
+ *   I-7 the INTx UNMASK's RING_RD sample: not served;  I-8 the backend report: served without the Session's
+ *       physical identity and with state_handover=0 (the recovery hands nothing over), no line;
+ *   I-9 the bootstrap present tick: not passed to the Session;  I-10 the rate limit (refusals 1, 2, 4 logged);
+ *   I-R after the recovery reload each entry reaches the successor again, with no refusal line.
+ * Each I- case counts the stand-in's Session calls (stub_succ_session_calls) across the entry: 0 while unavailable.
  *
  * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
  * reload exit is one of: RELOAD OK (the successor serves), ROLLBACK OK (the previous library re-created and resumed
@@ -47,7 +68,8 @@
  *   U-3 the successor refuses the suspend state, the rollback restores the previous library: it serves (MMIO, reset
  *       served and re-armed), no unavailable line, nothing republished, the reply names the rollback;
  *   U-4 the successor refuses the state and the rollback's re-creation fails at its slot replay: unavailable, the
- *       partial Session unreachable; recovered by a hand-over reload;
+ *       partial Session unreachable; recovered by a reload onto a suspend-capable library that takes no state from
+ *       the partial Session (the recovery rule; 9fa6a0b recovered it by a hand-over);
  *   U-5 refused before any change (a missing library; willSuspend refused): the current Session serves, no line;
  *   U-6 refused before any change on an unavailable device: it stays unavailable, nothing published.
  *
@@ -301,6 +323,12 @@ static void inst_set_reset_status(PvgState *s, int status)
 {
     inst_set(s, "stub_succ_reset_status", status);
 }
+/* a counter of the CURRENT instance that stays readable after a reload replaces it: the stand-ins export no
+ * qmu_library_retire, so a replaced instance is never dlclosed (pvg_reload_adopt_and_create) */
+static const unsigned *inst_ptr(PvgState *s, const char *name)
+{
+    return s->qmu_ns ? dlsym(s->qmu_ns, name) : NULL;
+}
 
 static unsigned log_len(PvgState *s)
 {
@@ -485,7 +513,8 @@ static void reload_cases(void)
              s->fw_identity_armed, log_count_from(s, mark, "phase=device_available"));
     pvg_fw_identity_bar0(s, PROBE_REG, false);
 
-    /* P-4: the rollback terminal that restores service */
+    /* P-4: the recovery rule.  The unavailable device's Session refused a reset: nothing is taken from it; the successor
+     * (one that would refuse a hand-over, so a hand-over would have ended in a rollback) is created fresh */
     rc = pvg_backend_reload(s, lib_susp, 0);   /* the current library has no suspend API: a legacy reload */
     inst_set_reset_status(s, QMU_ERROR);
     errno = 0;
@@ -494,26 +523,54 @@ static void reload_cases(void)
         rr_check(rc == 0 && rr == -1 && errno == EIO,
                  "P-4 setup: the suspend-capable library serves (%d), then refuses a reset (%d)", rc, rr);
     }
-    mark = log_len(s);
-    rc = pvg_backend_reload(s, lib_refuse, 0);
-    rr_check(rc == -EPROTO && log_count_from(s, mark, "ROLLBACK OK") == 1 && inst_get(s, "stub_succ_will_resumes") == 1 &&
-                 s->qmu_path && !strcmp(s->qmu_path, lib_susp),
-             "P-4 the successor refuses the suspend state: the reload fails (%d, want %d), the previous library is "
-             "re-created and resumed from it (ROLLBACK OK, path %s)", rc, -EPROTO, s->qmu_path ? s->qmu_path : "?");
-    available_again(s, "P-4", mark, "ROLLBACK OK");
+    {
+        const unsigned *susp = inst_ptr(s, "stub_succ_suspend_calls");
+        const unsigned susp0 = susp ? *susp : 0xdeadu;
+        const uint64_t gen0 = s->handshake_generation;
 
-    /* R-7: a rollback that fails after the re-created Session is installed */
+        mark = log_len(s);
+        rc = pvg_backend_reload(s, lib_refuse, 0);
+        rr_check(rc == 0 && log_count_from(s, mark, "RELOAD #") == 1 && log_count_from(s, mark, "ROLLBACK") == 0 &&
+                     s->qmu_path && !strcmp(s->qmu_path, lib_refuse),
+                 "P-4 the recovery reload completes on the successor (%d, path %s), no rollback (%u lines)", rc,
+                 s->qmu_path ? s->qmu_path : "?", log_count_from(s, mark, "ROLLBACK"));
+        rr_check(susp && *susp == susp0 && log_count_from(s, mark, "suspend state captured") == 0,
+                 "P-4 no hand-over from the unavailable device's Session: willSuspend / finishSuspend not called "
+                 "(%u calls), no suspend state captured (%u)", susp ? *susp - susp0 : 0xdeadu,
+                 log_count_from(s, mark, "suspend state captured"));
+        rr_check(inst_get(s, "stub_succ_will_resumes") == 0 && inst_get(s, "stub_succ_creates") == 1,
+                 "P-4 the successor is created fresh: no willResume (%u calls), one Session (%u)",
+                 inst_get(s, "stub_succ_will_resumes"), inst_get(s, "stub_succ_creates"));
+        rr_check(log_count_from(s, mark, "armed (backend reload)") == 1 && s->handshake_generation == gen0 + 1,
+                 "P-4 as a --reset reload: the firmware identity re-armed (%u), handshake generation %" PRIu64
+                 " -> %" PRIu64, log_count_from(s, mark, "armed (backend reload)"), gen0, s->handshake_generation);
+        available_again(s, "P-4", mark, "OK -> ");
+    }
+
+    /* R-7: the recovery of an unavailable suspend-capable device whose successor's setup fails: no hand-over, so no
+     * rollback either; the device stays unavailable */
     inst_set_reset_status(s, QMU_ERROR);
     errno = 0;
     rc = pvg_reset(s, VFU_RESET_DEVICE);
-    rr_check(rc == -1 && errno == EIO, "R-7 setup: the rolled-back library refuses a reset (%d)", rc);
-    mark = log_len(s);
-    rc = pvg_backend_reload(s, lib_refuse_arm, 0);
-    rr_check(rc == -EPROTO && log_count_from(s, mark, "rollback failed") == 1 &&
-                 log_count_from(s, mark, "(test-injected failure)") == 1 && s->qmu_dev &&
-                 inst_get(s, "stub_succ_creates") == 1,
-             "R-7 the successor refuses the suspend state and the rollback's re-creation fails at its slot replay with "
-             "its Session installed (reload %d, Session %p)", rc, (void *)s->qmu_dev);
+    rr_check(rc == -1 && errno == EIO, "R-7 setup: the suspend-capable library refuses a reset (%d)", rc);
+    {
+        const unsigned *susp = inst_ptr(s, "stub_succ_suspend_calls");
+        const unsigned susp0 = susp ? *susp : 0xdeadu;
+
+        mark = log_len(s);
+        uniq_vgpu_test_fail_slot_replays(1);
+        rc = pvg_backend_reload(s, lib_refuse_arm, 0);
+        uniq_vgpu_test_fail_slot_replays(0);
+        rr_check(rc == -EIO && s->qmu_dev && log_count_from(s, mark, "(test-injected failure)") == 1 &&
+                     log_count_from(s, mark, "stage=session_create") == 1 &&
+                     log_count_from(s, mark, "rolling back") == 0,
+                 "R-7 the successor's setup fails at its slot replay with its Session installed: stage=session_create "
+                 "(%u), no rollback (%u) (reload %d, Session %p)", log_count_from(s, mark, "stage=session_create"),
+                 log_count_from(s, mark, "rolling back"), rc, (void *)s->qmu_dev);
+        rr_check(susp && *susp == susp0 && inst_get(s, "stub_succ_will_resumes") == 0,
+                 "R-7 no hand-over from the unavailable Session (willSuspend / finishSuspend %u calls, successor "
+                 "willResume %u)", susp ? *susp - susp0 : 0xdeadu, inst_get(s, "stub_succ_will_resumes"));
+    }
     still_unavailable(s, "R-7", mark);
     reload_device_end(s);
 }
@@ -619,10 +676,19 @@ static void reload_failure_cases(void)
              "U-4 the rollback's re-creation fails at its slot replay with its Session installed (reload %d)", rc);
     unavailable_after_reload(s, "U-4", mark, "rollback");
     still_unavailable(s, "U-4", mark);
-    mark = log_len(s);
-    rc = pvg_backend_reload(s, lib_susp, 0);   /* a hand-over reload */
-    rr_check(rc == 0 && log_count_from(s, mark, "suspend state captured") == 1,
-             "U-4 the recovery reload (a state hand-over) completes (%d)", rc);
+    {
+        /* the recovery rule: the rollback's partial Session (a suspend-capable library) hands nothing over */
+        const unsigned *susp = inst_ptr(s, "stub_succ_suspend_calls");
+        const unsigned susp0 = susp ? *susp : 0xdeadu;
+
+        mark = log_len(s);
+        rc = pvg_backend_reload(s, lib_susp, 0);
+        rr_check(rc == 0 && susp && *susp == susp0 && log_count_from(s, mark, "suspend state captured") == 0 &&
+                     inst_get(s, "stub_succ_will_resumes") == 0,
+                 "U-4 the recovery reload completes (%d) with no hand-over from the partial Session (willSuspend / "
+                 "finishSuspend %u calls, successor willResume %u)", rc, susp ? *susp - susp0 : 0xdeadu,
+                 inst_get(s, "stub_succ_will_resumes"));
+    }
     available_again(s, "U-4", mark, "OK -> ");
 
     /* U-5: refused before any change: the current Session keeps serving */
@@ -652,6 +718,163 @@ static void reload_failure_cases(void)
     rr_check(rc != 0 && log_count_from(s, mark, "phase=device_available") == 0,
              "U-6 a missing library on the unavailable device: refused (%d), nothing published", rc);
     still_unavailable(s, "U-6", mark);
+    reload_device_end(s);
+}
+
+/* ---- D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries of an unavailable device (I-1 .. I-10, I-R) ---- */
+static char lib_ingress[PATH_MAX];
+
+static const qdp_display_mode ingress_mode[] = { { 1920, 1080, 60.0 } };
+static const qdp_display_attach ingress_slot = { .size = sizeof(qdp_display_attach), .nmodes = 1, .modes = ingress_mode,
+                                                 .width_mm = 600, .height_mm = 340, .name = "SLOT ONE" };
+static const qdp_display_mode ingress_panel_m[] = { { 2560, 1440, 60.0 }, { 1920, 1080, 60.0 } };
+static const qdp_display_attach ingress_panel = { .size = sizeof(qdp_display_attach), .nmodes = 2,
+                                                  .modes = ingress_panel_m, .width_mm = 600, .height_mm = 340,
+                                                  .name = "PANEL" };
+static const qdp_ui_info ingress_ui = { .size = sizeof(qdp_ui_info), .width = 828, .height = 386 };
+static const uint8_t ingress_tsd[16];
+
+typedef struct {
+    unsigned calls, mark;
+} IngressMark;
+static IngressMark ingress_begin(PvgState *s)
+{
+    return (IngressMark){ .calls = inst_get(s, "stub_succ_session_calls"), .mark = log_len(s) };
+}
+/* an entry while unavailable: REFUSED (its own refusal observed by the caller), no Session call across it, and one
+ * refusal line naming the entry and the reason (LINES: the lines expected; 0 for the report, which refuses nothing) */
+static void ingress_refused(PvgState *s, const char *id, const char *entry, IngressMark m, bool refused,
+                            const char *what, unsigned lines)
+{
+    char tok[96];
+    const unsigned calls = inst_get(s, "stub_succ_session_calls") - m.calls;
+
+    snprintf(tok, sizeof tok, "(entry=%s reason=reset_failed)", entry);
+    rr_check(refused && calls == 0, "%s %s while unavailable: %s, no Session call (%u calls)", id, entry, what, calls);
+    rr_check(log_count_from(s, m.mark, tok) == lines && log_count_from(s, m.mark, "[ingress][WARN]") == lines,
+             "%s %u refusal line(s) '%s' (%u; %u ingress lines)", id, lines, tok, log_count_from(s, m.mark, tok),
+             log_count_from(s, m.mark, "[ingress][WARN]"));
+}
+
+static void ingress_cases(void)
+{
+    PvgState *s = reload_device();
+    const unsigned *n;
+    IngressMark m;
+    uint64_t v = 0;
+    char rep[16384];
+    unsigned mark, c;
+    int rc, r;
+
+    s->display_modes_follow = true;   /* ui_info follows (display-modes=follow), the panel's list is taken */
+    s->panel_modes = true;
+    pthread_mutex_init(&s->scaler_lock, NULL);   /* the listener's gate, as pvg_scaler_open initialises it */
+    pthread_cond_init(&s->scaler_cond, NULL);
+    s->scaler_gate_init = true;
+    rc = pvg_backend_reload(s, lib_ingress, 0);   /* the first Session has no suspend API: a legacy reload */
+    inst_set_reset_status(s, QMU_ERROR);
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);
+    rr_check(rc == 0 && r == -1 && errno == EIO && s->qmu_dev && inst_get(s, "stub_succ_mode_lists") == 0,
+             "I setup: the ingress library serves (%d), then refuses a reset (%d): unavailable, its Session installed",
+             rc, r);
+
+    m = ingress_begin(s);
+    r = pvg_ui_info(s, &ingress_ui);
+    ingress_refused(s, "I-1", "ui_info", m, r == -ENODEV && !s->ui_info_accepted && inst_get(s, "stub_succ_mode_lists") == 0,
+                    "-ENODEV, no mode list, nothing accepted", 1);
+    m = ingress_begin(s);
+    r = pvg_display_attach(s, 1, &ingress_slot);
+    ingress_refused(s, "I-2", "display_attach", m,
+                    r == -ENODEV && s->slots[1].attached && s->slots[1].modes[0].width == 32,
+                    "-ENODEV, slot 1 keeps its display", 1);
+    m = ingress_begin(s);
+    r = pvg_display_detach(s, 1);
+    ingress_refused(s, "I-3", "display_detach", m, r == -ENODEV && s->slots[1].attached,
+                    "-ENODEV, slot 1 still attached", 1);
+    m = ingress_begin(s);
+    r = pvg_display_attach(s, 0, &ingress_panel);
+    ingress_refused(s, "I-4", "panel_attach", m, r == -ENODEV && !s->panel_have, "-ENODEV, no panel list kept", 1);
+    m = ingress_begin(s);
+    pvg_scaler_exec(s, 1, 2, ingress_tsd, sizeof ingress_tsd, NULL);
+    ingress_refused(s, "I-5", "scaler_transform", m, inst_get(s, "stub_succ_scaler_execs") == 0,
+                    "the executor not called (answered not-ready)", 1);
+    m = ingress_begin(s);
+    r = pvg_scaler_ready(s);
+    ingress_refused(s, "I-6", "scaler_hello", m, r == PVG_SCALER_NOT_READY, "not ready", 1);
+    m = ingress_begin(s);
+    {
+        const bool served = pvg_mapper_ring_rd_sample(s, &v);
+        ingress_refused(s, "I-7", "intx_unmask_ring_rd", m, !served, "not served (the raise/ack rule decides)", 1);
+    }
+    m = ingress_begin(s);
+    {
+        const bool given = pvg_backend_report(s, rep, sizeof rep) != NULL;
+        ingress_refused(s, "I-8", "backend_report", m,
+                        given && strstr(rep, " gpu_uuid=? ") && strstr(rep, " state_handover=0 ") &&
+                            inst_get(s, "stub_succ_identity_queries") == 0,
+                        "served without the Session's identity (gpu_uuid=?) and state_handover=0", 0);
+    }
+    m = ingress_begin(s);
+    pvg_atomic_set(&s->iosfc_bootstrap_active, 1);
+    pvg_present_on_queue(s);
+    pvg_atomic_set(&s->iosfc_bootstrap_active, 0);
+    ingress_refused(s, "I-9", "present_tick", m, true, "not passed to the Session", 1);
+    m = ingress_begin(s);
+    for (int i = 0; i < 3; i++) (void)pvg_ui_info(s, &ingress_ui);   /* refusals 2, 3, 4 of ui_info */
+    rr_check(log_count_from(s, m.mark, "(entry=ui_info reason=reset_failed)") == 2 &&
+                 inst_get(s, "stub_succ_session_calls") == m.calls,
+             "I-10 rate-limited: ui_info refusals 2..4 give 2 lines (refusals 2 and 4; %u), no Session call (%u)",
+             log_count_from(s, m.mark, "(entry=ui_info reason=reset_failed)"),
+             inst_get(s, "stub_succ_session_calls") - m.calls);
+
+    /* I-R: the recovery reload; each entry reaches the successor again */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "I-R the recovery reload completes (%d), one phase=device_available (%u)", rc,
+             log_count_from(s, mark, "phase=device_available"));
+    mark = log_len(s);
+    c = inst_get(s, "stub_succ_mode_lists");
+    r = pvg_ui_info(s, &ingress_ui);
+    rr_check(r == 0 && s->ui_info_accepted && inst_get(s, "stub_succ_mode_lists") == c + 1,
+             "I-R ui_info: accepted (%d), the successor's mode list set (%u)", r, inst_get(s, "stub_succ_mode_lists") - c);
+    c = inst_get(s, "stub_succ_session_calls");
+    r = pvg_display_detach(s, 1);
+    rc = pvg_display_attach(s, 1, &ingress_slot);
+    rr_check(r == 0 && rc == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 1920 &&
+                 inst_get(s, "stub_succ_session_calls") > c,
+             "I-R display detach / attach of slot 1: %d / %d, the new display kept, Session calls %u", r, rc,
+             inst_get(s, "stub_succ_session_calls") - c);
+    c = inst_get(s, "stub_succ_mode_lists");
+    r = pvg_display_attach(s, 0, &ingress_panel);
+    rr_check(r == 0 && s->panel_have && inst_get(s, "stub_succ_mode_lists") == c + 1,
+             "I-R the panel's list: taken (%d), the successor's mode list set (%u)", r,
+             inst_get(s, "stub_succ_mode_lists") - c);
+    c = inst_get(s, "stub_succ_scaler_execs");
+    pvg_scaler_exec(s, 1, 2, ingress_tsd, sizeof ingress_tsd, NULL);
+    r = pvg_scaler_ready(s);
+    rr_check(inst_get(s, "stub_succ_scaler_execs") == c + 1 && r == PVG_SCALER_OK,
+             "I-R the scaler: a transform executed (%u), the hello ready (%d)", inst_get(s, "stub_succ_scaler_execs") - c,
+             r);
+    c = inst_get(s, "stub_succ_mmio_reads");
+    rr_check(pvg_mapper_ring_rd_sample(s, &v) && inst_get(s, "stub_succ_mmio_reads") == c + 1,
+             "I-R the INTx RING_RD sample: served by the successor (%u reads)", inst_get(s, "stub_succ_mmio_reads") - c);
+    c = inst_get(s, "stub_succ_identity_queries");
+    rr_check(pvg_backend_report(s, rep, sizeof rep) && !strstr(rep, " gpu_uuid=? ") &&
+                 strstr(rep, " state_handover=1 ") && inst_get(s, "stub_succ_identity_queries") == c + 1,
+             "I-R the backend report: the successor's identity (%u queries) and state_handover=1",
+             inst_get(s, "stub_succ_identity_queries") - c);
+    c = inst_get(s, "stub_succ_session_calls");
+    pvg_atomic_set(&s->iosfc_bootstrap_active, 1);
+    pvg_present_on_queue(s);
+    pvg_atomic_set(&s->iosfc_bootstrap_active, 0);
+    rr_check(inst_get(s, "stub_succ_session_calls") == c + 1, "I-R the bootstrap present tick reaches the successor "
+             "(%u calls)", inst_get(s, "stub_succ_session_calls") - c);
+    rr_check(log_count_from(s, mark, "[ingress][WARN]") == 0, "I-R no refusal line after the recovery (%u)",
+             log_count_from(s, mark, "[ingress][WARN]"));
+    n = inst_ptr(s, "stub_succ_will_resumes");
+    rr_check(n && *n == 0, "I-R the recovery handed nothing over (successor willResume %u)", n ? *n : 0xdeadu);
     reload_device_end(s);
 }
 
@@ -691,6 +914,7 @@ int main(int argc, char **argv)
     snprintf(lib_refuse, sizeof lib_refuse, "%.*s/fixture/succ_refuse.so", PATH_MAX - 64, dir);
     snprintf(lib_refuse_arm, sizeof lib_refuse_arm, "%.*s/fixture/succ_refuse_arm.so", PATH_MAX - 64, dir);
     snprintf(lib_missing, sizeof lib_missing, "%.*s/fixture/no-such-libmlapi.so", PATH_MAX - 64, dir);
+    snprintf(lib_ingress, sizeof lib_ingress, "%.*s/fixture/succ_ingress.so", PATH_MAX - 64, dir);
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         printf("FAIL setup: a libvfio-user context at %s: %s\n", path, strerror(errno));
@@ -716,6 +940,7 @@ int main(int argc, char **argv)
              stub_acquires, stub_releases);
     reload_cases();
     reload_failure_cases();
+    ingress_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);

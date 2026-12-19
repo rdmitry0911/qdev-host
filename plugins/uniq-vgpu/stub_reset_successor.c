@@ -17,9 +17,14 @@
  *                              plugin's test hook uniq_vgpu_test_fail_slot_replays (UNIQ_VGPU_TEST_HOOKS, exported by the
  *                              test executable), so the rollback's re-creation of the previous library fails at its
  *                              slot replay with its Session pointer installed
+ *   STUB_SUCC_INGRESS          the host-ingress exports (D-L165-UNAVAILABLE-HOST-INGRESS): qmu_display_set_mode_list
+ *                              (ui_info, the panel's list), qmu_scaler_execute_v1 (the scaler listener) and the physical
+ *                              GPU peer's query_identity (the backend report), each counted
  * Observed by the test (dlsym on the instance's handle): stub_succ_creates, stub_succ_destroys, stub_succ_resets,
- * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes, stub_succ_session_calls (every call of an export
- * that takes the Session or one of its host works, D-L165-RELOAD-PARTIAL-SESSION); set by the test:
+ * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes, stub_succ_suspend_calls (will_suspend and
+ * finish_suspend: a state hand-over taken from this instance's Session), stub_succ_session_calls (every call of an export
+ * that takes the Session or one of its host works, D-L165-RELOAD-PARTIAL-SESSION), with STUB_SUCC_INGRESS
+ * stub_succ_mode_lists, stub_succ_scaler_execs, stub_succ_identity_queries; set by the test:
  * stub_succ_reset_status, stub_succ_quiesce_status (qmu_session_quiesce_host_callback_producers_deferred, so a reload's
  * stop phase fails on this instance), stub_succ_will_suspend_status (STUB_SUCC_SUSPEND: will_suspend refuses). */
 #include <stdbool.h>
@@ -32,7 +37,7 @@
 #define EXPORT __attribute__((visibility("default")))
 
 EXPORT unsigned stub_succ_creates, stub_succ_destroys, stub_succ_resets, stub_succ_mmio_reads, stub_succ_mmio_writes,
-    stub_succ_will_resumes, stub_succ_session_calls;
+    stub_succ_will_resumes, stub_succ_suspend_calls, stub_succ_session_calls;
 EXPORT int stub_succ_reset_status;   /* qmu_status of qmu_session_reset_for_device_reset (0 = QMU_OK) */
 EXPORT int stub_succ_quiesce_status; /* qmu_status of qmu_session_quiesce_host_callback_producers_deferred */
 EXPORT int stub_succ_will_suspend_status;   /* STUB_SUCC_SUSPEND: qmu_session_will_suspend's return */
@@ -167,12 +172,72 @@ EXPORT const struct qmu_private_ordinary_physical_capture_v2 *qmu_get_private_or
     return &peer;
 }
 
+#ifdef STUB_SUCC_INGRESS
+EXPORT unsigned stub_succ_mode_lists, stub_succ_scaler_execs, stub_succ_identity_queries;
+EXPORT int qmu_display_set_mode_list(void *s, uint32_t port, const void *modes, uint32_t count, const void *settings)
+{
+    (void)s; (void)port; (void)modes; (void)count; (void)settings;
+    SESSION_CALL();
+    stub_succ_mode_lists++;
+    return 0;
+}
+EXPORT int32_t qmu_scaler_execute_v1(void *s, uint32_t src, uint32_t dst, const void *tsd, size_t tsd_size)
+{
+    (void)s; (void)src; (void)dst; (void)tsd; (void)tsd_size;
+    SESSION_CALL();
+    stub_succ_scaler_execs++;
+    return 0;
+}
+/* the physical GPU peer, laid out as the plugin's qmu-private/qmu_physical_gpu_v1.h (version 1; that header includes
+ * the QMetal API header, whose real types this fixture's void * signatures would conflict with).  The plugin refuses a
+ * table whose struct_size differs, so a layout drift fails the reload this fixture is created by. */
+struct stub_physical_identity {
+    uint32_t version, struct_size;
+    uint8_t device_uuid[16], driver_uuid[16];
+    uint32_t vendor_id, device_id, driver_id, driver_version, has_pci, pci_domain, pci_bus, pci_device, pci_function;
+    uint32_t device_lost;
+};
+struct stub_physical_gpu {
+    uint32_t version, struct_size;
+    int (*set_thread_selector)(const char *sel);
+    int (*probe_selector)(const char *sel);
+    int (*query_identity)(void *s, struct stub_physical_identity *out);
+};
+static int gpu_set_selector(const char *sel) { (void)sel; return 0; }
+static int gpu_probe_selector(const char *sel) { (void)sel; return 0; }
+static int gpu_query_identity(void *s, struct stub_physical_identity *out)
+{
+    (void)s;
+    SESSION_CALL();
+    stub_succ_identity_queries++;
+    memset(out->device_uuid, 0xab, sizeof(out->device_uuid));
+    out->vendor_id = 0x1002;
+    out->device_id = 0x73ff;
+    return 0;
+}
+static const struct stub_physical_gpu gpu_peer = {
+    .version = 1,
+    .struct_size = sizeof(gpu_peer),
+    .set_thread_selector = gpu_set_selector,
+    .probe_selector = gpu_probe_selector,
+    .query_identity = gpu_query_identity,
+};
+EXPORT const struct stub_physical_gpu *qmu_get_private_physical_gpu_v1(void) { return &gpu_peer; }
+#endif
+
 #ifdef STUB_SUCC_SUSPEND
-EXPORT int qmu_session_will_suspend(void *s) { (void)s; SESSION_CALL(); return stub_succ_will_suspend_status; }
+EXPORT int qmu_session_will_suspend(void *s)
+{
+    (void)s;
+    SESSION_CALL();
+    stub_succ_suspend_calls++;
+    return stub_succ_will_suspend_status;
+}
 EXPORT int qmu_session_finish_suspend(void *s, void **blob, size_t *length)
 {
     (void)s;
     SESSION_CALL();
+    stub_succ_suspend_calls++;
     *blob = calloc(1, 16);
     *length = 16;
     return *blob ? 0 : 1;

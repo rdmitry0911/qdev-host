@@ -22,6 +22,7 @@ stub succ_plain
 stub succ_susp       -DSTUB_SUCC_SUSPEND
 stub succ_refuse     -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_RESUME_REFUSE
 stub succ_refuse_arm -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_RESUME_REFUSE -DSTUB_SUCC_ARM_REPLAY_FAILURE
+stub succ_ingress    -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_INGRESS
 c++ -O1 -g -Wall -ffunction-sections -fdata-sections -Iplugins/uniq-vgpu -c plugins/uniq-vgpu/pvg-admit.cpp \
   -o "$output_dir/pvg-admit.o"
 # The test hook is exported from the executable so succ_refuse_arm.so binds it (its weak reference).
