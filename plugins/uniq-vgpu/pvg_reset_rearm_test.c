@@ -18,12 +18,28 @@
  * willResume...] 0x22c75ba18, "Host device fails to provide requested capabilities.").
  * Cases R-1 device reset, R-2 FLR, R-3 a repeated reset, R-4 no reset entry point, R-5 a stopped device.
  * Controls: P-1 QMU_OK (re-armed, MMIO admitted, no terminal line); P-2 QMU_NOT_SUPPORTED, the native_eeee_source
- * hold (today's behaviour: re-armed with the "reset unqualified" line); P-3 the recovery by a successor Session.
+ * hold (today's behaviour: re-armed with the "reset unqualified" line).
  *
- * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write and
- * host-work acquire/invoke/release.  libvfio-user is the real library: one context with a PCI config space, never
- * attached (its socket is in the given directory; vfu_destroy_ctx removes it).  No GPU, Session, guest or QEMU.
+ * The recovery, through the production reload path (r2, audit decision 20261219T210925Z): availability comes back at
+ * one terminal only, a successor that completed its setup and its worker restart or state hand-over.
+ *   R-6 a refused reset, then a successor whose setup fails at its slot replay (the production hook
+ *       uniq_vgpu_test_fail_slot_replays) after its Session pointer is installed: no phase=device_available; guest
+ *       MMIO refused; a guest reset -1 errno EIO, not reaching the partial Session, not re-armed;
+ *   P-3 the host's recovery reload, a successor that completes: one phase=device_available, after the reload's
+ *       terminal line; MMIO admitted; the next guest reset served and re-armed; a --reset reload of the available
+ *       device re-arms and publishes nothing;
+ *   P-4 the rollback terminal that restores service (a successor refuses the suspend state, the previous library is
+ *       re-created and resumed from it): one phase=device_available after "ROLLBACK OK"; MMIO admitted; reset served;
+ *   R-7 a rollback that fails (the previous library's re-creation fails at its slot replay, its Session installed):
+ *       no phase=device_available; MMIO refused; reset -1 errno EIO, not reaching the partial Session, not re-armed.
+ *
+ * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write,
+ * host-work acquire/invoke/release and the reload teardown's quiesce/destroy; for the reload cases, stand-in libmlapi
+ * shared objects (stub_reset_successor.c, its build variants) that the production reload loads, binds and creates a
+ * token Session on.  libvfio-user is the real library: one context with a PCI config space, never attached (its
+ * socket is in the given directory; vfu_destroy_ctx removes it).  No GPU, Vulkan, QMetal Session, guest or QEMU.
  * SPDX-License-Identifier: GPL-2.0-or-later */
+#define UNIQ_VGPU_TEST_HOOKS 1   /* the production slot-replay failure hook (uniq_vgpu_test_fail_slot_replays) */
 #include "uniq-vgpu.c"
 
 static unsigned rr_checks, rr_failures;
@@ -229,35 +245,231 @@ static void refused_stopped(void)
              "(%u)", o.value, o.reads, o.writes, o.unavailable);
 }
 
-/* P-3: the recovery - a successor Session (pvg_create_session's install step, pvg_session_installed) makes the
- * device a refused reset left unavailable serve again; the guest's next reset, served by it, re-arms the identity */
-static void successor(void)
-{
-    static int successor_token;
-    PvgState *s = fresh(QMU_ERROR);
-    Outcome refusedo = reset_then_mmio(s, VFU_RESET_DEVICE);
-    Outcome o;
-    uint32_t value;
-    unsigned r0;
+/* ---- the recovery through the production reload path (R-6, P-3, P-4, R-7) ---- */
+static char lib_plain[PATH_MAX], lib_susp[PATH_MAX], lib_refuse[PATH_MAX], lib_refuse_arm[PATH_MAX];
+static pthread_t loop_thread;
 
-    s->qmu_dev = (qmu_session *)(void *)&successor_token;
-    pvg_session_installed(s);
-    r0 = stub_reads;
-    value = pvg_mmio_read(s, PROBE_REG);
-    rr_check(refusedo.rc == -1 && value == (0x5a5a0000u | PROBE_REG) && stub_reads - r0 == 1 &&
-                 log_count(s, "phase=device_available") == 1,
-             "P-3 a successor Session after a refused reset: guest MMIO admitted (read 0x%08x, %u calls), one "
-             "phase=device_available line (%u)", value, stub_reads - r0, log_count(s, "phase=device_available"));
-    stub_status = QMU_OK;
-    o = reset_then_mmio(s, VFU_RESET_DEVICE);
-    rr_check(o.rc == 0 && o.resets == 2 && o.armed && o.vid == FW_VID && o.did == FW_DID && o.unavailable == 1,
-             "P-3 the next reset, served: 0 (got %d), Session reset calls %u, re-armed (armed=%d, %04x:%04x), no "
-             "further phase=device_unavailable line (%u in all)", o.rc, o.resets, o.armed, o.vid, o.did,
-             o.unavailable);
-    pvg_session_installed(s);
-    rr_check(log_count(s, "phase=device_available") == 1,
-             "P-3 a Session install on an available device logs nothing (phase=device_available lines %u)",
-             log_count(s, "phase=device_available"));
+/* the first Session's teardown on the test vtable (pvg_stop_phase_reversible, pvg_reload_teardown) */
+static qmu_status vt_quiesce(qmu_session *d) { (void)d; return QMU_OK; }
+static void vt_rethrow(qmu_session *d) { (void)d; }
+static void vt_destroy(qmu_session *d) { (void)d; }
+static void vt_target_release(qmu_display_target *t) { (void)t; }
+
+/* a stand-in instance's counter or knob, read through the current instance's handle (pvg_reload_preload's dlopen) */
+static unsigned inst_get(PvgState *s, const char *name)
+{
+    const unsigned *p = s->qmu_ns ? dlsym(s->qmu_ns, name) : NULL;
+
+    return p ? *p : 0xdeadu;
+}
+static void inst_set_reset_status(PvgState *s, int status)
+{
+    int *p = s->qmu_ns ? dlsym(s->qmu_ns, "stub_succ_reset_status") : NULL;
+
+    if (p) *p = status;
+}
+
+static unsigned log_len(PvgState *s)
+{
+    unsigned n = 0;
+
+    pthread_mutex_lock(&s->log_lock);
+    for (PvgLogEntry *e = s->log_head; e; e = e->next) n++;
+    pthread_mutex_unlock(&s->log_lock);
+    return n;
+}
+/* the index of the first line at or after FROM holding NEEDLE, or -1 */
+static int log_find(PvgState *s, unsigned from, const char *needle)
+{
+    int i = 0, at = -1;
+
+    pthread_mutex_lock(&s->log_lock);
+    for (PvgLogEntry *e = s->log_head; e && at < 0; e = e->next, i++) {
+        if ((unsigned)i >= from && strstr(e->text, needle)) at = i;
+    }
+    pthread_mutex_unlock(&s->log_lock);
+    return at;
+}
+static unsigned log_count_from(PvgState *s, unsigned from, const char *needle)
+{
+    unsigned i = 0, n = 0;
+
+    pthread_mutex_lock(&s->log_lock);
+    for (PvgLogEntry *e = s->log_head; e; e = e->next, i++) n += i >= from && strstr(e->text, needle) != NULL;
+    pthread_mutex_unlock(&s->log_lock);
+    return n;
+}
+
+/* A booted device on the test vtable's Session, with what the reload path runs on: the device loop, the scanout, a
+ * second display port whose slot 1 holds an accepted display (so every new Session replays it, pvg_slots_apply). */
+static PvgState *reload_device(void)
+{
+    PvgState *s = fresh(QMU_ERROR);
+
+    pthread_cond_init(&s->present_cond, NULL);
+    pthread_mutex_init(&s->render_lock, NULL);
+    pthread_cond_init(&s->render_cond, NULL);
+    pthread_mutex_init(&s->loop_lock, NULL);
+    pthread_cond_init(&s->loop_cond, NULL);
+    s->display_width = s->display_height = 32;
+    if (pvg_scanout_init(s, 32 * 32 * 4)) { perror("pvg_scanout_init"); exit(2); }
+    pvg_slots_output_init(s);
+    s->display_ports = 2;
+    s->slots[1].attached = true;
+    s->slots[1].nmodes = 1;
+    s->slots[1].modes[0].width = s->slots[1].modes[0].height = 32;
+    vt.session_quiesce_host_callback_producers_deferred = vt_quiesce;
+    vt.session_rethrow_quiesce = vt_rethrow;
+    vt.destroy = vt_destroy;
+    vt.display_target_release = vt_target_release;
+    pvg_qvt = &vt;
+    if (pthread_create(&loop_thread, NULL, pvg_loop_thread, s)) { perror("pthread_create"); exit(2); }
+    return s;
+}
+
+typedef struct {
+    uint32_t value;
+    unsigned reads, writes;
+    int rc, err;
+    unsigned resets;
+    bool armed;
+    uint16_t vid, did;
+} InstOutcome;
+
+/* the guest's next boot on the current instance: one MMIO read and write, then a device reset */
+static InstOutcome inst_mmio_then_reset(PvgState *s)
+{
+    vfu_pci_config_space_t *cs = vfu_pci_get_config_space(ctx);
+    const unsigned r0 = inst_get(s, "stub_succ_mmio_reads"), w0 = inst_get(s, "stub_succ_mmio_writes");
+    InstOutcome o = { 0 };
+
+    o.value = pvg_mmio_read(s, PROBE_REG);
+    pvg_mmio_write(s, PROBE_REG, 1);
+    o.reads = inst_get(s, "stub_succ_mmio_reads") - r0;
+    o.writes = inst_get(s, "stub_succ_mmio_writes") - w0;
+    errno = 0;
+    o.rc = pvg_reset(s, VFU_RESET_DEVICE);
+    o.err = errno;
+    o.resets = inst_get(s, "stub_succ_resets");
+    o.armed = s->fw_identity_armed;
+    o.vid = cs->hdr.id.vid;
+    o.did = cs->hdr.id.did;
+    return o;
+}
+
+/* the contract after a failed successor terminal: nothing published, MMIO refused, the reset refused */
+static void still_unavailable(PvgState *s, const char *id, unsigned mark)
+{
+    const unsigned avail = log_count_from(s, mark, "phase=device_available");
+    const unsigned u0 = log_count(s, "phase=device_unavailable");
+    InstOutcome o = inst_mmio_then_reset(s);
+
+    rr_check(avail == 0, "%s no phase=device_available after the failed terminal (%u)", id, avail);
+    rr_check(o.value == 0xffffffffu && o.reads == 0 && o.writes == 0,
+             "%s guest MMIO refused: read 0x%08x, the partial Session's mmio_read %u / mmio_write %u calls", id,
+             o.value, o.reads, o.writes);
+    rr_check(o.rc == -1 && o.err == EIO && o.resets == 0,
+             "%s a guest reset: -1 errno EIO (got %d errno %d), the partial Session's reset not called (%u calls)", id,
+             o.rc, o.err, o.resets);
+    rr_check(!o.armed && o.vid == DEV_VID && o.did == DEV_DID && log_count(s, "phase=device_unavailable") == u0 + 1,
+             "%s not re-armed (armed=%d, config space %04x:%04x), one more phase=device_unavailable line", id,
+             o.armed, o.vid, o.did);
+}
+
+/* the contract after a successful successor terminal TERMINAL: one publication, after that line; MMIO admitted; the
+ * next guest reset served by the successor and re-armed */
+static void available_again(PvgState *s, const char *id, unsigned mark, const char *terminal)
+{
+    const int term_at = log_find(s, mark, terminal), avail_at = log_find(s, mark, "phase=device_available");
+    const unsigned avail = log_count_from(s, mark, "phase=device_available");
+    InstOutcome o;
+
+    rr_check(avail == 1 && term_at >= 0 && avail_at > term_at,
+             "%s one phase=device_available (%u), published after the terminal '%s' (lines %d, %d)", id, avail,
+             terminal, term_at, avail_at);
+    inst_set_reset_status(s, QMU_OK);
+    o = inst_mmio_then_reset(s);
+    rr_check(o.value == (0x5a5a0000u | PROBE_REG) && o.reads == 1 && o.writes == 1,
+             "%s guest MMIO admitted on the successor (read 0x%08x, %u/%u calls)", id, o.value, o.reads, o.writes);
+    rr_check(o.rc == 0 && o.resets == 1 && o.armed && o.vid == FW_VID && o.did == FW_DID,
+             "%s the next guest reset: served (%d, successor reset calls %u), re-armed (armed=%d, config space "
+             "%04x:%04x)", id, o.rc, o.resets, o.armed, o.vid, o.did);
+}
+
+static void reload_cases(void)
+{
+    PvgState *s = reload_device();
+    unsigned mark;
+    int rc;
+
+    errno = 0;
+    rc = pvg_reset(s, VFU_RESET_DEVICE);
+    rr_check(rc == -1 && errno == EIO && log_count(s, "phase=device_unavailable") == 1,
+             "R-6 setup: the first Session refuses the reset (%d), the device is unavailable", rc);
+
+    /* R-6: the successor's setup fails after s->qmu_dev = dev (pvg_create_session: the slot replay) */
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(rc == -EIO && s->qmu_dev && inst_get(s, "stub_succ_creates") == 1 &&
+                 log_count_from(s, mark, "(test-injected failure)") == 1,
+             "R-6 the successor's setup fails at its slot replay with its Session installed (reload %d, want %d; "
+             "Session %p, creates %u)", rc, -EIO, (void *)s->qmu_dev, inst_get(s, "stub_succ_creates"));
+    still_unavailable(s, "R-6", mark);
+
+    /* P-3: the host's recovery reload (qdp.h v4: the caller reloads), a successor that completes */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 0);
+    rr_check(rc == 0 && inst_get(s, "stub_succ_creates") == 1 && s->render_started && s->present_started,
+             "P-3 the recovery reload completes: %d, its Session created, workers restarted", rc);
+    available_again(s, "P-3", mark, "OK -> ");
+    mark = log_len(s);
+    s->fw_identity_armed = false;
+    pvg_apply_pci_ids(s, ctx);   /* the guest's first BAR0 access ended the identity */
+    rc = pvg_backend_reload(s, lib_plain, 1);
+    rr_check(rc == 0 && s->fw_identity_armed && log_count_from(s, mark, "armed (backend reload)") == 1 &&
+                 log_count_from(s, mark, "phase=device_available") == 0,
+             "P-3 a --reset reload of the available device: %d, re-armed (%d), no phase=device_available (%u)", rc,
+             s->fw_identity_armed, log_count_from(s, mark, "phase=device_available"));
+
+    /* P-4: the rollback terminal that restores service */
+    rc = pvg_backend_reload(s, lib_susp, 0);   /* the current library has no suspend API: a legacy reload */
+    inst_set_reset_status(s, QMU_ERROR);
+    errno = 0;
+    {
+        const int rr = pvg_reset(s, VFU_RESET_DEVICE);
+        rr_check(rc == 0 && rr == -1 && errno == EIO,
+                 "P-4 setup: the suspend-capable library serves (%d), then refuses a reset (%d)", rc, rr);
+    }
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_refuse, 0);
+    rr_check(rc == -EPROTO && log_count_from(s, mark, "ROLLBACK OK") == 1 && inst_get(s, "stub_succ_will_resumes") == 1 &&
+                 s->qmu_path && !strcmp(s->qmu_path, lib_susp),
+             "P-4 the successor refuses the suspend state: the reload fails (%d, want %d), the previous library is "
+             "re-created and resumed from it (ROLLBACK OK, path %s)", rc, -EPROTO, s->qmu_path ? s->qmu_path : "?");
+    available_again(s, "P-4", mark, "ROLLBACK OK");
+
+    /* R-7: a rollback that fails after the re-created Session is installed */
+    inst_set_reset_status(s, QMU_ERROR);
+    errno = 0;
+    rc = pvg_reset(s, VFU_RESET_DEVICE);
+    rr_check(rc == -1 && errno == EIO, "R-7 setup: the rolled-back library refuses a reset (%d)", rc);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_refuse_arm, 0);
+    rr_check(rc == -EPROTO && log_count_from(s, mark, "rollback failed") == 1 &&
+                 log_count_from(s, mark, "(test-injected failure)") == 1 && s->qmu_dev &&
+                 inst_get(s, "stub_succ_creates") == 1,
+             "R-7 the successor refuses the suspend state and the rollback's re-creation fails at its slot replay with "
+             "its Session installed (reload %d, Session %p)", rc, (void *)s->qmu_dev);
+    still_unavailable(s, "R-7", mark);
+
+    if (s->present_started || s->render_started) (void)pvg_stop_phase_reversible(s);
+    pthread_mutex_lock(&s->loop_lock);
+    s->loop_stop = true;
+    pthread_cond_broadcast(&s->loop_cond);
+    pthread_mutex_unlock(&s->loop_lock);
+    pthread_join(loop_thread, NULL);
 }
 
 /* P-1 / P-2: a reset that succeeds, and the native_eeee_source hold */
@@ -280,13 +492,21 @@ static void served(const char *id, qmu_status status, const char *what, const ch
 
 int main(int argc, char **argv)
 {
-    char path[PATH_MAX];
+    char path[PATH_MAX], dir[PATH_MAX], real[PATH_MAX];
 
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <scratch dir (the vfio-user context's socket)>\n", argv[0]);
+    /* the scratch directory, absolute (a reload's rollback re-creates the previous library from an absolute path),
+     * and short enough for the fixture names under it */
+    if (argc < 2 || !realpath(argv[1], real) || strlen(real) > PATH_MAX - 64) {
+        fprintf(stderr, "usage: %s <scratch dir: the vfio-user context's socket; fixture/ the stand-in libmlapi "
+                "variants run_reset_rearm_test.sh builds>\n", argv[0]);
         return 2;
     }
-    snprintf(path, sizeof path, "%s/reset-rearm-%d.sock", argv[1], (int)getpid());
+    g_strlcpy(dir, real, PATH_MAX - 64);
+    snprintf(path, sizeof path, "%.*s/reset-rearm-%d.sock", PATH_MAX - 64, dir, (int)getpid());
+    snprintf(lib_plain, sizeof lib_plain, "%.*s/fixture/succ_plain.so", PATH_MAX - 64, dir);
+    snprintf(lib_susp, sizeof lib_susp, "%.*s/fixture/succ_susp.so", PATH_MAX - 64, dir);
+    snprintf(lib_refuse, sizeof lib_refuse, "%.*s/fixture/succ_refuse.so", PATH_MAX - 64, dir);
+    snprintf(lib_refuse_arm, sizeof lib_refuse_arm, "%.*s/fixture/succ_refuse_arm.so", PATH_MAX - 64, dir);
     ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) < 0) {
         printf("FAIL setup: a libvfio-user context at %s: %s\n", path, strerror(errno));
@@ -305,12 +525,12 @@ int main(int argc, char **argv)
     refused_again();
     refused_no_entry();
     refused_stopped();
-    successor();
     served("P-1", QMU_OK, "QMU_OK", "phase=qmu_reset_complete");
     served("P-2", QMU_NOT_SUPPORTED, "QMU_NOT_SUPPORTED (native_eeee_source hold)",
            "(native_eeee_source session: reset unqualified)");
     rr_check(stub_acquires == stub_releases, "host work: every acquired root released (%u acquired, %u released)",
              stub_acquires, stub_releases);
+    reload_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);

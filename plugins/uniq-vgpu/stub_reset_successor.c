@@ -1,0 +1,180 @@
+/* D-QDEV-RESET-FAILED-REARM r2 fixture (pvg_reset_rearm_test.c): a stand-in libmlapi that the production reload path
+ * (pvg_backend_reload -> pvg_reload_preload -> pvg_qmu_vt_bind -> teardown -> pvg_reload_adopt_and_create ->
+ * pvg_create_session -> resume / worker restart -> terminal) loads, binds and creates a Session on.  A boundary double,
+ * explicit in scope: no Vulkan, no GPU, no guest; the Session is a token, the host-work API runs its function inline,
+ * display targets are none (NULL, status OK), and the device reset returns a status the test sets.  This is not
+ * libmlapi and not E2E evidence.
+ *
+ * Signatures are ABI-compatible with QMetal main ea8209d40 include/qmu (qmu_status = int, the pointer types as void *);
+ * only the ordinary physical capture v2 peer uses the plugin's private header, for its layout.
+ *
+ * Build variants (-D):
+ *   STUB_SUCC_SUSPEND          the suspend / resume API (will_suspend 0, finish_suspend a 16-byte blob, will_resume 0,
+ *                              did_resume 0, suspend_state_free)
+ *   STUB_SUCC_RESUME_REFUSE    with STUB_SUCC_SUSPEND: will_resume refuses (1, code 7), as a successor that cannot take
+ *                              the suspend state (the reload then rolls back)
+ *   STUB_SUCC_ARM_REPLAY_FAILURE  with the two above: will_resume first arms one slot-replay failure through the
+ *                              plugin's test hook uniq_vgpu_test_fail_slot_replays (UNIQ_VGPU_TEST_HOOKS, exported by the
+ *                              test executable), so the rollback's re-creation of the previous library fails at its
+ *                              slot replay with its Session pointer installed
+ * Observed by the test (dlsym on the instance's handle): stub_succ_creates, stub_succ_destroys, stub_succ_resets,
+ * stub_succ_mmio_reads, stub_succ_mmio_writes, stub_succ_will_resumes; set by the test: stub_succ_reset_status. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "qmu-private/qmu_ordinary_physical_capture_v2.h"
+
+#define EXPORT __attribute__((visibility("default")))
+
+EXPORT unsigned stub_succ_creates, stub_succ_destroys, stub_succ_resets, stub_succ_mmio_reads, stub_succ_mmio_writes,
+    stub_succ_will_resumes;
+EXPORT int stub_succ_reset_status;   /* qmu_status of qmu_session_reset_for_device_reset (0 = QMU_OK) */
+
+static char session_token, work_token, receipt_token;
+static bool port_attached[16];
+
+/* ---- the mandatory exports (pvg_qmu_vt_bind) ---- */
+EXPORT void *qmu_create_extended(const void *cfg, const void *cb)
+{
+    (void)cfg; (void)cb;
+    stub_succ_creates++;
+    memset(port_attached, 0, sizeof(port_attached));
+    return &session_token;
+}
+EXPORT void qmu_destroy(void *s) { (void)s; stub_succ_destroys++; }
+EXPORT void qmu_set_debug_level(void *s, int level) { (void)s; (void)level; }
+EXPORT void qmu_log_set_callback(void *fn, void *ctx) { (void)fn; (void)ctx; }
+EXPORT const char *qmu_log_category_name(int c) { (void)c; return "stub"; }
+EXPORT const char *qmu_log_level_name(int l) { (void)l; return "stub"; }
+EXPORT uint64_t qmu_mmio_read(void *s, uint32_t offset, unsigned size)
+{
+    (void)s; (void)size;
+    stub_succ_mmio_reads++;
+    return 0x5a5a0000u | offset;
+}
+EXPORT void qmu_mmio_write(void *s, uint32_t offset, uint64_t value, unsigned size)
+{
+    (void)s; (void)offset; (void)value; (void)size;
+    stub_succ_mmio_writes++;
+}
+EXPORT int qmu_session_quiesce_host_callback_producers_deferred(void *s) { (void)s; return 0; }
+EXPORT void qmu_session_rethrow_quiesce(void *s) { (void)s; }
+EXPORT int qmu_session_finish_retirement_for_exit(void *s) { (void)s; return 0; }
+EXPORT void *qmu_session_get_vulkan(void *s) { (void)s; return NULL; }
+EXPORT void *qmu_session_acquire_host_work(void *s) { (void)s; return &work_token; }
+EXPORT void *qmu_session_current_host_work(void *s) { (void)s; return &work_token; }
+EXPORT void qmu_session_invoke_host_work(void *w, void (*fn)(void *), void *ctx) { (void)w; fn(ctx); }
+EXPORT void qmu_session_release_host_work(void *w) { (void)w; }
+EXPORT void *qmu_session_retain_host_work(void *w) { return w; }
+EXPORT int qmu_iosfc_present_tick(void *s) { (void)s; return 0; }
+EXPORT int qmu_display_copy_selected_current_target(void *f, void *t, void *px, uint32_t w, uint32_t h, uint32_t st,
+                                                    void *md)
+{
+    (void)f; (void)t; (void)px; (void)w; (void)h; (void)st; (void)md;
+    return 1;
+}
+/* no mode target (a nil physical owner, status OK), as after an allocation failure */
+EXPORT int qmu_display_publish_mode_target(void *vk, uint32_t w, uint32_t h, void **out)
+{
+    (void)vk; (void)w; (void)h;
+    *out = NULL;
+    return 0;
+}
+EXPORT void qmu_display_target_release(void *t) { (void)t; }
+EXPORT int qmu_get_display_cursor_position(void *s, uint32_t id, uint32_t *pos)
+{
+    (void)s; (void)id;
+    *pos = 0;
+    return 1;
+}
+EXPORT void qmu_owned_display_frame_release(void *f) { (void)f; }
+EXPORT void qmu_vk_consume_current_frame_signal(void *vk) { (void)vk; }
+EXPORT int qmu_vk_encode_submit_owned_display_frame(void *f) { (void)f; return -1; }
+EXPORT int qmu_vk_prepare_owned_display_frame(void *vk, void *t, void *done, void *ctx, void **out)
+{
+    (void)vk; (void)t; (void)done; (void)ctx;
+    *out = NULL;
+    return -1;
+}
+
+/* ---- the optional exports this fixture serves ---- */
+EXPORT int qmu_session_reset_for_device_reset(void *s)
+{
+    (void)s;
+    stub_succ_resets++;
+    return stub_succ_reset_status;
+}
+/* display-ports=2: the slot exports pvg_reload_preload requires and pvg_slots_apply calls */
+EXPORT int qmu_display_get_attached(void *s, uint32_t port, bool *attached)
+{
+    (void)s;
+    *attached = port < 16 && port_attached[port];
+    return 0;
+}
+EXPORT int qmu_display_attach(void *s, uint32_t port, const void *modes, uint32_t count, const void *desc)
+{
+    (void)s; (void)modes; (void)count; (void)desc;
+    if (port < 16) port_attached[port] = true;
+    return 0;
+}
+EXPORT int qmu_display_detach(void *s, uint32_t port)
+{
+    (void)s;
+    if (port < 16) port_attached[port] = false;
+    return 0;
+}
+
+/* the ordinary physical capture v2 peer pvg_negotiate_peers requires: prepare gives a receipt, install accepts it */
+static void *peer_prepare(qmu_session *s, const struct qmu_ordinary_physical_handoff_v2 *h)
+{
+    (void)s; (void)h;
+    return &receipt_token;
+}
+static uint32_t peer_install(void *r) { (void)r; return QMU_ORDINARY_PHYSICAL_V2_INSTALLED; }
+static bool peer_dispose(void *r) { (void)r; return true; }
+static bool peer_destroy(void *r, qmu_session *s) { (void)r; (void)s; return true; }
+static const struct qmu_private_ordinary_physical_capture_v2 peer = {
+    .version = QMU_PRIVATE_ORDINARY_PHYSICAL_CAPTURE_V2_VERSION,
+    .struct_size = sizeof(peer),
+    .prepare = peer_prepare,
+    .install = peer_install,
+    .dispose_returned = peer_dispose,
+    .destroy_returned = peer_destroy,
+};
+EXPORT const struct qmu_private_ordinary_physical_capture_v2 *qmu_get_private_ordinary_physical_capture_v2(void)
+{
+    return &peer;
+}
+
+#ifdef STUB_SUCC_SUSPEND
+EXPORT int qmu_session_will_suspend(void *s) { (void)s; return 0; }
+EXPORT int qmu_session_finish_suspend(void *s, void **blob, size_t *length)
+{
+    (void)s;
+    *blob = calloc(1, 16);
+    *length = 16;
+    return *blob ? 0 : 1;
+}
+EXPORT void qmu_suspend_state_free(void *blob) { free(blob); }
+#ifdef STUB_SUCC_ARM_REPLAY_FAILURE
+extern void uniq_vgpu_test_fail_slot_replays(unsigned n) __attribute__((weak));
+#endif
+EXPORT int qmu_session_will_resume(void *s, const void *blob, size_t length, uint32_t *code)
+{
+    (void)s; (void)blob; (void)length;
+    stub_succ_will_resumes++;
+#ifdef STUB_SUCC_RESUME_REFUSE
+#ifdef STUB_SUCC_ARM_REPLAY_FAILURE
+    if (uniq_vgpu_test_fail_slot_replays) uniq_vgpu_test_fail_slot_replays(1);
+#endif
+    *code = 7;
+    return 1;
+#else
+    *code = 0;
+    return 0;
+#endif
+}
+EXPORT int qmu_session_did_resume(void *s) { (void)s; return 0; }
+#endif
