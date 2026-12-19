@@ -28,12 +28,20 @@
  *     last GPU raise.  An unread GPU cause (nothing read yet, or a stamp that landed just after the 0x1018 read)
  *     re-asserts -- the fix for R19 / ~1 s VM102 GravityMark stalls, where the earlier "needs a raise after the
  *     last assertion" guard dropped the EVENT_STAMPS edge.
- *   - MAPPER pending = the B'' peek (the device's RING_RD 0x1250 above the value the guest last read).  RING_RD is
- *     a MONOTONIC COUNTER, not a read-and-clear cause, so its level is this peek, not an ack.  Until the guest has
- *     established a baseline (a served 64-bit RING_RD read or the bring-up zero store; mapper_ever_known) the peek
- *     has no reference, so an unacknowledged mapper raise (mapper_raise_seq above the baseline's mapper_ack_seq)
- *     re-asserts on its own -- the fix for the first-frame mapper completion main drops with no guest timeout
- *     (WindowServer hang, no ~1 s recovery; the mapper analogue of R19).
+ *   - MAPPER pending = the B'' peek (the device's RING_RD 0x1250 above the value the guest last read), WHEN a valid
+ *     full observation exists (mapper_known from a served 64-bit read or the bring-up zero store, same generation).
+ *     RING_RD is a MONOTONIC COUNTER, not a read-and-clear cause, so its level is this peek, not an ack.  When no
+ *     valid full observation exists -- no baseline yet (mapper_ever_known false; the first-frame case), OR a baseline
+ *     existed but the current observation is invalid (a 4-byte read that saw half the counter, a refused/unavailable
+ *     read, a stale-generation sample) -- the peek has no usable reference, so the sub-line falls back to the
+ *     sequence rule: an unacknowledged mapper raise (mapper_raise_seq above the baseline's mapper_ack_seq) re-asserts
+ *     on its own and is NEVER read as "nothing pending".  The fallback is the peek computed from the per-cause
+ *     counters (1:1 mapper raise : RING_RD completion), so it agrees with the device peek whenever the peek is valid
+ *     and is conservative-correct when it is not.  This fixes the first-frame mapper completion main drops with no
+ *     guest timeout (WindowServer hang, the mapper analogue of R19) AND the r3 regression that dropped a held mapper
+ *     completion after a partial RING_RD read (mapper_known false, mapper_ever_known true; auditor HOLD
+ *     20261219T103138Z).  mapper_ever_known remains an observable (whether a baseline was ever set) but no longer
+ *     gates the fallback.
  * Attributing the raise keeps a mapper completion from re-asserting a serviced GPU interrupt (and the reverse):
  * each sub-line clears only on its own handler's read.  The only thing that clears a condition is the guest
  * reading the register (no masking, no guess); no loss (a cause stays pending until read); no storm beyond

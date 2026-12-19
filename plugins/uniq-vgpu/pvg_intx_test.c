@@ -1406,7 +1406,12 @@ static void part_x_mapper(const char *dir)
     (void)take(ei);
     (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the shared interrupt (both regs) */
     (void)rd(0, 0x1014, 4);
-    check(eoi_resample(d, rfd) && take(ei) == 0, "X8 the GPU serviced but the device cannot serve the RING_RD sample: main's decision (down)");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "X8 the GPU serviced but the device cannot serve the RING_RD sample (observation unavailable): the held "
+          "mapper completion re-ASSERTs on its own sub-line via the sequence fallback -- identical stranding to X5, "
+          "which the host's inability to take a fresh RING_RD observation must not turn into a drop.  R4 corrects "
+          "r3's 'down' (auditor HOLD 20261219T103138Z: the stock arm64e device_interrupt_gated observes the full "
+          "counter; dropping it is the regression, not reference behavior)");
     __atomic_store_n(&d->ring_unserved, false, __ATOMIC_RELEASE);
     check(eoi_resample(d, rfd) && take(ei) == 1, "X8b the sample served again: the unread completion re-ASSERTs");
     (void)rd64(0x1250);
@@ -1418,16 +1423,19 @@ static void part_x_mapper(const char *dir)
     (void)take(ei);
     (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the shared interrupt (both regs) */
     (void)rd(0, 0x1014, 4);
-    check(!l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0,
-          "X9 the GPU serviced, after a 4-byte RING_RD read the value is unknown: main's decision (no raise since: down)");
+    check(!l.mapper_known && eoi_resample(d, rfd) && take(ei) == 1,
+          "X9 the GPU serviced, after a 4-byte RING_RD read the mapper value is unknown: the held completion "
+          "re-ASSERTs via the sequence fallback (a partial read sees half the 64-bit counter and does NOT "
+          "acknowledge the completion).  R4 corrects r3's 'down' -- the auditor masked-mapper control and MM2");
     (void)rd64(0x1250);
     l = x_line(d);
     check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
     l = x_line(d);
-    check(l.mapper_reasserts == 4, "X9c mapper_reasserts counts only the re-assert decisions the GPU raise/ack rule "
-          "would not have made -- the mapper completion was pending while the GPU sub-line was not (X2 X4 X5 X8b); X2 "
-          "is now counted because, with the raise attributed to the mapper sub-line, no GPU raise means the GPU rule "
-          "does not fire: %" PRIu64, l.mapper_reasserts);
+    check(l.mapper_reasserts == 6, "X9c mapper_reasserts counts every re-assert the GPU raise/ack rule would not "
+          "have made -- the mapper completion was pending while the GPU sub-line was not: X2, X4, X5, X8b, and (R4) "
+          "X8 and X9, where the host-side RING_RD observation was unavailable/partial and the sequence fallback "
+          "carried the held completion.  X2 is counted because, with the raise attributed to the mapper sub-line, "
+          "no GPU raise means the GPU rule does not fire: %" PRIu64, l.mapper_reasserts);
 
     close(ei);
     (void)stop_dev(d);
@@ -1577,6 +1585,128 @@ static void part_x_firstframe(const char *dir)
     (void)stop_dev(d);
 }
 
+/* R4 masked-mapper adversarial matrix (auditor HOLD 20261219T103138Z, D-ARM64-WAKE-WS-HANG).  r3 (f280eab) gated the
+ * mapper sequence fallback on !mapper_ever_known, so once a baseline existed an INVALID RING_RD observation (a 4-byte
+ * partial read, a refused qword read, a stale-generation sample) hit neither the precise-peek branch nor the
+ * fallback, and a held mapper completion was DROPPED on EOI (eventfd=0 vs main's 1).  r4 broadens the fallback to
+ * fire for every non-valid-full observation: mapper pending = mapper_raise_seq > mapper_ack_seq, never "nothing
+ * pending".  These enumerate (observation-state x raise-source x mask-state x EOI-order); the full table is in the
+ * run receipt.  The positive cases (MM1,MM2,MM3,MM6) are RED on f280eab (eventfd=0) and GREEN on r4; the negative
+ * controls (MM4,MM5) are GREEN on both (a serviced mapper must not replay). */
+static Dev *r4_begin(const char *dir, const char *sock, int *ei, int *rfd)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, sock);
+
+    *ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    *rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    check(*ei >= 0 && *rfd >= 0 && TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, *ei) == 0 && MASK() == 0 &&
+          UNMASK_FD(*rfd) == 0 && UNMASK() == 0, "%s: INTx enabled (KVM order, resamplefd)", sock);
+    (void)take(*ei);
+    return d;
+}
+static void r4_end(Dev *d, int ei, int rfd)
+{
+    close(ei);
+    (void)stop_dev(d);
+    close(rfd);
+}
+static void part_x_r4_masked_mapper(const char *dir)
+{
+    Dev *d;
+    int ei, rfd;
+    bool intx = false;
+
+    printf("== X: R4 masked-mapper matrix (held completion survives an INVALID RING_RD observation)\n");
+
+    /* MM1 obs=partial-BEFORE, src=mapper, mask=automasked, eoi=resamplefd (the auditor's masked-mapper control). */
+    d = r4_begin(dir, "r4-partial-before.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    check(x_line(d).mapper_known && x_line(d).mapper_seen == 0, "MM1a 64-bit zero store establishes the baseline");
+    (void)rd(0, 0x1250, 4);
+    check(!x_line(d).mapper_known && x_line(d).mapper_ever_known,
+          "MM1b a 4-byte RING_RD read invalidates the observation (mapper_known false; baseline still ever-known)");
+    x_complete(d);
+    check(take(ei) == 1, "MM1c first mapper completion asserts and automasks");
+    x_complete(d);
+    check(take(ei) == 0 && x_line(d).intx.held == 1, "MM1d second completion latches while the line is automasked");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "MM1 partial observation BEFORE the completions: the held completion re-ASSERTs on EOI (eventfd=1; auditor "
+          "masked-mapper control, RED on f280eab eventfd=0, GREEN on r4)");
+    check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0,
+          "MM1e the 64-bit read observes both completions and the line stays down");
+    r4_end(d, ei, rfd);
+
+    /* MM2 obs=partial-AFTER, src=mapper, eoi=resamplefd (coordinator's variant: the partial read lands after both). */
+    d = r4_begin(dir, "r4-partial-after.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);
+    check(take(ei) == 1, "MM2a first mapper completion asserts");
+    x_complete(d);
+    check(take(ei) == 0 && x_line(d).intx.held == 1, "MM2b second completion latches while masked");
+    (void)rd(0, 0x1250, 4);
+    check(!x_line(d).mapper_known, "MM2c the 4-byte read AFTER the completions invalidates the observation");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "MM2 partial observation AFTER the completions: the held completion re-ASSERTs on EOI (eventfd=1; "
+          "coordinator variant, RED on f280eab, GREEN on r4)");
+    check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0, "MM2e the full read services both, down");
+    r4_end(d, ei, rfd);
+
+    /* MM3 obs=refused-qword-read, src=mapper, eoi=resamplefd (the other observation-invalidating read path). */
+    d = r4_begin(dir, "r4-refused.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);
+    check(take(ei) == 1, "MM3a mapper completion asserts");
+    x_complete(d);
+    check(take(ei) == 0, "MM3b second completion latches");
+    __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
+    check(rd64(0x1250) == ~0ull && !x_line(d).mapper_known,
+          "MM3c a refused qword RING_RD read keeps its all-ones reply and invalidates the observation");
+    __atomic_store_n(&d->bar_refused, false, __ATOMIC_RELEASE);
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "MM3 refused-read observation: the held completion re-ASSERTs on EOI (eventfd=1; RED on f280eab, GREEN "
+          "on r4)");
+    check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0, "MM3e served full read, down");
+    r4_end(d, ei, rfd);
+
+    /* MM4 negative: obs=partial but the mapper was already SERVICED (full read) -> no replay (fallback sees
+     * mapper_raise_seq == mapper_ack_seq).  GREEN on both f280eab and r4: the broadened fallback must not over-assert. */
+    d = r4_begin(dir, "r4-serviced-then-partial.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);
+    check(take(ei) == 1, "MM4a mapper completion asserts");
+    check(rd64(0x1250) == 1, "MM4b the guest's 64-bit read services the mapper (mapper_ack_seq == mapper_raise_seq)");
+    (void)rd(0, 0x1250, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0,
+          "MM4 serviced mapper, then a partial read: NO replay (sequence fallback is not pending; GREEN on both)");
+    r4_end(d, ei, rfd);
+
+    /* MM5 negative: obs=partial, src=none (no completion pending) -> down.  GREEN on both. */
+    d = r4_begin(dir, "r4-partial-no-completion.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    (void)rd(0, 0x1250, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0,
+          "MM5 a partial read with no mapper completion pending: down (no spurious assert; GREEN on both)");
+    r4_end(d, ei, rfd);
+
+    /* MM6 obs=partial, src=GPU+mapper: the GPU cause is fully read but the mapper is held under the partial read.
+     * The mapper sub-line must re-assert independently -- r3 drops it because no GPU cause is pending to carry the
+     * line (eventfd=0).  RED on f280eab, GREEN on r4. */
+    d = r4_begin(dir, "r4-gpu-and-mapper.sock", &ei, &rfd);
+    wr64(0x1250, 0);
+    x_complete(d);
+    check(take(ei) == 1, "MM6a mapper completion asserts");
+    dev_raise(d, &intx);
+    check(take(ei) == 0, "MM6b a GPU raise while asserted: held");
+    (void)rd(0, 0x1014, 4);
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1250, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "MM6 GPU serviced but the mapper held under a partial read: the mapper sub-line re-ASSERTs independently "
+          "(eventfd=1; RED on f280eab which drops it with no GPU cause pending, GREEN on r4)");
+    check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0, "MM6e the mapper reads RING_RD, down");
+    r4_end(d, ei, rfd);
+}
+
 /* D-INTX-ACK-SOURCE-MERGE (R19, D-ARM64-INTX-REASSERT): the GPU's two read-and-clear status registers are DISTINCT
  * causes (0x1014 DISPLAY, 0x1018 STAMPS).  A GPU cause the guest has not re-read must re-assert at UNMASK, whether
  * or not a newer raise arrived.  These were "known debt" on main (the signalled_seq guard + the merged GPU ack
@@ -1630,6 +1760,7 @@ int main(int argc, char **argv)
     part_x_terminal(argc > 1 ? argv[1] : dir);
     part_x_userspace(argc > 1 ? argv[1] : dir);
     part_x_firstframe(argc > 1 ? argv[1] : dir);
+    part_x_r4_masked_mapper(argc > 1 ? argv[1] : dir);
     part_d();
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);

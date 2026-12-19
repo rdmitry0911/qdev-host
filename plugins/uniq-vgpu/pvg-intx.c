@@ -403,13 +403,20 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
          * mapper completion lands between the sample and now; a non-mapper raise in that interval is decided by the
          * GPU raise/ack rule below. */
         pending = smp->ring_rd > l->mapper_seen;
-    } else if (!mask && !l->mapper_ever_known) {
-        /* No mapper baseline has ever been established (no served 64-bit RING_RD read, no bring-up zero store), so the
-         * peek has no reference.  A mapper raise the guest has not acknowledged (by the RING_RD read that would set
-         * the baseline) is still pending on its own sub-line: re-assert.  This closes the first-frame mapper
-         * completion main drops with no guest timeout (WindowServer hang, the mapper analogue of R19).  Once a
-         * baseline exists, a transient loss (a 4-byte read, a device that cannot serve the sample; mapper_known false
-         * but mapper_ever_known true) falls through to the peek's "no override", main's decision. */
+    } else if (!mask) {
+        /* No valid full RING_RD observation is available for the precise peek: either no baseline has ever been
+         * established (no served 64-bit read, no bring-up zero store -- the first-frame WindowServer hang, the mapper
+         * analogue of R19), OR a baseline existed but the current observation is not a valid full one (a 4-byte read
+         * that saw half the 64-bit counter -> pvg_irq_line_mapper_partial; a refused/unavailable read ->
+         * pvg_irq_line_mapper_load(served=false); a stale sample from a prior generation -> gen mismatch; mapper_known
+         * false for any reason).  R4 (D-ARM64-WAKE-WS-HANG, auditor HOLD 20261219T103138Z): the mapper sub-line must
+         * never read "nothing pending" here.  Fall back to the sequence rule -- a mapper raise the guest has not
+         * acknowledged by the RING_RD read that would set/advance the baseline (mapper_raise_seq > mapper_ack_seq) is
+         * still asserted on its own level sub-line.  This is exactly the precise peek computed from the per-cause
+         * counters (1:1 mapper raise : RING_RD completion) instead of the device value, so it agrees with the peek
+         * whenever the peek is valid and is conservative-correct (never drops a held completion) when it is not.  The
+         * r3 regression dropped a held mapper completion after a partial read because the old guard required
+         * !mapper_ever_known; carrying the unread-mapper condition through every invalid-observation path closes it. */
         pending = l->intx.mapper_raise_seq > l->intx.mapper_ack_seq;
     }
     by_rule = l->intx.gpu_raise_seq != 0 && !pvg_intx_gpu_acked(&l->intx);
