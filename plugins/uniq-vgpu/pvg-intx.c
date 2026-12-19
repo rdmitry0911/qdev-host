@@ -25,9 +25,14 @@ static bool pvg_intx_assert(PvgIntx *x)
     return true;
 }
 
-bool pvg_intx_raise(PvgIntx *x)
+bool pvg_intx_raise_cause(PvgIntx *x, bool gpu)
 {
     x->raise_seq++;
+    if (gpu) {
+        x->gpu_raise_seq++;                /* a GPU-cause raise (.raise_irq): the GPU sub-line */
+    } else {
+        x->mapper_raise_seq++;             /* a mapper-cause raise (.iosfc_raise_irq): the mapper sub-line */
+    }
     if (!x->masked && !x->asserted) {
         return pvg_intx_assert(x);
     }
@@ -35,12 +40,17 @@ bool pvg_intx_raise(PvgIntx *x)
     return false;
 }
 
+bool pvg_intx_raise(PvgIntx *x)
+{
+    return pvg_intx_raise_cause(x, true);  /* GPU cause (uniq-vgpu .raise_irq, apple-videotoolbox) */
+}
+
 void pvg_intx_ack(PvgIntx *x, enum pvg_intx_ack_src src)
 {
     if ((unsigned)src >= PVG_INTX_ACK_COUNT) {
         return;
     }
-    x->ack_seq[src] = x->raise_seq;
+    x->ack_seq[src] = x->gpu_raise_seq;    /* the GPU sub-line's sequence: an ack covers the GPU raises so far */
     x->acked[src] = true;
 }
 
@@ -48,8 +58,9 @@ int pvg_intx_ack_source(uint32_t bar0_offset)
 {
     switch (bar0_offset) {
     case PVG_INTX_ACK_DISPLAY_IRQ:
+        return PVG_INTX_ACK_DISPLAY;    /* 0x1014: display cause only */
     case PVG_INTX_ACK_EVENT_STAMPS:
-        return PVG_INTX_ACK_GPU;
+        return PVG_INTX_ACK_STAMPS;     /* 0x1018: completion-stamp cause only */
     case PVG_INTX_ACK_RING_RD:
         return PVG_INTX_ACK_MAPPER;
     default:
@@ -57,18 +68,25 @@ int pvg_intx_ack_source(uint32_t bar0_offset)
     }
 }
 
-/* Every source that has ever acknowledged did so after the last raise (and at least one has). */
-static bool pvg_intx_all_acked(const PvgIntx *x)
+/* The GPU sub-line is serviced: every GPU read-and-clear cause (DISPLAY 0x1014, STAMPS 0x1018) that has ever been
+ * read did so at/after the last GPU raise, and at least one has.  The GPU's 0x1014 and 0x1018 are two DISTINCT
+ * read-and-clear causes: reading one does not acknowledge the other (R19 / D-INTX-ACK-SOURCE-MERGE).  The comparison
+ * is against gpu_raise_seq (GPU-cause raises only), NOT raise_seq: a mapper raise on the shared line must not make a
+ * serviced GPU interrupt look stale (that is the mapper's B'' peek, pvg_irq_line_mask_sampled / cause_pending; the
+ * mapper's RING_RD 0x1250 is a MONOTONIC COUNTER, not a read-and-clear cause -- decompile AppleParavirtIOSurface
+ * device_interrupt_gated @0xfffffe0008500740).  An unread GPU cause (nothing read yet, or a stamp that landed after
+ * the handler's read) is not acknowledged and the GPU sub-line is pending. */
+static bool pvg_intx_gpu_acked(const PvgIntx *x)
 {
     bool any = false;
 
-    for (int i = 0; i < PVG_INTX_ACK_COUNT; i++) {
+    for (int i = PVG_INTX_ACK_DISPLAY; i <= PVG_INTX_ACK_STAMPS; i++) {   /* GPU read-and-clear causes only */
         if (!x->acked[i]) {
             continue;
         }
         any = true;
-        if (x->ack_seq[i] < x->raise_seq) {
-            return false;
+        if (x->ack_seq[i] < x->gpu_raise_seq) {
+            return false;                                 /* that GPU cause is unread for the last GPU raise */
         }
     }
     return any;
@@ -94,15 +112,19 @@ bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
         x->masked = true;
         return false;
     }
-    /* UNMASK: the client has deasserted the line (EOI) and unmasked the source. */
+    /* UNMASK: the client has deasserted the line (EOI) and unmasked the source.  A level line stays asserted
+     * while its condition is pending -- a raise no source has acknowledged -- independent of whether a newer
+     * raise arrived after the last assertion: the asserted raise's own cause can still be unread (e.g. an
+     * EVENT_STAMPS edge that landed just after the guest's 0x1018 read; R19, D-ARM64-INTX-REASSERT). */
     x->masked = false;
     x->asserted = false;
     if (!cause_pending) {
-        if (x->raise_seq == x->signalled_seq) {
-            return false;                  /* no raise since the last assertion */
+        if (x->gpu_raise_seq == 0) {
+            return false;                  /* no GPU raise: the GPU sub-line is not pending (the mapper sub-line is
+                                            * decided by cause_pending, false here) */
         }
-        if (pvg_intx_all_acked(x)) {
-            x->signalled_seq = x->raise_seq;   /* the handlers read every cause: stay deasserted */
+        if (pvg_intx_gpu_acked(x)) {
+            x->signalled_seq = x->raise_seq;   /* every GPU read-and-clear cause was read at/after the last GPU raise */
             x->suppressed++;
             return false;
         }
@@ -197,7 +219,7 @@ static int pvg_irq_line_note(PvgIrqLine *l, int rc, int path)
     return rc;
 }
 
-int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path)
+static int pvg_irq_line_raise_impl(PvgIrqLine *l, uint32_t vector, bool *intx, int path, bool gpu)
 {
     bool is_intx = pvg_irq_line_is_intx(l, NULL);
 
@@ -205,7 +227,7 @@ int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path
         *intx = is_intx;
     }
     if (is_intx) {
-        return pvg_intx_raise(&l->intx) ? pvg_irq_line_note(l, l->trigger(l->host, 0), path) : 0;
+        return pvg_intx_raise_cause(&l->intx, gpu) ? pvg_irq_line_note(l, l->trigger(l->host, 0), path) : 0;
     }
     /* D-PVG-MSI-DISABLED-RAISE: an MSI-only function whose MSI the client has not enabled does not signal (PCI LB
      * 3.0 6.8.1.3; QEMU hw/display/apple-gfx-pci.m apple_gfx_pci_raise_interrupt: msi_notify only if msi_enabled,
@@ -221,6 +243,16 @@ int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path
         }
     }
     return l->trigger(l->host, vector);
+}
+
+int pvg_irq_line_raise_from(PvgIrqLine *l, uint32_t vector, bool *intx, int path)
+{
+    return pvg_irq_line_raise_impl(l, vector, intx, path, true);   /* GPU cause (release, held raise: default) */
+}
+
+int pvg_irq_line_raise_cause(PvgIrqLine *l, uint32_t vector, bool *intx, bool gpu)
+{
+    return pvg_irq_line_raise_impl(l, vector, intx, PVG_INTX_PATH_RAISE, gpu);
 }
 
 int pvg_irq_line_raise(PvgIrqLine *l, uint32_t vector, bool *intx)
@@ -303,6 +335,7 @@ void pvg_irq_line_reset(PvgIrqLine *l)
     l->gen++;               /* L93 R3: a new line generation */
     l->fail.open = false;   /* L93: the episode ends; its history is kept */
     l->mapper_known = false;   /* B'': a new client or a reset device: the guest's observed RING_RD is not known */
+    l->mapper_ever_known = false;   /* ... and no mapper baseline has been established since this reset */
 }
 
 /* D-ARM64-WAKE-WS-HANG B'' (pvg-intx.h, PvgIrqLine.mapper_*): the mapper's completion level from the RING_RD value
@@ -320,6 +353,8 @@ void pvg_irq_line_mapper_load(PvgIrqLine *l, bool served, uint64_t value)
     l->mapper_known = served;
     if (served) {
         l->mapper_seen = value;
+        l->mapper_ever_known = true;                 /* a baseline exists now; the B'' peek has a reference */
+        l->intx.mapper_ack_seq = l->intx.mapper_raise_seq;   /* the guest read RING_RD: the mapper sub-line is acked */
     }
 }
 
@@ -329,7 +364,9 @@ void pvg_irq_line_mapper_store(PvgIrqLine *l, bool admitted, uint64_t value, boo
         return;
     }
     l->mapper_known = true;
+    l->mapper_ever_known = true;                     /* the bring-up zero store establishes the baseline */
     l->mapper_seen = 0;
+    l->intx.mapper_ack_seq = l->intx.mapper_raise_seq;
 }
 
 void pvg_irq_line_mapper_partial(PvgIrqLine *l)
@@ -361,13 +398,21 @@ int pvg_irq_line_mask_sampled(PvgIrqLine *l, bool mask, bool can_signal, bool *d
         return 0;                             /* it is discarded below */
     }
     if (!mask && smp && smp->due && smp->valid && l->mapper_known && smp->gen == l->gen) {
-        /* only the mapper counter establishes the override (12-11 ruling condition 2): a completion the guest has
-         * not observed.  The mapper doorbell drains in-line on the dispatcher thread that also runs this UNMASK, so
-         * no mapper completion lands between the sample and now; a non-mapper raise in that interval is decided by
-         * the raise/ack rule below. */
+        /* B'' peek (the precise mapper level): a completion the guest has not observed (RING_RD above the value it
+         * last read).  The mapper doorbell drains in-line on the dispatcher thread that also runs this UNMASK, so no
+         * mapper completion lands between the sample and now; a non-mapper raise in that interval is decided by the
+         * GPU raise/ack rule below. */
         pending = smp->ring_rd > l->mapper_seen;
+    } else if (!mask && !l->mapper_ever_known) {
+        /* No mapper baseline has ever been established (no served 64-bit RING_RD read, no bring-up zero store), so the
+         * peek has no reference.  A mapper raise the guest has not acknowledged (by the RING_RD read that would set
+         * the baseline) is still pending on its own sub-line: re-assert.  This closes the first-frame mapper
+         * completion main drops with no guest timeout (WindowServer hang, the mapper analogue of R19).  Once a
+         * baseline exists, a transient loss (a 4-byte read, a device that cannot serve the sample; mapper_known false
+         * but mapper_ever_known true) falls through to the peek's "no override", main's decision. */
+        pending = l->intx.mapper_raise_seq > l->intx.mapper_ack_seq;
     }
-    by_rule = l->intx.raise_seq != l->intx.signalled_seq && !pvg_intx_all_acked(&l->intx);
+    by_rule = l->intx.gpu_raise_seq != 0 && !pvg_intx_gpu_acked(&l->intx);
     if (!pvg_intx_set_mask_pending(&l->intx, mask, pending)) {
         return 0;
     }

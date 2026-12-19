@@ -709,7 +709,7 @@ static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bo
     }
 }
 
-static void pvg_raise_irq(void *ctx, uint32_t vector)
+static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
 {
     PvgState *s = ctx;
     uint64_t n;
@@ -734,7 +734,7 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
         if (changed) {
             index_now = s->irq_line.index;
         }
-        rc = pvg_irq_line_raise(&s->irq_line, vector, &intx);
+        rc = pvg_irq_line_raise_cause(&s->irq_line, vector, &intx, gpu);
         intx_state = s->irq_line.intx;
         mapper_reasserts = s->irq_line.mapper_reasserts;
         fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
@@ -769,6 +769,20 @@ static void pvg_raise_irq(void *ctx, uint32_t vector)
                                          : "dropped, device stopped");
         }
     }
+}
+
+/* QMetal raises the one shared INTx line through two distinct callbacks (qmetal_unified.h qmu_extended_callbacks):
+ * .raise_irq for the GPU and .iosfc_raise_irq for the IOSurface mapper (apple-gfx-pci.m fans the single line out to
+ * both stock drivers).  Attributing the raise to its sub-line keeps a mapper completion from re-asserting a
+ * serviced GPU interrupt and keeps a first-frame mapper completion from being dropped (pvg-intx.h). */
+static void pvg_raise_irq(void *ctx, uint32_t vector)
+{
+    pvg_raise_irq_cause(ctx, vector, true);    /* GPU cause */
+}
+
+static void pvg_raise_irq_mapper(void *ctx, uint32_t vector)
+{
+    pvg_raise_irq_cause(ctx, vector, false);   /* IOSurface mapper cause */
 }
 
 static void pvg_irq_hold(PvgState *s)
@@ -4098,10 +4112,12 @@ static int pvg_create_session(PvgState *s)
         .mode_change = pvg_mode_change,
         .display_live_takeover = pvg_display_live_takeover,
         .read_vram = pvg_read_vram,
-        /* one IRQ line: iosfc_raise_irq is raise_irq (apple-gfx-pci.m:107) */
+        /* one shared IRQ line (apple-gfx-pci.m:107), but the mapper is a distinct cause: it is attributed to the
+         * mapper sub-line so a mapper completion does not re-assert a serviced GPU interrupt, and a first-frame
+         * mapper completion is not dropped (pvg-intx.h, D-ARM64-INTX-REASSERT mapper case) */
         .iosfc_map_memory = pvg_iosfc_map_memory,
         .iosfc_unmap_memory = pvg_iosfc_unmap_memory,
-        .iosfc_raise_irq = pvg_raise_irq,
+        .iosfc_raise_irq = pvg_raise_irq_mapper,
         /* the IOSurface-mapper bridge writer (mapping_id -> gpa-ranges + layout) */
         .mapper_publish = pvg_mapper_publish,
         .mapper_retract = pvg_mapper_retract,

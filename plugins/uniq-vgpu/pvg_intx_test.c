@@ -63,34 +63,39 @@ static void part_a(void)
     check(pvg_intx_raise(&x), "A1 first raise asserts (line down, unmasked)");
     check(!pvg_intx_raise(&x), "A2 raise while asserted: no new edge (held)");
     check(pvg_intx_set_mask(&x, false), "A3 UNMASK with a raise after the assertion and no source acknowledged: re-assert");
-    check(!pvg_intx_set_mask(&x, false), "A4 UNMASK with no raise since the last assertion: line stays down");
-    check(!pvg_intx_set_mask(&x, false), "A5 repeated UNMASK without a raise: still nothing (no storm)");
+    check(pvg_intx_set_mask(&x, false), "A4 UNMASK with the asserted raise still unacknowledged: re-asserts (the level stays pending until the handler reads its cause)");
+    check(pvg_intx_set_mask(&x, false), "A5 UNMASK again, the cause still unread: re-asserts again (level still pending)");
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);                /* the handler finally reads the cause (0x1018) */
+    check(!pvg_intx_set_mask(&x, false), "A5b once the handler has read the cause: deasserted (the re-assert is bounded by the guest reading, no infinite storm)");
 
     pvg_intx_reset(&x);
     (void)pvg_intx_raise(&x);
     (void)pvg_intx_raise(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);                   /* handler reads 0x1018 after both raises */
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);                /* the GPU ISR reads 0x1018 ... */
+    pvg_intx_ack(&x, PVG_INTX_ACK_DISPLAY);               /* ... and 0x1014, every pass, after both raises */
     {
         bool again = pvg_intx_set_mask(&x, false);
         check(!again && x.suppressed == 1,
-              "A6 UNMASK after the GPU handler read every raise: deasserted (suppressed %llu)", (unsigned long long)x.suppressed);
+              "A6 UNMASK after the GPU handler read every cause: deasserted (suppressed %llu)", (unsigned long long)x.suppressed);
     }
 
     (void)pvg_intx_raise(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);
-    (void)pvg_intx_raise(&x);                             /* raise after the ack started: its cause may be unread */
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);
+    (void)pvg_intx_raise(&x);                             /* raise after the handler's 0x1018 read: its stamp cause is unread */
     check(pvg_intx_set_mask(&x, false), "A7 raise after the handler's read: re-assert (no loss)");
 
     pvg_intx_reset(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_MAPPER);                /* the mapper handler has run once */
+    pvg_intx_ack(&x, PVG_INTX_ACK_MAPPER);                /* the mapper read RING_RD once (a monotonic counter, not a read-and-clear cause) */
     (void)pvg_intx_raise(&x);
     (void)pvg_intx_raise(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);                   /* only the GPU read after the raises */
-    check(pvg_intx_set_mask(&x, false), "A8 an acknowledging source (mapper) has not read since the raise: re-assert");
-    (void)pvg_intx_raise(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);
-    pvg_intx_ack(&x, PVG_INTX_ACK_MAPPER);
-    check(!pvg_intx_set_mask(&x, false), "A9 both sources read after the raise: deasserted");
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);                /* the GPU read 0x1018 ... */
+    pvg_intx_ack(&x, PVG_INTX_ACK_DISPLAY);               /* ... and 0x1014 after the raises */
+    check(!pvg_intx_set_mask(&x, false), "A8 a stale mapper ack does not replay a serviced GPU interrupt: deasserted (the mapper's level is the B'' peek, not this read-and-clear level; see XS1)");
+    (void)pvg_intx_raise(&x);                             /* a fresh raise, GPU cause unread */
+    check(pvg_intx_set_mask(&x, false), "A9 a later raise with the GPU cause unread: re-asserts");
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);
+    pvg_intx_ack(&x, PVG_INTX_ACK_DISPLAY);
+    check(!pvg_intx_set_mask(&x, false), "A9b the GPU cause read: deasserted (no storm)");
 
     pvg_intx_reset(&x);
     check(!pvg_intx_set_mask(&x, true), "A10 client MASK");
@@ -104,10 +109,10 @@ static void part_a(void)
     pvg_intx_cancel_assert(&x);                           /* device interrupts held: not signalled */
     check(!x.asserted && !x.masked && pvg_intx_raise(&x), "A14 ... cancelled: the next raise asserts");
 
-    check(pvg_intx_ack_source(0x1014) == PVG_INTX_ACK_GPU && pvg_intx_ack_source(0x1018) == PVG_INTX_ACK_GPU &&
+    check(pvg_intx_ack_source(0x1014) == PVG_INTX_ACK_DISPLAY && pvg_intx_ack_source(0x1018) == PVG_INTX_ACK_STAMPS &&
           pvg_intx_ack_source(0x1250) == PVG_INTX_ACK_MAPPER && pvg_intx_ack_source(0x1254) < 0 &&
           pvg_intx_ack_source(0x1020) < 0 && pvg_intx_ack_source(0x1230) < 0,
-          "A15 ack registers: 0x1014/0x1018 GPU, 0x1250 mapper, nothing else (0x1254, KICK 0x1020, RING_BASE 0x1230)");
+          "A15 ack registers: 0x1014 DISPLAY, 0x1018 STAMPS (distinct GPU causes), 0x1250 mapper, nothing else (0x1254, KICK 0x1020, RING_BASE 0x1230)");
 }
 
 /* ------------------------------------------------------------------------------------------------ server */
@@ -323,10 +328,17 @@ static void *dev_main(void *arg)
     return NULL;
 }
 
-static void dev_raise(Dev *d, bool *intx)
+static void dev_raise(Dev *d, bool *intx)              /* the GPU's .raise_irq (vector 0 GPU causes) */
 {
     pthread_mutex_lock(&d->lock);
     (void)pvg_irq_line_raise(&d->line, 0, intx);
+    pthread_mutex_unlock(&d->lock);
+}
+
+static void dev_raise_mapper(Dev *d, bool *intx)       /* the IOSurface mapper's .iosfc_raise_irq (distinct cause) */
+{
+    pthread_mutex_lock(&d->lock);
+    (void)pvg_irq_line_raise_cause(&d->line, 0, intx, false);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -440,14 +452,16 @@ static void part_b_auto(const char *dir)
     dev_raise(d, &intx);
     dev_raise(d, &intx);
     (void)rd(0, 0x1014, 4);
+    (void)rd(0, 0x1018, 4);                                /* the GPU ISR reads BOTH 0x1014 and 0x1018 every pass */
     check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 0,
-          "B9 two raises, handler read 0x1014 after both, UNMASK: deasserted (no spurious re-assert)");
+          "B9 two raises, handler read 0x1014 and 0x1018 after both, UNMASK: deasserted (no spurious re-assert)");
 
     dev_raise(d, &intx);
     (void)rd(0, 0x1018, 4);
     dev_raise(d, &intx);                                   /* after the handler's read */
     check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "B10 raise after the handler's read: re-ASSERT after UNMASK (no loss)");
     (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
     check(UNMASK() == 0 && take(ei) == 0, "B11 read and UNMASK: down");
 
     (void)rd(0, 0x1250, 4);                               /* the mapper handler runs (RING_RD) */
@@ -457,13 +471,15 @@ static void part_b_auto(const char *dir)
     check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1,
           "B12 mapper active, only the GPU read after the raises: re-ASSERT");
     (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);                                /* the GPU ISR reads both status registers */
     (void)rd(0, 0x1250, 4);
-    check(UNMASK() == 0 && take(ei) == 0, "B13 both handlers read: down");
+    check(UNMASK() == 0 && take(ei) == 0, "B13 both handlers read (0x1018, 0x1014, mapper): down");
 
     check(MASK() == 0, "B14 client MASK");
     dev_raise(d, &intx);
     check(take(ei) == 0 && UNMASK() == 0 && take(ei) == 1, "B15 raise while masked: no edge; UNMASK: ASSERT");
     (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);                                /* the GPU ISR reads both status registers */
     (void)rd(0, 0x1250, 4);
     check(UNMASK() == 0 && UNMASK() == 0 && UNMASK() == 0 && take(ei) == 0, "B16 three UNMASKs without a raise: nothing (no storm)");
 
@@ -488,14 +504,17 @@ static void part_b_auto(const char *dir)
         check(take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 1,
               "R2 second raise held; guest EOI (resamplefd), no handler read: re-ASSERT");
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);                            /* the GPU ISR reads both status registers */
         (void)rd(0, 0x1250, 4);
         check(eoi_resample(d, rfd) && take(ei) == 0, "R3 both handlers read, EOI: line stays down");
         dev_raise(d, &intx);
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         dev_raise(d, &intx);                               /* after the handlers' reads */
         check(take(ei) == 1 && eoi_resample(d, rfd) && take(ei) == 1, "R4 raise after the handlers' reads: re-ASSERT at EOI (no loss)");
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);                            /* the GPU ISR reads both status registers */
         (void)rd(0, 0x1250, 4);
         check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
               "R5 repeated EOIs without a raise: nothing (no storm)");
@@ -557,6 +576,7 @@ static void part_b_auto(const char *dir)
             (void)take(rfd);
         }
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         (void)UNMASK();
         check(MASK() == 0 && UNMASK_FD(rfd2) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g1) >= 0 && g1 != g2 && UNMASK() == 0,
@@ -565,6 +585,7 @@ static void part_b_auto(const char *dir)
         dev_raise(d, &intx);
         check(take(ei) == 1 && eoi_resample(d, rfd2) && take(ei) == 1, "R13 new route rearmed: EOI on the new fd re-ASSERTs");
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         (void)eoi_resample(d, rfd2);
 
@@ -574,6 +595,7 @@ static void part_b_auto(const char *dir)
         dev_raise(d, &intx);
         check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "R15 deassigned: the userspace UNMASK message path still re-ASSERTs");
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         (void)UNMASK();
 
@@ -591,6 +613,55 @@ static void part_b_auto(const char *dir)
               "R19 trigger-fd removal (TRIGGER, DATA_EVENTFD, no fd) clears the trigger index and closes it too");
         check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && vfu_irq_trigger_index(d->ctx) == VFU_DEV_INTX_IRQ,
               "R20 INTx enabled again");
+
+        /* L155 B2 reference-contract tests on the production resamplefd entry (R19, in-kernel KVM irqfd+resamplefd).
+         * The KVM resampler delivers the guest EOI as an UNMASK, typically BEFORE the handler's 0x1018 read.  Oracle:
+         * Linux vfio-pci vfio_pci_intx_unmask_handler (re-send iff still pending at unmask) and PCI level INTx#; not
+         * derived from pvg-intx.  R20 reset the INTx state (disable/re-enable), so the line is down and unacked. */
+        check(MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0, "R28.0 resamplefd re-armed, line down");
+        dev_raise(d, &intx);
+        check(take(ei) == 1, "R28 raise: ASSERT");
+        check(eoi_resample(d, rfd) && take(ei) == 1,
+              "R28 EOI via the resamplefd BEFORE any 0x1018 read: re-ASSERT (the cause is unread; RED on origin/main, GREEN on the fix)");
+        (void)rd(0, 0x1018, 4);                            /* the GPU ISR reads its status (both registers) */
+        (void)rd(0, 0x1014, 4);
+        check(eoi_resample(d, rfd) && take(ei) == 0, "R28 the handler read its status, EOI: line stays down");
+
+        /* R29 (R19 gap-1): one stamp serviced, then a new stamp; reading 0x1014 (not 0x1018) does not acknowledge the
+         * new STAMPS cause, so the EOI re-asserts.  The device-path analogue of D1. */
+        dev_raise(d, &intx);                               /* R1 */
+        (void)take(ei);
+        (void)rd(0, 0x1018, 4);                            /* the handler reads 0x1018 (ack R1's STAMPS) and 0x1014 */
+        (void)rd(0, 0x1014, 4);
+        check(eoi_resample(d, rfd) && take(ei) == 0, "R29.0 R1 serviced, EOI: down");
+        dev_raise(d, &intx);                               /* R2: a new stamp */
+        check(take(ei) == 1, "R29 raise2 (a new stamp): ASSERT");
+        (void)rd(0, 0x1014, 4);                            /* the handler reads 0x1014 and 0x102c, NOT 0x1018 */
+        (void)rd(0, 0x102c, 4);
+        check(eoi_resample(d, rfd) && take(ei) == 1,
+              "R29 (gap-1) 0x1014 does not acknowledge the unread 0x1018 STAMPS: re-ASSERT (RED on origin/main, GREEN on the fix)");
+        (void)rd(0, 0x1018, 4);                            /* finally reads 0x1018 */
+        check(eoi_resample(d, rfd) && take(ei) == 0, "R29 0x1018 read, EOI: down");
+
+        /* R30 (bounded, no storm beyond reference): one re-assert per early EOI until the handler reads, never more. */
+        dev_raise(d, &intx);
+        check(take(ei) == 1, "R30 raise: ASSERT");
+        {
+            int reasserts = 0;
+
+            for (int i = 0; i < 3; ++i) {                  /* three early EOIs before the handler reads */
+                (void)eoi_resample(d, rfd);
+                reasserts += (int)take(ei);
+            }
+            check(reasserts == 3, "R30 three early EOIs before the read: exactly three re-ASSERTs (one per EOI, never more): %d",
+                  reasserts);
+        }
+        (void)rd(0, 0x1018, 4);                            /* the handler reads its status */
+        (void)rd(0, 0x1014, 4);
+        check(eoi_resample(d, rfd) && take(ei) == 0, "R30 after the read, EOI: down");
+        check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
+              "R30 repeated EOIs after the read: nothing (no storm)");
+
         close(rfd);
         close(rfd2);
     }
@@ -616,6 +687,7 @@ static void part_b_auto(const char *dir)
          * live (the library accepts it; stock QEMU disables INTx first).  The fd ends with the transfer, so a
          * watch still on the old fd that drains afterwards makes no INTx callback. */
         (void)rd(0, 0x1018, 4);
+        (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         cbs = unmask_cbs(d);
         check(UNMASK_FD(rfd) == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g0) >= 0 && eoi_resample(d, rfd) && unmask_cbs(d) == cbs + 1,
@@ -822,9 +894,11 @@ static void part_f_episodes(const char *dir)
     rc = f_unmask(d);                                     /* re-ASSERT, the trigger succeeds */
     check(!bad_rc && rc == 0 && take(ei) == 1 && !f_take(d, &f) && !f.open && f.total == 11 && f.episode == 1,
           "F2a2 a successful INTx trigger closes the episode; history kept (total %llu)", (unsigned long long)f.total);
-    rc = f_unmask(d);                                     /* no raise since: the line goes down */
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR reads both status registers: the raise is acked */
+    (void)rd(0, 0x1014, 4);
+    rc = f_unmask(d);                                     /* the cause read, no raise since: the line goes down */
     x = f_intx(d);
-    check(rc == 0 && !x.asserted && !x.masked && take(ei) == 0, "F2a3 UNMASK with no raise since: line down");
+    check(rc == 0 && !x.asserted && !x.masked && take(ei) == 0, "F2a3 cause read, UNMASK with no raise since: line down");
     f_fail(d, -EINVAL);
     rc = f_raise(d);
     due = f_take(d, &f);
@@ -1136,12 +1210,12 @@ static PvgIrqLine x_line(Dev *d)
     pthread_mutex_unlock(&d->lock);
     return l;
 }
-static void x_complete(Dev *d)                       /* QMetal run_ring: RING_RD += 1, then raise_irq(vector 0) */
+static void x_complete(Dev *d)                       /* QMetal run_ring: RING_RD += 1, then iosfc_raise_irq (mapper) */
 {
     bool intx = false;
 
     __atomic_add_fetch(&d->ring_rd, 1, __ATOMIC_ACQ_REL);
-    dev_raise(d, &intx);
+    dev_raise_mapper(d, &intx);
 }
 /* X7, the ordering the plugin's dispatcher admits (12-11 ruling condition 2): BAR requests, the mapper doorbell (whose
  * completions QMetal drains in-line, qmu_session.cpp:32205) and both UNMASK entry points run on the one qdev-host
@@ -1160,7 +1234,8 @@ static void x_contract_hook(Dev *d)
 {
     pthread_mutex_lock(&d->lock);
     (void)pvg_irq_line_raise(&d->line, 0, NULL);
-    pvg_irq_line_bar0_read(&d->line, 0x1018);
+    pvg_irq_line_bar0_read(&d->line, 0x1018);                /* the GPU ISR reads BOTH status registers */
+    pvg_irq_line_bar0_read(&d->line, 0x1014);
     pthread_mutex_unlock(&d->lock);
     d->sample_hook = NULL;
 }
@@ -1192,7 +1267,7 @@ static void part_x_state(void)
     pvg_intx_reset(&x);
     (void)pvg_intx_raise(&x);
     (void)pvg_intx_raise(&x);
-    pvg_intx_ack(&x, PVG_INTX_ACK_GPU);
+    pvg_intx_ack(&x, PVG_INTX_ACK_STAMPS);
     check(pvg_intx_set_mask_pending(&x, false, true) && x.suppressed == 0,
           "XS3 every acknowledging source read after the raises, a cause still pending: re-assert, not suppressed");
     pvg_intx_reset(&x);
@@ -1200,8 +1275,8 @@ static void part_x_state(void)
     pvg_intx_reset(&x);
     (void)pvg_intx_raise(&x);
     (void)pvg_intx_raise(&x);
-    check(pvg_intx_set_mask_pending(&x, false, false) && !pvg_intx_set_mask_pending(&x, false, false) &&
-          !pvg_intx_set_mask_pending(&x, false, false), "XS5 pending = false is pvg_intx_set_mask (A3-A5)");
+    check(pvg_intx_set_mask_pending(&x, false, false) && pvg_intx_set_mask_pending(&x, false, false) &&
+          pvg_intx_set_mask_pending(&x, false, false), "XS5 pending = false is pvg_intx_set_mask (A3-A5: a GPU cause left unread re-asserts on every UNMASK until read)");
     {
         PvgIrqLine l;
         PvgMapperSample s;
@@ -1261,18 +1336,21 @@ static void part_x_mapper(const char *dir)
           "X2 C3b: the fire consumed with no handler (soft-disabled vector: hard-disable + EOI), EOI: the unread "
           "completion re-ASSERTs (main: the line stays down, the completion is stranded)");
     check(rd64(0x1250) == 1 && eoi_resample(d, rfd) && take(ei) == 0,
-          "X3 the mapper's 64-bit RING_RD read (device_interrupt_gated), EOI: down");
+          "X3 the mapper's 64-bit RING_RD read (device_interrupt_gated), EOI: down (mapper sub-line alone, no GPU read)");
     check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0, "X3b repeated EOIs: nothing (no storm)");
 
     dev_raise(d, &intx);
     check(take(ei) == 1, "X4a GPU raise: ASSERT");
     (void)rd64(0x1250);                                   /* the mapper action runs first: nothing new */
-    check(eoi_resample(d, rfd) && take(ei) == 0, "X4b mapper read, EOI, no raise since: down");
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the GPU raise (X4a): both regs read */
+    (void)rd(0, 0x1014, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X4b mapper and GPU read, EOI, no raise since: down");
     x_complete(d);                                        /* R: RING_RD 2 */
     check(take(ei) == 1, "X4c mapper completion R: ASSERT");
-    (void)rd(0, 0x1018, 4);                               /* the GPU action reads its status after R */
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR reads its status after R (both regs) */
+    (void)rd(0, 0x1014, 4);
     check(eoi_resample(d, rfd) && take(ei) == 1,
-          "X4 R's fire consumed with no handler, a GPU read after R, EOI: re-ASSERT (main: down, R stranded)");
+          "X4 R's completion unobserved by the mapper, the GPU serviced, EOI: re-ASSERT (main: down, R stranded)");
     (void)rd64(0x1250);
     check(eoi_resample(d, rfd) && take(ei) == 0, "X4d the mapper reads R, EOI: down");
 
@@ -1280,9 +1358,10 @@ static void part_x_mapper(const char *dir)
     check(take(ei) == 1, "X5a GPU raise: ASSERT");
     x_complete(d);                                        /* RING_RD 3 while asserted */
     check(take(ei) == 0, "X5b mapper completion while asserted: held");
-    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR reads its status (both regs); the mapper completion is unobserved */
+    (void)rd(0, 0x1014, 4);
     check(eoi_resample(d, rfd) && take(ei) == 1,
-          "X5 held completion, only the GPU read after it (the 64-bit mapper read is no acknowledgement), EOI: "
+          "X5 held completion unobserved by the mapper, the GPU serviced, EOI: "
           "re-ASSERT (main: suppressed, the completion stranded)");
     (void)rd64(0x1250);
     (void)rd(0, 0x1018, 4);
@@ -1311,7 +1390,8 @@ static void part_x_mapper(const char *dir)
           "the raise/ack rule decides (unacknowledged raise: re-ASSERT), no mapper override");
     (void)rd64(0x1250);
     (void)rd(0, 0x1018, 4);
-    check(eoi_resample(d, rfd) && take(ei) == 0, "X7b both read, EOI: down");
+    (void)rd(0, 0x1014, 4);                               /* the GPU ISR reads both status registers */
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X7b mapper and both GPU regs read, EOI: down");
     dev_raise(d, &intx);
     (void)take(ei);
     (void)rd(0, 0x1018, 4);
@@ -1324,7 +1404,9 @@ static void part_x_mapper(const char *dir)
     __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
     x_complete(d);
     (void)take(ei);
-    check(eoi_resample(d, rfd) && take(ei) == 0, "X8 the device cannot serve the RING_RD sample: main's decision (down)");
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the shared interrupt (both regs) */
+    (void)rd(0, 0x1014, 4);
+    check(eoi_resample(d, rfd) && take(ei) == 0, "X8 the GPU serviced but the device cannot serve the RING_RD sample: main's decision (down)");
     __atomic_store_n(&d->ring_unserved, false, __ATOMIC_RELEASE);
     check(eoi_resample(d, rfd) && take(ei) == 1, "X8b the sample served again: the unread completion re-ASSERTs");
     (void)rd64(0x1250);
@@ -1334,14 +1416,18 @@ static void part_x_mapper(const char *dir)
     l = x_line(d);
     x_complete(d);
     (void)take(ei);
+    (void)rd(0, 0x1018, 4);                               /* the GPU ISR services the shared interrupt (both regs) */
+    (void)rd(0, 0x1014, 4);
     check(!l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0,
-          "X9 after a 4-byte RING_RD read the value is unknown: main's decision (no raise since: down)");
+          "X9 the GPU serviced, after a 4-byte RING_RD read the value is unknown: main's decision (no raise since: down)");
     (void)rd64(0x1250);
     l = x_line(d);
     check(l.mapper_known && eoi_resample(d, rfd) && take(ei) == 0, "X9b a 64-bit read makes it known again (up to date): down");
     l = x_line(d);
-    check(l.mapper_reasserts == 4, "X9c mapper_reasserts counts only the re-assert decisions the raise/ack rule would "
-          "not have made (X2 X4 X5 X8b): %" PRIu64, l.mapper_reasserts);
+    check(l.mapper_reasserts == 4, "X9c mapper_reasserts counts only the re-assert decisions the GPU raise/ack rule "
+          "would not have made -- the mapper completion was pending while the GPU sub-line was not (X2 X4 X5 X8b); X2 "
+          "is now counted because, with the raise attributed to the mapper sub-line, no GPU raise means the GPU rule "
+          "does not fire: %" PRIu64, l.mapper_reasserts);
 
     close(ei);
     (void)stop_dev(d);
@@ -1432,7 +1518,7 @@ static void part_x_userspace(const char *dir)
     (void)rd64(0x1250);
     check(UNMASK() == 0 && take(ei) == 0,
           "X10b the mapper's read, then the client's EOI after that access (QEMU 11.1.3 hw/vfio/region.c: the access, "
-          "then vfio_eoi; REWORK finding 1 order): down");
+          "then vfio_eoi; REWORK finding 1 order): down (mapper sub-line alone, no GPU read)");
     x_complete(d);
     check(take(ei) == 1, "X10c completion R2: ASSERT");
     dev_raise(d, &intx);
@@ -1446,39 +1532,81 @@ static void part_x_userspace(const char *dir)
     (void)stop_dev(d);
 }
 
-/* Known debt outside B'' (D-INTX-ACK-SOURCE-MERGE, the GPU's two read-and-clear status registers; 12-04 REWORK and
- * the auditor's proposed non-clearing status peer).  Reported, not counted: B'' leaves them as on main. */
-static int debt_cases, debt_red;
-static void debt(bool ok, const char *msg)
+/* First-frame mapper completion (coordinator 12-19, A2 try-1 hang on the R21CURSOR main 5fd0a7f pair: the gpu0r
+ * journal stops right after "mapper: MAP surface id=1" with no doorbell/KICK for 5 min 52 s, no panic, no ~1 s
+ * recovery).  The mapper analogue of R19: before the guest has read RING_RD even once (no bring-up zero store, no
+ * served 64-bit read -> mapper_ever_known false), the B'' peek has no baseline.  A mapper completion the guest has
+ * not acknowledged must still re-assert on its own sub-line.  Main drops it (the signalled_seq guard, no peek), so
+ * the mapper waits forever.  XF3 is the auditor's X3-regression check in isolation: once a baseline exists, a
+ * serviced mapper completion (served RING_RD) does NOT re-assert on repeated UNMASK -- RED on ed5b3b7 (the shared
+ * raise_seq keeps re-asserting a serviced mapper completion because no GPU cause was ever acked), GREEN here. */
+static void part_x_firstframe(const char *dir)
 {
-    printf("%s: %s\n", ok ? "DEBT-GREEN" : "DEBT-RED", msg);
-    debt_cases++;
-    debt_red += !ok;
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-mapper-ff.sock");
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), rfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
+    printf("== X: first-frame mapper completion, no RING_RD baseline yet (A2 hang)\n");
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0 && MASK() == 0 && UNMASK_FD(rfd) == 0 && UNMASK() == 0,
+          "XF0 INTx enabled, KVM order; NO bring-up RING_RD store (the mapper baseline is not yet known)");
+    (void)take(ei);
+    check(!x_line(d).mapper_ever_known, "XF0b no mapper baseline has ever been established");
+
+    x_complete(d);                                       /* the first mapper completion (RING_RD 1) */
+    check(take(ei) == 1, "XF1a first mapper completion: ASSERT");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "XF1 EOI before the guest has read RING_RD (no baseline): re-ASSERT (main drops it -> WindowServer hang, no "
+          "~1 s recovery; RED on origin/main, GREEN on the fix)");
+    check(eoi_resample(d, rfd) && take(ei) == 1,
+          "XF1b still unread: re-ASSERT again (bounded: one per EOI until the guest reads RING_RD)");
+    check(rd64(0x1250) == 1 && x_line(d).mapper_ever_known,
+          "XF2a the guest's 64-bit RING_RD read establishes the baseline");
+    check(eoi_resample(d, rfd) && take(ei) == 0, "XF2 baseline up to date, EOI: down");
+    check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
+          "XF2b repeated EOIs after the read: nothing (no storm)");
+
+    x_complete(d);                                       /* RING_RD 2, baseline now established */
+    check(take(ei) == 1, "XF3a mapper completion R2: ASSERT");
+    check(eoi_resample(d, rfd) && take(ei) == 1, "XF3b EOI before the read: the unread completion re-ASSERTs");
+    check(rd64(0x1250) == 2 && eoi_resample(d, rfd) && take(ei) == 0, "XF3c the mapper reads R2, EOI: down");
+    check(eoi_resample(d, rfd) && take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 0,
+          "XF3 served mapper completion, repeated UNMASK: NO re-assert (a serviced mapper completion does not keep "
+          "re-asserting; RED on ed5b3b7's shared raise_seq, GREEN on the per-source fix)");
+
+    close(ei);
+    close(rfd);
+    (void)stop_dev(d);
 }
-static void part_debt(void)
+
+/* D-INTX-ACK-SOURCE-MERGE (R19, D-ARM64-INTX-REASSERT): the GPU's two read-and-clear status registers are DISTINCT
+ * causes (0x1014 DISPLAY, 0x1018 STAMPS).  A GPU cause the guest has not re-read must re-assert at UNMASK, whether
+ * or not a newer raise arrived.  These were "known debt" on main (the signalled_seq guard + the merged GPU ack
+ * dropped them, hanging the guest ~1 s on an unread stamp); the fix closes them, so they are now counted
+ * reference-contract checks: RED on origin/main, GREEN on the fix.  The mapper's own completion is the B'' peek
+ * (part_x), not this read-and-clear level. */
+static void part_d(void)
 {
     PvgIntx x;
 
-    printf("== D: known debt outside B'' (not counted)\n");
+    printf("== D: D-INTX-ACK-SOURCE-MERGE closed (GPU read-and-clear re-assert)\n");
     pvg_intx_reset(&x);
     (void)pvg_intx_raise(&x);
     pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1018));
     (void)pvg_intx_raise(&x);
     pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1014));
-    debt(pvg_intx_set_mask(&x, false), "D1 (L13 v2 A9b) a stamp raised between the stock ISR's 0x1018 and 0x1014 reads "
-         "re-asserts at UNMASK");
+    check(pvg_intx_set_mask(&x, false), "D1 (R19 gap-1) a stamp raised between the stock ISR's 0x1018 and 0x1014 reads "
+          "re-asserts at UNMASK (the later 0x1014 read does not acknowledge the unread 0x1018 cause)");
     pvg_intx_reset(&x);
     (void)pvg_intx_raise(&x);
     pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1018));
     (void)pvg_intx_set_mask(&x, false);                  /* EOI after the 0x1018 access */
     (void)pvg_intx_raise(&x);                            /* a new stamp: asserts */
     pvg_intx_ack(&x, (enum pvg_intx_ack_src)pvg_intx_ack_source(0x1014));
-    debt(pvg_intx_set_mask(&x, false), "D2 (L13 per-access EOI, after-access order) the new stamp, unread, re-asserts "
-         "at the EOI after the 0x1014 access");
+    check(pvg_intx_set_mask(&x, false), "D2 (per-access EOI, after-access order) the new stamp, unread, re-asserts "
+          "at the EOI after the 0x1014 access");
     pvg_intx_reset(&x);
-    (void)pvg_intx_raise(&x);                            /* a GPU stamp asserts; its fire consumed with no handler */
-    debt(pvg_intx_set_mask(&x, false), "D3 (Addendum F F-1, GPU cause) EOI with the stamp unread re-asserts (B'' "
-         "covers F-1 for the mapper: X2; the GPU's read-and-clear EVENT_STAMPS gives qdev-host no exact level)");
+    (void)pvg_intx_raise(&x);                            /* a GPU stamp asserts; its fire consumed with no handler read */
+    check(pvg_intx_set_mask(&x, false), "D3 (Addendum F F-1, GPU cause) EOI with the stamp unread re-asserts "
+          "(the split DISPLAY/STAMPS level gives qdev-host the exact GPU level; B'' covers the mapper)");
 }
 
 int main(int argc, char **argv)
@@ -1501,9 +1629,9 @@ int main(int argc, char **argv)
     part_x_mapper(argc > 1 ? argv[1] : dir);
     part_x_terminal(argc > 1 ? argv[1] : dir);
     part_x_userspace(argc > 1 ? argv[1] : dir);
-    part_debt();
+    part_x_firstframe(argc > 1 ? argv[1] : dir);
+    part_d();
     rmdir(dir);
-    printf("pvg_intx_test: known debt outside B'': %d cases, %d red (not counted)\n", debt_cases, debt_red);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
