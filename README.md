@@ -207,6 +207,25 @@ option (`affinity: 0-11` in the VM config, `qm set VMID --affinity 0-11`, or
 *Processors → Affinity* in the web UI), which covers QEMU only: qdev-host runs in its
 own unit (`qdev-host-device@VMID-ID.service`) and picks its set itself.
 
+**What the set covers.** The set is the process mask, applied before any thread exists, so
+it covers every thread that inherits it: the main thread, the plugin's threads and the
+threads of the libraries it loads. A library thread that sets its own mask is outside it.
+Mesa's `util_queue` workers created with `UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY` do
+that: the shader disk-cache worker `qdev-ho:disk$N` (nice 19; it runs while shader-cache
+entries are written) takes every CPU the process's cgroup cpuset allows. In Turnip of
+Mesa 26.1.6 (`libvulkan_freedreno.so` build-id 86ff90590adf8a8dc7ffc1f069731b36440f95b0):
+`disk_cache_type_create` creates the `disk$` queue with the flags 7 (0x2b4e9c, call
+0x2b4ea8). `util_queue_thread_func` tests flag bit 2 (0x2c36c8) and calls
+`util_set_thread_affinity` with an all-ones mask (0x2c38c0..0x2c3900), and that calls
+`pthread_setaffinity_np` (0x2c4570). The x86 anv driver of Mesa 25.0.7 creates its `disk$`
+queue with the same flags. This applies to every mode above, `QDEV_CPU_AFFINITY=CPULIST`
+and the hybrid-Intel default included. The kernel limits such a call only to the cgroup
+cpuset (cpuset(7)). Confining every thread therefore needs a cpuset for the unit
+(`systemctl set-property qdev-host-device@VMID-ID.service AllowedCPUs=12-17`, or
+`AllowedCPUs=` in a drop-in); qdev-host then keeps that set, as an already restricted
+process. Setting that cpuset from the planner automatically is a follow-up hold
+(D-L165-CPUSET).
+
 ### 2. Start the VM on a stock QEMU
 
 What the VM needs (see `tools/run-guest.sh` for a complete example):
