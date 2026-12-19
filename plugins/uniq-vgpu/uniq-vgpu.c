@@ -211,6 +211,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_display_get_attached",                         (void **)&vt->display_get_attached },
         { "qmu_vk_prepare_owned_display_frame_port",          (void **)&vt->vk_prepare_owned_display_frame_port },
         { "qmu_create_extended_display_ports",                (void **)&vt->create_extended_display_ports },
+        { "qmu_create_extended_with_personality",             (void **)&vt->create_extended_with_personality },
         { "qmu_display_publish_mode_target_port",             (void **)&vt->display_publish_mode_target_port },
         { "qmu_session_reset_for_device_reset",               (void **)&vt->session_reset_for_device_reset },
         { "qmu_display_frame_attach_destination",             (void **)&vt->display_frame_attach_destination },
@@ -4029,11 +4030,45 @@ struct pvg_create_args {
 #else
     const void *port_callbacks;
 #endif
+    uint32_t declared_personality;   /* out: the personality the creation declared (0: none) */
 };
 
+/* L153 U1-A (QMetal QMU-GUEST-PERSONALITY-01, include/qmu/qmetal_unified.h at main 4a7520464): the guest personality
+ * this device declares when its Session is created.  device-id=0xeee1 is the uniq-vgpu (eee1) kext: it is declared
+ * QMU_GUEST_PERSONALITY_EEE1, and only such a Session is offered the host GL trust list (UQTL, IDENTITY_CAPS bit 1).
+ * 0xeeee (Apple's x86 driver, and Apple's arm64e driver with 16 KiB pages) and every other id declare nothing.  QMetal
+ * cannot tell the guest driver from qmu_extended_config (root_fifo_size_is_total / arm64_stock_flags are FIFO-reading
+ * and dispatch choices), so this explicit record is the only signal. */
+#define PVG_PERSONALITY_EEE1_DEVICE_ID 0xeee1u
+#ifdef QMU_GUEST_PERSONALITY_ABI_MAGIC
+_Static_assert(QMU_GUEST_PERSONALITY_EEE1 == PVG_PERSONALITY_EEE1_DEVICE_ID, "QMetal's eee1 personality value");
+#endif
+static bool pvg_declares_eee1(const PvgState *s)
+{
+    return s->pci_device_id == PVG_PERSONALITY_EEE1_DEVICE_ID;
+}
+
+/* The one Session creation (realize and a reload's re-creation, both through pvg_create_session, on the instance
+ * pvg_qvt names).  eee1 on an instance that exports qmu_create_extended_with_personality: that entry with the EEE1
+ * record (and the per-port record when the slots export frames, else NULL = qmu_create_extended).  Otherwise, as
+ * before: undeclared. */
 static void *pvg_create_qmu_session(void *arg)
 {
-    const struct pvg_create_args *a = arg;
+    struct pvg_create_args *a = arg;
+#if defined(QMU_GUEST_PERSONALITY_ABI_MAGIC) && defined(QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC)
+    if (pvg_declares_eee1(a->s) && pvg_qvt->create_extended_with_personality) {
+        const qmu_guest_personality personality = {
+            .abi_magic = QMU_GUEST_PERSONALITY_ABI_MAGIC,
+            .abi_version = QMU_GUEST_PERSONALITY_ABI_VERSION,
+            .struct_size = sizeof(qmu_guest_personality),
+            .personality = QMU_GUEST_PERSONALITY_EEE1,
+            .reserved = 0,
+        };
+        a->declared_personality = QMU_GUEST_PERSONALITY_EEE1;
+        return pvg_qvt->create_extended_with_personality(a->config, a->callbacks,
+                                                         a->s->slot_frames ? a->port_callbacks : NULL, &personality);
+    }
+#endif
 #ifdef QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC
     return a->s->slot_frames
         ? pvg_qvt->create_extended_display_ports(a->config, a->callbacks, a->port_callbacks)
@@ -4186,6 +4221,13 @@ static int pvg_create_session(PvgState *s)
         }
         s->qmu_dev = dev;
         if (sel && dev) pvg_log(s, "[uniq-vgpu-ml] Session created on the GPU selector %s\n", sel);
+        if (dev && pvg_declares_eee1(s)) {
+            pvg_log(s, create_args.declared_personality
+                           ? "[uniq-vgpu-ml] guest personality 0xeee1 declared to QMetal "
+                             "(qmu_create_extended_with_personality)\n"
+                           : "[uniq-vgpu-ml] guest personality 0xeee1 not declared: this libmlapi (or the plugin's "
+                             "QMetal include) has no qmu_create_extended_with_personality; no host GL trust list\n");
+        }
     }
     if (!s->qmu_dev) {
         pvg_log(s, "[uniq-vgpu-ml] [ERROR] realize: Failed to create qmetal device\n");

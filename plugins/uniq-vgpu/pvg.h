@@ -118,6 +118,13 @@ struct pvg_qmu_vt {
      * builds against an older QMetal include; NULL on an instance that does not export them -> no slot frames. */
     qmu_session *(*create_extended_display_ports)(const qmu_extended_config *, const qmu_extended_callbacks *,
                                                   const struct qmu_display_port_callbacks *);
+    /* Optional (L153 U1-A, QMetal QMU-GUEST-PERSONALITY-01, main 4a7520464): the same creation with a declared guest
+     * personality record (qmu_guest_personality); only a Session created through it with QMU_GUEST_PERSONALITY_EEE1 is
+     * offered the host GL trust list (UQTL).  Plain pointer types, so the plugin builds against an older QMetal
+     * include; NULL on an instance that does not export it -> the Session is created undeclared, as before. */
+    qmu_session *(*create_extended_with_personality)(const qmu_extended_config *, const qmu_extended_callbacks *,
+                                                     const struct qmu_display_port_callbacks *,
+                                                     const struct qmu_guest_personality *);
     qmu_status (*display_publish_mode_target_port)(struct qmu_vulkan_ctx *, uint32_t port, uint32_t width,
                                                    uint32_t height, struct qmu_display_target **out_owned_current);
     /* Optional: the PGDevice reset boundary (reference -[PGDevice reset]).
