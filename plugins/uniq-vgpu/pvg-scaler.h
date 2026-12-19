@@ -23,17 +23,19 @@
  *     before the first's answer, and one it sends anyway waits in the socket);
  *   - a malformed request (datagram size, magic or len) is answered with 0xe00002c2 (its seq when the datagram holds
  *     one, else 0), reported in the device log, and the connection is closed: the stream is no longer USC1;
- *   - the transform itself is the exec callback's (uniq-vgpu.c: the Session's qmu_scaler_execute_v1), and the
- *     hello's readiness the ready callback's (uniq-vgpu.c: a live Session, the export bound, host work admitted).
+ *   - the transform itself is the exec callback's (uniq-vgpu.c: the Session's qmu_scaler_execute_v1), and so is its
+ *     answer (pvg_scaler_answer, sent inside the callback's custody); the hello's readiness is the ready
+ *     callback's (uniq-vgpu.c: a live Session, the export bound, host work admitted).
  * The file has no QMetal or plugin-state dependency, so the native test drives it with a stub executor.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef PVG_SCALER_H
 #define PVG_SCALER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define PVG_SCALER_MAGIC            0x31435355u   /* "USC1" in memory order */
+#define PVG_SCALER_MAGIC           0x31435355u   /* "USC1" in memory order */
 #define PVG_SCALER_TSD_SIZE         0x1b0u
 #define PVG_SCALER_REQUEST_SIZE     0x1c8u
 #define PVG_SCALER_RESPONSE_SIZE    0x14u
@@ -45,9 +47,19 @@
 #define PVG_SCALER_HELLO_SIZE      0x18u
 #define PVG_SCALER_VERSION         1u
 
-/* The transform: src/dst mapping IDs and the 0x1b0-byte processed TSD.  Returns the status answered. */
-typedef int32_t (*pvg_scaler_exec_fn)(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd,
-                                      size_t tsd_size);
+/* The answer to the request in execution (rework of audit decision 20261219T135556Z finding 2).  The exec callback
+ * sends it, exactly once, with pvg_scaler_answer, at the point where its custody of the request still holds:
+ * uniq-vgpu.c answers before it releases the request's root host work and gate slot, so an orderly exit (the stop
+ * phase's quiesce waits for that Work, then qdev-host _exits) cannot come between the executor's return and the
+ * answer.  The send never waits for the peer (MSG_DONTWAIT): a full or closed socket is an answer error, and the
+ * connection is closed.  true: sent.  A second call for the same request sends nothing and returns false. */
+typedef struct PvgScalerAnswer PvgScalerAnswer;
+bool pvg_scaler_answer(PvgScalerAnswer *a, int32_t status);
+
+/* The transform: src/dst mapping IDs and the 0x1b0-byte processed TSD; answered through `answer` (above).  One that
+ * returns without answering is answered 0xe00002d8 by the listener (reported [ERROR]): every request is answered. */
+typedef void (*pvg_scaler_exec_fn)(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd,
+                                   size_t tsd_size, PvgScalerAnswer *answer);
 /* A hello: PVG_SCALER_OK when transforms can be served now, else PVG_SCALER_NOT_READY. */
 typedef int32_t (*pvg_scaler_ready_fn)(void *opaque);
 /* One device-log line (no trailing newline). */
@@ -63,6 +75,7 @@ typedef struct PvgScalerStats {
     uint64_t hellos;        /* hellos answered */
     uint64_t not_ready;     /* hellos the ready callback answered other than READY (each closed its connection) */
     uint64_t no_hello;      /* requests before a READY hello (each answered 0xe00002c2, closed its connection) */
+    uint64_t unanswered;    /* requests the exec callback returned without answering (answered 0xe00002d8) */
 } PvgScalerStats;
 
 /* Bind and listen at `path`, start the listener thread.  A stale socket file at the path (no listener behind it) is
@@ -74,9 +87,10 @@ int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready
 /* Stop, bounded by bound_ms: the socket file is removed at once (if it is still the one bound: no new client), and
  * the listener accepts nothing more.  0: the thread ended within the bound (after answering the request in execution,
  * if any), the connection and listener are closed and x is freed.  -ETIMEDOUT: a request was still in execution at
- * the bound; the thread keeps its connection, answers that request when the exec callback returns, then closes
- * everything and frees x itself (the caller must not use x again either way).  The exec callback's custody of what
- * the request holds is the callback's: stop never interrupts it.  NULL is ignored (0). */
+ * the bound; the thread keeps its connection, the exec callback answers that request (pvg_scaler_answer) before it
+ * returns, then the thread closes everything and frees x itself (the caller must not use x again either way).  The
+ * exec callback's custody of what the request holds is the callback's: stop never interrupts it.  NULL is ignored
+ * (0). */
 int pvg_scaler_stop(PvgScaler *x, int bound_ms);
 
 void pvg_scaler_stats(PvgScaler *x, PvgScalerStats *out);

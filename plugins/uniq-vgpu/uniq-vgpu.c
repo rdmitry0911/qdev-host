@@ -3044,9 +3044,12 @@ static void pvg_mmio_write(PvgState *s, uint32_t offset, uint32_t value)
  *     Session, the vtable and the instance a transform runs on are never replaced under it; a request meeting the
  *     closed gate answers 0xe00002d8 at once (a transient executor loss: design 4.3 (4));
  *   - teardown (pvg_scaler_close) closes the gate for good and stops the listener within PVG_SCALER_STOP_MS; a
- *     transform still in execution is not interrupted: the listener answers it when the executor returns, and its root
- *     host work holds the Session -- the stop phase's producer quiesce (pvg_quit_stop) waits for the root host work
- *     to return, under the quit watchdog (AGFX_QUIT_STOP_LIMIT_MS), and the Session is never destroyed (process exit).
+ *     transform still in execution is not interrupted: pvg_scaler_exec answers it when the executor returns, BEFORE
+ *     it releases the root host work that holds the Session -- the stop phase's producer quiesce (pvg_quit_stop)
+ *     waits for that work, under the quit watchdog (AGFX_QUIT_STOP_LIMIT_MS), so qdev-host's orderly exit follows
+ *     the answer's (bounded) send (audit decision 20261219T135556Z finding 2); the Session is never destroyed
+ *     (process exit).  Both routes into the stop phase close ingress first: pvg_teardown and the lost-client
+ *     reset (pvg_reset VFU_RESET_LOST_CONN).
  *   - backend_report and warm swap, the other backing_lock holders on the host's main loop, never wait for a
  *     transform. */
 #define PVG_SCALER_LOCK_MS 100
@@ -3174,7 +3177,12 @@ static PvgHostWork pvg_scaler_admit(PvgState *s, const char **why)
     return owner;
 }
 
-static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd, size_t tsd_size)
+/* The request's answer is sent here, before its custody ends (rework of audit decision 20261219T135556Z finding 2):
+ * after the executor has returned and BEFORE the root host work is released and the gate left.  The stop phase's
+ * quiesce waits for that Work and qdev-host _exits only after it, so an orderly exit can no longer come between the
+ * executor's return and the answer; the send itself never waits for the peer (pvg-scaler.c). */
+static void pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, const uint8_t *tsd, size_t tsd_size,
+                            PvgScalerAnswer *answer)
 {
     PvgState *s = opaque;
     PvgScalerCall call = { .state = s, .src_id = src_id, .dst_id = dst_id, .tsd = tsd, .tsd_size = tsd_size,
@@ -3184,14 +3192,16 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
     const char *why = NULL;
 
     if (!pvg_scaler_enter(s)) {
+        (void)pvg_scaler_answer(answer, PVG_SCALER_NOT_READY);
         pvg_scaler_not_ready(s, "the device is stopping or a reload is in progress");
-        return PVG_SCALER_NOT_READY;
+        return;
     }
     pvg_scaler_deadline(&until, PVG_SCALER_LOCK_MS);
     if (pthread_mutex_timedlock(&s->backing_lock, &until) != 0) {
+        (void)pvg_scaler_answer(answer, PVG_SCALER_NOT_READY);
         pvg_scaler_leave(s);
         pvg_scaler_not_ready(s, "the Session is being replaced (reload)");
-        return PVG_SCALER_NOT_READY;
+        return;
     }
     if (s->retired || !s->qmu_dev) {
         why = "no live Session";
@@ -3209,13 +3219,13 @@ static int32_t pvg_scaler_exec(void *opaque, uint32_t src_id, uint32_t dst_id, c
      * replacing the Session or pvg_qvt (whose invoke/release the host work uses) until pvg_scaler_leave. */
     if (owner.work) {
         pvg_host_work_invoke(&owner, pvg_scaler_execute_call, &call);
-        pvg_host_work_unref(&owner);
     }
+    (void)pvg_scaler_answer(answer, call.status);   /* the terminal answer, inside the custody (see above) */
+    pvg_host_work_unref(&owner);
     pvg_scaler_leave(s);
     if (why) {
         pvg_scaler_not_ready(s, why);
     }
-    return call.status;
 }
 
 /* The USC1 hello (rework of audit decision 20261219T110736Z finding 2; design 4.3 (3): the scaler device is offered
@@ -3305,9 +3315,10 @@ static void pvg_scaler_open(PvgState *s)
     pvg_log(s, "[uniq-vgpu-ml][scaler] executor listener on %s (USC1)\n", s->scaler_sock);
 }
 
-/* Teardown, before the Session stops: the gate closes for good (every later request or hello answers 0xe00002d8 at
- * once), then the listener stops within PVG_SCALER_STOP_MS.  A transform still in execution keeps its custody (see
- * the section comment): the listener answers it when the executor returns. */
+/* Before the Session stops (pvg_teardown, and the lost-client reset): the gate closes for good (every later request
+ * or hello answers 0xe00002d8 at once), then the listener stops within PVG_SCALER_STOP_MS.  A transform still in
+ * execution keeps its custody (see the section comment): pvg_scaler_exec answers it when the executor returns, then
+ * releases its host work.  Idempotent (no listener: nothing to do). */
 static void pvg_scaler_close(PvgState *s)
 {
     int r;
@@ -3321,9 +3332,9 @@ static void pvg_scaler_close(PvgState *s)
     r = pvg_scaler_stop(s->scaler, PVG_SCALER_STOP_MS);
     s->scaler = NULL;
     if (r == -ETIMEDOUT) {
-        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] a transform is still in execution %d ms into teardown: the listener "
-                "answers it when the executor returns; its root host work keeps the Session until then (the stop "
-                "phase's quiesce waits for it, under the quit watchdog)\n", PVG_SCALER_STOP_MS);
+        pvg_log(s, "[uniq-vgpu-ml][scaler][ERROR] a transform is still in execution %d ms into teardown: it is "
+                "answered when the executor returns; its root host work keeps the Session until after that answer "
+                "(the stop phase's quiesce waits for it, under the quit watchdog)\n", PVG_SCALER_STOP_MS);
     }
 }
 
@@ -3827,8 +3838,11 @@ static void pvg_stop_phase(PvgState *s)
     if (s->stop_phase_done || !s->qmu_dev) {
         return;
     }
-    /* guest MMIO ingress: served on this same thread, now closed */
+    /* guest MMIO ingress: served on this same thread, now closed.  Under backing_lock: the scaler listener's
+     * admissions read it under that lock (audit decision 20261219T135556Z finding 2). */
+    pthread_mutex_lock(&s->backing_lock);
     s->retired = true;
+    pthread_mutex_unlock(&s->backing_lock);
 
     /* close autonomous wrapper roots, not the accepted-control executor */
     pthread_mutex_lock(&s->present_lock);
@@ -5002,6 +5016,9 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
 
     if (type == VFU_RESET_LOST_CONN) {
         pvg_log(s, "[uniq-vgpu-ml] client connection lost: stopping the device\n");
+        /* D-MIRROR-PANEL-FREEZE B2 (audit decision 20261219T135556Z finding 2): scaler ingress closed before the stop
+         * phase, as on teardown (a transform in execution is answered before its host work ends) */
+        pvg_scaler_close(s);
         pvg_irq_drop(s);
         pvg_memory_reopen_after_lost_conn(s);
         pvg_quit_stop(s);

@@ -61,6 +61,8 @@
  *        vtable's acquire slot: std::bad_alloc, as QMetal's acquire can): a hello and a transform answer 0xe00002d8,
  *        backing_lock and the gate slot released, the Session unchanged, nothing invoked or released, no executor
  *        call; then a transform and a hello are served (in a child process: a RED std::terminate ends only it).
+ *   L-11 (finding 2, the answer API: the exec callback answers inside its custody) a callback that returns without
+ *        answering is answered 0xe00002d8 (counted, [ERROR]); a second answer sends nothing; the connection kept.
  *   P-15 / P-16 (finding 2) the real stop orchestration -- pvg_teardown (qdev-host's host_exit, then _exit) and the
  *        lost-client route pvg_reset(VFU_RESET_LOST_CONN) -- with a transform in execution, the Work-zero barrier
  *        double in the stop phase's quiesce slot and the answer held at the send (--wrap=send): ingress closed on
@@ -307,10 +309,12 @@ typedef struct {
     int32_t status;
     int32_t ready_status;   /* the hello's answer (stub_ready) */
     unsigned ready_calls;
+    int answer_mode;        /* L-11: 0 answers once, 1 never, 2 twice */
+    bool first_sent, second_sent;
     char log[16384];
 } Stub;
 
-static int32_t stub_exec(void *o, uint32_t src, uint32_t dst, const uint8_t *tsd, size_t tsd_size)
+static void stub_exec(void *o, uint32_t src, uint32_t dst, const uint8_t *tsd, size_t tsd_size, PvgScalerAnswer *answer)
 {
     Stub *x = o;
 
@@ -328,8 +332,17 @@ static int32_t stub_exec(void *o, uint32_t src, uint32_t dst, const uint8_t *tsd
     while (x->gate_closed && pthread_cond_timedwait(&x->c, &x->m, &until) == 0) {
     }
     const int32_t st = x->status;
+    const int mode = x->answer_mode;
     pthread_mutex_unlock(&x->m);
-    return st;
+    if (mode == 1) return;                  /* L-11: returns without answering */
+    const bool first = pvg_scaler_answer(answer, st);   /* the executor's own status (the callback answers) */
+    if (mode == 2) {                        /* L-11: a second answer for the same request */
+        const bool second = pvg_scaler_answer(answer, 0);
+        pthread_mutex_lock(&x->m);
+        x->first_sent = first;
+        x->second_sent = second;
+        pthread_mutex_unlock(&x->m);
+    }
 }
 
 static int32_t stub_ready(void *o)
@@ -596,6 +609,35 @@ static void part_l(const char *dir)
           "L-10 the executor returns: its own status answered (seq 77, 0xe00002c7), then the connection closes (the "
           "listener ended and freed itself)");
     if (fd >= 0) close(fd);
+
+    /* L-11 the answer API (rework of audit decision 20261219T135556Z finding 2: the exec callback answers inside
+     * its custody, pvg-scaler.h): a callback that returns without answering is answered 0xe00002d8 (counted,
+     * reported [ERROR]) and the connection is kept; a second answer for the same request sends nothing */
+    PvgScaler *k = NULL;
+    check(pvg_scaler_start(path, stub_exec, stub_ready, stub_log, &x, &k) == 0 && k, "L-11 a listener");
+    x.ready_status = 0;
+    x.status = 0;
+    fd = client_ready(path);
+    x.answer_mode = 1;
+    c0 = stub_calls(&x);
+    ok = fd >= 0 && send_req(fd, 5, 1, 2, tsd) && recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 5, PVG_SCALER_NOT_READY);
+    pvg_scaler_stats(k, &stats);
+    check(ok && stub_calls(&x) == c0 + 1 && stats.unanswered == 1 &&
+          strstr(x.log, "[uniq-vgpu-ml][scaler][ERROR] the executor returned without answering seq 5"),
+          "L-11 a callback that returns without answering: {seq 5, 0xe00002d8}, counted and reported [ERROR]");
+    x.answer_mode = 2;
+    x.status = (int32_t)0xe00002c7u;
+    ok = fd >= 0 && send_req(fd, 6, 1, 2, tsd) && recv_rsp(fd, 2000, &a1) == 1 &&
+         rsp_is(&a1, 6, (int32_t)0xe00002c7u) && recv_rsp(fd, 300, &a2) == 0;
+    check(ok && x.first_sent && !x.second_sent,
+          "L-11 a second answer for the same request: refused (false), the client gets exactly the first {seq 6, "
+          "0xe00002c7}; the connection kept");
+    x.answer_mode = 0;
+    x.status = 0;
+    ok = fd >= 0 && send_req(fd, 7, 1, 2, tsd) && recv_rsp(fd, 2000, &a1) == 1 && rsp_is(&a1, 7, 0);
+    check(ok, "L-11 the next request on the same connection is served (seq 7, 0)");
+    if (fd >= 0) close(fd);
+    check(pvg_scaler_stop(k, 500) == 0, "L-11 stop: 0");
 }
 
 /* ---- part P: the plugin (uniq-vgpu.c) ---- */

@@ -102,7 +102,8 @@ static bool answer(PvgScaler *x, uint64_t seq, int32_t status)
     memcpy(r + 4, &len, 4);
     memcpy(r + 8, &seq, 8);
     memcpy(r + 16, &status, 4);
-    if (send(x->conn_fd, r, sizeof r, MSG_NOSIGNAL) == (ssize_t)sizeof r) {
+    /* bounded: never waits for the peer (an answer inside the exec callback's custody holds a root host work) */
+    if (send(x->conn_fd, r, sizeof r, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof r) {
         return true;
     }
     const uint64_t n = count_up(x, &x->stats.answer_errors);
@@ -111,6 +112,24 @@ static bool answer(PvgScaler *x, uint64_t seq, int32_t status)
                    (unsigned long long)seq, strerror(errno), (unsigned long long)n);
     }
     return false;
+}
+
+/* The request in execution's answer (pvg-scaler.h): on the listener thread's stack for one request. */
+struct PvgScalerAnswer {
+    PvgScaler *x;
+    uint64_t seq;
+    bool answered;
+    bool sent;
+};
+
+bool pvg_scaler_answer(PvgScalerAnswer *a, int32_t status)
+{
+    if (!a || a->answered) {
+        return false;
+    }
+    a->answered = true;
+    a->sent = answer(a->x, a->seq, status);
+    return a->sent;
 }
 
 /* A well-sized hello: false when the connection is to be closed. */
@@ -185,9 +204,19 @@ static bool serve_one(PvgScaler *x)
         (void)answer(x, seq, PVG_SCALER_BAD_ARGUMENT);
         return false;
     }
-    const int32_t status = x->exec(x->opaque, load32(q + 16), load32(q + 20), q + 24, PVG_SCALER_TSD_SIZE);
+    PvgScalerAnswer a = { .x = x, .seq = seq };
+    x->exec(x->opaque, load32(q + 16), load32(q + 20), q + 24, PVG_SCALER_TSD_SIZE, &a);
     count_up(x, &x->stats.requests);
-    return answer(x, seq, status);
+    if (!a.answered) {   /* every request is answered: one the callback left unanswered is NOT_READY */
+        const uint64_t count = count_up(x, &x->stats.unanswered);
+        if ((count & (count - 1)) == 0) {
+            scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] the executor returned without answering seq %llu: answered "
+                       "0x%08x (%llu so far)", (unsigned long long)seq, (uint32_t)PVG_SCALER_NOT_READY,
+                       (unsigned long long)count);
+        }
+        (void)pvg_scaler_answer(&a, PVG_SCALER_NOT_READY);
+    }
+    return a.sent;
 }
 
 static void *scaler_thread(void *opaque)
@@ -364,7 +393,7 @@ int pvg_scaler_stop(PvgScaler *x, int bound_ms)
     while (!x->finished && pthread_cond_timedwait(&x->done, &x->lock, &until) != ETIMEDOUT) {
     }
     if (!x->finished) {
-        /* a request still in execution: never interrupted; the thread answers it, then frees x */
+        /* a request still in execution: never interrupted; its exec callback answers it, then the thread frees x */
         const pthread_t thread = x->thread;
         x->abandoned = true;
         pthread_mutex_unlock(&x->lock);
