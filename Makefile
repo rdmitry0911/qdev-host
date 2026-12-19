@@ -467,6 +467,14 @@ uniq-vgpu-log-shared-sink-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-log-shared-sink-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_log_shared_sink_test.sh
 
+# L153 U1-A (QMetal QMU-GUEST-PERSONALITY-01): production uniq-vgpu.c declares the eee1 guest personality at Session
+# creation (realize and reload) only for device-id=0xeee1, before stand-in libmlapi objects bound by the production
+# binder.  No VM, GPU or libmlapi.  QMETAL_INCLUDE: a QMetal include with qmu_guest_personality (main 4a7520464+).
+.PHONY: uniq-vgpu-personality-test
+uniq-vgpu-personality-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-personality-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_personality_test.sh
+
 # Native test of the configured binary-version ceiling (apple-virgl L50 piece 6, ARM64-PVG-CEILING-01): production
 # pvg-protocol.h.  No VM, GPU, libmlapi or QMetal headers.
 plugins/uniq-vgpu/pvg_protocol_test: plugins/uniq-vgpu/pvg_protocol_test.c plugins/uniq-vgpu/pvg-protocol.h
