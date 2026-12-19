@@ -455,7 +455,8 @@ typedef struct PvgCursor {
 
 enum { PVG_IRQ_OPEN, PVG_IRQ_HELD, PVG_IRQ_DROP };
 
-/* D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries pvg_ingress_refused gates (uniq-vgpu.c, its name table) */
+/* D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries pvg_ingress_refused gates (uniq-vgpu.c, its name table);
+ * from PVG_INGRESS_PRESENT_TICK on, D-L165-AUTONOMOUS-WORK: the plugin's autonomous worker and timer paths */
 typedef enum PvgIngress {
     PVG_INGRESS_UI_INFO,
     PVG_INGRESS_DISPLAY_ATTACH,
@@ -464,7 +465,10 @@ typedef enum PvgIngress {
     PVG_INGRESS_SCALER_TRANSFORM,
     PVG_INGRESS_SCALER_HELLO,
     PVG_INGRESS_INTX_RING_RD,
-    PVG_INGRESS_PRESENT_TICK,
+    PVG_INGRESS_PRESENT_TICK,     /* the present queue: the timer's tick, a merged source, a queued command */
+    PVG_INGRESS_FRAME_SIGNAL,     /* a new-frame signal (port 0, a slot) and its handler job */
+    PVG_INGRESS_RENDER,           /* the next frame a completion would start (port 0's chain, a slot's again) */
+    PVG_INGRESS_CURSOR,           /* the cursor callbacks (port 0, a slot) */
     PVG_INGRESS_ENTRIES
 } PvgIngress;
 

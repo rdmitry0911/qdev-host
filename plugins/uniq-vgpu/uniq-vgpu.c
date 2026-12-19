@@ -2186,7 +2186,19 @@ static void pvg_frame_completed_bh(void *opaque)
                 " mmio_wait=%d\n", pvg_atomic_read(&s->pending_frames),
                 frame_applied ? 1 : 0, 0);
     }
-    if (job->chain_needed && s->qmu_dev) {
+    if (job->chain_needed && pvg_ingress_refused(s, PVG_INGRESS_RENDER)) {
+        /* D-L165-AUTONOMOUS-WORK: an unavailable device starts no next frame; the chained frame's host work (retained
+         * before the transition) is released and the frame is no longer pending */
+        if (s->deferred_frame_owner.state) {
+            PvgHostWork owner = s->deferred_frame_owner;
+
+            memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
+            pvg_host_work_unref(&owner);
+        }
+        if (pvg_atomic_read(&s->pending_frames) > 0) {
+            __atomic_sub_fetch(&s->pending_frames, 1, __ATOMIC_SEQ_CST);
+        }
+    } else if (job->chain_needed && s->qmu_dev) {
         struct qmu_vulkan_ctx *vk = qmu_session_get_vulkan(s->qmu_dev);
 
         if (!vk) {
@@ -2251,6 +2263,10 @@ static void pvg_new_frame_handler_bh(void *opaque)
     if (!s || !s->qmu_dev) {
         return;
     }
+    /* D-L165-AUTONOMOUS-WORK: a handler queued before the device became unavailable starts no frame */
+    if (pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
+        return;
+    }
     vk = qmu_session_get_vulkan(s->qmu_dev);
     if (!vk) {
         pvg_log(s, "[uniq-vgpu-ml] new_frame_handler_bh: vk=NULL\n");
@@ -2302,6 +2318,11 @@ static void pvg_new_frame_signal(void *ctx)
     /* acknowledge the merged signal before the callback returns */
     if (vk) {
         qmu_vk_consume_current_frame_signal(vk);
+    }
+    /* D-L165-AUTONOMOUS-WORK: acknowledged as always (QMetal's callback contract), but an unavailable device queues no
+     * handler: no host work is retained */
+    if (pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
+        return;
     }
     if (pvg_log_should_emit(&s->new_frame_signal_log_count)) {
         pvg_log(s, "[uniq-vgpu-ml] new_frame_signal: enqueue pending_frames=%d mmio_wait=%d\n",
@@ -2365,15 +2386,6 @@ struct PvgPresentCommand {
     PvgPresentKind kind;
 };
 
-static void pvg_present_merge_source_locked(PvgState *s, bool root)
-{
-    if (!s->present_source_pending) {
-        s->present_source_owner = pvg_host_work_ref(s, root);
-        s->present_source_pending = true;
-        pthread_cond_signal(&s->present_cond);
-    }
-}
-
 static void pvg_present_cancel_locked(PvgState *s)
 {
     s->present_timer_active = false;
@@ -2381,6 +2393,22 @@ static void pvg_present_cancel_locked(PvgState *s)
     if (s->present_source_pending) {
         s->present_source_pending = false;
         pvg_host_work_unref(&s->present_source_owner);
+    }
+}
+
+static void pvg_present_merge_source_locked(PvgState *s, bool root)
+{
+    /* D-L165-AUTONOMOUS-WORK: the timer's expiry (root) and a SCHEDULE's re-merge (child) take no Session work for an
+     * unavailable device: refused before the acquisition, and the timer stops (a source merged before the transition
+     * is released).  A recovery restarts the present worker with no timer (pvg_restart_workers_ex). */
+    if (pvg_ingress_refused(s, PVG_INGRESS_PRESENT_TICK)) {
+        pvg_present_cancel_locked(s);
+        return;
+    }
+    if (!s->present_source_pending) {
+        s->present_source_owner = pvg_host_work_ref(s, root);
+        s->present_source_pending = true;
+        pthread_cond_signal(&s->present_cond);
     }
 }
 
@@ -2482,8 +2510,11 @@ static void *pvg_present_thread(void *opaque)
             if (!s->present_cmd_head) {
                 s->present_cmd_tail = NULL;
             }
-            /* the serial queue alone mutates the timer/source state */
-            pvg_host_work_invoke(&cmd->owner, pvg_present_command_call, &call);
+            /* the serial queue alone mutates the timer/source state; D-L165-AUTONOMOUS-WORK: a command accepted before
+             * the device became unavailable is released, not run (a SCHEDULE would arm a timer whose tick is refused) */
+            if (!pvg_ingress_refused(s, PVG_INGRESS_PRESENT_TICK)) {
+                pvg_host_work_invoke(&cmd->owner, pvg_present_command_call, &call);
+            }
             pvg_host_work_unref(&cmd->owner);
             g_free(cmd);
             continue;
@@ -2491,6 +2522,12 @@ static void *pvg_present_thread(void *opaque)
         if (s->present_source_pending) {
             PvgHostWork owner = s->present_source_owner;
 
+            /* D-L165-AUTONOMOUS-WORK: a source merged before the device became unavailable is released, not run; the
+             * timer stops */
+            if (pvg_ingress_refused(s, PVG_INGRESS_PRESENT_TICK)) {
+                pvg_present_cancel_locked(s);
+                continue;
+            }
             s->present_source_pending = false;
             memset(&s->present_source_owner, 0, sizeof(owner));
             pthread_mutex_unlock(&s->present_lock);
@@ -2650,7 +2687,8 @@ static void pvg_cursor_glyph(void *ctx, const void *pixels, uint64_t mapped_leng
     PvgState *s = ctx;
     PvgCursorGlyphJob *job;
 
-    if (!s || !pixels || mapped_length == 0) {
+    /* D-L165-AUTONOMOUS-WORK (the cursor callbacks): an unavailable device queues no cursor job */
+    if (!s || !pixels || mapped_length == 0 || pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {
         return;
     }
     job = g_new0(PvgCursorGlyphJob, 1);
@@ -2671,7 +2709,7 @@ static void pvg_cursor_show(void *ctx, uint32_t display_id, int visible)
     PvgState *s = ctx;
     PvgCursorJob *job;
 
-    if (!s) {
+    if (!s || pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {
         return;
     }
     /* publish before scheduling: a pending update reads the current flag */
@@ -2688,7 +2726,7 @@ static void pvg_cursor_move(void *ctx, uint32_t display_id)
     PvgState *s = ctx;
     PvgCursorJob *job;
 
-    if (!s) {
+    if (!s || pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {
         return;
     }
     job = g_new0(PvgCursorJob, 1);
@@ -2802,7 +2840,8 @@ static G_GNUC_UNUSED void pvg_cursor_glyph_port(void *ctx, uint32_t port, const 
         pvg_cursor_glyph(ctx, pixels, mapped_length, stride, width, height, hot_x, hot_y, sum);
         return;
     }
-    if (!pvg_slot_cursor_port_ok(s, port) || !pixels || mapped_length == 0) {
+    if (!pvg_slot_cursor_port_ok(s, port) || !pixels || mapped_length == 0 ||
+        pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {   /* D-L165-AUTONOMOUS-WORK, as port 0 */
         return;
     }
     job = g_new0(PvgCursorGlyphJob, 1);
@@ -2828,7 +2867,7 @@ static G_GNUC_UNUSED void pvg_cursor_show_port(void *ctx, uint32_t port, int vis
         pvg_cursor_show(ctx, 0, visible);
         return;
     }
-    if (!pvg_slot_cursor_port_ok(s, port)) {
+    if (!pvg_slot_cursor_port_ok(s, port) || pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {
         return;
     }
     /* publish before scheduling: a pending update reads the current flag (port 0's rule, per slot) */
@@ -2849,7 +2888,7 @@ static G_GNUC_UNUSED void pvg_cursor_move_port(void *ctx, uint32_t port)
         pvg_cursor_move(ctx, 0);
         return;
     }
-    if (!pvg_slot_cursor_port_ok(s, port)) {
+    if (!pvg_slot_cursor_port_ok(s, port) || pvg_ingress_refused(s, PVG_INGRESS_CURSOR)) {
         return;
     }
     job = g_new0(PvgCursorJob, 1);
@@ -3025,9 +3064,31 @@ static const char *pvg_unavailable_reason(PvgState *s)
  * are zeroed when the device serves again (pvg_successor_available).  Any thread: the flag and the counts are atomic.
  * The entries and their refusals: ui_info -ENODEV, display attach / detach -ENODEV, the panel's list (attach of port 0)
  * -ENODEV, a scaler transform answered not-ready, the scaler hello not-ready, the INTx UNMASK's RING_RD sample not
- * served (the raise/ack rule decides), the bootstrap present tick not passed on.  The backend report refuses nothing:
- * it leaves out the Session's part (pvg_backend_report); the reload's own guard reads nothing from the Session
- * (pvg_reload_a64v_guard). */
+ * served (the raise/ack rule decides).  The backend report refuses nothing: it leaves out the Session's part
+ * (pvg_backend_report); the reload's own guard reads nothing from the Session (pvg_reload_a64v_guard).
+ *
+ * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1): the same check closes every autonomous worker and
+ * timer path BEFORE it takes Session work (a root acquired, a child retained, a host work invoked, a frame prepared),
+ * and work it accepted before the transition is released, not run.  The paths (the class):
+ *   present_tick  the present worker: the timer's expiry and a SCHEDULE's re-merge (pvg_present_merge_source_locked,
+ *                 refused before the root is acquired; the timer stops), a source merged before the transition and a
+ *                 queued command (released by the worker without being run; pvg_present_on_queue checks too);
+ *   frame_signal  QMetal's new-frame signal, port 0 (pvg_new_frame_signal) and a slot (pvg_slot_new_frame_signal):
+ *                 acknowledged to QMetal as before, then no device-loop job (no host work retained); a handler job
+ *                 queued before the transition (pvg_new_frame_handler_bh, pvg_slot_frame_handler_bh) starts nothing;
+ *   render        the next frame a completion would start (port 0's chain in pvg_frame_completed_bh, a slot's again in
+ *                 pvg_slot_frame_completed_bh): not started, the deferred host work released.  These, with the
+ *                 handlers above, are every caller of pvg_kick_display_render and pvg_slot_kick, so no render job is
+ *                 made; the render workers acquire nothing (each job's host work was retained when it was made) and
+ *                 run out what was queued before the transition;
+ *   cursor        QMetal's cursor callbacks (glyph, show, move; port 0 and a slot): no job, nothing changed.
+ * The scaler listener (scaler_transform, scaler_hello) and the INTx sample (intx_unmask_ring_rd) are refused above.
+ * Not refused, by design: a completion or terminal of work accepted before the transition (pvg_frame_completed,
+ * pvg_render_frame_complete, pvg_slot_frame_failed, the owned-frame done envelopes, pvg_schedule_display_completion,
+ * pvg_display_live_takeover's cancel, pvg_mode_change): each runs under the host work it holds and releases it, and the
+ * recovery's producer quiesce waits for that work.  The device loop, the scanout final-release thread, the log thread
+ * and the quit threads take no Session work of their own.  Between a recovering reload's worker restart and its RELOAD
+ * OK the successor's own signals are refused too (the device is not yet published; the guest cannot reach it). */
 static const char *const pvg_ingress_names[PVG_INGRESS_ENTRIES] = {
     [PVG_INGRESS_UI_INFO] = "ui_info",
     [PVG_INGRESS_DISPLAY_ATTACH] = "display_attach",
@@ -3037,6 +3098,9 @@ static const char *const pvg_ingress_names[PVG_INGRESS_ENTRIES] = {
     [PVG_INGRESS_SCALER_HELLO] = "scaler_hello",
     [PVG_INGRESS_INTX_RING_RD] = "intx_unmask_ring_rd",
     [PVG_INGRESS_PRESENT_TICK] = "present_tick",
+    [PVG_INGRESS_FRAME_SIGNAL] = "frame_signal",
+    [PVG_INGRESS_RENDER] = "render",
+    [PVG_INGRESS_CURSOR] = "cursor",
 };
 
 static bool pvg_ingress_refused(PvgState *s, PvgIngress entry)
@@ -3048,8 +3112,9 @@ static bool pvg_ingress_refused(PvgState *s, PvgIngress entry)
     }
     n = __atomic_add_fetch(&s->ingress_refusals[entry], 1, __ATOMIC_RELAXED);
     if ((n & (n - 1)) == 0) {
-        pvg_log(s, "[uniq-vgpu-ml][ingress][WARN] host entry refused: the device is unavailable (entry=%s reason=%s); "
-                "nothing reaches its Session until a reload recovers it (%llu so far)\n", pvg_ingress_names[entry],
+        pvg_log(s, "[uniq-vgpu-ml][ingress][WARN] %s refused: the device is unavailable (entry=%s reason=%s); "
+                "nothing reaches its Session until a reload recovers it (%llu so far)\n",
+                entry >= PVG_INGRESS_PRESENT_TICK ? "autonomous work" : "host entry", pvg_ingress_names[entry],
                 pvg_unavailable_reason(s), (unsigned long long)n);
     }
     return true;
@@ -4747,6 +4812,44 @@ static int pvg_start_thread(pthread_t *t, void *(*fn)(void *), void *arg, const 
     return -r;
 }
 
+/* D-L165-WORKER-UNWIND (audit decision 20261219T224433Z, blocker 2): start the display workers, the
+ * PVG_RENDER_THREADS render workers and then the present worker.  It starts all of them or none: when a later launch
+ * fails, the render workers this call started are stopped and joined before the error returns, so
+ * render_started / present_started never hide a running thread.  Otherwise a later stop (pvg_stop_phase_reversible,
+ * pvg_display_reset_stop) would skip that thread, and a recovery's start would overwrite its live handle and share its
+ * queue.  The render queue is empty here (setup, or the restart that reset it), so a stopped worker exits at once.
+ * Returns 0 or -errno. */
+static int pvg_start_display_workers(PvgState *s)
+{
+    int started = 0, r = 0;
+
+    for (; started < PVG_RENDER_THREADS; started++) {
+        r = pvg_start_thread(&s->render_threads[started], pvg_render_thread, s, "agfx-render");
+        if (r) {
+            break;
+        }
+    }
+    if (!r) {
+        r = pvg_start_thread(&s->present_thread, pvg_present_thread, s, "agfx-present");
+        if (!r) {
+            s->render_started = true;
+            s->present_started = true;
+            return 0;
+        }
+    }
+    pthread_mutex_lock(&s->render_lock);
+    s->render_stop = true;
+    pthread_cond_broadcast(&s->render_cond);
+    pthread_mutex_unlock(&s->render_lock);
+    for (int i = 0; i < started; i++) {
+        pthread_join(s->render_threads[i], NULL);
+    }
+    pvg_log(s, "[uniq-vgpu-ml][ERROR] display workers: the %s worker's launch failed (%s); the %d render worker(s) "
+            "it followed were stopped and joined, none runs\n", started < PVG_RENDER_THREADS ? "render" : "present",
+            strerror(-r), started);
+    return r;
+}
+
 /* warm-swap backing helpers (defined with the v3 ops below). */
 static const pvg_backing_v1 pvg_builtin_A;
 static void pvg_apply_backing(PvgState *s, const pvg_backing_v1 *b);
@@ -4897,18 +5000,10 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
         goto fail;
     }
 
-    for (int i = 0; i < PVG_RENDER_THREADS; i++) {
-        r = pvg_start_thread(&s->render_threads[i], pvg_render_thread, s, "agfx-render");
-        if (r) {
-            goto fail;
-        }
-    }
-    s->render_started = true;
-    r = pvg_start_thread(&s->present_thread, pvg_present_thread, s, "agfx-present");
+    r = pvg_start_display_workers(s);
     if (r) {
         goto fail;
     }
-    s->present_started = true;
 
     /* initial mode publication on the device loop (fork: console init) */
     mode.state = s;
@@ -6292,7 +6387,8 @@ static void pvg_slot_frame_completed_bh(void *opaque)
 
         memset(&o->again_owner, 0, sizeof(o->again_owner));
         o->again = false;
-        if (o->target && s->qmu_dev) {
+        /* D-L165-AUTONOMOUS-WORK: an unavailable device starts no next frame; the host work is released */
+        if (o->target && s->qmu_dev && !pvg_ingress_refused(s, PVG_INGRESS_RENDER)) {
             pvg_host_work_invoke(&owner, pvg_slot_kick_call, &kick);
         }
         pvg_host_work_unref(&owner);
@@ -6381,7 +6477,9 @@ static void pvg_slot_frame_handler_bh(void *opaque)
 
     g_free(sig);
     o->signals++;
-    if (!s->qmu_dev || !o->target) {          /* no mode yet, or the display is gone */
+    /* no mode yet, or the display is gone; D-L165-AUTONOMOUS-WORK: or a handler queued before the device became
+     * unavailable (it starts no frame and retains nothing) */
+    if (!s->qmu_dev || !o->target || pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
         o->dropped++;
         return;
     }
@@ -6405,7 +6503,8 @@ static void pvg_slot_new_frame_signal(PvgState *s, uint32_t port)
     if (vk) {
         qmu_vk_consume_current_frame_signal(vk);
     }
-    if (!pvg_slot_port_ok(s, port)) {
+    /* D-L165-AUTONOMOUS-WORK: acknowledged, but an unavailable device queues no handler (as port 0) */
+    if (!pvg_slot_port_ok(s, port) || pvg_ingress_refused(s, PVG_INGRESS_FRAME_SIGNAL)) {
         return;
     }
     sig = g_new0(PvgSlotSignal, 1);
@@ -6856,18 +6955,12 @@ static int pvg_restart_workers_ex(PvgState *s, bool handover)
     s->render_head = s->render_tail = NULL;
     pthread_mutex_unlock(&s->render_lock);
 
-    for (int i = 0; i < PVG_RENDER_THREADS; i++) {
-        r = pvg_start_thread(&s->render_threads[i], pvg_render_thread, s, "agfx-render");
-        if (r) {
-            return r;
-        }
-    }
-    s->render_started = true;
-    r = pvg_start_thread(&s->present_thread, pvg_present_thread, s, "agfx-present");
+    /* D-L165-WORKER-UNWIND: all or none; on a failure nothing runs and the reload's terminal is unavailable
+     * (stage=worker_restart), so a recovery publishes the device only after ITS workers started */
+    r = pvg_start_display_workers(s);
     if (r) {
         return r;
     }
-    s->present_started = true;
 
     /* re-publish the parked display mode on the device loop */
     if (handover && s->fb_width && s->fb_height) {
