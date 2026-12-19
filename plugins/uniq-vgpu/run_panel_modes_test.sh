@@ -10,6 +10,6 @@ mkdir -p "$out"
 cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -ffunction-sections -fdata-sections -pthread \
   -I. -Iplugins/uniq-vgpu -I"$QMETAL_INCLUDE" -I"$vfu_prefix/include/vfio-user" \
   $(pkg-config --cflags glib-2.0) plugins/uniq-vgpu/pvg_panel_modes_test.c \
-  plugins/uniq-vgpu/pvg-display-size.c -Wl,--gc-sections -o "$out/pvg-panel-modes-test" \
+  plugins/uniq-vgpu/pvg-display-size.c plugins/uniq-vgpu/pvg-gpu-select.c -Wl,--gc-sections -o "$out/pvg-panel-modes-test" \
   $(pkg-config --libs glib-2.0) -lm -ldl
 timeout --signal=TERM --kill-after=3s 60s "$out/pvg-panel-modes-test"

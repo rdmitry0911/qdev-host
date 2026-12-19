@@ -16,7 +16,7 @@ cc -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -Wno-unused-function -ffunction
   -I. -Iplugins/uniq-vgpu -I"$qmetal_src/include" -I"$vfu_prefix/include/vfio-user" \
   $(pkg-config --cflags glib-2.0) -o "$output_dir/slot-export-test" plugins/uniq-vgpu/pvg_slot_export_test.c \
   plugins/uniq-vgpu/pvg-memory.c plugins/uniq-vgpu/pvg-process-vm.c plugins/uniq-vgpu/pvg-dmabuf.c \
-  plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-display-size.c \
+  plugins/uniq-vgpu/pvg-intx.c plugins/uniq-vgpu/pvg-display-size.c plugins/uniq-vgpu/pvg-gpu-select.c \
   -Wl,--gc-sections -L"$vfu_prefix/lib" -Wl,-rpath,"$vfu_prefix/lib" -lvfio-user \
   $(pkg-config --libs glib-2.0) -ldl -lm
 /usr/bin/time -p timeout --signal=TERM --kill-after=3s 60s "$output_dir/slot-export-test"
