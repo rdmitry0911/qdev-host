@@ -183,7 +183,23 @@ qdev-host --plugin plugins/tb-vga/tb-vga.so --socket /run/qdev/tbvga0.sock \
 moves itself to the performance cores at startup, before the plugin creates any thread,
 and logs the set (`qdev-host: cpu affinity 0-11 (P-cores, /sys/devices/cpu_core/cpus)`):
 a GPU plugin's translator thread is on the guest's per-frame path and is slower on an
-E-core. A process that is already restricted (`taskset`, a cgroup cpuset) keeps its set,
+E-core. On a host whose online CPUs have asymmetric `cpu_capacity`
+(`/sys/devices/system/cpu/cpuN/cpu_capacity`: arm64 big.LITTLE / DynamIQ, e.g. the
+Snapdragon X2 Elite with 0-5 at 764 and 6-11, 12-17 at 1024) it takes the max-capacity
+CPUs, and when they span several cache groups (the CPUs sharing the last-level cache:
+the per-cluster L2 on the X2 Elite; `topology/cluster_cpus_list` without cacheinfo) the
+highest-numbered group of them
+(`qdev-host: cpu affinity 12-17 (max cpu_capacity 1024, min 764: 6-17; the highest-numbered of 2 L2 groups)`):
+one fast cluster measured better than both (VM102 GravityMark 3559 on 12-17, 3429 on
+6-17, 3378-3427 unpinned), as the translator thread no longer moves between L2s. The
+highest-numbered group is deterministic and away from cpu0; every qdev-host of a host
+takes the same group, so give a second instance its own `QDEV_CPU_AFFINITY`. A result of
+a single CPU leaves the set unchanged. Hosts with symmetric or unknown `cpu_capacity`
+(x86 AMD and non-hybrid Intel, also multi-CCD parts with an L3 per CCD) are left alone:
+one CCD has not been measured there. `QDEV_CPU_AFFINITY=cluster` applies the group rule on
+any host (the P-cores, else the max-capacity CPUs, else every online CPU, then one
+last-level-cache group: one CCD on AMD) for such a measurement.
+A process that is already restricted (`taskset`, a cgroup cpuset) keeps its set,
 other CPUs are left alone. `QDEV_CPU_AFFINITY=off` disables this,
 `QDEV_CPU_AFFINITY=CPULIST` (e.g. `0-11`) sets that list on any host. QEMU, with the
 guest's vCPUs, is placed by its launcher; on Proxmox VE that is the VM's `affinity`

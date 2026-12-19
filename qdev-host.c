@@ -4637,7 +4637,8 @@ static void usage(void)
         "  --kms-copy               force the copy path (no udmabuf zero-copy)\n"
         "  --stats-interval S       print stats every S seconds (SIGUSR2 prints them once)\n"
         "  -v                       verbose\n"
-        "env QDEV_CPU_AFFINITY=off|CPULIST: hybrid Intel CPUs default to the P-cores (see README)\n"
+        "env QDEV_CPU_AFFINITY=off|CPULIST|cluster: hybrid Intel CPUs default to the P-cores, asymmetric\n"
+        "    cpu_capacity hosts to one cache group of the max-capacity CPUs (see README)\n"
         "env QDEV_PANEL_OWNER_FILE (default %s), QDEV_PANEL_SOCKETS (default\n"
         "    %s, %%v = a VMID): the --kms panel's owner record and the other instances' sockets\n",
         PANEL_OWNER_FILE_DEFAULT, PANEL_SOCKETS_DEFAULT);
@@ -4669,11 +4670,14 @@ static void setup_limits(void)
 /* On a hybrid Intel CPU, run the device process on the performance cores. A GPU
  * plugin's translator thread (uniq-vgpu's P0) is on the guest's per-frame
  * critical path, and under load the scheduler puts it and the plugin's other
- * threads on the E-cores for a large share of their time. Called before any
- * thread exists, so every host and plugin thread inherits the set. A process
- * that is already restricted (taskset, a launcher, a cgroup cpuset) keeps its
- * set; other CPUs are left alone. QDEV_CPU_AFFINITY=off disables this,
- * QDEV_CPU_AFFINITY=CPULIST sets that list on any host. The decision and its
+ * threads on the E-cores for a large share of their time. On a host with
+ * asymmetric cpu_capacity (arm64 big.LITTLE / DynamIQ: the X2 Elite) run it on
+ * one cache group of the max-capacity CPUs (L165: one fast cluster beat both).
+ * Called before any thread exists, so every host and plugin thread inherits the
+ * set. A process that is already restricted (taskset, a launcher, a cgroup
+ * cpuset) keeps its set; other CPUs are left alone. QDEV_CPU_AFFINITY=off
+ * disables this, QDEV_CPU_AFFINITY=CPULIST sets that list on any host,
+ * QDEV_CPU_AFFINITY=cluster the group rule on any host. The decision and its
  * log line are cpu-affinity.h's (cpu_affinity_plan, on the real /sys here). */
 static void setup_cpu_affinity(void)
 {
