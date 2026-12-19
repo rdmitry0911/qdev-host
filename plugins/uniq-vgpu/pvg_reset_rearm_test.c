@@ -394,6 +394,7 @@ static void available_again(PvgState *s, const char *id, unsigned mark, const ch
     rr_check(o.rc == 0 && o.resets == 1 && o.armed && o.vid == FW_VID && o.did == FW_DID,
              "%s the next guest reset: served (%d, successor reset calls %u), re-armed (armed=%d, config space "
              "%04x:%04x)", id, o.rc, o.resets, o.armed, o.vid, o.did);
+    pvg_fw_identity_bar0(s, PROBE_REG, false);   /* the rebooted guest's first BAR0 access ends the identity */
 }
 
 static void reload_cases(void)
@@ -425,13 +426,12 @@ static void reload_cases(void)
              "P-3 the recovery reload completes: %d, its Session created, workers restarted", rc);
     available_again(s, "P-3", mark, "OK -> ");
     mark = log_len(s);
-    s->fw_identity_armed = false;
-    pvg_apply_pci_ids(s, ctx);   /* the guest's first BAR0 access ended the identity */
     rc = pvg_backend_reload(s, lib_plain, 1);
     rr_check(rc == 0 && s->fw_identity_armed && log_count_from(s, mark, "armed (backend reload)") == 1 &&
                  log_count_from(s, mark, "phase=device_available") == 0,
              "P-3 a --reset reload of the available device: %d, re-armed (%d), no phase=device_available (%u)", rc,
              s->fw_identity_armed, log_count_from(s, mark, "phase=device_available"));
+    pvg_fw_identity_bar0(s, PROBE_REG, false);
 
     /* P-4: the rollback terminal that restores service */
     rc = pvg_backend_reload(s, lib_susp, 0);   /* the current library has no suspend API: a legacy reload */
