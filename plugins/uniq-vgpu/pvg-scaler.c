@@ -311,13 +311,14 @@ fail:
     return r;
 }
 
-void pvg_scaler_stop(PvgScaler *x)
+int pvg_scaler_stop(PvgScaler *x, int bound_ms)
 {
     struct stat st;
     const uint64_t one = 1;
 
+    (void)bound_ms;   /* RED (finding 1): the join is not bounded yet */
     if (!x) {
-        return;
+        return 0;
     }
     while (write(x->wake_fd, &one, sizeof one) < 0 && errno == EINTR) {
     }
@@ -329,6 +330,7 @@ void pvg_scaler_stop(PvgScaler *x)
     }
     pthread_mutex_destroy(&x->lock);
     free(x);
+    return 0;
 }
 
 void pvg_scaler_stats(PvgScaler *x, PvgScalerStats *out)

@@ -70,9 +70,13 @@ typedef struct PvgScalerStats {
 int pvg_scaler_start(const char *path, pvg_scaler_exec_fn exec, pvg_scaler_ready_fn ready, pvg_scaler_log_fn log,
                      void *opaque, PvgScaler **out);
 
-/* Stop: the thread ends after the request in execution (if any) is answered; the connection and listener are closed
- * and the socket file is removed (if it is still the one bound).  NULL is ignored. */
-void pvg_scaler_stop(PvgScaler *x);
+/* Stop, bounded by bound_ms: the socket file is removed at once (if it is still the one bound: no new client), and
+ * the listener accepts nothing more.  0: the thread ended within the bound (after answering the request in execution,
+ * if any), the connection and listener are closed and x is freed.  -ETIMEDOUT: a request was still in execution at
+ * the bound; the thread keeps its connection, answers that request when the exec callback returns, then closes
+ * everything and frees x itself (the caller must not use x again either way).  The exec callback's custody of what
+ * the request holds is the callback's: stop never interrupts it.  NULL is ignored (0). */
+int pvg_scaler_stop(PvgScaler *x, int bound_ms);
 
 void pvg_scaler_stats(PvgScaler *x, PvgScalerStats *out);
 
