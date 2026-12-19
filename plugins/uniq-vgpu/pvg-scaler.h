@@ -14,8 +14,9 @@
  * Executor rules (this file):
  *   - the handshake (design 4.3 (3): the device is offered only while transforms can be served): a hello is answered
  *     with its seq and the ready callback's status: 0 READY (the connection then carries requests) or 0xe00002d8
- *     NOT_READY, after which the connection is closed; version != 1 answers 0xe00002c7 and flags != 0 answers
- *     0xe00002c2, both closing it.  A request before a READY hello on its connection answers 0xe00002c2 and closes
+ *     NOT_READY, after which the connection is closed; a hello with a seq other than 0 is a malformed record
+ *     (0xe00002c2 with its seq; the ready callback is not asked), version != 1 answers 0xe00002c7 and flags != 0
+ *     answers 0xe00002c2, each closing it.  A request before a READY hello on its connection answers 0xe00002c2 and closes
  *     it (a client without the handshake fails closed).  A hello on a READY connection is answered again;
  *   - one connection is served at a time; its requests run one at a time, in their order, and every request
  *     received is answered (one outstanding request per connection, VZ SC-VZ-02; the client never sends a second

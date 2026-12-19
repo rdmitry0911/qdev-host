@@ -119,13 +119,16 @@ static bool serve_hello(PvgScaler *x, const uint8_t *q, uint64_t seq)
     const uint32_t version = load32(q + 16), flags = load32(q + 20);
 
     count_up(x, &x->stats.hellos);
-    if (version != PVG_SCALER_VERSION || flags != 0) {
-        const int32_t status = version != PVG_SCALER_VERSION ? PVG_SCALER_UNSUPPORTED : PVG_SCALER_BAD_ARGUMENT;
+    /* the hello's seq is 0 (usc_exec.h); another seq is a malformed record (audit decision 20261219T135556Z
+     * finding 4: it never opens the connection for requests, and the readiness is not asked) */
+    if (seq != 0 || version != PVG_SCALER_VERSION || flags != 0) {
+        const int32_t status = seq == 0 && version != PVG_SCALER_VERSION ? PVG_SCALER_UNSUPPORTED
+                                                                         : PVG_SCALER_BAD_ARGUMENT;
         const uint64_t n = count_up(x, &x->stats.malformed);
         if ((n & (n - 1)) == 0) {
-            scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] unusable USC1 hello (version %u, flags 0x%x): answered "
-                       "0x%08x, connection closed (%llu malformed so far)", version, flags, (uint32_t)status,
-                       (unsigned long long)n);
+            scaler_log(x, "[uniq-vgpu-ml][scaler][ERROR] unusable USC1 hello (seq %llu, version %u, flags 0x%x): "
+                       "answered 0x%08x, connection closed (%llu malformed so far)", (unsigned long long)seq, version,
+                       flags, (uint32_t)status, (unsigned long long)n);
         }
         (void)answer(x, seq, status);
         return false;
