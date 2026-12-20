@@ -34,6 +34,15 @@
  * Checks: no cause is left unread at quiescence (a lost completion); fires <= 4 per raise (at most 3 extra fires
  * per raise episode) for one raise from rest, and fires <= 4 * raises over random walks; the drain after the last
  * raise ends (no storm).
+ *
+ * M4 (L165, D-ARM64-FIRSTFRAME-HANG-RESIDUAL, 2026-12-20): consumer independence.  Reference contract: QEMU
+ * hw/vmapple/vmapple.c gives the stock GPU and the stock IOSurface mapper SEPARATE interrupt lines (irqmap
+ * VMAPPLE_APV_GFX 0x11, VMAPPLE_APV_IOSFC 0x10; apple-gfx-mmio.m irq_gfx / irq_iosfc), so a GPU event source that
+ * stays disabled (its work-loop action does not end) cannot keep a mapper completion from being delivered.  With
+ * the one shared level INTx (SPI 0x25: XNU IOSharedInterruptController keeps the parent disabled while
+ * vectorsEnabled != vectorsRegistered, xnu-12377.121.6 IOInterruptController.cpp:845-849) it can: M4 is RED by
+ * design until each stock consumer has its own line.  M4b (expected GREEN) shows that the same completion is
+ * delivered once the GPU action ends, so M4's loss is the cross-consumer gating, not a host-side loss.
  */
 #define _GNU_SOURCE
 #include "pvg-intx.h"
@@ -402,6 +411,58 @@ static void m3_random(unsigned seeds, unsigned raises)
     CHECK(unbounded == 0, "M3c every drain ends (%u unbounded)", unbounded);
 }
 
+/* Drive every step except the GPU action (a GPU work loop whose action does not end) until nothing is left. */
+static void drain_without_gpu_action(Model *m)
+{
+    for (unsigned steps = 0; steps < 10000; steps++) {
+        if (deliverable(m)) {
+            cpu_take(m);
+        } else if (m->resample) {
+            qdev_resample(m);
+        } else if (action_due(m, C_MAPPER)) {
+            run_action(m, C_MAPPER);
+        } else {
+            return;
+        }
+    }
+}
+
+/* M4: a GPU event source left disabled must not starve a mapper completion (reference: separate lines) */
+static void m4_stuck_gpu_consumer(void)
+{
+    Model m;
+    uint64_t fires_before;
+
+    model_init(&m);
+    dev_gpu_event(&m);                   /* a GPU stamp; the line asserts */
+    cpu_take(&m);                        /* both IES disable and signal; the parent is soft-disabled; EOI */
+    CHECK(action_due(&m, C_GPU) && m.src_soft[C_GPU], "M4 precondition: the GPU event source is disabled and its "
+          "action is pending");
+    drain_without_gpu_action(&m);        /* UNMASK; the mapper action runs and re-enables the mapper source */
+    CHECK(!m.src_soft[C_MAPPER], "M4 precondition: the mapper event source is enabled again");
+    fires_before = m.fires;
+    dev_mapper_completion(&m);           /* the first mapper ring completion (MAP surface id=1) */
+    drain_without_gpu_action(&m);
+    CHECK(!lost_mapper(&m), "M4 a mapper completion is delivered while the GPU event source stays disabled "
+          "(reference: vmapple irq_iosfc 0x10 is not irq_gfx 0x11): saved %llu ring %llu, fires after the completion "
+          "%llu (dropped on the disabled parent %llu), parent soft=%d hard=%d enabled=%d, vectorsEnabled %d of %d",
+          (unsigned long long)m.mapper_saved, (unsigned long long)m.ring_rd,
+          (unsigned long long)(m.fires - fires_before), (unsigned long long)m.dropped, m.soft, m.hard, m.enabled,
+          m.vectors_enabled, m.vectors_registered);
+
+    /* M4b: the GPU action ends; the same completion is then delivered (the loss above is the gating) */
+    run_action(&m, C_GPU);
+    for (int i = 0; i < 64; i++) {
+        unsigned none = 0;
+
+        if (!step(&m, &none)) {
+            break;
+        }
+    }
+    CHECK(!lost_mapper(&m) && !lost_gpu(&m), "M4b once the GPU action ends the completion is delivered (saved %llu "
+          "ring %llu)", (unsigned long long)m.mapper_saved, (unsigned long long)m.ring_rd);
+}
+
 int main(void)
 {
 #ifdef PVG_MODEL_MAIN
@@ -412,6 +473,7 @@ int main(void)
     m1_scripted();
     m2_single_raise(3000);
     m3_random(3000, 40);
+    m4_stuck_gpu_consumer();
     printf("pvg_intx_xnu_model_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
