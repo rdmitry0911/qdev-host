@@ -542,6 +542,36 @@ def _report_int(rep: dict, key: str) -> int:
     except ValueError:
         raise QdevError(f"device-backend: the field {key}={v!r} is not an integer")
 
+def _control_identity(control_path):
+    """r4: the control socket file's identity (st_dev, st_ino, st_ctime_ns).  A qdev-host process unlinks the path
+    and binds its own socket (qdev-host.c setup_control 3100), and sets its one plugin device up once (load_plugin,
+    its setup call 713, runs once from main 4824; uniq-vgpu refuses a second device, uniq-vgpu.c 4974), so a
+    restarted process, another device instance, has another identity; None if it cannot be read."""
+    try:
+        st = os.stat(str(control_path))
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_ctime_ns)
+
+def _previous_library_serves(control_path, rep0: dict, prev_path, ident0) -> bool:
+    """r4 (PIN-0, coordinator ruling 2026-12-20): after "err reload: <errno> (...)", is the device unchanged, i.e. the
+    previous library serves as before the reload?  True only if ALL hold, on a report read now:
+      (0) the same control socket as before the reload (_control_identity, taken after the read): the same process;
+      (1) exactly one device_available=1 in the structured prefix (a duplicate raises in the parser);
+      (2) path= equal to the rollback target;
+      (3) reloads= equal to rep0's, both present and integers.  uniq-vgpu increments reload_count only at its RELOAD OK
+          terminal (uniq-vgpu.c 7834, which returns 0); a refusal before any change and its own ROLLBACK OK (7786,
+          which sets qmu_path back and returns the error) leave it, so a switch, even to new contents at the same
+          path, changes it.
+    Any read failure, timeout or ambiguity: False (the rollback, as before)."""
+    try:
+        rep = device_backend(control_path)
+        same = ident0 is not None and _control_identity(control_path) == ident0
+        return bool(same and prev_path and rep.get("device_available") == "1" and rep.get("path") == prev_path
+                    and _report_int(rep, "reloads") == _report_int(rep0, "reloads"))
+    except Exception:   # noqa: BLE001 - unreadable, refused, ambiguous or not an integer: the state is unknown
+        return False
+
 def _reload_acked(reply: str, path: str) -> bool:
     """r4: qdev-host's reload success reply for PATH, "ok reloaded PATH[ (reset)][ (recovery)][ (vCPUs ...)]"
     (reload_reply); any other line, a bare "ok" among them, is not a success"""
@@ -594,10 +624,12 @@ def device_reload(control_path, path: str, reset: bool = True,
     reply other than "ok reloaded PATH ..." is not a success (_reload_acked), for the reload and for the rollback.
     PIN-0 (L162): after "err reload: <errno> (...)" (the plugin's reload ran and refused or failed; the errno does not
     name the outcome: uniq-vgpu's willSuspend refusal and scaler drain return -EBUSY before any change) the plugin's
-    report decides: exactly one device_available=1 and path= the rollback target (refused before any change, or the
-    plugin's own ROLLBACK OK) -> raise, no rollback, since reloading the library that serves would hand its state over
-    to itself again; any other state (device_available=0 among them) or an unreadable one -> the rollback."""
+    report decides (_previous_library_serves): the same process, exactly one device_available=1, path= the rollback
+    target and reloads= unchanged (refused before any change, or the plugin's own ROLLBACK OK) -> raise, no rollback,
+    since reloading the library that serves would hand its state over to itself again; any other state
+    (device_available=0 among them) or an unreadable one -> the rollback."""
     out = []
+    ident0 = _control_identity(control_path)   # the process the reload goes to (r4, _previous_library_serves)
     envelope_before = device_abi(control_path)
     rep0 = device_backend(control_path)
     prev_path = rep0.get("path")
@@ -632,17 +664,12 @@ def device_reload(control_path, path: str, reset: bool = True,
         # refused before the plugin's reload was called: nothing changed, nothing to roll back (a rollback here
         # would race another reload, or reload the unchanged library)
         raise QdevError(f"device-reload: {reply} (nothing changed: no rollback)")
-    if reply.startswith("err reload: "):
-        # r4 (PIN-0): the plugin's reload ran and did not succeed; its report says whether the previous library still
-        # serves an available device (nothing to roll back) or not (the rollback below; device_available=0: qdev-host
-        # admits it as a recovery)
-        try:
-            rep_e = device_backend(control_path)
-        except Exception:   # noqa: BLE001 - an unreadable, refused or ambiguous report: the state is unknown
-            rep_e = None
-        if rep_e is not None and rep_e.get("device_available") == "1" and rep_e.get("path") == prev_path:
-            raise QdevError(f"device-reload: {reply} (the previous library {prev_path} still serves, the device "
-                            "is available: no rollback)")
+    if reply.startswith("err reload: ") and _previous_library_serves(control_path, rep0, prev_path, ident0):
+        # r4 (PIN-0): the plugin's reload ran and did not succeed, and its report shows the device unchanged (the same
+        # process, available, the previous library, no switch counted); otherwise the rollback below
+        # (device_available=0: qdev-host admits it as a recovery)
+        raise QdevError(f"device-reload: {reply} (the previous library {prev_path} still serves, unchanged: "
+                        "no rollback)")
     reload_ok = _reload_acked(reply, path)
     if reload_ok:
         out.append(f"backend reloaded in process: {reply[len('ok'):].strip()}")
