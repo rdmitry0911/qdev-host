@@ -428,7 +428,10 @@ def device_control(vmid: int, dev_id: str) -> Path:
 # ---------------------------------------------- qdev-host control socket client
 def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
     """Send one command line to a qdev-host --control socket and return its one
-    reply line (without the trailing newline). Raises QdevError on failure."""
+    reply line (without the trailing newline). Raises QdevError on failure.
+    D-L165-RECOVERY-FLAG r4 (REWORK 20261220T012941Z): qdev-host ends every reply with a newline (ctl_reply), so a
+    reply is complete only with it: EOF before it (some bytes or none) is no reply, a QdevNoReplyError like a timeout
+    after connecting, never the bytes received."""
     control_path = str(control_path)
     if not os.path.exists(control_path):
         raise QdevError(f"control socket not found: {control_path} "
@@ -444,7 +447,8 @@ def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
         while b"\n" not in buf:
             chunk = s.recv(4096)
             if not chunk:
-                break
+                raise QdevNoReplyError(f"control socket {control_path}: the connection closed before a complete "
+                                       f"reply line ({len(buf)} byte(s) without its newline)")
             buf += chunk
         return buf.decode(errors="replace").split("\n", 1)[0].strip()
     except OSError as e:
@@ -527,18 +531,29 @@ def device_backend(control_path) -> dict:
     return _parse_backend_report(reply)
 
 def _report_int(rep: dict, key: str) -> int:
-    """A counter of a parsed backend report (absent: 0, as before); a value that is not an integer raises QdevError"""
-    v = rep.get(key, "0")
+    """A REQUIRED counter of a parsed backend report (one the health gate compares).  D-L165-RECOVERY-FLAG r4 (REWORK
+    20261220T012941Z): absent, it is an ambiguous report, a QdevError (a failed health check after the reload), never
+    a 0; a value that is not an integer raises QdevError"""
+    if key not in rep:
+        raise QdevError(f"device-backend: ambiguous report: the required field {key} is missing")
+    v = rep[key]
     try:
         return int(v)
     except ValueError:
         raise QdevError(f"device-backend: the field {key}={v!r} is not an integer")
 
+def _reload_acked(reply: str, path: str) -> bool:
+    """r4: qdev-host's reload success reply for PATH, "ok reloaded PATH[ (reset)][ (recovery)][ (vCPUs ...)]"
+    (reload_reply); any other line, a bare "ok" among them, is not a success"""
+    head = f"ok reloaded {path}"
+    return reply == head or reply.startswith(head + " ")
+
 # D-L165-RECOVERY-FLAG r3 (coordinator ruling 2026-12-20): qdev-host's reload replies given before the plugin's reload
 # is called (qdev-host.c at lane head 83eacb4).  They change nothing, so device_reload raises and does NOT roll back:
 # after "busy" a rollback races the other reload (if it finished in between, PREV would go over it), and after the
 # others it would reload the unchanged library (with --reset: a guest-visible reset for nothing).  Every other err
-# reply ("err reload: <errno>" 2663, "... VM left paused" 2695: the plugin's reload ran) is rolled back.
+# reply ("err reload: <errno>" 2663, "... VM left paused" 2695: the plugin's reload ran) is rolled back, unless the
+# plugin's report after it shows the previous library still serving (r4, device_reload).
 _RELOAD_NO_CHANGE = (
     "err reload refused",                # 2876 unflushed hand-over, 2884 RELOAD-LIVE-REINIT, 2903 vCPUs running,
                                          # 2674 QMP stop failed (also the thread failure, 2718)
@@ -571,17 +586,30 @@ def device_reload(control_path, path: str, reset: bool = True,
     (_RELOAD_NO_CHANGE: refused, busy, quiesce refused, ...): a reload that got no reply (QdevNoReplyError), and a
     post-reload envelope or report
     that is unreadable, refused, ambiguous (a duplicate field) or not an integer, are FAILED health checks.  Before
-    the reload, any such error raises QdevError and sends nothing."""
+    the reload, any such error raises QdevError and sends nothing.
+    r4 (REWORK 20261220T012941Z): a reply cut off before its newline is no reply (control_cmd); a REQUIRED field
+    (qmu_errors, gpu_restarts, and handshake_gen under --reset: the ones the gate compares) missing from a report is
+    an ambiguous report (_report_int), so before the reload it raises and after it it is a failed health check; the
+    rollback target (path=) is required when the rollback is; reloads and banner are only displayed (optional).  A
+    reply other than "ok reloaded PATH ..." is not a success (_reload_acked), for the reload and for the rollback.
+    PIN-0 (L162): after "err reload: <errno> (...)" (the plugin's reload ran and refused or failed; the errno does not
+    name the outcome: uniq-vgpu's willSuspend refusal and scaler drain return -EBUSY before any change) the plugin's
+    report decides: exactly one device_available=1 and path= the rollback target (refused before any change, or the
+    plugin's own ROLLBACK OK) -> raise, no rollback, since reloading the library that serves would hand its state over
+    to itself again; any other state (device_available=0 among them) or an unreadable one -> the rollback."""
     out = []
     envelope_before = device_abi(control_path)
     rep0 = device_backend(control_path)
     prev_path = rep0.get("path")
-    reloads0 = _report_int(rep0, "reloads")
-    gen0 = _report_int(rep0, "handshake_gen")
+    if rollback and not prev_path:
+        raise QdevError("device-reload: the backend report names no library (path=): no rollback target; "
+                        "nothing sent")
+    gen0 = _report_int(rep0, "handshake_gen") if reset else None   # compared only under --reset
     errs0 = _report_int(rep0, "qmu_errors")
     gpur0 = _report_int(rep0, "gpu_restarts")
     out.append(f"pre-reload: envelope={envelope_before.split()[0] if envelope_before else '?'} "
-               f"reloads={reloads0} handshake_gen={gen0} qmu_errors={errs0} prev={prev_path}")
+               f"reloads={rep0.get('reloads', '?')} handshake_gen={rep0.get('handshake_gen', '?')} "
+               f"qmu_errors={errs0} prev={prev_path}")
 
     # qdev-host refuses a reload while a guest is attached (the re-created backend Session
     # does not carry the guest-programmed device state: RELOAD-LIVE-REINIT) unless the
@@ -604,7 +632,18 @@ def device_reload(control_path, path: str, reset: bool = True,
         # refused before the plugin's reload was called: nothing changed, nothing to roll back (a rollback here
         # would race another reload, or reload the unchanged library)
         raise QdevError(f"device-reload: {reply} (nothing changed: no rollback)")
-    reload_ok = reply.startswith("ok")
+    if reply.startswith("err reload: "):
+        # r4 (PIN-0): the plugin's reload ran and did not succeed; its report says whether the previous library still
+        # serves an available device (nothing to roll back) or not (the rollback below; device_available=0: qdev-host
+        # admits it as a recovery)
+        try:
+            rep_e = device_backend(control_path)
+        except Exception:   # noqa: BLE001 - an unreadable, refused or ambiguous report: the state is unknown
+            rep_e = None
+        if rep_e is not None and rep_e.get("device_available") == "1" and rep_e.get("path") == prev_path:
+            raise QdevError(f"device-reload: {reply} (the previous library {prev_path} still serves, the device "
+                            "is available: no rollback)")
+    reload_ok = _reload_acked(reply, path)
     if reload_ok:
         out.append(f"backend reloaded in process: {reply[len('ok'):].strip()}")
 
@@ -617,7 +656,7 @@ def device_reload(control_path, path: str, reset: bool = True,
                              timeout=60.0)
         except QdevError as e:
             raise QdevError(f"device-reload: rollback to {prev_path} FAILED: {e}")
-        if not rb.startswith("ok"):
+        if not _reload_acked(rb, prev_path):
             raise QdevError(f"device-reload: rollback to {prev_path} FAILED: {rb}")
         out.append(f"rolled back to {prev_path}: {rb[len('ok'):].strip()}")
 
@@ -630,7 +669,7 @@ def device_reload(control_path, path: str, reset: bool = True,
         envelope_after = device_abi(control_path)
         rep1 = device_backend(control_path)
         errs1 = _report_int(rep1, "qmu_errors")
-        gen1 = _report_int(rep1, "handshake_gen")
+        gen1 = _report_int(rep1, "handshake_gen") if reset else None
         gpur1 = _report_int(rep1, "gpu_restarts")
     except Exception as e:   # noqa: BLE001 - every exit after the reload was sent goes through the rollback
         _rollback(f"post-reload health check failed: {e}")
@@ -647,7 +686,8 @@ def device_reload(control_path, path: str, reset: bool = True,
     if problems:
         _rollback("; ".join(problems))
         return out
-    out.append(f"HEALTH-GATE PASS: envelope frozen, handshake_gen {gen0}->{gen1}, "
+    out.append(f"HEALTH-GATE PASS: envelope frozen, "
+               f"handshake_gen {rep0.get('handshake_gen', '?')}->{rep1.get('handshake_gen', '?')}, "
                f"0 new QMU errors, gpuRestart delta {gpur1 - gpur0} (<= {expect_gpurestart})")
     out.append(f"backend now: {rep1.get('banner', '?')}")
     return out
