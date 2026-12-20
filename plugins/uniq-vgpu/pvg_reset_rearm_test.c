@@ -86,7 +86,13 @@
  *        as a QMetal refusal): the recovery completes, and the plugin's accepted slot and the successor's port equal
  *        (a)'s; one ERROR line naming the dropped request;
  *   SR-10 the quit stop of an unavailable device whose Session is gone is terminal too: refused -ENODEV, counted,
- *        nothing kept.
+ *        nothing kept;
+ *   SR-11 (r2, audit REWORK 20261220T030727Z) recovery attempts that fail after their slot replay (at the worker
+ *        restart) settle nothing, whether their Session refused or accepted the kept requests: the requests stay kept,
+ *        the accepted slots unchanged, no terminal line (one INFO line per kept request); the attempt that recovers
+ *        the device applies them;
+ *   SR-12 a kept attach refused by a failed attempt and then by the recovering one: one ERROR line, at the recovery,
+ *        and the slot keeps its accepted display.
  *
  * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
  * reload exit is one of: RELOAD OK (the successor serves), ROLLBACK OK (the previous library re-created and resumed
@@ -1449,6 +1455,154 @@ static void slot_request_quit_case(void)
     reload_device_end(s);
 }
 
+/* SR-11 / SR-12 helper: the kept requests and the accepted slots, unchanged by a failed recovery attempt (slot 1 the
+ * kept 1280 replacement over its accepted 32-wide display, slot 2 the kept 1600 attach over no display, slot 3 the
+ * kept detach over its accepted display) */
+static bool sr_retry_kept_intact(PvgState *s)
+{
+    return s->slot_kept_valid[1] && s->slot_kept[1].attached && s->slot_kept[1].modes[0].width == 1280 &&
+           s->slots[1].attached && s->slots[1].modes[0].width == 32 &&
+           s->slot_kept_valid[2] && s->slot_kept[2].attached && s->slot_kept[2].modes[0].width == 1600 &&
+           !s->slots[2].attached &&
+           s->slot_kept_valid[3] && !s->slot_kept[3].attached && s->slots[3].attached;
+}
+
+/* the terminal lines of a kept request (applied, attached, dropped) from MARK */
+static unsigned sr_terminal_lines(PvgState *s, unsigned mark)
+{
+    return log_count_from(s, mark, "kept while the device was unavailable is attached") +
+           log_count_from(s, mark, "the detach kept while the device was unavailable is applied") +
+           log_count_from(s, mark, "the display kept while the device was unavailable could not be attached");
+}
+
+/* D-L165-SLOT-REATTACH r2 (audit REWORK 20261220T030727Z): a recovery attempt that fails after its slot replay (here
+ * at the worker restart, stage=worker_restart) settles nothing.  The kept requests stay kept and the accepted slots
+ * stay as they were, whatever that attempt's Session did with them (accepted or refused), and no terminal line is
+ * logged; the reload that recovers the device (the ruled retry point) applies them.
+ *   SR-11 attempt 1: slot 1's kept attach refused by the replay (the production hook), slot 2's attach and slot 3's
+ *         detach accepted by it, then the worker restart fails: nothing settled; attempt 2: all accepted, the worker
+ *         restart fails again: nothing settled; attempt 3 recovers: every kept request applied as a normal one, one
+ *         terminal line each, no display ERROR;
+ *   SR-12 a kept attach refused by a failed attempt, then by the recovering one: exactly one ERROR line, at the
+ *         recovery (SR-9b's single terminal ERROR), the slot keeps its accepted display (SR-9a's fallback). */
+static void slot_request_retry_cases(void)
+{
+    PvgState *s = reload_device();
+    unsigned mark;
+    int rc, r1, r2, r3;
+
+    s->display_ports = 4;            /* slots 1..3: 1 and 3 hold an accepted display, 2 none */
+    s->slots[3] = s->slots[1];
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && sr_port(s, "stub_succ_slot_width", 1) == 32 && sr_port(s, "stub_succ_slot_attached", 2) == 0 &&
+                 sr_port(s, "stub_succ_slot_attached", 3) == 1,
+             "SR-11 setup: the Session replays slots 1 (width %u) and 3 (%u), not 2 (%u)",
+             sr_port(s, "stub_succ_slot_width", 1), sr_port(s, "stub_succ_slot_attached", 3),
+             sr_port(s, "stub_succ_slot_attached", 2));
+    sr_unavailable(s, "SR-11 setup");
+    r1 = pvg_display_attach(s, 1, &sr_a);
+    r2 = pvg_display_attach(s, 2, &sr_c);
+    r3 = pvg_display_detach(s, 3);
+    rr_check(r1 == 0 && r2 == 0 && r3 == 0 && sr_retry_kept_intact(s),
+             "SR-11 setup: slot 1 replacement, slot 2 attach, slot 3 detach kept (%d, %d, %d)", r1, r2, r3);
+
+    /* attempt 1: slot 1's kept attach refused, slots 2 and 3 accepted, then the worker restart fails */
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    wt_fail_at = 1;
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    wt_fail_at = 0;
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(rc == -EAGAIN && log_count_from(s, mark, "stage=worker_restart") == 1 &&
+                 log_count_from(s, mark, "phase=device_available") == 0 &&
+                 __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE),
+             "SR-11 attempt 1 fails at the worker restart (%d), the device stays unavailable (%u available)", rc,
+             log_count_from(s, mark, "phase=device_available"));
+    rr_check(sr_port(s, "stub_succ_slot_width", 1) == 32 && sr_port(s, "stub_succ_slot_width", 2) == 1600 &&
+                 sr_port(s, "stub_succ_slot_attached", 3) == 0,
+             "SR-11 attempt 1's Session: slot 1 refused (its accepted 32 attached again: %u), slot 2 accepted (%u), slot 3 "
+             "detached (%u)", sr_port(s, "stub_succ_slot_width", 1), sr_port(s, "stub_succ_slot_width", 2),
+             sr_port(s, "stub_succ_slot_attached", 3));
+    rr_check(sr_retry_kept_intact(s),
+             "SR-11 attempt 1 settles nothing: the kept requests (%d %d %d) and the accepted slots (1: %d width %u, 2: %d, "
+             "3: %d) as before it", s->slot_kept_valid[1], s->slot_kept_valid[2], s->slot_kept_valid[3],
+             s->slots[1].attached, s->slots[1].modes[0].width, s->slots[2].attached, s->slots[3].attached);
+    rr_check(sr_terminal_lines(s, mark) == 0 && log_count_from(s, mark, "[display][ERROR]") == 0 &&
+                 log_count_from(s, mark, "stays kept: this reload did not recover the device") == 3,
+             "SR-11 attempt 1: no terminal line (%u), no display ERROR (%u), one INFO line per kept request (%u)",
+             sr_terminal_lines(s, mark), log_count_from(s, mark, "[display][ERROR]"),
+             log_count_from(s, mark, "stays kept: this reload did not recover the device"));
+
+    /* attempt 2: every kept request accepted by the replay, then the worker restart fails again */
+    mark = log_len(s);
+    wt_fail_at = 1;
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    wt_fail_at = 0;
+    rr_check(rc == -EAGAIN && log_count_from(s, mark, "phase=device_available") == 0 &&
+                 sr_port(s, "stub_succ_slot_width", 1) == 1280 && sr_port(s, "stub_succ_slot_width", 2) == 1600 &&
+                 sr_port(s, "stub_succ_slot_attached", 3) == 0,
+             "SR-11 attempt 2 fails (%d) after its Session accepted every kept request (widths %u, %u; slot 3 %u)", rc,
+             sr_port(s, "stub_succ_slot_width", 1), sr_port(s, "stub_succ_slot_width", 2),
+             sr_port(s, "stub_succ_slot_attached", 3));
+    rr_check(sr_retry_kept_intact(s) && sr_terminal_lines(s, mark) == 0,
+             "SR-11 attempt 2 settles nothing: the kept requests (%d %d %d) and the accepted slots as before, no terminal "
+             "line (%u)", s->slot_kept_valid[1], s->slot_kept_valid[2], s->slot_kept_valid[3],
+             sr_terminal_lines(s, mark));
+
+    /* attempt 3 recovers the device */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "SR-11 attempt 3 recovers the device (%d, available %u)", rc, log_count_from(s, mark, "phase=device_available"));
+    rr_check(sr_port(s, "stub_succ_slot_width", 1) == 1280 && s->slots[1].attached && s->slots[1].modes[0].width == 1280 &&
+                 sr_port(s, "stub_succ_slot_width", 2) == 1600 && s->slots[2].attached &&
+                 s->slots[2].modes[0].width == 1600 && sr_port(s, "stub_succ_slot_attached", 3) == 0 &&
+                 !s->slots[3].attached && !s->slot_kept_valid[1] && !s->slot_kept_valid[2] && !s->slot_kept_valid[3],
+             "SR-11 attempt 3 applies every kept request: slot 1 %u (accepted %u), slot 2 %u (accepted %u), slot 3 empty "
+             "(%u, accepted %d), none still kept (%d %d %d)", sr_port(s, "stub_succ_slot_width", 1),
+             s->slots[1].modes[0].width, sr_port(s, "stub_succ_slot_width", 2), s->slots[2].modes[0].width,
+             sr_port(s, "stub_succ_slot_attached", 3), s->slots[3].attached, s->slot_kept_valid[1], s->slot_kept_valid[2],
+             s->slot_kept_valid[3]);
+    rr_check(log_count_from(s, mark, "kept while the device was unavailable is attached") == 2 &&
+                 log_count_from(s, mark, "the detach kept while the device was unavailable is applied") == 1 &&
+                 log_count_from(s, mark, "[display][ERROR]") == 0,
+             "SR-11 attempt 3: one terminal line per kept request (attached %u, detach %u), no display ERROR (%u)",
+             log_count_from(s, mark, "kept while the device was unavailable is attached"),
+             log_count_from(s, mark, "the detach kept while the device was unavailable is applied"),
+             log_count_from(s, mark, "[display][ERROR]"));
+
+    /* SR-12: a kept attach refused by a failed attempt and by the recovering one */
+    sr_unavailable(s, "SR-12");
+    r1 = pvg_display_attach(s, 1, &sr_d);
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    wt_fail_at = 1;
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    wt_fail_at = 0;
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(r1 == 0 && rc == -EAGAIN && sr_terminal_lines(s, mark) == 0 && s->slot_kept_valid[1] &&
+                 s->slot_kept[1].modes[0].width == 1024 && s->slots[1].modes[0].width == 1280,
+             "SR-12 kept (%d); the failed attempt (%d) refused it and settled nothing: no terminal line (%u), still kept "
+             "(%d, width %u), slot 1's accepted display %u", r1, rc, sr_terminal_lines(s, mark), s->slot_kept_valid[1],
+             s->slot_kept[1].modes[0].width, s->slots[1].modes[0].width);
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1 && !s->slot_kept_valid[1] &&
+                 s->slots[1].attached && s->slots[1].modes[0].width == 1280 &&
+                 sr_port(s, "stub_succ_slot_attached", 1) == 1 && sr_port(s, "stub_succ_slot_width", 1) == 1280,
+             "SR-12 the recovery (%d) refuses it too: dropped (still kept %d), slot 1 keeps its accepted display (%u), "
+             "attached again on the successor (%u, width %u)", rc, s->slot_kept_valid[1], s->slots[1].modes[0].width,
+             sr_port(s, "stub_succ_slot_attached", 1), sr_port(s, "stub_succ_slot_width", 1));
+    rr_check(log_count_from(s, mark, "the display kept while the device was unavailable could not be attached") == 1 &&
+                 log_count_from(s, mark, "[display][ERROR]") == 1,
+             "SR-12 exactly one ERROR line, at the recovery (dropped %u, display ERROR %u)",
+             log_count_from(s, mark, "the display kept while the device was unavailable could not be attached"),
+             log_count_from(s, mark, "[display][ERROR]"));
+    reload_device_end(s);
+}
+
 /* ---- D-L165-AUTONOMOUS-WORK: the autonomous paths of an unavailable device (T-1, A-1 .. A-4, T-R, A-R, T-2) ---- */
 static char lib_noreset[PATH_MAX];
 
@@ -2042,6 +2196,7 @@ int main(int argc, char **argv)
     ingress_cases();
     slot_request_cases();
     slot_request_quit_case();
+    slot_request_retry_cases();
     autonomous_cases();
     worker_cases();
     dispatch_cases();
