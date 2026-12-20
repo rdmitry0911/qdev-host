@@ -188,8 +188,9 @@ class HealthGateTest(unittest.TestCase):
         self.assertTrue(any("HEALTH-GATE FAIL" in o and why in o for o in out), out)
 
     def test_g1_new_error_behind_a_path_word_rolls_back(self):
-        # after the reload the backend reports one new QMU error; a word of its path reads qmu_errors=0
-        out, err = self.reload(report(reloads=2, gen=3, errs=1, path="/x/b qmu_errors=0 c/libmlapi.so"))
+        # after the reload the backend reports one new QMU error; a word of its path reads qmu_errors=0 (PATH-QUOTE r2:
+        # in the producer's canonical form, %20; the same path written raw is an ambiguous report, P-9 / S-11)
+        out, err = self.reload(report(reloads=2, gen=3, errs=1, path=enc("/x/b qmu_errors=0 c/libmlapi.so")))
         self.assert_rolled_back(out, err, "new QMU [ERROR]")
 
     def test_g2_duplicate_field_before_the_reload_sends_no_reload(self):

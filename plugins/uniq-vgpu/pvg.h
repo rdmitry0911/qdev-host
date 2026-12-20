@@ -707,6 +707,8 @@ typedef struct PvgState {
                                     * instance's vtable is live (NULL = none pending) */
     long    qmu_lmid;              /* its link-map namespace id                      */
     char   *qmu_path;             /* path the active instance was loaded from (g_strdup) */
+    bool    report_path_warned;    /* D-L165-PATH-QUOTE: the backend report's path= was "?" because the encoded
+                                    * file name exceeded its bound; WARN logged once (under backing_lock) */
     char    last_reload_error[512]; /* why the last reload was refused before any teardown
                                     * (dlopen / entry-point reason; "" after a good one) */
     uint64_t reload_count;         /* successful in-process reloads so far           */

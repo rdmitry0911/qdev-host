@@ -450,7 +450,10 @@ def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
                 raise QdevNoReplyError(f"control socket {control_path}: the connection closed before a complete "
                                        f"reply line ({len(buf)} byte(s) without its newline)")
             buf += chunk
-        return buf.decode(errors="replace").split("\n", 1)[0].strip()
+        # PATH-QUOTE r2 (audit REWORK 20261220T073327Z finding 2): only the framing newline is removed.  str.strip()
+        # also removed Unicode whitespace that is part of the line, e.g. the U+00A0 that ends a reload target in
+        # "ok reloaded PATH" (qdev-host reload_reply ends right after the path for a plain reload)
+        return buf.decode(errors="replace").split("\n", 1)[0]
     except OSError as e:
         raise (QdevNoReplyError if connected else QdevError)(f"control socket {control_path}: {e}")
     finally:
@@ -493,6 +496,69 @@ def device_swap(control_path, backing: str,
         out.append(f"hot-replugged {dev_id}: guest re-enumerates + re-handshakes")
     return out
 
+def _report_path_byte_encoded(c: str) -> bool:
+    """D-L165-PATH-QUOTE (option E): the bytes the plugin writes %XX in the report's path= value"""
+    return c in "%'" or ord(c) <= 0x20 or ord(c) == 0x7f
+
+
+def _decode_report_path(v: str) -> str:
+    """D-L165-PATH-QUOTE (option E, coordinator GO 2026-12-20): the report's path= value is ONE token, the served
+    file with '%', "'", every byte <= 0x20 and 0x7f written %XX (two upper-case hex digits) and every other byte
+    literal (uniq-vgpu pvg_report_path_escape).  Decoded here.  Any other form - a '%' without two upper-case hex
+    digits, an encoding of a byte written literally, an unencoded byte of that set - is not the producer's: an
+    ambiguous report (QdevError), never a guessed path."""
+    out = []
+    i = 0
+    while i < len(v):
+        c = v[i]
+        if c == "%":
+            h = v[i + 1:i + 3]
+            if len(h) != 2 or any(x not in "0123456789ABCDEF" for x in h) or \
+                    not _report_path_byte_encoded(chr(int(h, 16))):
+                raise QdevError(f"device-backend: ambiguous report: path= value {v!r} is not the report's encoding")
+            out.append(chr(int(h, 16)))
+            i += 3
+            continue
+        if _report_path_byte_encoded(c):
+            raise QdevError(f"device-backend: ambiguous report: path= value {v!r} holds an unencoded {c!r}")
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _rollback_target_unsendable(path: str) -> bool:
+    """D-L165-PATH-QUOTE: the decoded rollback target cannot be sent as the reload verb's one argument: qdev-host
+    splits the verb on " \\t" and a newline ends the command; the other control bytes and 0x7f are refused with them
+    (fail closed), and U+FFFD means the reply's bytes were not UTF-8 (control_cmd decodes with errors="replace"), so
+    the file name is not known"""
+    return any(ord(c) <= 0x20 or ord(c) == 0x7f or c == "\ufffd" for c in path)
+
+
+# PATH-QUOTE r2: the report's token form after path= (the producer's irq_* tokens, then the quoted values)
+_REPORT_PLAIN_TOKEN = re.compile(r"[a-z][a-z0-9_]*=[0-9A-Za-z_.:+?-]*")
+_REPORT_QUOTED_TOKEN = re.compile(r"[a-z][a-z0-9_]*='")
+
+
+def _check_path_field_boundary(rest) -> None:
+    """PATH-QUOTE r2 (audit REWORK 20261220T073327Z finding 1): the path= field runs to the next token boundary, the
+    next token of the report's token form: KEY=VALUE (KEY [a-z][a-z0-9_]*, a plain VALUE: no '/', '%', quote or
+    space; the producer's irq_* counters) or KEY='... (the first quoted value; the structured part ends there).
+    REST: the tokens after the path= token, up to that first quoted one.  A word there that has neither form is part
+    of the path= value written with a raw space, which the producer never writes (option E encodes it %20): the
+    value cannot be known, so the report is ambiguous (QdevError), never its first word taken as the path.  Not
+    detectable here: a raw space followed only by words that have the token form (e.g. "/x/a b=1"); the producer
+    never writes it."""
+    for tok in rest:
+        if "'" in tok:
+            if not _REPORT_QUOTED_TOKEN.match(tok):
+                raise QdevError(f"device-backend: ambiguous report: the path= field holds a raw space (the word "
+                                f"{tok!r} before the quoted values is no report token)")
+            return
+        if not _REPORT_PLAIN_TOKEN.fullmatch(tok):
+            raise QdevError(f"device-backend: ambiguous report: the path= field holds a raw space (the word {tok!r} "
+                            "after it is no report token)")
+
+
 def _parse_backend_report(reply: str) -> dict:
     """Parse the qdev-host 'backend' reply ("ok key=value ... path=... banner='...'").
 
@@ -503,12 +569,22 @@ def _parse_backend_report(reply: str) -> dict:
     word, as before), "banner" the quoted banner (as before).
     r3 (REWORK 20261220T010202Z): the prefix boundary is found on the report's original tokens, and the banner (a
     diagnostic) is read independently: from the first banner=' that starts a token, to the end of the report less a
-    final quote (as before).  A banner marker inside a token never shortens that token into a field."""
+    final quote (as before).  A banner marker inside a token never shortens that token into a field.
+    D-L165-PATH-QUOTE (option E): "path" is the path= token's value DECODED (_decode_report_path; a malformed one
+    raises QdevError); "?" (no library, or one whose encoding exceeds the report's bound) gives no "path".  Tokens are
+    split on the space alone, as the producer joins them and qdev-host's readers split them: str.split() would also
+    split a literal non-ASCII space (U+00A0 ...) inside the path= value.
+    r2 (audit REWORK 20261220T073327Z finding 1): the path= field is validated whole, to the next token boundary
+    (_check_path_field_boundary): a raw space inside it raises QdevError.  The reply is trimmed of spaces only."""
     out = {}
-    s = reply[len("ok"):].strip() if reply.startswith("ok") else reply
-    for tok in s.split():
+    s = reply[len("ok"):].strip(" ") if reply.startswith("ok") else reply
+    toks = [t for t in s.split(" ") if t]
+    for i, tok in enumerate(toks):
         if tok.startswith("path="):
-            out["path"] = tok[len("path="):]
+            _check_path_field_boundary(toks[i + 1:])
+            v = tok[len("path="):]
+            if v != "?":
+                out["path"] = _decode_report_path(v)
             break
         if "'" in tok:
             break
@@ -636,6 +712,11 @@ def device_reload(control_path, path: str, reset: bool = True,
     if rollback and not prev_path:
         raise QdevError("device-reload: the backend report names no library (path=): no rollback target; "
                         "nothing sent")
+    if rollback and _rollback_target_unsendable(prev_path):
+        # D-L165-PATH-QUOTE: the decoded file cannot be the reload verb's one argument (qdev-host splits the verb on
+        # " \t"): a rollback to it would reload another path; refused before anything is sent, as a missing target
+        raise QdevError(f"device-reload: the rollback target {prev_path!r} cannot be sent on the reload verb (a byte "
+                        "<= 0x20 or 0x7f, or one the control reply did not carry as UTF-8); nothing sent")
     gen0 = _report_int(rep0, "handshake_gen") if reset else None   # compared only under --reset
     errs0 = _report_int(rep0, "qmu_errors")
     gpur0 = _report_int(rep0, "gpu_restarts")
