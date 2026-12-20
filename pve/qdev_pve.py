@@ -534,29 +534,31 @@ def _rollback_target_unsendable(path: str) -> bool:
     return any(ord(c) <= 0x20 or ord(c) == 0x7f or c == "\ufffd" for c in path)
 
 
-# PATH-QUOTE r2: the report's token form after path= (the producer's irq_* tokens, then the quoted values)
-_REPORT_PLAIN_TOKEN = re.compile(r"[a-z][a-z0-9_]*=[0-9A-Za-z_.:+?-]*")
-_REPORT_QUOTED_TOKEN = re.compile(r"[a-z][a-z0-9_]*='")
+# PATH-QUOTE r3 (audit REWORK 20261220T074955Z): the producer's fixed text after the path= value (uniq-vgpu.c
+# pvg_backend_report "... path=%s %s banner='%s' ...", the %s after it pvg-intx.c pvg_irq_line_irq_report
+# "irq_msi_disabled_raises=%" PRIu64)
+_REPORT_PATH_SUFFIX = re.compile(r" irq_msi_disabled_raises=[0-9]+ banner='")
 
 
-def _check_path_field_boundary(rest) -> None:
-    """PATH-QUOTE r2 (audit REWORK 20261220T073327Z finding 1): the path= field runs to the next token boundary, the
-    next token of the report's token form: KEY=VALUE (KEY [a-z][a-z0-9_]*, a plain VALUE: no '/', '%', quote or
-    space; the producer's irq_* counters) or KEY='... (the first quoted value; the structured part ends there).
-    REST: the tokens after the path= token, up to that first quoted one.  A word there that has neither form is part
-    of the path= value written with a raw space, which the producer never writes (option E encodes it %20): the
-    value cannot be known, so the report is ambiguous (QdevError), never its first word taken as the path.  Not
-    detectable here: a raw space followed only by words that have the token form (e.g. "/x/a b=1"); the producer
-    never writes it."""
-    for tok in rest:
-        if "'" in tok:
-            if not _REPORT_QUOTED_TOKEN.match(tok):
-                raise QdevError(f"device-backend: ambiguous report: the path= field holds a raw space (the word "
-                                f"{tok!r} before the quoted values is no report token)")
-            return
-        if not _REPORT_PLAIN_TOKEN.fullmatch(tok):
-            raise QdevError(f"device-backend: ambiguous report: the path= field holds a raw space (the word {tok!r} "
-                            "after it is no report token)")
+def _report_path_field(s: str, start: int) -> str:
+    """PATH-QUOTE r3 (audit REWORK 20261220T074955Z): the raw path= value of the report S, whose value starts at
+    offset START: the text up to the LAST occurrence of the producer's fixed suffix " irq_msi_disabled_raises=<digits>
+    banner='" (_REPORT_PATH_SUFFIX).  The producer encodes every space of the value (option E), so a value holding a
+    raw space - whatever its later words look like ("/opt/Previous b=1", a duplicate of the real irq field) - is not
+    its form; nor is a path= field without that suffix after it, or an empty value.  Each is an ambiguous report
+    (QdevError), never a first word taken as the path.  Read up to the last suffix, a suffix text inside the quoted
+    values (any banner) makes the value hold raw spaces: refused, fail closed."""
+    last = None
+    for last in _REPORT_PATH_SUFFIX.finditer(s, start):
+        pass
+    if last is None:
+        raise QdevError("device-backend: ambiguous report: the path= field is not followed by the producer's "
+                        "irq_msi_disabled_raises=<n> banner='...'")
+    v = s[start:last.start()]
+    if not v or " " in v:
+        raise QdevError(f"device-backend: ambiguous report: the path= field {v!r} is empty or holds a raw space "
+                        "(the producer encodes it)")
+    return v
 
 
 def _parse_backend_report(reply: str) -> dict:
@@ -575,14 +577,15 @@ def _parse_backend_report(reply: str) -> dict:
     split on the space alone, as the producer joins them and qdev-host's readers split them: str.split() would also
     split a literal non-ASCII space (U+00A0 ...) inside the path= value.
     r2 (audit REWORK 20261220T073327Z finding 1): the path= field is validated whole, to the next token boundary
-    (_check_path_field_boundary): a raw space inside it raises QdevError.  The reply is trimmed of spaces only."""
+    (r3: _report_path_field): a raw space inside it raises QdevError.  The reply is trimmed of spaces only.
+    PATH-QUOTE r3 (audit REWORK 20261220T074955Z): the path= value runs to the producer's fixed suffix
+    (_report_path_field), not to the next word that has a token form."""
     out = {}
     s = reply[len("ok"):].strip(" ") if reply.startswith("ok") else reply
-    toks = [t for t in s.split(" ") if t]
-    for i, tok in enumerate(toks):
+    for m in re.finditer(r"[^ ]+", s):
+        tok = m.group(0)
         if tok.startswith("path="):
-            _check_path_field_boundary(toks[i + 1:])
-            v = tok[len("path="):]
+            v = _report_path_field(s, m.start() + len("path="))
             if v != "?":
                 out["path"] = _decode_report_path(v)
             break
