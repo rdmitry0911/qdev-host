@@ -22,7 +22,9 @@ independently of the structured prefix, whose boundary is found on the original 
 r4 (REWORK 20261220T012941Z): ClientTest and SocketReloadTest run the PRODUCTION control_cmd against real unix-socket
 peers (Peer: one scripted reply per connection, written as given, so with or without the newline that qdev-host ends
 every reply with): EOF before that newline is no reply; a required health field missing is a failed health check, not
-a 0.  PIN-0 (L162): after a plugin refusal ("err reload: <errno> (...)") the report decides whether to roll back.
+a 0.  PIN-0 (L162): after a plugin refusal ("err reload: <errno> (...)") the report decides whether to roll back;
+coordinator ruling 2026-12-20: no rollback only with the same process (socket identity), exactly one
+device_available=1, path= PREV and reloads= unchanged (uniq-vgpu.c 7834, the only increment).
 """
 import importlib.machinery, importlib.util, os, shutil, socket, sys, tempfile, threading, unittest
 
@@ -105,15 +107,24 @@ class HealthGateTest(unittest.TestCase):
             return r
 
         self.Q.control_cmd = control_cmd
+        # r4: the control socket's identity, in call order (the last one repeated): before the reload, then after
+        # the post-err report read; one process unless a test says otherwise
+        self.ident = [("dev", 1, 0)]
 
-    def reload(self, rep1, reload=None, abi=None, rep0=None, reset=True):
-        """device_reload NEW with FLAGS (without --reset when reset is False); (its progress lines or None, the
-        exception it raised or None)"""
+        def control_identity(path):
+            return self.ident.pop(0) if len(self.ident) > 1 else self.ident[0]
+
+        self.Q._control_identity = control_identity
+
+    def reload(self, rep1, reload=None, abi=None, rep0=None, reset=True, new=None):
+        """device_reload NEW (or new) with FLAGS (without --reset when reset is False); (its progress lines or None,
+        the exception it raised or None)"""
+        new = new or self.NEW
         self.script = {"abi": abi or ["ok envelope-1 test-plugin 0.1"],
                        "backend": [rep0 or report(reloads=1, gen=2, errs=0, path=self.PREV), rep1],
-                       "reload": reload or [f"ok reloaded {self.NEW} (reset)", f"ok reloaded {self.PREV} (reset)"]}
+                       "reload": reload or [f"ok reloaded {new} (reset)", f"ok reloaded {self.PREV} (reset)"]}
         try:
-            return self.Q.device_reload("/ctl", self.NEW, reset=reset, allow_unflushed=True), None
+            return self.Q.device_reload("/ctl", new, reset=reset, allow_unflushed=True), None
         except Exception as e:   # noqa: BLE001 - which exception escaped is part of the result
             return None, e
 
@@ -237,38 +248,74 @@ class HealthGateTest(unittest.TestCase):
                 self.assertIsNone(err, err)
                 self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
 
-    def test_g21_plugin_refusal_with_the_previous_library_serving_no_rollback(self):
-        # r4 (PIN-0, L162): the plugin's own refusals reach qdev-host's generic reply (2663) "err reload: <errno>
-        # (<last_reload_error>)"; its errno names no outcome (EBUSY: willSuspend refused, uniq-vgpu.c 7692, or the
-        # scaler drain, 3373; EINVAL: a malformed target, 7576), so the plugin's report after the reply decides:
-        # device_available=1 and path= the previous library (refused before any change, or the plugin's own
-        # ROLLBACK OK, 7786) -> raise, no rollback (a rollback would hand the unchanged library's state over to
+    def assert_unchanged_no_rollback(self, reply, new=None):
+        """the report after REPLY shows the device unchanged: device_reload raises a QdevError that carries the reply
+        and "no rollback", and sends no further reload"""
+        new = new or self.NEW
+        out, err = self.reload(report(reloads=1, gen=2, path=self.PREV), reload=[reply, f"ok reloaded {self.PREV}"],
+                               new=new)
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertIn(reply, str(err))
+        self.assertIn("no rollback", str(err))
+        self.assertEqual(self.sent, ["abi", "backend", f"reload {new}{self.FLAGS}", "backend"])
+
+    def test_g21_plugin_refusal_before_any_change_no_rollback(self):
+        # (a) r4 (PIN-0, L162; coordinator ruling 2026-12-20): the plugin's own refusals reach qdev-host's generic
+        # reply (2663) "err reload: <errno> (<last_reload_error>)", and the errno names no outcome (EBUSY: willSuspend
+        # refused, uniq-vgpu.c 7692, or the scaler drain, 3373; EINVAL: a malformed target, 7576).  The report after
+        # the reply decides: the same process, exactly one device_available=1, path= the previous library and
+        # reloads= equal to rep0's -> raise, no rollback (a rollback would hand the unchanged library's state over to
         # itself: the PIN-0 race once more)
         for reply in ("err reload: Device or resource busy",
                       "err reload: Device or resource busy (a scaler transform is still in execution after 1000 ms "
                       "(1 admitted); its Session and host work stay held until it ends)",
-                      "err reload: Invalid argument (reload target /x/b,gpu=: empty path or malformed ,gpu= selector)",
-                      "err reload: Protocol error (rolled back: the successor could not resume the suspend state "
-                      "(Protocol error); the previous library serves: /opt/a/libmlapi.so (refused: /x/b/libmlapi.so))"):
+                      "err reload: Invalid argument (reload target /x/b,gpu=: empty path or malformed ,gpu= selector)"):
             with self.subTest(reply=reply):
                 self.sent = []
-                out, err = self.reload(report(reloads=1, gen=2, path=self.PREV),
+                self.assert_unchanged_no_rollback(reply)
+
+    def test_g23_same_path_new_contents_switched_rolls_back(self):
+        # (b) a reload of the SAME path (new file contents) that switched: path= is the previous one, but reloads= is
+        # rep0's + 1 (uniq-vgpu.c 7834, the RELOAD OK terminal; qdev-host then replied "backend reloaded, but ... VM
+        # left paused", 2695).  A plugin's generic err after a counted switch is rolled back the same way.
+        for reply in ("err reload: backend reloaded, but the guest's vCPUs could not be continued over QMP (x): "
+                      "VM left paused", "err reload: Device or resource busy"):
+            with self.subTest(reply=reply):
+                self.sent = []
+                out, err = self.reload(report(reloads=2, gen=3, path=self.PREV), new=self.PREV,
                                        reload=[reply, f"ok reloaded {self.PREV}"])
-                self.assertIsInstance(err, self.Q.QdevError)
-                self.assertIn(reply, str(err))
-                self.assertIn("no rollback", str(err))
-                self.assertEqual(self.sent, ["abi", "backend", f"reload {self.NEW}{self.FLAGS}", "backend"])
+                self.assertIsNone(err, err)
+                self.assertEqual(self.reloads(), [f"reload {self.PREV}{self.FLAGS}"] * 2)
+
+    def test_g24_plugin_self_rollback_no_rollback(self):
+        # (c) per the code: the plugin's own ROLLBACK OK (uniq-vgpu.c 7786) sets qmu_path back to the previous library
+        # (7785) and returns the successor's error without reaching reload_count++ (7834, its only writer), so the
+        # report shows path= PREV, device_available=1 and reloads= equal to rep0's: the previous library serves
+        self.assert_unchanged_no_rollback(
+            "err reload: Protocol error (rolled back: the successor could not resume the suspend state (Protocol "
+            "error); the previous library serves: /opt/a/libmlapi.so (refused: /x/b/libmlapi.so))")
 
     def test_g22_plugin_refusal_with_an_unknown_state_rolls_back(self):
-        # the report after the reply does not show the previous library serving: the rollback, as before
+        # the report after the reply does not show the device unchanged: the rollback, as before
         nr = self.NoReply("control socket /ctl: timed out")
-        for name, after in (("no reply", nr), ("refused", "err backend report unsupported by plugin"),
-                            ("no device_available", report(path=self.PREV).replace(" device_available=1 ", " ")),
-                            ("two device_available", report(path=self.PREV, extra=" device_available=1")),
-                            ("another library", report(path=self.NEW)), ("unavailable", self.unavailable())):
+        same = report(path=self.PREV)
+        one = [("dev", 1, 0)]
+        for name, after, rep0, ident in (
+                ("no reply (timeout)", nr, None, one), ("refused", "err backend report unsupported by plugin", None, one),
+                ("no device_available", same.replace(" device_available=1 ", " "), None, one),
+                ("two device_available", report(path=self.PREV, extra=" device_available=1"), None, one),
+                ("another library", report(path=self.NEW), None, one), ("unavailable", self.unavailable(), None, one),
+                ("no reloads after", same.replace(" reloads=1 ", " "), None, one),
+                ("two reloads after", report(path=self.PREV, extra=" reloads=1"), None, one),
+                ("reloads not an integer", same.replace(" reloads=1 ", " reloads=? "), None, one),
+                ("no reloads before", same, same.replace(" reloads=1 ", " "), one),
+                ("another process", same, None, [("dev", 1, 0), ("dev", 2, 0)]),
+                ("socket identity unreadable", same, None, [None])):
             with self.subTest(after=name):
                 self.sent = []
-                out, err = self.reload(after, reload=["err reload: Device or resource busy", f"ok reloaded {self.PREV}"])
+                self.ident = list(ident)
+                out, err = self.reload(after, rep0=rep0,
+                                       reload=["err reload: Device or resource busy", f"ok reloaded {self.PREV}"])
                 self.assertIsNone(err, err)
                 self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
 
@@ -390,16 +437,30 @@ class Peer:
     the command line, records it, writes the next scripted answer for its verb AS GIVEN (bytes, with or without the
     newline that qdev-host ends every reply with, qdev-host.c ctl_reply), and closes the connection"""
 
-    def __init__(self, path, script):
+    def __init__(self, path, script, rebind_on=()):
+        """rebind_on: verbs whose answer comes from ANOTHER socket at the same path (a restarted process): before it
+        answers, the peer binds a new socket beside it and renames it over PATH (the path never goes missing)"""
         self.lines = []
+        self.path, self.rebind_on = path, rebind_on
         self.script = {k: list(v) for k, v in script.items()}
-        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.srv.bind(path)
-        self.srv.listen(4)
-        self.srv.settimeout(0.1)
+        self.srv = self.listener(path)
         self.stop = threading.Event()
         self.t = threading.Thread(target=self.run)
         self.t.start()
+
+    @staticmethod
+    def listener(path):
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        srv.settimeout(0.1)
+        return srv
+
+    def rebind(self):
+        new = self.listener(self.path + ".new")
+        os.rename(self.path + ".new", self.path)
+        self.srv.close()
+        self.srv = new
 
     def run(self):
         while not self.stop.is_set():
@@ -418,7 +479,10 @@ class Peer:
                         buf += chunk
                     line = buf.decode(errors="replace").split("\n", 1)[0]
                     self.lines.append(line)
-                    seq = self.script.get(line.split()[0] if line.split() else "", [b"err unknown command\n"])
+                    verb = line.split()[0] if line.split() else ""
+                    seq = self.script.get(verb, [b"err unknown command\n"])
+                    if verb in self.rebind_on:
+                        self.rebind()
                     c.sendall(seq.pop(0) if len(seq) > 1 else seq[0])   # in order, the last one repeated
                 except OSError:
                     pass
@@ -441,10 +505,10 @@ class SocketReloadTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.path = os.path.join(self.dir, "control.sock")
 
-    def run_reload(self, rep1, reload):
+    def run_reload(self, rep1, reload, rebind_on=()):
         """device_reload NEW --reset --allow-unflushed; (progress lines or None, exception or None, reloads sent)"""
         peer = Peer(self.path, {"abi": [self.ABI], "backend": [(report(path=self.PREV) + "\n").encode(), rep1],
-                                "reload": reload})
+                                "reload": reload}, rebind_on=rebind_on)
         self.addCleanup(peer.close)
         try:
             out, err = self.Q.device_reload(self.path, self.NEW, reset=True, allow_unflushed=True), None
@@ -491,6 +555,30 @@ class SocketReloadTest(unittest.TestCase):
         self.assertIsNone(err, err)
         self.assertTrue(any(o.startswith("HEALTH-GATE PASS") for o in out), out)
         self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}"])
+
+    BUSY = b"err reload: Device or resource busy\n"
+
+    def test_s6_report_after_a_plugin_refusal_cut_off_rolls_back(self):
+        # the report after "err reload: ..." cut off before its newline: unknown state -> the rollback
+        out, err, sent = self.run_reload(b"ok envelope=pvg-envelope-1 reloads=1 handshake_gen=2",
+                                         [self.BUSY, self.ok(self.PREV)])
+        self.assertIsNone(err, err)
+        self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
+
+    def test_s7_plugin_refusal_device_unchanged_no_rollback(self):
+        # (a) over the real client and the real socket identity: the same process, PREV, available, reloads equal
+        out, err, sent = self.run_reload((report(path=self.PREV) + "\n").encode(), [self.BUSY, self.ok(self.PREV)])
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertIn("no rollback", str(err))
+        self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}"])
+
+    def test_s8_report_from_another_process_rolls_back(self):
+        # the reload's reply comes from a socket that replaced the first one at the same path (a restarted
+        # process): the report after it, though it shows PREV unchanged, is another device instance's -> rollback
+        out, err, sent = self.run_reload((report(path=self.PREV) + "\n").encode(), [self.BUSY, self.ok(self.PREV)],
+                                         rebind_on=("reload",))
+        self.assertIsNone(err, err)
+        self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
 
 
 if __name__ == "__main__":
