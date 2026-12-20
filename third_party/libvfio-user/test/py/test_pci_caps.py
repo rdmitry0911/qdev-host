@@ -225,11 +225,18 @@ def __test_find_caps():
 
 
 def __test_pci_cap_write_hdr(sock):
-    # offset of struct cap_hdr
+    # offset of struct cap_hdr: the write is dropped and succeeds, as Linux
+    # vfio-pci does (qdev-host local change D-VFU-CAPHDR-EPERM, see
+    # ../../PATCHES; upstream refuses it with EPERM)
     offset = cap_offsets[0]
+    before = read_region(ctx, sock, VFU_PCI_DEV_CFG_REGION_IDX, offset=offset,
+                         count=2)
     data = b'\x01'
     write_region(ctx, sock, VFU_PCI_DEV_CFG_REGION_IDX, offset=offset,
-                 count=len(data), data=data, expect=errno.EPERM)
+                 count=len(data), data=data)
+    after = read_region(ctx, sock, VFU_PCI_DEV_CFG_REGION_IDX, offset=offset,
+                        count=2)
+    assert after == before
 
 
 def __test_pci_cap_readonly(sock):
