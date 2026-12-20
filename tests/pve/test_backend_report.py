@@ -25,6 +25,11 @@ every reply with): EOF before that newline is no reply; a required health field 
 a 0.  PIN-0 (L162): after a plugin refusal ("err reload: <errno> (...)") the report decides whether to roll back;
 coordinator ruling 2026-12-20: no rollback only with the same process (socket identity), exactly one
 device_available=1, path= PREV and reloads= unchanged (uniq-vgpu.c 7834, the only increment).
+
+D-L165-PATH-QUOTE (option E): path= is one token; its value is the served file with '%', "'", the bytes <= 0x20 and
+0x7f written %XX (two upper-case hex digits), "?" for no library.  The reader decodes it; a malformed or
+non-canonical encoding is an ambiguous report; "?" names no rollback target; a decoded target the reload verb cannot
+carry (a byte <= 0x20 or 0x7f) is refused before anything is sent (P-6..P-8, G-25..G-28, S-9).
 """
 import importlib.machinery, importlib.util, os, shutil, socket, sys, tempfile, threading, unittest
 
@@ -47,9 +52,36 @@ def report(reloads=1, gen=2, errs=0, gpur=0, extra="", path="/opt/uvg/qmetal/lib
             f"device_lost=? path={path} irq_msi_disabled_raises=0 banner='{banner}' last_reload_error=''")
 
 
+def enc(path):
+    """the report's path= encoding (D-L165-PATH-QUOTE, option E; the contract's rule, as uniq-vgpu's
+    pvg_backend_report must write it): %XX, two upper-case hex digits, for '%', "'", every byte <= 0x20 and 0x7f"""
+    return "".join(f"%{ord(c):02X}" if c in "%'" or ord(c) <= 0x20 or ord(c) == 0x7f else c for c in path)
+
+
 class ParseTest(unittest.TestCase):
     def setUp(self):
         self.Q = load()
+
+    def test_p6_encoded_path_decodes(self):
+        # D-L165-PATH-QUOTE: path= is one token; its value decodes to the served file
+        for path in ("/x/a b'c%d\t\x7f\n/libmlapi.so", "/x/\u00e9/libmlapi.so", "/x/a\u00a0b/libmlapi.so",
+                     "/opt/uvg/qmetal/libmlapi.so"):
+            with self.subTest(path=path):
+                r = self.Q._parse_backend_report(report(path=enc(path), errs=3))
+                self.assertEqual(r["path"], path)
+                self.assertEqual(r["qmu_errors"], "3")
+
+    def test_p7_malformed_path_encoding_is_ambiguous(self):
+        # a '%' without two upper-case hex digits, an encoding of a byte the rule writes literally (not the
+        # producer's form), or an unencoded quote: an ambiguous report, never a guessed path
+        for v in ("/x/a%2", "/x/a%2/lib.so", "/x/a%zz.so", "/x/a%2a.so", "/x/a%41.so", "/x/a'b.so", "/x/%"):
+            with self.subTest(v=v):
+                with self.assertRaises(self.Q.QdevError):
+                    self.Q._parse_backend_report(report(path=v))
+
+    def test_p8_no_library(self):
+        # "?": the plugin reports no library (none loaded, or a file name whose encoding does not fit the report)
+        self.assertNotIn("path", self.Q._parse_backend_report(report(path="?")))
 
     def test_p1_layout(self):
         r = self.Q._parse_backend_report(report(reloads=4, gen=7, errs=3, gpur=1))
@@ -354,6 +386,62 @@ class HealthGateTest(unittest.TestCase):
         self.assertIsInstance(err, self.Q.QdevError)
         self.assertEqual(self.reloads(), [])
 
+    def test_g25_rollback_target_the_verb_cannot_carry_sends_nothing(self):
+        # D-L165-PATH-QUOTE: the decoded rollback target holds a byte the reload verb cannot carry as one argument
+        # (qdev-host splits the verb on " \t", a newline ends the command; the other control bytes and 0x7f are
+        # refused with them): refused before anything is sent, as a missing target is (G-19)
+        for prev in ("/opt/a b/libmlapi.so", "/opt/a\tb/libmlapi.so", "/opt/a\nb/libmlapi.so",
+                     "/opt/a\x01b/libmlapi.so", "/opt/a\x7fb/libmlapi.so", "/opt/a\ufffdb/libmlapi.so"):
+            with self.subTest(prev=prev):
+                self.sent = []
+                out, err = self.reload(report(reloads=2, gen=3), rep0=report(reloads=1, gen=2, path=enc(prev)))
+                self.assertIsInstance(err, self.Q.QdevError)
+                self.assertIn("rollback target", str(err))
+                self.assertEqual(self.reloads(), [])
+        # without the rollback no target is needed: the reload goes out
+        self.sent = []
+        self.script = {"abi": ["ok envelope-1 test-plugin 0.1"],
+                       "backend": [report(reloads=1, gen=2, path=enc("/opt/a b/libmlapi.so")), report(reloads=2, gen=3)],
+                       "reload": [f"ok reloaded {self.NEW} (reset)"]}
+        out = self.Q.device_reload("/ctl", self.NEW, reset=True, allow_unflushed=True, rollback=False)
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+        self.assertTrue(any(o.startswith("HEALTH-GATE PASS") for o in out), out)
+
+    def test_g26_rollback_and_pin0_use_the_decoded_target(self):
+        prev = "/opt/a%b/libmlapi.so"   # a '%' the verb carries as is
+        rep0 = report(reloads=1, gen=2, path=enc(prev))
+        # (a) a failed reload is rolled back to the decoded file
+        out, err = self.reload(self.unavailable(path=enc(prev)), rep0=rep0,
+                               reload=["err reload: Input/output error (device unavailable: session_create failed "
+                                       "(Input/output error))", f"ok reloaded {prev} (reset)"])
+        self.assertIsNone(err, err)
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {prev}{self.FLAGS}"])
+        # (b) PIN-0: the report after a plugin refusal names the same decoded file, unchanged: no rollback
+        self.sent = []
+        out, err = self.reload(rep0, rep0=rep0, reload=["err reload: Device or resource busy", f"ok reloaded {prev}"])
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertIn("no rollback", str(err))
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+
+    def test_g27_malformed_path_encoding(self):
+        # before the reload: an ambiguous report raises, nothing sent
+        out, err = self.reload(report(reloads=2, gen=3), rep0=report(path="/opt/a%2"))
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertEqual(self.reloads(), [])
+        # after a plugin refusal: an ambiguous report is an unknown state -> the rollback
+        self.sent = []
+        out, err = self.reload(report(reloads=1, gen=2, path="/opt/a%zz"),
+                               reload=["err reload: Device or resource busy", f"ok reloaded {self.PREV}"])
+        self.assertIsNone(err, err)
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
+
+    def test_g28_unreportable_library_is_no_rollback_target(self):
+        # path=? (no library, or a file name whose encoding does not fit the report): no target, nothing sent
+        out, err = self.reload(report(reloads=2, gen=3), rep0=report(path="?"))
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertIn("no rollback target", str(err))
+        self.assertEqual(self.reloads(), [])
+
     def test_g20_success_reply_must_name_the_library(self):
         # a complete line that is not "ok reloaded PATH": not a success (qdev-host.c reload_reply 2649)
         out, err = self.reload(report(reloads=2, gen=3), reload=["ok", f"ok reloaded {self.PREV}"])
@@ -579,6 +667,20 @@ class SocketReloadTest(unittest.TestCase):
                                          rebind_on=("reload",))
         self.assertIsNone(err, err)
         self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
+
+    def test_s9_encoded_path_over_the_socket(self):
+        # D-L165-PATH-QUOTE over the production client: an encoded path= read from the socket, a failed health
+        # gate, the rollback sent with the decoded file and acknowledged for it
+        prev = "/opt/a%b/libmlapi.so"
+        peer = Peer(self.path, {"abi": [self.ABI],
+                                "backend": [(report(path=enc(prev)) + "\n").encode(),
+                                            (report(reloads=2, gen=3, errs=1) + "\n").encode()],
+                                "reload": [self.ok(self.NEW), self.ok(prev)]})
+        self.addCleanup(peer.close)
+        out = self.Q.device_reload(self.path, self.NEW, reset=True, allow_unflushed=True)
+        self.assertEqual([line for line in peer.lines if line.startswith("reload ")],
+                         [f"reload {self.NEW}{self.FLAGS}", f"reload {prev}{self.FLAGS}"])
+        self.assertTrue(any(o.startswith(f"rolled back to {prev}") for o in out), out)
 
 
 if __name__ == "__main__":
