@@ -22,6 +22,7 @@ stub succ_plain
 stub succ_susp       -DSTUB_SUCC_SUSPEND
 stub succ_refuse     -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_RESUME_REFUSE
 stub succ_refuse_arm -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_RESUME_REFUSE -DSTUB_SUCC_ARM_REPLAY_FAILURE
+stub succ_didresume_fail -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_DID_RESUME_FAIL
 stub succ_ingress    -DSTUB_SUCC_SUSPEND -DSTUB_SUCC_INGRESS
 stub succ_noreset    -DSTUB_SUCC_NO_RESET
 stub succ_vk         -DSTUB_SUCC_NO_RESET -DSTUB_SUCC_VULKAN

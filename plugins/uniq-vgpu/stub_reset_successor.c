@@ -17,6 +17,9 @@
  *                              plugin's test hook uniq_vgpu_test_fail_slot_replays (UNIQ_VGPU_TEST_HOOKS, exported by the
  *                              test executable), so the rollback's re-creation of the previous library fails at its
  *                              slot replay with its Session pointer installed
+ *   STUB_SUCC_DID_RESUME_FAIL  with STUB_SUCC_SUSPEND: did_resume fails (1) after will_resume accepted the state, i.e.
+ *                              after the plugin started the display workers for finishRestore (the named gap
+ *                              stage=state_handover, U-8)
  *   STUB_SUCC_INGRESS          the host-ingress exports (D-L165-UNAVAILABLE-HOST-INGRESS): qmu_display_set_mode_list
  *                              (ui_info, the panel's list), qmu_scaler_execute_v1 (the scaler listener) and the physical
  *                              GPU peer's query_identity (the backend report), each counted
@@ -375,5 +378,9 @@ EXPORT int qmu_session_will_resume(void *s, const void *blob, size_t length, uin
     return 0;
 #endif
 }
+#ifdef STUB_SUCC_DID_RESUME_FAIL
+EXPORT int qmu_session_did_resume(void *s) { (void)s; SESSION_CALL(); return 1; }
+#else
 EXPORT int qmu_session_did_resume(void *s) { (void)s; SESSION_CALL(); return 0; }
+#endif
 #endif

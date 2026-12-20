@@ -72,6 +72,14 @@
  *       the partial Session (the recovery rule; 9fa6a0b recovered it by a hand-over);
  *   U-5 refused before any change (a missing library; willSuspend refused): the current Session serves, no line;
  *   U-6 refused before any change on an unavailable device: it stays unavailable, nothing published.
+ * The named gap stage=state_handover (coordinator GO 2026-12-20, a test-only seam: the served library's recorded path
+ * cleared, the only state in which a failed hand-over has no rollback; production setup always records a path):
+ *   U-7 the successor refuses the suspend state (willResume) before any display worker started: unavailable with
+ *       stage=state_handover, no rollback, no worker started; recovered fresh (no hand-over from that Session);
+ *   U-8 the successor accepts the state, its display workers start for finishRestore, then didResume fails
+ *       (STUB_SUCC_DID_RESUME_FAIL): unavailable with stage=state_handover and those workers left running (idle here;
+ *       work dispatched to them while unavailable is the dispatch cases' contract, not exercised in U-8); the recovery
+ *       joins them and starts its own, fresh.
  *
  * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1): while the device is unavailable no autonomous
  * worker or timer path takes Session work: each checks availability before its first acquisition, and the work it
@@ -853,6 +861,90 @@ static void reload_failure_cases(void)
     reload_device_end(s);
 }
 
+/* ---- the named gap stage=state_handover (U-7, U-8; coordinator GO 2026-12-20, a test-only seam) ----
+ * pvg_backend_reload_body_path's unavailable exit with stage=state_handover: a state hand-over the successor cannot
+ * complete while there is no previous library to roll back to.  The seam: the served library's recorded path is
+ * cleared before the reload (s->qmu_path = NULL).  Production setup always records one (pvg_setup: the resolved
+ * library, else "libmlapi.so"), so this exit is reached only through that state; with a path the same failures roll
+ * back (U-3, ROLLBACK OK) or, if the rollback fails, end unavailable with stage=rollback (U-4). */
+static char lib_didresume[PATH_MAX];
+
+static void handover_stage_cases(void)
+{
+    PvgState *s = reload_device();
+    unsigned mark, from;
+    int rc;
+
+    rc = pvg_backend_reload(s, lib_susp, 0);   /* the test vtable has no suspend API: a legacy reload */
+    rr_check(rc == 0 && s->qmu_path && !strcmp(s->qmu_path, lib_susp) && s->render_started && s->present_started,
+             "U-7 setup: the suspend-capable library serves (%d) with its display workers", rc);
+
+    /* U-7: the successor refuses the suspend state (willResume) before any display worker started */
+    g_free(s->qmu_path);
+    s->qmu_path = NULL;                        /* the seam: no previous library path */
+    from = wt_started;
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_refuse, 0);
+    rr_check(rc == -EPROTO && log_count_from(s, mark, "suspend state captured") == 1 &&
+                 log_count_from(s, mark, "refused the suspend state") == 1 &&
+                 log_count_from(s, mark, "rolling back") == 0 && log_count_from(s, mark, "ROLLBACK OK") == 0,
+             "U-7 a hand-over refused by the successor with no previous library: the reload fails (%d, want %d), the "
+             "state was captured (%u) and refused (%u), no rollback (%u, %u)", rc, -EPROTO,
+             log_count_from(s, mark, "suspend state captured"), log_count_from(s, mark, "refused the suspend state"),
+             log_count_from(s, mark, "rolling back"), log_count_from(s, mark, "ROLLBACK OK"));
+    rr_check(s->qmu_dev && !s->render_started && !s->present_started && wt_started == from &&
+                 wt_unjoined_since(from) == 0,
+             "U-7 the successor's Session installed (%p), no display worker started (render %d, present %d, %u launched)",
+             (void *)s->qmu_dev, s->render_started, s->present_started, wt_started - from);
+    unavailable_after_reload(s, "U-7", mark, "state_handover");
+    still_unavailable(s, "U-7", mark);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_susp, 0);
+    rr_check(rc == 0 && log_count_from(s, mark, "recovering the unavailable device") == 1 &&
+                 log_count_from(s, mark, "suspend state captured") == 0 && inst_get(s, "stub_succ_will_resumes") == 0,
+             "U-7 the recovery reload completes (%d), fresh: no hand-over from the refused successor's Session (%u "
+             "captured, successor willResume %u)", rc, log_count_from(s, mark, "suspend state captured"),
+             inst_get(s, "stub_succ_will_resumes"));
+    available_again(s, "U-7", mark, "OK -> ");
+
+    /* U-8: the successor accepts the state (willResume), its display workers start for finishRestore, then its
+     * didResume fails: the device is unavailable with those workers running; the recovery stops and replaces them */
+    g_free(s->qmu_path);
+    s->qmu_path = NULL;                        /* the seam again */
+    from = wt_started;
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_didresume, 0);
+    rr_check(rc == -EIO && log_count_from(s, mark, "suspend state captured") == 1 &&
+                 log_count_from(s, mark, "didResume failed") == 1 && log_count_from(s, mark, "rolling back") == 0,
+             "U-8 didResume fails with no previous library: the reload fails (%d, want %d), the state captured (%u), "
+             "didResume failed (%u), no rollback (%u)", rc, -EIO, log_count_from(s, mark, "suspend state captured"),
+             log_count_from(s, mark, "didResume failed"), log_count_from(s, mark, "rolling back"));
+    rr_check(s->qmu_dev && s->render_started && s->present_started && wt_started - from == PVG_RENDER_THREADS + 1 &&
+                 wt_unjoined_since(from) == PVG_RENDER_THREADS + 1,
+             "U-8 the successor's Session installed (%p) with its %u display workers running (render %d, present %d; "
+             "%u not joined)", (void *)s->qmu_dev, wt_started - from, s->render_started, s->present_started,
+             wt_unjoined_since(from));
+    unavailable_after_reload(s, "U-8", mark, "state_handover");
+    still_unavailable(s, "U-8", mark);
+    {
+        const unsigned running = wt_started;
+
+        mark = log_len(s);
+        rc = pvg_backend_reload(s, lib_susp, 0);
+        rr_check(rc == 0 && log_count_from(s, mark, "recovering the unavailable device") == 1 &&
+                     log_count_from(s, mark, "suspend state captured") == 0 && inst_get(s, "stub_succ_will_resumes") == 0,
+                 "U-8 the recovery reload completes (%d), fresh (%u captured, successor willResume %u)", rc,
+                 log_count_from(s, mark, "suspend state captured"), inst_get(s, "stub_succ_will_resumes"));
+        rr_check(wt_unjoined_since(from) == PVG_RENDER_THREADS + 1 && wt_unjoined_since(running) == PVG_RENDER_THREADS + 1
+                     && wt_started - running == PVG_RENDER_THREADS + 1,
+                 "U-8 the recovery joined the failed successor's %d workers and runs its own %u (%u not joined since the "
+                 "failure, want %d)", PVG_RENDER_THREADS + 1, wt_started - running, wt_unjoined_since(from),
+                 PVG_RENDER_THREADS + 1);
+    }
+    available_again(s, "U-8", mark, "OK -> ");
+    reload_device_end(s);
+}
+
 /* ---- D-L165-UNAVAILABLE-HOST-INGRESS: the host / VMM entries of an unavailable device (I-1 .. I-10, I-R) ---- */
 static char lib_ingress[PATH_MAX];
 
@@ -1569,6 +1661,7 @@ int main(int argc, char **argv)
     snprintf(lib_susp, sizeof lib_susp, "%.*s/fixture/succ_susp.so", PATH_MAX - 64, dir);
     snprintf(lib_refuse, sizeof lib_refuse, "%.*s/fixture/succ_refuse.so", PATH_MAX - 64, dir);
     snprintf(lib_refuse_arm, sizeof lib_refuse_arm, "%.*s/fixture/succ_refuse_arm.so", PATH_MAX - 64, dir);
+    snprintf(lib_didresume, sizeof lib_didresume, "%.*s/fixture/succ_didresume_fail.so", PATH_MAX - 64, dir);
     snprintf(lib_missing, sizeof lib_missing, "%.*s/fixture/no-such-libmlapi.so", PATH_MAX - 64, dir);
     snprintf(lib_ingress, sizeof lib_ingress, "%.*s/fixture/succ_ingress.so", PATH_MAX - 64, dir);
     snprintf(lib_noreset, sizeof lib_noreset, "%.*s/fixture/succ_noreset.so", PATH_MAX - 64, dir);
@@ -1598,6 +1691,7 @@ int main(int argc, char **argv)
              stub_acquires, stub_releases);
     reload_cases();
     reload_failure_cases();
+    handover_stage_cases();
     ingress_cases();
     autonomous_cases();
     worker_cases();
