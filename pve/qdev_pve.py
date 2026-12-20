@@ -493,6 +493,44 @@ def device_swap(control_path, backing: str,
         out.append(f"hot-replugged {dev_id}: guest re-enumerates + re-handshakes")
     return out
 
+def _report_path_byte_encoded(c: str) -> bool:
+    """D-L165-PATH-QUOTE (option E): the bytes the plugin writes %XX in the report's path= value"""
+    return c in "%'" or ord(c) <= 0x20 or ord(c) == 0x7f
+
+
+def _decode_report_path(v: str) -> str:
+    """D-L165-PATH-QUOTE (option E, coordinator GO 2026-12-20): the report's path= value is ONE token, the served
+    file with '%', "'", every byte <= 0x20 and 0x7f written %XX (two upper-case hex digits) and every other byte
+    literal (uniq-vgpu pvg_report_path_escape).  Decoded here.  Any other form - a '%' without two upper-case hex
+    digits, an encoding of a byte written literally, an unencoded byte of that set - is not the producer's: an
+    ambiguous report (QdevError), never a guessed path."""
+    out = []
+    i = 0
+    while i < len(v):
+        c = v[i]
+        if c == "%":
+            h = v[i + 1:i + 3]
+            if len(h) != 2 or any(x not in "0123456789ABCDEF" for x in h) or \
+                    not _report_path_byte_encoded(chr(int(h, 16))):
+                raise QdevError(f"device-backend: ambiguous report: path= value {v!r} is not the report's encoding")
+            out.append(chr(int(h, 16)))
+            i += 3
+            continue
+        if _report_path_byte_encoded(c):
+            raise QdevError(f"device-backend: ambiguous report: path= value {v!r} holds an unencoded {c!r}")
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _rollback_target_unsendable(path: str) -> bool:
+    """D-L165-PATH-QUOTE: the decoded rollback target cannot be sent as the reload verb's one argument: qdev-host
+    splits the verb on " \\t" and a newline ends the command; the other control bytes and 0x7f are refused with them
+    (fail closed), and U+FFFD means the reply's bytes were not UTF-8 (control_cmd decodes with errors="replace"), so
+    the file name is not known"""
+    return any(ord(c) <= 0x20 or ord(c) == 0x7f or c == "\ufffd" for c in path)
+
+
 def _parse_backend_report(reply: str) -> dict:
     """Parse the qdev-host 'backend' reply ("ok key=value ... path=... banner='...'").
 
@@ -503,12 +541,18 @@ def _parse_backend_report(reply: str) -> dict:
     word, as before), "banner" the quoted banner (as before).
     r3 (REWORK 20261220T010202Z): the prefix boundary is found on the report's original tokens, and the banner (a
     diagnostic) is read independently: from the first banner=' that starts a token, to the end of the report less a
-    final quote (as before).  A banner marker inside a token never shortens that token into a field."""
+    final quote (as before).  A banner marker inside a token never shortens that token into a field.
+    D-L165-PATH-QUOTE (option E): "path" is the path= token's value DECODED (_decode_report_path; a malformed one
+    raises QdevError); "?" (no library, or one whose encoding exceeds the report's bound) gives no "path".  Tokens are
+    split on the space alone, as the producer joins them and qdev-host's readers split them: str.split() would also
+    split a literal non-ASCII space (U+00A0 ...) inside the path= value."""
     out = {}
     s = reply[len("ok"):].strip() if reply.startswith("ok") else reply
-    for tok in s.split():
+    for tok in (t for t in s.split(" ") if t):
         if tok.startswith("path="):
-            out["path"] = tok[len("path="):]
+            v = tok[len("path="):]
+            if v != "?":
+                out["path"] = _decode_report_path(v)
             break
         if "'" in tok:
             break
@@ -636,6 +680,11 @@ def device_reload(control_path, path: str, reset: bool = True,
     if rollback and not prev_path:
         raise QdevError("device-reload: the backend report names no library (path=): no rollback target; "
                         "nothing sent")
+    if rollback and _rollback_target_unsendable(prev_path):
+        # D-L165-PATH-QUOTE: the decoded file cannot be the reload verb's one argument (qdev-host splits the verb on
+        # " \t"): a rollback to it would reload another path; refused before anything is sent, as a missing target
+        raise QdevError(f"device-reload: the rollback target {prev_path!r} cannot be sent on the reload verb (a byte "
+                        "<= 0x20 or 0x7f, or one the control reply did not carry as UTF-8); nothing sent")
     gen0 = _report_int(rep0, "handshake_gen") if reset else None   # compared only under --reset
     errs0 = _report_int(rep0, "qmu_errors")
     gpur0 = _report_int(rep0, "gpu_restarts")
