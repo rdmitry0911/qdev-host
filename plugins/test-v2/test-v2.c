@@ -556,17 +556,28 @@ static uint64_t t2_now_ns(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
-/* T2_RELOAD_MS=N: the reload takes N ms (a slow backend hand-over, e.g. under host load), for
- * tools/test-reload-vm-pause.sh: guest MMIO must never wait for it. */
+/* D-L165-RECOVERY-FLAG (tools/test-reload-guard.sh): T2_AVAILABLE=1 models the uniq-vgpu backend's availability
+ * (uniq-vgpu.c pvg_backend_report, pvg_reload_unavailable, the recovery rule): it starts available with a flushed
+ * state hand-over; a reload whose path holds "/fail" fails (-EIO) and leaves the device unavailable
+ * (device_available=0 state_handover=0 handover_flush=0); any other reload succeeds and makes it available.  The
+ * fail-closed forms of the report: q = the token only inside a quoted free-text value, x = a malformed value, p = a
+ * longer key ending in device_available, n = no report at all.  Every reload attempt counts (reloads=N). */
+static int t2_available = 1;
+
 static int t2_reload(void *priv, const char *path, uint32_t flags)
 {
     const char *ms = getenv("T2_RELOAD_MS");
+    const char *av = getenv("T2_AVAILABLE");
 
     t2_reload_begin_ns = t2_now_ns();
     t2_reloads++;
     if (g) TLOG(2, "reload #%u %s flags %#x", t2_reloads, path, flags);
     if (ms && atoi(ms) > 0) usleep((useconds_t)atoi(ms) * 1000);
     t2_reload_end_ns = t2_now_ns();
+    if (av && *av == '1') {
+        t2_available = !strstr(path, "/fail");
+        return t2_available ? 0 : -EIO;
+    }
     return 0;
 }
 
@@ -576,6 +587,18 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
      * T2_HANDOVER=2: with it (the uniq-vgpu backend's state_handover/handover_flush). */
     const char *h = getenv("T2_HANDOVER");
     const char *ix = getenv("T2_INTX_REPORT");
+    const char *av = getenv("T2_AVAILABLE");
+    if (av && *av == 'n') return NULL;
+    if (av && (*av == '1' || *av == 'q' || *av == 'x' || *av == 'p')) {
+        /* the uniq-vgpu layout: structured tokens, path=, then the quoted values (pvg_backend_report) */
+        const int a = *av == '1' ? t2_available : 0;
+        snprintf(buf, len, "reloads=%u%s state_handover=%d handover_flush=%d path=/x/t2-reload.so "
+                 "banner='%s' last_reload_error=''", t2_reloads,
+                 *av == '1' ? (a ? " device_available=1" : " device_available=0")
+                 : *av == 'x' ? " device_available=00" : *av == 'p' ? " no_device_available=0" : "",
+                 a, a, *av == 'q' ? "quoted device_available=0 text" : "test-v2-reload");
+        return buf;
+    }
     if (ix && *ix == '1') {
         /* L93 boundary double (tools/vfu-log-diag-test D5-D7), not the uniq-vgpu report.  The report contract
          * (R3): structured tokens before the first quoted free-text value.  intx_* tokens of the uniq-vgpu INTx

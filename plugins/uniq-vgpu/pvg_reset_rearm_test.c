@@ -134,6 +134,11 @@
  *       completion (schedule_display_completion) each run exactly once under their host work, the terminal reference
  *       is released exactly once, pending_frames back to 0, nothing held.
  *
+ * D-L165-RECOVERY-FLAG (coordinator GO 2026-12-20, option A): every unavailable terminal (still_unavailable) and every
+ * recovery (available_again) also checks the backend report's structured token device_available=0 / =1: once, before
+ * " path=" and the first quoted value, where qdev-host's reload admission reads it (tools/test-reload-guard.sh covers
+ * the admission itself).
+ *
  * Doubles (their scope): the libmlapi entries of a test vtable (pvg_qvt): the device reset, mmio_read/mmio_write,
  * host-work acquire/invoke/release and the reload teardown's quiesce/destroy; for the reload cases, stand-in libmlapi
  * shared objects (stub_reset_successor.c, its build variants) that the production reload loads, binds and creates a
@@ -571,6 +576,37 @@ static InstOutcome inst_mmio_then_reset(PvgState *s)
     return o;
 }
 
+/* D-L165-RECOVERY-FLAG (coordinator GO 2026-12-20, option A): the backend report states the device's availability in
+ * one structured token, device_available=0|1, before " path=" and before the first quoted value (qdev-host's reload
+ * admission reads only that structured part and admits a reload of an unavailable device under an attached guest as
+ * a recovery).  want: 0 unavailable, 1 available. */
+static void report_available(PvgState *s, const char *id, int want)
+{
+    static const char key[] = "device_available=";
+    char rep[4096];
+    const char *path, *quote;
+    unsigned n = 0;
+    int got = -1;
+    bool structured = true;
+
+    if (!pvg_backend_report(s, rep, sizeof rep)) {
+        rr_check(false, "%s the backend report is served", id);
+        return;
+    }
+    path = strstr(rep, " path=");
+    quote = strchr(rep, '\'');
+    for (const char *p = strstr(rep, key); p; p = strstr(p + 1, key)) {
+        if (p != rep && p[-1] != ' ') continue;   /* a longer key ending in device_available */
+        const char *v = p + sizeof key - 1;
+        n++;
+        got = (v[0] == '0' || v[0] == '1') && (v[1] == ' ' || !v[1]) ? v[0] - '0' : -2;
+        structured &= path && p < path && (!quote || p < quote);
+    }
+    rr_check(n == 1 && got == want && structured,
+             "%s the backend report: device_available=%d once in its structured part, before path= (%u token(s), "
+             "value %d, before path= and the first quote %d)", id, want, n, got, structured);
+}
+
 /* the contract after a failed successor terminal: nothing published, MMIO refused, the reset refused */
 static void still_unavailable(PvgState *s, const char *id, unsigned mark)
 {
@@ -588,6 +624,7 @@ static void still_unavailable(PvgState *s, const char *id, unsigned mark)
     rr_check(!o.armed && o.vid == DEV_VID && o.did == DEV_DID && log_count(s, "phase=device_unavailable") == u0 + 1,
              "%s not re-armed (armed=%d, config space %04x:%04x), one more phase=device_unavailable line", id,
              o.armed, o.vid, o.did);
+    report_available(s, id, 0);
 }
 
 /* the current Session serves: MMIO admitted; the next guest reset served by it and re-armed */
@@ -615,6 +652,7 @@ static void available_again(PvgState *s, const char *id, unsigned mark, const ch
              "%s one phase=device_available (%u), published after the terminal '%s' (lines %d, %d)", id, avail,
              terminal, term_at, avail_at);
     serving(s, id);
+    report_available(s, id, 1);
 }
 
 static void reload_cases(void)

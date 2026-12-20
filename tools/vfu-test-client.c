@@ -33,8 +33,10 @@
  *                         attached, e.g. the reload guard: tools/test-reload-guard.sh)
  *   ctlhc SOCK PREFIX CMD the same, but half-close the socket after sending (as socat does): a
  *                         reply the host defers (reload with --vm-qmp) must still arrive
+ *   ctleq SOCK EXACT CMD  as ctl, but the reply line must equal EXACT (D-L165-RECOVERY-FLAG: a
+ *                         reload's reply carries "(recovery)" exactly when it recovered the device)
  *
- * SOCKET "-" runs the commands without a vfio-user connection (ctl and sleep only):
+ * SOCKET "-" runs the commands without a vfio-user connection (ctl, ctleq and sleep only):
  * the same checks with no client attached.
  *
  * "dma" maps (iova, size, file, offset):
@@ -507,6 +509,13 @@ static void cmd_ctl(const char *path, const char *prefix, const char *cmd, bool 
           cmd, reply, prefix);
 }
 
+static void cmd_ctleq(const char *path, const char *exact, const char *cmd)
+{
+    char reply[1024];
+    ctl_line(path, cmd, reply, sizeof(reply), false);
+    check(!strcmp(reply, exact), "control \"%s\" -> \"%s\" (expected exactly \"%s\")", cmd, reply, exact);
+}
+
 static const char *need(int argc, char **argv, int i, const char *cmd)
 {
     if (i >= argc) DIE("%s: missing argument", cmd);
@@ -526,7 +535,7 @@ int main(int argc, char **argv)
     }
     for (int i = 2; i < argc; i++) {
         const char *c = argv[i];
-        if (!attach && strcmp(c, "ctl") && strcmp(c, "ctlhc") && strcmp(c, "sleep") && strcmp(c, "qmpfake") && strcmp(c, "qmpcheck")) DIE("%s needs a vfio-user connection", c);
+        if (!attach && strcmp(c, "ctl") && strcmp(c, "ctleq") && strcmp(c, "ctlhc") && strcmp(c, "sleep") && strcmp(c, "qmpfake") && strcmp(c, "qmpcheck")) DIE("%s needs a vfio-user connection", c);
 #define ARG(k) need(argc, argv, i + (k), c)
         if (!strcmp(c, "info")) cmd_info();
         else if (!strcmp(c, "cfg")) cmd_cfg();
@@ -557,6 +566,7 @@ int main(int argc, char **argv)
         else if (!strcmp(c, "sleep")) { usleep(atoi(ARG(1)) * 1000); i++; }
         else if (!strcmp(c, "ctl")) { cmd_ctl(ARG(1), ARG(2), ARG(3), false); i += 3; }
         else if (!strcmp(c, "ctlhc")) { cmd_ctl(ARG(1), ARG(2), ARG(3), true); i += 3; }
+        else if (!strcmp(c, "ctleq")) { cmd_ctleq(ARG(1), ARG(2), ARG(3)); i += 3; }
         else if (!strcmp(c, "r32max")) {
             int reg = region_arg(ARG(1)); uint64_t off = strtoull(ARG(2), NULL, 0); unsigned ms = atoi(ARG(3)); i += 3;
             cmd_r32max(reg, off, ms);
