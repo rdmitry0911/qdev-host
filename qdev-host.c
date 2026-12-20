@@ -1032,25 +1032,44 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
     return out;
 }
 
-/* D-L165-RECOVERY-FLAG: the value of the structured token KEY=VALUE in a backend report REP (the same scan as
- * plugin_intx_tokens: from the start, stopping at the first token holding a quote; the key matches exactly), copied
- * into val; false when the token is not in the structured part */
-static bool plugin_report_token(const char *rep, const char *key, char *val, size_t vlen)
+/* D-L165-RECOVERY-FLAG r2 (REWORK 20261220T004043Z): the reload admission's report fields (device_available,
+ * state_handover, handover_flush) are read from the report's STRUCTURED PREFIX only: the tokens from the start up
+ * to, not including, the first token that begins with path= or holds a quote.  path='s value is the recorded library
+ * pathname, unquoted, and may hold spaces (uniq-vgpu's startup library), so no word after it is a field; the quoted
+ * values are free text (R3).  Every gate field of every in-tree producer precedes path= (uniq-vgpu
+ * pvg_backend_report, test-v2).  plugin_intx_tokens reads further, past path=, for uniq-vgpu's irq_* receipts: it
+ * feeds diagnostics only, no gate.
+ * The number of KEY=... tokens (exact key) in the prefix; *val / *vlen: the first one's value. */
+static unsigned plugin_report_field(const char *rep, const char *key, const char **val, size_t *vlen)
 {
     const size_t klen = strlen(key);
+    unsigned n = 0;
 
+    *val = NULL;
+    *vlen = 0;
     for (const char *p = rep; *p;) {
         while (*p == ' ') p++;
         const char *t = p;
         while (*p && *p != ' ') p++;
-        size_t len = (size_t)(p - t);
-        if (memchr(t, '\'', len)) break;            /* the first quoted free-text value: the structured part ends */
-        if (len > klen && t[klen] == '=' && !strncmp(t, key, klen)) {
-            snprintf(val, vlen, "%.*s", (int)(len - klen - 1), t + klen + 1);
-            return true;
+        const size_t len = (size_t)(p - t);
+        if (!len) break;
+        if (memchr(t, '\'', len) || (len >= 5 && !strncmp(t, "path=", 5))) break;   /* the structured prefix ends */
+        if (len > klen && t[klen] == '=' && !strncmp(t, key, klen) && n++ == 0) {
+            *val = t + klen + 1;
+            *vlen = len - klen - 1;
         }
     }
-    return false;
+    return n;
+}
+
+/* true only when the structured prefix holds exactly one KEY field and its value is exactly WANT; no field, a
+ * duplicate (conflicting or equal) or any other value: false, so the admission falls back to its refusal */
+static bool plugin_report_field_is(const char *rep, const char *key, const char *want)
+{
+    const char *v;
+    size_t vlen;
+
+    return plugin_report_field(rep, key, &v, &vlen) == 1 && vlen == strlen(want) && !memcmp(v, want, vlen);
 }
 
 static void print_stats(bool reset)
@@ -2834,16 +2853,19 @@ static void ctl_command(ctl_t *c, char *line)
          * creates the successor fresh, as by --reset (uniq-vgpu's recovery rule).  That reload is a recovery: it
          * loses nothing the guard below protects, so under an attached guest it needs no --allow-guest-gpu-loss
          * (qdevctl's automatic rollback after a failed reload reissues the failed reload's flags).  The vCPU-stop
-         * requirement below is unchanged.  Fail closed: no report, no token, any value other than 0, or the token
-         * only in the quoted free text: not a recovery, the admission as before.  The reply says "(recovery)". */
+         * requirement below is unchanged.  Fail closed: no report, no token, any value other than 0, a duplicate, or
+         * the token anywhere outside the structured prefix (in the path or the quoted free text): not a recovery, the
+         * admission as before.  The reply says "(recovery)".
+         * r2: the hand-over fields are read the same way (exactly one state_handover=1 / handover_flush=1 in the
+         * prefix); a strstr over the whole report took a word of the path or the quoted text, or one of two fields. */
         bool handover = false, handover_flush = false, recovery = false;
         if (abi >= 4 && v2.backend_report) {
-            char rep[BACKEND_REPORT_MAX], avail[8];
+            char rep[BACKEND_REPORT_MAX];
             if (v2.backend_report(priv, rep, sizeof(rep))) {
-                recovery = plugin_report_token(rep, "device_available", avail, sizeof(avail)) && !strcmp(avail, "0");
+                recovery = plugin_report_field_is(rep, "device_available", "0");
                 if (attached && !(flags & QDP_RELOAD_RESET)) {
-                    handover = strstr(rep, " state_handover=1 ") != NULL;
-                    handover_flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
+                    handover = plugin_report_field_is(rep, "state_handover", "1");
+                    handover_flush = handover && plugin_report_field_is(rep, "handover_flush", "1");
                 }
             }
         }

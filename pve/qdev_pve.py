@@ -484,7 +484,13 @@ def device_swap(control_path, backing: str,
     return out
 
 def _parse_backend_report(reply: str) -> dict:
-    """Parse the qdev-host 'backend' reply ("ok key=value ... banner='...'")."""
+    """Parse the qdev-host 'backend' reply ("ok key=value ... path=... banner='...'").
+
+    D-L165-RECOVERY-FLAG r2 (REWORK 20261220T004043Z): the structured fields come from the report's structured
+    prefix only: the tokens before the first one that begins with path= (its value is the recorded library path,
+    unquoted, and may hold spaces, so no later word is a field) or holds a quote.  A field there twice raises
+    QdevError (an ambiguous report: the health gate must not pick one).  "path" is the path= token's value (its first
+    word, as before), "banner" the quoted banner (as before)."""
     out = {}
     s = reply[len("ok"):].strip() if reply.startswith("ok") else reply
     # banner is quoted and may contain spaces/=, so pull it out first
@@ -493,8 +499,15 @@ def _parse_backend_report(reply: str) -> dict:
         out["banner"] = tail[:-1] if tail.endswith("'") else tail
         s = head
     for tok in s.split():
+        if tok.startswith("path="):
+            out["path"] = tok[len("path="):]
+            break
+        if "'" in tok:
+            break
         if "=" in tok:
             k, _, v = tok.partition("=")
+            if k in out:
+                raise QdevError(f"device-backend: ambiguous report: the structured field {k} occurs twice")
             out[k] = v
     return out
 
