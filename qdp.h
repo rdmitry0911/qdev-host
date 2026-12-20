@@ -386,6 +386,11 @@ typedef struct qdp_device_ops {
      * a slot already connected is disconnected first (replaced).  Returns 0,
      * or -ENOENT no such slot, -EINVAL a bad list or descriptor, -ENODEV the
      * device is stopped, -ENOTSUP the backend cannot attach, -EIO refused.
+     * A plugin may keep a slot request (attach or detach of port >= 1) made
+     * while its device is stopped but recoverable, answer 0, and apply it
+     * when the device serves again (uniq-vgpu: at the slot replay of the
+     * reload that recovers it, D-L165-SLOT-REATTACH); -ENODEV then means the
+     * device is stopped for good, or the plugin keeps nothing.
      * Port 0 (L130 PANEL-MODES-01; an addition to v5, no version change: an
      * older plugin answers -ENOENT): the host's description of the primary
      * display's monitor (qdev-host: the --kms panel's modes, size, EDID serial

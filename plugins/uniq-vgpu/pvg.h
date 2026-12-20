@@ -536,6 +536,15 @@ typedef struct PvgState {
         qmu_display_mode modes[QDP_DISPLAY_MODES_MAX];
         qmu_display_descriptor desc;
     } slots[16];
+    /* D-L165-SLOT-REATTACH (coordinator ruling 2026-12-20, S1): the host's last slot request made while the device was
+     * unavailable but recoverable (uniq-vgpu.c pvg_slot_keep_wanted), kept, not refused, for the reload that recovers
+     * it: its slot replay (pvg_slots_apply) applies it there as a normal attach / detach, then slots[k] follows as
+     * after one.  slot_kept_valid[k]: a request is kept for slot k (the last request wins); slot_kept[k].attached true
+     * is an attach of that display, false a detach.  The same thread rule as slots[]: the host main loop, where
+     * qdev-host runs the display verbs and the reload too (reload_run, directly or from reload_job_stopped).  No
+     * Session call and no change of the slot's output while kept. */
+    struct PvgDisplaySlot slot_kept[16];
+    bool slot_kept_valid[16];
     /* L118 U6b-1: the slots' frames are exported (per-port callbacks registered at the Session's creation: the
      * backend has qmu_vk_prepare_owned_display_frame_port and the host frame_ready_port); slot_out[k], k >= 1 */
     bool slot_frames;
@@ -653,6 +662,9 @@ typedef struct PvgState {
 
     /* lifecycle */
     bool exiting;
+    /* D-L165-SLOT-REATTACH: pvg_quit_stop (teardown, a lost client connection) has begun, with or without a Session
+     * (exiting needs one); never cleared */
+    bool quit_stop_begun;
     bool stop_phase_done;
     bool retired;                 /* after the stop phase: no more MMIO */
     /* D-QDEV-RESET-FAILED-REARM, D-L165-RELOAD-PARTIAL-SESSION: the device does not serve the guest (no MMIO, a guest
