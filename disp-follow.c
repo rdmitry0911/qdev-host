@@ -23,6 +23,10 @@ struct disp {
     disp_status_t status;
     int lfd;                          /* the lessee's DRM fd (-1 none) */
     bool attached;                    /* "display <k> attach" acknowledged */
+    bool kept;                        /* SLOT-REPLAY-REFUSED: that attach answered "ok kept ..." and its outcome not
+                                       * yet read ("display <k> status"); attached stays true meanwhile (every removal
+                                       * rule treats it as attached) */
+    bool status_said;                 /* SLOT-REPLAY-REFUSED log latch: one line per failed-status streak */
     bool detach_owed;                 /* U4 R2: a "display <k> detach" not yet acknowledged (a refused or unanswered
                                        * detach, an unanswered attach, an attach of a lost lease): nothing new is
                                        * attached before it is */
@@ -148,6 +152,7 @@ static void go_idle(disp_t *d, const char *why)
         d->attached = false;
         d->detach_owed = true;
     }
+    d->kept = false;                  /* SLOT-REPLAY-REFUSED: the owed detach withdraws a kept attach */
     if (d->detach_owed && send_detach(d, why)) d->detach_owed = false;
     if (d->lfd >= 0) {
         lease_close(d, why);
@@ -282,6 +287,53 @@ static void block(disp_t *d, double at)
     d->retry_at = at + DISP_POLL_MS;
 }
 
+/* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE: an attach the gpu0r kept ("ok kept ..."; its device stopped but recoverable)
+ * ends as the same attach served at once would have: "display <k> status" at each active pass, until its outcome:
+ *   pending   no change (asked again at the next pass, the status poll);
+ *   attached  attached (the recovering reload applied it);
+ *   refused   attach-refused: the lease close, retried at the next hotplug event (a refused attach's terminal);
+ *   none      the gpu0r holds no outcome for it (replaced, restarted): uncertain, as an unanswered attach - a detach
+ *             owed, then the probe and the attach again once it is acknowledged;
+ *   any other reply, a timeout or a transport failure: no change; the pass is blocked (retried DISP_POLL_MS later). */
+static disp_status_t kept_check(disp_t *d)
+{
+    char line[64], want[48], reply[PANEL_REPLY_MAX] = "";
+    snprintf(line, sizeof(line), "display %u status", d->slot);
+    snprintf(want, sizeof(want), "ok status %u ", d->slot);
+    const int r = panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS);
+    const char *w = r == 0 && !strncmp(reply, want, strlen(want)) ? reply + strlen(want) : NULL;
+    if (w && !strcmp(w, "pending")) {
+        d->status_said = false;
+        return d->status;
+    }
+    if (w && (!strcmp(w, "attached") || !strcmp(w, "refused") || !strcmp(w, "none"))) {
+        DLOG(d, "%s: %s", line, reply);
+        d->kept = false;
+        d->status_said = false;
+        if (!strcmp(w, "attached")) {
+            d->status = DISP_ATTACHED;
+        } else if (!strcmp(w, "refused")) {
+            d->attached = false;
+            d->status = DISP_ATTACH_REFUSED;
+            lease_close(d, disp_status_name(d->status));
+            DLOG(d, "%s: the kept attach was refused when the device recovered: lease closed, retried at the next "
+                 "hotplug event", disp_status_name(d->status));
+        } else {
+            DLOG(d, "the kept attach has no outcome at the gpu0r: reconciled by a detach before anything else");
+            d->attached = false;
+            d->detach_owed = true;
+            d->probe_due = true;
+            d->status = DISP_IDLE;
+        }
+        return d->status;
+    }
+    if (!d->status_said) DLOG(d, "%s: %s: the kept attach stays kept, asked again in %d ms", line,
+                              r ? strerror(-r) : reply, DISP_POLL_MS);
+    d->status_said = true;
+    block(d, disp_now(d));
+    return d->status;
+}
+
 /* One pass of the state machine of disp-follow.h, in its order: (1) observe activity and connection; (2) observe the
  * lease (re-evaluated at every active pass, whatever is owed); (3) the owed detach; (4) progress (lease, probe,
  * attach).  U4 R6: every deadline is read from the schedule clock at the event it measures (disp_now at that point),
@@ -325,6 +377,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
             d->attached = false;
             d->detach_owed = true;
         }
+        d->kept = false;
         lease_close(d, "lease lost");
         d->status = DISP_IDLE;
         d->first_fail = -1;
@@ -353,6 +406,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
         if (!hp) return d->status;                                /* retried on the next hotplug event */
         d->status = DISP_IDLE;
     }
+    if (d->kept) return kept_check(d);
     if (d->attached) return d->status;
     if (d->lfd < 0) {
         if (disp_now(d) < d->next_lease) return d->status;
@@ -416,7 +470,13 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
     int r = line ? panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS) : -ENOMEM;
     DLOG(d, "%s: %s", line ? line : "display attach", r ? strerror(-r) : reply);
     free(line);
-    if (r == 0 && !strncmp(reply, "ok", 2)) {
+    if (r == 0 && !strncmp(reply, "ok kept ", 8)) {
+        /* SLOT-REPLAY-REFUSED: the gpu0r kept it (its device is stopped); its outcome is read at the next passes */
+        d->attached = true;
+        d->kept = true;
+        d->status_said = false;
+        d->status = DISP_ATTACH_KEPT;
+    } else if (r == 0 && !strncmp(reply, "ok", 2)) {
         d->attached = true;
         d->status = DISP_ATTACHED;
     } else if (r != 0 || strncmp(reply, "err ", 4)) {
@@ -514,6 +574,7 @@ const char *disp_status_name(disp_status_t s)
     case DISP_ATTACHED: return "attached";
     case DISP_NO_SLOT: return "no-slot";
     case DISP_ATTACH_REFUSED: return "attach-refused";
+    case DISP_ATTACH_KEPT: return "attach-kept";
     }
     return "?";
 }

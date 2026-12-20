@@ -95,14 +95,19 @@ int display_verb_parse(const char *args, display_verb_t *v, const char **why)
         len[nt++] = (size_t)(p - b);
     }
     unsigned long k;
-    if (nt < 2) { *why = "a slot and attach or detach are needed"; return -EINVAL; }
+    if (nt < 2) { *why = "a slot and attach, detach or status are needed"; return -EINVAL; }
     if (!dec(tok[0], len[0], 0, DISPLAY_VERB_SLOT_MAX, &k)) { *why = "the slot is a number 0..15"; return -EINVAL; }
     v->slot = (unsigned)k;
     if (len[1] == 6 && !memcmp(tok[1], "detach", 6)) {
         if (nt != 2) { *why = "detach takes no arguments"; return -EINVAL; }
         return 0;
     }
-    if (!(len[1] == 6 && !memcmp(tok[1], "attach", 6))) { *why = "attach or detach"; return -EINVAL; }
+    if (len[1] == 6 && !memcmp(tok[1], "status", 6)) {   /* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE */
+        if (nt != 2) { *why = "status takes no arguments"; return -EINVAL; }
+        v->status = true;
+        return 0;
+    }
+    if (!(len[1] == 6 && !memcmp(tok[1], "attach", 6))) { *why = "attach, detach or status"; return -EINVAL; }
     v->attach = true;
     if (nt < 3) { *why = "attach needs the mode list"; return -EINVAL; }
     /* the mode list: comma separated, no empty entry */
@@ -138,6 +143,20 @@ int display_verb_parse(const char *args, display_verb_t *v, const char **why)
         }
     }
     return 0;
+}
+
+const char *display_verb_kept_reply(const display_verb_t *v, char *buf, size_t len)
+{
+    snprintf(buf, len, "ok kept %u %u mode(s)", v->slot, v->a.nmodes);
+    return buf;
+}
+
+const char *display_verb_status_word(const char *val, size_t vlen)
+{
+    static const char *const words[] = { "pending", "attached", "refused" };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (vlen == strlen(words[i]) && !memcmp(val, words[i], vlen)) return words[i];
+    return NULL;
 }
 
 const char *display_verb_reply(const display_verb_t *v, int r, char *buf, size_t len)

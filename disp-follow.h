@@ -98,6 +98,15 @@
  *       3. close(lfd).
  *     The sites: deactivation, disconnection and exit (go_idle), a lost lease, the "err no-slot" and the refused attach.
  *
+ * D-L165-SLOT-REPLAY-REFUSED-HOST-STATE (lane L165): a gpu0r whose device is stopped but recoverable may keep an attach
+ * and answer "ok kept <k> <n> mode(s)" (display-verb.h): status attach-kept.  It counts as attached for every removal
+ * rule above (deactivation, disconnection, a lost lease, exit: a detach owed; the gpu0r's detach withdraws it).  At
+ * each active pass while kept (the status poll), "display <k> status": "ok status <k> pending" no change; "attached":
+ * attached; "refused": the refused-attach terminal (attach-refused, the lease close, retried at the next hotplug
+ * event); "none" (no outcome held): the uncertain-attach terminal (a detach owed, then probed and attached again); any
+ * other reply, a timeout or no reply: no change, the pass blocked (U4 R7).  A hotplug event while kept is not acted on,
+ * as while attached.
+ *
  * The gpu0r side of "display <k> attach|detach" is U6; this file fixes the client's lines:
  *   display <k> attach <W>x<H>@<Hz>[,<W>x<H>@<Hz>...] [mm=<W>x<H>] [serial=<n>] [name=<percent-encoded>]
  *     the guest modes (refresh in Hz, "%.6f"), preferred first; mm from the connector; serial and name from the EDID
@@ -145,7 +154,8 @@ typedef struct {
 #define DISP_EXIT_MS 3000             /* U4 R3: the v-aux fast window, as one monotonic deadline at exit */
 #define DISP_REPROBE_MS 1000          /* U4 R5: probe-empty with a lease is probed again at this pace, event or not */
 
-typedef enum { DISP_IDLE, DISP_WAITING_LEASE, DISP_PROBE_EMPTY, DISP_ATTACHED, DISP_NO_SLOT, DISP_ATTACH_REFUSED } disp_status_t;
+typedef enum { DISP_IDLE, DISP_WAITING_LEASE, DISP_PROBE_EMPTY, DISP_ATTACHED, DISP_NO_SLOT, DISP_ATTACH_REFUSED,
+               DISP_ATTACH_KEPT } disp_status_t;
 
 typedef struct disp disp_t;
 disp_t *disp_new(const disp_cfg_t *cfg);
