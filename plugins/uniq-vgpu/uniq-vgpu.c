@@ -3164,9 +3164,11 @@ static const char *pvg_unavailable_reason(PvgState *s)
  * served (the raise/ack rule decides).  D-L165-SLOT-REATTACH (coordinator ruling 2026-12-20, a revision of this
  * contract for those two entries alone): a slot's display attach / detach is not refused while the device is
  * unavailable but recoverable: it is kept (0, one INFO line, no Session call, not counted) for the reload that
- * recovers the device, whose slot replay applies it (pvg_slot_keep_wanted, pvg_slots_apply); in a terminal stop it is
- * refused, as here.  The backend report refuses nothing: it leaves out the Session's part
- * (pvg_backend_report); the reload's own guard reads nothing from the Session (pvg_reload_a64v_guard).
+ * recovers the device, whose slot replay applies it (pvg_slot_keep_wanted, pvg_slots_apply), settled only at that
+ * reload's successful terminal: a reload that ends unavailable leaves it kept (pvg_slots_kept_settle; r2, audit REWORK
+ * 20261220T030727Z); in a terminal stop it is refused, as here.  The backend report refuses nothing: it leaves out
+ * the Session's part (pvg_backend_report); the reload's own guard reads nothing from the Session
+ * (pvg_reload_a64v_guard).
  *
  * D-L165-AUTONOMOUS-WORK (audit decision 20261219T224433Z, blocker 1) and D-L165-DISPATCH-ENVELOPE (audit decision
  * 20261219T231809Z): the same check closes every autonomous path BEFORE it takes Session work (a root acquired, a child
@@ -5974,16 +5976,23 @@ static int pvg_slot_keep_detach(PvgState *s, uint32_t port)
     return 0;
 }
 
+/* D-L165-SLOT-REATTACH r2: what a Session's slot replay did with a kept request (PvgState.slot_kept_outcome) */
+enum { PVG_SLOT_KEPT_NONE, PVG_SLOT_KEPT_DETACHED, PVG_SLOT_KEPT_ATTACHED, PVG_SLOT_KEPT_REFUSED };
+
 /* Every slot of the current Session made the plugin's: empty, or its last attach again.  D-L165-SLOT-REATTACH: a
- * request kept while the device was unavailable (pvg_slot_keep_attach / _detach) is applied first, as the normal
- * request is (pvg_display_attach / _detach): its detach leaves the slot empty; its attach, accepted, becomes the
- * slot's display; refused, it is dropped as a refused attach is: the slot keeps its accepted display, attached again
- * below, or none (ERROR line; the host was answered 0 when it was kept).  Consumed either way, unless this Session
- * could not empty the slot.  0, or -EIO. */
+ * request kept while the device was unavailable (pvg_slot_keep_attach / _detach) is given to this Session first, as
+ * the normal request is (pvg_display_attach / _detach): its detach leaves the slot empty; its attach, accepted, is the
+ * slot's display; refused, the slot gets its accepted display again below, or none, as after a refused attach.
+ * r2 (audit REWORK 20261220T030727Z): this Session may still fail to serve (the rest of its setup, the state hand-over,
+ * the worker restart), so the replay only records what it did (slot_kept_outcome[k]): the request stays kept, slots[k]
+ * stays the accepted state, and no terminal line is logged here.  pvg_slots_kept_settle settles it at the reload's
+ * terminal: applied (slots[k] following it) or dropped (ERROR line) when the reload serves, still kept when it ends
+ * unavailable.  0, or -EIO. */
 static int pvg_slots_apply(PvgState *s, const char *who)
 {
     uint32_t attached = 0;
 
+    memset(s->slot_kept_outcome, PVG_SLOT_KEPT_NONE, sizeof(s->slot_kept_outcome));
     for (uint32_t k = 1; k < s->display_ports && k < 16; k++) {
         PvgSlotCall at = { .port = k, .op = PVG_SLOT_ATTACH, .slot = &s->slots[k] };
 
@@ -5996,27 +6005,19 @@ static int pvg_slots_apply(PvgState *s, const char *who)
             PvgSlotCall kept = { .port = k, .op = PVG_SLOT_ATTACH, .slot = req };
             bool injected;
 
-            s->slot_kept_valid[k] = false;
             if (!req->attached) {
-                s->slots[k].attached = false;
-                pvg_log(s, "[uniq-vgpu-ml][display] %s: slot %u: the detach kept while the device was unavailable is "
-                        "applied\n", who, k);
+                s->slot_kept_outcome[k] = PVG_SLOT_KEPT_DETACHED;
                 continue;
             }
             injected = pvg_slot_replay_injected();
             if (!injected && pvg_slot_invoke(s, &kept) == QMU_OK) {
-                s->slots[k] = *req;
+                s->slot_kept_outcome[k] = PVG_SLOT_KEPT_ATTACHED;
                 attached++;
-                pvg_log(s, "[uniq-vgpu-ml][display] %s: slot %u: the display kept while the device was unavailable is "
-                        "attached: %u mode(s), first %ux%u, name '%s'\n", who, k, req->nmodes, req->modes[0].width,
-                        req->modes[0].height, req->desc.name);
                 continue;
             }
-            pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: the display kept while the device was unavailable "
-                    "could not be attached (%u mode(s), first %ux%u): status %d%s; dropped, as a refused attach: the "
-                    "slot keeps %s\n", who, k, req->nmodes, req->modes[0].width, req->modes[0].height,
-                    (int)kept.status, injected ? " (test-injected failure)" : "",
-                    s->slots[k].attached ? "its previous display" : "no display");
+            s->slot_kept_outcome[k] = PVG_SLOT_KEPT_REFUSED;
+            s->slot_kept_status[k] = (int32_t)kept.status;
+            s->slot_kept_injected[k] = injected;
         }
         if (s->slots[k].attached) {
             const bool injected = pvg_slot_replay_injected();
@@ -6038,6 +6039,68 @@ static int pvg_slots_apply(PvgState *s, const char *who)
                 s->display_ports, attached, s->display_ports - 1);
     }
     return 0;
+}
+
+/* D-L165-SLOT-REATTACH r2 (audit REWORK 20261220T030727Z): the kept slot requests settled at a reload's terminal (host
+ * main loop, under the reload's backing_lock), from what the serving Session's replay did with them
+ * (slot_kept_outcome, pvg_slots_apply).
+ * SERVED (the reload's two successful-successor terminals, RELOAD OK and ROLLBACK OK, before the device is published
+ * available): each kept request is consumed, as the normal request is: a detach empties slots[k]; an accepted attach
+ * becomes slots[k]; a refused attach is dropped, slots[k] unchanged (that Session attached it again, or none), one
+ * ERROR line, the single terminal line of SR-9.
+ * Not SERVED (pvg_reload_unavailable: every exit that leaves the device unavailable, STAGE naming its step): nothing
+ * is settled, whatever the failed Session did with them; each request stays kept and slots[k] stays the accepted
+ * state, so the reload that recovers the device (the ruled retry point) applies them; one INFO line each.
+ * A request the replay did not reach (its Session's setup failed before it, or no Session) stays kept either way. */
+static void pvg_slots_kept_settle(PvgState *s, bool served, const char *stage)
+{
+    for (uint32_t k = 1; k < s->display_ports && k < 16; k++) {
+        const uint8_t outcome = s->slot_kept_outcome[k];
+        const struct PvgDisplaySlot *req = &s->slot_kept[k];
+
+        s->slot_kept_outcome[k] = PVG_SLOT_KEPT_NONE;
+        if (!s->slot_kept_valid[k]) {
+            continue;
+        }
+        if (served && outcome == PVG_SLOT_KEPT_NONE) {
+            continue;   /* not reached by a replay that returned 0 (it visits every slot); kept for the next one */
+        }
+        if (!served) {
+            char replay[96];
+
+            if (outcome == PVG_SLOT_KEPT_REFUSED) {
+                g_snprintf(replay, sizeof replay, "refused it: status %d%s", (int)s->slot_kept_status[k],
+                           s->slot_kept_injected[k] ? " (test-injected failure)" : "");
+            } else {
+                g_strlcpy(replay, outcome == PVG_SLOT_KEPT_NONE ? "did not reach it" : "accepted it", sizeof replay);
+            }
+            pvg_log(s, "[uniq-vgpu-ml][display] slot %u: the %s kept while the device is unavailable stays kept: this "
+                    "reload did not recover the device (it failed at %s; its Session's slot replay %s); the reload "
+                    "that recovers the device applies it\n", k, req->attached ? "attach" : "detach", stage, replay);
+            continue;
+        }
+        s->slot_kept_valid[k] = false;
+        switch (outcome) {
+        case PVG_SLOT_KEPT_DETACHED:
+            s->slots[k].attached = false;
+            pvg_log(s, "[uniq-vgpu-ml][display] %s: slot %u: the detach kept while the device was unavailable is "
+                    "applied\n", stage, k);
+            break;
+        case PVG_SLOT_KEPT_ATTACHED:
+            s->slots[k] = *req;
+            pvg_log(s, "[uniq-vgpu-ml][display] %s: slot %u: the display kept while the device was unavailable is "
+                    "attached: %u mode(s), first %ux%u, name '%s'\n", stage, k, req->nmodes, req->modes[0].width,
+                    req->modes[0].height, req->desc.name);
+            break;
+        default:   /* PVG_SLOT_KEPT_REFUSED */
+            pvg_log(s, "[uniq-vgpu-ml][display][ERROR] %s: slot %u: the display kept while the device was unavailable "
+                    "could not be attached (%u mode(s), first %ux%u): status %d%s; dropped, as a refused attach: the "
+                    "slot keeps %s\n", stage, k, req->nmodes, req->modes[0].width, req->modes[0].height,
+                    (int)s->slot_kept_status[k], s->slot_kept_injected[k] ? " (test-injected failure)" : "",
+                    s->slots[k].attached ? "its previous display" : "no display");
+            break;
+        }
+    }
 }
 
 /* L130 PANEL-MODES-01: qdp v5 display_attach on port 0 - the host's description of the primary display's monitor (the
@@ -7736,6 +7799,7 @@ static int pvg_reload_unavailable(PvgState *s, int r, const char *stage, const c
 
     g_strlcpy(prior, s->last_reload_error, sizeof prior);
     pvg_device_unavailable(s, "reload_failed");
+    pvg_slots_kept_settle(s, false, stage);   /* D-L165-SLOT-REATTACH r2: nothing settled, the requests stay kept */
     g_snprintf(s->last_reload_error, sizeof s->last_reload_error, "device unavailable: %s failed (%s)%s%s", stage,
                strerror(-r), prior[0] ? "; " : "", prior);
     pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] DEVICE_RESET_LIFECYCLE phase=device_unavailable reason=reload_failed "
@@ -7917,6 +7981,7 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
                 /* the rollback's successful-successor terminal: set up, workers restarted, resumed (didResume).  Under
                  * the recovery rule a rollback follows only a suspend, i.e. a reload of an AVAILABLE device, so this
                  * publishes nothing; kept so that either successful terminal publishes by construction */
+                pvg_slots_kept_settle(s, true, "rollback");
                 pvg_successor_available(s, "rollback");
             } else {
                 pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] rollback failed: reload: guest GPU state lost\n");
@@ -7968,7 +8033,9 @@ static int pvg_backend_reload_body_path(PvgState *s, const char *new_path, int r
             "handshake_gen=%" PRIu64 " qmu_errors=%" PRIu64 " banner='%s'\n",
             s->reload_count, new_path, s->qmu_lmid, s->handshake_generation,
             s->qmu_error_count, s->backend_banner);
-    /* the reload's successful-successor terminal: set up, then resumed (hand-over) or its workers restarted */
+    /* the reload's successful-successor terminal: set up, then resumed (hand-over) or its workers restarted; the kept
+     * slot requests are settled here, before the device is published (D-L165-SLOT-REATTACH r2) */
+    pvg_slots_kept_settle(s, true, "reload");
     pvg_successor_available(s, "reload");
     pthread_mutex_unlock(&s->backing_lock);
     return 0;

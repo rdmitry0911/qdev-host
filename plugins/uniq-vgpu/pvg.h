@@ -538,13 +538,23 @@ typedef struct PvgState {
     } slots[16];
     /* D-L165-SLOT-REATTACH (coordinator ruling 2026-12-20, S1): the host's last slot request made while the device was
      * unavailable but recoverable (uniq-vgpu.c pvg_slot_keep_wanted), kept, not refused, for the reload that recovers
-     * it: its slot replay (pvg_slots_apply) applies it there as a normal attach / detach, then slots[k] follows as
-     * after one.  slot_kept_valid[k]: a request is kept for slot k (the last request wins); slot_kept[k].attached true
+     * it: its slot replay (pvg_slots_apply) applies it there as a normal attach / detach, then, at that reload's
+     * successful terminal (pvg_slots_kept_settle), slots[k] follows as after one; a reload that ends unavailable leaves
+     * it kept.  slot_kept_valid[k]: a request is kept for slot k (the last request wins); slot_kept[k].attached true
      * is an attach of that display, false a detach.  The same thread rule as slots[]: the host main loop, where
      * qdev-host runs the display verbs and the reload too (reload_run, directly or from reload_job_stopped).  No
      * Session call and no change of the slot's output while kept. */
     struct PvgDisplaySlot slot_kept[16];
     bool slot_kept_valid[16];
+    /* D-L165-SLOT-REATTACH r2 (audit REWORK 20261220T030727Z): what the current Session's slot replay did with
+     * slot k's kept request (PVG_SLOT_KEPT_*: none, detached, attached, refused; slot_kept_status[k] the refusal's
+     * status, slot_kept_injected[k] a test-injected one).  The replay changes neither slot_kept[] nor slots[]: the
+     * outcome is settled (the request consumed, slots[k] following it, its terminal line) only at a successful
+     * reload terminal (pvg_slots_kept_settle), and dropped, the request still kept, when the reload ends unavailable.
+     * Reset at every replay.  The same thread rule as slots[]. */
+    uint8_t slot_kept_outcome[16];
+    int32_t slot_kept_status[16];
+    bool slot_kept_injected[16];
     /* L118 U6b-1: the slots' frames are exported (per-port callbacks registered at the Session's creation: the
      * backend has qmu_vk_prepare_owned_display_frame_port and the host frame_ready_port); slot_out[k], k >= 1 */
     bool slot_frames;
