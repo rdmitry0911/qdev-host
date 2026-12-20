@@ -8191,19 +8191,66 @@ static int pvg_reload_op(void *priv, const char *path, uint32_t flags)
 /* qdp v4 backend_report op: the reload health-gate reads this before and after
  * a reload (envelope frozen? handshake bumped? 0 new QMU errors? gpuRestart
  * within budget?). */
+/* D-L165-PATH-QUOTE (option E, coordinator GO 2026-12-20): the backend report's path= value bound (its encoding,
+ * without the NUL).  With it the whole report stays within qdev-host's BACKEND_REPORT_MAX (4096): about 2.8 KB at
+ * most. */
+#define PVG_REPORT_PATH_MAX 1023
+
+/* D-L165-PATH-QUOTE: SRC as the report's path= value, ONE token: '%' (0x25), '\'' (0x27), every byte <= 0x20 and 0x7f
+ * as %XX (two upper-case hex digits), every other byte literal, so a path without them is written as before (the
+ * display verb's name= is the in-tree precedent, disp-follow.h).  NULL (no library): "?".  False, OUT empty, when the
+ * encoding exceeds PVG_REPORT_PATH_MAX bytes or LEN: the caller reports "?", never a cut value (a cut value would be
+ * a wrong rollback target for qdevctl). */
+static bool pvg_report_path_escape(const char *src, char *out, size_t len)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    const size_t max = MIN(len, (size_t)PVG_REPORT_PATH_MAX + 1);
+    size_t n = 0;
+
+    if (!len) {
+        return false;
+    }
+    out[0] = 0;
+    if (!src) {
+        g_strlcpy(out, "?", len);
+        return len >= 2;
+    }
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        const bool esc = *p == '%' || *p == '\'' || *p <= 0x20 || *p == 0x7f;
+
+        if (n + (esc ? 3 : 1) >= max) {
+            out[0] = 0;
+            return false;
+        }
+        if (esc) {
+            out[n++] = '%';
+            out[n++] = hex[*p >> 4];
+            out[n++] = hex[*p & 15];
+        } else {
+            out[n++] = (char)*p;
+        }
+    }
+    out[n] = 0;
+    return true;
+}
+
 static const char *pvg_backend_report(void *priv, char *buf, size_t len)
 {
     PvgState *s = priv;
     PvgIrqLine line;
-    char intx[512], irq[64];
+    char intx[512], irq[64], path[PVG_REPORT_PATH_MAX + 1];
 
     if (!s || !buf || !len) return NULL;
     /* L93: the durable INTx failure receipt (intx_* tokens, pvg_irq_line_report; qdev-host's control "stats" and
      * its stats at exit repeat them).  Snapshot under irq_lock, released before backing_lock: no new lock nesting.
      * Report contract (R3): every structured key=value token, the intx_* tokens among them, comes BEFORE the first
-     * quoted free-text value (path=, banner='...', last_reload_error='...': unescaped, e.g. "the guest's ...").  A
+     * quoted free-text value (banner='...', last_reload_error='...': unescaped, e.g. "the guest's ...").  A
      * consumer may stop at the first token holding a quote (qdev-host plugin_intx_tokens).  Keys and value formats
-     * are unchanged; " path=" (with its leading space) is the served library's key. */
+     * are unchanged; " path=" (with its leading space) is the served library's key.  D-L165-PATH-QUOTE: path= is ONE
+     * token, never holding a space or a quote: its value is the served file with '%', '\'', the bytes <= 0x20 and
+     * 0x7f as %XX (pvg_report_path_escape), "?" for no library or one whose encoding exceeds PVG_REPORT_PATH_MAX.
+     * Readers find every token by its name (qdev-host plugin_report_field / plugin_intx_tokens, qdevctl
+     * _parse_backend_report), none by its neighbour. */
     pthread_mutex_lock(&s->irq_lock);
     line = s->irq_line;
     pthread_mutex_unlock(&s->irq_lock);
@@ -8229,6 +8276,15 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                           s->physical_gpu_peer->query_identity(s->qmu_dev, &id) == 0;
         pvg_gpu_report_tokens(have ? &id : NULL, gpu, sizeof gpu);
     }
+    if (!pvg_report_path_escape(s->qmu_path, path, sizeof path)) {
+        g_strlcpy(path, "?", sizeof path);
+        if (!s->report_path_warned) {
+            s->report_path_warned = true;
+            pvg_log(s, "[uniq-vgpu-ml][WARN] backend report: the served library's file name (%zu bytes) exceeds the "
+                    "report's path= bound (%d bytes encoded): reported as path=?, so qdevctl has no rollback target "
+                    "for this library\n", strlen(s->qmu_path), PVG_REPORT_PATH_MAX);
+        }
+    }
     /* D-L165-RECOVERY-FLAG: device_available=0|1 (the flag that gates guest MMIO, the reset and the host ingress), a
      * structured token before state_handover, so before path= and the first quoted value: qdev-host's reload
      * admission (plugin_report_token) admits a reload of an unavailable device under an attached guest as a
@@ -8241,7 +8297,7 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,
                handover ? 1 : 0,
                (handover && pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
-               intx, gpu, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
+               intx, gpu, path, irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }
