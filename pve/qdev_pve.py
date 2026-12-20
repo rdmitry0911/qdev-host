@@ -163,6 +163,10 @@ def parse_args(args: str) -> dict[str, str]:
 class QdevError(Exception):
     pass
 
+class QdevNoReplyError(QdevError):
+    """A control command failed after the client connected (a send error, a timeout, the peer gone): the command may
+    have reached qdev-host, so its effect is unknown (D-L165-RECOVERY-FLAG r3: device_reload rolls back)."""
+
 def log(msg: str) -> None:
     print(f"qdevctl: {msg}", file=sys.stderr)
 
@@ -431,8 +435,10 @@ def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
                         "(the device process must be started with --control)")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
+    connected = False
     try:
         s.connect(control_path)
+        connected = True   # from here on the command may reach qdev-host
         s.sendall((line.rstrip("\n") + "\n").encode())
         buf = b""
         while b"\n" not in buf:
@@ -442,7 +448,7 @@ def control_cmd(control_path, line: str, timeout: float = 5.0) -> str:
             buf += chunk
         return buf.decode(errors="replace").split("\n", 1)[0].strip()
     except OSError as e:
-        raise QdevError(f"control socket {control_path}: {e}")
+        raise (QdevNoReplyError if connected else QdevError)(f"control socket {control_path}: {e}")
     finally:
         s.close()
 
@@ -490,14 +496,12 @@ def _parse_backend_report(reply: str) -> dict:
     prefix only: the tokens before the first one that begins with path= (its value is the recorded library path,
     unquoted, and may hold spaces, so no later word is a field) or holds a quote.  A field there twice raises
     QdevError (an ambiguous report: the health gate must not pick one).  "path" is the path= token's value (its first
-    word, as before), "banner" the quoted banner (as before)."""
+    word, as before), "banner" the quoted banner (as before).
+    r3 (REWORK 20261220T010202Z): the prefix boundary is found on the report's original tokens, and the banner (a
+    diagnostic) is read independently: from the first banner=' that starts a token, to the end of the report less a
+    final quote (as before).  A banner marker inside a token never shortens that token into a field."""
     out = {}
     s = reply[len("ok"):].strip() if reply.startswith("ok") else reply
-    # banner is quoted and may contain spaces/=, so pull it out first
-    if "banner='" in s:
-        head, _, tail = s.partition("banner='")
-        out["banner"] = tail[:-1] if tail.endswith("'") else tail
-        s = head
     for tok in s.split():
         if tok.startswith("path="):
             out["path"] = tok[len("path="):]
@@ -509,6 +513,10 @@ def _parse_backend_report(reply: str) -> dict:
             if k in out:
                 raise QdevError(f"device-backend: ambiguous report: the structured field {k} occurs twice")
             out[k] = v
+    m = re.search(r"(?:^|\s)banner='", s)
+    if m:
+        tail = s[m.end():]
+        out["banner"] = tail[:-1] if tail.endswith("'") else tail
     return out
 
 def device_backend(control_path) -> dict:
@@ -517,6 +525,14 @@ def device_backend(control_path) -> dict:
     if not reply.startswith("ok"):
         raise QdevError(f"device-backend: {reply}")
     return _parse_backend_report(reply)
+
+def _report_int(rep: dict, key: str) -> int:
+    """A counter of a parsed backend report (absent: 0, as before); a value that is not an integer raises QdevError"""
+    v = rep.get(key, "0")
+    try:
+        return int(v)
+    except ValueError:
+        raise QdevError(f"device-backend: the field {key}={v!r} is not an integer")
 
 def device_reload(control_path, path: str, reset: bool = True,
                   expect_gpurestart: int = 0, rollback: bool = True,
@@ -534,15 +550,20 @@ def device_reload(control_path, path: str, reset: bool = True,
       - auto-rollback: on a failed reload or a failed health gate, reload the
         PREVIOUS backend (read from the pre-reload report) to restore the device.
     Returns progress lines; raises QdevError if the (post-rollback) device is
-    not healthy."""
+    not healthy.
+    D-L165-RECOVERY-FLAG r3 (REWORK 20261220T010202Z): every exit after the reload command was sent goes through
+    the rollback (the saved target, the original flags), except a qdev-host refusal, which changes nothing
+    ("err reload refused ..."): a reload that got no reply (QdevNoReplyError), and a post-reload envelope or report
+    that is unreadable, refused, ambiguous (a duplicate field) or not an integer, are FAILED health checks.  Before
+    the reload, any such error raises QdevError and sends nothing."""
     out = []
     envelope_before = device_abi(control_path)
     rep0 = device_backend(control_path)
     prev_path = rep0.get("path")
-    reloads0 = int(rep0.get("reloads", 0))
-    gen0 = int(rep0.get("handshake_gen", 0))
-    errs0 = int(rep0.get("qmu_errors", 0))
-    gpur0 = int(rep0.get("gpu_restarts", 0))
+    reloads0 = _report_int(rep0, "reloads")
+    gen0 = _report_int(rep0, "handshake_gen")
+    errs0 = _report_int(rep0, "qmu_errors")
+    gpur0 = _report_int(rep0, "gpu_restarts")
     out.append(f"pre-reload: envelope={envelope_before.split()[0] if envelope_before else '?'} "
                f"reloads={reloads0} handshake_gen={gen0} qmu_errors={errs0} prev={prev_path}")
 
@@ -558,7 +579,11 @@ def device_reload(control_path, path: str, reset: bool = True,
     flags = ((" --reset" if reset else "") + (" --allow-guest-gpu-loss" if allow_guest_gpu_loss else "")
              + (" --allow-unflushed" if allow_unflushed else ""))
     arg = f"reload {path}" + flags
-    reply = control_cmd(control_path, arg, timeout=60.0)
+    try:
+        reply = control_cmd(control_path, arg, timeout=60.0)
+    except QdevNoReplyError as e:
+        # sent, and no reply: it may have run, so roll back (a failure before connecting raises: nothing was sent)
+        reply = f"no reply to the reload ({e})"
     if reply.startswith("err reload refused"):
         # refused before any quiesce: nothing changed, nothing to roll back
         raise QdevError(f"device-reload: {reply}")
@@ -570,8 +595,11 @@ def device_reload(control_path, path: str, reset: bool = True,
         if not (rollback and prev_path):
             raise QdevError(f"device-reload failed ({reason}); no rollback target")
         out.append(f"HEALTH-GATE FAIL ({reason}); auto-rollback -> {prev_path}")
-        rb = control_cmd(control_path, f"reload {prev_path}" + flags,
-                         timeout=60.0)
+        try:
+            rb = control_cmd(control_path, f"reload {prev_path}" + flags,
+                             timeout=60.0)
+        except QdevError as e:
+            raise QdevError(f"device-reload: rollback to {prev_path} FAILED: {e}")
         if not rb.startswith("ok"):
             raise QdevError(f"device-reload: rollback to {prev_path} FAILED: {rb}")
         out.append(f"rolled back to {prev_path}: {rb[len('ok'):].strip()}")
@@ -580,12 +608,16 @@ def device_reload(control_path, path: str, reset: bool = True,
         _rollback(reply)
         return out
 
-    # health + ABI gates
-    envelope_after = device_abi(control_path)
-    rep1 = device_backend(control_path)
-    errs1 = int(rep1.get("qmu_errors", 0))
-    gen1 = int(rep1.get("handshake_gen", 0))
-    gpur1 = int(rep1.get("gpu_restarts", 0))
+    # health + ABI gates; a post-reload read that fails in any way is a FAILED health check (r3)
+    try:
+        envelope_after = device_abi(control_path)
+        rep1 = device_backend(control_path)
+        errs1 = _report_int(rep1, "qmu_errors")
+        gen1 = _report_int(rep1, "handshake_gen")
+        gpur1 = _report_int(rep1, "gpu_restarts")
+    except Exception as e:   # noqa: BLE001 - every exit after the reload was sent goes through the rollback
+        _rollback(f"post-reload health check failed: {e}")
+        return out
     problems = []
     if envelope_after != envelope_before:
         problems.append(f"envelope changed {envelope_before!r}->{envelope_after!r} (reboot required)")

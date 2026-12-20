@@ -19,7 +19,7 @@ r3 (REWORK 20261220T010202Z): every exit of device_reload after the reload comma
 rollback (the saved target, the original flags) unless qdev-host refused it before any change; the banner is read
 independently of the structured prefix, whose boundary is found on the original tokens.
 """
-import importlib.machinery, importlib.util, os, sys, unittest
+import importlib.machinery, importlib.util, os, shutil, socket, sys, tempfile, threading, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PVE = os.path.abspath(os.path.join(HERE, "..", "..", "pve"))
@@ -188,6 +188,61 @@ class HealthGateTest(unittest.TestCase):
                                                                  "uninitialized (RELOAD-LIVE-REINIT)"])
         self.assertIsInstance(err, self.Q.QdevError)
         self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+
+
+class ClientTest(unittest.TestCase):
+    """the production control_cmd against real unix sockets: a failure before it connected (nothing sent) is a plain
+    QdevError; one after it connected (the command may have reached qdev-host) is a QdevNoReplyError (r3)"""
+
+    def setUp(self):
+        self.Q = load()
+        self.dir = tempfile.mkdtemp(prefix="qdev-br-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "control.sock")
+
+    def serve(self, reply):
+        """a listener that reads one line and answers REPLY (None: never answers); its thread is joined at cleanup"""
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.path)
+        srv.listen(1)
+        done = threading.Event()
+
+        def run():
+            c, _ = srv.accept()
+            with c:
+                c.recv(4096)
+                if reply is not None:
+                    c.sendall((reply + "\n").encode())
+                else:
+                    done.wait(5)
+            srv.close()
+
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(done.set)
+
+    def test_c1_missing_socket_is_not_sent(self):
+        with self.assertRaises(self.Q.QdevError) as cm:
+            self.Q.control_cmd(self.path, "backend", timeout=0.5)
+        self.assertNotIsInstance(cm.exception, self.Q.QdevNoReplyError)
+
+    def test_c2_refused_connect_is_not_sent(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(self.path)   # bound, never listening: connect is refused
+        self.addCleanup(s.close)
+        with self.assertRaises(self.Q.QdevError) as cm:
+            self.Q.control_cmd(self.path, "backend", timeout=0.5)
+        self.assertNotIsInstance(cm.exception, self.Q.QdevNoReplyError)
+
+    def test_c3_timeout_after_connect_is_no_reply(self):
+        self.serve(None)
+        with self.assertRaises(self.Q.QdevNoReplyError):
+            self.Q.control_cmd(self.path, "reload /x/a.so", timeout=0.3)
+
+    def test_c4_reply(self):
+        self.serve("ok reloaded /x/a.so")
+        self.assertEqual(self.Q.control_cmd(self.path, "reload /x/a.so", timeout=2.0), "ok reloaded /x/a.so")
 
 
 if __name__ == "__main__":
