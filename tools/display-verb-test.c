@@ -27,6 +27,23 @@
  *         "err usage: ..."
  *   DV-08 the panel's list is offered once both are known - the probe's list and the plugin's setup - whichever
  *         comes last; nothing before
+ *   DV-09 (D-L165-PANEL-REOFFER) an offer the plugin refused because the device was stopped (-ENODEV, qdp.h
+ *         display_attach: "the device is stopped", its only transient result; uniq-vgpu keeps no list then) is offered
+ *         again, once, when a reload succeeds (the device takes host ingress again: the recovery rule, qdev-host
+ *         1f05052), on the direct path and the job path; the reload's reply still starts "ok reloaded PATH" and names
+ *         the re-offer.  An accepted list (the plugin reinstalls it in every re-created Session itself, uniq-vgpu
+ *         pvg_reinstall_ui_info_mode_list) and a refusal that is a verdict (-ENOTSUP, -EINVAL, -EIO) are not offered
+ *         again, and those reloads' replies are unchanged.  A failed reload, a no-change refusal (busy, usage,
+ *         unsupported) and a re-offer refused again leave it owed; an accepted display-reconnect settles it.
+ *           a the probe-end offer refused, the device unavailable: the recovering reload re-offers it
+ *           b an accepted offer: no re-offer, the reply unchanged
+ *           c a verdict (-ENOTSUP, -EINVAL, -EIO): no re-offer, the reply unchanged
+ *           d a failed reload: no re-offer; the next successful one re-offers
+ *           e the re-offer refused (-ENODEV) again: still owed; accepted: settled
+ *           f an accepted display-reconnect settles it: no re-offer at the next reload
+ *           g no-change replies (busy, usage, unsupported): no re-offer; still owed
+ *           h the job path (reload_job_stopped, no QMP stop): one re-offer
+ *           i the panel's list gone: the re-offer answers "err no panel", nothing is attached, it is settled
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -45,6 +62,7 @@ static struct {
     uint32_t port;
     qdp_display_attach a;
     qdp_display_mode modes[QDP_DISPLAY_MODES_MAX];
+    int reloads, reload_ret, avail;        /* DV-09: the reload op's calls and result; device_available in the report */
 } TP;
 static int tp_attach(void *p, uint32_t port, const qdp_display_attach *a)
 {
@@ -69,8 +87,34 @@ static qdp_device_ops tp_ops_none = { .abi_version = 5, .name = "display-verb-no
 static qdp_device_ops tp_ops_v4 = { .abi_version = 4, .name = "display-verb-v4", .version = "test",
                                     .display_attach = tp_attach, .display_detach = tp_detach };
 
-static void use(qdp_device_ops *o) { ops = o; priv = &TP; abi = o->abi_version; }
-static void clear(void) { memset(&TP, 0, sizeof(TP)); }
+/* DV-09: a v5 double with the reload operations (qdp.h v4 reload / backend_report), the report in the uniq-vgpu
+ * layout so that qdev-host's admission reads device_available from its structured prefix */
+static int tp_reload(void *p, const char *path, uint32_t flags)
+{
+    (void)p; (void)path; (void)flags;
+    TP.reloads++;
+    return TP.reload_ret;
+}
+static const char *tp_report(void *p, char *buf, size_t len)
+{
+    (void)p;
+    snprintf(buf, len, "envelope=t reloads=%d handshake_gen=0 qmu_errors=0 gpu_restarts=0 device_available=%d "
+             "state_handover=0 handover_flush=0 path=/x/a.so banner='t' last_reload_error=''", TP.reloads, TP.avail);
+    return buf;
+}
+static qdp_device_ops tp_ops_reload = { .abi_version = 5, .name = "display-verb-reload", .version = "test",
+                                        .display_attach = tp_attach, .display_detach = tp_detach,
+                                        .reload = tp_reload, .backend_report = tp_report };
+
+/* as load_plugin binds them (qdev-host.c 601-606) */
+static void use(qdp_device_ops *o)
+{
+    ops = o; priv = &TP; abi = o->abi_version;
+    v2.quiesce = NULL; v2.resume = NULL;
+    v2.reload = abi >= 4 ? o->reload : NULL;
+    v2.backend_report = abi >= 4 ? o->backend_report : NULL;
+}
+static void clear(void) { memset(&TP, 0, sizeof(TP)); TP.avail = 1; }
 
 /* ------------------------------------------------------------------ one control line through ctl_command */
 static int sv[2];
@@ -83,6 +127,15 @@ static const char *cmd(const char *line)
     memset(&c, 0, sizeof(c));
     c.fd = sv[0];
     ctl_command(&c, buf);
+    size_t n = 0;
+    char ch;
+    while (n + 1 < sizeof(reply) && recv(sv[1], &ch, 1, MSG_DONTWAIT) == 1 && ch != '\n') reply[n++] = ch;
+    reply[n] = 0;
+    return reply;
+}
+/* DV-09h: the reply a reload job (reload_job_done) sent to its client JC (fd sv[0]) */
+static const char *job_reply(void)
+{
     size_t n = 0;
     char ch;
     while (n + 1 < sizeof(reply) && recv(sv[1], &ch, 1, MSG_DONTWAIT) == 1 && ch != '\n') reply[n++] = ch;
@@ -248,6 +301,140 @@ int main(void)
     host_panel_known = false;
     panel_modes_ready("probe");
     CHECK(TP.attaches == 0, "DV-08 no panel list: nothing offered (%d)", TP.attaches);
+
+    /* DV-09 (D-L165-PANEL-REOFFER) */
+    use(&tp_ops_reload);
+    plugin_set_up = true;
+#define DV09_PANEL() do { host_panel = (panel_list_t){ .n = 3, .modes = { { 3840, 2160, 30.0 }, { 2560, 1440, 59.951 }, \
+                              { 1920, 1080, 60.0 } }, .mm_w = 600, .mm_h = 340, .edid = true, .serial = 16909060, \
+                              .name = "DELL U2720Q" }; host_panel_known = true; } while (0)
+    /* settle: an accepted offer (nothing owed after it), then a fresh double */
+#define DV09_SETTLE() do { DV09_PANEL(); clear(); panel_modes_ready("setup"); clear(); } while (0)
+    /* owe: the probe-end offer refused because the device is stopped (uniq-vgpu pvg_panel_attach -ENODEV) */
+#define DV09_OWE() do { TP.ret = -ENODEV; panel_modes_ready("probe"); TP.ret = 0; } while (0)
+    const char *ok_plain = "ok reloaded /x/b.so";
+    char rr[1024];
+
+    /* a */
+    DV09_SETTLE(); DV09_OWE(); TP.avail = 0;
+    r = cmd("reload /x/b.so");
+    CHECK(TP.reloads == 1 && TP.attaches == 2 && TP.port == 0 && TP.a.nmodes == 3 && mode_is(0, 3840, 2160, 30.0) &&
+          TP.a.width_mm == 600 && TP.a.height_mm == 340 && TP.a.has_serial && !strcmp(TP.a.name, "DELL U2720Q"),
+          "DV-09a the recovering reload re-offers the refused list: reloads %d, display_attach calls %d (port %u, %u "
+          "modes)", TP.reloads, TP.attaches, TP.port, TP.a.nmodes);
+    CHECK(starts(r, "ok reloaded /x/b.so (recovery)") && strstr(r, "(panel re-offered: ok reconnected 3 mode(s)"),
+          "DV-09a reply '%s'", r);
+
+    /* b */
+    DV09_SETTLE();
+    r = cmd("reload /x/b.so");
+    CHECK(TP.reloads == 1 && TP.attaches == 0 && !strcmp(r, ok_plain), "DV-09b an accepted list: no re-offer (%d), "
+          "reply '%s'", TP.attaches, r);
+
+    /* c */
+    static const int verdicts[] = { -ENOTSUP, -EINVAL, -EIO };
+    for (size_t i = 0; i < sizeof(verdicts) / sizeof(verdicts[0]); i++) {
+        DV09_SETTLE();
+        TP.ret = verdicts[i]; panel_modes_ready("probe"); TP.ret = 0;
+        r = cmd("reload /x/b.so");
+        CHECK(TP.attaches == 1 && !strcmp(r, ok_plain), "DV-09c the offer refused %d: no re-offer (%d), reply '%s'",
+              verdicts[i], TP.attaches, r);
+    }
+
+    /* d */
+    DV09_SETTLE(); DV09_OWE();
+    TP.reload_ret = -EIO;
+    r = cmd("reload /x/b.so");
+    snprintf(rr, sizeof(rr), "%s", r);
+    int after_fail = TP.attaches;
+    TP.reload_ret = 0;
+    r = cmd("reload /x/b.so");
+    CHECK(after_fail == 1 && starts(rr, "err reload: ") && TP.attaches == 2 && strstr(r, "(panel re-offered: ok "),
+          "DV-09d a failed reload: no re-offer (%d, '%s'); the next successful one: %d, '%s'", after_fail, rr,
+          TP.attaches, r);
+
+    /* e */
+    DV09_SETTLE(); DV09_OWE();
+    TP.ret = -ENODEV;
+    r = cmd("reload /x/b.so");
+    snprintf(rr, sizeof(rr), "%s", r);
+    int first = TP.attaches;
+    TP.ret = 0;
+    r = cmd("reload /x/b.so");
+    int second = TP.attaches;
+    char rr2[1024];
+    snprintf(rr2, sizeof(rr2), "%s", r);
+    r = cmd("reload /x/b.so");
+    CHECK(first == 2 && strstr(rr, "(panel re-offered: err stopped)") && second == 3 &&
+          strstr(rr2, "(panel re-offered: ok ") && TP.attaches == 3 && !strcmp(r, ok_plain),
+          "DV-09e refused again: %d '%s'; accepted: %d '%s'; settled: %d '%s'", first, rr, second, rr2, TP.attaches, r);
+
+    /* f */
+    DV09_SETTLE(); DV09_OWE();
+    r = cmd("display-reconnect");
+    int reconnected = TP.attaches;
+    r = cmd("reload /x/b.so");
+    CHECK(reconnected == 2 && TP.attaches == 2 && !strcmp(r, ok_plain), "DV-09f an accepted display-reconnect "
+          "settles it: %d, then no re-offer (%d), reply '%s'", reconnected, TP.attaches, r);
+
+    /* g */
+    DV09_SETTLE(); DV09_OWE();
+    static reload_job_t in_progress = { .fd = -1 };
+    reload_job = &in_progress;                     /* a reload in progress (no client) */
+    r = cmd("reload /x/b.so");
+    reload_job = NULL;
+    bool busy = starts(r, "err reload busy");
+    r = cmd("reload");
+    bool usage_r = starts(r, "err usage: reload");
+    use(&tp_ops);                                  /* v5 without the reload operation */
+    r = cmd("reload /x/b.so");
+    bool unsupported = starts(r, "err reload unsupported by plugin");
+    use(&tp_ops_reload);
+    int during = TP.attaches;
+    r = cmd("reload /x/b.so");
+    CHECK(busy && usage_r && unsupported && during == 1 && TP.reloads == 1 && TP.attaches == 2 &&
+          strstr(r, "(panel re-offered: ok "), "DV-09g busy/usage/unsupported (%d/%d/%d): no re-offer (%d); still owed: "
+          "the next success re-offers (%d, '%s')", busy, usage_r, unsupported, during, TP.attaches, r);
+
+    /* h: the job path, as reload_job_start leaves it when the vCPUs need no stop (no QMP error, nothing stopped) */
+    DV09_SETTLE(); DV09_OWE();
+    ctl_t jc = { .fd = sv[0], .in = g_string_new(""), .busy = true };   /* the client the job answers, as ctl_command
+                                                                        * leaves it (busy until reload_job_done) */
+    reload_job_t *j = g_new0(reload_job_t, 1);
+    j->c = &jc; j->path = g_strdup("/x/b.so"); j->fd = -1; j->t0 = now_s(); j->t_stopped = j->t0;
+    reload_job = j;
+    (void)reload_job_stopped(j);                   /* reload_run, then reload_job_done: the reply */
+    r = job_reply();
+    CHECK(TP.reloads == 1 && TP.attaches == 2 && TP.port == 0 && reload_job == NULL && !jc.busy, "DV-09h the job path "
+          "re-offers once (reloads %d, display_attach calls %d), the job done (%s)", TP.reloads, TP.attaches,
+          reload_job ? "still set" : "cleared");
+    CHECK(starts(r, "ok reloaded /x/b.so (vCPUs already stopped ") &&
+          strstr(r, " ms) (panel re-offered: ok reconnected 3 mode(s)"), "DV-09h reply '%s'", r);
+    DV09_SETTLE();
+    jc.busy = true;
+    j = g_new0(reload_job_t, 1);
+    j->c = &jc; j->path = g_strdup("/x/b.so"); j->fd = -1; j->t0 = now_s(); j->t_stopped = j->t0;
+    reload_job = j;
+    (void)reload_job_stopped(j);
+    r = job_reply();
+    size_t rl = strlen(r);
+    CHECK(TP.reloads == 1 && TP.attaches == 0 && starts(r, "ok reloaded /x/b.so (vCPUs already stopped ") && rl > 4 &&
+          !strcmp(r + rl - 4, " ms)") && !strstr(r, "panel"), "DV-09h nothing owed: the job path offers nothing (%d), "
+          "reply '%s'", TP.attaches, r);
+    g_string_free(jc.in, TRUE);
+
+    /* i */
+    DV09_SETTLE(); DV09_OWE();
+    host_panel_known = false;
+    r = cmd("reload /x/b.so");
+    snprintf(rr, sizeof(rr), "%s", r);
+    DV09_PANEL();
+    r = cmd("reload /x/b.so");
+    CHECK(TP.attaches == 1 && starts(rr, "ok reloaded /x/b.so (panel re-offered: err no panel") && !strcmp(r, ok_plain),
+          "DV-09i the list gone: '%s', nothing attached (%d); settled: '%s'", rr, TP.attaches, r);
+#undef DV09_PANEL
+#undef DV09_SETTLE
+#undef DV09_OWE
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
