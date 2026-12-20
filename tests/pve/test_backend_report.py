@@ -182,12 +182,43 @@ class HealthGateTest(unittest.TestCase):
         self.assertIn(f"rollback to {self.PREV} FAILED", str(err))
         self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
 
-    def test_g13_refused_reload_no_rollback(self):
-        out, err = self.reload(report(reloads=2, gen=3), reload=["err reload refused: a vfio-user client (guest) is "
-                                                                 "attached; an in-process reload leaves the guest GPU "
-                                                                 "uninitialized (RELOAD-LIVE-REINIT)"])
+    def assert_no_change(self, reply):
+        """qdev-host refused the reload before calling the plugin's reload: device_reload raises a QdevError that
+        carries the reply, and sends NO further command (no rollback, no health read)"""
+        out, err = self.reload(report(reloads=2, gen=3), reload=[reply, f"ok reloaded {self.PREV}"])
         self.assertIsInstance(err, self.Q.QdevError)
-        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+        self.assertIn(reply, str(err))
+        self.assertEqual(self.sent, ["abi", "backend", f"reload {self.NEW}{self.FLAGS}"])
+
+    def test_g13_refused_reload_no_rollback(self):
+        self.assert_no_change("err reload refused: a vfio-user client (guest) is attached; an in-process reload "
+                              "leaves the guest GPU uninitialized (RELOAD-LIVE-REINIT)")
+
+    def test_g_busy_no_rollback(self):
+        # coordinator ruling 2026-12-20: a rollback after busy races the other reload (PREV over its result)
+        self.assert_no_change("err reload busy: another reload is in progress")
+
+    def test_g14_other_no_change_replies_no_rollback(self):
+        # qdev-host.c (83eacb4): 2648 <- 2636 quiesce refused before v2.reload; 2833; 2834; 2674 (QMP stop failed);
+        # 3045 (an unknown verb)
+        for reply in ("err quiesce refused", "err reload unsupported by plugin",
+                      "err usage: reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused]",
+                      "err reload refused: the guest's vCPUs could not be stopped over QMP: thread: EAGAIN",
+                      "err unknown command (screendump FILE | frame | stats)"):
+            with self.subTest(reply=reply):
+                self.sent = []
+                self.assert_no_change(reply)
+
+    def test_g15_failed_reload_rolls_back(self):
+        # the plugin's reload ran and failed (qdev-host.c 2663), or ran with the VM left paused (2695): rollback
+        for reply in ("err reload: Input/output error (device unavailable: session_create failed)",
+                      "err reload: backend reloaded, but the guest's vCPUs could not be continued over QMP (x): "
+                      "VM left paused"):
+            with self.subTest(reply=reply):
+                self.sent = []
+                out, err = self.reload(report(reloads=2, gen=3), reload=[reply, f"ok reloaded {self.PREV}"])
+                self.assertIsNone(err, err)
+                self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
 
 
 class ClientTest(unittest.TestCase):
