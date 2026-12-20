@@ -258,20 +258,51 @@ static const char *const intx_keys[] = {
     "intx_trigger_index=", "intx_line_gen=", "intx_fail_last_gen=", NULL,
 };
 
-static void expect_report(const char *id, GuardFixture *f, const char *err_head)
+/* the report's tokens (split on spaces, as every reader splits them): their count; tok[i] points into BUF */
+static int report_tokens(char *buf, char **tok, int max)
 {
-    char rep[4096] = "", tmp[4096], path[600] = "";
+    int n = 0;
+
+    for (char *save = NULL, *t = strtok_r(buf, " ", &save); t && n < max; t = strtok_r(NULL, " ", &save)) {
+        tok[n++] = t;
+    }
+    return n;
+}
+
+/* the index of the first token that begins with KEY (a "name=" prefix), or -1: how the readers find a token, by its
+ * name (qdev-host plugin_report_field / plugin_intx_tokens, qdevctl _parse_backend_report, L153 tok) */
+static int token_at(char *const *tok, int n, const char *key)
+{
+    for (int i = 0; i < n; i++) {
+        if (!strncmp(tok[i], key, strlen(key))) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The R3 report contract by token NAME, not adjacency: the readers locate every token by its name (see token_at), and
+ * none reads a token by its neighbour, so B13-G4's gpu_* tokens between the intx_* tokens and path= (83adade) keep the
+ * contract.  Order: handover_flush, the 13 intx_* tokens (in the producer's order, the line's values), the gpu_*
+ * identity tokens, path= (its value WANT_PATH), the irq_* tokens, then the first token holding a quote. */
+static void expect_report(const char *id, GuardFixture *f, const char *err_head, const char *want_path)
+{
+    char rep[4096] = "", tmp[4096], *tok[256];
     const char *q, *p, *r;
-    int before = 0, after = 0, missing = 0;
+    int before = 0, after = 0, missing = 0, n, i_hf, i_path, i_irq, i_gpu, i_lost, i_q = -1, prev, order_bad = 0;
     bool quote_seen = false;
 
     r = pvg_backend_report(f->s, rep, sizeof(rep));
     check(r == rep, "%s the production backend report (%zu bytes)", id, strlen(rep));
     q = strchr(rep, '\'');
     g_strlcpy(tmp, rep, sizeof(tmp));
-    for (char *save = NULL, *t = strtok_r(tmp, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
-        quote_seen |= strchr(t, '\'') != NULL;
-        if (!strncmp(t, "intx_", 5)) {
+    n = report_tokens(tmp, tok, G_N_ELEMENTS(tok));
+    for (int i = 0; i < n; i++) {
+        if (!quote_seen && strchr(tok[i], '\'')) {
+            i_q = i;
+        }
+        quote_seen |= strchr(tok[i], '\'') != NULL;
+        if (!strncmp(tok[i], "intx_", 5)) {
             quote_seen ? after++ : before++;
         }
     }
@@ -282,14 +313,26 @@ static void expect_report(const char *id, GuardFixture *f, const char *err_head)
     check(before == 13 && after == 0 && missing == 0 && q,
           "%s all 13 intx_* tokens come before the first quoted value (%d before, %d after, %d keys missing there)",
           id, before, after, missing);
-    p = strstr(rep, " path=");
-    if (p) {
-        sscanf(p + 1, "path=%599s", path);
+    i_hf = token_at(tok, n, "handover_flush=");
+    i_gpu = token_at(tok, n, "gpu_uuid=");
+    i_lost = token_at(tok, n, "device_lost=");
+    i_path = token_at(tok, n, "path=");
+    i_irq = token_at(tok, n, "irq_msi_disabled_raises=");
+    prev = i_hf;
+    for (const char *const *k = intx_keys; *k; k++) {
+        const int i = token_at(tok, n, *k);
+        order_bad += i <= prev;
+        prev = i;
     }
-    check((strstr(rep, " handover_flush=0 intx_fail_total=7 ") || strstr(rep, " handover_flush=1 intx_fail_total=7 ")) &&
-              strstr(rep, " intx_trigger_index=intx intx_line_gen=4 intx_fail_last_gen=4 path=") &&
-              !strcmp(path, f->s->qmu_path),
-          "%s order: handover_flush, the intx_* tokens (the line's values), then path= (\" path=\" = %s)", id, path);
+    check(i_hf >= 0 && order_bad == 0 && prev < i_gpu && i_gpu < i_lost && i_lost < i_path && i_path < i_irq &&
+              i_irq < i_q && token_at(tok, n, "intx_fail_total=7") >= 0 && token_at(tok, n, "intx_trigger_index=intx") >= 0 &&
+              token_at(tok, n, "intx_line_gen=4") >= 0 && token_at(tok, n, "intx_fail_last_gen=4") >= 0,
+          "%s order by name: handover_flush (%d), the intx_* tokens with the line's values (%d out of order, last %d), "
+          "gpu_uuid (%d) .. device_lost (%d), path= (%d), irq_* (%d), the first quote (%d)", id, i_hf, order_bad, prev,
+          i_gpu, i_lost, i_path, i_irq, i_q);
+    check(i_path >= 0 && !strcmp(tok[i_path] + strlen("path="), want_path),
+          "%s path= is one token, value '%s' (want '%s')", id, i_path >= 0 ? tok[i_path] + strlen("path=") : "missing",
+          want_path);
     p = strstr(rep, " last_reload_error='");
     check(p && !strncmp(p + strlen(" last_reload_error='"), err_head, strlen(err_head)) &&
               rep[strlen(rep) - 1] == '\'' && strchr(p + strlen(" last_reload_error='"), '\'') < rep + strlen(rep) - 1,
@@ -318,7 +361,8 @@ static void case_r3_guest(void)
     report_line_state(&f);
     ReloadOutcome o = reload_to(&f, succ, 0);
     expect_refused("R3-1 armed page + unsupported successor:", &o, "the guest's arm64 verdict page is armed", NULL);
-    expect_report("R3-1 report after the \"guest's\" refusal:", &f, "the guest's arm64 verdict page is armed");
+    expect_report("R3-1 report after the \"guest's\" refusal:", &f, "the guest's arm64 verdict page is armed",
+                  f.s->qmu_path);
     g_free(succ);
 }
 
@@ -332,7 +376,7 @@ static void case_r3_session(void)
     expect_refused("R3-2 unreadable page state + unsupported successor:", &o,
                    "the current Session's arm64 verdict page state cannot be read", NULL);
     expect_report("R3-2 report after the \"Session's\" refusal:", &f,
-                  "the current Session's arm64 verdict page state cannot be read");
+                  "the current Session's arm64 verdict page state cannot be read", f.s->qmu_path);
     g_free(succ);
 }
 
