@@ -389,7 +389,8 @@ typedef struct qdp_device_ops {
      * Port 0 (L130 PANEL-MODES-01; an addition to v5, no version change: an
      * older plugin answers -ENOENT): the host's description of the primary
      * display's monitor (qdev-host: the --kms panel's modes, size, EDID serial
-     * and name, at start and on "display-reconnect").  The primary display is
+     * and name, at start and on "display-reconnect"; refused -ENODEV, once more
+     * after the next successful reload, D-L165-PANEL-REOFFER).  The primary display is
      * never disconnected; the plugin decides what of it the guest is offered,
      * or refuses it (-ENOTSUP: not used by its configuration). */
     int (*display_attach)(void *priv, uint32_t port, const qdp_display_attach *a);

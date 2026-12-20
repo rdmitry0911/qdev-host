@@ -1592,6 +1592,16 @@ static char kms_probe_why[300];
  * at 60 Hz, within the guest's limits; not with display-modes=fixed, display-ppi or panel-modes=off).  The list is the
  * probe's: a monitor exchanged on the connector while this instance runs is not re-read (debt D-PANEL-MODES-REPROBE). */
 
+/* D-L165-PANEL-REOFFER (coordinator GO 2026-12-20): the last offer was refused because the device was stopped
+ * (-ENODEV: qdp.h display_attach "the device is stopped", its one transient result; uniq-vgpu pvg_panel_attach: the
+ * device unavailable after a refused reset or a failed reload, or between its Sessions - no list kept).  That device
+ * serves again only at a successful reload (uniq-vgpu pvg_successor_available, the reload's RELOAD OK terminal; a
+ * recovering reload is a fresh one), so the list is offered once more there (panel_reoffer_after_reload), never on a
+ * timer.  Every other result settles it: an accepted list the plugin reinstalls in each re-created Session itself
+ * (pvg_reinstall_ui_info_mode_list), a verdict a reload does not change (-ENOTSUP, -EINVAL, -EIO), no list, no
+ * operation.  Main loop only. */
+static bool panel_offer_owed;
+
 /* One offer of host_panel to display_attach(0).  Returns the plugin's result (0 or -errno), -ENOENT without a list,
  * -ENOTSUP without the operation; out (when given) gets the control verb's reply line. */
 static int panel_modes_offer(const char *why, char *out, size_t len)
@@ -1601,12 +1611,14 @@ static int panel_modes_offer(const char *why, char *out, size_t len)
     if (!host_panel_known || !host_panel.n) {
         snprintf(out, len, "err no panel: %s", !opt.kms ? "no --kms" : kms_probe_why[0] ? kms_probe_why
                  : !host_panel_known ? "the --kms probe has not ended" : "the connector has no mode");
+        panel_offer_owed = false;
         return -ENOENT;
     }
     int (*attach_op)(void *, uint32_t, const qdp_display_attach *) = abi >= 5 ? ops->display_attach : NULL;
     if (!attach_op) {
         snprintf(out, len, "err unsupported: plugin ABI %u has no display_attach", abi);
         LOG("kms: the panel's list (%s): %s", why, out);
+        panel_offer_owed = false;
         return -ENOTSUP;
     }
     static qdp_display_mode m[QDP_DISPLAY_MODES_MAX];   /* 128 modes: off the main loop's stack */
@@ -1620,6 +1632,7 @@ static int panel_modes_offer(const char *why, char *out, size_t len)
     memcpy(a.name, host_panel.name, sizeof(a.name));
     a.name[sizeof(a.name) - 1] = 0;
     int r = attach_op(priv, 0, &a);
+    panel_offer_owed = r == -ENODEV;
     if (r == 0)
         snprintf(out, len, "ok reconnected %u mode(s) to the primary display (first %ux%u@%.3f)", n, m[0].width,
                  m[0].height, m[0].refresh_hz);
@@ -1642,6 +1655,18 @@ static void panel_modes_ready(const char *why)
 {
     if (!plugin_set_up || !host_panel_known) return;
     (void)panel_modes_offer(why, NULL, 0);
+}
+/* D-L165-PANEL-REOFFER: a reload's success (r == 0; the reload verb's direct path and its job path, whose vCPUs are
+ * still stopped there): the panel's list once more if the last offer was refused because the device was stopped
+ * (panel_offer_owed).  NOTE gets " (panel re-offered: REPLY)" for the reload's reply then, "" otherwise: the reply of
+ * every other reload is unchanged. */
+static void panel_reoffer_after_reload(int r, char *note, size_t len)
+{
+    char out[320];
+    note[0] = 0;
+    if (r != 0 || !panel_offer_owed) return;
+    (void)panel_modes_offer("after a successful reload: refused while the device was stopped", out, sizeof(out));
+    snprintf(note, len, " (panel re-offered: %s)", out);
 }
 /* L124 D-KMS-OPEN-BEFORE-VFU: the card is open (KX_PROBE ended, r: kms_probe's): the start goes on as it did after a
  * synchronous open - standby, or the take once the main loop serves the control socket.
@@ -2555,6 +2580,7 @@ typedef struct {
     bool was_running, stopped, cont_ok;
     bool recovery;                 /* D-L165-RECOVERY-FLAG: admitted as the recovery of an unavailable device */
     int r;
+    char panel_note[384];          /* D-L165-PANEL-REOFFER: panel_reoffer_after_reload's note for the reply, or "" */
     char err[256];
     double t0, t_stopped, t_reloaded;
 } reload_job_t;
@@ -2679,6 +2705,7 @@ static gboolean reload_job_stopped(gpointer data)
     LOG("reload %s: guest vCPUs %s (%.0f ms); reloading", j->path,
         j->was_running ? "stopped over QMP" : "already stopped", (j->t_stopped - j->t0) * 1e3);
     j->r = reload_run(j->path, j->flags);
+    panel_reoffer_after_reload(j->r, j->panel_note, sizeof(j->panel_note));   /* the vCPUs still stopped */
     j->t_reloaded = now_s();
     if (!j->stopped) return reload_job_done(j);
 cont:
@@ -2695,8 +2722,8 @@ static gboolean reload_job_done(gpointer data)
         if (j->c && j->r != 2) ctl_reply(j->c, "err reload: %s, but the guest's vCPUs could not be continued over QMP (%s): VM left paused",
                                          j->r == 0 ? "backend reloaded" : "backend reload failed", j->err);
     } else if (j->r != 2) {
-        g_autofree char *note = g_strdup_printf(" (vCPUs %s %.0f ms)", j->was_running ? "stopped" : "already stopped",
-                                                (now_s() - j->t_stopped) * 1e3);
+        g_autofree char *note = g_strdup_printf(" (vCPUs %s %.0f ms)%s", j->was_running ? "stopped" : "already stopped",
+                                                (now_s() - j->t_stopped) * 1e3, j->panel_note);
         if (j->stopped) LOG("reload %s: guest vCPUs continued after %.0f ms stopped", j->path, (now_s() - j->t_stopped) * 1e3);
         reload_reply(j->c, j->r, j->path, j->flags, j->recovery, note);
     }
@@ -2911,7 +2938,9 @@ static void ctl_command(ctl_t *c, char *line)
         if (recovery && !attached)
             LOG("reload %s: recovery of an unavailable device (the backend reports device_available=0)", arg);
         int r = reload_run(arg, flags);
-        reload_reply(c, r, arg, flags, recovery, NULL);
+        char panel_note[384];
+        panel_reoffer_after_reload(r, panel_note, sizeof(panel_note));
+        reload_reply(c, r, arg, flags, recovery, panel_note);
     } else if (!strcmp(line, "backend")) {
         /* Backend health/identity report for the reload health-gate (v4).  L93: the whole report (uniq-vgpu's
          * exceeds 512 bytes with a long path or reload error, and its intx_* tokens come last). */
