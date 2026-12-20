@@ -45,13 +45,21 @@
  * that would reach the installed Session is refused at the plugin boundary with that entry's existing refusal and one
  * rate-limited "[ingress][WARN] ... (entry=<entry> reason=<reason>)" line, making no Session call and changing no state
  * a later Session would need replayed.  On a suspend-capable library that refused a reset:
- *   I-1 ui_info: -ENODEV, nothing accepted;  I-2 display attach of slot 1: -ENODEV, the slot unchanged;
- *   I-3 display detach of slot 1: -ENODEV, still attached;  I-4 the panel's list (port 0): -ENODEV, none kept;
+ *   I-1 ui_info: -ENODEV, nothing accepted;
+ *   I-2, I-3: CONTRACT REVISION D-L165-SLOT-REATTACH (coordinator ruling 2026-12-20, S1; this contract is ours, not
+ *       reference-derived).  Before: a display attach / detach of a slot was refused -ENODEV, the slot unchanged, so a
+ *       request made while the device was unavailable was lost (the reload's slot replay applied the old state).  Now,
+ *       while the device is unavailable and recoverable, the request is KEPT: 0, no Session call, not a refusal (the
+ *       refusal count unchanged, no "[ingress][WARN]" line), one INFO line, the accepted desired slot (slots[k])
+ *       unchanged; the reload that recovers the device applies it (its slot replay, pvg_slots_apply);
+ *   I-2 display attach of slot 1 (a new display replacing its accepted one): kept, 0;
+ *   I-3 display detach of slot 1 (after I-2): kept, 0;  I-4 the panel's list (port 0): -ENODEV, none kept;
  *   I-5 a scaler transform: answered not-ready, the executor not called;  I-6 the scaler hello: not ready;
  *   I-7 the INTx UNMASK's RING_RD sample: not served;  I-8 the backend report: served without the Session's
  *       physical identity and with state_handover=0 (the recovery hands nothing over), no line;
  *   I-9 the bootstrap present tick: not passed to the Session;  I-10 the rate limit (refusals 1, 2, 4 logged);
- *   I-R after the recovery reload each entry reaches the successor again, with no refusal line.
+ *   I-R after the recovery reload each entry reaches the successor again, with no refusal line (slot 1: I-3's kept
+ *       detach emptied it at the recovery's replay, so its detach answers -ENOTCONN, then its attach is accepted).
  * Each I- case counts the stand-in's Session calls (stub_succ_session_calls) across the entry: 0 while unavailable.
  *
  * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
@@ -1018,12 +1026,34 @@ static void ingress_refused(PvgState *s, const char *id, const char *entry, Ingr
              log_count_from(s, m.mark, "[ingress][WARN]"));
 }
 
+/* D-L165-SLOT-REATTACH (contract revision, coordinator ruling 2026-12-20): a slot attach / detach while the device is
+ * unavailable and recoverable is KEPT, not refused: KEPT (the caller's own check), no Session call across it, not a
+ * refusal (ENTRY's refusal count unchanged from REFUSALS0, no "[ingress][WARN]" line), exactly one INFO line holding
+ * TOKEN and no "[display][WARN]" / "[display][ERROR]" line */
+static void ingress_kept(PvgState *s, const char *id, PvgIngress entry, IngressMark m, uint64_t refusals0, bool kept,
+                         const char *what, const char *token)
+{
+    const unsigned calls = inst_get(s, "stub_succ_session_calls") - m.calls;
+
+    rr_check(kept && calls == 0, "%s %s while unavailable: %s, no Session call (%u calls)", id, pvg_ingress_names[entry],
+             what, calls);
+    rr_check(s->ingress_refusals[entry] == refusals0 && log_count_from(s, m.mark, "[ingress][WARN]") == 0,
+             "%s not a refusal: the %s refusal count unchanged (%llu -> %llu), no refusal line (%u)", id,
+             pvg_ingress_names[entry], (unsigned long long)refusals0, (unsigned long long)s->ingress_refusals[entry],
+             log_count_from(s, m.mark, "[ingress][WARN]"));
+    rr_check(log_count_from(s, m.mark, token) == 1 && log_count_from(s, m.mark, "[display][WARN]") == 0 &&
+                 log_count_from(s, m.mark, "[display][ERROR]") == 0,
+             "%s one INFO line '%s' (%u), no display WARN / ERROR line (%u / %u)", id, token,
+             log_count_from(s, m.mark, token), log_count_from(s, m.mark, "[display][WARN]"),
+             log_count_from(s, m.mark, "[display][ERROR]"));
+}
+
 static void ingress_cases(void)
 {
     PvgState *s = reload_device();
     const unsigned *n;
     IngressMark m;
-    uint64_t v = 0;
+    uint64_t v = 0, refusals0;
     char rep[16384];
     unsigned mark, c;
     int rc, r;
@@ -1045,15 +1075,21 @@ static void ingress_cases(void)
     r = pvg_ui_info(s, &ingress_ui);
     ingress_refused(s, "I-1", "ui_info", m, r == -ENODEV && !s->ui_info_accepted && inst_get(s, "stub_succ_mode_lists") == 0,
                     "-ENODEV, no mode list, nothing accepted", 1);
+    /* I-2, I-3: the D-L165-SLOT-REATTACH contract revision (the header): kept, not refused */
     m = ingress_begin(s);
+    refusals0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH];
     r = pvg_display_attach(s, 1, &ingress_slot);
-    ingress_refused(s, "I-2", "display_attach", m,
-                    r == -ENODEV && s->slots[1].attached && s->slots[1].modes[0].width == 32,
-                    "-ENODEV, slot 1 keeps its display", 1);
+    ingress_kept(s, "I-2", PVG_INGRESS_DISPLAY_ATTACH, m, refusals0,
+                 r == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 32,
+                 "kept (0), slot 1's accepted display unchanged until the recovery's replay",
+                 "slot 1: attach kept while the device is unavailable");
     m = ingress_begin(s);
+    refusals0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH];
     r = pvg_display_detach(s, 1);
-    ingress_refused(s, "I-3", "display_detach", m, r == -ENODEV && s->slots[1].attached,
-                    "-ENODEV, slot 1 still attached", 1);
+    ingress_kept(s, "I-3", PVG_INGRESS_DISPLAY_DETACH, m, refusals0,
+                 r == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 32,
+                 "kept (0), slot 1's accepted display unchanged until the recovery's replay",
+                 "slot 1: detach kept while the device is unavailable");
     m = ingress_begin(s);
     r = pvg_display_attach(s, 0, &ingress_panel);
     ingress_refused(s, "I-4", "panel_attach", m, r == -ENODEV && !s->panel_have, "-ENODEV, no panel list kept", 1);
@@ -1101,13 +1137,17 @@ static void ingress_cases(void)
     r = pvg_ui_info(s, &ingress_ui);
     rr_check(r == 0 && s->ui_info_accepted && inst_get(s, "stub_succ_mode_lists") == c + 1,
              "I-R ui_info: accepted (%d), the successor's mode list set (%u)", r, inst_get(s, "stub_succ_mode_lists") - c);
+    /* D-L165-SLOT-REATTACH: I-3's kept detach emptied slot 1 at the recovery's replay (before the revision: I-3 was
+     * refused, slot 1 stayed attached and this detach answered 0) */
+    rr_check(!s->slots[1].attached, "I-R slot 1 empty after the recovery: I-3's kept detach applied (attached %d)",
+             s->slots[1].attached);
     c = inst_get(s, "stub_succ_session_calls");
     r = pvg_display_detach(s, 1);
     rc = pvg_display_attach(s, 1, &ingress_slot);
-    rr_check(r == 0 && rc == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 1920 &&
+    rr_check(r == -ENOTCONN && rc == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 1920 &&
                  inst_get(s, "stub_succ_session_calls") > c,
-             "I-R display detach / attach of slot 1: %d / %d, the new display kept, Session calls %u", r, rc,
-             inst_get(s, "stub_succ_session_calls") - c);
+             "I-R display detach / attach of slot 1: %d (-ENOTCONN: nothing connected) / %d, the new display kept, "
+             "Session calls %u", r, rc, inst_get(s, "stub_succ_session_calls") - c);
     c = inst_get(s, "stub_succ_mode_lists");
     r = pvg_display_attach(s, 0, &ingress_panel);
     rr_check(r == 0 && s->panel_have && inst_get(s, "stub_succ_mode_lists") == c + 1,
