@@ -1,0 +1,48 @@
+Local changes to the vendored libvfio-user
+==========================================
+
+Upstream:  https://github.com/nutanix/libvfio-user (BSD-3-Clause, see LICENSE; the upstream copyright and licence
+           headers are kept unchanged in every file)
+Base:      VENDORED_COMMIT 05bb5e5237817e0d77879b93d6145f6436b56fd0
+Changes:   the qdev-host commits that touch third_party/libvfio-user (git log -- third_party/libvfio-user).  Those
+           before this ledger was started are not itemized here:
+             2ce9c54 import (Debian packaging and Proxmox VE integration)
+             167ec11 expose the DMA region fd/offset, make vfu_irq_trigger thread-safe
+             e1b5ccb deliver reset(LOST_CONN) before dropping the DMA regions
+             06328b1 uniq-vgpu INTx line (D-ARM64-INTX)
+             c0942e4, fd1d48a, 1d320d8, 6d6ab6b, 7f5b891 D-VFU-INTX-RESAMPLEFD (docs/D_VFU_INTX_RESAMPLEFD_20261205.md)
+             c7b39f6 D-VFU-EROM-WRITE (lib/pci.c, Expansion ROM BAR)
+
+D-VFU-CAPHDR-EPERM (2026-12-20): a write to a capability header is dropped and succeeds
+--------------------------------------------------------------------------------------
+File:      lib/pci_caps.c, pci_cap_access()
+Upstream:  refuses any write that touches the header (ID and Next; the vendor-specific length; the extended header;
+           hdr_size 2 / 3 / 4 / 8 bytes) with EPERM and a LOG_ERR "disallowed write to header" line.  Unchanged in
+           upstream master 2dcfe7c6e1a76c86bb747ec3eaa0175dbed5205e (2026-12-18, checked 2026-12-20); there is no
+           upstream change to port.
+Local:     the header bytes of the access are dropped without a log line; the body bytes of the same access (if any)
+           go to the capability's write handler unchanged, as if written alone; the reply is the handled count, or
+           the handler's error.  The READONLY and CALLBACK capability paths, the body handlers and the segmenting of
+           an access in lib/pci.c are unchanged.
+Reason:    the guest writes capability headers (VM102: a 1-byte write of 0 to 0x41, the Next pointer of the MSI
+           capability at 0x40), QEMU's vfio-user client logs every refusal as "vfio_pci_write_config(...) failed:
+           Operation not permitted".  The reference VFIO server, Linux vfio-pci, never fails such a write.
+Reference: Linux v7.3.5 (linux-stable 988117cc1bb17338c586a4e21ade88b5397eac33) drivers/vfio/pci/vfio_pci_config.c:
+           - vfio_default_config_write() :201-210: a write with no writable bits is dropped and returns count;
+             :205-245 apply the permissions byte by byte within one access;
+           - no header byte is writable: alloc_perm_bits() starts all readable, none writable (:361-375);
+             PCI_CAP_LIST_NEXT is ALL_VIRT / NO_WRITE for PM :772, PCI Express :953 and MSI :1223 (also VPD, PCI-X,
+             AF); capabilities without a writefn (MSI-X, DSN) drop every write (:1954); vendor-specific capabilities
+             (:1116, :1123) are raw and their header reads virtualized (:248-270).
+Test:      tools/vfu-caphdr-test (make vfu-caphdr-test): the real qdev-host + plugins/test-v2 (caps=all for every
+           header size) over a vfio-user socket.  Upstream's own test of the old rule, test/py/test_pci_caps.py
+           __test_pci_cap_write_hdr (expected EPERM), now expects success and an unchanged header; the pyunit suite
+           needs pytest-3, which the qdev-host builds do not have, so it is not run there.
+Not here:  the other differences from vfio-pci in the same paths stay as they are, recorded as debts:
+           D-VFU-CAP-RO-EPERM (a VFU_CAP_FLAG_READONLY capability refuses writes with EPERM; vfio-pci drops them),
+           D-VFU-CAP-CROSS (lib/pci.c pci_config_space_next_segment() cuts a capability access cap->size bytes
+           from its offset, not at the capability's end, so one access can reach into the next capability; upstream
+           4db31778cd "pci: stop a capability access at the end of the capability (#933)" fixes this and the
+           matching assert in pci_cap_access() - a port candidate),
+           D-VFU-CAP-BODY (body handlers: PM PMC / data EINVAL or ENOTSUP, DSN EPERM, MSI MME EINVAL where vfio-pci
+           clamps, PCI Express EINVAL for widths other than 2 bytes).

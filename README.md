@@ -129,8 +129,10 @@ make install PREFIX=/usr/local
 make distclean                # also removes build/
 ```
 
-The vendored libvfio-user (`VENDORED_COMMIT`) carries three patches the host and v2
-plugins rely on; an upstream build does not compile with the host (`#error`):
+The vendored libvfio-user (`VENDORED_COMMIT`) carries local patches; the ledger with their
+reasons is `third_party/libvfio-user/PATCHES` (from D-VFU-CAPHDR-EPERM on: a write to a
+capability header is dropped and succeeds, as Linux vfio-pci does).  Three of them the
+host and v2 plugins rely on; an upstream build does not compile with the host (`#error`):
 
 - `vfu_dma_info_t` has `int fd` and `uint64_t fd_offset` (appended): the region's
   backing file as the client passed it (-1 for message-based regions) and the file
@@ -783,7 +785,7 @@ docs/              overhead report, Thunderbolt-on-stock notes (Russian), live-d
 pve/               qdevctl + qdev_pve.py (operations), qdev_host_api.py (node service), qdev-host-hardware.js +
                    qdev-host.overlay.json (Hardware panel overlay for pve-ui-overlays), hookscript, systemd units
 debian/, scripts/  Debian packaging; mkchroot.sh and build-deb-in-chroot.sh build the debs in a trixie chroot
-third_party/       vendored libvfio-user (BSD-3-Clause), with the three patches described under Build
+third_party/       vendored libvfio-user (BSD-3-Clause), with the local patches (Build; libvfio-user/PATCHES)
 ```
 
 ## License

@@ -514,11 +514,27 @@ pci_cap_access(vfu_ctx_t *vfu_ctx, char *buf, size_t count, loff_t offset,
         return count;
     }
 
-    if (offset - cap->off < cap->hdr_size) {
-        vfu_log(vfu_ctx, LOG_ERR,
-                "disallowed write to header for cap %d (%s)",
-                cap->id, cap->name);
-        return ERROR_INT(EPERM);
+    /*
+     * qdev-host local change (D-VFU-CAPHDR-EPERM, see ../PATCHES): the
+     * capability header (ID and Next, the vendor-specific length, the extended
+     * header) is read-only.  A write to it is dropped and succeeds, as Linux
+     * vfio-pci does (vfio_pci_config.c: no header byte is writable, and
+     * vfio_default_config_write() drops a write with no writable bits and
+     * returns its count); the body bytes of the same access go to the
+     * capability's handler as if written alone.
+     */
+    if ((size_t)(offset - cap->off) < cap->hdr_size) {
+        size_t skip = cap->hdr_size - (size_t)(offset - cap->off);
+        ssize_t ret;
+
+        if (skip >= count) {
+            return count;
+        }
+        ret = cap->cb(vfu_ctx, cap, buf + skip, count - skip, offset + skip);
+        if (ret < 0) {
+            return ret;
+        }
+        return skip + ret;
     }
 
     return cap->cb(vfu_ctx, cap, buf, count, offset);
