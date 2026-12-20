@@ -534,6 +534,21 @@ def _report_int(rep: dict, key: str) -> int:
     except ValueError:
         raise QdevError(f"device-backend: the field {key}={v!r} is not an integer")
 
+# D-L165-RECOVERY-FLAG r3 (coordinator ruling 2026-12-20): qdev-host's reload replies given before the plugin's reload
+# is called (qdev-host.c at lane head 83eacb4).  They change nothing, so device_reload raises and does NOT roll back:
+# after "busy" a rollback races the other reload (if it finished in between, PREV would go over it), and after the
+# others it would reload the unchanged library (with --reset: a guest-visible reset for nothing).  Every other err
+# reply ("err reload: <errno>" 2663, "... VM left paused" 2695: the plugin's reload ran) is rolled back.
+_RELOAD_NO_CHANGE = (
+    "err reload refused",                # 2876 unflushed hand-over, 2884 RELOAD-LIVE-REINIT, 2903 vCPUs running,
+                                         # 2674 QMP stop failed (also the thread failure, 2718)
+    "err reload busy",                   # 2896 another reload is in progress
+    "err quiesce refused",               # 2648 <- reload_run 2636: the quiesce refused before v2.reload
+    "err reload unsupported by plugin",  # 2833
+    "err usage: reload",                 # 2834
+    "err unknown command",               # 3045 the verb is not known
+)
+
 def device_reload(control_path, path: str, reset: bool = True,
                   expect_gpurestart: int = 0, rollback: bool = True,
                   allow_guest_gpu_loss: bool = False,
@@ -553,7 +568,8 @@ def device_reload(control_path, path: str, reset: bool = True,
     not healthy.
     D-L165-RECOVERY-FLAG r3 (REWORK 20261220T010202Z): every exit after the reload command was sent goes through
     the rollback (the saved target, the original flags), except a qdev-host refusal, which changes nothing
-    ("err reload refused ..."): a reload that got no reply (QdevNoReplyError), and a post-reload envelope or report
+    (_RELOAD_NO_CHANGE: refused, busy, quiesce refused, ...): a reload that got no reply (QdevNoReplyError), and a
+    post-reload envelope or report
     that is unreadable, refused, ambiguous (a duplicate field) or not an integer, are FAILED health checks.  Before
     the reload, any such error raises QdevError and sends nothing."""
     out = []
@@ -584,9 +600,10 @@ def device_reload(control_path, path: str, reset: bool = True,
     except QdevNoReplyError as e:
         # sent, and no reply: it may have run, so roll back (a failure before connecting raises: nothing was sent)
         reply = f"no reply to the reload ({e})"
-    if reply.startswith("err reload refused"):
-        # refused before any quiesce: nothing changed, nothing to roll back
-        raise QdevError(f"device-reload: {reply}")
+    if reply.startswith(_RELOAD_NO_CHANGE):
+        # refused before the plugin's reload was called: nothing changed, nothing to roll back (a rollback here
+        # would race another reload, or reload the unchanged library)
+        raise QdevError(f"device-reload: {reply} (nothing changed: no rollback)")
     reload_ok = reply.startswith("ok")
     if reload_ok:
         out.append(f"backend reloaded in process: {reply[len('ok'):].strip()}")
