@@ -398,6 +398,138 @@ static void case_r3_session(void)
     g_free(succ);
 }
 
+/* D-L165-PATH-QUOTE (option E; the oracle is the encoding rule as specified for the report contract, not this
+ * implementation): path= is ONE token.  Its value is the served library's file with exactly these bytes written as
+ * %XX (two upper-case hex digits): '%' (0x25), '\'' (0x27), every byte <= 0x20 and 0x7f; every other byte literal, so
+ * a path without them is byte-identical to before.  No library: "?".  A value whose encoding does not fit the
+ * report's bound (1023 bytes) is reported "?" (never cut: a cut value is a wrong rollback target), with one WARN line
+ * for the device. */
+static int hexval(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* the decoding the contract defines: %XX (upper-case hex) is the byte; false for a '%' without two such digits */
+static bool path_decode(const char *v, char *out, size_t len)
+{
+    size_t n = 0;
+
+    for (const char *p = v; *p; p++) {
+        int c = (unsigned char)*p;
+        if (c == '%') {
+            if (hexval(p[1]) < 0 || hexval(p[2]) < 0) {
+                return false;
+            }
+            c = hexval(p[1]) * 16 + hexval(p[2]);
+            p += 2;
+        }
+        if (n + 1 >= len) {
+            return false;
+        }
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    return true;
+}
+
+/* the path= token's value of the production report (or "" without one), and the stderr lines holding NEEDLE that the
+ * report call wrote (the fixture's device log goes to stderr: no host services, no log thread) */
+static unsigned report_path(GuardFixture *f, char *val, size_t len, const char *needle)
+{
+    char rep[4096] = "", line[2048];
+    unsigned lines = 0;
+    FILE *tf = tmpfile();
+    int saved;
+    const char *p;
+
+    fflush(stderr);
+    saved = dup(2);
+    if (tf) dup2(fileno(tf), 2);
+    pvg_backend_report(f->s, rep, sizeof(rep));
+    fflush(stderr);
+    if (tf) {
+        dup2(saved, 2);
+        rewind(tf);
+        while (fgets(line, sizeof(line), tf)) {
+            lines += strstr(line, needle) != NULL;
+        }
+        fclose(tf);
+    }
+    close(saved);
+    p = strstr(rep, " path=");
+    val[0] = 0;
+    if (p) {
+        size_t n = strcspn(p + 6, " ");
+        g_strlcpy(val, p + 6, MIN(n + 1, len));
+    }
+    return lines;
+}
+
+/* R3-3: a served library whose file name holds a space, an apostrophe, '%', a tab, a non-ASCII byte, 0x7f and a
+ * newline: the R3 order by name holds (the irq_* tokens before the first quote), path= is one token with exactly the
+ * specified bytes encoded, and it decodes to the file */
+static void case_r3_path_bytes(void)
+{
+    static const char special[] = "/x/a b'c%d\t\xc3\xa9\x7f\n/libmlapi.so";
+    static const char encoded[] = "/x/a%20b%27c%25d%09\xc3\xa9%7F%0A/libmlapi.so";
+    GuardFixture f;
+    char *succ = fixture_path("succ_noabi.so"), *keep, val[2048], dec[2048];
+    if (!load_predecessor(&f, "pred_armed.so")) { failures++; return; }
+    report_line_state(&f);
+    ReloadOutcome o = reload_to(&f, succ, 0);
+    expect_refused("R3-3 armed page + unsupported successor:", &o, "the guest's arm64 verdict page is armed", NULL);
+    keep = f.s->qmu_path;
+    f.s->qmu_path = g_strdup(special);
+    expect_report("R3-3 report, the served file with special bytes:", &f, "the guest's arm64 verdict page is armed",
+                  encoded);
+    report_path(&f, val, sizeof(val), "\x01");
+    check(path_decode(val, dec, sizeof(dec)) && !strcmp(dec, special),
+          "R3-3 the path= value decodes to the served file (%s)", path_decode(val, dec, sizeof(dec)) ? "decoded" : "no");
+    g_free(f.s->qmu_path);
+    f.s->qmu_path = keep;
+    g_free(succ);
+}
+
+/* R3-4: no library ("?"); every encoded byte class at the edges (0x01, 0x20, 0x7f, '%', '\'') next to literal
+ * neighbours (0x21, 0x7e, 0x80, 0xff); the bound: an encoding of exactly 1023 bytes is reported whole, one byte more
+ * gives "?" with one WARN line for the device however often the report is read */
+static void case_r3_path_bound(void)
+{
+    GuardFixture f;
+    char *keep, val[2048], big[1100];
+    unsigned w1, w2;
+    if (!load_predecessor(&f, "pred_unarmed.so")) { failures++; return; }
+    keep = f.s->qmu_path;
+    f.s->qmu_path = NULL;
+    report_path(&f, val, sizeof(val), "\x01");
+    check(!strcmp(val, "?"), "R3-4 no library: path=? (got '%s')", val);
+    f.s->qmu_path = (char *)"/e/\x01\x20\x21\x7e\x7f\x80\xff%'.so";
+    report_path(&f, val, sizeof(val), "\x01");
+    {
+        char *shown = g_strescape(val, NULL);   /* the log stays text */
+
+        check(!strcmp(val, "/e/%01%20\x21\x7e%7F\x80\xff%25%27.so"), "R3-4 the byte classes at their edges: '%s'",
+              shown);
+        g_free(shown);
+    }
+    memset(big, 'a', sizeof(big));
+    big[0] = '/';                        /* 993 literal bytes ... */
+    memset(big + 993, ' ', 10);          /* ... and 10 encoded ones: 1023 bytes encoded */
+    big[1003] = 0;
+    f.s->qmu_path = big;
+    w1 = report_path(&f, val, sizeof(val), "path=");
+    check(strlen(val) == 1023 && !strncmp(val + 993, "%20%20%20", 9) && w1 == 0,
+          "R3-4 an encoding of exactly 1023 bytes is reported whole (%zu bytes), no WARN (%u)", strlen(val), w1);
+    big[1003] = 'z';                     /* 1024 bytes encoded */
+    big[1004] = 0;
+    w1 = report_path(&f, val, sizeof(val), "[WARN]");
+    w2 = report_path(&f, val, sizeof(val), "[WARN]");
+    check(!strcmp(val, "?") && w1 == 1 && w2 == 0,
+          "R3-4 an encoding of 1024 bytes: path=? (got %zu bytes), one WARN line for the device (%u, then %u)",
+          strlen(val), w1, w2);
+    f.s->qmu_path = keep;
+}
+
 /* G-11 (D-L165-UNAVAILABLE-HOST-INGRESS, coordinator ruling 2026-12-19): an UNAVAILABLE device's Session (it refused a
  * reset, or a failed reload left it partly set up) is suspect, so the guard does not ask it: its page state counts as
  * unreadable (fail closed, as G-6), and an unsupported successor is refused before any change even though the stub's
@@ -420,7 +552,8 @@ static void case_g11(void)
 int main(int argc, char **argv)
 {
     static void (*const cases[])(void) = { case_g1, case_g2, case_g3, case_g4, case_g5, case_g6, case_g7, case_g8,
-                                           case_r3_guest, case_r3_session, case_g11 };
+                                           case_r3_guest, case_r3_session, case_g11, case_r3_path_bytes,
+                                           case_r3_path_bound };
     unsigned bad_children = 0;
 
     if (argc < 2) {
