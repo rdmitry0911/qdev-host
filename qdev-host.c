@@ -1761,7 +1761,10 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  *   display K attach WxH@HZ[,...] [mm=WxH] [serial=N] [name=PCT] | display K detach  (L118 U6a) connect or disconnect
  *                    guest display slot K (the plugin's qdp v5 display_attach / display_detach; grammar and replies
  *                    in display-verb.h): "ok attached K N mode(s)" | "ok detached K" | "err no-slot" |
- *                    "err not-attached" | "err unsupported" | "err stopped" | "err invalid" | "err usage: ..."
+ *                    "err not-attached" | "err unsupported" | "err stopped" | "err invalid" | "err usage: ..."; an
+ *                    attach the plugin kept while its device is stopped: "ok kept K N mode(s)"
+ *   display K status  (D-L165-SLOT-REPLAY-REFUSED-HOST-STATE) the outcome of slot K's kept attach, read from the
+ *                    plugin's report (slot<K>_kept=): "ok status K pending|attached|refused|none"; no operation, no log
  * Errors: "err <reason>". A client's commands are answered in order: while its
  * screendump waits, its later lines stay queued. */
 /* busy: a reload with the guest's vCPUs stopped is answering later (reload_job_t); eof: the client
@@ -3057,11 +3060,36 @@ static void ctl_command(ctl_t *c, char *line)
             ctl_reply(c, "err usage: " DISPLAY_VERB_USAGE " (%s)", why);
             return;
         }
+        /* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE: the kept-attach outcome the plugin's report names for this slot
+         * (slot<k>_kept= in the structured prefix, plugin_report_field): its count, *val / *vlen the value */
+        char rep[BACKEND_REPORT_MAX], key[24];
+        const char *kv = NULL;
+        size_t kvlen = 0;
+        snprintf(key, sizeof(key), "slot%u_kept", v.slot);
+        if (v.status) {
+            /* read-only: no plugin operation and no log record (disp-follow asks at every pass while kept) */
+            if (abi < 5 || !v2.backend_report || !v2.backend_report(priv, rep, sizeof(rep))) {
+                ctl_reply(c, "err unsupported");
+                return;
+            }
+            if (v.slot == 0) { ctl_reply(c, "err no-slot"); return; }
+            const unsigned n = plugin_report_field(rep, key, &kv, &kvlen);
+            const char *word = n == 0 ? "none" : n == 1 ? display_verb_status_word(kv, kvlen) : NULL;
+            if (!word) ctl_reply(c, "err status: the plugin's report names %s %s", key, n > 1 ? "more than once" :
+                                 "with an unknown value");
+            else ctl_reply(c, "ok status %u %s", v.slot, word);
+            return;
+        }
         int (*attach_op)(void *, uint32_t, const qdp_display_attach *) = abi >= 5 ? ops->display_attach : NULL;
         int (*detach_op)(void *, uint32_t) = abi >= 5 ? ops->display_detach : NULL;
         int r = v.attach ? (attach_op ? attach_op(priv, v.slot, &v.a) : -ENOTSUP)
                          : (detach_op ? detach_op(priv, v.slot) : -ENOTSUP);
         display_verb_reply(&v, r, out, sizeof(out));
+        /* an attach the plugin kept while its device is stopped (its report: slot<k>_kept=pending): "ok kept", so that
+         * the display process follows the outcome ("display <k> status") instead of taking it as attached */
+        if (v.attach && r == 0 && v.slot > 0 && v2.backend_report && v2.backend_report(priv, rep, sizeof(rep)) &&
+            plugin_report_field(rep, key, &kv, &kvlen) == 1 && kvlen == 7 && !memcmp(kv, "pending", 7))
+            display_verb_kept_reply(&v, out, sizeof(out));
         if (v.attach)
             LOG("display %u attach: %u mode(s), first %ux%u@%.3f, %ux%u mm, serial %s%u, name '%s': %s", v.slot,
                 v.a.nmodes, v.modes[0].width, v.modes[0].height, v.modes[0].refresh_hz, v.a.width_mm, v.a.height_mm,
@@ -3073,7 +3101,7 @@ static void ctl_command(ctl_t *c, char *line)
     } else {
         ctl_reply(c, "err unknown command (screendump FILE | frame | stats | uiinfo W H [WMM HMM] | "
                   "abi | swap ARG | reload PATH [--reset] [--allow-guest-gpu-loss] [--allow-unflushed] [--vm-paused] | backend | "
-                  "panel take|release|status|lease CONNECTOR | display K attach ...|detach | display-reconnect)");
+                  "panel take|release|status|lease CONNECTOR | display K attach ...|detach|status | display-reconnect)");
     }
 }
 static void ctl_process(ctl_t *c)

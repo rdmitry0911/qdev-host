@@ -555,6 +555,14 @@ typedef struct PvgState {
     uint8_t slot_kept_outcome[16];
     int32_t slot_kept_status[16];
     bool slot_kept_injected[16];
+    /* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE: slot_kept_detach_first[k]: the kept attach replaced a kept detach of the
+     * accepted display (directly, or through a kept attach that had it), so the same requests served at once leave the
+     * slot empty when the attach is refused: the replay then attaches no fall-back, and the served terminal empties
+     * slots[k].  slot_kept_result[k] (PVG_SLOT_RESULT_*): the outcome of slot k's last kept attach as the host reads it
+     * (backend report slot<k>_kept=): pending while kept, attached or refused once a served terminal settled it, none
+     * after a request the plugin accepts on that slot.  The same thread rule as slots[]. */
+    bool slot_kept_detach_first[16];
+    uint8_t slot_kept_result[16];
     /* L118 U6b-1: the slots' frames are exported (per-port callbacks registered at the Session's creation: the
      * backend has qmu_vk_prepare_owned_display_frame_port and the host frame_ready_port); slot_out[k], k >= 1 */
     bool slot_frames;
