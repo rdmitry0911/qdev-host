@@ -62,6 +62,32 @@
  *       detach emptied it at the recovery's replay, so its detach answers -ENOTCONN, then its attach is accepted).
  * Each I- case counts the stand-in's Session calls (stub_succ_session_calls) across the entry: 0 while unavailable.
  *
+ * D-L165-SLOT-REATTACH (coordinator ruling 2026-12-20, S1 with its conditions): slot requests made while the device is
+ * unavailable, on display-ports=4 (slots 1 and 3 with an accepted display, slot 2 none), made unavailable by a refused
+ * guest reset:
+ *   SR-1 an attach of an empty slot: kept (I-2's checks);
+ *   SR-2 a display replaced while unavailable, twice (the last request wins): nothing of the slot's output released at
+ *        the requests (its target kept, no release, still shown; with per-port frames, as a release would be queued);
+ *        one INFO line per request, each naming the replacement;
+ *   SR-3 a detach of an accepted display: kept (I-3's checks);
+ *   SR-4 a kept attach undone by a detach: 0, nothing left to apply; a further detach: -ENOTCONN (nothing connected),
+ *        no line, no Session call, not a refusal;
+ *   SR-5 a terminal stop (retired: the stop phase; exiting: the quit stop): refused -ENODEV, nothing kept, counted as
+ *        a refusal (the refusal count +1 each);
+ *   SR-6 the recovery reload's slot replay (pvg_slots_apply) applies each kept request as a normal one: slot 1 the last
+ *        kept display, slot 2 the kept one (not SR-5's refused one), slot 3 empty; the accepted state follows; one INFO
+ *        line per applied request, no ERROR;
+ *   SR-7 the replaced display's output released once, at the replay: the old Session's slot target returned by the
+ *        reload teardown (pvg_slots_reload_teardown), exactly once;
+ *   SR-8 consumed: the next reload of the available device replays the accepted slots, no kept request;
+ *   SR-9 a kept request refused at the replay leaves what a refused normal attach leaves: (a) a normal attach the
+ *        Session refuses (the stand-in's knob): -EIO, the accepted display kept and attached again; (b) the same request
+ *        kept while unavailable, refused at the recovery's replay (the production hook uniq_vgpu_test_fail_slot_replays,
+ *        as a QMetal refusal): the recovery completes, and the plugin's accepted slot and the successor's port equal
+ *        (a)'s; one ERROR line naming the dropped request;
+ *   SR-10 the quit stop of an unavailable device whose Session is gone is terminal too: refused -ENODEV, counted,
+ *        nothing kept.
+ *
  * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
  * reload exit is one of: RELOAD OK (the successor serves), ROLLBACK OK (the previous library re-created and resumed
  * serves), or - past the point where the previous Session stops serving as it was - unavailable: one
@@ -1180,6 +1206,249 @@ static void ingress_cases(void)
     reload_device_end(s);
 }
 
+/* ---- D-L165-SLOT-REATTACH: slot requests kept while the device is unavailable (SR-1 .. SR-9) ---- */
+static const qdp_display_mode sr_mode_a[] = { { 1280, 720, 60.0 } }, sr_mode_b[] = { { 1920, 1080, 60.0 } },
+                              sr_mode_c[] = { { 1600, 900, 60.0 } }, sr_mode_d[] = { { 1024, 768, 60.0 } };
+static const qdp_display_attach sr_a = { .size = sizeof(qdp_display_attach), .nmodes = 1, .modes = sr_mode_a,
+                                         .width_mm = 600, .height_mm = 340, .name = "SR A" },
+                                sr_b = { .size = sizeof(qdp_display_attach), .nmodes = 1, .modes = sr_mode_b,
+                                         .width_mm = 600, .height_mm = 340, .name = "SR B" },
+                                sr_c = { .size = sizeof(qdp_display_attach), .nmodes = 1, .modes = sr_mode_c,
+                                         .width_mm = 600, .height_mm = 340, .name = "SR C" },
+                                sr_d = { .size = sizeof(qdp_display_attach), .nmodes = 1, .modes = sr_mode_d,
+                                         .width_mm = 600, .height_mm = 340, .name = "SR D" };
+static char sr_target_token;   /* slot 1's display target in SR-2 / SR-7 (an opaque token, released, never used) */
+
+static void sr_noop(void *opaque) { (void)opaque; }
+/* the current instance's port state (D-L165-SLOT-REATTACH stand-in exports) */
+static unsigned sr_port(PvgState *s, const char *name, uint32_t port)
+{
+    const unsigned *p = inst_ptr(s, name);
+
+    return p ? p[port] : 0xdeadu;
+}
+/* the refused guest reset that makes the device unavailable (reset_failed) */
+static void sr_unavailable(PvgState *s, const char *id)
+{
+    int r;
+
+    inst_set_reset_status(s, QMU_ERROR);
+    errno = 0;
+    r = pvg_reset(s, VFU_RESET_DEVICE);
+    rr_check(r == -1 && errno == EIO && __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE),
+             "%s the device unavailable: a refused guest reset (%d, errno %d)", id, r, errno);
+}
+
+static void slot_request_cases(void)
+{
+    PvgState *s = reload_device();
+    qmu_display_target *const tok = (qmu_display_target *)(void *)&sr_target_token;
+    const unsigned *rel_n;
+    void *const *rel_ring;
+    IngressMark m;
+    uint64_t a0, d0;
+    unsigned mark, rel0, a_w, a_sw, a_sa, toks, w0;
+    int rc, r, r2;
+    bool a_att;
+
+    s->display_ports = 4;            /* slots 1..3: 1 and 3 hold an accepted display, 2 none */
+    s->slots[3] = s->slots[1];
+    rc = pvg_backend_reload(s, lib_ingress, 0);   /* the first Session has no suspend API: a legacy reload */
+    rr_check(rc == 0 && sr_port(s, "stub_succ_slot_attached", 1) == 1 && sr_port(s, "stub_succ_slot_width", 1) == 32 &&
+                 sr_port(s, "stub_succ_slot_attached", 2) == 0 && sr_port(s, "stub_succ_slot_attached", 3) == 1,
+             "SR setup: the Session replays slots 1 and 3 (%u, width %u; %u; %u)",
+             sr_port(s, "stub_succ_slot_attached", 1), sr_port(s, "stub_succ_slot_width", 1),
+             sr_port(s, "stub_succ_slot_attached", 2), sr_port(s, "stub_succ_slot_attached", 3));
+    sr_unavailable(s, "SR setup");
+
+    /* SR-1 */
+    m = ingress_begin(s);
+    a0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH];
+    r = pvg_display_attach(s, 2, &sr_a);
+    ingress_kept(s, "SR-1", PVG_INGRESS_DISPLAY_ATTACH, m, a0, r == 0 && !s->slots[2].attached,
+                 "kept (0), slot 2's accepted state (none) unchanged", "slot 2: attach kept while the device is unavailable");
+
+    /* SR-2 */
+    s->slot_frames = true;           /* as a backend with per-port frames: a release would be queued, then run */
+    s->slot_out[1].target = tok;
+    pvg_slot_set_shown(&s->slot_out[1].scan, true, NULL);
+    rel_n = inst_ptr(s, "stub_succ_target_releases");
+    rel0 = rel_n ? *rel_n : 0xdeadu;
+    m = ingress_begin(s);
+    r = pvg_display_attach(s, 1, &sr_a);
+    rc = pvg_display_attach(s, 1, &sr_b);
+    pvg_loop_run_sync(s, sr_noop, NULL);   /* after any job the two requests queued on the device loop */
+    s->slot_frames = false;          /* restored: this stand-in has no per-port frames (the reload's preload checks) */
+    rr_check(r == 0 && rc == 0 && s->slots[1].attached && s->slots[1].modes[0].width == 32 &&
+                 inst_get(s, "stub_succ_session_calls") == m.calls,
+             "SR-2 slot 1 replaced twice while unavailable: kept (%d, %d), its accepted display unchanged (%u), no Session "
+             "call (%u)", r, rc, s->slots[1].modes[0].width, inst_get(s, "stub_succ_session_calls") - m.calls);
+    rr_check(s->slot_out[1].target == tok && rel_n && *rel_n == rel0 && s->slot_out[1].scan.shown &&
+                 log_count_from(s, m.mark, "slot 1: nothing shown") == 0,
+             "SR-2 nothing of slot 1's output released at the requests: its target kept (%s), %u release(s), shown %d",
+             s->slot_out[1].target == tok ? "yes" : "no", rel_n ? *rel_n - rel0 : 0xdeadu, s->slot_out[1].scan.shown);
+    rr_check(log_count_from(s, m.mark, "slot 1: attach kept while the device is unavailable") == 2 &&
+                 log_count_from(s, m.mark, "replaces") == 2 && log_count_from(s, m.mark, "[ingress][WARN]") == 0,
+             "SR-2 one INFO line per request (%u), each naming the replacement (%u), no refusal line",
+             log_count_from(s, m.mark, "slot 1: attach kept while the device is unavailable"),
+             log_count_from(s, m.mark, "replaces"));
+
+    /* SR-3 */
+    m = ingress_begin(s);
+    d0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH];
+    r = pvg_display_detach(s, 3);
+    ingress_kept(s, "SR-3", PVG_INGRESS_DISPLAY_DETACH, m, d0, r == 0 && s->slots[3].attached,
+                 "kept (0), slot 3's accepted display unchanged", "slot 3: detach kept while the device is unavailable");
+
+    /* SR-4 */
+    m = ingress_begin(s);
+    d0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH];
+    r = pvg_display_detach(s, 2);
+    rc = pvg_display_detach(s, 2);
+    rr_check(r == 0 && rc == -ENOTCONN && inst_get(s, "stub_succ_session_calls") == m.calls &&
+                 s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH] == d0 &&
+                 log_count_from(s, m.mark, "slot 2: detach kept while the device is unavailable") == 1 &&
+                 log_count_from(s, m.mark, "[ingress][WARN]") == 0,
+             "SR-4 SR-1's kept attach undone (%d), a further detach -ENOTCONN (%d): one INFO line (%u), no Session call, "
+             "not a refusal", r, rc, log_count_from(s, m.mark, "slot 2: detach kept while the device is unavailable"));
+    r = pvg_display_attach(s, 2, &sr_c);
+    rr_check(r == 0, "SR-4 slot 2 attached again while unavailable (sr_c): kept (%d)", r);
+
+    /* SR-5 */
+    m = ingress_begin(s);
+    a0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH];
+    d0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH];
+    s->retired = true;
+    r = pvg_display_attach(s, 2, &sr_d);
+    rc = pvg_display_detach(s, 2);
+    s->retired = false;
+    s->exiting = true;
+    r2 = pvg_display_attach(s, 2, &sr_d);
+    s->exiting = false;
+    rr_check(r == -ENODEV && rc == -ENODEV && r2 == -ENODEV && inst_get(s, "stub_succ_session_calls") == m.calls &&
+                 log_count_from(s, m.mark, "kept while the device is unavailable") == 0,
+             "SR-5 a terminal stop (retired, exiting): refused -ENODEV (%d, %d, %d), nothing kept, no Session call", r, rc,
+             r2);
+    rr_check(s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH] == a0 + 2 &&
+                 s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH] == d0 + 1,
+             "SR-5 the terminal refusals are refusals: counted (attach +%llu, detach +%llu)",
+             (unsigned long long)(s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH] - a0),
+             (unsigned long long)(s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH] - d0));
+
+    /* SR-6, SR-7 */
+    rel_n = inst_ptr(s, "stub_succ_target_releases");     /* the unavailable instance's: never dlclosed (inst_ptr) */
+    rel_ring = s->qmu_ns ? dlsym(s->qmu_ns, "stub_succ_targets_released") : NULL;
+    rel0 = rel_n ? *rel_n : 0xdeadu;
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "SR-6 the recovery reload completes (%d), one phase=device_available (%u)", rc,
+             log_count_from(s, mark, "phase=device_available"));
+    rr_check(sr_port(s, "stub_succ_slot_attached", 1) == 1 && sr_port(s, "stub_succ_slot_width", 1) == 1920 &&
+                 s->slots[1].attached && s->slots[1].modes[0].width == 1920,
+             "SR-6 slot 1: the last kept display (1920) attached by the successor (%u, width %u), now the accepted one "
+             "(%u)", sr_port(s, "stub_succ_slot_attached", 1), sr_port(s, "stub_succ_slot_width", 1),
+             s->slots[1].modes[0].width);
+    rr_check(sr_port(s, "stub_succ_slot_attached", 2) == 1 && sr_port(s, "stub_succ_slot_width", 2) == 1600 &&
+                 s->slots[2].attached && s->slots[2].modes[0].width == 1600,
+             "SR-6 slot 2: the kept display (1600), not SR-5's refused one (1024): attached %u, width %u, accepted %u",
+             sr_port(s, "stub_succ_slot_attached", 2), sr_port(s, "stub_succ_slot_width", 2), s->slots[2].modes[0].width);
+    rr_check(sr_port(s, "stub_succ_slot_attached", 3) == 0 && !s->slots[3].attached,
+             "SR-6 slot 3: the kept detach applied: empty on the successor (%u) and accepted (%d)",
+             sr_port(s, "stub_succ_slot_attached", 3), s->slots[3].attached);
+    rr_check(log_count_from(s, mark, "kept while the device was unavailable is attached") == 2 &&
+                 log_count_from(s, mark, "the detach kept while the device was unavailable is applied") == 1 &&
+                 log_count_from(s, mark, "[display][ERROR]") == 0,
+             "SR-6 one INFO line per applied request (attached %u, detach %u), no display ERROR (%u)",
+             log_count_from(s, mark, "kept while the device was unavailable is attached"),
+             log_count_from(s, mark, "the detach kept while the device was unavailable is applied"),
+             log_count_from(s, mark, "[display][ERROR]"));
+    toks = 0;
+    for (unsigned i = rel0; rel_n && rel_ring && i < *rel_n && *rel_n - rel0 <= 16; i++) toks += rel_ring[i % 16] == tok;
+    rr_check(rel_n && rel_ring && toks == 1 && s->slot_out[1].target == NULL,
+             "SR-7 the replaced display's target released once, at the recovery's teardown (%u of %u release(s)), none "
+             "left (%s)", toks, rel_n ? *rel_n - rel0 : 0xdeadu, s->slot_out[1].target ? "still set" : "NULL");
+
+    /* SR-8 */
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && sr_port(s, "stub_succ_slot_width", 1) == 1920 && sr_port(s, "stub_succ_slot_width", 2) == 1600 &&
+                 sr_port(s, "stub_succ_slot_attached", 3) == 0 &&
+                 log_count_from(s, mark, "kept while the device was unavailable") == 0,
+             "SR-8 the next reload (%d) replays the accepted slots (%u, %u, %u), no kept request (%u lines)", rc,
+             sr_port(s, "stub_succ_slot_width", 1), sr_port(s, "stub_succ_slot_width", 2),
+             sr_port(s, "stub_succ_slot_attached", 3), log_count_from(s, mark, "kept while the device was unavailable"));
+
+    /* SR-9 (a) a refused normal attach: the control (the state it leaves is SR-9b's oracle) */
+    w0 = s->slots[1].modes[0].width;
+    inst_set(s, "stub_succ_slot_attach_fails", 1);
+    r = pvg_display_attach(s, 1, &sr_a);
+    a_att = s->slots[1].attached;
+    a_w = s->slots[1].modes[0].width;
+    a_sa = sr_port(s, "stub_succ_slot_attached", 1);
+    a_sw = sr_port(s, "stub_succ_slot_width", 1);
+    rr_check(r == -EIO && a_att && a_w == w0 && a_sa == 1 && a_sw == w0,
+             "SR-9a a normal attach the Session refuses: -EIO (%d), slot 1 keeps its accepted display (%u, was %u), "
+             "attached again (%u, width %u)", r, a_w, w0, a_sa, a_sw);
+    /* (b) the same request kept while unavailable, refused at the recovery's replay */
+    sr_unavailable(s, "SR-9b");
+    r = pvg_display_attach(s, 1, &sr_a);
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(r == 0 && rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "SR-9b kept (%d); the recovery completes (%d, available %u): a refused kept request does not fail it", r, rc,
+             log_count_from(s, mark, "phase=device_available"));
+    rr_check(s->slots[1].attached == a_att && s->slots[1].modes[0].width == a_w &&
+                 sr_port(s, "stub_succ_slot_attached", 1) == a_sa && sr_port(s, "stub_succ_slot_width", 1) == a_sw,
+             "SR-9b the state of SR-9a: slot 1's accepted display %u (want %u), on the successor attached %u width %u "
+             "(want %u, %u)", s->slots[1].modes[0].width, a_w, sr_port(s, "stub_succ_slot_attached", 1),
+             sr_port(s, "stub_succ_slot_width", 1), a_sa, a_sw);
+    rr_check(log_count_from(s, mark, "the display kept while the device was unavailable could not be attached") == 1 &&
+                 log_count_from(s, mark, "kept while the device was unavailable is attached") == 0,
+             "SR-9b one ERROR line naming the dropped request (%u), none applied (%u)",
+             log_count_from(s, mark, "the display kept while the device was unavailable could not be attached"),
+             log_count_from(s, mark, "kept while the device was unavailable is attached"));
+    reload_device_end(s);
+}
+
+/* SR-10 (D-L165-SLOT-REATTACH): the quit stop (teardown, a lost client connection) of an unavailable device whose
+ * Session is gone (qmu_dev NULL, as after a reload that failed past its teardown) is terminal too: a slot request is
+ * refused -ENODEV and counted, nothing kept.  The fixture takes the Session pointer away for the quit stop's call
+ * alone (its precondition; the quit stop of no Session stops nothing). */
+static void slot_request_quit_case(void)
+{
+    PvgState *s = reload_device();
+    __typeof__(s->qmu_dev) dev;
+    IngressMark m;
+    uint64_t a0, d0;
+    int r, rc;
+
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0, "SR-10 setup: the reload (%d)", rc);
+    sr_unavailable(s, "SR-10");
+    dev = s->qmu_dev;
+    s->qmu_dev = NULL;
+    pvg_quit_stop(s);
+    s->qmu_dev = dev;
+    m = ingress_begin(s);
+    a0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH];
+    d0 = s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH];
+    r = pvg_display_attach(s, 1, &sr_a);
+    rc = pvg_display_detach(s, 1);
+    rr_check(r == -ENODEV && rc == -ENODEV && inst_get(s, "stub_succ_session_calls") == m.calls &&
+                 s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH] == a0 + 1 &&
+                 s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH] == d0 + 1 &&
+                 log_count_from(s, m.mark, "kept while the device is unavailable") == 0,
+             "SR-10 after the quit stop of an unavailable device with no Session: attach / detach refused -ENODEV (%d, "
+             "%d), counted (+%llu, +%llu), nothing kept (%u)", r, rc,
+             (unsigned long long)(s->ingress_refusals[PVG_INGRESS_DISPLAY_ATTACH] - a0),
+             (unsigned long long)(s->ingress_refusals[PVG_INGRESS_DISPLAY_DETACH] - d0),
+             log_count_from(s, m.mark, "kept while the device is unavailable"));
+    reload_device_end(s);
+}
+
 /* ---- D-L165-AUTONOMOUS-WORK: the autonomous paths of an unavailable device (T-1, A-1 .. A-4, T-R, A-R, T-2) ---- */
 static char lib_noreset[PATH_MAX];
 
@@ -1771,6 +2040,8 @@ int main(int argc, char **argv)
     reload_failure_cases();
     handover_stage_cases();
     ingress_cases();
+    slot_request_cases();
+    slot_request_quit_case();
     autonomous_cases();
     worker_cases();
     dispatch_cases();

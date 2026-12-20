@@ -43,7 +43,13 @@
  * stub_succ_work_releases) and stub_succ_present_ticks (qmu_iosfc_present_tick), with STUB_SUCC_INGRESS
  * stub_succ_mode_lists, stub_succ_scaler_execs, stub_succ_identity_queries; set by the test:
  * stub_succ_reset_status, stub_succ_quiesce_status (qmu_session_quiesce_host_callback_producers_deferred, so a reload's
- * stop phase fails on this instance), stub_succ_will_suspend_status (STUB_SUCC_SUSPEND: will_suspend refuses). */
+ * stop phase fails on this instance), stub_succ_will_suspend_status (STUB_SUCC_SUSPEND: will_suspend refuses).
+ * D-L165-SLOT-REATTACH, every variant: the slots' state per port (stub_succ_slot_attached[16]: 1 attached; the first
+ * mode's width of its last qmu_display_attach, stub_succ_slot_width[16]: qmu_display_mode's first member, QMetal
+ * qmetal_unified.h; stub_succ_slot_attaches counts them), the display targets released (stub_succ_target_releases,
+ * NULL not counted; the last 16 in stub_succ_targets_released, a ring at stub_succ_target_releases % 16); set by the
+ * test: stub_succ_slot_attach_fails (the next N qmu_display_attach calls refuse, status 1, as a Session that cannot
+ * attach the display). */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -64,14 +70,19 @@ EXPORT int stub_succ_will_suspend_status;   /* STUB_SUCC_SUSPEND: qmu_session_wi
 #define SESSION_CALL() (__atomic_fetch_add(&stub_succ_session_calls, 1, __ATOMIC_SEQ_CST))
 
 static char session_token, work_token, receipt_token;
-static bool port_attached[16];
+/* D-L165-SLOT-REATTACH: the slots and the targets, observed by the test */
+EXPORT unsigned stub_succ_slot_attached[16], stub_succ_slot_width[16], stub_succ_slot_attaches;
+EXPORT unsigned stub_succ_slot_attach_fails;
+EXPORT unsigned stub_succ_target_releases;
+EXPORT void *stub_succ_targets_released[16];
 
 /* ---- the mandatory exports (pvg_qmu_vt_bind) ---- */
 EXPORT void *qmu_create_extended(const void *cfg, const void *cb)
 {
     (void)cfg; (void)cb;
     stub_succ_creates++;
-    memset(port_attached, 0, sizeof(port_attached));
+    memset(stub_succ_slot_attached, 0, sizeof(stub_succ_slot_attached));   /* a new Session's ports */
+    memset(stub_succ_slot_width, 0, sizeof(stub_succ_slot_width));
     return &session_token;
 }
 EXPORT void qmu_destroy(void *s) { (void)s; SESSION_CALL(); stub_succ_destroys++; }
@@ -179,7 +190,10 @@ EXPORT int qmu_display_publish_mode_target(void *vk, uint32_t w, uint32_t h, voi
     return 0;
 }
 #endif
-EXPORT void qmu_display_target_release(void *t) { (void)t; }
+EXPORT void qmu_display_target_release(void *t)
+{
+    if (t) stub_succ_targets_released[stub_succ_target_releases++ % 16] = t;
+}
 EXPORT int qmu_get_display_cursor_position(void *s, uint32_t id, uint32_t *pos)
 {
     (void)s; (void)id;
@@ -247,21 +261,29 @@ EXPORT int qmu_display_get_attached(void *s, uint32_t port, bool *attached)
 {
     (void)s;
     SESSION_CALL();
-    *attached = port < 16 && port_attached[port];
+    *attached = port < 16 && stub_succ_slot_attached[port];
     return 0;
 }
 EXPORT int qmu_display_attach(void *s, uint32_t port, const void *modes, uint32_t count, const void *desc)
 {
-    (void)s; (void)modes; (void)count; (void)desc;
+    (void)s; (void)count; (void)desc;
     SESSION_CALL();
-    if (port < 16) port_attached[port] = true;
+    if (stub_succ_slot_attach_fails) {
+        stub_succ_slot_attach_fails--;
+        return 1;
+    }
+    stub_succ_slot_attaches++;
+    if (port < 16) {
+        stub_succ_slot_attached[port] = 1;
+        stub_succ_slot_width[port] = modes ? *(const uint32_t *)modes : 0;   /* qmu_display_mode.width, its first */
+    }
     return 0;
 }
 EXPORT int qmu_display_detach(void *s, uint32_t port)
 {
     (void)s;
     SESSION_CALL();
-    if (port < 16) port_attached[port] = false;
+    if (port < 16) stub_succ_slot_attached[port] = 0;
     return 0;
 }
 
