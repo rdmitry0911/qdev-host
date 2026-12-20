@@ -561,7 +561,13 @@ static uint64_t t2_now_ns(void)
  * state hand-over; a reload whose path holds "/fail" fails (-EIO) and leaves the device unavailable
  * (device_available=0 state_handover=0 handover_flush=0); any other reload succeeds and makes it available.  The
  * fail-closed forms of the report: q = the token only inside a quoted free-text value, x = a malformed value, p = a
- * longer key ending in device_available, n = no report at all.  Every reload attempt counts (reloads=N). */
+ * longer key ending in device_available, n = no report at all.  Every reload attempt counts (reloads=N).
+ * D-L165-RECOVERY-FLAG r2 (REWORK 20261220T004043Z): the structured prefix ends at the first token that begins with
+ * path= (its value is unquoted and may hold spaces) or holds a quote, and a field counts only once.  Legacy reports
+ * (no device_available, state_handover=0 handover_flush=0) that hold the gate words elsewhere: l = the path holds
+ * " device_available=0 ", h = the path holds " state_handover=1 handover_flush=1 ", k = no path=, the words only
+ * inside a quoted value; duplicate structured fields: d = device_available=0 then =1, e = device_available=0 twice,
+ * H = state_handover / handover_flush =0 then =1. */
 static int t2_available = 1;
 
 static int t2_reload(void *priv, const char *path, uint32_t flags)
@@ -589,14 +595,30 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
     const char *ix = getenv("T2_INTX_REPORT");
     const char *av = getenv("T2_AVAILABLE");
     if (av && *av == 'n') return NULL;
-    if (av && (*av == '1' || *av == 'q' || *av == 'x' || *av == 'p')) {
+    if (av && *av == 'k') {
+        /* no path=: the structured prefix ends at the first quoted value, which holds the gate words */
+        snprintf(buf, len, "reloads=%u state_handover=0 handover_flush=0 banner='quoted state_handover=1 "
+                 "handover_flush=1 device_available=0 text' last_reload_error=''", t2_reloads);
+        return buf;
+    }
+    if (av && *av && strchr("1qxpldehH", *av)) {
         /* the uniq-vgpu layout: structured tokens, path=, then the quoted values (pvg_backend_report) */
         const int a = *av == '1' ? t2_available : 0;
-        snprintf(buf, len, "reloads=%u%s state_handover=%d handover_flush=%d path=/x/t2-reload.so "
-                 "banner='%s' last_reload_error=''", t2_reloads,
-                 *av == '1' ? (a ? " device_available=1" : " device_available=0")
-                 : *av == 'x' ? " device_available=00" : *av == 'p' ? " no_device_available=0" : "",
-                 a, a, *av == 'q' ? "quoted device_available=0 text" : "test-v2-reload");
+        const char *tok = "", *dup = "", *in_path = "", *banner = "test-v2-reload";
+
+        switch (*av) {
+        case '1': tok = a ? " device_available=1" : " device_available=0"; break;
+        case 'x': tok = " device_available=00"; break;
+        case 'p': tok = " no_device_available=0"; break;
+        case 'q': banner = "quoted device_available=0 text"; break;
+        case 'l': in_path = " device_available=0 y"; break;
+        case 'd': tok = " device_available=0 device_available=1"; break;
+        case 'e': tok = " device_available=0 device_available=0"; break;
+        case 'h': in_path = " state_handover=1 handover_flush=1 y"; break;
+        case 'H': dup = " state_handover=1 handover_flush=1"; break;
+        }
+        snprintf(buf, len, "reloads=%u%s state_handover=%d handover_flush=%d%s path=/x%s/t2-reload.so "
+                 "banner='%s' last_reload_error=''", t2_reloads, tok, a, a, dup, in_path, banner);
         return buf;
     }
     if (ix && *ix == '1') {

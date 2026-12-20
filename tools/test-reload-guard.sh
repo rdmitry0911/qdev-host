@@ -13,6 +13,8 @@
 # attached guest it needs no --allow-guest-gpu-loss (the guest's GPU state is already lost, and the backend creates
 # its successor fresh), the vCPU-stop requirement stays, and the reply says "(recovery)"; any other report (no token,
 # a malformed one, one only inside a quoted value, no report) is refused as before (T2_AVAILABLE, see plugins/test-v2).
+# r2: the gates (device_available, state_handover, handover_flush) read only the report's structured prefix, before
+# path= and any quoted value, and a duplicated field counts as absent.
 set -u
 OUT=${1:?outdir}
 HOST=${QDEV_HOST:-./qdev-host}
@@ -131,9 +133,17 @@ result $? "host log: one recovery line per admitted recovery under the guest, th
 grep -q "reload /x/prev-1.so refused: a vfio-user client (guest) is attached and its vCPUs are running" "$OUT/host-av1.log"
 result $? "host log: the recovery without a vCPU stop is refused by the vCPU-stop requirement"
 kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
-for m in q x p n; do
+# r2 (REWORK 20261220T004043Z): the gates read only the structured prefix (up to the first token that begins with
+# path= or holds a quote), and a field counts only once; l/h/k: legacy reports holding the gate words in the unquoted
+# path or a quoted value; d/e/H: duplicate structured fields (see plugins/test-v2).  Both requests carry --vm-paused,
+# so only the consent guard stands before the plugin; reloads=0 proves the reload callback was never reached.
+declare -A why=([q]="quoted token" [x]="malformed value" [p]="prefixed key" [n]="no report"
+  [l]="legacy report, the path holds device_available=0" [d]="conflicting device_available=0 / =1"
+  [e]="duplicate device_available=0" [h]="legacy report, the path holds state_handover=1 handover_flush=1"
+  [H]="duplicate state_handover / handover_flush =0 then =1" [k]="no path=, the gate words only quoted")
+for m in q x p n l d e h H k; do
   av_host "av$m" "$m"
-  step "recovery fail-closed (T2_AVAILABLE=$m): refused under an attached guest exactly as before"
+  step "recovery fail-closed (T2_AVAILABLE=$m, ${why[$m]}): refused under an attached guest exactly as before"
   if [ "$m" = n ]; then probe=(ctl "$A" "err backend report unsupported by plugin" backend)
   else probe=(ctl "$A" "ok reloads=0 " backend); fi
   timeout 60 $CL "$S" info dma \
