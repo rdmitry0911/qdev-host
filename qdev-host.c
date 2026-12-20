@@ -1032,6 +1032,27 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
     return out;
 }
 
+/* D-L165-RECOVERY-FLAG: the value of the structured token KEY=VALUE in a backend report REP (the same scan as
+ * plugin_intx_tokens: from the start, stopping at the first token holding a quote; the key matches exactly), copied
+ * into val; false when the token is not in the structured part */
+static bool plugin_report_token(const char *rep, const char *key, char *val, size_t vlen)
+{
+    const size_t klen = strlen(key);
+
+    for (const char *p = rep; *p;) {
+        while (*p == ' ') p++;
+        const char *t = p;
+        while (*p && *p != ' ') p++;
+        size_t len = (size_t)(p - t);
+        if (memchr(t, '\'', len)) break;            /* the first quoted free-text value: the structured part ends */
+        if (len > klen && t[klen] == '=' && !strncmp(t, key, klen)) {
+            snprintf(val, vlen, "%.*s", (int)(len - klen - 1), t + klen + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void print_stats(bool reset)
 {
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
@@ -2513,6 +2534,7 @@ typedef struct {
     uint32_t flags;
     int fd;
     bool was_running, stopped, cont_ok;
+    bool recovery;                 /* D-L165-RECOVERY-FLAG: admitted as the recovery of an unavailable device */
     int r;
     char err[256];
     double t0, t_stopped, t_reloaded;
@@ -2600,11 +2622,13 @@ static int reload_run(const char *path, uint32_t flags)
     return r == 0 ? 0 : (r < 0 ? r : -r);
 }
 
-static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, const char *note)
+/* recovery (D-L165-RECOVERY-FLAG): the reload was admitted as the recovery of an unavailable device */
+static void reload_reply(ctl_t *c, int r, const char *path, uint32_t flags, bool recovery, const char *note)
 {
     if (!c) return;
     if (r == 1) ctl_reply(c, "err quiesce refused");
-    else if (r == 0) ctl_reply(c, "ok reloaded %s%s%s", path, (flags & QDP_RELOAD_RESET) ? " (reset)" : "", note ? note : "");
+    else if (r == 0) ctl_reply(c, "ok reloaded %s%s%s%s", path, (flags & QDP_RELOAD_RESET) ? " (reset)" : "",
+                               recovery ? " (recovery)" : "", note ? note : "");
     else {
         /* D-QDEV-RELOAD-DLOPEN-NO-ROLLBACK: the plugin's backend report names why a reload was
          * refused (e.g. the dlopen reason); the errno text alone ("No such file or directory")
@@ -2655,7 +2679,7 @@ static gboolean reload_job_done(gpointer data)
         g_autofree char *note = g_strdup_printf(" (vCPUs %s %.0f ms)", j->was_running ? "stopped" : "already stopped",
                                                 (now_s() - j->t_stopped) * 1e3);
         if (j->stopped) LOG("reload %s: guest vCPUs continued after %.0f ms stopped", j->path, (now_s() - j->t_stopped) * 1e3);
-        reload_reply(j->c, j->r, j->path, j->flags, note);
+        reload_reply(j->c, j->r, j->path, j->flags, j->recovery, note);
     }
     if (j->fd >= 0) close(j->fd);
     if (j->c) { j->c->busy = false; ctl_resume(j->c); }
@@ -2664,11 +2688,11 @@ static gboolean reload_job_done(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static void reload_job_start(ctl_t *c, const char *path, uint32_t flags)
+static void reload_job_start(ctl_t *c, const char *path, uint32_t flags, bool recovery)
 {
     reload_job_t *j = g_new0(reload_job_t, 1);
     pthread_t t;
-    j->c = c; j->path = g_strdup(path); j->flags = flags; j->fd = -1; j->t0 = now_s();
+    j->c = c; j->path = g_strdup(path); j->flags = flags; j->fd = -1; j->t0 = now_s(); j->recovery = recovery;
     reload_job = j;
     c->busy = true;                          /* this client's later lines wait for the reply */
     if (pthread_create(&t, NULL, reload_job_stop_thread, j) != 0) {
@@ -2774,7 +2798,8 @@ static void ctl_command(ctl_t *c, char *line)
          * connection and the device envelope stay up (stock QEMU, device
          * BOUND).  "reload PATH [--reset] [--allow-guest-gpu-loss]"; --reset arms the in-place device-
          * reset re-handshake.  On failure the device may be left down: the
-         * caller (qdevctl) rolls back by reloading the previous backend. */
+         * caller (qdevctl) rolls back by reloading the previous backend (a backend that then reports
+         * device_available=0 is admitted as a recovery, D-L165-RECOVERY-FLAG below). */
         uint32_t flags = 0;
         bool allow_gpu_loss = false, allow_unflushed = false, vm_paused = false, bad = false;
         char *arg = NULL, *save = NULL;
@@ -2803,12 +2828,23 @@ static void ctl_command(ctl_t *c, char *line)
          * (no --reset) safe under an attached guest.  A hand-over without the flush may
          * lose GPU-private contents written since the guest's last synchronize: it needs
          * --allow-unflushed (or --allow-guest-gpu-loss, which accepts more). */
-        bool handover = false, handover_flush = false;
-        if (attached && !(flags & QDP_RELOAD_RESET) && abi >= 4 && v2.backend_report) {
-            char rep[BACKEND_REPORT_MAX];
+        /* D-L165-RECOVERY-FLAG (coordinator GO 2026-12-20, option A): a backend that reports device_available=0 in
+         * its structured tokens (uniq-vgpu: a reset refused or a reload failed after its Session stopped serving;
+         * guest MMIO refused, a guest reset -1 EIO) holds no guest-programmed state any more, and its next reload
+         * creates the successor fresh, as by --reset (uniq-vgpu's recovery rule).  That reload is a recovery: it
+         * loses nothing the guard below protects, so under an attached guest it needs no --allow-guest-gpu-loss
+         * (qdevctl's automatic rollback after a failed reload reissues the failed reload's flags).  The vCPU-stop
+         * requirement below is unchanged.  Fail closed: no report, no token, any value other than 0, or the token
+         * only in the quoted free text: not a recovery, the admission as before.  The reply says "(recovery)". */
+        bool handover = false, handover_flush = false, recovery = false;
+        if (abi >= 4 && v2.backend_report) {
+            char rep[BACKEND_REPORT_MAX], avail[8];
             if (v2.backend_report(priv, rep, sizeof(rep))) {
-                handover = strstr(rep, " state_handover=1 ") != NULL;
-                handover_flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
+                recovery = plugin_report_token(rep, "device_available", avail, sizeof(avail)) && !strcmp(avail, "0");
+                if (attached && !(flags & QDP_RELOAD_RESET)) {
+                    handover = strstr(rep, " state_handover=1 ") != NULL;
+                    handover_flush = handover && strstr(rep, " handover_flush=1 ") != NULL;
+                }
             }
         }
         if (attached && handover && !handover_flush && !allow_unflushed && !allow_gpu_loss) {
@@ -2820,7 +2856,7 @@ static void ctl_command(ctl_t *c, char *line)
                       "since the last guest synchronize may be lost); add --allow-unflushed to accept that");
             return;
         }
-        if (attached && !allow_gpu_loss && !handover) {
+        if (attached && !allow_gpu_loss && !handover && !recovery) {
             LOG("reload %s refused: a vfio-user client (guest) is attached and an in-process reload "
                 "leaves the guest GPU uninitialized (RELOAD-LIVE-REINIT); --allow-guest-gpu-loss overrides", arg);
             ctl_reply(c, "err reload refused: a vfio-user client (guest) is attached; an in-process reload "
@@ -2830,7 +2866,11 @@ static void ctl_command(ctl_t *c, char *line)
         if (attached && handover)
             LOG("reload %s under an attached guest: backend state hand-over (suspend/resume)%s", arg,
                 handover_flush ? "" : ", UNFLUSHED (--allow-unflushed/--allow-guest-gpu-loss given)");
-        if (attached && !handover) LOG("reload %s under an attached guest: --allow-guest-gpu-loss given", arg);
+        if (attached && recovery)
+            LOG("reload %s under an attached guest: recovery of an unavailable device (the backend reports "
+                "device_available=0: the guest GPU state was lost when it became unavailable; the backend creates its "
+                "successor fresh, as by --reset)", arg);
+        else if (attached && !handover) LOG("reload %s under an attached guest: --allow-guest-gpu-loss given", arg);
         if (reload_job) { ctl_reply(c, "err reload busy: another reload is in progress"); return; }
         /* The guest's MMIO must never wait for the reload (see reload_job_t): stop its vCPUs first. */
         if (attached && !vm_paused) {
@@ -2843,11 +2883,13 @@ static void ctl_command(ctl_t *c, char *line)
                           "VM and add --vm-paused");
                 return;
             }
-            reload_job_start(c, arg, flags);
+            reload_job_start(c, arg, flags, recovery);
             return;
         }
+        if (recovery && !attached)
+            LOG("reload %s: recovery of an unavailable device (the backend reports device_available=0)", arg);
         int r = reload_run(arg, flags);
-        reload_reply(c, r, arg, flags, NULL);
+        reload_reply(c, r, arg, flags, recovery, NULL);
     } else if (!strcmp(line, "backend")) {
         /* Backend health/identity report for the reload health-gate (v4).  L93: the whole report (uniq-vgpu's
          * exceeds 512 bytes with a long path or reload error, and its intx_* tokens come last). */

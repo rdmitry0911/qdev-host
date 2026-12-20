@@ -538,6 +538,10 @@ def device_reload(control_path, path: str, reset: bool = True,
     # operator accepts the guest GPU loss explicitly.
     # A backend state hand-over without the suspend-time flush (state_handover=1,
     # handover_flush=0) additionally needs --allow-unflushed for a transparent reload.
+    # D-L165-RECOVERY-FLAG: a reload of a device whose backend reports device_available=0 (a failed
+    # reload left it unavailable) is admitted as a recovery without --allow-guest-gpu-loss (its guest
+    # GPU state is already lost), so the rollback below, with the failed reload's own flags, is admitted
+    # too; qdev-host's reply then says "(recovery)".
     flags = ((" --reset" if reset else "") + (" --allow-guest-gpu-loss" if allow_guest_gpu_loss else "")
              + (" --allow-unflushed" if allow_unflushed else ""))
     arg = f"reload {path}" + flags

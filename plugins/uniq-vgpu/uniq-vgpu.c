@@ -8037,12 +8037,17 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                           s->physical_gpu_peer->query_identity(s->qmu_dev, &id) == 0;
         pvg_gpu_report_tokens(have ? &id : NULL, gpu, sizeof gpu);
     }
+    /* D-L165-RECOVERY-FLAG: device_available=0|1 (the flag that gates guest MMIO, the reset and the host ingress), a
+     * structured token before state_handover, so before path= and the first quoted value: qdev-host's reload
+     * admission (plugin_report_token) admits a reload of an unavailable device under an attached guest as a
+     * recovery, whose guest GPU state is already lost (the recovery rule, pvg_backend_reload_body_path) */
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
-               " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p"
+               " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p device_available=%d"
                " state_handover=%d handover_flush=%d %s %s path=%s %s banner='%s' last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
-               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, handover ? 1 : 0,
+               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,
+               handover ? 1 : 0,
                (handover && pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
                intx, gpu, s->qmu_path ? s->qmu_path : "?", irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
