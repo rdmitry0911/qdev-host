@@ -7,6 +7,10 @@
  *   BAR0 4 KiB MMIO, message-based (no fd: keeps the client's posted writes)
  *   expansion ROM: none by default; plugin arg rom=SIZE registers a read-only
  *   ROM region of SIZE bytes (reads as 0) for the D-VFU-EROM-WRITE test
+ *   capabilities: MSI only by default; plugin arg caps=all makes the function
+ *   PCI Express and adds PM, PCI Express, a vendor-specific capability, a
+ *   Device Serial Number and a vendor-specific extended capability after MSI
+ *   (every libvfio-user capability header size) for the D-VFU-CAPHDR-EPERM test
  *
  * What it does:
  *  - dma_register/dma_unregister: log iova, len, fd, fd_offset, vaddr; read the
@@ -479,12 +483,14 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     d->w = 640; d->h = 480; d->lost_conn_regions = -1;
     unsigned irq_hz = 0, fps = 0;
     unsigned long rom_size = 0;
+    bool all_caps = false;
     if (args) {
         char *copy = strdup(args), *save = NULL;
         for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             if (!strncmp(tok, "irq_hz=", 7)) irq_hz = strtoul(tok + 7, NULL, 10);
             else if (!strncmp(tok, "fps=", 4)) fps = strtoul(tok + 4, NULL, 10);
             else if (!strncmp(tok, "rom=", 4)) rom_size = strtoul(tok + 4, NULL, 0);
+            else if (!strcmp(tok, "caps=all")) all_caps = true;
             else if (!strncmp(tok, "mode=", 5)) sscanf(tok + 5, "%ux%u", &d->w, &d->h);
             else if (!strncmp(tok, "exit_on_disconnect=", 19)) d->exit_on_disconnect = atoi(tok + 19) != 0;
             else { d->host->log(d->host->host, 0, "unknown arg '%s'", tok); free(copy); free(d); return -EINVAL; }
@@ -504,11 +510,28 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     draw_cursor_images(d);
     g = d;
 
-    if (vfu_pci_init(ctx, VFU_PCI_TYPE_CONVENTIONAL, PCI_HEADER_TYPE_NORMAL, 0) < 0) return -errno;
+    if (vfu_pci_init(ctx, all_caps ? VFU_PCI_TYPE_EXPRESS : VFU_PCI_TYPE_CONVENTIONAL, PCI_HEADER_TYPE_NORMAL, 0) < 0)
+        return -errno;
     vfu_pci_set_id(ctx, 0x1234, 0x7e57, 0x1af4, 0x1100);
     vfu_pci_set_class(ctx, 0x03, 0x80, 0x00);
     struct msicap msi = { .hdr = { .id = PCI_CAP_ID_MSI }, .mc = { .c64 = 1 } };   /* one vector, 64-bit, no mask */
     if (vfu_pci_add_capability(ctx, 0, 0, &msi) < 0) return -errno;
+    if (all_caps) {
+        /* caps=all (D-VFU-CAPHDR-EPERM): one capability of every kind libvfio-user handles, so a test reaches every
+         * header size (standard 2, vendor-specific 3, extended 4, vendor-specific extended 8).  Raw bytes for the two
+         * vendor-specific ones (their libvfio-user structs end in a flexible array). */
+        struct pmcap pm = { .hdr = { .id = PCI_CAP_ID_PM }, .pc = { .vs = 3 } };
+        struct pxcap px = { .hdr = { .id = PCI_CAP_ID_EXP }, .pxcaps = { .ver = 2 } };
+        uint8_t vsc[8] = { PCI_CAP_ID_VNDR, 0, sizeof(vsc), 0x11, 0x22, 0x33, 0x44, 0x55 };   /* id, next, length, data */
+        struct dsncap dsn = { .hdr = { .id = PCI_EXT_CAP_ID_DSN, .version = 1 }, .sn_lo = 0x01234567, .sn_hi = 0x89abcdef };
+        uint8_t evsc[16] = { PCI_EXT_CAP_ID_VNDR, 0, 0x01, 0,                /* ext header: id 0x000b, version 1, next 0 */
+                             0x57, 0x7e, 0x01, 0x01,                         /* VSEC header: id 0x7e57, rev 1, length 16 */
+                             0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7 };
+        if (vfu_pci_add_capability(ctx, 0, 0, &pm) < 0 || vfu_pci_add_capability(ctx, 0, 0, &px) < 0 ||
+            vfu_pci_add_capability(ctx, 0, 0, vsc) < 0 ||
+            vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, &dsn) < 0 ||
+            vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, evsc) < 0) return -errno;
+    }
     if (vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX, MMIO_SIZE, bar0_cb, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
                          NULL, 0, -1, 0) < 0) return -errno;
     if (rom_size && vfu_setup_region(ctx, VFU_PCI_DEV_ROM_REGION_IDX, rom_size, rom_cb, VFU_REGION_FLAG_READ,
