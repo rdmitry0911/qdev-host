@@ -44,6 +44,13 @@
  *           g no-change replies (busy, usage, unsupported): no re-offer; still owed
  *           h the job path (reload_job_stopped, no QMP stop): one re-offer
  *           i the panel's list gone: the re-offer answers "err no panel", nothing is attached, it is settled
+ *   DV-10 (D-L165-SLOT-REPLAY-REFUSED-HOST-STATE; oracle: the FIX_CANDIDATE's reply grammar, AUDIT-DRAFT-SLOT-REPLAY-
+ *         REFUSED-HOST-STATE.md section 4 K1, and uniq-vgpu's report token slot<k>_kept=pending|attached|refused in
+ *         the structured part) an attach the plugin accepted with 0 while its report names slot<k>_kept=pending is
+ *         answered "ok kept <k> <n> mode(s)"; another slot's token, no token or no report: "ok attached ..." as
+ *         before.  "display <k> status" answers "ok status <k> pending|attached|refused|none" from that token, calls
+ *         no plugin operation and logs no record; two tokens or another value: "err ..."; no report or ABI 4:
+ *         "err unsupported"; extra words: "err usage: ..."
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -63,6 +70,7 @@ static struct {
     qdp_display_attach a;
     qdp_display_mode modes[QDP_DISPLAY_MODES_MAX];
     int reloads, reload_ret, avail;        /* DV-09: the reload op's calls and result; device_available in the report */
+    char kept[160];                        /* DV-10: slot<k>_kept tokens in the report's structured part */
 } TP;
 static int tp_attach(void *p, uint32_t port, const qdp_display_attach *a)
 {
@@ -99,7 +107,8 @@ static const char *tp_report(void *p, char *buf, size_t len)
 {
     (void)p;
     snprintf(buf, len, "envelope=t reloads=%d handshake_gen=0 qmu_errors=0 gpu_restarts=0 device_available=%d "
-             "state_handover=0 handover_flush=0 path=/x/a.so banner='t' last_reload_error=''", TP.reloads, TP.avail);
+             "state_handover=0 handover_flush=0%s path=/x/a.so banner='t' last_reload_error=''", TP.reloads, TP.avail,
+             TP.kept);
     return buf;
 }
 static qdp_device_ops tp_ops_reload = { .abi_version = 5, .name = "display-verb-reload", .version = "test",
@@ -435,6 +444,65 @@ int main(void)
 #undef DV09_PANEL
 #undef DV09_SETTLE
 #undef DV09_OWE
+
+    /* DV-10 (D-L165-SLOT-REPLAY-REFUSED-HOST-STATE): a kept attach is answered as kept, and "display K status" reads
+     * its outcome from the plugin's report token slot<K>_kept (uniq-vgpu pvg_backend_report) */
+    use(&tp_ops_reload); clear();
+    snprintf(TP.kept, sizeof(TP.kept), " slot1_kept=pending");
+    r = cmd("display 1 attach 2560x1440@60.000000,1920x1080@60.000000 mm=600x340");
+    CHECK(TP.attaches == 1 && !strcmp(r, "ok kept 1 2 mode(s)"), "DV-10 an attach the plugin kept (0, slot1_kept=pending): "
+          "'%s' (want 'ok kept 1 2 mode(s)')", r);
+    clear();
+    snprintf(TP.kept, sizeof(TP.kept), " slot2_kept=pending");
+    r = cmd("display 1 attach 1024x768@60.000000");
+    CHECK(TP.attaches == 1 && !strcmp(r, "ok attached 1 1 mode(s)"), "DV-10 another slot's token: '%s'", r);
+    clear();
+    r = cmd("display 1 attach 1024x768@60.000000");
+    CHECK(!strcmp(r, "ok attached 1 1 mode(s)"), "DV-10 no token: '%s'", r);
+    use(&tp_ops); clear();
+    r = cmd("display 1 attach 1024x768@60.000000");
+    CHECK(!strcmp(r, "ok attached 1 1 mode(s)"), "DV-10 a plugin without a report: '%s'", r);
+    /* status */
+    static const struct { const char *tok, *want; } st[] = {
+        { " slot1_kept=pending", "ok status 1 pending" }, { " slot1_kept=attached", "ok status 1 attached" },
+        { " slot1_kept=refused", "ok status 1 refused" }, { "", "ok status 1 none" },
+        { " slot2_kept=refused", "ok status 1 none" },
+    };
+    use(&tp_ops_reload);
+    for (size_t i = 0; i <= sizeof(st) / sizeof(st[0]); i++) {
+        const bool control = i == sizeof(st) / sizeof(st[0]);   /* the capture's positive control: an attach logs */
+        clear();
+        snprintf(TP.kept, sizeof(TP.kept), "%s", control ? "" : st[i].tok);
+        /* the host's log records: with no logger started (this harness) each LOG record is counted as dropped at
+         * admission (host_log_vrecord), so that count is the number of records the command logged */
+        const uint64_t rec0 = __atomic_load_n(&host_log_status.admission_dropped[2], __ATOMIC_RELAXED);
+        r = cmd(control ? "display 1 attach 1024x768@60.000000" : "display 1 status");
+        const long logged = (long)(__atomic_load_n(&host_log_status.admission_dropped[2], __ATOMIC_RELAXED) - rec0);
+        if (control) {
+            CHECK(logged > 0, "DV-10 the record count sees the attach's log line (%ld record(s))", logged);
+            break;
+        }
+        CHECK(!strcmp(r, st[i].want) && TP.attaches == 0 && TP.detaches == 0 && TP.reloads == 0 && logged == 0,
+              "DV-10 status with '%s': '%s' (want '%s'), no operation called (%d %d), nothing logged (%ld record(s))",
+              st[i].tok, r, st[i].want, TP.attaches, TP.detaches, logged);
+    }
+    clear();
+    snprintf(TP.kept, sizeof(TP.kept), " slot1_kept=pending slot1_kept=refused");
+    r = cmd("display 1 status");
+    CHECK(starts(r, "err ") && TP.attaches == 0, "DV-10 two slot1_kept tokens: '%s'", r);
+    clear();
+    snprintf(TP.kept, sizeof(TP.kept), " slot1_kept=maybe");
+    r = cmd("display 1 status");
+    CHECK(starts(r, "err ") && TP.attaches == 0, "DV-10 an unknown value: '%s'", r);
+    use(&tp_ops); clear();
+    r = cmd("display 1 status");
+    CHECK(!strcmp(r, "err unsupported"), "DV-10 a plugin without a report: '%s'", r);
+    use(&tp_ops_v4); clear();
+    r = cmd("display 1 status");
+    CHECK(!strcmp(r, "err unsupported"), "DV-10 ABI 4: '%s'", r);
+    use(&tp_ops_reload); clear();
+    r = cmd("display 1 status now");
+    CHECK(starts(r, "err usage: ") && TP.attaches == 0, "DV-10 extra words: '%s'", r);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

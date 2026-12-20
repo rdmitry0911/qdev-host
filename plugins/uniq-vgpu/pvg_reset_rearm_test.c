@@ -93,6 +93,9 @@
  *        the device applies them;
  *   SR-12 a kept attach refused by a failed attempt and then by the recovering one: one ERROR line, at the recovery,
  *        and the slot keeps its accepted display.
+ *   SR-13, SR-14 (D-L165-SLOT-REPLAY-REFUSED-HOST-STATE, slot_outcome_cases): the kept attach's outcome named in the
+ *        backend report (slot<k>_kept=pending|attached|refused); a kept detach then a kept attach, the attach refused,
+ *        leaves the slot empty, as the same requests served at once.
  *
  * D-L165-RELOAD-PARTIAL-SESSION (coordinator ruling 2026-12-19): a failed reload of a device that was AVAILABLE.  Every
  * reload exit is one of: RELOAD OK (the successor serves), ROLLBACK OK (the previous library re-created and resumed
@@ -1603,6 +1606,125 @@ static void slot_request_retry_cases(void)
     reload_device_end(s);
 }
 
+/* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE: slot K's kept-attach outcome as the backend report names it, read as every
+ * reader reads a token (by its name, "slot<K>_kept=", in the structured part before path=): "pending", "attached",
+ * "refused"; "" when there is no such token; "(dup)" for two of them, "(late)" for one after path= or a quote */
+static const char *sr_kept_token(PvgState *s, uint32_t k, char *out, size_t len)
+{
+    char rep[4096], key[32];
+    int n = 0;
+    bool structured = true;
+
+    g_snprintf(key, sizeof key, "slot%u_kept=", k);
+    out[0] = 0;
+    if (!pvg_backend_report(s, rep, sizeof rep)) {
+        g_strlcpy(out, "(no report)", len);
+        return out;
+    }
+    for (char *save = NULL, *t = strtok_r(rep, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+        if (!strncmp(t, "path=", 5) || strchr(t, '\'')) {
+            structured = false;
+        }
+        if (!strncmp(t, key, strlen(key))) {
+            g_strlcpy(out, !structured ? "(late)" : n++ ? "(dup)" : t + strlen(key), len);
+        }
+    }
+    return out;
+}
+
+/* D-L165-SLOT-REPLAY-REFUSED-HOST-STATE (lane L165, FIX_CANDIDATE AUDIT-DRAFT-SLOT-REPLAY-REFUSED-HOST-STATE.md): a
+ * kept attach's terminal is the one the same request has when served at once, and the host can read it.
+ *   SR-13 the backend report names each slot's kept-attach outcome (a structured token, before path=):
+ *         slot<k>_kept=pending after a kept attach; at the recovering reload's served terminal "refused" (the replay
+ *         refused it) or "attached" (applied); no token for a kept detach, for a slot never kept, or once the next
+ *         request the plugin accepts on that slot replaced the outcome;
+ *   SR-14 a kept detach followed by a kept attach, the attach refused at the recovering replay, leaves what the same
+ *         two requests leave when served at once: (a) control, the device available: a detach of the accepted
+ *         display, then an attach the Session refuses: the slot empty (accepted and on the Session); (b) the same two
+ *         requests kept, the attach refused by the replay: the state of (a), one ERROR line saying the slot keeps no
+ *         display, slot<k>_kept=refused.  (Before: the replay fell back to the accepted display, which the kept
+ *         detach had removed.) */
+static void slot_outcome_cases(void)
+{
+    PvgState *s = reload_device();
+    char t1[32], t2[32], t3[32];
+    unsigned mark;
+    int rc, r1, r2, r3;
+    bool a_att;
+    unsigned a_sa;
+
+    s->display_ports = 4;            /* slots 1..3: 1 and 3 hold an accepted display, 2 none */
+    s->slots[3] = s->slots[1];
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    rr_check(rc == 0 && sr_port(s, "stub_succ_slot_attached", 1) == 1 && sr_port(s, "stub_succ_slot_attached", 3) == 1,
+             "SR-13 setup: the Session replays slots 1 and 3 (%d)", rc);
+    rr_check(!*sr_kept_token(s, 1, t1, sizeof t1) && !*sr_kept_token(s, 2, t2, sizeof t2) &&
+                 !*sr_kept_token(s, 3, t3, sizeof t3),
+             "SR-13 nothing kept: no slot<k>_kept token ('%s' '%s' '%s')", t1, t2, t3);
+
+    /* SR-13: kept requests, then a recovery that refuses slot 1's and applies slot 2's */
+    sr_unavailable(s, "SR-13");
+    r1 = pvg_display_attach(s, 1, &sr_b);   /* replaces slot 1's accepted display, no detach before it */
+    r2 = pvg_display_attach(s, 2, &sr_a);   /* an empty slot */
+    r3 = pvg_display_detach(s, 3);          /* a kept detach */
+    rr_check(r1 == 0 && r2 == 0 && r3 == 0 && !strcmp(sr_kept_token(s, 1, t1, sizeof t1), "pending") &&
+                 !strcmp(sr_kept_token(s, 2, t2, sizeof t2), "pending") && !*sr_kept_token(s, 3, t3, sizeof t3),
+             "SR-13 kept (%d %d %d): slot1_kept '%s', slot2_kept '%s' (want pending, pending), slot3_kept '%s' (want none: "
+             "a detach)", r1, r2, r3, t1, t2, t3);
+    uniq_vgpu_test_fail_slot_replays(1);    /* the first replayed attach, slot 1's kept one, refused */
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(rc == 0 && !__atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE) &&
+                 !strcmp(sr_kept_token(s, 1, t1, sizeof t1), "refused") &&
+                 !strcmp(sr_kept_token(s, 2, t2, sizeof t2), "attached") && !*sr_kept_token(s, 3, t3, sizeof t3),
+             "SR-13 the recovery (%d): slot1_kept '%s' (want refused), slot2_kept '%s' (want attached), slot3_kept '%s' "
+             "(want none)", rc, t1, t2, t3);
+    rr_check(!strcmp(sr_kept_token(s, 1, t1, sizeof t1), "refused") &&
+                 !strcmp(sr_kept_token(s, 2, t2, sizeof t2), "attached"),
+             "SR-13 the outcome is state, not an event: a second report names it again ('%s', '%s')", t1, t2);
+    r2 = pvg_display_detach(s, 2);          /* the device available: a normal detach of the applied display */
+    r1 = pvg_display_attach(s, 1, &sr_c);   /* and a normal attach on slot 1 */
+    rr_check(r2 == 0 && r1 == 0 && !*sr_kept_token(s, 1, t1, sizeof t1) && !*sr_kept_token(s, 2, t2, sizeof t2),
+             "SR-13 the next accepted request on the slot replaces the outcome (%d, %d): slot1_kept '%s', slot2_kept "
+             "'%s' (want none)", r2, r1, t1, t2);
+
+    /* SR-14 (a): served at once: detach slot 1's display, then an attach the Session refuses */
+    r1 = pvg_display_detach(s, 1);
+    inst_set(s, "stub_succ_slot_attach_fails", 1);
+    r2 = pvg_display_attach(s, 1, &sr_a);
+    a_att = s->slots[1].attached;
+    a_sa = sr_port(s, "stub_succ_slot_attached", 1);
+    rr_check(r1 == 0 && r2 == -EIO && !a_att && a_sa == 0,
+             "SR-14a detach (%d), then an attach the Session refuses (%d): slot 1 empty, accepted %d, on the Session %u",
+             r1, r2, a_att, a_sa);
+    r1 = pvg_display_attach(s, 1, &sr_c);   /* slot 1 holds an accepted display again */
+    rr_check(r1 == 0 && s->slots[1].attached && sr_port(s, "stub_succ_slot_attached", 1) == 1,
+             "SR-14 setup: slot 1 attached again (%d)", r1);
+
+    /* SR-14 (b): the same two requests kept, the attach refused at the recovering replay */
+    sr_unavailable(s, "SR-14b");
+    r1 = pvg_display_detach(s, 1);
+    r2 = pvg_display_attach(s, 1, &sr_a);
+    mark = log_len(s);
+    uniq_vgpu_test_fail_slot_replays(1);
+    rc = pvg_backend_reload(s, lib_ingress, 0);
+    uniq_vgpu_test_fail_slot_replays(0);
+    rr_check(r1 == 0 && r2 == 0 && rc == 0 && log_count_from(s, mark, "phase=device_available") == 1,
+             "SR-14b kept (%d, %d); the recovery completes (%d)", r1, r2, rc);
+    rr_check(s->slots[1].attached == a_att && sr_port(s, "stub_succ_slot_attached", 1) == a_sa,
+             "SR-14b the state of SR-14a: slot 1 accepted %d (want %d), on the successor %u (want %u): the kept detach "
+             "is not lost to the refused attach", s->slots[1].attached, a_att, sr_port(s, "stub_succ_slot_attached", 1),
+             a_sa);
+    rr_check(log_count_from(s, mark, "the display kept while the device was unavailable could not be attached") == 1 &&
+                 log_count_from(s, mark, "the slot keeps no display") == 1 &&
+                 !strcmp(sr_kept_token(s, 1, t1, sizeof t1), "refused"),
+             "SR-14b one ERROR line naming the dropped request (%u), saying the slot keeps no display (%u); slot1_kept "
+             "'%s' (want refused)",
+             log_count_from(s, mark, "the display kept while the device was unavailable could not be attached"),
+             log_count_from(s, mark, "the slot keeps no display"), t1);
+    reload_device_end(s);
+}
+
 /* ---- D-L165-AUTONOMOUS-WORK: the autonomous paths of an unavailable device (T-1, A-1 .. A-4, T-R, A-R, T-2) ---- */
 static char lib_noreset[PATH_MAX];
 
@@ -2197,6 +2319,7 @@ int main(int argc, char **argv)
     slot_request_cases();
     slot_request_quit_case();
     slot_request_retry_cases();
+    slot_outcome_cases();
     autonomous_cases();
     worker_cases();
     dispatch_cases();

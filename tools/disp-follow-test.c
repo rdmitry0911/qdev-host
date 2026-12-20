@@ -138,6 +138,22 @@
  *   DF-45 exit (disp_free): the off before the close
  *   DF-46 a refused off at deactivation (EACCES: not current master): logged, the fd closed anyway, status idle
  *   DF-47 a grant reply that names no CRTC: the lessee's one CRTC (GETRESOURCES) is the one put off
+ *
+ * D-L165-SLOT-REPLAY-REFUSED-HOST-STATE (lane L165).  Oracle: the FIX_CANDIDATE (AUDIT-DRAFT-SLOT-REPLAY-REFUSED-HOST-
+ * STATE.md section 4 K1): a kept attach ends as the same request served at once ends - disp-follow.h's terminals of an
+ * attach reply ("ok": attached; another "err": attach-refused, the lease close, retried at the next hotplug event; no
+ * outcome: uncertain, a detach owed, then probed and attached again) - and qdev-host's lines "ok kept <k> <n> mode(s)"
+ * and "display <k> status" -> "ok status <k> pending|attached|refused|none".  A kept attach counts as attached for
+ * every removal rule.
+ *   DF-48 "ok kept": status attach-kept, the lease held; pending at three passes: one status request per pass, no
+ *         attach, lease or detach, the next pass within DISP_POLL_MS; then attached: status attached, no more status
+ *         requests, the same lease
+ *   DF-49 refused: attach-refused, the lease close (the hook, CRTC 39 off, the close), nothing until a hotplug event;
+ *         that event: a new lease and attach
+ *   DF-50 none: a detach, then probed and attached again
+ *   DF-51 a deactivation while kept: a detach, the lease close, no status request
+ *   DF-52 a status unanswered, malformed, "err unknown" (an older gpu0r), another slot's or with extra words: still
+ *         attach-kept with the same lease, the next pass within DISP_POLL_MS, no detach; then attached
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -328,6 +344,9 @@ static struct {
     double query_fail_advance_ms;     /* U4 R7: a failing GET_LEASE returns this long after it began (schedule clock) */
     int queries;                      /* U4 R8: GET_LEASE calls since reset_gpu */
     bool grant_no_crtc;               /* U6b-2: the grant names no CRTC ("ok lease <n> connector <name>") */
+    char status_reply[128];           /* SLOT-REPLAY: "display <k> status": "" = "err unknown" (an older gpu0r);
+                                       * "(drop)" = the connection closed without a reply */
+    int statuses;                     /* SLOT-REPLAY: "display <k> status" requests */
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static double mono_ms(void)
 {
@@ -455,7 +474,16 @@ static void *g_serve(void *arg)
                 char r[160]; snprintf(r, sizeof(r), "%s\n", plain ? "ok detached" : G.detach_reply);
                 send(c, r, strlen(r), MSG_NOSIGNAL);
             }
-        } else send(c, "err unknown\n", 12, MSG_NOSIGNAL);
+        } else if (!strncmp(line, "display ", 8) && strstr(line, " status") && G.status_reply[0]) {
+            G.statuses++;
+            if (strcmp(G.status_reply, "(drop)")) {
+                char r[160]; snprintf(r, sizeof(r), "%s\n", G.status_reply);
+                send(c, r, strlen(r), MSG_NOSIGNAL);
+            }
+        } else {
+            if (!strncmp(line, "display ", 8) && strstr(line, " status")) G.statuses++;
+            send(c, "err unknown\n", 12, MSG_NOSIGNAL);
+        }
         pthread_mutex_unlock(&G.mu);
         if (c >= 0) close(c);
     }
@@ -593,6 +621,7 @@ static void reset_gpu(void)
     G.lease_reply[0] = 0; G.attach_reply[0] = 0; G.detach_reply[0] = 0;
     G.query_fails = 0; G.query_errno = 0; G.silent_until = 0; G.lease_advance_ms = 0; G.query_fail_advance_ms = 0;
     G.queries = 0;
+    G.status_reply[0] = 0; G.statuses = 0;
     for (int i = 0; i < G.nheld; i++) close(G.held[i]);
     G.nheld = 0;
     G.leases = G.attaches = G.detaches = 0; G.last_attach[0] = 0; G.nlines = 0;
@@ -1542,6 +1571,97 @@ int main(void)
     CHECK(st == DISP_ATTACHED && !strcmp(o47, "ok"), "DF-47 a grant naming no CRTC: the lessee's one CRTC (39) is put "
           "off before the close: %s", o47);
     disp_free(d);
+
+    /* DF-48 .. DF-52 (D-L165-SLOT-REPLAY-REFUSED-HOST-STATE) */
+#define KEPT_SETUP()                                                                                                  \
+    do {                                                                                                              \
+        reset_gpu(); monitor(); set_owner("101"); set_status("connected"); nev = 0;                                   \
+        snprintf(G.attach_reply, sizeof(G.attach_reply), "ok kept 1 3 mode(s)");                                      \
+        snprintf(G.status_reply, sizeof(G.status_reply), "ok status 1 pending");                                      \
+        d = disp_new(&cfgh);                                                                                          \
+        st = disp_step(d, 0, false);                                                                                  \
+        G.attach_reply[0] = 0;   /* a later attach is applied at once */                                              \
+    } while (0)
+    /* DF-48 */
+    KEPT_SETUP();
+    ino_t i48 = lease_ino_now(d);
+    CHECK(!strcmp(disp_status_name(st), "attach-kept") && i48 && G.attaches == 1 && G.leases == 1 && G.detaches == 0,
+          "DF-48 'ok kept': status %s (want attach-kept), the lease held (%d), one attach (%d)", disp_status_name(st),
+          i48 != 0, G.attaches);
+    disp_status_t s48[3];
+    for (int i = 0; i < 3; i++) s48[i] = disp_step(d, 250.0 * (i + 1), false);
+    CHECK(!strcmp(disp_status_name(s48[0]), "attach-kept") && !strcmp(disp_status_name(s48[2]), "attach-kept") &&
+          G.statuses == 3 && G.attaches == 1 && G.leases == 1 && G.detaches == 0 && lease_ino_now(d) == i48 &&
+          disp_next_ms(d, 750) > 0 && disp_next_ms(d, 750) <= DISP_POLL_MS,
+          "DF-48 pending at three passes: still %s, one status request per pass (%d), no attach/lease/detach (%d %d %d), "
+          "the same lease, next pass in %d ms", disp_status_name(s48[2]), G.statuses, G.attaches, G.leases, G.detaches,
+          disp_next_ms(d, 750));
+    snprintf(G.status_reply, sizeof(G.status_reply), "ok status 1 attached");
+    st = disp_step(d, 1000, false);
+    disp_status_t s48b = disp_step(d, 1250, false);
+    CHECK(st == DISP_ATTACHED && s48b == DISP_ATTACHED && G.statuses == 4 && G.attaches == 1 && G.leases == 1 &&
+          lease_ino_now(d) == i48, "DF-48 applied: status %s, then no more status requests (%d), no new attach (%d) or "
+          "lease (%d), the same lease", disp_status_name(st), G.statuses, G.attaches, G.leases);
+    disp_free(d);
+    /* DF-49 */
+    KEPT_SETUP();
+    ino_t i49 = lease_ino_now(d);
+    snprintf(G.status_reply, sizeof(G.status_reply), "ok status 1 refused");
+    st = disp_step(d, 250, false);
+    const char *o49 = close_order(i49, true, 0);
+    disp_status_t s49b = disp_step(d, 500, false);
+    disp_status_t s49c = disp_step(d, 750, false);
+    CHECK(st == DISP_ATTACH_REFUSED && disp_lease_fd(d) < 0 && !strcmp(o49, "ok") && s49b == DISP_ATTACH_REFUSED &&
+          s49c == DISP_ATTACH_REFUSED && G.leases == 1 && G.attaches == 1 && G.statuses == 1 && G.detaches == 0,
+          "DF-49 refused: status %s, the lease close (%s), then nothing until a hotplug event (leases %d, attaches %d, "
+          "status requests %d, detaches %d)", disp_status_name(st), o49, G.leases, G.attaches, G.statuses, G.detaches);
+    st = disp_step(d, 1000, true);
+    CHECK(st == DISP_ATTACHED && G.leases == 2 && G.attaches == 2, "DF-49 the hotplug event: a new lease (%d) and "
+          "attach (%d): %s", G.leases, G.attaches, disp_status_name(st));
+    disp_free(d);
+    /* DF-50 */
+    KEPT_SETUP();
+    snprintf(G.status_reply, sizeof(G.status_reply), "ok status 1 none");
+    disp_step(d, 250, false);
+    st = disp_step(d, 500, false);
+    CHECK(st == DISP_ATTACHED && G.detaches == 1 && G.attaches == 2 && G.statuses == 1 &&
+          nth_line("display 1 detach") >= 0 && nth_line("display 1 detach") < nth_line("display 1 attach"),
+          "DF-50 none (the gpu0r holds no outcome): a detach (%d), then probed and attached again (%d attaches): %s",
+          G.detaches, G.attaches, disp_status_name(st));
+    disp_free(d);
+    /* DF-51 */
+    KEPT_SETUP();
+    ino_t i51 = lease_ino_now(d);
+    set_owner("102");
+    st = disp_step(d, 250, false);
+    const char *o51 = close_order(i51, true, 0);
+    CHECK(st == DISP_IDLE && G.detaches == 1 && disp_lease_fd(d) < 0 && !strcmp(o51, "ok") && G.statuses == 0,
+          "DF-51 deactivation while kept: a detach (%d), the lease close (%s), no status request (%d): %s", G.detaches,
+          o51, G.statuses, disp_status_name(st));
+    disp_free(d);
+    /* DF-52 */
+    KEPT_SETUP();
+    ino_t i52 = lease_ino_now(d);
+    static const char *const bad52[] = { "(drop)", "ok whatever", "", "ok status 2 refused", "ok status 1 refused x" };
+    bool kept52 = true;
+    for (int i = 0; i < 5; i++) {
+        snprintf(G.status_reply, sizeof(G.status_reply), "%s", bad52[i]);
+        st = disp_step(d, 250.0 * (i + 1), false);
+        const int nx = disp_next_ms(d, 250.0 * (i + 1));
+        kept52 &= !strcmp(disp_status_name(st), "attach-kept") && lease_ino_now(d) == i52 && nx > 0 &&
+                  nx <= DISP_POLL_MS;
+        if (strcmp(disp_status_name(st), "attach-kept")) printf("DF-52 reply '%s': status %s\n", bad52[i],
+                                                                disp_status_name(st));
+    }
+    CHECK(kept52 && G.statuses == 5 && G.detaches == 0 && G.attaches == 1 && G.leases == 1,
+          "DF-52 a status unanswered, malformed, unknown or another slot's: still attach-kept with the same lease, the "
+          "next pass within DISP_POLL_MS, no detach (%d), attach (%d) or lease (%d); %d status requests", G.detaches,
+          G.attaches, G.leases, G.statuses);
+    snprintf(G.status_reply, sizeof(G.status_reply), "ok status 1 attached");
+    st = disp_step(d, 1500, false);
+    CHECK(st == DISP_ATTACHED, "DF-52 then answered attached: %s", disp_status_name(st));
+    disp_free(d);
+#undef KEPT_SETUP
     reset_gpu();
 
     G.stop = true;
