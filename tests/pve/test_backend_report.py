@@ -35,6 +35,13 @@ PATH-QUOTE r2 (audit REWORK 20261220T073327Z): the path= field is validated whol
 next token of the report's token form); a raw space inside it makes the report ambiguous: refused before the reload,
 rolled back after a plugin refusal (P-2 in the canonical escaped form, P-9, S-10, S-11).  control_cmd removes only
 the framing newline of a reply, so a path ending in U+00A0 survives in the reload acknowledgement (C-6, S-12).
+
+PATH-QUOTE r3 (audit REWORK 20261220T074955Z): the layout after path= is the producer's fixed one (uniq-vgpu.c
+pvg_backend_report): the encoded path, then exactly " irq_msi_disabled_raises=<uint64> banner='...".  A raw space
+followed by words that look like fields ("/opt/Previous b=1", a duplicate of the real irq field) is malformed:
+refused before the reload, rolled back to the saved target after a plugin refusal (P-10, P-12, S-13, S-14); the
+canonical escaped forms and the ordinary path are the positive controls (P-11, S-14); the suffix inside the quoted
+values fails closed (P-13).
 """
 import importlib.machinery, importlib.util, os, shutil, socket, sys, tempfile, threading, unittest
 
@@ -114,6 +121,47 @@ class ParseTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(self.Q.QdevError):
                     self.Q._parse_backend_report(report(path=raw))
+
+    # PATH-QUOTE r3 (audit REWORK 20261220T074955Z): raw-space values whose later words have the token form,
+    # including a duplicate of the producer's real field after path= (irq_msi_disabled_raises, pvg-intx.c
+    # pvg_irq_line_irq_report), and a raw quote that imitates the whole suffix
+    RAW_TOKEN_LIKE = ("/opt/Previous b=1", "/opt/Previous irq_msi_disabled_raises=5",
+                      "/opt/Previous irq_msi_disabled_raises=5 banner='x")
+
+    def test_p10_raw_space_before_token_like_words_is_malformed(self):
+        # the producer's layout after path= is fixed (uniq-vgpu.c pvg_backend_report): the one encoded path token,
+        # then exactly " irq_msi_disabled_raises=<uint64> banner='...".  A raw space followed by words that look like
+        # fields is still a raw space: the report is ambiguous, never "/opt/Previous"
+        for raw in self.RAW_TOKEN_LIKE:
+            with self.subTest(raw=raw):
+                with self.assertRaises(self.Q.QdevError):
+                    self.Q._parse_backend_report(report(path=raw))
+
+    def test_p11_the_canonical_forms_decode_whole(self):
+        # positive controls: the same names in the producer's canonical form decode whole; the ordinary path as is
+        for path in self.RAW_TOKEN_LIKE + ("/opt/Previous",):
+            with self.subTest(path=path):
+                self.assertEqual(self.Q._parse_backend_report(report(path=enc(path)))["path"], path)
+
+    def test_p12_the_producer_suffix_is_required(self):
+        # a path= token not followed by the producer's suffix (no irq_msi_disabled_raises=<digits>, a non-decimal
+        # one, another token between, a doubled real field, no banner after it) is not the producer's layout
+        tail = " irq_msi_disabled_raises=0 banner='b' last_reload_error=''"
+        for rest in (" banner='b' last_reload_error=''", " irq_msi_disabled_raises=x banner='b'",
+                     " irq_msi_disabled_raises= banner='b'", " b=1" + tail,
+                     " irq_msi_disabled_raises=5" + tail, " irq_msi_disabled_raises=0", ""):
+            with self.subTest(rest=rest):
+                with self.assertRaises(self.Q.QdevError):
+                    self.Q._parse_backend_report("ok reloads=1 qmu_errors=0 path=/opt/Previous" + rest)
+        r = self.Q._parse_backend_report("ok reloads=1 qmu_errors=0 path=/opt/Previous" + tail)
+        self.assertEqual(r["path"], "/opt/Previous")
+
+    def test_p13_suffix_inside_the_quoted_values_fails_closed(self):
+        # the banner (any text) holding the suffix: the field read up to the LAST suffix then holds raw spaces, so
+        # the report is refused (fail closed), never a shorter or longer path guessed
+        with self.assertRaises(self.Q.QdevError):
+            self.Q._parse_backend_report(report(path="/opt/Previous",
+                                                banner="x irq_msi_disabled_raises=1 banner='y"))
 
     def test_p3_duplicate_structured_field(self):
         with self.assertRaises(self.Q.QdevError):
@@ -391,10 +439,13 @@ class HealthGateTest(unittest.TestCase):
 
     def test_g18_optional_fields_may_be_absent(self):
         # reloads (the progress line) and banner (display) are optional; handshake_gen is compared, so required,
-        # only for a --reset reload
-        drop = ("reloads=", "handshake_gen=", "banner=", "last_reload_error=")
+        # only for a --reset reload.  PATH-QUOTE r3: a report with path= carries the producer's fixed suffix after it
+        # (irq_msi_disabled_raises, banner); the banner's absence is exercised on the post-reload report, which
+        # needs no path=
+        drop = ("reloads=", "handshake_gen=")
         rep = " ".join(t for t in report(path=self.PREV, banner="b").split() if not t.startswith(drop))
-        out, err = self.reload(" ".join(t for t in report(banner="b").split() if not t.startswith(drop)), rep0=rep,
+        drop1 = drop + ("path=", "irq_msi_disabled_raises=", "banner=", "last_reload_error=")
+        out, err = self.reload(" ".join(t for t in report(banner="b").split() if not t.startswith(drop1)), rep0=rep,
                                reset=False, reload=[f"ok reloaded {self.NEW}"])
         self.assertIsNone(err, err)
         self.assertTrue(any(o.startswith("HEALTH-GATE PASS") for o in out), out)
@@ -739,6 +790,47 @@ class SocketReloadTest(unittest.TestCase):
         self.Q.device_reload(self.path, self.NEW, reset=True, allow_unflushed=True)
         self.assertEqual([line for line in peer.lines if line.startswith("reload ")],
                          [f"reload {self.NEW}{self.FLAGS}", f"reload {prev}{self.FLAGS}"])
+
+    def test_s13_token_like_raw_space_before_the_reload_sends_no_reload(self):
+        # PATH-QUOTE r3 (audit REWORK 20261220T074955Z): the auditor's fixtures over the production client - the
+        # pre-reload report's path= is "/opt/Previous" followed by a raw space and a word that looks like a field
+        # (one a duplicate of the real irq_msi_disabled_raises): malformed, so nothing is sent
+        for raw in ParseTest.RAW_TOKEN_LIKE[:2]:
+            with self.subTest(raw=raw):
+                path = os.path.join(tempfile.mkdtemp(dir=self.dir), "control.sock")
+                peer = Peer(path, {"abi": [self.ABI], "backend": [(report(path=raw) + "\n").encode()],
+                                   "reload": [self.ok(self.NEW), self.ok("/opt/Previous")]})
+                self.addCleanup(peer.close)
+                with self.assertRaises(self.Q.QdevError):
+                    self.Q.device_reload(path, self.NEW, reset=True, allow_unflushed=True)
+                self.assertEqual([line for line in peer.lines if line.startswith("reload ")], [])
+
+    def test_s14_token_like_raw_space_after_a_plugin_refusal_rolls_back(self):
+        # PATH-QUOTE r3: the saved target is a valid /opt/Previous; after the plugin's refusal the report's path= is
+        # "/opt/Previous b=1" or "/opt/Previous irq_msi_disabled_raises=5" written raw.  It is no proof that
+        # /opt/Previous serves (PIN-0): rolled back to the saved target.  Positive control: the same report with
+        # the ordinary /opt/Previous proves it (no rollback, S-7's rule)
+        prev = "/opt/Previous"
+        for raw in ParseTest.RAW_TOKEN_LIKE[:2] + (prev,):
+            with self.subTest(raw=raw):
+                path = os.path.join(tempfile.mkdtemp(dir=self.dir), "control.sock")
+                peer = Peer(path, {"abi": [self.ABI],
+                                   "backend": [(report(path=prev) + "\n").encode(),
+                                               (report(path=raw) + "\n").encode()],
+                                   "reload": [self.BUSY, self.ok(prev)]})
+                self.addCleanup(peer.close)
+                try:
+                    err = None
+                    self.Q.device_reload(path, self.NEW, reset=True, allow_unflushed=True)
+                except self.Q.QdevError as e:
+                    err = e
+                sent = [line for line in peer.lines if line.startswith("reload ")]
+                if raw == prev:
+                    self.assertIn("no rollback", str(err))
+                    self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}"])
+                else:
+                    self.assertIsNone(err, err)
+                    self.assertEqual(sent, [f"reload {self.NEW}{self.FLAGS}", f"reload {prev}{self.FLAGS}"])
 
     def test_s12_unsuffixed_ack_of_a_path_ending_in_nbsp(self):
         # PATH-QUOTE r2 (finding 2): a sendable rollback target ending in U+00A0 (literal in the report; qdev-host's
