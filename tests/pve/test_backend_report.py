@@ -11,8 +11,13 @@ a quote.  A gate reads only that prefix, and a field it reads must occur there o
 uniq-vgpu layout (plugins/uniq-vgpu/uniq-vgpu.c pvg_backend_report).
 
 qdev_pve runs as is.  Its control-socket client (`control_cmd`) is replaced by a DOUBLE scoped to this file that
-answers `abi`, `backend` (a scripted sequence of reports) and `reload` (recorded).  Not evidence for qdev-host or a
-plugin; tools/test-reload-guard.sh covers the host's own reader.
+answers `abi`, `backend` and `reload` from scripted sequences (a reply line, or an exception the client raises) and
+records every command line it was given.  Not evidence for qdev-host or a plugin; tools/test-reload-guard.sh covers
+the host's own reader.
+
+r3 (REWORK 20261220T010202Z): every exit of device_reload after the reload command was sent goes through the
+rollback (the saved target, the original flags) unless qdev-host refused it before any change; the banner is read
+independently of the structured prefix, whose boundary is found on the original tokens.
 """
 import importlib.machinery, importlib.util, os, sys, unittest
 
@@ -62,46 +67,127 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(r["banner"], "quoted qmu_errors=0 text' tail=9")   # the banner reader as before
         self.assertNotIn("tail", r)
 
+    def test_p5_marker_inside_the_boundary_token(self):
+        # an inert field whose token holds a quote, with the banner marker inside it: that token ends the prefix
+        # whole (nothing of it is a field), and the banner is the one that starts a token
+        r = self.Q._parse_backend_report("ok reloads=1 note=xbanner='y qmu_errors=0 path=/x/lib.so banner='b' "
+                                         "last_reload_error=''")
+        self.assertEqual(r.get("reloads"), "1")
+        self.assertNotIn("note", r)
+        self.assertNotIn("qmu_errors", r)
+        self.assertNotIn("path", r)
+        self.assertTrue(r.get("banner", "").startswith("b'"), r.get("banner"))
+
 
 class HealthGateTest(unittest.TestCase):
-    """device_reload's health gate (qmu_errors) against the scripted reports"""
+    """device_reload: the health gate, and every exit after the reload command was sent, against scripted replies"""
+    PREV, NEW = "/opt/a/libmlapi.so", "/x/b/libmlapi.so"
+    FLAGS = " --reset --allow-unflushed"   # the original flags, which the rollback must repeat
 
     def setUp(self):
         self.Q = load()
+        # the client's "sent, no reply" error (r3); a plain QdevError where it does not exist yet
+        self.NoReply = getattr(self.Q, "QdevNoReplyError", self.Q.QdevError)
         self.sent = []
-        self.reports = []
+        self.script = {}
 
         def control_cmd(path, line, timeout=5.0):
             self.sent.append(line)
-            if line == "abi":
-                return "ok envelope-1 test-plugin 0.1"
-            if line == "backend":   # the scripted reports in order, the last one repeated
-                return self.reports.pop(0) if len(self.reports) > 1 else self.reports[0]
-            if line.startswith("reload "):
-                return "ok reloaded " + line.split()[1] + " (reset)"
-            return "err unknown"
+            seq = self.script.get(line.split()[0], ["err unknown"])
+            r = seq.pop(0) if len(seq) > 1 else seq[0]   # in order, the last one repeated
+            if isinstance(r, Exception):
+                raise r
+            return r
 
         self.Q.control_cmd = control_cmd
 
+    def reload(self, rep1, reload=None, abi=None, rep0=None):
+        """device_reload NEW with FLAGS; (its progress lines or None, the exception it raised or None)"""
+        self.script = {"abi": abi or ["ok envelope-1 test-plugin 0.1"],
+                       "backend": [rep0 or report(reloads=1, gen=2, errs=0, path=self.PREV), rep1],
+                       "reload": reload or [f"ok reloaded {self.NEW} (reset)", f"ok reloaded {self.PREV} (reset)"]}
+        try:
+            return self.Q.device_reload("/ctl", self.NEW, reset=True, allow_unflushed=True), None
+        except Exception as e:   # noqa: BLE001 - which exception escaped is part of the result
+            return None, e
+
+    def reloads(self):
+        return [s for s in self.sent if s.startswith("reload ")]
+
+    def assert_rolled_back(self, out, err, why):
+        self.assertIsNone(err, f"device_reload raised instead of rolling back: {err}")
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
+        self.assertTrue(any("HEALTH-GATE FAIL" in o and why in o for o in out), out)
+
     def test_g1_new_error_behind_a_path_word_rolls_back(self):
         # after the reload the backend reports one new QMU error; a word of its path reads qmu_errors=0
-        self.reports = [report(reloads=1, gen=2, errs=0, path="/opt/a/libmlapi.so"),
-                        report(reloads=2, gen=3, errs=1, path="/x/b qmu_errors=0 c/libmlapi.so")]
-        out = self.Q.device_reload("/ctl", "/x/b/libmlapi.so", reset=True)
-        self.assertTrue(any("HEALTH-GATE FAIL" in o and "new QMU [ERROR]" in o for o in out), out)
-        self.assertIn("reload /opt/a/libmlapi.so --reset", self.sent)
+        out, err = self.reload(report(reloads=2, gen=3, errs=1, path="/x/b qmu_errors=0 c/libmlapi.so"))
+        self.assert_rolled_back(out, err, "new QMU [ERROR]")
 
     def test_g2_duplicate_field_before_the_reload_sends_no_reload(self):
-        self.reports = [report(errs=1, extra=" qmu_errors=0")]
-        with self.assertRaises(self.Q.QdevError):
-            self.Q.device_reload("/ctl", "/x/b/libmlapi.so", reset=True)
-        self.assertFalse(any(s.startswith("reload ") for s in self.sent), self.sent)
+        out, err = self.reload(report(reloads=2, gen=3), rep0=report(errs=1, extra=" qmu_errors=1", path=self.PREV))
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertEqual(self.reloads(), [])
 
     def test_g3_clean_reload_passes(self):
-        self.reports = [report(reloads=1, gen=2, errs=0), report(reloads=2, gen=3, errs=0)]
-        out = self.Q.device_reload("/ctl", "/x/b/libmlapi.so", reset=True)
+        out, err = self.reload(report(reloads=2, gen=3, errs=0))
+        self.assertIsNone(err, err)
         self.assertTrue(any(o.startswith("HEALTH-GATE PASS") for o in out), out)
-        self.assertEqual([s for s in self.sent if s.startswith("reload ")], ["reload /x/b/libmlapi.so --reset"])
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+
+    def test_g4_duplicate_after_the_reload_rolls_back(self):
+        # the post-reload report holds two equal QMU error counts, each one new error
+        out, err = self.reload(report(reloads=2, gen=3, errs=1, extra=" qmu_errors=1"))
+        self.assert_rolled_back(out, err, "post-reload health check failed")
+
+    def test_g5_non_integer_counter_after_the_reload_rolls_back(self):
+        out, err = self.reload(report(reloads=2, gen=3).replace(" qmu_errors=0 ", " qmu_errors=? "))
+        self.assert_rolled_back(out, err, "post-reload health check failed")
+
+    def test_g6_report_refused_after_the_reload_rolls_back(self):
+        out, err = self.reload("err backend report unsupported by plugin")
+        self.assert_rolled_back(out, err, "post-reload health check failed")
+
+    def test_g7_envelope_unreadable_after_the_reload_rolls_back(self):
+        out, err = self.reload(report(reloads=2, gen=3), abi=["ok envelope-1 test-plugin 0.1", "err abi unreadable"])
+        self.assert_rolled_back(out, err, "post-reload health check failed")
+
+    def test_g8_report_timeout_after_the_reload_rolls_back(self):
+        out, err = self.reload(self.NoReply("control socket /ctl: timed out"))
+        self.assert_rolled_back(out, err, "post-reload health check failed")
+
+    def test_g9_no_reply_to_the_reload_rolls_back(self):
+        # the reload was sent and no reply came back: it may have run
+        out, err = self.reload(report(reloads=2, gen=3),
+                               reload=[self.NoReply("control socket /ctl: timed out"), f"ok reloaded {self.PREV}"])
+        self.assert_rolled_back(out, err, "no reply to the reload")
+
+    def test_g10_reload_not_sent_no_rollback(self):
+        # the client failed before it connected: nothing was sent, nothing to roll back
+        out, err = self.reload(report(reloads=2, gen=3),
+                               reload=[self.Q.QdevError("control socket not found: /ctl")])
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
+
+    def test_g11_non_integer_counter_before_the_reload_sends_no_reload(self):
+        out, err = self.reload(report(reloads=2, gen=3),
+                               rep0=report(path=self.PREV).replace(" handshake_gen=2 ", " handshake_gen=? "))
+        self.assertIsInstance(err, self.Q.QdevError)   # a clean qdevctl error, not a ValueError
+        self.assertEqual(self.reloads(), [])
+
+    def test_g12_failing_rollback_is_reported(self):
+        out, err = self.reload(report(reloads=2, gen=3, errs=1),
+                               reload=[f"ok reloaded {self.NEW} (reset)", self.Q.QdevError("control socket /ctl: gone")])
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertIn(f"rollback to {self.PREV} FAILED", str(err))
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}", f"reload {self.PREV}{self.FLAGS}"])
+
+    def test_g13_refused_reload_no_rollback(self):
+        out, err = self.reload(report(reloads=2, gen=3), reload=["err reload refused: a vfio-user client (guest) is "
+                                                                 "attached; an in-process reload leaves the guest GPU "
+                                                                 "uninitialized (RELOAD-LIVE-REINIT)"])
+        self.assertIsInstance(err, self.Q.QdevError)
+        self.assertEqual(self.reloads(), [f"reload {self.NEW}{self.FLAGS}"])
 
 
 if __name__ == "__main__":
