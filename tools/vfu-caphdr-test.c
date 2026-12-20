@@ -25,6 +25,16 @@
  *   H6  caps=all, PM / PCI Express / vendor-specific: a dword at the capability start (inverted header + the current
  *       body bytes) gives the same reply as the body-only write of those bytes, and leaves the header unchanged
  *   L1  the qdev-host log has no "disallowed write to header" line
+ * D-VFU-CAP-CROSS cases (caps=cross: vendor-specific A then B, touching; standard A 0x58 + 4, B 0x5c + 8; extended
+ * A 0x100 + 12, B 0x10c + 16).  Reference: Linux vfio-pci v7.3.5 vfio_pci_config_rw_single() chops every access into
+ * chunks of no more than one capability (vfio_pci_config.c:1900-1903, vfio_pci_cap_remaining_dword() :1872-1882 stops
+ * at the capability's end), so each capability's handler gets only its own bytes and the rest of the access goes to
+ * whatever follows; upstream libvfio-user 4db31778cd2a (#933) makes pci_config_space_next_segment() do the same.
+ * Each case checks ownership (B's header unchanged: no byte of B reaches A's handler) and the reply / A's bytes (A's
+ * body bytes hold the written bytes, the access is accepted: B's header bytes are dropped, D-VFU-CAPHDR-EPERM):
+ *   X1  4 bytes at A + 3 (A's last body byte + B's 3 header bytes)
+ *   X2  4 bytes at A + 1 (A's Next and length + A's body byte + B's ID): the header-drop path running into B
+ *   X3  4 bytes at extended A + 10 (A's last 2 body bytes + B's first 2 extended header bytes)
  * Scope: no VM, KVM or GPU.  It proves the vfio-user server contract, not guest or end-to-end behaviour.  The body
  * rules of the capabilities (D-VFU-CAP-BODY) are not asserted here.  QMAC_TEST_HOST / QMAC_TEST_PLUGIN select another
  * build (RED on main; an aarch64 build through a qemu-aarch64 wrapper).
@@ -265,6 +275,80 @@ static void cases_all(const char *name)
     }
 }
 
+/* ---- caps=cross: an access that starts in capability A and runs into capability B (D-VFU-CAP-CROSS) ---- */
+static void hexbytes(char *out, const uint8_t *p, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        sprintf(out + 3 * i, i + 1 < n ? "%02x " : "%02x", p[i]);
+    }
+}
+
+/* one 4-byte write of v at `at`, inside capability a (hdr bytes of header) and running into capability b (b_hdr) */
+static void case_cross(const char *name, const char *id, const struct cap *a, const struct cap *b,
+                       const uint8_t *before, unsigned at, const uint8_t v[4])
+{
+    uint8_t got[8], want[4], now[4];
+    char s_before[32], s_got[32], s_want[16], s_now[16];
+    unsigned a_bytes = b->off - at, a_body = 0;
+    bool a_ok = true, same;
+    uint32_t val;
+    int r, err;
+
+    for (unsigned i = 0; i < a_bytes; i++) {
+        bool body = at + i >= a->off + a->hdr;
+
+        want[i] = body ? v[i] : (uint8_t)rdc(at + i, 1);   /* A's header bytes stay as they are */
+        a_body += body;
+    }
+    memcpy(&val, v, 4);
+    r = wr(at, 4, val);
+    err = errno;
+    for (unsigned i = 0; i < a_bytes; i++) {
+        now[i] = (uint8_t)rdc(at + i, 1);
+        a_ok &= now[i] == want[i];
+    }
+    same = header_unchanged(b, before, got);
+    hexbytes(s_before, before, b->hdr);
+    hexbytes(s_got, got, b->hdr);
+    hexbytes(s_want, want, a_bytes);
+    hexbytes(s_now, now, a_bytes);
+    check(same, "%s %s: 4-byte write 0x%08x at 0x%03x (%u byte(s) of A at 0x%03x, %u of B at 0x%03x): B's header "
+          "unchanged (reads %s, fixture %s)", id, name, val, at, a_bytes, a->off, 4 - a_bytes, b->off, s_got, s_before);
+    check(r == 0 && a_ok, "%s %s: the same write is accepted (reply %s) and A's %u body byte(s) hold the written bytes, "
+          "its header bytes unchanged (A bytes at 0x%03x read %s, want %s)", id, name, reply(r, err), a_body, at, s_now,
+          s_want);
+}
+
+static void cases_cross(const char *name)
+{
+    struct cap c[8];
+    int n = discover(c, 8);
+    bool fixture = n == 5 && c[0].id == PCI_CAP_ID_MSI && c[1].id == PCI_CAP_ID_VNDR && c[1].off == 0x58 &&
+                   c[2].id == PCI_CAP_ID_VNDR && c[2].off == 0x5c && c[3].id == PCI_EXT_CAP_ID_VNDR &&
+                   c[3].off == 0x100 && c[4].id == PCI_EXT_CAP_ID_VNDR && c[4].off == 0x10c &&
+                   rdc(0x5a, 1) == 4 && rdc(0x5e, 1) == 8 && (rdc(0x106, 2) >> 4) == 12 && (rdc(0x112, 2) >> 4) == 16;
+    uint8_t v[4], b_std[8], b_ext[8];
+
+    check(fixture, "%s: fixture: MSI 0x40, vendor-specific 0x58 (4) + 0x5c (8), extended vendor-specific 0x100 (12) + "
+          "0x10c (16) (%d found)", name, n);
+    if (!fixture) {
+        return;
+    }
+    /* B's headers as set up, before any write; the written bytes: A's body bytes get new values, header bytes the
+     * inverse of the fixture's (A: 09 5c 04 a3, B: 09 00 08 ..; extended B: 0b 00 01 00 ..), so a header byte that a
+     * handler stores shows.  X2 runs first: a run that fails X1 changes B's header, which would hide X2's own change. */
+    for (unsigned i = 0; i < 8; i++) {
+        b_std[i] = (uint8_t)rdc(0x5c + i, 1);
+        b_ext[i] = (uint8_t)rdc(0x10c + i, 1);
+    }
+    memcpy(v, (uint8_t[]){ 0xa3, 0xfb, 0xd0, 0xf6 }, 4);
+    case_cross(name, "X2", &c[1], &c[2], b_std, 0x59, v);
+    memcpy(v, (uint8_t[]){ 0xc0, 0xf6, 0xff, 0xf7 }, 4);
+    case_cross(name, "X1", &c[1], &c[2], b_std, 0x5b, v);
+    memcpy(v, (uint8_t[]){ 0xe0, 0xe1, 0xf4, 0xff }, 4);
+    case_cross(name, "X3", &c[3], &c[4], b_ext, 0x10a, v);
+}
+
 /* one qdev-host + test-v2 with plugin args `args`, the cases in `body` */
 static void run_case(const char *name, const char *host_abs, const char *plugin_abs, const char *dir, const char *args,
                      void (*body)(const char *))
@@ -340,6 +424,7 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
     run_case("msi", host_abs, plugin_abs, dir, "fps=0", cases_msi);
     run_case("all-caps", host_abs, plugin_abs, dir, "fps=0,caps=all", cases_all);
+    run_case("cross", host_abs, plugin_abs, dir, "fps=0,caps=cross", cases_cross);
     if (!getenv("QMAC_TEST_KEEP_LOG")) {
         rmdir(dir);
     }

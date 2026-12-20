@@ -10,7 +10,11 @@
  *   capabilities: MSI only by default; plugin arg caps=all makes the function
  *   PCI Express and adds PM, PCI Express, a vendor-specific capability, a
  *   Device Serial Number and a vendor-specific extended capability after MSI
- *   (every libvfio-user capability header size) for the D-VFU-CAPHDR-EPERM test
+ *   (every libvfio-user capability header size) for the D-VFU-CAPHDR-EPERM test;
+ *   plugin arg caps=cross makes it PCI Express and adds two adjacent pairs of
+ *   vendor-specific capabilities after MSI (standard 4 + 8 bytes, extended
+ *   12 + 16 bytes) for the D-VFU-CAP-CROSS test (an access that crosses from
+ *   one capability into the next)
  *
  * What it does:
  *  - dma_register/dma_unregister: log iova, len, fd, fd_offset, vaddr; read the
@@ -483,7 +487,7 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     d->w = 640; d->h = 480; d->lost_conn_regions = -1;
     unsigned irq_hz = 0, fps = 0;
     unsigned long rom_size = 0;
-    bool all_caps = false;
+    bool all_caps = false, cross_caps = false;
     if (args) {
         char *copy = strdup(args), *save = NULL;
         for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
@@ -491,6 +495,7 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
             else if (!strncmp(tok, "fps=", 4)) fps = strtoul(tok + 4, NULL, 10);
             else if (!strncmp(tok, "rom=", 4)) rom_size = strtoul(tok + 4, NULL, 0);
             else if (!strcmp(tok, "caps=all")) all_caps = true;
+            else if (!strcmp(tok, "caps=cross")) cross_caps = true;
             else if (!strncmp(tok, "mode=", 5)) sscanf(tok + 5, "%ux%u", &d->w, &d->h);
             else if (!strncmp(tok, "exit_on_disconnect=", 19)) d->exit_on_disconnect = atoi(tok + 19) != 0;
             else { d->host->log(d->host->host, 0, "unknown arg '%s'", tok); free(copy); free(d); return -EINVAL; }
@@ -510,7 +515,8 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
     draw_cursor_images(d);
     g = d;
 
-    if (vfu_pci_init(ctx, all_caps ? VFU_PCI_TYPE_EXPRESS : VFU_PCI_TYPE_CONVENTIONAL, PCI_HEADER_TYPE_NORMAL, 0) < 0)
+    if (vfu_pci_init(ctx, all_caps || cross_caps ? VFU_PCI_TYPE_EXPRESS : VFU_PCI_TYPE_CONVENTIONAL,
+                     PCI_HEADER_TYPE_NORMAL, 0) < 0)
         return -errno;
     vfu_pci_set_id(ctx, 0x1234, 0x7e57, 0x1af4, 0x1100);
     vfu_pci_set_class(ctx, 0x03, 0x80, 0x00);
@@ -531,6 +537,22 @@ static int t2_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, v
             vfu_pci_add_capability(ctx, 0, 0, vsc) < 0 ||
             vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, &dsn) < 0 ||
             vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, evsc) < 0) return -errno;
+    }
+    if (cross_caps) {
+        /* caps=cross (D-VFU-CAP-CROSS): two vendor-specific capabilities that touch (A ends where B starts), standard
+         * and extended, so a config access can start in A and run into B.  Their bodies are raw-writable in
+         * libvfio-user, so a byte of B that A's handler wrongly receives shows up in B's header. */
+        uint8_t vsc_a[4] = { PCI_CAP_ID_VNDR, 0, sizeof(vsc_a), 0xa3 };                           /* 0x58: 3-byte header + 1 */
+        uint8_t vsc_b[8] = { PCI_CAP_ID_VNDR, 0, sizeof(vsc_b), 0xb3, 0xb4, 0xb5, 0xb6, 0xb7 };   /* 0x5c */
+        uint8_t evsc_a[12] = { PCI_EXT_CAP_ID_VNDR, 0, 0x01, 0,         /* 0x100: ext header id 0x000b, version 1 */
+                               0x57, 0x7e, 0xc1, 0x00,                  /* VSEC header: id 0x7e57, rev 1, length 12 */
+                               0xa8, 0xa9, 0xaa, 0xab };
+        uint8_t evsc_b[16] = { PCI_EXT_CAP_ID_VNDR, 0, 0x01, 0,         /* 0x10c */
+                               0x58, 0x7e, 0x01, 0x01,                  /* VSEC header: id 0x7e58, rev 1, length 16 */
+                               0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf };
+        if (vfu_pci_add_capability(ctx, 0, 0, vsc_a) < 0 || vfu_pci_add_capability(ctx, 0, 0, vsc_b) < 0 ||
+            vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, evsc_a) < 0 ||
+            vfu_pci_add_capability(ctx, 0, VFU_CAP_FLAG_EXTENDED, evsc_b) < 0) return -errno;
     }
     if (vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX, MMIO_SIZE, bar0_cb, VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
                          NULL, 0, -1, 0) < 0) return -errno;
