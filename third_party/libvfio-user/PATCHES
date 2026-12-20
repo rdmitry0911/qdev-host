@@ -1,0 +1,37 @@
+Local changes to the vendored libvfio-user
+==========================================
+
+Upstream:  https://github.com/nutanix/libvfio-user (BSD-3-Clause, see LICENSE; the upstream copyright and licence
+           headers are kept unchanged in every file)
+Base:      VENDORED_COMMIT 05bb5e5237817e0d77879b93d6145f6436b56fd0
+Changes:   the qdev-host commits that touch third_party/libvfio-user (git log -- third_party/libvfio-user).  Those
+           before this ledger was started are not itemized here:
+             2ce9c54 import (Debian packaging and Proxmox VE integration)
+             167ec11 expose the DMA region fd/offset, make vfu_irq_trigger thread-safe
+             e1b5ccb deliver reset(LOST_CONN) before dropping the DMA regions
+             06328b1 uniq-vgpu INTx line (D-ARM64-INTX)
+             c0942e4, fd1d48a, 1d320d8, 6d6ab6b, 7f5b891 D-VFU-INTX-RESAMPLEFD (docs/D_VFU_INTX_RESAMPLEFD_20261205.md)
+             c7b39f6 D-VFU-EROM-WRITE (lib/pci.c, Expansion ROM BAR)
+
+D-VFU-CAP-CROSS (2026-12-20): a capability access stops at the end of the capability (upstream backport)
+--------------------------------------------------------------------------------------------------------
+Origin:    upstream commit 4db31778cd2a065c0d5e6326b1d7dcb7302738d5 "pci: stop a capability access at the end of the
+           capability (#933)" (Giri Kondisetty, 2026-12-14; reviewed by John Levon and Thanos Makatos), fetched
+           2026-12-20 as https://github.com/nutanix/libvfio-user/commit/4db31778cd2a065c0d5e6326b1d7dcb7302738d5.patch
+           (sha256 3be966d272d4ebf203c6f26fa64c898330d0984474710073671f04df75fa139c).  Ported unchanged:
+           - lib/pci.c pci_config_space_next_segment(): the segment of an access that starts inside a capability is
+             MIN(count, cap->off + cap->size - offset) (was MIN(count, cap->size), counted from the offset);
+           - lib/pci_caps.c pci_cap_access(): assert(offset + count <= cap->off + cap->size) (was count <= cap->size);
+           - test/py/test_pci_caps.py: test_pci_cap_write_msix_past_end, added lines identical to upstream (only the
+             unchanged context line below it differs: our vendored test_pci_cap_write_pxdc2 calls
+             setup_pci_dev(realize=True), upstream's parent setup_pci_dev()).
+           The two C hunks reverse-apply from the upstream patch byte for byte (git apply -R --check).
+Reason:    an access that starts inside a capability and runs past its end gave the whole rest, up to cap->size
+           bytes, to that capability's handler: the vendor-specific handlers stored the next capability's bytes, and
+           the MSI / MSI-X handlers copy it into a capability-sized stack copy.  Gates the header drop below.
+Reference: Linux v7.3.5 (linux-stable 988117cc1bb17338c586a4e21ade88b5397eac33) drivers/vfio/pci/vfio_pci_config.c
+           vfio_pci_config_rw_single() :1900-1903 chops each access into chunks of no more than one capability
+           (vfio_pci_cap_remaining_dword() :1872-1882 stops at the capability's end).
+Test:      tools/vfu-caphdr-test (make vfu-caphdr-test), fixture caps=cross: X1 / X2 / X3 (B's header unchanged by an
+           access that starts in A).  The upstream pyunit test needs pytest-3, which the qdev-host builds do not have;
+           syntax-checked only.
