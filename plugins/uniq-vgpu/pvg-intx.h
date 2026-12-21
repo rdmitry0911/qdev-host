@@ -115,12 +115,17 @@ typedef struct PvgIntx {
  *     The stock mapper waits 60 s and then wedges its ring (25G83 do_host_mapping_gated @0xfffffe0008502530, 0x3c s
  *     commandSleep, no poll).  100 ms gives up to 10 attempts inside the first 1 s step.
  *   - Cap 10 = those 10 attempts (1 s).  After that the assertion waits for its UNMASK, a new raise (part A) or a new
- *     assertion, so a guest that legitimately leaves the vector unserviced costs at most 10 eventfd writes. */
+ *     assertion, so a guest that legitimately leaves the vector unserviced costs at most 10 eventfd writes.
+ *   - The first period is measured from the worker's baseline sample of the assertion (the raise path wakes it at
+ *     once).  These bounds make the modelled recovery sufficient (X-OVR3..6); the healthy-boot mean and the
+ *     configured intervals do not establish a live latency bound (ruling 20261221T162658Z item 2).
+ *   - Never under the client's explicit MASK (client_masked; R2): the trigger fd may be retiring.  The assertion is
+ *     disarmed and the worker sleeps until the UNMASK notification. */
 #define PVG_INTX_REDRIVE_PERIOD_MS 100
 #define PVG_INTX_REDRIVE_CAP 10
 
 /* Part B decision for one assertion at now_ms (caller's monotonic clock).
- *   - Not asserted: disarms and returns false.
+ *   - Not asserted, or under the client's explicit MASK: disarms and returns false.
  *   - A new assertion: the first call records the baseline.
  *   - Otherwise: returns true (the caller signals the trigger) once PVG_INTX_REDRIVE_PERIOD_MS has passed since the
  *     baseline or the last timed re-drive, at most PVG_INTX_REDRIVE_CAP times per assertion.
@@ -129,7 +134,7 @@ bool pvg_intx_redrive_due(PvgIntx *x, uint64_t now_ms);
 
 /* Milliseconds until pvg_intx_redrive_due() should next be called: 0 for a new assertion (take its baseline now, or
  * the period has passed), the rest of the period otherwise, or -1 when it cannot return true without a new event
- * (not asserted, or the cap reached). */
+ * (not asserted, the client's explicit MASK, or the cap reached). */
 int64_t pvg_intx_redrive_wait_ms(const PvgIntx *x, uint64_t now_ms);
 
 /* The state the client starts INTx in: line deasserted, source unmasked, no history. */

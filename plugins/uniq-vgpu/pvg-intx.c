@@ -46,8 +46,11 @@ bool pvg_intx_raise_cause(PvgIntx *x, bool gpu)
 
 bool pvg_intx_redrive_due(PvgIntx *x, uint64_t now_ms)
 {
-    if (!x->asserted) {
-        x->redrive_armed = false;          /* deasserted (UNMASK, cancel, reset): nothing to drive */
+    if (!x->asserted || x->client_masked) {
+        /* deasserted (UNMASK, cancel, reset): nothing to drive; or the client's explicit MASK (R2, ruling
+         * 20261221T162658Z item 2): the trigger fd may be retiring.  Disarmed: the UNMASK either leaves the line down
+         * or asserts anew, and that assertion takes a fresh baseline. */
+        x->redrive_armed = false;
         return false;
     }
     if (!x->redrive_armed || x->redrive_epoch != x->asserts) {
@@ -70,8 +73,8 @@ int64_t pvg_intx_redrive_wait_ms(const PvgIntx *x, uint64_t now_ms)
 {
     uint64_t elapsed;
 
-    if (!x->asserted) {
-        return -1;
+    if (!x->asserted || x->client_masked) {
+        return -1;                         /* nothing to time; an explicit MASK sleeps until the UNMASK wakes it */
     }
     if (!x->redrive_armed || x->redrive_epoch != x->asserts) {
         return 0;                          /* a new assertion: tick now to take its baseline */

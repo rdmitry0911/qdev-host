@@ -760,7 +760,8 @@ static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bo
         s->irq_pending = true;     /* held over a guest memory map change: the release raises it again */
     }
     if (s->redrive_started) {
-        pthread_cond_signal(&s->redrive_cond);   /* B: a re-assert re-arms the timed re-drive, a deassert disarms it */
+        pthread_cond_signal(&s->redrive_cond);   /* B: a re-assert re-arms the timed re-drive; a deassert or the client's
+                                                  * MASK disarms it (R2: it sleeps until this UNMASK notification) */
     }
     fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     pthread_mutex_unlock(&s->irq_lock);
