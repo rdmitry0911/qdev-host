@@ -633,6 +633,33 @@ static void xovr4(void)
           (unsigned long long)(m.asserts - a0), (unsigned long long)m.line.intx.timed_redrives);
 }
 
+/* X-MSK2 (ruling 20261221T162658Z item 2): an armed timer, then the client's explicit MASK: at and past the due time
+ * no write into the retiring route and nothing to wait for; after the UNMASK the new assertion re-arms normally. */
+static void xmsk2(void)
+{
+    Model m;
+    int64_t w;
+
+    model_init(&m);
+    m.enabled = false;                       /* not taken: the assertion stays outstanding */
+    dev_gpu_event(&m);
+    model_tick(&m, 0);                       /* baseline */
+    qemu_client_mask(&m);
+    w = pvg_irq_line_redrive_wait_ms(&m.line, PVG_INTX_REDRIVE_PERIOD_MS);
+    for (uint64_t t = PVG_INTX_REDRIVE_PERIOD_MS; t <= 10000; t++) {
+        model_tick(&m, t);
+    }
+    CHECK(w == -1 && m.masked_writes == 0 && m.line.intx.timed_redrives == 0,
+          "X-MSK2 explicit MASK with the timer armed: no timed write over 10 s, no timed wake (wait %lld, %llu writes)",
+          (long long)w, (unsigned long long)m.masked_writes);
+    qemu_line_overwrite(&m);
+    qemu_client_unmask(&m);                  /* the unread GPU cause re-asserts on the new route */
+    model_tick(&m, 10001);
+    model_tick(&m, 10001 + PVG_INTX_REDRIVE_PERIOD_MS);
+    CHECK(m.line.intx.timed_redrives == 1 && m.level && m.masked_writes == 0,
+          "X-MSK2b after the UNMASK the new assertion re-arms: one timed re-drive one period after its baseline");
+}
+
 /* X-OVR5: an assertion the guest never services (its vector hard-disabled): the timed re-drive stops at the cap; over
  * the high level it causes no fire; the UNMASK then ends it. */
 static void xovr5(void)
@@ -728,6 +755,7 @@ int main(void)
     xmsk1();
 #ifdef PVG_INTX_REDRIVE_PERIOD_MS
     xovr4();
+    xmsk2();
     xovr5();
     xovr6(3000, 40);
 #endif

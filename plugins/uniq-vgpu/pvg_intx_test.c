@@ -1991,6 +1991,39 @@ static void part_rd(const char *dir)
               "RD12 a failed timed re-drive is recorded (path %s)", pvg_intx_path_name(f.last_path));
     }
     f_fail(d, 0);
+    /* R2 (ruling 20261221T162658Z item 2): an armed assertion, then the client's explicit MASK (QEMU
+     * vfio_intx_disable_kvm; the old trigger fd stays installed until the route op): no timed write and no timed
+     * wake while masked; after the UNMASK the next assertion re-arms normally. */
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
+    (void)UNMASK();
+    (void)take(ei);
+    dev_raise(d, &intx);
+    check(take(ei) == 1 && rd_tick(d, 90000) == 0 && rd_wait(d, 90000) == PVG_INTX_REDRIVE_PERIOD_MS,
+          "RD16 a new assertion, its timer armed (baseline 90000)");
+    {
+        uint64_t timed0 = x_line(d).intx.timed_redrives;
+        int64_t w = -2;
+
+        check(MASK() == 0, "RD17 the client's MASK while asserted");
+        w = rd_wait(d, 90000 + PVG_INTX_REDRIVE_PERIOD_MS);
+        sig = 0;
+        for (t = 90000 + PVG_INTX_REDRIVE_PERIOD_MS; t <= 100000; t += 10) {
+            (void)rd_tick(d, t);
+            sig += take(ei);
+        }
+        check(w == -1 && sig == 0 && x_line(d).intx.timed_redrives == timed0 && rd_wait(d, 100000) == -1,
+              "RD18 explicit MASK at and past the due time: no trigger write, no timed wake (wait %lld, %llu writes)",
+              (long long)w, (unsigned long long)sig);
+        check(UNMASK() == 0 && take(ei) == 1 && rd_wait(d, 100000) == 0,
+              "RD19 UNMASK: the unread GPU cause re-asserts; the new assertion wants its baseline");
+        check(rd_tick(d, 100000) == 0 && take(ei) == 0 && rd_tick(d, 100000 + PVG_INTX_REDRIVE_PERIOD_MS) == 0 &&
+                  take(ei) == 1 && x_line(d).intx.timed_redrives == timed0 + 1,
+              "RD20 after the UNMASK the timer re-arms normally: one timed signal one period after its baseline");
+    }
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
+    check(UNMASK() == 0 && take(ei) == 0 && !x_line(d).intx.asserted, "RD21 serviced: down");
     stop_dev(d);
     close(ei);
 
