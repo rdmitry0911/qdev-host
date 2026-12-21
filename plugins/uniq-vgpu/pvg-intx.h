@@ -78,6 +78,9 @@ enum pvg_intx_ack_src {
 typedef struct PvgIntx {
     bool masked;                           /* the client masked the source (MASK), or automask after ASSERT */
     bool asserted;                         /* ASSERT signalled and no UNMASK since */
+    bool client_masked;                    /* the client's explicit MASK (VFIO_IRQ_SET_ACTION_MASK; QEMU
+                                            * vfio_intx_disable_kvm sends it before it removes the old irqfd), until
+                                            * its UNMASK or a line reset: the trigger fd may be retiring, write nothing */
     uint64_t raise_seq;                    /* raises so far (any source: for assert/held bookkeeping) */
     uint64_t signalled_seq;                /* raise_seq at the last ASSERT (diagnostic) */
     uint64_t gpu_raise_seq;                /* GPU-cause raises so far (.raise_irq): the GPU sub-line's sequence */
@@ -107,7 +110,9 @@ void pvg_intx_reset(PvgIntx *x);
  * while ASSERTED therefore signals the eventfd again: over a high level the irqfd inject changes nothing (an active
  * interrupt keeps its level until the EOI resampler), over an overwritten one it restores the level the device is
  * driving.  The state does not change (asserted, masked, signalled_seq, asserts); the raise still counts as held and
- * also as a redrive.  A client MASK without an assertion (masked && !asserted) still holds without signalling.
+ * also as a redrive.  Only an AUTOMASKED assertion is re-driven: under the client's explicit MASK (client_masked,
+ * asserted or not) the raise is held without signalling -- between QEMU's MASK and its route operation the vendored
+ * libvfio-user keeps the old trigger fd installed (ruling 20261221T162658Z item 1) -- and the UNMASK decides it.
  * Reference: QEMU vmapple's apple-gfx-mmio drives its GIC line on every raise_irq (qemu_irq_pulse); none is
  * coalesced behind an unacknowledged one. */
 bool pvg_intx_raise(PvgIntx *x);

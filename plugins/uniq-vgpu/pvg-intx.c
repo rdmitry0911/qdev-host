@@ -37,11 +37,11 @@ bool pvg_intx_raise_cause(PvgIntx *x, bool gpu)
         return pvg_intx_assert(x);
     }
     x->held++;                             /* outstanding until the next UNMASK decides */
-    if (x->asserted) {
-        x->redrives++;                     /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: drive the asserted level again */
+    if (x->asserted && !x->client_masked) {
+        x->redrives++;                     /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: drive the automasked level again */
         return true;
     }
-    return false;                          /* a client MASK: no signal until its UNMASK */
+    return false;                          /* a client MASK: no signal until its UNMASK (the trigger may be retiring) */
 }
 
 bool pvg_intx_raise(PvgIntx *x)
@@ -114,8 +114,10 @@ bool pvg_intx_set_mask_pending(PvgIntx *x, bool mask, bool cause_pending)
 {
     if (mask) {
         x->masked = true;
+        x->client_masked = true;           /* explicit: no trigger write until the UNMASK (or a line reset) */
         return false;
     }
+    x->client_masked = false;
     /* UNMASK: the client has deasserted the line (EOI) and unmasked the source.  A level line stays asserted
      * while its condition is pending -- a raise no source has acknowledged -- independent of whether a newer
      * raise arrived after the last assertion: the asserted raise's own cause can still be unread (e.g. an
