@@ -31,9 +31,18 @@
  *   - The actions: the GPU reads 0x1018; the mapper's device_interrupt_gated (25G83 @0xfffffe0008500740) reads
  *     RING_RD with one 64-bit load and consumes it when above its saved value (this+0x150).
  *
+ *   - QEMU (D-INTX-EXTERNAL-LEVEL-OVERWRITE): stock QEMU 11.1.3 recomputes all four PCI INTx lines on any guest
+ *     PCI_COMMAND.INTxDisable change (pci_update_irq_disabled -> pci_change_irq_level -> pci_bus_change_irq_level ->
+ *     the GPEX setter, with a zero delta too) and on any emulated sharer's level change; on arm virt with an in-kernel
+ *     GICv3 that is a KVM_IRQ_LINE carrying QEMU's own OR, which excludes our irqfd level (0 when no emulated device
+ *     asserts).  Modelled as qemu_line_overwrite(): the SPI level drops with no EOI and no resamplefd.  KVM half:
+ *     upstream vgic semantics (one line_level per SPI, written by both the irqfd and KVM_IRQ_LINE, no per-source OR),
+ *     kernel 7.3.5-pve unverified.
+ *
  * Checks: no cause is left unread at quiescence (a lost completion); fires <= 4 per raise (at most 3 extra fires
  * per raise episode) for one raise from rest, and fires <= 4 * raises over random walks; the drain after the last
- * raise ends (no storm).
+ * raise ends (no storm).  X-OVR1..3: a level overwritten from outside is recovered (at the next raise: X-OVR1/2; with
+ * no later raise, by the bounded re-drive: X-OVR3) without a storm.
  */
 #define _GNU_SOURCE
 #include "pvg-intx.h"
@@ -63,7 +72,7 @@ typedef struct {
     uint64_t raises, asserts;
     /* KVM: the level SPI and the resampler */
     bool level, enabled, active, resample;
-    uint64_t fires, dropped;
+    uint64_t fires, dropped, overwrites;
     /* guest: AppleARMGIC vector of SPI 0x25 */
     bool soft, hard;
     /* guest: IOSharedInterruptController */
@@ -137,6 +146,42 @@ static void dev_raise(Model *m)
 }
 static void dev_gpu_event(Model *m) { m->gpu_status |= 1; dev_raise(m); }
 static void dev_mapper_completion(Model *m) { m->ring_rd++; dev_raise(m); }
+/* the mapper's completion on its own sub-line, as the plugin raises it (.iosfc_raise_irq -> pvg_raise_irq_mapper) */
+static void dev_mapper_completion_cause(Model *m)
+{
+    bool intx = false;
+
+    m->ring_rd++;
+    m->raises++;
+    (void)pvg_irq_line_raise_cause(&m->line, 0, &intx, false);
+}
+
+/* ---- QEMU: KVM_IRQ_LINE with QEMU's OR (0) on our SPI: the level drops, no EOI, no resamplefd ---- */
+static void qemu_line_overwrite(Model *m)
+{
+    m->level = false;
+    m->overwrites++;
+}
+
+/* ---- the plugin's bounded re-drive tick (D-INTX-EXTERNAL-LEVEL-OVERWRITE part B); a no-op without it ---- */
+static void model_tick(Model *m, uint64_t now_ms)
+{
+#ifdef PVG_INTX_REDRIVE_PERIOD_MS
+    (void)pvg_irq_line_redrive_tick(&m->line, now_ms);
+#else
+    (void)m;
+    (void)now_ms;
+#endif
+}
+static uint64_t model_redrives(const Model *m)
+{
+#ifdef PVG_INTX_HAS_REDRIVE
+    return m->line.intx.redrives;
+#else
+    (void)m;
+    return 0;
+#endif
+}
 
 /* ---- guest: AppleARMGIC + IOInterruptController (the parent vector) ---- */
 static void parent_enable(Model *m)          /* IOInterruptController::enableInterrupt */
@@ -260,6 +305,10 @@ static unsigned rnd(unsigned n)
     return (unsigned)(rng % n);
 }
 
+/* X-OVR2: while set, a high SPI level may be overwritten (QEMU KVM_IRQ_LINE 0) at any step that also allows device
+ * events */
+static bool walk_overwrites;
+
 /* one random step; budget > 0: device events allowed.  Returns false at quiescence (nothing enabled). */
 static bool step(Model *m, unsigned *budget)
 {
@@ -268,6 +317,9 @@ static bool step(Model *m, unsigned *budget)
     if (*budget) {
         cand[n++] = 0;
         cand[n++] = 1;
+        if (walk_overwrites && m->level) {
+            cand[n++] = 6;
+        }
     }
     if (deliverable(m)) {
         cand[n++] = 2;
@@ -291,6 +343,7 @@ static bool step(Model *m, unsigned *budget)
     case 3: run_action(m, C_GPU); break;
     case 4: run_action(m, C_MAPPER); break;
     case 5: qdev_resample(m); break;
+    case 6: qemu_line_overwrite(m); break;
     }
     return true;
 }
@@ -402,6 +455,110 @@ static void m3_random(unsigned seeds, unsigned raises)
     CHECK(unbounded == 0, "M3c every drain ends (%u unbounded)", unbounded);
 }
 
+/* ---- D-INTX-EXTERNAL-LEVEL-OVERWRITE (r4e BOOT HANG (INTx): vgic INTID 37 E=1 P=0 L=0 A=0 while qdev-host held) ---- */
+static bool drain(Model *m)
+{
+    unsigned none = 0, steps = 0;
+
+    while (step(m, &none) && ++steps < 10000) {
+    }
+    return steps < 10000;
+}
+
+/* X-OVR1: the observed hang, scripted: a GPU raise asserts; QEMU overwrites the level before the vCPU takes it; the
+ * mapper's MAP completion follows.  Both causes must be serviced (the next raise drives the level again). */
+static void xovr1(unsigned seeds)
+{
+    unsigned lost = 0, over = 0, unbounded = 0;
+    uint64_t redrives = 0;
+
+    for (unsigned s = 1; s <= seeds; s++) {
+        Model m;
+
+        rng = 0x9e3779b97f4a7c15ull * s + 0x51ull;
+        model_init(&m);
+        dev_gpu_event(&m);                   /* asserts: the SPI is high */
+        qemu_line_overwrite(&m);             /* KVM_IRQ_LINE 0 before delivery: no EOI, no resample */
+        dev_mapper_completion_cause(&m);     /* MAP id=1: RING_RD += 1, iosfc raise */
+        unbounded += !drain(&m);
+        lost += lost_mapper(&m) || lost_gpu(&m);
+        over += m.fires > 4 * m.raises;
+        redrives += model_redrives(&m);
+    }
+    CHECK(lost == 0, "X-OVR1 overwrite before delivery, then the MAP completion: both causes serviced (%u of %u runs "
+          "lost one: the raise was held behind an assertion the guest never sees)", lost, seeds);
+    CHECK(over == 0 && unbounded == 0, "X-OVR1b no storm: fires <= 4 x raises (%u over), drain ends (%u unbounded)",
+          over, unbounded);
+    printf("X-OVR1 %u runs: redrives %llu\n", seeds, (unsigned long long)redrives);
+}
+
+/* X-OVR2: random walks with overwrites of a high level interleaved with everything; after the walk the device's next
+ * event (a mapper completion) must leave nothing unread, with fires <= 4 x raises and re-drives <= raises. */
+static void xovr2(unsigned seeds, unsigned raises)
+{
+    unsigned lost = 0, gpu = 0, over = 0, redrive_over = 0, unbounded = 0;
+    uint64_t tov = 0, tred = 0, tr = 0, tf = 0;
+
+    for (unsigned s = 1; s <= seeds; s++) {
+        Model m;
+        unsigned budget = raises, steps = 0;
+
+        rng = 0x2545f4914f6cdd1dull * s + 0x0b5ull;
+        model_init(&m);
+        walk_overwrites = true;
+        while (step(&m, &budget) && ++steps < 200000) {
+        }
+        walk_overwrites = false;
+        unbounded += steps >= 200000;
+        dev_mapper_completion_cause(&m);     /* the device's next event */
+        unbounded += !drain(&m);
+        lost += lost_mapper(&m);
+        gpu += lost_gpu(&m);
+        over += m.fires > 4 * m.raises;
+        redrive_over += model_redrives(&m) > m.raises;
+        tov += m.overwrites;
+        tred += model_redrives(&m);
+        tr += m.raises;
+        tf += m.fires;
+    }
+    printf("X-OVR2 %u walks x %u raises (+1): overwrites %llu, raises %llu, fires %llu, redrives %llu\n", seeds, raises,
+           (unsigned long long)tov, (unsigned long long)tr, (unsigned long long)tf, (unsigned long long)tred);
+    CHECK(lost == 0, "X-OVR2 overwrites in random walks: no mapper completion unread after the next device event (%u of "
+          "%u walks lost one)", lost, seeds);
+    printf("%s: X-OVR2d GPU stamp left unread in %u of %u walks (the M3d debt, D-INTX-ACK-SOURCE-MERGE; not counted)\n",
+           gpu ? "DEBT-RED" : "DEBT-GREEN", gpu, seeds);
+    CHECK(over == 0 && redrive_over == 0 && unbounded == 0, "X-OVR2b no storm: fires <= 4 x raises (%u over), redrives <= "
+          "raises (%u over), drains end (%u unbounded)", over, redrive_over, unbounded);
+}
+
+/* X-OVR3: a GPU raise asserts, QEMU overwrites the level, and no further raise comes.  The bounded re-drive must drive
+ * the still-pending level again within one period (model clock in ms). */
+static void xovr3(void)
+{
+    Model m;
+    uint64_t t;
+    bool delivered = false;
+
+    rng = 0x6a09e667f3bcc909ull;
+    model_init(&m);
+    dev_gpu_event(&m);
+    qemu_line_overwrite(&m);
+    for (t = 0; t <= 2000; t++) {
+        model_tick(&m, t);
+        if (deliverable(&m)) {
+            delivered = true;
+            break;
+        }
+    }
+    (void)drain(&m);
+    CHECK(delivered && !lost_gpu(&m), "X-OVR3 overwrite with no later raise: the pending level is driven again "
+          "(delivered %d at t=%llu ms, GPU stamp unread %d)", delivered, (unsigned long long)t, lost_gpu(&m));
+#ifdef PVG_INTX_REDRIVE_PERIOD_MS
+    CHECK(!delivered || t <= PVG_INTX_REDRIVE_PERIOD_MS, "X-OVR3b recovered within one re-drive period (t=%llu ms, "
+          "period %d ms)", (unsigned long long)t, PVG_INTX_REDRIVE_PERIOD_MS);
+#endif
+}
+
 int main(void)
 {
 #ifdef PVG_MODEL_MAIN
@@ -412,6 +569,9 @@ int main(void)
     m1_scripted();
     m2_single_raise(3000);
     m3_random(3000, 40);
+    xovr1(500);
+    xovr2(3000, 40);
+    xovr3();
     printf("pvg_intx_xnu_model_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
