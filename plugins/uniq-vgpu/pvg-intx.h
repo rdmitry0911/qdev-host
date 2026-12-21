@@ -86,15 +86,30 @@ typedef struct PvgIntx {
     uint64_t ack_seq[PVG_INTX_ACK_COUNT];  /* gpu_raise_seq when that GPU source's last ack read started */
     bool acked[PVG_INTX_ACK_COUNT];        /* the source has acknowledged at least once */
     uint64_t asserts, reasserts, suppressed, held; /* counters for the device log */
+    uint64_t redrives;                     /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: raises that signalled the trigger again
+                                            * while asserted (a subset of held; the line state is unchanged) */
 } PvgIntx;
+
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE part A is present (PvgIntx.redrives). */
+#define PVG_INTX_HAS_REDRIVE 1
 
 /* The state the client starts INTx in: line deasserted, source unmasked, no history. */
 void pvg_intx_reset(PvgIntx *x);
 
-/* A device raise.  Returns true when the caller must ASSERT now (signal the INTx eventfd).  pvg_intx_raise() is a
- * GPU-cause raise; pvg_intx_raise_cause(x, false) is a mapper-cause raise (the IOSurface mapper's .iosfc_raise_irq,
- * on the one shared INTx line).  The cause selects which sub-line sequence advances (gpu_raise_seq vs
- * mapper_raise_seq); both advance raise_seq and assert the shared line identically. */
+/* A device raise.  Returns true when the caller must signal the INTx eventfd now: a new ASSERT, or (D-INTX-EXTERNAL-
+ * LEVEL-OVERWRITE part A) a re-drive of a line that is already asserted.  pvg_intx_raise() is a GPU-cause raise;
+ * pvg_intx_raise_cause(x, false) is a mapper-cause raise (the IOSurface mapper's .iosfc_raise_irq, on the one shared
+ * INTx line).  The cause selects which sub-line sequence advances (gpu_raise_seq vs mapper_raise_seq); both advance
+ * raise_seq and assert the shared line identically.
+ * Re-drive: on arm64 KVM the asserted level can be overwritten from outside -- stock QEMU recomputes every virt INTx
+ * SPI with its own OR (which excludes our irqfd level) on any guest PCI_COMMAND.INTxDisable change or emulated sharer
+ * transition, as KVM_IRQ_LINE 0, and the vgic keeps one line_level per SPI -- with no EOI and so no UNMASK.  A raise
+ * while ASSERTED therefore signals the eventfd again: over a high level the irqfd inject changes nothing (an active
+ * interrupt keeps its level until the EOI resampler), over an overwritten one it restores the level the device is
+ * driving.  The state does not change (asserted, masked, signalled_seq, asserts); the raise still counts as held and
+ * also as a redrive.  A client MASK without an assertion (masked && !asserted) still holds without signalling.
+ * Reference: QEMU vmapple's apple-gfx-mmio drives its GIC line on every raise_irq (qemu_irq_pulse); none is
+ * coalesced behind an unacknowledged one. */
 bool pvg_intx_raise(PvgIntx *x);
 bool pvg_intx_raise_cause(PvgIntx *x, bool gpu);
 

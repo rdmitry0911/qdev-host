@@ -37,7 +37,11 @@ bool pvg_intx_raise_cause(PvgIntx *x, bool gpu)
         return pvg_intx_assert(x);
     }
     x->held++;                             /* outstanding until the next UNMASK decides */
-    return false;
+    if (x->asserted) {
+        x->redrives++;                     /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: drive the asserted level again */
+        return true;
+    }
+    return false;                          /* a client MASK: no signal until its UNMASK */
 }
 
 bool pvg_intx_raise(PvgIntx *x)

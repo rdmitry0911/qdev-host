@@ -820,9 +820,10 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: intx asserts=%" PRIu64 " reasserts=%" PRIu64
                     " held=%" PRIu64 " suppressed=%" PRIu64 " mapper_reasserts=%" PRIu64
                     " mapper_partial_reads=%" PRIu64 " mapper_refused_reads=%" PRIu64
-                    " mapper_raise_ring_unchanged=%" PRIu64 "\n", (unsigned long)n,
+                    " mapper_raise_ring_unchanged=%" PRIu64 " redrives=%" PRIu64 "\n", (unsigned long)n,
                     intx_state.asserts, intx_state.reasserts, intx_state.held, intx_state.suppressed,
-                    mapper_reasserts, mapper_partial_reads, mapper_refused_reads, mapper_raise_ring_unchanged);
+                    mapper_reasserts, mapper_partial_reads, mapper_refused_reads, mapper_raise_ring_unchanged,
+                    intx_state.redrives);
         } else if (gate == PVG_IRQ_OPEN) {
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: msi_enabled=%d\n",
                     (unsigned long)n, rc == 0);

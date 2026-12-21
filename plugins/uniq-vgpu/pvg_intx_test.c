@@ -61,7 +61,9 @@ static void part_a(void)
     printf("== A: level state\n");
     pvg_intx_reset(&x);
     check(pvg_intx_raise(&x), "A1 first raise asserts (line down, unmasked)");
-    check(!pvg_intx_raise(&x), "A2 raise while asserted: no new edge (held)");
+    check(pvg_intx_raise(&x) && x.asserts == 1 && x.held == 1 && x.redrives == 1 && x.asserted && x.masked,
+          "A2 raise while asserted: re-drive (signal again; no new assert, held, the line state unchanged; "
+          "D-INTX-EXTERNAL-LEVEL-OVERWRITE A)");
     check(pvg_intx_set_mask(&x, false), "A3 UNMASK with a raise after the assertion and no source acknowledged: re-assert");
     check(pvg_intx_set_mask(&x, false), "A4 UNMASK with the asserted raise still unacknowledged: re-asserts (the level stays pending until the handler reads its cause)");
     check(pvg_intx_set_mask(&x, false), "A5 UNMASK again, the cause still unread: re-asserts again (level still pending)");
@@ -425,6 +427,8 @@ static void hold_resample(Dev *d, bool on)
 static bool has_msi_cap(const uint8_t *c) { return vfu_mini_has_cap(c, 0x05); }
 
 /* ------------------------------------------------------------------------------------------------ Part B */
+static PvgIrqLine x_line(Dev *d);
+
 static void part_b_auto(const char *dir)
 {
     Dev *d = start_dev(PVG_IRQ_MODE_AUTO, dir, "intx-auto.sock");
@@ -444,7 +448,9 @@ static void part_b_auto(const char *dir)
     dev_raise(d, &intx);
     check(intx && take(ei) == 1, "B5 raise: ASSERT (INTx eventfd signalled once)");
     dev_raise(d, &intx);
-    check(take(ei) == 0, "B6 raise while asserted: no second edge");
+    check(take(ei) == 1 && x_line(d).intx.asserts == 1 && x_line(d).intx.redrives == 1,
+          "B6 raise while asserted: re-drive (the eventfd signalled again, no new assert; D-INTX-EXTERNAL-LEVEL-"
+          "OVERWRITE A)");
     check(UNMASK() == 0 && take(ei) == 1, "B7 client EOI + UNMASK, no handler read yet: re-ASSERT");
     (void)rd(0, 0x1018, 4);
     check(UNMASK() == 0 && take(ei) == 0, "B8 handler read 0x1018, UNMASK, no raise since: line stays down");
@@ -453,13 +459,15 @@ static void part_b_auto(const char *dir)
     dev_raise(d, &intx);
     (void)rd(0, 0x1014, 4);
     (void)rd(0, 0x1018, 4);                                /* the GPU ISR reads BOTH 0x1014 and 0x1018 every pass */
-    check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 0,
-          "B9 two raises, handler read 0x1014 and 0x1018 after both, UNMASK: deasserted (no spurious re-assert)");
+    check(take(ei) == 2 && UNMASK() == 0 && take(ei) == 0,
+          "B9 two raises (ASSERT + re-drive), handler read 0x1014 and 0x1018 after both, UNMASK: deasserted (no "
+          "spurious re-assert)");
 
     dev_raise(d, &intx);
     (void)rd(0, 0x1018, 4);
     dev_raise(d, &intx);                                   /* after the handler's read */
-    check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "B10 raise after the handler's read: re-ASSERT after UNMASK (no loss)");
+    check(take(ei) == 2 && UNMASK() == 0 && take(ei) == 1, "B10 raise after the handler's read (a re-drive while "
+          "asserted): re-ASSERT after UNMASK (no loss)");
     (void)rd(0, 0x1018, 4);
     (void)rd(0, 0x1014, 4);
     check(UNMASK() == 0 && take(ei) == 0, "B11 read and UNMASK: down");
@@ -468,8 +476,8 @@ static void part_b_auto(const char *dir)
     dev_raise(d, &intx);
     dev_raise(d, &intx);
     (void)rd(0, 0x1018, 4);
-    check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1,
-          "B12 mapper active, only the GPU read after the raises: re-ASSERT");
+    check(take(ei) == 2 && UNMASK() == 0 && take(ei) == 1,
+          "B12 mapper active, only the GPU read after the raises (ASSERT + re-drive): re-ASSERT");
     (void)rd(0, 0x1018, 4);
     (void)rd(0, 0x1014, 4);                                /* the GPU ISR reads both status registers */
     (void)rd(0, 0x1250, 4);
@@ -501,8 +509,9 @@ static void part_b_auto(const char *dir)
         dev_raise(d, &intx);
         check(intx && take(ei) == 1, "R1 raise: ASSERT (the INTx eventfd, KVM raises the guest line)");
         dev_raise(d, &intx);
-        check(take(ei) == 0 && eoi_resample(d, rfd) && take(ei) == 1,
-              "R2 second raise held; guest EOI (resamplefd), no handler read: re-ASSERT");
+        check(take(ei) == 1 && eoi_resample(d, rfd) && take(ei) == 1,
+              "R2 second raise held and re-driven (one signal, no new assert); guest EOI (resamplefd), no handler "
+              "read: re-ASSERT");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1014, 4);                            /* the GPU ISR reads both status registers */
         (void)rd(0, 0x1250, 4);
@@ -512,7 +521,8 @@ static void part_b_auto(const char *dir)
         (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
         dev_raise(d, &intx);                               /* after the handlers' reads */
-        check(take(ei) == 1 && eoi_resample(d, rfd) && take(ei) == 1, "R4 raise after the handlers' reads: re-ASSERT at EOI (no loss)");
+        check(take(ei) == 2 && eoi_resample(d, rfd) && take(ei) == 1, "R4 raise after the handlers' reads (a "
+              "re-drive while asserted): re-ASSERT at EOI (no loss)");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1014, 4);                            /* the GPU ISR reads both status registers */
         (void)rd(0, 0x1250, 4);
@@ -583,7 +593,8 @@ static void part_b_auto(const char *dir)
               "R12 new route (vfio_intx_enable_kvm: MASK, new resamplefd, UNMASK): registered");
         dev_raise(d, &intx);
         dev_raise(d, &intx);
-        check(take(ei) == 1 && eoi_resample(d, rfd2) && take(ei) == 1, "R13 new route rearmed: EOI on the new fd re-ASSERTs");
+        check(take(ei) == 2 && eoi_resample(d, rfd2) && take(ei) == 1, "R13 new route rearmed (ASSERT + re-drive): "
+              "EOI on the new fd re-ASSERTs");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
@@ -593,7 +604,8 @@ static void part_b_auto(const char *dir)
               "R14 SET_IRQS(INTx, UNMASK, DATA_EVENTFD) without an fd deassigns it");
         dev_raise(d, &intx);
         dev_raise(d, &intx);
-        check(take(ei) == 1 && UNMASK() == 0 && take(ei) == 1, "R15 deassigned: the userspace UNMASK message path still re-ASSERTs");
+        check(take(ei) == 2 && UNMASK() == 0 && take(ei) == 1, "R15 deassigned (ASSERT + re-drive): the userspace "
+              "UNMASK message path still re-ASSERTs");
         (void)rd(0, 0x1018, 4);
         (void)rd(0, 0x1014, 4);
         (void)rd(0, 0x1250, 4);
@@ -869,11 +881,12 @@ static void part_f_episodes(const char *dir)
     check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0, "F2 SET_IRQS INTx eventfd");
     f_fail(d, -EINVAL);
     for (int k = 1; k <= 11; k++) {
+        /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: a raise while asserted is itself a trigger (a re-drive, see F2a5), so the
+         * loop no longer interleaves one; the asserted raise stays unacknowledged, which makes each UNMASK re-assert */
         if (k == 1) {
             rc = f_raise(d);                              /* line down: the raise ASSERTs, the trigger fails */
         } else {
-            bad_rc |= f_raise(d) != 0;                    /* asserted: held */
-            rc = f_unmask(d);                             /* UNMASK with that raise unacknowledged: re-ASSERT, fails */
+            rc = f_unmask(d);                             /* UNMASK with the raise unacknowledged: re-ASSERT, fails */
         }
         bad_rc |= rc != -EINVAL;
         if (k <= 10) {
@@ -890,10 +903,11 @@ static void part_f_episodes(const char *dir)
     ep1_seq = f.last_seq;
     ep1_asserts = f.last_asserts;
     f_fail(d, 0);
-    bad_rc = f_raise(d) != 0;                             /* held */
+    bad_rc = f_raise(d) != 0;                             /* held and re-driven: the trigger succeeds */
     rc = f_unmask(d);                                     /* re-ASSERT, the trigger succeeds */
-    check(!bad_rc && rc == 0 && take(ei) == 1 && !f_take(d, &f) && !f.open && f.total == 11 && f.episode == 1,
-          "F2a2 a successful INTx trigger closes the episode; history kept (total %llu)", (unsigned long long)f.total);
+    check(!bad_rc && rc == 0 && take(ei) == 2 && !f_take(d, &f) && !f.open && f.total == 11 && f.episode == 1,
+          "F2a2 a successful INTx trigger (re-drive, then re-ASSERT) closes the episode; history kept (total %llu)",
+          (unsigned long long)f.total);
     (void)rd(0, 0x1018, 4);                               /* the GPU ISR reads both status registers: the raise is acked */
     (void)rd(0, 0x1014, 4);
     rc = f_unmask(d);                                     /* the cause read, no raise since: the line goes down */
@@ -908,6 +922,14 @@ static void part_f_episodes(const char *dir)
           "F2a4 the next failure opens episode 2 (failure 1 of it, log due, path %s); seq/asserts %llu/%llu vs "
           "episode 1 %llu/%llu", pvg_intx_path_name(f.last_path), (unsigned long long)f.last_seq,
           (unsigned long long)f.last_asserts, (unsigned long long)ep1_seq, (unsigned long long)ep1_asserts);
+    x = f_intx(d);
+    rc = f_raise(d);                                      /* asserted (the failed ASSERT): a re-drive, it fails too */
+    due = f_take(d, &f);
+    check(rc == -EINVAL && due && f.episode == 2 && f.in_episode == 2 && f.total == 13 &&
+              f.last_path == PVG_INTX_PATH_RAISE && f_intx(d).asserts == x.asserts && f_intx(d).redrives == x.redrives + 1,
+          "F2a5 a failed re-drive (D-INTX-EXTERNAL-LEVEL-OVERWRITE A) is recorded as an INTx trigger failure on the raise "
+          "path, no new assert (total %llu, in episode %llu)", (unsigned long long)f.total,
+          (unsigned long long)f.in_episode);
     stop_dev(d);
     close(ei);
 }
@@ -923,8 +945,8 @@ static void part_f_reset(const char *dir)
     f_fail(d, -EBADF);
     rc1 = f_raise(d);
     due1 = f_take(d, NULL);
-    (void)f_raise(d);
-    rc2 = f_unmask(d);
+    rc2 = f_unmask(d);                                    /* the asserted raise unacknowledged: re-ASSERT (no held
+                                                           * raise interleaved: under A it would be a trigger itself) */
     due2 = f_take(d, &f);
     check(rc1 == -EBADF && rc2 == -EBADF && due1 && due2 && f.episode == 1 && f.in_episode == 2 && f.open,
           "F2b1 two failures in episode 1");
@@ -998,9 +1020,8 @@ static void part_f_route(const char *dir)
           "F3a irq=auto, SET_IRQS INTx eventfd: trigger index INTx");
     f_fail(d, -EINVAL);
     for (int k = 1; k <= 10; k++) {
-        if (k > 1) {
-            bad |= f_raise(d) != 0;                       /* asserted: held */
-        }
+        /* no held raise interleaved (D-INTX-EXTERNAL-LEVEL-OVERWRITE A: it would be a re-drive trigger itself); the
+         * asserted raise stays unacknowledged, so each UNMASK re-asserts */
         rc = k == 1 ? f_raise(d) : f_unmask(d);           /* ASSERT / re-ASSERT, the trigger fails */
         bad |= rc != -EINVAL;
         due_all &= f_take(d, &f);
@@ -1372,7 +1393,7 @@ static void part_x_mapper(const char *dir)
     dev_raise(d, &intx);
     check(take(ei) == 1, "X5a GPU raise: ASSERT");
     x_complete(d);                                        /* RING_RD 3 while asserted */
-    check(take(ei) == 0, "X5b mapper completion while asserted: held");
+    check(take(ei) == 1, "X5b mapper completion while asserted: held and re-driven (one signal, no new assert)");
     (void)rd(0, 0x1018, 4);                               /* the GPU ISR reads its status (both regs); the mapper completion is unobserved */
     (void)rd(0, 0x1014, 4);
     check(eoi_resample(d, rfd) && take(ei) == 1,
@@ -1400,9 +1421,10 @@ static void part_x_mapper(const char *dir)
     (void)rd(0, 0x1018, 4);
     l = x_line(d);
     d->sample_hook = x_race_hook;
-    check(eoi_resample(d, rfd) && take(ei) == 1 && x_line(d).mapper_reasserts == l.mapper_reasserts,
-          "X7 (admitted ordering) mapper counter unchanged, a non-mapper raise between the sample and the decision: "
-          "the raise/ack rule decides (unacknowledged raise: re-ASSERT), no mapper override");
+    check(eoi_resample(d, rfd) && take(ei) == 2 && x_line(d).mapper_reasserts == l.mapper_reasserts,
+          "X7 (admitted ordering) mapper counter unchanged, a non-mapper raise between the sample and the decision "
+          "(re-driven: the line is still asserted then): the raise/ack rule decides (unacknowledged raise: re-ASSERT), "
+          "no mapper override");
     (void)rd64(0x1250);
     (void)rd(0, 0x1018, 4);
     (void)rd(0, 0x1014, 4);                               /* the GPU ISR reads both status registers */
@@ -1411,10 +1433,10 @@ static void part_x_mapper(const char *dir)
     (void)take(ei);
     (void)rd(0, 0x1018, 4);
     d->sample_hook = x_contract_hook;
-    check(eoi_resample(d, rfd) && take(ei) == 0,
-          "X7c (API contract) mapper counter unchanged, a non-mapper raise and its acknowledgement between the sample "
-          "and the decision: the raise/ack rule decides (every source read after it: down), the shared raise "
-          "sequence is no mapper override");
+    check(eoi_resample(d, rfd) && take(ei) == 1 && !x_line(d).intx.asserted,
+          "X7c (API contract) mapper counter unchanged, a non-mapper raise (re-driven while still asserted: one "
+          "signal) and its acknowledgement between the sample and the decision: the raise/ack rule decides (every "
+          "source read after it: down), the shared raise sequence is no mapper override");
 
     __atomic_store_n(&d->ring_unserved, true, __ATOMIC_RELEASE);
     x_complete(d);
@@ -1546,7 +1568,7 @@ static void part_x_userspace(const char *dir)
     x_complete(d);
     check(take(ei) == 1, "X10c completion R2: ASSERT");
     dev_raise(d, &intx);
-    check(take(ei) == 0, "X10d GPU raise while asserted: held");
+    check(take(ei) == 1, "X10d GPU raise while asserted: held and re-driven (one signal, no new assert)");
     (void)rd(0, 0x1018, 4);
     check(UNMASK() == 0 && take(ei) == 1,
           "X10 the GPU read after both, the EOI after that access: R2 unread, re-ASSERT (main: suppressed, R2 stranded)");
@@ -1647,7 +1669,8 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 1, "MM1c first mapper completion asserts and automasks");
     x_complete(d);
-    check(take(ei) == 0 && x_line(d).intx.held == 1, "MM1d second completion latches while the line is automasked");
+    check(take(ei) == 1 && x_line(d).intx.held == 1 && x_line(d).intx.asserts == 1,
+          "MM1d second completion latches while the line is automasked (re-driven: one signal, no new assert)");
     check(eoi_resample(d, rfd) && take(ei) == 1,
           "MM1 held completions after a 4-byte read: the exact B'' peek (RING_RD 2 > seen 0) re-ASSERTs on EOI "
           "(eventfd=1; the partial read did not disturb the observation -- R5 via the peek, not r4's seq fallback; "
@@ -1662,7 +1685,8 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 1, "MM2a first mapper completion asserts");
     x_complete(d);
-    check(take(ei) == 0 && x_line(d).intx.held == 1, "MM2b second completion latches while masked");
+    check(take(ei) == 1 && x_line(d).intx.held == 1 && x_line(d).intx.asserts == 1,
+          "MM2b second completion latches while masked (re-driven: one signal, no new assert)");
     (void)rd(0, 0x1250, 4);
     check(x_line(d).mapper_known && x_line(d).mapper_seen == 0 && x_line(d).mapper_partial_reads == 1,
           "MM2c the 4-byte read AFTER the completions leaves the observation UNCHANGED (mapper_known true, seen 0; "
@@ -1679,7 +1703,7 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 1, "MM3a mapper completion asserts");
     x_complete(d);
-    check(take(ei) == 0, "MM3b second completion latches");
+    check(take(ei) == 1, "MM3b second completion latches (re-driven: one signal, no new assert)");
     __atomic_store_n(&d->bar_refused, true, __ATOMIC_RELEASE);
     check(rd64(0x1250) == ~0ull && x_line(d).mapper_known && x_line(d).mapper_seen == 0 &&
           x_line(d).mapper_refused_reads == 1,
@@ -1721,7 +1745,7 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);
     check(take(ei) == 1, "MM6a mapper completion asserts");
     dev_raise(d, &intx);
-    check(take(ei) == 0, "MM6b a GPU raise while asserted: held");
+    check(take(ei) == 1, "MM6b a GPU raise while asserted: held and re-driven (one signal, no new assert)");
     (void)rd(0, 0x1014, 4);
     (void)rd(0, 0x1018, 4);
     (void)rd(0, 0x1250, 4);
@@ -1788,7 +1812,7 @@ static void part_x_r4_masked_mapper(const char *dir)
     x_complete(d);                                       /* a ring completion: RING_RD 1 (real ring work) */
     check(take(ei) == 1, "T6a ring completion asserts");
     dev_raise_mapper(d, &intx);                          /* a legacy callback, held under automask (no ring advance) */
-    check(take(ei) == 0, "T6b legacy callback while asserted: held");
+    check(take(ei) == 1, "T6b legacy callback while asserted: held and re-driven (one signal, no new assert)");
     (void)rd(0, 0x1250, 4);                              /* a 4-byte read: the observation is UNCHANGED */
     check(x_line(d).mapper_known && x_line(d).mapper_seen == 0, "T6c the 4-byte read leaves the observation unchanged");
     check(eoi_resample(d, rfd) && take(ei) == 1,
