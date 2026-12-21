@@ -73,6 +73,9 @@ typedef struct {
     /* KVM: the level SPI and the resampler */
     bool level, enabled, active, resample;
     uint64_t fires, dropped, overwrites;
+    /* QEMU vfio_intx_disable_kvm: MASK sent, the old irqfd (our trigger fd) not yet removed -- it must not be written */
+    bool qemu_masked;
+    uint64_t masked_writes;
     /* guest: AppleARMGIC vector of SPI 0x25 */
     bool soft, hard;
     /* guest: IOSharedInterruptController */
@@ -90,6 +93,9 @@ static int m_trigger(void *host, uint32_t sub)
     Model *m = host;
 
     (void)sub;
+    if (m->qemu_masked) {
+        m->masked_writes++;    /* a write into the retiring route between the client's MASK and its route op */
+    }
     m->level = true;           /* irqfd_inject with a resampler: kvm_set_irq(..., 1) */
     m->asserts++;
     return 0;
@@ -161,6 +167,18 @@ static void qemu_line_overwrite(Model *m)
 {
     m->level = false;
     m->overwrites++;
+}
+
+/* ---- QEMU vfio_intx_disable_kvm / enable: the client's explicit MASK, then (route op done) its UNMASK ---- */
+static void qemu_client_mask(Model *m)
+{
+    m->qemu_masked = true;
+    (void)pvg_irq_line_mask(&m->line, true, true, NULL);
+}
+static void qemu_client_unmask(Model *m)
+{
+    m->qemu_masked = false;
+    glue_unmask(m);
 }
 
 /* ---- the plugin's bounded re-drive tick (D-INTX-EXTERNAL-LEVEL-OVERWRITE part B); a no-op without it ---- */
@@ -559,6 +577,30 @@ static void xovr3(void)
 #endif
 }
 
+/* X-MSK1 (ruling 20261221T162658Z item 1): the client's explicit MASK while the line is asserted (QEMU
+ * vfio_intx_disable_kvm sends it before it removes the old irqfd, which stays our trigger fd until the route op).
+ * Raises during the MASK -- GPU and mapper -- write nothing; the UNMASK delivers their causes. */
+static void xmsk1(void)
+{
+    Model m;
+    uint64_t a0;
+
+    model_init(&m);
+    dev_gpu_event(&m);                       /* ASSERT (automask), its trigger drained by KVM */
+    qemu_client_mask(&m);
+    a0 = m.asserts;
+    dev_gpu_event(&m);
+    dev_mapper_completion_cause(&m);
+    CHECK(m.masked_writes == 0 && m.asserts == a0,
+          "X-MSK1 explicit MASK while asserted: raises write no trigger before the UNMASK (%llu writes)",
+          (unsigned long long)m.masked_writes);
+    qemu_line_overwrite(&m);                 /* the route change also takes the old level away */
+    qemu_client_unmask(&m);
+    CHECK(m.asserts == a0 + 1, "X-MSK1b the UNMASK re-asserts the held causes on the new route");
+    (void)drain(&m);
+    CHECK(!lost_gpu(&m) && !lost_mapper(&m), "X-MSK1c both held causes serviced after the UNMASK");
+}
+
 int main(void)
 {
 #ifdef PVG_MODEL_MAIN
@@ -572,6 +614,7 @@ int main(void)
     xovr1(500);
     xovr2(3000, 40);
     xovr3();
+    xmsk1();
     printf("pvg_intx_xnu_model_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

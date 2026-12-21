@@ -574,9 +574,16 @@ static void part_b_auto(const char *dir)
         (void)eventfd_write(rfd, 1);                       /* ... so this old-route EOI is still queued at the MASK */
         check(MASK() == 0 && vfu_irq_intx_unmask_fd(d->ctx, &g2) == -1 && g2 != g1,
               "R9 route change: the client's MASK retires the old route's resamplefd");
+        /* D-INTX-EXTERNAL-LEVEL-OVERWRITE R2 (ruling 20261221T162658Z item 1): between this MASK and the route
+         * operation the vendored libvfio-user keeps the old trigger fd installed (QEMU still owns the old irqfd).  A
+         * raise on the asserted line must not write it: the cause is held for the UNMASK. */
+        dev_raise(d, &intx);
+        check(take(ei) == 0 && x_line(d).intx.asserted,
+              "R9b a raise after the client's MASK, the line asserted: no trigger write before the UNMASK (held)");
         n = resamples(d);
         hold_resample(d, false);
-        check(UNMASK() == 0 && take(ei) == 1, "R10 userspace delivery resumes: the client's UNMASK re-ASSERTs the held raise");
+        check(UNMASK() == 0 && take(ei) == 1, "R10 userspace delivery resumes: the client's UNMASK re-ASSERTs the held "
+              "raises (R9b's included)");
         usleep(100000);
         {
             struct pollfd q = { rfd, POLLIN, 0 };
@@ -1874,6 +1881,34 @@ static void part_d(void)
           "(the split DISPLAY/STAMPS level gives qdev-host the exact GPU level; B'' covers the mapper)");
 }
 
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE R2 (ruling 20261221T162658Z item 1), pure state: the client's explicit MASK (QEMU
+ * vfio_intx_disable_kvm, sent before it removes the old irqfd) is distinct from the automask of an ASSERT.  A raise
+ * re-drives only an automasked assertion; under an explicit MASK it is held for the UNMASK, which clears the explicit
+ * mask and delivers the pending causes. */
+static void part_msk(void)
+{
+    PvgIntx x;
+
+    printf("== MSK: explicit client MASK vs automask (D-INTX-EXTERNAL-LEVEL-OVERWRITE R2)\n");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_raise(&x);                              /* ASSERT, automasked */
+    check(pvg_intx_raise(&x) && x.redrives == 1, "MSK1 automasked assertion: a raise re-drives (part A)");
+    (void)pvg_intx_set_mask(&x, true);                     /* the client's MASK while asserted */
+    check(!pvg_intx_raise(&x) && x.redrives == 1 && x.held == 2 && x.asserted && x.asserts == 1,
+          "MSK2 explicit MASK while asserted: the raise is held, no re-drive, the state kept");
+    check(pvg_intx_set_mask(&x, false) && x.asserts == 2 && x.asserted,
+          "MSK3 UNMASK: the held, unread GPU cause re-asserts (delivered)");
+    check(pvg_intx_raise(&x) && x.redrives == 2, "MSK4 after the UNMASK the new assertion is automasked: a raise "
+          "re-drives again");
+    pvg_intx_reset(&x);
+    (void)pvg_intx_set_mask(&x, true);                     /* MASK, line down */
+    check(!pvg_intx_raise(&x) && !x.asserted && x.asserts == 0, "MSK5 explicit MASK, line down: the raise is held");
+    check(pvg_intx_set_mask(&x, false) && x.asserts == 1, "MSK6 UNMASK delivers it");
+    (void)pvg_intx_set_mask(&x, true);
+    pvg_intx_reset(&x);
+    check(pvg_intx_raise(&x) && x.asserts == 1, "MSK7 a line reset clears the explicit MASK: the next raise asserts");
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -1897,6 +1932,7 @@ int main(int argc, char **argv)
     part_x_firstframe(argc > 1 ? argv[1] : dir);
     part_x_r4_masked_mapper(argc > 1 ? argv[1] : dir);
     part_d();
+    part_msk();
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
