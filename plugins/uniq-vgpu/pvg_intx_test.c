@@ -1874,6 +1874,105 @@ static void part_d(void)
           "(the split DISPLAY/STAMPS level gives qdev-host the exact GPU level; B'' covers the mapper)");
 }
 
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE B over the real libvfio-user eventfd: the timed re-drive of an assertion without
+ * an UNMASK, its cap, and no timed signal once the line is down (the clock is the test's ms counter). */
+static int rd_tick(Dev *d, uint64_t now_ms)
+{
+    int rc;
+
+    pthread_mutex_lock(&d->lock);
+    rc = pvg_irq_line_redrive_tick(&d->line, now_ms);
+    pthread_mutex_unlock(&d->lock);
+    return rc;
+}
+static int64_t rd_wait(Dev *d, uint64_t now_ms)
+{
+    int64_t w;
+
+    pthread_mutex_lock(&d->lock);
+    w = pvg_irq_line_redrive_wait_ms(&d->line, now_ms);
+    pthread_mutex_unlock(&d->lock);
+    return w;
+}
+static void part_rd(const char *dir)
+{
+    Dev *d = start_dev(PVG_IRQ_MODE_INTX, dir, "intx-redrive.sock");
+    Dev *m;
+    int ei = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), em = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    bool intx = false;
+    uint64_t sig = 0, t;
+    PvgIntxFail f;
+
+    printf("== RD: timed INTx re-drive (D-INTX-EXTERNAL-LEVEL-OVERWRITE B), period %d ms, cap %d\n",
+           PVG_INTX_REDRIVE_PERIOD_MS, PVG_INTX_REDRIVE_CAP);
+    check(TRIGGER(VFIO_PCI_INTX_IRQ_INDEX, ei) == 0, "RD0 SET_IRQS INTx eventfd");
+    check(rd_wait(d, 0) == -1 && rd_tick(d, 0) == 0 && take(ei) == 0, "RD1 line down: nothing to re-drive, no signal");
+    dev_raise(d, &intx);
+    check(intx && take(ei) == 1 && rd_wait(d, 1000) == 0, "RD2 raise: ASSERT; the timer wants its baseline now");
+    check(rd_tick(d, 1000) == 0 && take(ei) == 0 && rd_wait(d, 1000) == PVG_INTX_REDRIVE_PERIOD_MS,
+          "RD3 the first tick takes the baseline (no signal); next in one period");
+    check(rd_tick(d, 1000 + PVG_INTX_REDRIVE_PERIOD_MS - 1) == 0 && take(ei) == 0, "RD4 before the period: no signal");
+    check(rd_tick(d, 1000 + PVG_INTX_REDRIVE_PERIOD_MS) == 0 && take(ei) == 1 && x_line(d).intx.asserts == 1 &&
+              x_line(d).intx.asserted && x_line(d).intx.masked && x_line(d).intx.timed_redrives == 1,
+          "RD5 one period without an UNMASK: one timed signal, no new assert, the line state unchanged");
+    for (t = 1000 + 2 * PVG_INTX_REDRIVE_PERIOD_MS; t <= 60000; t += PVG_INTX_REDRIVE_PERIOD_MS) {
+        (void)rd_tick(d, t);
+        sig += take(ei);
+    }
+    check(sig == PVG_INTX_REDRIVE_CAP - 1 && x_line(d).intx.timed_redrives == PVG_INTX_REDRIVE_CAP &&
+              rd_wait(d, 60000) == -1,
+          "RD6 the cap: %llu more timed signals over 59 s (cap %d in all), then none and nothing to wait for",
+          (unsigned long long)sig, PVG_INTX_REDRIVE_CAP);
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
+    check(UNMASK() == 0 && take(ei) == 0 && !x_line(d).intx.asserted, "RD7 the causes read, UNMASK: down");
+    sig = 0;
+    for (t = 60000; t <= 70000; t += 10) {
+        (void)rd_tick(d, t);
+        sig += take(ei);
+    }
+    check(sig == 0 && rd_wait(d, 70000) == -1, "RD8 deasserted by the UNMASK: no timed signal over 10 s");
+    dev_raise(d, &intx);
+    check(take(ei) == 1 && rd_tick(d, 70000) == 0, "RD9 a new assertion re-arms (baseline at 70000)");
+    (void)rd(0, 0x1018, 4);
+    (void)rd(0, 0x1014, 4);
+    check(UNMASK() == 0 && take(ei) == 0, "RD10 serviced within the period: UNMASK, down");
+    sig = 0;
+    for (t = 70001; t <= 80000; t++) {
+        (void)rd_tick(d, t);
+        sig += take(ei);
+    }
+    check(sig == 0, "RD11 armed, then UNMASKed before its period: no timed signal afterwards");
+    dev_raise(d, &intx);
+    (void)take(ei);
+    (void)rd_tick(d, 80000);
+    f_fail(d, -EINVAL);
+    {
+        int rc = rd_tick(d, 80000 + PVG_INTX_REDRIVE_PERIOD_MS);
+        bool due = f_take(d, &f);
+
+        check(rc == -EINVAL && due && f.last_path == PVG_INTX_PATH_REDRIVE &&
+                  !strcmp(pvg_intx_path_name(f.last_path), "redrive"),
+              "RD12 a failed timed re-drive is recorded (path %s)", pvg_intx_path_name(f.last_path));
+    }
+    f_fail(d, 0);
+    stop_dev(d);
+    close(ei);
+
+    m = start_dev(PVG_IRQ_MODE_MSI, dir, "intx-redrive-msi.sock");
+    check(TRIGGER(VFIO_PCI_MSI_IRQ_INDEX, em) == 0, "RD13 irq=msi: SET_IRQS MSI eventfd");
+    dev_raise(m, &intx);
+    check(!intx && take(em) == 1, "RD14 irq=msi raise: one MSI");
+    sig = 0;
+    for (t = 0; t <= 5000; t += 10) {
+        sig += rd_tick(m, t) != 0;
+        sig += take(em);
+    }
+    check(sig == 0 && rd_wait(m, 5000) == -1, "RD15 irq=msi: the timed re-drive never signals (INTx only)");
+    stop_dev(m);
+    close(em);
+}
+
 int main(int argc, char **argv)
 {
     char dir[] = "/tmp/pvg-intx-test.XXXXXX";
@@ -1897,6 +1996,7 @@ int main(int argc, char **argv)
     part_x_firstframe(argc > 1 ? argv[1] : dir);
     part_x_r4_masked_mapper(argc > 1 ? argv[1] : dir);
     part_d();
+    part_rd(argc > 1 ? argv[1] : dir);
     rmdir(dir);
     printf("pvg_intx_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

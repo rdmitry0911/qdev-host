@@ -88,10 +88,46 @@ typedef struct PvgIntx {
     uint64_t asserts, reasserts, suppressed, held; /* counters for the device log */
     uint64_t redrives;                     /* D-INTX-EXTERNAL-LEVEL-OVERWRITE A: raises that signalled the trigger again
                                             * while asserted (a subset of held; the line state is unchanged) */
+    /* D-INTX-EXTERNAL-LEVEL-OVERWRITE B: the bounded timed re-drive of one assertion (pvg_intx_redrive_due) */
+    bool redrive_armed;                    /* the current assertion has a baseline */
+    uint64_t redrive_epoch;                /* asserts when it was armed: a new assertion re-arms */
+    uint64_t redrive_since_ms;             /* the baseline / the last timed re-drive (caller's monotonic ms) */
+    uint32_t redrive_ticks;                /* timed re-drives of this assertion (<= PVG_INTX_REDRIVE_CAP) */
+    uint64_t timed_redrives;               /* timed re-drives so far (log) */
 } PvgIntx;
 
 /* D-INTX-EXTERNAL-LEVEL-OVERWRITE part A is present (PvgIntx.redrives). */
 #define PVG_INTX_HAS_REDRIVE 1
+
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE part B: while an assertion has seen no UNMASK, the device drives its level again
+ * every PVG_INTX_REDRIVE_PERIOD_MS, at most PVG_INTX_REDRIVE_CAP times per assertion.  This covers an overwritten
+ * level that no later raise re-drives (part A).
+ *   - Over a high level the irqfd inject changes nothing (XNU/KVM model X-OVR5: no extra fire).  Its only cost is an
+ *     extra fire when it lands between the KVM EOI resampler and qdev-host's UNMASK (the A window).
+ *   - Period, lower bound: >= 60 x the mean assertion span of a healthy boot.  The r4e clean VM 105 boot made 207815
+ *     asserts in about 330 s, each closed by its UNMASK before the next, so the mean span is <= 1.6 ms.  The timer
+ *     therefore fires only on an assertion that stalled for at least 100 ms.
+ *   - Period, upper bound: a recovery well inside the guest's shortest interrupt-loss consequence on record.  The
+ *     stock GPU path stepped on 1 s completion timeouts when its interrupts stopped (L93 MAPPER-MAP-HANG E3, runtime).
+ *     The stock mapper waits 60 s and then wedges its ring (25G83 do_host_mapping_gated @0xfffffe0008502530, 0x3c s
+ *     commandSleep, no poll).  100 ms gives up to 10 attempts inside the first 1 s step.
+ *   - Cap 10 = those 10 attempts (1 s).  After that the assertion waits for its UNMASK, a new raise (part A) or a new
+ *     assertion, so a guest that legitimately leaves the vector unserviced costs at most 10 eventfd writes. */
+#define PVG_INTX_REDRIVE_PERIOD_MS 100
+#define PVG_INTX_REDRIVE_CAP 10
+
+/* Part B decision for one assertion at now_ms (caller's monotonic clock).
+ *   - Not asserted: disarms and returns false.
+ *   - A new assertion: the first call records the baseline.
+ *   - Otherwise: returns true (the caller signals the trigger) once PVG_INTX_REDRIVE_PERIOD_MS has passed since the
+ *     baseline or the last timed re-drive, at most PVG_INTX_REDRIVE_CAP times per assertion.
+ * The line state is never changed. */
+bool pvg_intx_redrive_due(PvgIntx *x, uint64_t now_ms);
+
+/* Milliseconds until pvg_intx_redrive_due() should next be called: 0 for a new assertion (take its baseline now, or
+ * the period has passed), the rest of the period otherwise, or -1 when it cannot return true without a new event
+ * (not asserted, or the cap reached). */
+int64_t pvg_intx_redrive_wait_ms(const PvgIntx *x, uint64_t now_ms);
 
 /* The state the client starts INTx in: line deasserted, source unmasked, no history. */
 void pvg_intx_reset(PvgIntx *x);
@@ -150,7 +186,8 @@ typedef int (*pvg_irq_trigger_fn)(void *host, uint32_t subindex);   /* qdp_host_
  * trigger-index change pvg_irq_line_is_intx() observes, in either direction (INTx enabled again restarts the INTx
  * state; INTx disabled or another route selected leaves it as it was).  A failure records the generation it
  * happened in. */
-enum { PVG_INTX_PATH_NONE = 0, PVG_INTX_PATH_RAISE = 1, PVG_INTX_PATH_UNMASK = 2, PVG_INTX_PATH_RELEASE = 3 };
+enum { PVG_INTX_PATH_NONE = 0, PVG_INTX_PATH_RAISE = 1, PVG_INTX_PATH_UNMASK = 2, PVG_INTX_PATH_RELEASE = 3,
+       PVG_INTX_PATH_REDRIVE = 4 /* D-INTX-EXTERNAL-LEVEL-OVERWRITE B: the timed re-drive */ };
 
 typedef struct PvgIntxFail {
     uint64_t total;            /* failed INTx triggers so far */
@@ -240,6 +277,16 @@ int pvg_irq_line_raise_cause(PvgIrqLine *l, uint32_t vector, bool *intx, bool gp
 /* The release of the device interrupts held over a guest memory map change: when pending, the held raise is made
  * now (vector 0, path RELEASE).  Returns the trigger's result, or 0 when nothing was pending (*intx = false). */
 int pvg_irq_line_release_pending(PvgIrqLine *l, bool pending, bool *intx);
+
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE B: the timed re-drive of the line at now_ms (monotonic ms).  INTx only: it does
+ * nothing unless the line is INTx (pvg_irq_line_is_intx) and pvg_intx_redrive_due() says so; then it signals the
+ * trigger through the failure record (path redrive).  Returns the trigger result, or 0 when nothing was signalled.
+ * The caller serializes it with every other call (irq_lock) and calls it only while device interrupts are open. */
+int pvg_irq_line_redrive_tick(PvgIrqLine *l, uint64_t now_ms);
+
+/* Milliseconds until the next pvg_irq_line_redrive_tick() can signal, or -1 when only a new event can make it
+ * (pvg_intx_redrive_wait_ms on an INTx line; -1 otherwise). */
+int64_t pvg_irq_line_redrive_wait_ms(const PvgIrqLine *l, uint64_t now_ms);
 
 /* Under the caller's lock: *snap (optional) = the failure state; clears log_pending.  True when a failure line is
  * due (the first of every episode, the first 10 of an episode, then every 60th). */

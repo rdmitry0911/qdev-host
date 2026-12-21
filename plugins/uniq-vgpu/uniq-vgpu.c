@@ -759,6 +759,9 @@ static void pvg_intx_state_cb(vfu_ctx_t *ctx, uint32_t start, uint32_t count, bo
     if (deferred && s->irq_gate == PVG_IRQ_HELD) {
         s->irq_pending = true;     /* held over a guest memory map change: the release raises it again */
     }
+    if (s->redrive_started) {
+        pthread_cond_signal(&s->redrive_cond);   /* B: a re-assert re-arms the timed re-drive, a deassert disarms it */
+    }
     fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
     pthread_mutex_unlock(&s->irq_lock);
     if (fail_due) {
@@ -799,6 +802,9 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
         mapper_refused_reads = s->irq_line.mapper_refused_reads;
         mapper_raise_ring_unchanged = s->irq_line.mapper_raise_ring_unchanged;
         fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
+        if (intx && s->redrive_started) {
+            pthread_cond_signal(&s->redrive_cond);   /* B: a new assertion arms the timed re-drive */
+        }
     } else if (gate == PVG_IRQ_HELD) {
         s->irq_pending = true;
     } else {
@@ -820,10 +826,10 @@ static void pvg_raise_irq_cause(void *ctx, uint32_t vector, bool gpu)
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: intx asserts=%" PRIu64 " reasserts=%" PRIu64
                     " held=%" PRIu64 " suppressed=%" PRIu64 " mapper_reasserts=%" PRIu64
                     " mapper_partial_reads=%" PRIu64 " mapper_refused_reads=%" PRIu64
-                    " mapper_raise_ring_unchanged=%" PRIu64 " redrives=%" PRIu64 "\n", (unsigned long)n,
-                    intx_state.asserts, intx_state.reasserts, intx_state.held, intx_state.suppressed,
+                    " mapper_raise_ring_unchanged=%" PRIu64 " redrives=%" PRIu64 " timed_redrives=%" PRIu64 "\n",
+                    (unsigned long)n, intx_state.asserts, intx_state.reasserts, intx_state.held, intx_state.suppressed,
                     mapper_reasserts, mapper_partial_reads, mapper_refused_reads, mapper_raise_ring_unchanged,
-                    intx_state.redrives);
+                    intx_state.redrives, intx_state.timed_redrives);
         } else if (gate == PVG_IRQ_OPEN) {
             pvg_log(s, "[uniq-vgpu-ml] raise_irq #%lu: msi_enabled=%d\n",
                     (unsigned long)n, rc == 0);
@@ -872,6 +878,9 @@ static void pvg_irq_release(PvgState *s)
         /* L93: the held raise goes through the line's release seam, which records a failed INTx trigger */
         (void)pvg_irq_line_release_pending(&s->irq_line, pending, &intx);
         fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
+        if (s->redrive_started) {
+            pthread_cond_signal(&s->redrive_cond);   /* B: the gate is open again */
+        }
     }
     pthread_mutex_unlock(&s->irq_lock);
     if (fail_due) {
@@ -884,7 +893,49 @@ static void pvg_irq_drop(PvgState *s)
     pthread_mutex_lock(&s->irq_lock);
     s->irq_gate = PVG_IRQ_DROP;
     s->irq_pending = false;
+    if (s->redrive_started) {
+        pthread_cond_signal(&s->redrive_cond);   /* B: the re-drive worker ends */
+    }
     pthread_mutex_unlock(&s->irq_lock);
+}
+
+/* D-INTX-EXTERNAL-LEVEL-OVERWRITE B (pvg-intx.h PVG_INTX_REDRIVE_PERIOD_MS): while device interrupts are open, an
+ * INTx assertion that has seen no UNMASK is driven again every period, at most PVG_INTX_REDRIVE_CAP times.  It sleeps
+ * until an assertion arms it (the raise, UNMASK and release paths signal redrive_cond), and it ends at
+ * PVG_IRQ_DROP.  Started only for irq= intx|auto; irq=msi has no such worker. */
+static void pvg_cond_timedwait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, int64_t ms);
+
+static void *pvg_intx_redrive_thread(void *opaque)
+{
+    PvgState *s = opaque;
+
+    pthread_mutex_lock(&s->irq_lock);
+    while (s->irq_gate != PVG_IRQ_DROP) {
+        int64_t wait = -1;
+        bool fail_due = false;
+        PvgIntxFail fail;
+
+        if (s->irq_gate == PVG_IRQ_OPEN) {
+            uint64_t now_ms = (uint64_t)(pvg_now_us() / 1000);
+
+            (void)pvg_irq_line_redrive_tick(&s->irq_line, now_ms);
+            fail_due = pvg_irq_line_take_fail_log(&s->irq_line, &fail);
+            wait = pvg_irq_line_redrive_wait_ms(&s->irq_line, now_ms);
+        }
+        if (fail_due) {
+            pthread_mutex_unlock(&s->irq_lock);
+            pvg_intx_fail_log(s, &fail);
+            pthread_mutex_lock(&s->irq_lock);
+            continue;
+        }
+        if (wait < 0) {
+            pthread_cond_wait(&s->redrive_cond, &s->irq_lock);
+        } else if (wait > 0) {
+            pvg_cond_timedwait_ms(&s->redrive_cond, &s->irq_lock, wait);
+        }
+    }
+    pthread_mutex_unlock(&s->irq_lock);
+    return NULL;
 }
 
 /* =========================================================== scanout
@@ -5054,6 +5105,10 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     pvg_apply_backing(s, &pvg_builtin_A);   /* boot backend A */
     pthread_mutex_init(&s->irq_lock, NULL);
     s->irq_gate = PVG_IRQ_DROP;   /* opened when setup returns */
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);   /* pvg_cond_timedwait_ms deadlines are monotonic */
+    pthread_cond_init(&s->redrive_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
     pthread_mutex_init(&s->cursor.lock, NULL);
     pthread_mutex_init(&s->loop_lock, NULL);
     pthread_cond_init(&s->loop_cond, NULL);
@@ -5136,6 +5191,19 @@ static int pvg_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env, 
     pthread_mutex_lock(&s->irq_lock);
     s->irq_gate = PVG_IRQ_OPEN;
     pthread_mutex_unlock(&s->irq_lock);
+    if (s->irq_mode != PVG_IRQ_MODE_MSI) {
+        /* D-INTX-EXTERNAL-LEVEL-OVERWRITE B: the timed INTx re-drive (irq= intx|auto only).  Without it the device
+         * still works with part A only (a re-drive at every raise while asserted); a start failure is logged. */
+        pthread_mutex_lock(&s->irq_lock);
+        s->redrive_started = pvg_start_thread(&s->redrive_thread, pvg_intx_redrive_thread, s, "agfx-intx-redrive") == 0;
+        if (s->redrive_started) {
+            pthread_detach(s->redrive_thread);   /* it ends by itself at PVG_IRQ_DROP; nothing joins it */
+        }
+        pthread_mutex_unlock(&s->irq_lock);
+        if (!s->redrive_started) {
+            pvg_log(s, "[uniq-vgpu-ml][WARN] intx: the timed re-drive worker did not start (re-drive at raises only)\n");
+        }
+    }
     pvg_atomic_set(&s->host_open, 1);
     /* DISP-D1 knob state, once, AFTER host_open: pvg_log() only enqueues, and pvg_log_sink() routes a line to the host log only
      * once host_open is set, so a line enqueued before it reached the host log or stderr depending on when the log thread drained

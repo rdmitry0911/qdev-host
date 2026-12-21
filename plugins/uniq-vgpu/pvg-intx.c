@@ -44,6 +44,45 @@ bool pvg_intx_raise_cause(PvgIntx *x, bool gpu)
     return false;                          /* a client MASK: no signal until its UNMASK */
 }
 
+bool pvg_intx_redrive_due(PvgIntx *x, uint64_t now_ms)
+{
+    if (!x->asserted) {
+        x->redrive_armed = false;          /* deasserted (UNMASK, cancel, reset): nothing to drive */
+        return false;
+    }
+    if (!x->redrive_armed || x->redrive_epoch != x->asserts) {
+        x->redrive_armed = true;           /* a new assertion: baseline now */
+        x->redrive_epoch = x->asserts;
+        x->redrive_since_ms = now_ms;
+        x->redrive_ticks = 0;
+        return false;
+    }
+    if (x->redrive_ticks >= PVG_INTX_REDRIVE_CAP || now_ms - x->redrive_since_ms < PVG_INTX_REDRIVE_PERIOD_MS) {
+        return false;
+    }
+    x->redrive_since_ms = now_ms;
+    x->redrive_ticks++;
+    x->timed_redrives++;
+    return true;
+}
+
+int64_t pvg_intx_redrive_wait_ms(const PvgIntx *x, uint64_t now_ms)
+{
+    uint64_t elapsed;
+
+    if (!x->asserted) {
+        return -1;
+    }
+    if (!x->redrive_armed || x->redrive_epoch != x->asserts) {
+        return 0;                          /* a new assertion: tick now to take its baseline */
+    }
+    if (x->redrive_ticks >= PVG_INTX_REDRIVE_CAP) {
+        return -1;
+    }
+    elapsed = now_ms - x->redrive_since_ms;
+    return elapsed >= PVG_INTX_REDRIVE_PERIOD_MS ? 0 : (int64_t)(PVG_INTX_REDRIVE_PERIOD_MS - elapsed);
+}
+
 bool pvg_intx_raise(PvgIntx *x)
 {
     return pvg_intx_raise_cause(x, true);  /* GPU cause (uniq-vgpu .raise_irq, apple-videotoolbox) */
@@ -275,6 +314,22 @@ int pvg_irq_line_release_pending(PvgIrqLine *l, bool pending, bool *intx)
     return pvg_irq_line_raise_from(l, 0, intx, PVG_INTX_PATH_RELEASE);
 }
 
+int pvg_irq_line_redrive_tick(PvgIrqLine *l, uint64_t now_ms)
+{
+    if (l->mode == PVG_IRQ_MODE_MSI || !pvg_irq_line_is_intx(l, NULL) || !pvg_intx_redrive_due(&l->intx, now_ms)) {
+        return 0;
+    }
+    return pvg_irq_line_note(l, l->trigger(l->host, 0), PVG_INTX_PATH_REDRIVE);
+}
+
+int64_t pvg_irq_line_redrive_wait_ms(const PvgIrqLine *l, uint64_t now_ms)
+{
+    if (l->mode == PVG_IRQ_MODE_MSI || l->index != VFU_DEV_INTX_IRQ) {
+        return -1;
+    }
+    return pvg_intx_redrive_wait_ms(&l->intx, now_ms);
+}
+
 bool pvg_irq_line_take_fail_log(PvgIrqLine *l, PvgIntxFail *snap)
 {
     bool due = l->fail.log_pending;
@@ -289,7 +344,7 @@ bool pvg_irq_line_take_fail_log(PvgIrqLine *l, PvgIntxFail *snap)
 const char *pvg_intx_path_name(int path)
 {
     return path == PVG_INTX_PATH_RAISE ? "raise" : path == PVG_INTX_PATH_UNMASK ? "unmask" :
-           path == PVG_INTX_PATH_RELEASE ? "release" : "none";
+           path == PVG_INTX_PATH_RELEASE ? "release" : path == PVG_INTX_PATH_REDRIVE ? "redrive" : "none";
 }
 
 const char *pvg_irq_line_route_name(const PvgIrqLine *l)

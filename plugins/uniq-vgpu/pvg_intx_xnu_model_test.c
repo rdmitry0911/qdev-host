@@ -308,6 +308,8 @@ static unsigned rnd(unsigned n)
 /* X-OVR2: while set, a high SPI level may be overwritten (QEMU KVM_IRQ_LINE 0) at any step that also allows device
  * events */
 static bool walk_overwrites;
+/* X-OVR6: overwrites still allowed after the device budget is spent (no later raise re-drives them) */
+static unsigned overwrite_tail;
 
 /* one random step; budget > 0: device events allowed.  Returns false at quiescence (nothing enabled). */
 static bool step(Model *m, unsigned *budget)
@@ -317,9 +319,9 @@ static bool step(Model *m, unsigned *budget)
     if (*budget) {
         cand[n++] = 0;
         cand[n++] = 1;
-        if (walk_overwrites && m->level) {
-            cand[n++] = 6;
-        }
+    }
+    if (walk_overwrites && m->level && (*budget || overwrite_tail)) {
+        cand[n++] = 6;
     }
     if (deliverable(m)) {
         cand[n++] = 2;
@@ -343,7 +345,12 @@ static bool step(Model *m, unsigned *budget)
     case 3: run_action(m, C_GPU); break;
     case 4: run_action(m, C_MAPPER); break;
     case 5: qdev_resample(m); break;
-    case 6: qemu_line_overwrite(m); break;
+    case 6:
+        qemu_line_overwrite(m);
+        if (!*budget) {
+            overwrite_tail--;
+        }
+        break;
     }
     return true;
 }
@@ -559,6 +566,110 @@ static void xovr3(void)
 #endif
 }
 
+#ifdef PVG_INTX_REDRIVE_PERIOD_MS
+/* X-OVR4: no timed signal once the line is deasserted -- a serviced interrupt (EOI, the cause read, UNMASK: down),
+ * also when the assertion's timer had been armed before its UNMASK. */
+static void xovr4(void)
+{
+    Model m;
+    uint64_t a0;
+
+    model_init(&m);
+    dev_gpu_event(&m);
+    model_tick(&m, 0);                       /* the assertion's baseline is taken */
+    model_tick(&m, PVG_INTX_REDRIVE_PERIOD_MS / 2);
+    cpu_take(&m);                            /* both IES disable; EOI; resample */
+    run_action(&m, C_GPU);                   /* the GPU action reads 0x1018 */
+    run_action(&m, C_MAPPER);
+    qdev_resample(&m);                       /* UNMASK: every cause read -> down */
+    a0 = m.asserts;
+    for (uint64_t t = PVG_INTX_REDRIVE_PERIOD_MS / 2; t <= 20000; t++) {
+        model_tick(&m, t);
+    }
+    CHECK(!m.line.intx.asserted && m.asserts == a0 && m.line.intx.timed_redrives == 0,
+          "X-OVR4 deasserted by its UNMASK (armed before it): no timed signal over 20 s (signals %llu, timed %llu)",
+          (unsigned long long)(m.asserts - a0), (unsigned long long)m.line.intx.timed_redrives);
+}
+
+/* X-OVR5: an assertion the guest never services (its vector hard-disabled): the timed re-drive stops at the cap; over
+ * the high level it causes no fire; the UNMASK then ends it. */
+static void xovr5(void)
+{
+    Model m;
+    uint64_t a0, f0;
+
+    model_init(&m);
+    m.enabled = false;                       /* GICD_ICENABLER: the guest does not take SPI 0x25 */
+    dev_gpu_event(&m);
+    a0 = m.asserts;
+    f0 = m.fires;
+    for (uint64_t t = 0; t <= 60000; t++) {
+        model_tick(&m, t);
+    }
+    CHECK(m.asserts - a0 == PVG_INTX_REDRIVE_CAP && m.line.intx.timed_redrives == PVG_INTX_REDRIVE_CAP &&
+              m.line.intx.asserts == 1 && m.line.intx.asserted && m.fires == f0,
+          "X-OVR5 unserviced assertion: %llu timed signals over 60 s (cap %d), no new assert, no fire",
+          (unsigned long long)(m.asserts - a0), PVG_INTX_REDRIVE_CAP);
+    m.enabled = true;
+    f0 = m.fires;
+    m.level = true;                          /* the level the last re-drive set (no overwrite) */
+    for (uint64_t t = 60001; t <= 61000; t++) {
+        model_tick(&m, t);
+    }
+    CHECK(m.fires == f0 && m.line.intx.timed_redrives == PVG_INTX_REDRIVE_CAP,
+          "X-OVR5b the cap holds while the line stays asserted (no further timed signal)");
+    (void)drain(&m);
+    a0 = m.asserts;
+    for (uint64_t t = 61001; t <= 70000; t++) {
+        model_tick(&m, t);
+    }
+    CHECK(!m.line.intx.asserted && !lost_gpu(&m) && m.asserts == a0,
+          "X-OVR5c serviced after the vector is enabled again (UNMASK: down): no timed signal afterwards");
+}
+
+/* X-OVR6: X-OVR2's walks with the model clock running (1 ms per step) and the timed re-drive ticking: still no loss,
+ * fires <= 4 x raises, timed re-drives <= CAP x assertions. */
+static void xovr6(unsigned seeds, unsigned raises)
+{
+    unsigned lost = 0, over = 0, cap_over = 0, unbounded = 0;
+    uint64_t ttimed = 0, tf = 0, tr = 0;
+
+    for (unsigned s = 1; s <= seeds; s++) {
+        Model m;
+        unsigned budget = raises, steps = 0;
+        uint64_t t = 0;
+
+        rng = 0x9e3779b97f4a7c15ull * s + 0x0c6ull;
+        model_init(&m);
+        walk_overwrites = true;
+        overwrite_tail = 3;                  /* up to 3 overwrites after the last raise: only the timer recovers */
+        while (++steps < 200000) {
+            model_tick(&m, t++);
+            if (!step(&m, &budget)) {
+                if (!m.line.intx.asserted) {
+                    break;                   /* quiescent and nothing for the timer */
+                }
+                t += PVG_INTX_REDRIVE_PERIOD_MS;   /* idle: let the timer run */
+            }
+        }
+        walk_overwrites = false;
+        overwrite_tail = 0;
+        unbounded += steps >= 200000;
+        lost += lost_mapper(&m) || lost_gpu(&m);
+        over += m.fires > 4 * m.raises;
+        cap_over += m.line.intx.timed_redrives > (uint64_t)PVG_INTX_REDRIVE_CAP * m.line.intx.asserts;
+        ttimed += m.line.intx.timed_redrives;
+        tf += m.fires;
+        tr += m.raises;
+    }
+    printf("X-OVR6 %u walks x %u raises, clocked: raises %llu, fires %llu, timed redrives %llu\n", seeds, raises,
+           (unsigned long long)tr, (unsigned long long)tf, (unsigned long long)ttimed);
+    CHECK(lost == 0 && over == 0 && cap_over == 0 && unbounded == 0, "X-OVR6 clocked walks with overwrites and the "
+          "timed re-drive: nothing unread at quiescence (%u lost), fires <= 4 x raises (%u over), timed <= cap x "
+          "assertions (%u over), %u unbounded", lost, over, cap_over, unbounded);
+}
+#endif
+
 int main(void)
 {
 #ifdef PVG_MODEL_MAIN
@@ -572,6 +683,11 @@ int main(void)
     xovr1(500);
     xovr2(3000, 40);
     xovr3();
+#ifdef PVG_INTX_REDRIVE_PERIOD_MS
+    xovr4();
+    xovr5();
+    xovr6(3000, 40);
+#endif
     printf("pvg_intx_xnu_model_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -607,6 +607,11 @@ typedef struct PvgState {
      * guest enables it).  irq_line (pvg-intx.h) is under irq_lock. */
     int irq_mode;
     PvgIrqLine irq_line;
+    /* D-INTX-EXTERNAL-LEVEL-OVERWRITE B: the timed re-drive worker (irq= intx|auto only), waits on redrive_cond under
+     * irq_lock; it ends once the gate is PVG_IRQ_DROP (teardown, lost client) */
+    pthread_cond_t redrive_cond;
+    pthread_t redrive_thread;
+    bool redrive_started;
 
     /* device loop: the fork's main-loop BH plane */
     pthread_t loop_thread;
