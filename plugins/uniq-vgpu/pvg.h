@@ -65,6 +65,10 @@ void qmu_vk_consume_current_frame_signal(struct qmu_vulkan_ctx *ctx);
  * compile-time __typeof__ uses, uniq-vgpu.so carries no direct link-time
  * dependency on any routed symbol: the base instance is bound explicitly by
  * dlopen("libmlapi.so") at setup, and every reload target by dlmopen(NEWLM). */
+/* D-REPORT-DEVLOST-BLIND (lane L176): qmu_suspend_state_capabilities() bit of a library whose Session closes after a
+ * native device loss (QMetal QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE, LOST-DEVICE-DRAIN); reported as lost_device_close=1,
+ * which qdev-host's reload admission requires before it reloads a device whose report says device_lost=1 */
+#define PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE 2u
 struct pvg_qmu_vt {
     __typeof__(qmu_create_extended)                                   *create_extended;
     __typeof__(qmu_destroy)                                           *destroy;
@@ -157,7 +161,9 @@ struct pvg_qmu_vt {
     int (*suspend_state_validate)(const void *blob, size_t length, uint32_t *error_code);
     void (*suspend_state_free)(void *blob);   /* the blob's owning instance releases it */
     /* bit0: finishSuspend flushes every GPU-written resource to its guest backing
-     * (reference flushResources).  Absent = no flush. */
+     * (reference flushResources).  Absent = no flush.
+     * bit1 (PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE): a Session whose native device is lost still closes (every
+     * pending job, fence and stamp completes or fails within a bound).  Absent = a lost Session's stop may hang. */
     uint32_t (*suspend_state_capabilities)(void);
     /* D-RELOAD-RESIDUE: joins the instance's process-lifetime threads after its
      * last Session was destroyed.  Absent on an older build -> the retired

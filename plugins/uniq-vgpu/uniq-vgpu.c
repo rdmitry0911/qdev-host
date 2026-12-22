@@ -8401,14 +8401,20 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
             n += (uint32_t)g_snprintf(kept + n, sizeof kept - n, " slot%u_kept=%s", k, name[r]);
         }
     }
+    /* D-REPORT-DEVLOST-BLIND (lane L176 U1b): lost_device_close=0|1, the live library's capability that its Session
+     * closes after a native device loss (PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE), a structured token right after
+     * device_available (before state_handover, so the documented "handover_flush, then the intx_* tokens" order holds);
+     * qdev-host refuses a reload of a device whose device_lost=1 (the gpu tokens) without it, before the QMP stop */
+    const uint32_t caps = pvg_qvt && pvg_qvt->suspend_state_capabilities ? pvg_qvt->suspend_state_capabilities() : 0;
     g_snprintf(buf, len,
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p device_available=%d"
-               " state_handover=%d handover_flush=%d%s %s %s path=%s %s banner='%s' last_reload_error='%s'",
+               " lost_device_close=%d state_handover=%d handover_flush=%d%s %s %s path=%s %s banner='%s'"
+               " last_reload_error='%s'",
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,
-               handover ? 1 : 0,
-               (handover && pvg_qvt->suspend_state_capabilities && (pvg_qvt->suspend_state_capabilities() & 1u)) ? 1 : 0,
+               (caps & PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE) ? 1 : 0,
+               handover ? 1 : 0, (handover && (caps & 1u)) ? 1 : 0,
                kept, intx, gpu, path, irq, s->backend_banner, s->last_reload_error);
     pthread_mutex_unlock(&s->backing_lock);
     return buf;

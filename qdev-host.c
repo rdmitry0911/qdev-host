@@ -2888,16 +2888,40 @@ static void ctl_command(ctl_t *c, char *line)
          * admission as before.  The reply says "(recovery)".
          * r2: the hand-over fields are read the same way (exactly one state_handover=1 / handover_flush=1 in the
          * prefix); a strstr over the whole report took a word of the path or the quoted text, or one of two fields. */
-        bool handover = false, handover_flush = false, recovery = false;
+        /* D-REPORT-DEVLOST-BLIND (lane L176 U1b; the 2026-12-22 VM103 incident): a backend whose live Session's
+         * native device is lost (uniq-vgpu: device_lost=1, QMetal's loss latch from query_identity) cannot close
+         * that Session unless its library reports lost_device_close=1 (the Session's close drains every pending job,
+         * fence and stamp of a lost device): the old Session's stop waits for work the lost device never completes.
+         * On 12-22 such a reload stopped the guest's vCPUs over QMP and deadlocked in that stop, the guest left
+         * paused.  Every reload of such a device (plain, --reset, either --allow-*, --vm-paused, attached or not)
+         * stops the old Session, so each is refused here, before the QMP stop, and never reaches the plugin.  The
+         * structured prefix only (plugin_report_field); fail closed: a duplicate device_lost counts as lost, and
+         * only exactly one lost_device_close=1 admits.  device_lost=0, =?, or no token (a backend without the
+         * identity table) is admitted as before. */
+        bool handover = false, handover_flush = false, recovery = false, native_lost = false;
         if (abi >= 4 && v2.backend_report) {
             char rep[BACKEND_REPORT_MAX];
             if (v2.backend_report(priv, rep, sizeof(rep))) {
+                const char *lv;
+                size_t llen;
+                const unsigned nl = plugin_report_field(rep, "device_lost", &lv, &llen);
+                native_lost = (nl > 1 || (nl == 1 && llen == 1 && *lv == '1')) &&
+                              !plugin_report_field_is(rep, "lost_device_close", "1");
                 recovery = plugin_report_field_is(rep, "device_available", "0");
                 if (attached && !(flags & QDP_RELOAD_RESET)) {
                     handover = plugin_report_field_is(rep, "state_handover", "1");
                     handover_flush = handover && plugin_report_field_is(rep, "handover_flush", "1");
                 }
             }
+        }
+        if (native_lost) {
+            LOG("reload %s refused: the backend's native device is lost (device_lost=1) and its library cannot close "
+                "a Session after a device loss (no lost_device_close=1): the old Session's stop would hang%s; nothing "
+                "stopped, nothing reloaded", arg, attached ? " with the guest's vCPUs stopped" : "");
+            ctl_reply(c, "err reload refused: the backend's native device is lost (device_lost=1) and its library "
+                      "cannot close a Session after a device loss (no lost_device_close=1): the reload would hang in "
+                      "the old Session's stop%s; restart the device instead", attached ? " with the guest paused" : "");
+            return;
         }
         if (attached && handover && !handover_flush && !allow_unflushed && !allow_gpu_loss) {
             LOG("reload %s refused: a vfio-user client (guest) is attached and the backend hands the "
