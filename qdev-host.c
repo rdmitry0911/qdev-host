@@ -2914,6 +2914,19 @@ static void ctl_command(ctl_t *c, char *line)
                 }
             }
         }
+        /* Mode B of the lane L176 device-loss stand plan (coordinator 2026-12-22): QDEV_RELOAD_ADMIT_LOST=1 (exactly)
+         * in qdev-host's environment admits such a reload anyway, for the stop diagnostic whose subject is the old
+         * Session's stop on a lost device (its QMU_STOP_STAGE / PVG_STOP_STAGE lines name where it waits).  The rest
+         * of the admission is unchanged; a WARN line names the override.  Never set outside that run. */
+        if (native_lost) {
+            const char *admit = getenv("QDEV_RELOAD_ADMIT_LOST");
+            if (admit && strcmp(admit, "1") == 0) {
+                LOG("reload %s: WARN QDEV_RELOAD_ADMIT_LOST=1 admits the reload of a lost native device "
+                    "(device_lost=1, no lost_device_close=1) for a stop diagnostic: the old Session's stop may hang%s",
+                    arg, attached ? " with the guest's vCPUs stopped" : "");
+                native_lost = false;
+            }
+        }
         if (native_lost) {
             LOG("reload %s refused: the backend's native device is lost (device_lost=1) and its library cannot close "
                 "a Session after a device loss (no lost_device_close=1): the old Session's stop would hang%s; nothing "
