@@ -639,7 +639,36 @@ static const char *t2_backend_report(void *priv, char *buf, size_t len)
     const char *h = getenv("T2_HANDOVER");
     const char *ix = getenv("T2_INTX_REPORT");
     const char *av = getenv("T2_AVAILABLE");
+    const char *dl = getenv("T2_DEVLOST");
     if (av && *av == 'n') return NULL;
+    if (dl && *dl && strchr("01ucdqpkC", *dl)) {
+        /* D-REPORT-DEVLOST-BLIND (lane L176 U1b, tools/test-reload-guard.sh): the uniq-vgpu layout of a Session with
+         * a flushed state hand-over (pvg_backend_report: state_handover, handover_flush, lost_device_close, the gpu
+         * tokens with device_lost, path=, the quoted values).  device_lost is the Session's native loss latch
+         * (QMetal query_identity), lost_device_close the live library's capability that its Session closes after a
+         * device loss.  0 = not lost; 1 = lost, no capability; u = device_lost=? (unknown); c = lost, capability;
+         * d = device_lost=0 then =1 (duplicate); q = device_lost=0, "device_lost=1" only quoted; p = device_lost=0,
+         * the path holds " device_lost=1 "; k = lost, lost_device_close=1 twice; C = lost, "lost_device_close=1"
+         * only quoted. */
+        const char *lost = "0", *cap = "0", *dup = "", *in_path = "", *banner = "test-v2-reload";
+
+        switch (*dl) {
+        case '1': lost = "1"; break;
+        case 'u': lost = "?"; break;
+        case 'c': lost = "1"; cap = "1"; break;
+        case 'd': dup = " device_lost=1"; break;
+        case 'q': banner = "quoted device_lost=1 text"; break;
+        case 'p': in_path = " device_lost=1 y"; break;
+        case 'k': lost = "1"; cap = "1 lost_device_close=1"; break;
+        case 'C': lost = "1"; banner = "quoted lost_device_close=1 text"; break;
+        }
+        snprintf(buf, len, "reloads=%u device_available=1 state_handover=1 handover_flush=1 lost_device_close=%s "
+                 "gpu_uuid=00000000-0300-0000-0000-000000000000 gpu_pci=0000:03:00.0 device_lost=%s%s "
+                 "reload_begin_ns=%llu reload_end_ns=%llu path=/x%s/t2-reload.so banner='%s' last_reload_error=''",
+                 t2_reloads, cap, lost, dup, (unsigned long long)t2_reload_begin_ns,
+                 (unsigned long long)t2_reload_end_ns, in_path, banner);
+        return buf;
+    }
     if (av && *av == 'k') {
         /* no path=: the structured prefix ends at the first quoted value, which holds the gate words */
         snprintf(buf, len, "reloads=%u state_handover=0 handover_flush=0 banner='quoted state_handover=1 "

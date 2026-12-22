@@ -1202,6 +1202,23 @@ static void ingress_cases(void)
                  strstr(rep, " state_handover=1 ") && inst_get(s, "stub_succ_identity_queries") == c + 1,
              "I-R the backend report: the successor's identity (%u queries) and state_handover=1",
              inst_get(s, "stub_succ_identity_queries") - c);
+    /* D-REPORT-DEVLOST-BLIND (lane L176 U1b): lost_device_close=0|1 is the live library's capability bit 1
+     * (qmu_suspend_state_capabilities), a structured token before path=; bit 0 stays handover_flush's alone */
+    {
+        static const struct { int caps; const char *lost_close, *flush; } lc[] = {
+            { 0, " lost_device_close=0 ", " handover_flush=0 " }, { 2, " lost_device_close=1 ", " handover_flush=0 " },
+            { 1, " lost_device_close=0 ", " handover_flush=1 " }, { 3, " lost_device_close=1 ", " handover_flush=1 " },
+        };
+        for (size_t i = 0; i < G_N_ELEMENTS(lc); i++) {
+            inst_set(s, "stub_succ_caps", lc[i].caps);
+            const bool got = pvg_backend_report(s, rep, sizeof rep) != NULL;
+            const char *at = got ? strstr(rep, lc[i].lost_close) : NULL, *path = got ? strstr(rep, " path=") : NULL;
+            rr_check(at && path && at < path && strstr(rep, lc[i].flush) && !strstr(at + 1, " lost_device_close="),
+                     "I-R the backend report with capabilities %d: exactly one%s before path=, and%s", lc[i].caps,
+                     lc[i].lost_close, lc[i].flush);
+        }
+        inst_set(s, "stub_succ_caps", 0);
+    }
     c = inst_get(s, "stub_succ_session_calls");
     pvg_atomic_set(&s->iosfc_bootstrap_active, 1);
     pvg_present_on_queue(s);

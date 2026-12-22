@@ -155,6 +155,73 @@ for m in q x p n l d e h H k; do
   result $? "T2_AVAILABLE=$m: plain and --reset refused (never reaching the plugin), the flag proceeds with no (recovery) mark"
   kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
 done
+
+# D-REPORT-DEVLOST-BLIND (lane L176 U1b; the 2026-12-22 VM103 incident): a Session whose native device is
+# lost (the report's device_lost=1, QMetal's loss latch) cannot close on a library without lost_device_close=1: its
+# reload stopped the guest's vCPUs over QMP and then deadlocked in the old Session's stop, the guest left paused.  Every
+# reload of such a device (plain, --reset, --allow-guest-gpu-loss, --vm-paused, attached or not) is refused BEFORE the
+# QMP stop and never reaches the plugin; a library that reports lost_device_close=1 is admitted as before.  Only the
+# structured prefix counts; a duplicate device_lost counts as lost, a duplicate lost_device_close as absent.
+dl_host() {   # dl_host NAME MODE [host args]: one qdev-host with T2_DEVLOST=MODE; sets PID, S, A, Q (fake QMP socket)
+  local name=$1 mode=$2; shift 2
+  mkdir -p "$RUN/$name"
+  S=$RUN/$name/dev.sock; A=$RUN/$name/ctl.sock; Q=$RUN/$name/qmp.sock
+  T2_DEVLOST=$mode timeout 120 $EXEC "$HOST" --plugin plugins/test-v2/test-v2-reload.so --socket "$S" --control "$A" \
+      -v "$@" > "$OUT/host-$name.log" 2>&1 &
+  PID=$!
+  for _ in $(seq 100); do [ -S "$S" ] && [ -S "$A" ] && break; sleep 0.1; done
+}
+LOST="err reload refused: the backend's native device is lost (device_lost=1)"
+dl_host dl1q 1 --vm-qmp "$RUN/dl1q/qmp.sock"
+step "device lost, guest attached, VM pausable over QMP: the reload is refused before the vCPU stop"
+timeout 60 $CL "$S" info qmpfake "$Q" 0 \
+    ctl "$A" "$LOST" "reload /x/l-1.so" \
+    ctl "$A" "ok reloads=0 " backend \
+    > "$OUT/devlost-qmp.client.log" 2>&1
+result $? "device_lost=1: the plain hand-over reload is refused and never reaches the plugin (reloads=0)"
+! grep -q "stopped over QMP" "$OUT/host-dl1q.log"
+result $? "host log: no QMP stop was issued for the refused reload"
+grep -q "reload /x/l-1.so refused: the backend's native device is lost (device_lost=1)" "$OUT/host-dl1q.log"
+result $? "host log names the device-lost refusal"
+kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+dl_host dlcq c --vm-qmp "$RUN/dlcq/qmp.sock"
+step "device lost, the library reports lost_device_close=1: the reload is admitted through the QMP stop (control)"
+timeout 60 $CL "$S" info qmpfake "$Q" 0 \
+    ctl "$A" "ok reloaded /x/l-2.so (vCPUs stopped " "reload /x/l-2.so" \
+    qmpcheck "$A" 1 \
+    > "$OUT/devlost-cap-qmp.client.log" 2>&1
+result $? "device_lost=1 lost_device_close=1: one QMP stop / cont, the reload reaches the plugin"
+kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+dl_host dl1 1
+step "device lost, no capability: every reload form refused, attached or not"
+timeout 60 $CL - ctl "$A" "$LOST" "reload /x/l-3.so" \
+    ctl "$A" "$LOST" "reload /x/l-3.so --reset --allow-guest-gpu-loss" \
+    ctl "$A" "ok reloads=0 " backend > "$OUT/devlost-detached.client.log" 2>&1
+result $? "detached: plain and --reset --allow-guest-gpu-loss refused (reloads=0)"
+timeout 60 $CL "$S" info dma \
+    ctl "$A" "$LOST" "reload /x/l-4.so --vm-paused" \
+    ctl "$A" "$LOST" "reload /x/l-4.so --reset --allow-guest-gpu-loss --vm-paused" \
+    ctl "$A" "$LOST" "reload /x/l-4.so --allow-unflushed --vm-paused" \
+    ctl "$A" "ok reloads=0 " backend > "$OUT/devlost-attached.client.log" 2>&1
+result $? "attached: --vm-paused, --reset --allow-guest-gpu-loss and --allow-unflushed refused (reloads=0)"
+kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+declare -A dlwhy=([0]="not lost" [u]="device_lost=? (unknown)" [c]="lost, lost_device_close=1"
+  [q]="device_lost=1 only quoted" [p]="the path holds device_lost=1" [d]="duplicate device_lost=0 / =1"
+  [k]="lost, duplicate lost_device_close=1" [C]="lost, lost_device_close=1 only quoted")
+for m in 0 u c q p d k C; do
+  dl_host "dl$m" "$m"
+  case $m in
+    0|u|c|q|p) step "T2_DEVLOST=$m (${dlwhy[$m]}): the reload is admitted as before"
+       timeout 60 $CL "$S" info dma ctleq "$A" "ok reloaded /x/a-$m.so" "reload /x/a-$m.so --vm-paused" \
+           ctl "$A" "ok reloads=1 " backend > "$OUT/devlost-$m.client.log" 2>&1
+       result $? "T2_DEVLOST=$m: admitted, reaches the plugin" ;;
+    *) step "T2_DEVLOST=$m (${dlwhy[$m]}): refused, fail closed"
+       timeout 60 $CL "$S" info dma ctl "$A" "$LOST" "reload /x/a-$m.so --vm-paused" \
+           ctl "$A" "ok reloads=0 " backend > "$OUT/devlost-$m.client.log" 2>&1
+       result $? "T2_DEVLOST=$m: refused, never reaches the plugin" ;;
+  esac
+  kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+done
 rm -rf "$RUN"
 echo "overall: $([ $rc = 0 ] && echo PASS || echo FAIL)" | tee -a "$OUT/summary.txt"
 exit $rc

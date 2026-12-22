@@ -361,6 +361,11 @@ static const struct stub_physical_gpu gpu_peer = {
     .query_identity = gpu_query_identity,
 };
 EXPORT const struct stub_physical_gpu *qmu_get_private_physical_gpu_v1(void) { return &gpu_peer; }
+/* D-REPORT-DEVLOST-BLIND (lane L176 U1b): the suspend/resume port's capability bits (QMetal qmu_suspend_state_
+ * capabilities), set by the test: stub_succ_caps (bit0 flushes resources, bit1 a lost Session closes; 0 by default,
+ * the bits of a library without the export) */
+EXPORT int stub_succ_caps;
+EXPORT uint32_t qmu_suspend_state_capabilities(void) { return (uint32_t)stub_succ_caps; }
 #endif
 
 #ifdef STUB_SUCC_SUSPEND
