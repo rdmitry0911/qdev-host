@@ -2284,6 +2284,44 @@ static void served(const char *id, qmu_status status, const char *what, const ch
              log_count(s, line));
 }
 
+/* SD-1 PVG_STOP_STAGE (LOST-DEVICE-DRAIN diagnostic, lane L176, coordinator GO 2026-12-22): the reload's stop and
+ * teardown name each of their steps, in order, so a wedged reload's last line names the wait it stays in (the Session's
+ * quiesce, a worker join, the destroy).  Driver: a --reset reload of a device whose workers a first reload started. */
+static void stop_diag_cases(void)
+{
+    static const char *const order[] = {
+        "PVG_STOP_STAGE stage=session_quiesce", "PVG_STOP_STAGE stage=session_quiesce_returned status=0",
+        "PVG_STOP_STAGE stage=present_join", "PVG_STOP_STAGE stage=render_join thread=0",
+        "PVG_STOP_STAGE stage=workers_stopped", "PVG_STOP_STAGE stage=teardown_begin",
+        "PVG_STOP_STAGE stage=session_destroy", "PVG_STOP_STAGE stage=session_destroyed",
+        "PVG_STOP_STAGE stage=teardown_done",
+    };
+    PvgState *s = reload_device();
+    unsigned mark;
+    int rc, at = -1;
+    bool ordered = true;
+
+    rc = pvg_backend_reload(s, lib_plain, 1);
+    rr_check(rc == 0 && s->present_started && s->render_started, "SD-1 setup: a reload starts the workers (%d)", rc);
+    mark = log_len(s);
+    rc = pvg_backend_reload(s, lib_plain, 1);
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+        const int next = log_find(s, at < 0 ? mark : (unsigned)at + 1, order[i]);
+
+        if (next < 0) {
+            printf("SD-1 missing after line %d: %s\n", at, order[i]);
+            ordered = false;
+            break;
+        }
+        at = next;
+    }
+    rr_check(rc == 0 && ordered, "SD-1 the reload's stop and teardown name their steps in order (reload %d)", rc);
+    rr_check(log_count_from(s, mark, "PVG_STOP_STAGE stage=render_join thread=") == PVG_RENDER_THREADS,
+             "SD-1 one render_join line per render worker (%u, want %d)",
+             log_count_from(s, mark, "PVG_STOP_STAGE stage=render_join thread="), PVG_RENDER_THREADS);
+    reload_device_end(s);
+}
+
 int main(int argc, char **argv)
 {
     char path[PATH_MAX], dir[PATH_MAX], real[PATH_MAX];
@@ -2340,6 +2378,7 @@ int main(int argc, char **argv)
     autonomous_cases();
     worker_cases();
     dispatch_cases();
+    stop_diag_cases();
 
     vfu_destroy_ctx(ctx);   /* removes its socket */
     printf("pvg_reset_rearm_test: %u checks, %u failed\n", rr_checks, rr_failures);
