@@ -7192,8 +7192,19 @@ __attribute__((visibility("default"))) int uniq_vgpu_test_slot_event(unsigned po
  * the uniq-vgpu-side owner bookkeeping.  The leak is within the accepted trade
  * (the old instance and its host owners stay mapped for the life of the
  * process); pvg_create_session rebuilds fresh owners on the new instance. */
+/* PVG_STOP_STAGE (LOST-DEVICE-DRAIN diagnostic, apple-virgl lane L176, coordinator GO 2026-12-22): one INFO line per
+ * step of the reload's stop (pvg_stop_phase_reversible) and teardown (pvg_reload_teardown).  Behaviour-neutral: a log
+ * line only.  The VM103 2026-12-22 reload logged nothing after QMetal's "QUARANTINE_CLOSE where=stop": a wait inside
+ * the Session's quiesce (QMetal's QMU_STOP_STAGE / QMU_STOP_WAIT lines name it) and a wait of ours after it (the
+ * present / render worker joins, the teardown) were indistinguishable.  DETAIL: "" or " key=value". */
+static void pvg_stop_stage(PvgState *s, const char *stage, const char *detail)
+{
+    pvg_log(s, "[uniq-vgpu-ml][reload] PVG_STOP_STAGE stage=%s%s\n", stage, detail ? detail : "");
+}
+
 static void pvg_reload_teardown(PvgState *s)
 {
+    pvg_stop_stage(s, "teardown_begin", NULL);
     /* stop host-side capture producers so no callback races the destroy */
     agfx_eeee_native_context_stop_acquiring(s->ordinary_task_memory_context);
     agfx_ordinary_physical_context_stop(s->ordinary_physical_context);
@@ -7211,8 +7222,10 @@ static void pvg_reload_teardown(PvgState *s)
     /* foundation step 5: the clean full teardown (workers joined, VkDevice gone).  D-TEARDOWN: no DISP-D1 destination
      * call is in progress or made while the context and its destination cache are destroyed. */
     pvg_scanout_d1_close(s);
+    pvg_stop_stage(s, "session_destroy", NULL);
     qmu_destroy(s->qmu_dev);
     s->qmu_dev = NULL;
+    pvg_stop_stage(s, "session_destroyed", NULL);
     pvg_scanout_d1_open(s);
 
     /* D-RELOAD-RESIDUE: the destroyed instance keeps nothing running.  A reload
@@ -7254,6 +7267,7 @@ static void pvg_reload_teardown(PvgState *s)
     pvg_scanout_clear_sleep(s, "reload");               /* DISP-SLEEP-HANDLER-01 R3: the new Session starts awake */
     pvg_atomic_set(&s->pending_frames, 0);
     memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
+    pvg_stop_stage(s, "teardown_done", NULL);
 }
 
 /* Reversible mirror of pvg_stop_phase: stop uniq-vgpu's present/render workers
@@ -7273,13 +7287,21 @@ static int pvg_stop_phase_reversible(PvgState *s)
     pthread_cond_signal(&s->present_cond);
     pthread_mutex_unlock(&s->present_lock);
 
+    pvg_stop_stage(s, "session_quiesce", NULL);
     status = qmu_session_quiesce_host_callback_producers_deferred(s->qmu_dev);
+    {
+        char detail[32];
+
+        snprintf(detail, sizeof detail, " status=%d", (int)status);
+        pvg_stop_stage(s, "session_quiesce_returned", detail);
+    }
     qmu_session_rethrow_quiesce(s->qmu_dev);
     if (status != QMU_OK) {
         pvg_log(s, "[uniq-vgpu-ml][reload][ERROR] quiesce producers status=%d\n", (int)status);
         return -EIO;
     }
 
+    pvg_stop_stage(s, "present_join", s->present_started ? NULL : " started=0");
     pthread_mutex_lock(&s->present_lock);
     s->present_worker_stop = true;
     pthread_cond_signal(&s->present_cond);
@@ -7298,10 +7320,15 @@ static int pvg_stop_phase_reversible(PvgState *s)
         pthread_cond_broadcast(&s->render_cond);
         pthread_mutex_unlock(&s->render_lock);
         for (int i = 0; i < PVG_RENDER_THREADS; i++) {
+            char detail[32];
+
+            snprintf(detail, sizeof detail, " thread=%d", i);
+            pvg_stop_stage(s, "render_join", detail);
             pthread_join(s->render_threads[i], NULL);
         }
         s->render_started = false;
     }
+    pvg_stop_stage(s, "workers_stopped", NULL);
     return 0;
 }
 
