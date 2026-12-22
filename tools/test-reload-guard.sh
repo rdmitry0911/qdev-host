@@ -166,7 +166,7 @@ dl_host() {   # dl_host NAME MODE [host args]: one qdev-host with T2_DEVLOST=MOD
   local name=$1 mode=$2; shift 2
   mkdir -p "$RUN/$name"
   S=$RUN/$name/dev.sock; A=$RUN/$name/ctl.sock; Q=$RUN/$name/qmp.sock
-  T2_DEVLOST=$mode timeout 120 $EXEC "$HOST" --plugin plugins/test-v2/test-v2-reload.so --socket "$S" --control "$A" \
+  env ${DL_ENV:-} T2_DEVLOST=$mode timeout 120 $EXEC "$HOST" --plugin plugins/test-v2/test-v2-reload.so --socket "$S" --control "$A" \
       -v "$@" > "$OUT/host-$name.log" 2>&1 &
   PID=$!
   for _ in $(seq 100); do [ -S "$S" ] && [ -S "$A" ] && break; sleep 0.1; done
@@ -222,6 +222,38 @@ for m in 0 u c q p d k C; do
   esac
   kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
 done
+# Mode B of the lane L176 device-loss stand plan (coordinator 2026-12-22): QDEV_RELOAD_ADMIT_LOST=1 in qdev-host's
+# environment admits the reload of a lost native device for the stop diagnostic (the old Session's stop is the subject
+# of the run), with a WARN line naming the override; everything after the device-lost refusal is unchanged (the QMP
+# stop, the plugin).  Exactly "1" only: any other value refuses as before; on a device that is not lost the override
+# changes nothing and logs nothing.
+ADMIT="QDEV_RELOAD_ADMIT_LOST=1 admits the reload of a lost native device"
+DL_ENV=QDEV_RELOAD_ADMIT_LOST=1 dl_host dlbq 1 --vm-qmp "$RUN/dlbq/qmp.sock"
+step "Mode B: device lost, QDEV_RELOAD_ADMIT_LOST=1: the reload is admitted through the QMP stop, with a WARN line"
+timeout 60 $CL "$S" info qmpfake "$Q" 0 \
+    ctl "$A" "ok reloaded /x/b-1.so (vCPUs stopped " "reload /x/b-1.so" \
+    qmpcheck "$A" 1 \
+    > "$OUT/devlost-admit-qmp.client.log" 2>&1
+result $? "QDEV_RELOAD_ADMIT_LOST=1, device_lost=1: one QMP stop / cont, the reload reaches the plugin"
+grep -q "reload /x/b-1.so: WARN $ADMIT" "$OUT/host-dlbq.log"
+result $? "host log names the override on the admitted reload"
+kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+for v in yes 0 11; do
+  DL_ENV="QDEV_RELOAD_ADMIT_LOST=$v" dl_host "dlb-$v" 1
+  step "Mode B: device lost, QDEV_RELOAD_ADMIT_LOST=$v: refused as before"
+  timeout 60 $CL "$S" info dma ctl "$A" "$LOST" "reload /x/b-2.so --vm-paused" \
+      ctl "$A" "ok reloads=0 " backend > "$OUT/devlost-admit-$v.client.log" 2>&1
+  result $? "QDEV_RELOAD_ADMIT_LOST=$v: refused, never reaches the plugin"
+  kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+done
+DL_ENV=QDEV_RELOAD_ADMIT_LOST=1 dl_host dlb0 0
+step "Mode B: device not lost, QDEV_RELOAD_ADMIT_LOST=1: admitted as before, no override line"
+timeout 60 $CL "$S" info dma ctleq "$A" "ok reloaded /x/b-3.so" "reload /x/b-3.so --vm-paused" \
+    ctl "$A" "ok reloads=1 " backend > "$OUT/devlost-admit-notlost.client.log" 2>&1
+result $? "QDEV_RELOAD_ADMIT_LOST=1, device_lost=0: admitted, reaches the plugin"
+! grep -q "$ADMIT" "$OUT/host-dlb0.log"
+result $? "host log: no override line when the device is not lost"
+kill -TERM "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
 rm -rf "$RUN"
 echo "overall: $([ $rc = 0 ] && echo PASS || echo FAIL)" | tee -a "$OUT/summary.txt"
 exit $rc
