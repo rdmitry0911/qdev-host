@@ -398,10 +398,70 @@ static void retired_off_close(dframes_t *f)
         off_close(f, c, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(c), CONN_GEN)));
     }
 }
-static gboolean close_later_cb(gpointer data)
+/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: the listener connections of receivers freed with their sink's off refused
+ * (dframes_free), kept until the caller reports the lessee's DRM fd closed (dframes_lessee_closed) - process-wide (one
+ * lessee file per qdev-disp at a time).  Each stays registered on the Listener path as a parked receiver: every call is
+ * answered (received and latched; a ScanoutMap's descriptor closed with its message), ScanoutMap / Scanout / Disable
+ * count as generations (U6b-2 R4), nothing is shown and no FetchReady is sent - so the producer, which may have had the
+ * slot released before, sees every later scanout it sends held (not refused: a refused re-pointing call would make it
+ * close the connection as an orphan, U6b-1 R5), and the Off at the lessee close names the last generation handled */
+typedef struct { uint32_t gen; guint ids[2]; } parked_rx_t;
+static GPtrArray *parked;
+static char *parked_tag;
+#define PARKED_KEY "uniq-vgpu-parked-rx"
+static void parked_call(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
+                        const gchar *method, GVariant *params, GDBusMethodInvocation *inv, gpointer data)
 {
-    conns_close_free(data);
-    return G_SOURCE_REMOVE;
+    parked_rx_t *p = data;
+    if (!g_strcmp0(method, "ScanoutMap") || !g_strcmp0(method, "Scanout") || !g_strcmp0(method, "Disable")) p->gen++;
+    g_dbus_method_invocation_return_value(inv, NULL);
+}
+static const GDBusInterfaceVTable parked_vtable = { parked_call, NULL, NULL, { 0 } };
+static void park(GDBusConnection *c, uint32_t gen)
+{
+    if (!parked) parked = g_ptr_array_new_with_free_func(g_object_unref);
+    parked_rx_t *p = g_new0(parked_rx_t, 1);
+    p->gen = gen;
+    GError *err = NULL;
+    p->ids[0] = g_dbus_connection_register_object(c, LISTENER_PATH, qemu_dbus_display1_listener_interface_info(),
+                                                  &parked_vtable, p, NULL, &err);
+    g_clear_error(&err);
+    p->ids[1] = g_dbus_connection_register_object(c, LISTENER_PATH, qemu_dbus_display1_listener_unix_map_interface_info(),
+                                                  &parked_vtable, p, NULL, &err);
+    g_clear_error(&err);
+    g_object_set_data_full(G_OBJECT(c), PARKED_KEY, p, g_free);
+    g_ptr_array_add(parked, c);
+}
+void dframes_lessee_closed(void)
+{
+    if (!parked || !parked->len) return;
+    const char *tag = parked_tag ? parked_tag : "";
+    fprintf(stderr, "qdev-disp %s: frames: the lessee's DRM fd is closed (its frame buffers removed, any plane scanning "
+                    "one disabled by the kernel): Off for %u listener connection(s) kept since a refused off\n", tag,
+            parked->len);
+    while (parked->len) {
+        GDBusConnection *c = g_ptr_array_steal_index(parked, 0);
+        parked_rx_t *p = g_object_get_data(G_OBJECT(c), PARKED_KEY);
+        uint32_t gen = 0;
+        if (p) {                          /* nothing handled after the Off (D-U6B-ORDERLY-CUSTODY-RACE): exports first */
+            for (int i = 0; i < 2; i++) if (p->ids[i]) g_dbus_connection_unregister_object(c, p->ids[i]);
+            gen = p->gen;
+        }
+        GError *err = NULL;
+        if (g_dbus_connection_is_closed(c)) {
+            fprintf(stderr, "qdev-disp %s: frames: Off(%u): the connection is already closed: not sent\n", tag, gen);
+            offs_unsent++;
+        } else if (!g_dbus_connection_emit_signal(c, NULL, LISTENER_PATH, CUSTODY_IFACE, "Off",
+                                                  g_variant_new("(u)", gen), &err)) {
+            fprintf(stderr, "qdev-disp %s: frames: Off(%u): %s: not sent\n", tag, gen, err->message);
+            offs_unsent++;
+        } else {
+            fprintf(stderr, "qdev-disp %s: frames: Off(%u) sent on a listener connection kept since a refused off\n",
+                    tag, gen);
+        }
+        g_clear_error(&err);
+        close_flushed(c);
+    }
 }
 static void unexport(gpointer skel, dframes_t *f);
 /* the listener connection out of the receiver (no export, no handler of ours on it); the reference is the caller's */
@@ -680,11 +740,23 @@ void dframes_free(dframes_t *f)
          * caller's kms_close removed the sink's imports and frame buffers (frames_stop, qdev-disp.c), from the loop
          * after this call returns.  R5: that close releases nothing - the producer (U6b-1 R5) keeps the slot held
          * (an orphan, D-U6B-ORPHAN-TERMINAL): the off this receiver could not establish is no terminal */
-        GPtrArray *later = g_ptr_array_new_with_free_func(g_object_unref);
-        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) g_ptr_array_add(later, lconn_detach(f));
-        while (f->retired->len) g_ptr_array_add(later, g_ptr_array_steal_index(f->retired, 0));
-        FLOG(f, "stopped with the slot's scanout off refused: its listener connection is closed after the sink");
-        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, close_later_cb, later, NULL);
+        /* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: kept open (no exports, no Off) until the caller reports the lessee's
+         * DRM fd closed: that close releases the lessee's file, whose frame buffers the kernel removes, disabling any
+         * plane scanning one (drm_file_free -> drm_fb_release) - the acknowledged off this refusal lacked; only then
+         * Off(its generation) and the close (dframes_lessee_closed).  Without that report it stays held, as before; a
+         * process exit closes it (the producer's L124 exit terminal) */
+        g_free(parked_tag);
+        parked_tag = g_strdup(f->tag);
+        if (f->lconn && !g_dbus_connection_is_closed(f->lconn)) {
+            const uint32_t gen = f->rx_gen;
+            park(lconn_detach(f), gen);
+        }
+        while (f->retired->len) {
+            GDBusConnection *c = g_ptr_array_steal_index(f->retired, 0);
+            park(c, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(c), CONN_GEN)));
+        }
+        FLOG(f, "stopped with the slot's scanout off refused: its listener connection is kept, with no Off, until the "
+                "lessee's DRM fd is closed");
     }
     conn_drop(f);
     frames_release(f);
