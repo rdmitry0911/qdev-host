@@ -29,6 +29,18 @@
  *   scaled mode the word is short of the pointer by (scale - 1) x hotspot (D-CURSOR-1X-EDGE residual).  The host maps
  *   the word it is given and invents no correction (CS-06).
  *
+ * SLOT-CURSOR-SPACE-01 (apple-virgl L177 D-SLOT-CURSOR-SPACE, analysis/20261223-L177-HDMI-SCALED-CURSOR-FIX-CANDIDATE.md):
+ * the same contract for a display slot k >= 1 (qdp v6 get_cursor_port).  Oracle additions:
+ * - a slot's word is its own display page's +0xe00 (the port's 0x1220 doorbell), written by the same stock guest code,
+ *   so it is in the pixels of the timing the guest selected for that display, and the slot scanout is the presented
+ *   surface (QMetal mode_change reports the surface size, qmu_vulkan.cpp present path), not the timing;
+ * - the guest never tells the host which timing it selected (arm64 25G83 set_digital_out_mode @0xfffffe00084df354 sets
+ *   only local properties; no display command carries a mode), so the plugin knows the timing exactly when the slot's
+ *   installed list is one mode (the VZ single-timing shape, VZMacGraphicsDisplayConfiguration); otherwise the word
+ *   passes through, as for port 0 without a plugin-installed single mode;
+ * - VM 104 (2026-12-23, osx): the TV's 3840x2160 timing with a 5120x2880 surface ("looks like 2560x1440"), presented by
+ *   qdev-disp scaled 5120x2880 -> 3840x2160; the native surface 3840x2160 is the timing (L152: words up to 3838,2158).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #define _GNU_SOURCE
@@ -114,15 +126,25 @@ static void define_glyph(PvgState *s, uint32_t w, uint32_t h, uint32_t hx, uint3
     pvg_cursor_glyph_bh(job);
 }
 
-/* the pointer get_cursor reports for page word (tx, ty): x + hot_x, y + hot_y */
+/* the port the reads go to: 0 = get_cursor (port 0), k >= 1 = get_cursor_port(k) (SLOT-CURSOR-SPACE-01) */
+static uint32_t read_port;
+
+/* the pointer get_cursor / get_cursor_port reports for page word (tx, ty): x + hot_x, y + hot_y */
 static bool pointer_at(PvgState *s, uint32_t tx, uint32_t ty, int32_t *px, int32_t *py, qdp_cursor *out)
 {
     qdp_cursor c;
 
     page_pos = (ty << 16) | (tx & 0xffffu);
-    pvg_update_cursor(s, 0);
-    if (!ops.get_cursor(s, &c) || !c.pixels) {
-        return false;
+    if (read_port) {
+        pvg_slot_update_cursor(s, read_port);
+        if (!ops.get_cursor_port(s, read_port, &c) || !c.pixels) {
+            return false;
+        }
+    } else {
+        pvg_update_cursor(s, 0);
+        if (!ops.get_cursor(s, &c) || !c.pixels) {
+            return false;
+        }
     }
     *px = c.x + (int32_t)c.hot_x;
     *py = c.y + (int32_t)c.hot_y;
@@ -159,6 +181,171 @@ static void every_pixel(PvgState *s, const char *id, uint32_t sw, uint32_t sh, u
     }
     check(!bad_y, "%s rows: all %u scanout rows from their mode pixels (first miss: row %u -> %d,%d)", id, sh, first_q,
           first_px, first_py);
+}
+
+/* a scanout LARGER than its fit (a downscaled surface, e.g. 5120x2880 shown in a 3840x2160 timing) has fewer mode
+ * pixels than scanout pixels, so not every scanout pixel has a word of its own; the oracle goes the other way: every
+ * mode pixel t inside the fit must come back as a scanout pixel p that the guest's own placement shows at t,
+ * x0 + round(p * fit / scan) == t (the guest's forward rule above), and inside the scanout (columns, then rows) */
+static void every_mode_pixel(PvgState *s, const char *id, uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                             uint32_t fit_w, uint32_t fit_h)
+{
+    unsigned bad_x = 0, bad_y = 0;
+    int32_t px, py, first_px = 0, first_py = 0;
+    uint32_t first_t = 0;
+
+    for (uint32_t t = x0; t < x0 + fit_w; t++) {
+        bool ok = pointer_at(s, t, y0, &px, &py, NULL) && px >= 0 && px < (int32_t)sw && py == 0 &&
+                  x0 + round_div((uint64_t)px * fit_w, sw) == t;
+        if (!ok && !bad_x++) { first_t = t; first_px = px; first_py = py; }
+    }
+    check(!bad_x, "%s columns: all %u mode columns map to a scanout column the guest shows there (first miss: mode "
+          "column %u -> %d,%d)", id, fit_w, first_t, first_px, first_py);
+    for (uint32_t t = y0; t < y0 + fit_h; t++) {
+        bool ok = pointer_at(s, x0, t, &px, &py, NULL) && px == 0 && py >= 0 && py < (int32_t)sh &&
+                  y0 + round_div((uint64_t)py * fit_h, sh) == t;
+        if (!ok && !bad_y++) { first_t = t; first_px = px; first_py = py; }
+    }
+    check(!bad_y, "%s rows: all %u mode rows map to a scanout row the guest shows there (first miss: mode row %u -> "
+          "%d,%d)", id, fit_h, first_t, first_px, first_py);
+}
+
+/* ---- SLOT-CURSOR-SPACE-01 fixture: slot 1 of a two-port device, its scanout as the production get_scanout_port hands
+ * it to the host (front buffer 0, already held: no reap), its installed list s->slots[1] (what pvg_display_attach
+ * installed), its glyph through the production device-loop job */
+static void slot_init(PvgState *s)
+{
+    s->display_ports = 2;
+    s->slot_frames = true;
+    s->slot_cursors = true;
+    pthread_mutex_init(&s->slot_cursor[1].lock, NULL);
+    pthread_mutex_init(&s->slot_out[1].scan.lock, NULL);
+    s->slot_out[1].scan.fd = -1;
+}
+
+static void slot_timing(PvgState *s, uint32_t nmodes, uint32_t w, uint32_t h)
+{
+    memset(&s->slots[1], 0, sizeof(s->slots[1]));
+    s->slots[1].attached = true;
+    s->slots[1].nmodes = nmodes;
+    for (uint32_t i = 0; i < nmodes; i++) {
+        s->slots[1].modes[i] = (qmu_display_mode){ i ? w / 2 : w, i ? h / 2 : h, 60.0, 0 };
+    }
+}
+
+/* the slot's front becomes sw x sh (published, not yet fetched by the host) */
+static void slot_publish(PvgState *s, uint32_t sw, uint32_t sh)
+{
+    PvgSlotScanout *sc = &s->slot_out[1].scan;
+
+    pthread_mutex_lock(&sc->lock);
+    sc->shown = true;
+    sc->sleeping = false;
+    sc->front = sc->held = 0;
+    sc->gen = sc->held_gen = 1;
+    sc->width = sw;
+    sc->height = sh;
+    sc->stride = sw * 4;
+    sc->buf_size = (size_t)sw * 4 * sh;
+    pthread_mutex_unlock(&sc->lock);
+}
+
+static void slot_fetch(PvgState *s)
+{
+    qdp_scanout q;
+
+    if (!ops.get_scanout_port(s, 1, &q) || !q.enabled) {
+        fprintf(stderr, "test fixture: no slot scanout to fetch\n");
+        exit(2);
+    }
+}
+
+static void slot_glyph(PvgState *s, uint32_t w, uint32_t h, uint32_t hx, uint32_t hy)
+{
+    PvgCursorGlyphJob *job = g_new0(PvgCursorGlyphJob, 1);
+
+    job->state = s;
+    job->pixels = g_malloc0((size_t)w * h * 4);
+    job->mapped_length = (uint64_t)w * h * 4;
+    job->stride = (uint64_t)w * 4;
+    job->width = w;
+    job->height = h;
+    job->hot_x = hx;
+    job->hot_y = hy;
+    job->port = 1;
+    pvg_slot_cursor_glyph_bh(job);
+}
+
+static void slot_cases(void)
+{
+    PvgState *s = create_state();
+    int32_t px = 0, py = 0;
+    qdp_cursor c = { 0 };
+    qdp_scanout q;
+    bool ok;
+
+    /* VM 104's launch: display-ppi=212 (port 0's VZ single timing); slot 1 = the TV, one installed timing 3840x2160 */
+    s->display_width = 2880; s->display_height = 1800; s->display_ppi = 212;
+    slot_init(s);
+    slot_timing(s, 1, 3840, 2160);
+    slot_publish(s, 5120, 2880);
+    slot_fetch(s);
+    slot_glyph(s, 48, 48, 10, 10);
+    read_port = 1;
+    ok = ops.get_scanout_port(s, 1, &q) && q.enabled && q.width == 5120 && q.height == 2880;
+    check(ok, "CS-10 fixture: slot 1 hands the host its 5120x2880 scanout (\"looks like 2560x1440\")");
+    every_mode_pixel(s, "CS-11 slot 1 single timing 3840x2160, scanout 5120x2880", 5120, 2880, 0, 0, 3840, 2160);
+    ok = pointer_at(s, 3838, 2158, &px, &py, &c);
+    check(ok && px == 5117 && py == 2877,
+          "CS-11b slot 1 timing pixel (3838,2158) is scanout pixel (5117,2877), not 3838,2158 (got %d,%d)", px, py);
+    check(ok && c.width == 48 && c.height == 48 && c.hot_x == 10 && c.hot_y == 10 && c.x == px - 10 && c.y == py - 10,
+          "CS-11c the slot glyph, its hotspot and top-left = pointer - hotspot stay in scanout pixels (%ux%u hot %u,%u "
+          "at %d,%d)", c.width, c.height, c.hot_x, c.hot_y, c.x, c.y);
+
+    /* CS-17: VM 104's live corner word in this mode (S0, osx 2026-12-23, qdev-host-device@104-gpu0r journal 08:58:22Z:
+     * display_doorbell pos (3870,2190), the maximum of 1900 words while slot 1 was 5120x2880): the stock guest's
+     * word overshoots the 3840x2160 timing by (1 - 0.75) x hotspot (the D-CURSOR-1X-EDGE residual, sign reversed for a
+     * downscale); the host maps what it is given, unclamped, and adds no correction */
+    ok = pointer_at(s, 3870, 2190, &px, &py, NULL);
+    check(ok && px == 5160 && py == 2920,
+          "CS-17 VM 104's corner word (3870,2190) maps to (5160,2920), unclamped, no invented residual correction "
+          "(got %d,%d)", px, py);
+
+    /* a scanout change with no cursor event: published but not fetched -> the last fetched geometry; fetched -> new */
+    ok = pointer_at(s, 3838, 2158, &px, &py, NULL);
+    slot_publish(s, 3840, 2160);
+    ok = ok && ops.get_cursor_port(s, 1, &c) && c.pixels;
+    check(ok && c.x + (int32_t)c.hot_x == 5117 && c.y + (int32_t)c.hot_y == 2877,
+          "CS-16 pending slot scanout: the cursor uses the last fetched geometry (got %d,%d)",
+          c.x + (int32_t)c.hot_x, c.y + (int32_t)c.hot_y);
+    slot_fetch(s);
+    ok = ops.get_cursor_port(s, 1, &c) && c.pixels;
+    check(ok && c.x + (int32_t)c.hot_x == 3838 && c.y + (int32_t)c.hot_y == 2158,
+          "CS-12 slot scanout 3840x2160 = the timing: identity, (3838,2158) read against the newly fetched scanout "
+          "(L152's measured native words) (got %d,%d)", c.x + (int32_t)c.hot_x, c.y + (int32_t)c.hot_y);
+
+    /* 16:10 surface in the 16:9 timing: 3456x2160 at +192+0 */
+    slot_publish(s, 2880, 1800);
+    slot_fetch(s);
+    every_pixel(s, "CS-13 slot 1 single timing 3840x2160, pillarboxed scanout 2880x1800", 2880, 1800, 192, 0, 3456,
+                2160);
+    ok = pointer_at(s, 100, 1080, &px, &py, NULL);
+    check(ok && px == -77 && py == 900,
+          "CS-14 a slot timing pixel in the left bar maps outside the scanout, unclamped (100,1080 -> %d,%d; want "
+          "-77,900)", px, py);
+
+    /* more than one installed mode: the guest's timing is not the plugin's: unchanged */
+    slot_timing(s, 2, 3840, 2160);
+    slot_publish(s, 5120, 2880);
+    slot_fetch(s);
+    ok = pointer_at(s, 3838, 2158, &px, &py, NULL);
+    check(ok && px == 3838 && py == 2158,
+          "CS-15 slot 1 with two installed modes: the word is passed through (3838,2158 -> %d,%d)", px, py);
+
+    read_port = 0;
+    g_free(s->slot_cursor[1].data);
+    g_free(s->slot_cursor[1].host_copy);
+    destroy_state(s);
 }
 
 int main(void)
@@ -244,6 +431,8 @@ int main(void)
     fetch_scanout(s);
     every_pixel(s, "CS-05 ui_info single mode 1920x1200, scanout 960x600", 960, 600, 0, 0, 1920, 1200);
     destroy_state(s);
+
+    slot_cases();
 
     printf("%u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

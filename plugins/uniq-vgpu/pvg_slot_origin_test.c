@@ -6,6 +6,15 @@
  * descriptor actually passed to display_attach.  UA-15 separately tests
  * QMetal's real attach and publication of both origin fields to the guest page.
  * This double does not claim a real Session, GPU, guest, or end-to-end run.
+ *
+ * SLOT-TIMING-01 (apple-virgl L177 D-SLOT-CURSOR-SPACE part 1): under the VZ single-timing shape (display-ppi, which
+ * already gives port 0 one timing, D-ARM64-DISPLAY-SINGLE-TIMING) a slot is one timing too, as VZ configures every
+ * display (VZMacGraphicsDisplayConfiguration: one width x height at one ppi): the attach list's first mode (qdev-disp
+ * puts the connector's preferred mode first, panel-modes.h panel_list_modes; kms-sink scales a non-exact scanout into
+ * the same preferred mode) with the attach's size, serial and name, in the attach and in a new Session's replay.
+ * Without display-ppi (the reference-QEMU shape) the whole list is installed, as before.  Reason: the stock arm64
+ * guest's cursor word is in the selected timing's pixels and the guest never reports which timing it selected
+ * (apple-virgl analysis/20261223-L177-HDMI-SCALED-CURSOR-FIX-CANDIDATE.md section 1).
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "uniq-vgpu.c"
@@ -14,6 +23,8 @@ static unsigned char session_token, work_token;
 static bool attached[16];
 static qmu_display_descriptor observed[16];
 static unsigned calls[16];
+static uint32_t observed_n[16];
+static qmu_display_mode observed_first[16];
 
 static qmu_session_work *test_acquire(qmu_session *s)
 {
@@ -48,6 +59,8 @@ static qmu_status test_attach(qmu_session *s, uint32_t port, const qmu_display_m
     (void)s;
     if (port >= 16 || attached[port] || !modes || !nmodes || !desc) return QMU_ERROR;
     observed[port] = *desc;
+    observed_n[port] = nmodes;
+    observed_first[port] = modes[0];
     calls[port]++;
     attached[port] = true;
     return QMU_OK;
@@ -116,6 +129,30 @@ int main(void)
     check(!attached[2], "successor's empty second slot is detached");
     check(attached[0] && calls[0] == 0 && observed[0].settings.origin_x == 321 && observed[0].settings.origin_y == 654,
           "primary display is unaffected");
+
+    /* SLOT-TIMING-01: a TV's EDID list, preferred first */
+    qdp_display_mode tv[3] = { { 3840, 2160, 60.0 }, { 1920, 1080, 60.0 }, { 3840, 2160, 30.0 } };
+    qdp_display_attach t = { .size = sizeof(t), .nmodes = 3, .modes = tv, .width_mm = 1210, .height_mm = 680,
+                             .has_serial = true, .serial = 9, .name = "TV" };
+    unsigned c2 = calls[2];
+    r = pvg_display_attach(s, 2, &t);
+    check(r == 0 && calls[2] == c2 + 1 && observed_n[2] == 3 && s->slots[2].nmodes == 3,
+          "SLOT-TIMING-01a without display-ppi a slot installs the whole attach list (3 modes)");
+    s->display_ppi = 212;
+    r = pvg_display_attach(s, 2, &t);
+    printf("OBSERVED single timing n=%u first %ux%u@%.1f installed n=%u\n", observed_n[2], observed_first[2].width,
+           observed_first[2].height, observed_first[2].refresh_hz, s->slots[2].nmodes);
+    check(r == 0 && calls[2] == c2 + 2 && observed_n[2] == 1 && observed_first[2].width == 3840 &&
+          observed_first[2].height == 2160 && observed_first[2].refresh_hz == 60.0 && s->slots[2].nmodes == 1,
+          "SLOT-TIMING-01b with display-ppi a slot installs one timing: the attach list's first (preferred) mode");
+    check(observed[2].settings.serial_num == 9 && observed[2].settings.size_mm_width == 1210 &&
+          observed[2].settings.size_mm_height == 680 && !strcmp(observed[2].name, "TV"),
+          "SLOT-TIMING-01c the single timing keeps the attach's size, serial and name");
+    attached[1] = attached[2] = true;
+    r = pvg_slots_apply(s, "single-timing successor");
+    check(r == 0 && calls[2] == c2 + 3 && observed_n[2] == 1 && observed_first[2].width == 3840,
+          "SLOT-TIMING-01d a new Session's replay attaches the slot with the one timing again");
+
     printf("SUMMARY plugin slot origin: %u failure(s)\n", failures);
     free(s);
     return failures ? 1 : 0;
