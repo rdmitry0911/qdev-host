@@ -39,9 +39,9 @@
  * scanned when the console connection is lost is kept (no exports) until the next registration's frame or an
  * acknowledged off is on screen; dframes_free sends Off after an acknowledged off, then closes; after a refused off it
  * sends nothing and keeps the connections (L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: a parked receiver - every call
- * answered, ScanoutMap / Scanout / Disable counted as generations, nothing shown, no FetchReady), so the producer keeps
- * that slot held; once the caller reports the lessee's DRM fd closed (dframes_lessee_closed) - the kernel's release of
- * the lessee's file, its acknowledged off - each gets Off(the last generation handled), then its flushed close.
+ * answered, ScanoutMap / Disable counted as generations, nothing shown, no FetchReady), so the producer keeps that slot
+ * held; once the caller holds the owning lessor's acknowledged off of that grant (dframes_parked_off_acknowledged) each
+ * gets Off(the last generation handled), then its flushed close.
  *
  * Connection: an absent socket, a refused connection, a failed or unanswered (DFRAMES_ATTEMPT_MS) connect or
  * RegisterListener, and a closed connection are retried, paced: every DFRAMES_RETRY_FAST_MS for DFRAMES_RETRY_FAST_FOR_MS
@@ -71,12 +71,15 @@ typedef struct dframes dframes_t;
 /* socket: the slot's Display1 p2p socket path; sink: the lessee sink (borrowed); tag: the log prefix */
 dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag);
 void dframes_free(dframes_t *f);
-/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: the caller closed the lessee's DRM fd that the sinks of receivers freed with a
- * refused off used (after their kms_close; the sink never dups it, so the close releases the lessee's file: the kernel
- * removes its frame buffers and disables any plane scanning one, drm_file_free -> drm_fb_release).  Each listener
- * connection those receivers kept (open, unexported, no Off) then gets Off(the generation it had) and its flushed close:
- * the producer's terminal (U6b-1 R5), so the slot is free for the next registration.  Process-wide; nothing kept: no-op */
-void dframes_lessee_closed(void);
+/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: the listener connections kept since a refused off (process-wide).
+ * dframes_parked_off_acknowledged: precondition - the caller holds the owning lessor's acknowledged off of the grant
+ * the sinks of those receivers used (their kms_close done, the lessee's fd closed, and the lessor's record of that grant
+ * dropped only after its CRTC off was acknowledged: qdev-host U5 lease_end / lease_reconcile, kms_lease_held 0).  R2
+ * (QMAC 20261223T182130Z finding 1): the lessee fd's close alone is no such proof.  Each connection then gets
+ * Off(the last ScanoutMap / Disable generation it handled), after its exports are gone, and its flushed close: the
+ * producer's terminal (U6b-1 R5), so the slot is free for the next registration.  Nothing kept: no-op */
+unsigned dframes_parked(void);
+void dframes_parked_off_acknowledged(void);
 /* the Listener is registered and its connection open */
 bool dframes_registered(const dframes_t *f);
 /* connection attempts made so far (the first included) */

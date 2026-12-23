@@ -53,12 +53,18 @@ struct disp {
     uint32_t crtc;                    /* U6b-2: the leased CRTC (the grant's "crtc <id>", else the lessee's one) */
     void (*lease_closing)(void *ctx, int lfd, uint32_t crtc);   /* U6b-2: cfg.lease_closing */
     void *lease_ctx;
+    /* L177 R2: the held lease's grant (disp-follow.h disp_lease_grant): its serial and lessor, valid while lfd >= 0 */
+    uint64_t grant_serial;
+    pid_t lessor_pid;
+    int lessor_pidfd;
 };
 
 disp_t *disp_new(const disp_cfg_t *cfg)
 {
     disp_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
+    d->lessor_pid = -1;
+    d->lessor_pidfd = -1;
     snprintf(d->vmid, sizeof(d->vmid), "%s", cfg->vmid ? cfg->vmid : "");
     snprintf(d->connector, sizeof(d->connector), "%s", cfg->connector ? cfg->connector : "");
     snprintf(d->card, sizeof(d->card), "%s", cfg->card ? cfg->card : "");
@@ -130,6 +136,15 @@ static void lease_close(disp_t *d, const char *why)
     close(d->lfd);
     d->lfd = -1;
     d->crtc = 0;
+    if (d->lessor_pidfd >= 0) close(d->lessor_pidfd);
+    d->lessor_pidfd = -1;
+    d->lessor_pid = -1;
+}
+bool disp_lease_grant(const disp_t *d, disp_grant_t *g)
+{
+    if (!d || d->lfd < 0) return false;
+    if (g) { g->serial = d->grant_serial; g->lessor_pid = d->lessor_pid; g->lessor_pidfd = d->lessor_pidfd; }
+    return true;
 }
 /* "ok lease <lessee> connector <name> crtc <id>" (U5); a grant that names none: the lessee's one CRTC (a lessee's
  * GETRESOURCES lists only its leased objects) */
@@ -413,9 +428,14 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
         char line[64], reply[PANEL_REPLY_MAX];
         int fd = -1;
         snprintf(line, sizeof(line), "panel lease %s", d->connector);
-        int r = panel_request_fd(d->control, line, reply, sizeof(reply), &fd, DISP_REQUEST_MS);
+        pid_t lpid = -1;
+        int lpidfd = -1;
+        int r = panel_request_fd_peer(d->control, line, reply, sizeof(reply), &fd, DISP_REQUEST_MS, &lpid, &lpidfd);
         if (r == 0 && !strncmp(reply, "ok lease ", 9) && fd >= 0) {
             d->lfd = fd;
+            d->grant_serial++;                        /* L177 R2: this grant and the instance that made it */
+            d->lessor_pid = lpid;
+            d->lessor_pidfd = lpidfd;
             d->crtc = grant_crtc(fd, reply);          /* U6b-2: the CRTC put off before this lease is closed */
             d->first_fail = -1;
             d->next_lease = 0;
@@ -424,6 +444,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
             DLOG(d, "%s", reply);
         } else {
             if (fd >= 0) close(fd);
+            if (lpidfd >= 0) close(lpidfd);
             /* U4 R6: the retry is scheduled from the refusal (the reply, or the request's failure), read now; the fast
              * window from the first refusal of this attempt */
             const double refused_at = disp_now(d);

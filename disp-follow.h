@@ -125,6 +125,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define DISP_MAX_MODES 128            /* QMU_DISPLAY_MODE_LIST_MAX */
 #define DISP_RETRY_FAST_MS 20         /* v-aux: a contended resource is retried every 20 ms ... */
@@ -180,5 +181,12 @@ bool disp_uevent_is_hotplug(const disp_t *d, const char *msg, size_t len);
 disp_status_t disp_status(const disp_t *d);
 const char *disp_status_name(disp_status_t s);
 int disp_lease_fd(const disp_t *d);   /* the lessee's DRM fd, -1 none */
+/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2: the grant of the lease held now.  serial: 1, 2, ... per disp_t, a new one
+ * for every lease granted; lessor_pid / lessor_pidfd: the instance whose control socket answered "ok lease"
+ * (panel_request_fd_peer: SO_PEERCRED, SO_PEERPIDFD; -1 unknown / unavailable), the pidfd owned by d and valid only
+ * while that lease is held (the cfg.lease_closing hook included).  false: no lease held */
+#define DISP_LEASE_GRANT 1
+typedef struct { uint64_t serial; pid_t lessor_pid; int lessor_pidfd; } disp_grant_t;
+bool disp_lease_grant(const disp_t *d, disp_grant_t *g);
 uint32_t disp_lease_crtc(const disp_t *d);   /* U6b-2: the leased CRTC of that fd, 0 none */
 #endif
