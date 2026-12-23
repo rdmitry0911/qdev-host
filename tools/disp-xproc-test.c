@@ -27,6 +27,15 @@
  *   XP-03 refused off: a second receiver registers and shows the current frame; dframes_free with the CRTC off refused,
  *         then the caller's kms_close: the producer reports the close as not acknowledged off and holds the slot - the
  *         frames after it are not fetched and no write touches the buffer that was on screen
+ *   XP-12 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: XP-03's refused off was a lost lease; once the caller's lease close
+ *         closed the lessee's DRM fd (its file released: every fb removed, planes scanning one disabled - Linux
+ *         drm_file_free -> drm_fb_release) and reports it (dframes_lessee_closed), the receiver sends Off(the generation
+ *         sent) for the held registration, the producer reports no orphan and fetches again, and a new receiver on a new
+ *         lease of the same process shows the newest frame (XP-03 restated: the hold is kept by a closed connection with
+ *         no Off, or by one kept open with no Off until that report)
+ *   XP-13 L177, the same through the production qdev-disp (the receiver process, HOLD_MS -3): a lease lost (the sink's
+ *         off refused, ENOENT) and granted again inside one pass; the old registration is not reported as an orphan (its
+ *         Off came once the lessee's fd closed) and the new lease's registration gets frames again
  * L118 (B) D-U6B-ORDERLY-CUSTODY-RACE (ruling 20261208T121107Z lines 27-32), each against a fresh producer and receiver
  * (race_case), retaining XP-03/XP-05 as the refused-off and no-terminal controls:
  *   XP-07 an owed flip at an acknowledged-off exit: B's flip pending (custody held), C owed; dframes_free sends Off(2)
@@ -115,6 +124,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include "disp-frames.h"
+/* L177 XP-12: the lessee-close report (disp-frames.h), weak - absent before D-DISP-RELEASE-AFTER-REFUSED-OFF */
+void dframes_lessee_closed(void) __attribute__((weak));
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -188,7 +199,31 @@ void disp_free(disp_t *d)
     else __atomic_store_n(&xp_hold_until, g_get_monotonic_time() + (gint64)xp_hold_ms * 1000, __ATOMIC_RELEASE);
     if (d && d->cfg.lease_closing) d->cfg.lease_closing(d->cfg.lease_ctx, L.lfd, KL_CRTC);
 }
-bool disp_wakeup(disp_t *d, bool hotplug) { (void)d; (void)hotplug; return true; }
+/* HOLD_MS -3 (L177 XP-13): a lease lost and granted again inside one pass, as disp-follow's "lease lost: closed,
+ * acquired again" (disp-follow.c): once DIR/xp-relet exists, the next pass closes the lease - the hook first, with the
+ * sink's CRTC off refused as the lost lessee's (ENOENT), then the lessee's fd closed - and holds a new lease (a new
+ * lessee fd); qdev-disp's frames then follow the new lease (frames_sync) */
+static const char *xp_dir;
+static bool xp_relet_done;
+bool disp_wakeup(disp_t *d, bool hotplug)
+{
+    (void)hotplug;
+    if (xp_hold_ms == -3 && !xp_relet_done && xp_dir) {
+        g_autofree char *t = g_strdup_printf("%s/xp-relet", xp_dir);
+        if (access(t, F_OK) == 0) {
+            xp_relet_done = true;
+            T.crtc_off_errno = ENOENT;
+            if (d && d->cfg.lease_closing) d->cfg.lease_closing(d->cfg.lease_ctx, L.lfd, KL_CRTC);
+            T.crtc_off_errno = 0;
+            close(kl_pipe[0]); close(kl_pipe[1]);
+            if (pipe2(kl_pipe, O_CLOEXEC) < 0) { perror("pipe"); exit(2); }
+            L.lfd = kl_pipe[0];
+            static const char m[] = "xproc gate: lease lost and granted again\n";
+            if (write(2, m, sizeof(m) - 1) < 0) {}
+        }
+    }
+    return true;
+}
 int disp_next_ms(const disp_t *d) { (void)d; return 50; }
 disp_status_t disp_status(const disp_t *d) { (void)d; return DISP_ATTACHED; }
 const char *disp_status_name(disp_status_t s) { return s == DISP_ATTACHED ? "attached" : "not attached"; }
@@ -211,6 +246,7 @@ static int xp_receiver(char **argv)
 {
     xp_main_thread = pthread_self();
     xp_hold_ms = atoi(argv[3]);
+    xp_dir = argv[4];
     alarm(30);
     kl_device(true);
     g_timeout_add(10, xp_settle_cb, NULL);
@@ -763,12 +799,17 @@ int main(int argc, char **argv)
     settle(k);
     run_for(200);
     T.crtc_off_errno = EACCES;
-    const int orph3 = host_count("not acknowledged off");
+    const int orph3 = host_count("not acknowledged off"), gone3 = host_count("slot 1 listener gone");
     dframes_free(g);
     kl_done(k);                            /* the caller's kms_close: its off refused, imports and fbs removed */
     T.crtc_off_errno = 0;
     run_for(300);                          /* the receiver closes its connections from the loop after the close */
-    bool orphan = wait_host("not acknowledged off", 2000) && host_count("not acknowledged off") == orph3 + 1;
+    /* the hold, whichever way the receiver keeps it (L177 XP-12 restatement): its connection closed without Off (an
+     * orphan reported), or kept open, without Off, until the lessee's DRM fd close is reported (XP-12): never released */
+    run_for(1000);
+    const bool orphan_seen = host_count("not acknowledged off") == orph3 + 1;
+    const bool kept_open = host_count("slot 1 listener gone") == gone3 && host_count("not acknowledged off") == orph3;
+    bool orphan = orphan_seen || kept_open;
     const int f3 = fetches(), w3 = writes();
     bool pg = produce_wait(), ph = produce_wait();
     run_for(1000);
@@ -777,10 +818,55 @@ int main(int argc, char **argv)
         int b; unsigned long long s;
         if (nth("write", i, &b, &s) && b == fbuf) clean3 = false;
     }
-    CHECK(reg3 && f_on && orphan && pg && ph && fetches() == f3 && clean3, "XP-03 refused off: the second receiver showed "
-          "the current frame (buffer %d, %d); after dframes_free and the caller's kms_close the producer reports the "
-          "close as not acknowledged off (%d) and holds the slot: frames G, H written, none fetched in 1 s (%d -> %d), "
+    /* the hold (restated, L177): nothing released after the refused off.  The receiver had released its scanout
+     * (FetchReady) before, so the producer may send it one more (fetched: at most +1); that one is never released, so
+     * nothing after it is fetched, and no write touches the buffer that was on screen */
+    CHECK(reg3 && f_on && orphan && pg && ph && fetches() - f3 <= 1 && clean3, "XP-03 refused off: the second receiver showed "
+          "the current frame (buffer %d, %d); after dframes_free and the caller's kms_close the receiver sends no Off: "
+          "its connection closed and reported as not acknowledged off, or kept open with no Off (%d) - the producer holds the slot: frames G, H written, at most one fetched in 1 s and never released (%d -> %d), "
           "none into buffer %d (%d)", fbuf, f_on, orphan, f3, fetches(), fbuf, clean3);
+
+    /* XP-12 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF (VM 104 2026-12-23: the TV black after a hand-over away and back): the
+     * refused off of XP-03 was a lease loss - the lessee no longer has the CRTC.  The caller's lease close then closes
+     * the lessee's DRM fd (disp-follow.h "the lease close": the hook, the off, the close).  That close is the
+     * acknowledged off XP-03 lacked: the last reference of the lessee's DRM file goes, and its release removes every
+     * frame buffer of the file and disables, by a blocking commit, any plane scanning one (Linux drm_file_free ->
+     * drm_fb_release -> drm_framebuffer_remove -> atomic_remove_fb; the same kernel fact the producer's L124 exit
+     * terminal rests on, qdev-host.c listener_t).  Oracle: after the lessee fd close is reported to the receiver
+     * (dframes_lessee_closed; weak here: absent before the fix, then nothing is reported and the slot stays held), the
+     * producer gets Off(the generation it sent) - traced at the GDBus call -, reports no orphan for that registration,
+     * fetches the held frame (progress), and a new receiver on a new lease of the same process shows the newest frame. */
+    {
+        const int offs12 = xp_offs, orph12 = host_count("not acknowledged off"), f12 = fetches();
+        /* XP-03's kl_done was the caller's lease close: kms_close, then the lessee's fd closed (the double's pipe) */
+        if (dframes_lessee_closed) dframes_lessee_closed();
+        want_fetches = f12 + 1;
+        const bool fetched12 = run_until(fetched, 2000);
+        const bool off12 = xp_offs == offs12 + 1;
+        const bool no_orphan12 = host_count("not acknowledged off") == orph12;
+        kms_t *k2 = kl_open(true);         /* the next lease: a new lessee sink in the same process */
+        dframes_t *h = k2 ? dframes_new(sock, k2, "xproc-relet") : NULL;
+        reg_f = h;
+        const bool reg12 = h && run_until(reg_done, 5000);
+        run_for(300);                      /* the current frame to the new receiver: its terminal, FetchReady */
+        const int fb12 = fetches();
+        const bool pi = produce_wait();
+        int ibuf = -1; unsigned long long iseq = 0;
+        want_fetches = fb12 + 1;
+        const bool fi = run_until(fetched, 2000);
+        nth("fetch", fetches() - 1, &ibuf, &iseq);
+        want_scan = ibuf;
+        bool i_on = false;                 /* its flip completes when the test delivers the event (settle) */
+        for (double t0 = now_ms(); fi && !i_on && now_ms() - t0 < 3000; run_for(20)) { settle(k2); i_on = scanning(); }
+        CHECK(off12 && no_orphan12 && fetched12 && reg12 && pi && fi && i_on, "XP-12 the refused off of a lost lease, "
+              "then the caller's close of the lessee's DRM fd (reported: %d): Off emitted for the held registration "
+              "(%d -> %d, expected +1; Off(%u)), no further orphan reported (%d), the held frame fetched (%d -> %d); a "
+              "new receiver on a new lease registered (%d) and, after a new frame (%d) is fetched (%d), shows it "
+              "zero-copy (buffer %d, %d)", dframes_lessee_closed != NULL, offs12, xp_offs, xp_off_gen, no_orphan12, f12,
+              fetches(), reg12, pi, fi, ibuf, i_on);
+        if (h) dframes_free(h);
+        if (k2) kl_done(k2);
+    }
 
     /* XP-07 */
     const int fail3 = failures;
@@ -901,6 +987,43 @@ int main(int argc, char **argv)
           "(%d, expected 1), and the next frame fetched (%d)", s.setup, (unsigned)s.st, s.ms, s.gone, s.orphans, s.exits,
           s.progress);
     if (failures > fail10) { g_autofree char *ds = slurp(dlog); printf("---- receiver process log (XP-11)\n%s----\n", ds); }
+
+    /* XP-13 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF, the production qdev-disp: a lease lost (its sink's off refused,
+     * ENOENT) and granted again inside one pass.  Oracle as XP-12: the lessee's fd closed is the old registration's
+     * acknowledged off, so the producer gets Off for it - no orphan - and the new lease's registration shows frames */
+    {
+        host_stop();
+        const bool up13 = host_start();
+        if (up13) recv_start(-3);
+        const bool reg13 = up13 && wait_host("slot 1 listener registered (Unix.Map: yes, SlotCustody1: yes)", 5000);
+        run_for(300);
+        const int f0 = fetches();
+        const bool p0 = produce_wait();
+        want_fetches = f0 + 1;
+        const bool f13 = run_until(fetched, 2000);
+        run_for(300);
+        const int orph0 = host_count("not acknowledged off"), reg0 = host_count("slot 1 listener registered");
+        g_autofree char *t = g_strdup_printf("%s/xp-relet", dir);
+        const bool trig = g_file_set_contents(t, "", 0, NULL);
+        bool relet = false;
+        for (double t0 = now_ms(); !relet && now_ms() - t0 < 2000; run_for(20)) relet = dlog_has("lease lost and granted again");
+        bool reg2 = false;
+        for (double t0 = now_ms(); !reg2 && now_ms() - t0 < 3000; run_for(20))
+            reg2 = host_count("slot 1 listener registered") >= reg0 + 1;
+        run_for(500);
+        const int orph13 = host_count("not acknowledged off") - orph0;
+        const int f1 = fetches();
+        const bool p1 = produce_wait();
+        want_fetches = f1 + 1;
+        const bool prog13 = run_until(fetched, 2000);
+        CHECK(reg13 && p0 && f13 && trig && relet && reg2 && orph13 == 0 && p1 && prog13, "XP-13 the production qdev-disp: "
+              "setup (registered %d, a frame produced %d and fetched %d); a lease lost with the sink's off refused and a "
+              "new lease in one pass (%d, %d); the new lease's listener registered (%d); the old registration not reported "
+              "as an orphan (%d, expected 0: its Off came once the lessee's fd closed); a new frame (%d) fetched (%d)",
+              reg13, p0, f13, trig, relet, reg2, orph13, p1, prog13);
+        double ms13 = 0;
+        recv_term(&ms13, SIGTERM);
+    }
 
     /* XP-C1..3 (L152) */
     const int fail11 = failures;
