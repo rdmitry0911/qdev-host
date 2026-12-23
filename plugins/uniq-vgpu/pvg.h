@@ -450,8 +450,11 @@ typedef struct PvgSlotOut {
      * each one, whether or not it armed `again`), frame jobs started (jobs: busy set by pvg_slot_kick), and the
      * started jobs' kick -> apply / publish decision monotonic time in us (sum, max) and the timed completions
      * (jobs_timed), written on the device loop; R2: ingress, the port's new_frame_signal callback arrivals, written
-     * on the QMetal thread before the enqueue.  Relaxed atomics, read by the backend report on the host main loop. */
-    uint64_t merged, jobs, job_us_sum, job_us_max, jobs_timed, ingress;
+     * on the QMetal thread before the enqueue.  Relaxed atomics, read by the backend report on the host main loop;
+     * R3: except the timing tuple (jobs_timed, job_us_sum, job_us_max), published and read as one under job_lock. */
+    uint64_t merged, jobs, ingress;
+    pthread_mutex_t job_lock;            /* R3: the timing tuple below only; nothing is called while it is held */
+    uint64_t jobs_timed, job_us_sum, job_us_max;
     uint64_t log_count;
     PvgSlotScanout scan;
 } PvgSlotOut;

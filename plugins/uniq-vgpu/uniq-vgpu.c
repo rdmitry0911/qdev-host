@@ -6435,6 +6435,7 @@ static void pvg_slots_output_init(PvgState *s)
             sc->sync_fd[i] = -1;
         }
         pthread_mutex_init(&s->slot_cursor[k].lock, NULL);   /* L152: the slot's cursor plane */
+        pthread_mutex_init(&s->slot_out[k].job_lock, NULL);  /* L177 SLOT-FRAME-STATS R3: its timing tuple */
     }
 }
 
@@ -6772,7 +6773,8 @@ static bool pvg_slot_apply_frame(PvgState *s, uint32_t port, PvgFrameJob *job)
     return true;
 }
 
-/* L177 SLOT-FRAME-STATS: the slot frame counters (PvgSlotOut signals .. job_us_max), written on the device loop and
+/* L177 SLOT-FRAME-STATS: the slot frame counters (PvgSlotOut signals, dropped, merged, jobs, ingress; R3: not the
+ * timing tuple, see pvg_slot_stat_job_time), written on the device loop (ingress: the QMetal thread) and
  * read by pvg_backend_report on the host main loop: relaxed atomics, no lock, nothing else ordered by them */
 static inline void pvg_slot_stat_add(uint64_t *c, uint64_t v)
 {
@@ -6784,17 +6786,35 @@ static inline uint64_t pvg_slot_stat(const uint64_t *c)
     return __atomic_load_n(c, __ATOMIC_RELAXED);
 }
 
+/* R3 (QMAC REWORK 20261223T184238Z): the slot-export fixture's pause point inside the timing tuple update (it defines
+ * the macro before including this file); none in the plugin build */
+#ifndef PVG_TEST_SLOT_JOB_STATS_PAUSE
+#define PVG_TEST_SLOT_JOB_STATS_PAUSE(o) ((void)0)
+#endif
+
 /* a started job's kick -> apply / publish decision time (us; a negative one, never from the monotonic clock, counts
- * 0), and one more timed completion */
+ * 0), and one more timed completion.  R3: (jobs_timed, job_us_sum, job_us_max) is one tuple, updated under the slot's
+ * job_lock (device loop; the apply and the callbacks run outside it) and read under it (pvg_slot_job_stats) */
 static void pvg_slot_stat_job_time(PvgSlotOut *o, int64_t us)
 {
     const uint64_t d = us > 0 ? (uint64_t)us : 0;
-    uint64_t max = pvg_slot_stat(&o->job_us_max);
 
-    pvg_slot_stat_add(&o->jobs_timed, 1);
-    pvg_slot_stat_add(&o->job_us_sum, d);
-    while (d > max && !__atomic_compare_exchange_n(&o->job_us_max, &max, d, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
+    pthread_mutex_lock(&o->job_lock);
+    o->jobs_timed++;
+    PVG_TEST_SLOT_JOB_STATS_PAUSE(o);
+    o->job_us_sum += d;
+    o->job_us_max = MAX(o->job_us_max, d);
+    pthread_mutex_unlock(&o->job_lock);
+}
+
+/* R3: one snapshot of the slot's timing tuple (host main loop, pvg_backend_report) */
+static void pvg_slot_job_stats(PvgSlotOut *o, uint64_t *timed, uint64_t *sum, uint64_t *max)
+{
+    pthread_mutex_lock(&o->job_lock);
+    *timed = o->jobs_timed;
+    *sum = o->job_us_sum;
+    *max = o->job_us_max;
+    pthread_mutex_unlock(&o->job_lock);
 }
 
 static void pvg_slot_kick(PvgState *s, uint32_t port);
@@ -8521,7 +8541,9 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      *   slot<k>_merged     those that came while a frame was in flight (each one, whether or not it armed `again`)
      *   slot<k>_dropped    those with no target to serve them (and a kick that found no Vulkan context)
      *   slot<k>_jobs       frame jobs started (pvg_slot_kick set busy), the one more of a merge included
-     *   slot<k>_jobs_timed (R2) the timed completions (a mean over a window: delta job_ms_sum / delta jobs_timed)
+     *   slot<k>_jobs_timed (R2) the timed completions (a mean over a window: delta job_ms_sum / delta jobs_timed,
+     *                      only for a positive delta jobs_timed; R3: jobs_timed, job_ms_sum and job_ms_max are one
+     *                      snapshot, pvg_slot_job_stats)
      *   slot<k>_job_ms_sum, slot<k>_job_ms_max   the timed jobs' kick -> apply / publish decision time in
      *                      pvg_slot_frame_completed_bh (g_get_monotonic_time), ms with three decimals; max is
      *                      cumulative for the plugin instance
@@ -8530,8 +8552,10 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      * (exactly the report as before; a reader treats that sample as unavailable). */
     char fstats[16 * 8 * 40] = "";
     for (uint32_t k = 1, n = 0; k < s->display_ports && k < G_N_ELEMENTS(s->slot_out) && n < sizeof fstats; k++) {
-        const PvgSlotOut *o = &s->slot_out[k];
-        const uint64_t sum = pvg_slot_stat(&o->job_us_sum), max = pvg_slot_stat(&o->job_us_max);
+        PvgSlotOut *o = &s->slot_out[k];
+        uint64_t timed, sum, max;
+
+        pvg_slot_job_stats(o, &timed, &sum, &max);   /* R3: one tuple, never a count with another update's time */
 
         n += (uint32_t)g_snprintf(fstats + n, sizeof fstats - n,
                                   " slot%u_ingress=%" PRIu64 " slot%u_signals=%" PRIu64 " slot%u_merged=%" PRIu64
@@ -8539,7 +8563,7 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                                   " slot%u_job_ms_sum=%" PRIu64 ".%03u slot%u_job_ms_max=%" PRIu64 ".%03u",
                                   k, pvg_slot_stat(&o->ingress), k, pvg_slot_stat(&o->signals), k,
                                   pvg_slot_stat(&o->merged), k, pvg_slot_stat(&o->dropped), k, pvg_slot_stat(&o->jobs),
-                                  k, pvg_slot_stat(&o->jobs_timed), k, sum / 1000,
+                                  k, timed, k, sum / 1000,
                                   (unsigned)(sum % 1000), k, max / 1000, (unsigned)(max % 1000));
     }
 #define PVG_BACKEND_REPORT_FORMAT(frame_stats)                                                                         \
