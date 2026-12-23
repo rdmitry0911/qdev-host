@@ -22,6 +22,8 @@
  *   - the guest mode rule of the UD2-W7H provider (qdev-host 61b532e): no interlace/doublescan, preferred first, equal
  *     (w, h, floor(Hz * 65536 + 0.5)) dropped.
  *
+ *   DF-53 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2: a held lease's grant names its serial (1, 2, ... per disp_t) and its
+ *         lessor (the control socket's creator: pid and a live pidfd); no lease held, no grant
  *   DF-01 owner = this VM and connected: one "panel lease HDMI-A-1", a probe on the lessee's fd, one
  *         "display 1 attach ..." with the guest list, mm, serial and name; status attached
  *   DF-02 the owner changes to another VM: "display 1 detach", then the lease closed; status idle; no lease asked
@@ -195,6 +197,13 @@ static void *t_calloc(size_t n, size_t size)
 #define calloc t_calloc
 #define close t_close
 #include "disp-follow.c"
+/* L177 R2: the grant API (disp-follow.h DISP_LEASE_GRANT); before it the tests still build and its cases fail */
+#ifdef DISP_LEASE_GRANT
+#define DL_GRANT(d, g) disp_lease_grant(d, g)
+#else
+typedef struct { uint64_t serial; pid_t lessor_pid; int lessor_pidfd; } disp_grant_t;
+#define DL_GRANT(d, g) ((void)(d), (void)(g), false)
+#endif
 #undef close
 #undef calloc
 
@@ -662,10 +671,20 @@ int main(void)
           G.leases, disp_lease_fd(d), P.probes);
     CHECK(G.attaches == 1 && !strcmp(G.last_attach, want) && st == DISP_ATTACHED, "DF-01 one attach: '%s' (status %s)",
           G.last_attach, disp_status_name(st));
+    /* DF-53 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2: the grant names its lessor - the instance whose control socket
+     * answered (here this process: the stand-in serves on a thread of it) - and its serial */
+    disp_grant_t g15 = { 0 };
+    const bool have15 = DL_GRANT(d, &g15);
+    struct pollfd pf15 = { .fd = g15.lessor_pidfd, .events = POLLIN };
+    const bool live15 = have15 && g15.lessor_pidfd >= 0 && poll(&pf15, 1, 0) == 0;
+    CHECK(have15 && g15.serial == 1 && g15.lessor_pid == getpid() && live15, "DF-53 the grant: held %d, serial %llu "
+          "(expected 1), lessor pid %d (expected this process, %d), its pidfd %d (live %d)", have15,
+          (unsigned long long)g15.serial, (int)g15.lessor_pid, (int)getpid(), g15.lessor_pidfd, live15);
     /* DF-02 */
     set_owner("102");
     st = disp_step(d, 300, false);
     int det = nth_line("display 1 detach");
+    const bool no_grant15 = DL_GRANT(d, (disp_grant_t *)NULL);
     CHECK(G.detaches == 1 && det > nth_line("display 1 attach") && disp_lease_fd(d) < 0 && st == DISP_IDLE &&
           G.leases == 1, "DF-02 owner 102: detach (%d), lease closed (fd %d), status %s, no lease asked (%d)", G.detaches,
           disp_lease_fd(d), disp_status_name(st), G.leases);
@@ -678,6 +697,13 @@ int main(void)
     st = disp_step(d, 900, false);
     CHECK(G.leases == 2 && G.attaches == 2 && disp_lease_fd(d) >= 0 && st == DISP_ATTACHED, "DF-09 the panel back with "
           "101: a new lease (%d) and attach (%d)", G.leases, G.attaches);
+    {
+        disp_grant_t g = { 0 };
+        const bool have = DL_GRANT(d, &g);
+        CHECK(!no_grant15 && have && g.serial == 2 && g.lessor_pid == getpid() && g.lessor_pidfd >= 0, "DF-53 after the "
+              "lease closed no grant is reported (%d); the next lease's grant: serial %llu (expected 2), lessor pid %d, "
+              "pidfd %d", no_grant15, (unsigned long long)g.serial, (int)g.lessor_pid, g.lessor_pidfd);
+    }
     /* DF-03 */
     set_status("disconnected");
     st = disp_step(d, 1000, true);
