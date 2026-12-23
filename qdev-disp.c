@@ -18,6 +18,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
 #include <linux/netlink.h>
 #include <sys/socket.h>
 #include <glib.h>
@@ -44,7 +46,12 @@ typedef struct {
     dframes_t *f;                         /* its slot receiver */
     int k_fd;
     bool open_said;
-    bool lessee_closing;                  /* L177: a lease close began in this pass (its fd closed before the pass ends) */
+    /* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2: the grant whose sink's off was refused while the slot's frames were on
+     * it (dframes_parked): its serial, its lessor (pid, a dup of the grant's pidfd); unprovable: no proof can come */
+    bool parked_pending, parked_unprovable, parked_other_said;
+    uint64_t parked_serial;
+    pid_t parked_pid;
+    int parked_pidfd;
     GMainLoop *loop;
     guint step_src;                       /* the next-pass timer */
     disp_status_t last;
@@ -68,20 +75,78 @@ static void frames_stop(app_t *a, const char *why)
     a->k_fd = -1;
     fprintf(stderr, "qdev-disp %s: frames stopped (%s)\n", a->tag, why);
 }
+/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2 (QMAC 20261223T182130Z finding 1): the slot's receivers parked at a refused
+ * off (disp-frames.h) get their Off only with the owning lessor's acknowledged off of the grant their sink used.  The
+ * proof read here: a later grant for this process's connector (fixed: --connector) from the same lessor process, alive
+ * from that grant to the check (its pidfd not readable; a pid is not reused while its process lives).  That lessor's
+ * kms_lease (qdev-host U5, kms-sink.c) reconciles its records first and refuses a connector that still has one, and a
+ * record leaves only once its CRTC off was acknowledged (lease_end "off, revoke, off", or lease_reconcile's owed off;
+ * the lessor's kms_t lives as long as its process); so the old grant's CRTC is off.  No such grant, another lessor, a
+ * lessor gone or unknown: the hold stays (the producer's L124 exit terminal remains at this process's exit) */
+static void parked_note(app_t *a, const disp_grant_t *g)
+{
+    if (!g || g->lessor_pid <= 0 || g->lessor_pidfd < 0) {
+        if (!a->parked_unprovable)
+            fprintf(stderr, "qdev-disp %s: frames: the refused-off grant's lessor is not known: the slot stays held until "
+                            "this process exits\n", a->tag);
+        a->parked_pending = a->parked_unprovable = true;
+        return;
+    }
+    if (a->parked_pending && a->parked_pid != g->lessor_pid) {
+        fprintf(stderr, "qdev-disp %s: frames: refused-off grants of two lessors (pid %d, %d): the slot stays held until "
+                        "this process exits\n", a->tag, (int)a->parked_pid, (int)g->lessor_pid);
+        a->parked_unprovable = true;
+        return;
+    }
+    if (!a->parked_pending) {
+        a->parked_pidfd = fcntl(g->lessor_pidfd, F_DUPFD_CLOEXEC, 0);
+        if (a->parked_pidfd < 0) { a->parked_pending = true; parked_note(a, NULL); return; }
+        a->parked_pid = g->lessor_pid;
+    }
+    a->parked_pending = true;
+    a->parked_other_said = false;
+    if (g->serial > a->parked_serial) a->parked_serial = g->serial;
+    fprintf(stderr, "qdev-disp %s: frames: the slot is held until lessor pid %d acknowledges the off of grant %llu "
+                    "(a later grant of this connector from it)\n", a->tag, (int)a->parked_pid,
+            (unsigned long long)a->parked_serial);
+}
+static void parked_check(app_t *a)
+{
+    if (!a->parked_pending || a->parked_unprovable) return;
+    disp_grant_t g;
+    if (!disp_lease_grant(a->d, &g) || g.serial <= a->parked_serial) return;
+    if (g.lessor_pid != a->parked_pid) {
+        if (!a->parked_other_said)
+            fprintf(stderr, "qdev-disp %s: frames: grant %llu is another lessor's (pid %d, not %d): no proof for the "
+                            "refused-off grant; the slot stays held\n", a->tag, (unsigned long long)g.serial,
+                    (int)g.lessor_pid, (int)a->parked_pid);
+        a->parked_other_said = true;
+        return;
+    }
+    struct pollfd p = { .fd = a->parked_pidfd, .events = POLLIN };
+    if (poll(&p, 1, 0) != 0) {
+        fprintf(stderr, "qdev-disp %s: frames: lessor pid %d exited (or is not observable) since the refused-off grant: "
+                        "the slot stays held until this process exits\n", a->tag, (int)a->parked_pid);
+        a->parked_unprovable = true;
+        return;
+    }
+    fprintf(stderr, "qdev-disp %s: frames: grant %llu of this connector from lessor pid %d: the refused-off grant's off "
+                    "acknowledged (its record reconciled)\n", a->tag, (unsigned long long)g.serial, (int)g.lessor_pid);
+    dframes_parked_off_acknowledged();
+    close(a->parked_pidfd);
+    a->parked_pidfd = -1;
+    a->parked_pending = false;
+    a->parked_serial = 0;
+}
 /* disp-follow.h cfg.lease_closing: called at every lease close, before the CRTC off and the close of lfd */
 static void on_lease_closing(void *ctx, int lfd, uint32_t crtc)
 {
     app_t *a = ctx;
+    disp_grant_t g;
+    const bool have = a->d && disp_lease_grant(a->d, &g);   /* the closing lease's grant (still held in the hook) */
+    const unsigned before = dframes_parked();
     frames_stop(a, "the lease closes");
-    a->lessee_closing = true;             /* disp-follow puts the CRTC off and closes lfd right after this hook */
-}
-/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: after a pass (or disp_free) that closed a lease, its lessee fd is closed: the
- * receivers' connections kept since a refused off get their Off (disp-frames.h dframes_lessee_closed) */
-static void lessee_closed_sync(app_t *a)
-{
-    if (!a->lessee_closing) return;
-    a->lessee_closing = false;
-    dframes_lessee_closed();
+    if (dframes_parked() > before) parked_note(a, have ? &g : NULL);
 }
 /* after every pass: the frames run exactly while the slot is attached on a held lease */
 static void frames_sync(app_t *a)
@@ -114,7 +179,7 @@ static void wake(app_t *a, bool hotplug)
         const disp_status_t st = disp_status(a->d);
         if (st != a->last) fprintf(stderr, "qdev-disp %s: status %s\n", a->tag, disp_status_name(st));
         a->last = st;
-        lessee_closed_sync(a);            /* before frames_sync may open a sink on a new lease */
+        parked_check(a);                  /* before frames_sync may register a receiver on a new lease */
         frames_sync(a);
     }
     if (a->step_src) g_source_remove(a->step_src);
@@ -150,7 +215,8 @@ int main(int argc, char **argv)
         { "vmid", 1, 0, 'v' }, { "connector", 1, 0, 'c' }, { "card", 1, 0, 'k' }, { "slot", 1, 0, 's' },
         { "control", 1, 0, 'C' }, { "owner-file", 1, 0, 'o' }, { "sysfs-root", 1, 0, 'r' },
         { "display-socket", 1, 0, 'D' }, { "kms-copy", 0, 0, 'K' }, { 0, 0, 0, 0 } };
-    static app_t app = { .cfg = { .sysfs_root = "/sys" }, .k_fd = -1, .last = DISP_IDLE, .nl = -1 };
+    static app_t app = { .cfg = { .sysfs_root = "/sys" }, .k_fd = -1, .last = DISP_IDLE, .nl = -1, .parked_pid = -1,
+                         .parked_pidfd = -1 };
     app_t *a = &app;
     char control[256] = "", dsock[300] = "";
     long slot = -1;
@@ -204,7 +270,6 @@ int main(int argc, char **argv)
     if (a->nl_src) { g_source_remove(a->nl_src); a->nl_src = 0; }   /* R6: no wakeup of the follower after disp_free */
     disp_free(a->d);                      /* detach, the hook (frames stop), the CRTC off, the lease closed */
     frames_stop(a, "exit");
-    lessee_closed_sync(a);
     /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the receiver's Off after an acknowledged off is flushed
      * asynchronously; the process waits, bounded, until no such flush has its callback pending.  A callback run is no
      * delivery (D-U6B-DRAIN-ACCOUNTING); nothing here claims what reached the producer or what it holds */

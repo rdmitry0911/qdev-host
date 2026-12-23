@@ -76,6 +76,11 @@ int panel_request(const char *socket_path, const char *line, char *reply, size_t
  * the received descriptor (O_CLOEXEC, the caller closes it) or -1 when the reply carried none; extra descriptors are
  * closed.  Same returns and bound as panel_request; on an error *fd is -1. */
 int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms);
+/* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF R2: panel_request_fd that also names the instance that answered: *peer_pid the
+ * control socket's creator (SO_PEERCRED; -1 unknown) and *peer_pidfd a pidfd of it (SO_PEERPIDFD, O_CLOEXEC, the caller
+ * closes it; -1 unavailable).  Either pointer may be NULL.  On an error both are -1 (and the pidfd closed). */
+int panel_request_fd_peer(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms,
+                          pid_t *peer_pid, int *peer_pidfd);
 
 /* The control socket of id's panel instance (see above).  Take-present R8: a thin wrapper over panel_probe (below) for
  * the existing API and tests; no production caller decides with it.  0 with the path: exactly one socket answered

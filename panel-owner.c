@@ -287,21 +287,31 @@ static ssize_t recv_byte(int fd, char *c, int *rfd)
     }
     return r;
 }
-static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms);
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms,
+                      pid_t *peer_pid, int *peer_pidfd);
 int panel_request(const char *socket_path, const char *line, char *reply, size_t n, int timeout_ms)
 {
-    return request_ex(socket_path, line, reply, n, NULL, timeout_ms);
+    return request_ex(socket_path, line, reply, n, NULL, timeout_ms, NULL, NULL);
 }
 int panel_request_fd(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms)
 {
+    return panel_request_fd_peer(socket_path, line, reply, n, fd, timeout_ms, NULL, NULL);
+}
+int panel_request_fd_peer(const char *socket_path, const char *line, char *reply, size_t n, int *fd, int timeout_ms,
+                          pid_t *peer_pid, int *peer_pidfd)
+{
     if (fd) *fd = -1;
-    int r = request_ex(socket_path, line, reply, n, fd, timeout_ms);
+    if (peer_pid) *peer_pid = -1;
+    if (peer_pidfd) *peer_pidfd = -1;
+    int r = request_ex(socket_path, line, reply, n, fd, timeout_ms, peer_pid, peer_pidfd);
     if (r && fd && *fd >= 0) { close(*fd); *fd = -1; }
+    if (r && peer_pidfd && *peer_pidfd >= 0) { close(*peer_pidfd); *peer_pidfd = -1; }
     return r;
 }
 /* "panel status" skips its interim PANEL_STATUS_WAITING lines (panel-owner.h); take-present R8: the prefix is matched
  * per line as the bytes arrive (ll, pfx), independent of the caller's buffer n (R7 needed n > the prefix) */
-static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms)
+static int request_ex(const char *socket_path, const char *line, char *reply, size_t n, int *rfd, int timeout_ms,
+                      pid_t *peer_pid, int *peer_pidfd)
 {
     const bool status = !strcmp(line, "panel status");
     const size_t wl = strlen(PANEL_STATUS_WAITING);
@@ -322,6 +332,24 @@ static int request_ex(const char *socket_path, const char *line, char *reply, si
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
         r = errno == EAGAIN || errno == EINPROGRESS ? -ETIMEDOUT : -errno;
     if (!r && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) r = -errno;
+    /* L177 R2: the instance that answers - the listening socket's creator (SO_PEERCRED: its pid at listen; SO_PEERPIDFD:
+     * a pidfd of that process, Linux >= 6.5) - read once connected, before the line is sent */
+    if (!r && peer_pid) {
+        struct ucred cr = { .pid = 0 };
+        socklen_t cl = sizeof(cr);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 && cr.pid > 0) *peer_pid = cr.pid;
+    }
+    if (!r && peer_pidfd) {
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+        int pfd = -1;
+        socklen_t pl = sizeof(pfd);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pfd, &pl) == 0 && pfd >= 0) {
+            if (fcntl(pfd, F_SETFD, FD_CLOEXEC) < 0) { close(pfd); pfd = -1; }
+            *peer_pidfd = pfd;
+        }
+    }
     /* L118 U4 R4 (QMAC 20261207T173754Z finding 2): the one monotonic deadline is checked at every loop iteration, a
      * write or a read that made progress included, not only where the socket would block: a peer that keeps a reply
      * coming without its newline cannot hold the request past its bound */
