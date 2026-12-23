@@ -55,7 +55,8 @@
  *         slot<k>_signals|merged|dropped|jobs|job_ms_sum|job_ms_max per exported slot) the control "stats" reply
  *         repeats exactly those report tokens (whole, with their values, in the report's order) after qdev-host's own
  *         fields, as it repeats the intx_* / irq_* tokens; a slot<k>_kept token, another slot<k>_ name, a token
- *         without a slot number and one after the first quoted value are not repeated
+ *         without a slot number and one after the first quoted value are not repeated.  R2 (QMAC REWORK
+ *         20261223T182649Z finding 1): slot<k>_ingress and slot<k>_jobs_timed too
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -514,13 +515,15 @@ int main(void)
     if (!listeners) listeners = g_ptr_array_new();   /* as main creates it */
     use(&tp_ops_reload); clear();
     snprintf(TP.kept, sizeof(TP.kept), " slot1_kept=attached slot1_signals=181 slot1_merged=12 slot1_dropped=3"
-             " slot1_jobs=167 slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0 slot1_foo=9"
+             " slot1_jobs=167 slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0 slot1_ingress=190"
+             " slot1_jobs_timed=166 slot1_foo=9"
              " slot_signals=4 slotx_jobs=5");
     snprintf(TP.tail, sizeof(TP.tail), "x slot3_signals=77 y");
     r = cmd("stats");
     {
         static const char *const want = " slot1_signals=181 slot1_merged=12 slot1_dropped=3 slot1_jobs=167"
-                                        " slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0";
+                                        " slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0"
+                                        " slot1_ingress=190 slot1_jobs_timed=166";
         const char *at = strstr(r, want);
         CHECK(starts(r, "ok seq=") && at && (at[strlen(want)] == 0 || at[strlen(want)] == ' ') &&
               !strstr(r, "slot1_kept") && !strstr(r, "slot1_foo") && !strstr(r, "slot_signals") &&

@@ -118,6 +118,20 @@
  *         banner='; the frame flow unchanged (2 prepares on port 1, as SE-08)
  *  SFS-06 a buffer one byte short of the full report: the report without the slot frame tokens, whole (it ends with
  *         last_reload_error='...'), never a cut token
+ * R2 (QMAC REWORK 20261223T182649Z finding 1, the measurement boundaries): slot<k>_ingress counts the port's
+ * new_frame_signal callback arrivals in the callback itself, before the enqueue to the device loop (host ingress: a
+ * callback QMetal delivered, not a guest event); a job's time runs from its kick through the completion's apply /
+ * publish decision (pvg_slot_apply_frame: the terminal read into the slot buffer and frame_ready_port), the failure
+ * terminals timed too; slot<k>_jobs_timed counts the timed completions (a mean over any window: delta sum / delta
+ * jobs_timed).
+ *  SFS-07 a job's completion held inside its apply (QMetal's terminal read, d_copy) on the device loop; a signal that
+ *         arrives meanwhile: slot1_ingress 2 at once while slot1_signals (the device-loop dispatch) stays 1; jobs 1,
+ *         jobs_timed 0 (the held job is not timed before its apply ends)
+ *  SFS-08 after >= 60 ms the apply is released: the waiting signal starts the next job: ingress 2, signals 2,
+ *         merged 0, dropped 0, jobs 2, jobs_timed 2, job_ms_max >= 60 (the time covers the held apply),
+ *         max <= sum <= the scenario's wall time; the frame flow unchanged (2 prepares, 2 frames announced)
+ *  SFS-09 slot1_ingress and slot1_jobs_timed (and slot2's, 0) once each, before path=
+ *  SFS-06 (R2) covers all eight slot frame token names per slot
  */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -285,6 +299,8 @@ static ttarget *last_prepare_target[17];
 static ttarget *last_copy_target;
 static uint32_t last_copy_w, last_copy_h, last_copy_stride, copy_value = 0x11223344;
 static bool hold;                  /* completions wait for complete_held() */
+static bool copy_hold, copy_in;    /* SFS-07: d_copy (the apply's terminal read, device loop) waits while copy_hold */
+static pthread_cond_t copy_cond = PTHREAD_COND_INITIALIZER;
 static tframe *held_frames[16];
 static unsigned nheld;
 static int done_port_override = -1;
@@ -397,6 +413,11 @@ static qmu_status d_copy(qmu_owned_display_frame *f, qmu_display_target *t, void
     pthread_mutex_lock(&qlock);
     copies++; last_copy_target = (ttarget *)t; last_copy_w = w; last_copy_h = h; last_copy_stride = stride;
     uint32_t v = copy_value;
+    while (copy_hold) {                          /* SFS-07: held inside the apply until the case releases it */
+        copy_in = true;
+        pthread_cond_broadcast(&copy_cond);
+        pthread_cond_wait(&copy_cond, &qlock);
+    }
     pthread_mutex_unlock(&qlock);
     memset(out, 0, sizeof(*out));
     if (!t) return QMU_OK;                       /* a nil receiver: no pixels */
@@ -1118,9 +1139,10 @@ static void case_slot_frame_stats(void)
               q(&port_prepares[1]) - pp1);
     }
 
-    /* SFS-06 */
+    /* SFS-06 (R2: every slot frame token, ingress and jobs_timed included) */
     {
-        static const char *const keys[] = { "signals", "merged", "dropped", "jobs", "job_ms_sum", "job_ms_max" };
+        static const char *const keys[] = { "ingress", "signals", "merged", "dropped", "jobs", "jobs_timed",
+                                            "job_ms_sum", "job_ms_max" };
         char want[4096];
         unsigned removed = 0;
         const size_t full = strlen(rep);
@@ -1138,10 +1160,79 @@ static void case_slot_frame_stats(void)
             }
         }
         frame_report(s, small, full);              /* one byte short of the full report and its NUL */
-        check(removed == 12 && strnlen(small, full) < full && !strcmp(small, want),
+        check(removed == 2 * G_N_ELEMENTS(keys) && strnlen(small, full) < full && !strcmp(small, want),
               "SFS-06 a %zu-byte buffer (the full report needs %zu): exactly the report without the %u slot frame "
               "tokens, whole, never a cut token ('...%.60s')", full, full + 1, removed,
               strlen(small) > 60 ? small + strlen(small) - 60 : small);
+    }
+    destroy_state(s);
+}
+
+/* R2: SFS-07..09, a held apply (fresh fixture: job_ms_max is cumulative for the plugin instance) */
+static void case_slot_frame_stats_apply_hold(void)
+{
+    PvgState *s = create_state(3, 1, &hops);
+    char r1[4096], r2[4096];
+
+    pthread_mutex_init(&s->irq_lock, NULL);
+    pthread_mutex_init(&s->backing_lock, NULL);
+    qmode(s, 1, 64, 32);
+    const unsigned pp1 = q(&port_prepares[1]), f1 = rp(1);
+    const int64_t t0 = g_get_monotonic_time();
+
+    /* SFS-07 */
+    pthread_mutex_lock(&qlock); copy_hold = true; copy_in = false; pthread_mutex_unlock(&qlock);
+    qsignal(s, 1);                                 /* job A: encoded and done at once; its apply's read is held */
+    bool entered;
+    {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 2;
+        pthread_mutex_lock(&qlock);
+        while (!copy_in && pthread_cond_timedwait(&copy_cond, &qlock, &dl) == 0) {
+        }
+        entered = copy_in;
+        pthread_mutex_unlock(&qlock);
+    }
+    qsignal(s, 1);                                 /* arrives while the device loop is held in A's apply */
+    frame_report(s, r1, sizeof r1);
+    check(entered && rep_is(r1, "slot1_ingress", "2") && rep_is(r1, "slot1_signals", "1") &&
+          rep_is(r1, "slot1_jobs", "1") && rep_is(r1, "slot1_jobs_timed", "0"),
+          "SFS-07 a signal during the held apply (held %d): slot1_ingress 2 at once, slot1_signals 1 (not yet "
+          "dispatched), jobs 1, jobs_timed 0 (report: '%.420s')", entered, r1);
+
+    /* SFS-08 */
+    g_usleep(60000);
+    pthread_mutex_lock(&qlock); copy_hold = false; pthread_cond_broadcast(&copy_cond); pthread_mutex_unlock(&qlock);
+    WaitArg w = { 1, f1 + 2 };
+    bool got = wait_for(ready_reached, &w);
+    drain(s);
+    g_usleep(20000);
+    drain(s);
+    const double wall_ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
+    frame_report(s, r2, sizeof r2);
+    const double sum = rep_ms(r2, "slot1_job_ms_sum"), max = rep_ms(r2, "slot1_job_ms_max");
+    check(got && rep_is(r2, "slot1_ingress", "2") && rep_is(r2, "slot1_signals", "2") &&
+          rep_is(r2, "slot1_merged", "0") && rep_is(r2, "slot1_dropped", "0") && rep_is(r2, "slot1_jobs", "2") &&
+          rep_is(r2, "slot1_jobs_timed", "2"),
+          "SFS-08 the apply released: ingress 2, signals 2, merged 0, dropped 0, jobs 2, jobs_timed 2 (frames %d)", got);
+    check(max >= 60.0 && sum >= max && sum <= wall_ms,
+          "SFS-08 job_ms_max %.3f >= 60 (covers the held apply), max <= job_ms_sum %.3f <= the scenario's %.3f ms", max,
+          sum, wall_ms);
+    check(q(&port_prepares[1]) - pp1 == 2 && rp(1) - f1 == 2, "SFS-08 the frame flow unchanged: %u prepares, %u frames "
+          "announced on port 1 (want 2, 2)", q(&port_prepares[1]) - pp1, rp(1) - f1);
+
+    /* SFS-09 */
+    {
+        const long at_path = rep_at(r2, "path=");
+        int bad = 0;
+        static const char *const keys[] = { "slot1_ingress", "slot1_jobs_timed", "slot2_ingress", "slot2_jobs_timed" };
+        for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+            const long at = rep_at(r2, keys[i]);
+            bad += rep_count(r2, keys[i], NULL, 0) != 1 || at < 0 || at > at_path;
+        }
+        check(at_path > 0 && bad == 0 && rep_is(r2, "slot2_ingress", "0") && rep_is(r2, "slot2_jobs_timed", "0"),
+              "SFS-09 slot<k>_ingress and slot<k>_jobs_timed once each before path= (%d out of place), slot 2's 0", bad);
     }
     destroy_state(s);
 }
@@ -1177,6 +1268,7 @@ int main(void)
     r |= run("cursor-registration", case_cursor_registration);
     r |= run("cursor", case_cursor);
     r |= run("slot-frame-stats", case_slot_frame_stats);
+    r |= run("slot-frame-stats-apply-hold", case_slot_frame_stats_apply_hold);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }
