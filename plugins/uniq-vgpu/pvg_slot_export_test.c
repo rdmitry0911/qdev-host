@@ -93,6 +93,31 @@
  *        announced with cursor_changed_port
  *  SC-06 get_cursor_port false for ports 0, 3 (the port count), 16, UINT32_MAX, and for every port when the slot
  *        cursors are not exported (display-ports 1; a host without cursor_changed_port)
+ *
+ * L177 SLOT-FRAME-STATS (D1 J8 discriminator: the guest's port-k frame signal rate vs the host's slot frame jobs and
+ * their latency).  A behaviour-neutral diagnostic, so its oracle is the lane brief's counter definitions (apple-virgl
+ * lane L177, 2026-12-23), checked against the slot frame path above (SE-06/SE-08: one frame in flight per slot,
+ * signals meanwhile merge into one more): per exported slot port k >= 1 the plugin's backend report (qdp v4
+ * backend_report) carries slot<k>_signals (every new-frame signal that reached the slot's handler or was refused at
+ * its dispatch), slot<k>_merged (a signal that came while a frame was in flight, whether or not it armed the one more
+ * frame), slot<k>_dropped (a signal with no target to serve it), slot<k>_jobs (frame jobs started: one per frame put
+ * in flight, the merged one more included), slot<k>_job_ms_sum and slot<k>_job_ms_max (a started job's monotonic
+ * wall time from its kick to its completion on the device loop, in ms with three decimals; a job in flight is not
+ * yet counted there).  So signals = jobs started by a signal + merged + dropped.  The report contract (R3,
+ * D-L165-PATH-QUOTE) stays: structured tokens before path=, path= followed by the fixed irq_msi_disabled_raises=<n>
+ * banner=' suffix (qdevctl _report_path_field), and never a cut token: a buffer too small for the slot tokens gets
+ * the report without them.
+ *  SFS-01 display-ports 3, slot 1 at 64x32, slot 2 without a mode: one signal on slot 2 is a signal and a drop
+ *  SFS-02 slot 1: a signal starts a job (held in flight), two more signals merge; read while it is in flight:
+ *         signals 3, merged 2, dropped 0, jobs 1, the job not yet timed (sum 0.000, max 0.000)
+ *  SFS-03 the held job completes after >= 60 ms, the merged signals chain one more job: signals 3, merged 2,
+ *         dropped 0, jobs 2, job_ms_max >= 60, max <= sum <= the scenario's wall time; signals = (jobs - 1 chained)
+ *         + merged + dropped
+ *  SFS-04 slot 2: signals 1, merged 0, dropped 1, jobs 0, sum and max 0.000; no slot0_ / slot3_ token
+ *  SFS-05 each token once, in the structured part before path=; path= still followed by irq_msi_disabled_raises=<n>
+ *         banner='; the frame flow unchanged (2 prepares on port 1, as SE-08)
+ *  SFS-06 a buffer one byte short of the full report: the report without the slot frame tokens, whole (it ends with
+ *         last_reload_error='...'), never a cut token
  */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -953,6 +978,174 @@ static void case_cursor(void)
     destroy_state(s);
 }
 
+/* ------------------------------------------------------------------ L177 SLOT-FRAME-STATS */
+/* the production backend report (the qdp v4 backend_report op) into a LEN-byte buffer */
+static const char *frame_report(PvgState *s, char *buf, size_t len)
+{
+    memset(buf, 0x5a, len);
+    return pvg_backend_report(s, buf, len);
+}
+/* how many tokens of REP are exactly "KEY=..." (split on spaces, as every reader splits them); *val: the first one's
+ * value (up to the next space) */
+static unsigned rep_count(const char *rep, const char *key, char *val, size_t vlen)
+{
+    const size_t klen = strlen(key);
+    unsigned n = 0;
+
+    if (val && vlen) val[0] = 0;
+    for (const char *p = rep; p && *p;) {
+        while (*p == ' ') p++;
+        const char *t = p;
+        while (*p && *p != ' ') p++;
+        const size_t len = (size_t)(p - t);
+        if (len > klen && t[klen] == '=' && !strncmp(t, key, klen) && n++ == 0 && val && vlen) {
+            g_strlcpy(val, t + klen + 1, MIN(vlen, len - klen));
+        }
+    }
+    return n;
+}
+/* the token KEY of REP holds exactly WANT, once */
+static bool rep_is(const char *rep, const char *key, const char *want)
+{
+    char v[64];
+    return rep_count(rep, key, v, sizeof v) == 1 && !strcmp(v, want);
+}
+/* the token KEY of REP as ms: a decimal with exactly three decimals (the job_ms_* form), once; -1 otherwise */
+static double rep_ms(const char *rep, const char *key)
+{
+    char v[64], *end = NULL;
+    const char *dot;
+    if (rep_count(rep, key, v, sizeof v) != 1 || !(dot = strchr(v, '.')) || strlen(dot + 1) != 3) return -1;
+    const double d = strtod(v, &end);
+    return end && !*end ? d : -1;
+}
+/* the offset of the first token beginning with PREFIX in REP, or -1 */
+static long rep_at(const char *rep, const char *prefix)
+{
+    for (const char *p = rep; *p;) {
+        while (*p == ' ') p++;
+        const char *t = p;
+        while (*p && *p != ' ') p++;
+        if (p > t && !strncmp(t, prefix, strlen(prefix))) return (long)(t - rep);
+    }
+    return -1;
+}
+
+static void case_slot_frame_stats(void)
+{
+    PvgState *s = create_state(3, 1, &hops);
+    char rep[4096], small[4096];
+    WaitArg w;
+
+    pthread_mutex_init(&s->irq_lock, NULL);
+    pthread_mutex_init(&s->backing_lock, NULL);
+    qmode(s, 1, 64, 32);
+    const int64_t t0 = g_get_monotonic_time();
+
+    /* SFS-01: slot 2 has no mode (no target): a signal there is counted and dropped */
+    qsignal(s, 2);
+    drain(s);
+
+    /* SFS-02 */
+    unsigned pp1 = q(&port_prepares[1]), f1 = rp(1), e0 = q(&encodes);
+    pthread_mutex_lock(&qlock); hold = true; pthread_mutex_unlock(&qlock);
+    qsignal(s, 1);
+    drain(s);
+    for (int i = 0; i < 200 && q(&encodes) == e0; i++) g_usleep(5000);
+    qsignal(s, 1); qsignal(s, 1);
+    drain(s);
+    frame_report(s, rep, sizeof rep);
+    check(rep_is(rep, "slot1_signals", "3") && rep_is(rep, "slot1_merged", "2") && rep_is(rep, "slot1_dropped", "0") &&
+          rep_is(rep, "slot1_jobs", "1") && rep_is(rep, "slot1_job_ms_sum", "0.000") &&
+          rep_is(rep, "slot1_job_ms_max", "0.000"),
+          "SFS-02 one job in flight, two signals merged: slot1 signals 3, merged 2, dropped 0, jobs 1, not yet timed "
+          "(report: '%.400s')", rep);
+
+    /* SFS-03 */
+    g_usleep(60000);
+    complete_held();                               /* the held job completes; the merged signals chain one more */
+    w = (WaitArg){ 1, f1 + 2 };
+    bool got = wait_for(ready_reached, &w);
+    drain(s);
+    g_usleep(20000);
+    drain(s);
+    const double wall_ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
+    frame_report(s, rep, sizeof rep);
+    const double sum = rep_ms(rep, "slot1_job_ms_sum"), max = rep_ms(rep, "slot1_job_ms_max");
+    check(got && rep_is(rep, "slot1_signals", "3") && rep_is(rep, "slot1_merged", "2") &&
+          rep_is(rep, "slot1_dropped", "0") && rep_is(rep, "slot1_jobs", "2"),
+          "SFS-03 after the held job and the chained one: slot1 signals 3, merged 2, dropped 0, jobs 2 (frames shown "
+          "%d)", got);
+    check(max >= 60.0 && sum >= max && sum <= wall_ms,
+          "SFS-03 job_ms_max %.3f >= 60 (the held job), max <= job_ms_sum %.3f <= the scenario's %.3f ms", max, sum,
+          wall_ms);
+    {
+        char v[4][32];
+        rep_count(rep, "slot1_signals", v[0], 32); rep_count(rep, "slot1_jobs", v[1], 32);
+        rep_count(rep, "slot1_merged", v[2], 32); rep_count(rep, "slot1_dropped", v[3], 32);
+        const long sig = v[0][0] ? atol(v[0]) : -1, jobs = v[1][0] ? atol(v[1]) : -1;
+        const long mer = v[2][0] ? atol(v[2]) : -1, dro = v[3][0] ? atol(v[3]) : -1;
+        check(sig >= 0 && jobs >= 1 && mer >= 0 && dro >= 0 && sig == (jobs - 1) + mer + dro,
+              "SFS-03 signals %ld = jobs started by a signal (%ld - 1 chained) + merged %ld + dropped %ld", sig, jobs,
+              mer, dro);
+    }
+
+    /* SFS-04 */
+    check(rep_is(rep, "slot2_signals", "1") && rep_is(rep, "slot2_merged", "0") && rep_is(rep, "slot2_dropped", "1") &&
+          rep_is(rep, "slot2_jobs", "0") && rep_is(rep, "slot2_job_ms_sum", "0.000") &&
+          rep_is(rep, "slot2_job_ms_max", "0.000"),
+          "SFS-04 slot 2 without a mode: signals 1, merged 0, dropped 1, jobs 0, sum and max 0.000");
+    check(rep_at(rep, "slot0_") < 0 && rep_at(rep, "slot3_") < 0, "SFS-04 no slot0_ or slot3_ token (display-ports 3)");
+
+    /* SFS-05 */
+    {
+        static const char *const keys[] = { "signals", "merged", "dropped", "jobs", "job_ms_sum", "job_ms_max" };
+        const long at_path = rep_at(rep, "path="), at_q = (long)(strchr(rep, '\'') ? strchr(rep, '\'') - rep : -1);
+        int bad = 0;
+        for (uint32_t k = 1; k <= 2; k++) {
+            for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+                char key[32];
+                g_snprintf(key, sizeof key, "slot%u_%s", k, keys[i]);
+                const long at = rep_at(rep, key);
+                bad += rep_count(rep, key, NULL, 0) != 1 || at < 0 || at > at_path;
+            }
+        }
+        check(at_path > 0 && at_q > at_path && bad == 0,
+              "SFS-05 each of the 12 slot frame tokens once, before path= (%d out of place)", bad);
+        check(strstr(rep, " path=? irq_msi_disabled_raises=0 banner='") != NULL,
+              "SFS-05 path= still followed by the fixed ' irq_msi_disabled_raises=<n> banner='' suffix");
+        check(q(&port_prepares[1]) - pp1 == 2, "SFS-05 the frame flow unchanged: %u prepares on port 1 (want 2, as SE-08)",
+              q(&port_prepares[1]) - pp1);
+    }
+
+    /* SFS-06 */
+    {
+        static const char *const keys[] = { "signals", "merged", "dropped", "jobs", "job_ms_sum", "job_ms_max" };
+        char want[4096];
+        unsigned removed = 0;
+        const size_t full = strlen(rep);
+        /* the full report less each " slot<k>_<key>=<value>" token: what a report without them reads */
+        g_strlcpy(want, rep, sizeof want);
+        for (uint32_t k = 1; k <= 2; k++) {
+            for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+                char key[40], *at;
+                g_snprintf(key, sizeof key, " slot%u_%s=", k, keys[i]);
+                if ((at = strstr(want, key))) {
+                    char *end = strchr(at + 1, ' ');
+                    memmove(at, end ? end : at + strlen(at), strlen(end ? end : at + strlen(at)) + 1);
+                    removed++;
+                }
+            }
+        }
+        frame_report(s, small, full);              /* one byte short of the full report and its NUL */
+        check(removed == 12 && strnlen(small, full) < full && !strcmp(small, want),
+              "SFS-06 a %zu-byte buffer (the full report needs %zu): exactly the report without the %u slot frame "
+              "tokens, whole, never a cut token ('...%.60s')", full, full + 1, removed,
+              strlen(small) > 60 ? small + strlen(small) - 60 : small);
+    }
+    destroy_state(s);
+}
+
 static int run(const char *name, void (*fn)(void))
 {
     pid_t p;
@@ -983,6 +1176,7 @@ int main(void)
     r |= run("slot-frames", case_slot_frames);
     r |= run("cursor-registration", case_cursor_registration);
     r |= run("cursor", case_cursor);
+    r |= run("slot-frame-stats", case_slot_frame_stats);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }

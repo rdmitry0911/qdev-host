@@ -51,6 +51,11 @@
  *         before.  "display <k> status" answers "ok status <k> pending|attached|refused|none" from that token, calls
  *         no plugin operation and logs no record; two tokens or another value: "err ..."; no report or ABI 4:
  *         "err unsupported"; extra words: "err usage: ..."
+ *   DV-11 (L177 SLOT-FRAME-STATS; oracle: the lane brief's token names, uniq-vgpu's report tokens
+ *         slot<k>_signals|merged|dropped|jobs|job_ms_sum|job_ms_max per exported slot) the control "stats" reply
+ *         repeats exactly those report tokens (whole, with their values, in the report's order) after qdev-host's own
+ *         fields, as it repeats the intx_* / irq_* tokens; a slot<k>_kept token, another slot<k>_ name, a token
+ *         without a slot number and one after the first quoted value are not repeated
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define main qdev_host_unused_main
@@ -70,7 +75,8 @@ static struct {
     qdp_display_attach a;
     qdp_display_mode modes[QDP_DISPLAY_MODES_MAX];
     int reloads, reload_ret, avail;        /* DV-09: the reload op's calls and result; device_available in the report */
-    char kept[160];                        /* DV-10: slot<k>_kept tokens in the report's structured part */
+    char kept[512];                        /* DV-10: slot<k>_kept tokens in the report's structured part */
+    char tail[256];                        /* DV-11: free text after the first quoted value */
 } TP;
 static int tp_attach(void *p, uint32_t port, const qdp_display_attach *a)
 {
@@ -107,8 +113,8 @@ static const char *tp_report(void *p, char *buf, size_t len)
 {
     (void)p;
     snprintf(buf, len, "envelope=t reloads=%d handshake_gen=0 qmu_errors=0 gpu_restarts=0 device_available=%d "
-             "state_handover=0 handover_flush=0%s path=/x/a.so banner='t' last_reload_error=''", TP.reloads, TP.avail,
-             TP.kept);
+             "state_handover=0 handover_flush=0%s path=/x/a.so irq_msi_disabled_raises=0 banner='t' "
+             "last_reload_error='%s'", TP.reloads, TP.avail, TP.kept, TP.tail);
     return buf;
 }
 static qdp_device_ops tp_ops_reload = { .abi_version = 5, .name = "display-verb-reload", .version = "test",
@@ -127,7 +133,7 @@ static void clear(void) { memset(&TP, 0, sizeof(TP)); TP.avail = 1; }
 
 /* ------------------------------------------------------------------ one control line through ctl_command */
 static int sv[2];
-static char reply[1024];
+static char reply[8192];
 static const char *cmd(const char *line)
 {
     static char buf[16384];
@@ -503,6 +509,29 @@ int main(void)
     use(&tp_ops_reload); clear();
     r = cmd("display 1 status now");
     CHECK(starts(r, "err usage: ") && TP.attaches == 0, "DV-10 extra words: '%s'", r);
+
+    /* DV-11 (L177 SLOT-FRAME-STATS): the stats reply repeats the plugin's slot frame tokens */
+    if (!listeners) listeners = g_ptr_array_new();   /* as main creates it */
+    use(&tp_ops_reload); clear();
+    snprintf(TP.kept, sizeof(TP.kept), " slot1_kept=attached slot1_signals=181 slot1_merged=12 slot1_dropped=3"
+             " slot1_jobs=167 slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0 slot1_foo=9"
+             " slot_signals=4 slotx_jobs=5");
+    snprintf(TP.tail, sizeof(TP.tail), "x slot3_signals=77 y");
+    r = cmd("stats");
+    {
+        static const char *const want = " slot1_signals=181 slot1_merged=12 slot1_dropped=3 slot1_jobs=167"
+                                        " slot1_job_ms_sum=27845.125 slot1_job_ms_max=402.007 slot2_signals=0";
+        const char *at = strstr(r, want);
+        CHECK(starts(r, "ok seq=") && at && (at[strlen(want)] == 0 || at[strlen(want)] == ' ') &&
+              !strstr(r, "slot1_kept") && !strstr(r, "slot1_foo") && !strstr(r, "slot_signals") &&
+              !strstr(r, "slotx_jobs") && !strstr(r, "slot3_signals") && strstr(r, "irq_msi_disabled_raises=0"),
+              "DV-11 stats repeats the slot frame tokens, not slot1_kept, slot1_foo, slot_signals, slotx_jobs or the "
+              "quoted text's slot3_signals: '%s'", r);
+    }
+    use(&tp_ops); clear();
+    r = cmd("stats");
+    CHECK(starts(r, "ok seq=") && !strstr(r, "slot1_signals"), "DV-11 a plugin without a report: no slot frame token: "
+          "'%s'", r);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
