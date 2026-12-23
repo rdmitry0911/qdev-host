@@ -6784,12 +6784,14 @@ static inline uint64_t pvg_slot_stat(const uint64_t *c)
     return __atomic_load_n(c, __ATOMIC_RELAXED);
 }
 
-/* a started job's kick -> completion time (us; a negative one, never from the monotonic clock, counts 0) */
+/* a started job's kick -> apply / publish decision time (us; a negative one, never from the monotonic clock, counts
+ * 0), and one more timed completion */
 static void pvg_slot_stat_job_time(PvgSlotOut *o, int64_t us)
 {
     const uint64_t d = us > 0 ? (uint64_t)us : 0;
     uint64_t max = pvg_slot_stat(&o->job_us_max);
 
+    pvg_slot_stat_add(&o->jobs_timed, 1);
     pvg_slot_stat_add(&o->job_us_sum, d);
     while (d > max && !__atomic_compare_exchange_n(&o->job_us_max, &max, d, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
@@ -6817,14 +6819,16 @@ static void pvg_slot_frame_completed_bh(void *opaque)
         return;
     }
     o = &s->slot_out[job->port];
-    if (job->kick_us) {                       /* L177 SLOT-FRAME-STATS: the job's kick -> here */
+    o->busy = false;
+    if (job->terminal_frame && job->frame_expected) {
+        shown = pvg_slot_apply_frame(s, job->port, job);
+    }
+    /* L177 SLOT-FRAME-STATS R2: the job's kick -> its apply / publish decision (pvg_slot_apply_frame's terminal read
+     * and frame_ready_port, or no frame); the failure terminals (no terminal frame) are timed here too */
+    if (job->kick_us) {
         pvg_slot_stat_job_time(o, g_get_monotonic_time() - job->kick_us);
     }
-    o->busy = false;
     if (job->terminal_frame) {
-        if (job->frame_expected) {
-            shown = pvg_slot_apply_frame(s, job->port, job);
-        }
         if (pvg_log_should_emit(&o->log_count)) {
             pvg_log(s, "[uniq-vgpu-ml][display] slot %u frame completed (done_port %u, frame_expected %d, shown %d)\n",
                     job->port, job->done_port, job->frame_expected ? 1 : 0, shown ? 1 : 0);
@@ -6969,6 +6973,12 @@ static void pvg_slot_new_frame_signal(PvgState *s, uint32_t port)
     PvgSlotSignal *sig;
     bool refused;
 
+    /* L177 SLOT-FRAME-STATS R2: host ingress, the callback's arrival, counted here before any enqueue (a callback
+     * QMetal delivered for the port; not, by itself, one guest event: QMetal merges a source's later signals of the
+     * same delivery epoch into one re-signal, qmu_vk_signal_current_frame) */
+    if (pvg_slot_port_ok(s, port)) {
+        pvg_slot_stat_add(&s->slot_out[port].ingress, 1);
+    }
     /* D-L165-AUTONOMOUS-WORK, D-L165-DISPATCH-ENVELOPE: the availability check first; the port's merged signal is
      * acknowledged before the callback returns, refused or not (pvg_frame_signal_ack; QMetal selects the callback's
      * source); an unavailable device queues no handler (as port 0) */
@@ -8504,27 +8514,32 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      * rate vs the host's slot frame jobs and their latency): per exported slot k (1 .. display-ports - 1) the slot
      * frame counters, structured tokens right after the slot<k>_kept tokens (before the intx_* tokens, so before
      * path= and the first quoted value; qdev-host's control "stats" repeats them, plugin_intx_tokens):
+     *   slot<k>_ingress    (R2) the port's new_frame_signal callback arrivals, counted in the callback before the
+     *                      enqueue (host ingress, not a guest event count)
      *   slot<k>_signals    the port's new-frame signals that reached pvg_slot_frame_handler_bh or were refused at
-     *                      its dispatch (pvg_slot_signal_dropped)
+     *                      its dispatch (pvg_slot_signal_dropped): device-loop dispatch
      *   slot<k>_merged     those that came while a frame was in flight (each one, whether or not it armed `again`)
      *   slot<k>_dropped    those with no target to serve them (and a kick that found no Vulkan context)
      *   slot<k>_jobs       frame jobs started (pvg_slot_kick set busy), the one more of a merge included
-     *   slot<k>_job_ms_sum, slot<k>_job_ms_max   the started jobs' kick -> pvg_slot_frame_completed_bh time
-     *                      (g_get_monotonic_time), ms with three decimals; a job in flight is not yet counted
-     * So signals = jobs started by a signal + merged + dropped.  Cumulative for the plugin instance (not reset by a
-     * reload); readers take rates from two reads.  Never a cut token: when the report with them does not fit LEN, it
-     * is written again without them (exactly the report as before). */
-    char fstats[16 * 6 * 40] = "";
+     *   slot<k>_jobs_timed (R2) the timed completions (a mean over a window: delta job_ms_sum / delta jobs_timed)
+     *   slot<k>_job_ms_sum, slot<k>_job_ms_max   the timed jobs' kick -> apply / publish decision time in
+     *                      pvg_slot_frame_completed_bh (g_get_monotonic_time), ms with three decimals; max is
+     *                      cumulative for the plugin instance
+     * All cumulative for the plugin instance (not reset by a reload); readers take interval deltas of two reads on
+     * one instance.  Never a cut token: when the report with them does not fit LEN, it is written again without them
+     * (exactly the report as before; a reader treats that sample as unavailable). */
+    char fstats[16 * 8 * 40] = "";
     for (uint32_t k = 1, n = 0; k < s->display_ports && k < G_N_ELEMENTS(s->slot_out) && n < sizeof fstats; k++) {
         const PvgSlotOut *o = &s->slot_out[k];
         const uint64_t sum = pvg_slot_stat(&o->job_us_sum), max = pvg_slot_stat(&o->job_us_max);
 
         n += (uint32_t)g_snprintf(fstats + n, sizeof fstats - n,
-                                  " slot%u_signals=%" PRIu64 " slot%u_merged=%" PRIu64 " slot%u_dropped=%" PRIu64
-                                  " slot%u_jobs=%" PRIu64 " slot%u_job_ms_sum=%" PRIu64 ".%03u"
-                                  " slot%u_job_ms_max=%" PRIu64 ".%03u",
-                                  k, pvg_slot_stat(&o->signals), k, pvg_slot_stat(&o->merged), k,
-                                  pvg_slot_stat(&o->dropped), k, pvg_slot_stat(&o->jobs), k, sum / 1000,
+                                  " slot%u_ingress=%" PRIu64 " slot%u_signals=%" PRIu64 " slot%u_merged=%" PRIu64
+                                  " slot%u_dropped=%" PRIu64 " slot%u_jobs=%" PRIu64 " slot%u_jobs_timed=%" PRIu64
+                                  " slot%u_job_ms_sum=%" PRIu64 ".%03u slot%u_job_ms_max=%" PRIu64 ".%03u",
+                                  k, pvg_slot_stat(&o->ingress), k, pvg_slot_stat(&o->signals), k,
+                                  pvg_slot_stat(&o->merged), k, pvg_slot_stat(&o->dropped), k, pvg_slot_stat(&o->jobs),
+                                  k, pvg_slot_stat(&o->jobs_timed), k, sum / 1000,
                                   (unsigned)(sum % 1000), k, max / 1000, (unsigned)(max % 1000));
     }
 #define PVG_BACKEND_REPORT_FORMAT(frame_stats)                                                                         \

@@ -448,9 +448,10 @@ typedef struct PvgSlotOut {
     uint64_t frames, dropped, signals;
     /* L177 SLOT-FRAME-STATS (behaviour-neutral diagnostic): signals that came while a frame was in flight (merged,
      * each one, whether or not it armed `again`), frame jobs started (jobs: busy set by pvg_slot_kick), and the
-     * started jobs' kick -> pvg_slot_frame_completed_bh monotonic time in us (sum, max).  Written on the device loop
-     * with relaxed atomics (as signals and dropped), read by the backend report on the host main loop. */
-    uint64_t merged, jobs, job_us_sum, job_us_max;
+     * started jobs' kick -> apply / publish decision monotonic time in us (sum, max) and the timed completions
+     * (jobs_timed), written on the device loop; R2: ingress, the port's new_frame_signal callback arrivals, written
+     * on the QMetal thread before the enqueue.  Relaxed atomics, read by the backend report on the host main loop. */
+    uint64_t merged, jobs, job_us_sum, job_us_max, jobs_timed, ingress;
     uint64_t log_count;
     PvgSlotScanout scan;
 } PvgSlotOut;

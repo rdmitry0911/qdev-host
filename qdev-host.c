@@ -1010,12 +1010,13 @@ static gboolean plugin_tick(gpointer data) { ops->tick(priv); return G_SOURCE_CO
  * Every backend_report caller runs on this main loop, as do the plugin's other backing_lock holders (reload, swap).
  * uniq-vgpu's report also takes its irq_lock briefly for the INTx snapshot (see the R3 evidence on that wait). */
 #define BACKEND_REPORT_MAX 4096
-/* L177 SLOT-FRAME-STATS: one of uniq-vgpu's slot frame tokens, slot<k>_signals|merged|dropped|jobs|job_ms_sum|
- * job_ms_max=<value> (k: decimal digits; uniq-vgpu pvg_backend_report).  slot<k>_kept and every other slot<k>_ name
- * are not: they are no stats */
+/* L177 SLOT-FRAME-STATS: one of uniq-vgpu's slot frame tokens, slot<k>_ingress|signals|merged|dropped|jobs|
+ * jobs_timed|job_ms_sum|job_ms_max=<value> (k: decimal digits; uniq-vgpu pvg_backend_report).  slot<k>_kept and
+ * every other slot<k>_ name are not: they are no stats */
 static bool plugin_slot_frame_token(const char *t, size_t len)
 {
-    static const char *const keys[] = { "signals=", "merged=", "dropped=", "jobs=", "job_ms_sum=", "job_ms_max=" };
+    static const char *const keys[] = { "ingress=", "signals=", "merged=", "dropped=", "jobs=", "jobs_timed=",
+                                        "job_ms_sum=", "job_ms_max=" };
     size_t i = 4;
 
     if (len <= 4 || strncmp(t, "slot", 4)) return false;
