@@ -69,7 +69,10 @@
  * the next registration's frame on screen, or the off acknowledged), never after a refused off.
  *   DC-05 R5 the old listener connection: Off(its last generation), then the close: released, no orphan
  *   DC-06 R5 dframes_free, off acknowledged: Off(the last generation) before the close: released
- *   DC-07 R5 dframes_free, off refused: no Off either; the close leaves the slot held (an orphan)
+ *   DC-07 R5 dframes_free, off refused: no Off either (superseded by R6 below for the connection's fate)
+ *   DC-07 R6 L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: the connection is kept, held (no FetchReady, no Off), through the
+ *         caller's kms_close and lessee fd close; once that close is reported (dframes_lessee_closed: the kernel's
+ *         release of the lessee's file is the acknowledged off) Off(the generation sent) and the close follow: no orphan
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -79,6 +82,8 @@
 #include <gio/gunixfdlist.h>
 #include "dbus/dbus-display1.h"
 #include "disp-frames.h"
+/* L177 DC-07 R6: the lessee-close report (disp-frames.h), weak - absent before D-DISP-RELEASE-AFTER-REFUSED-OFF */
+void dframes_lessee_closed(void) __attribute__((weak));
 
 #define LISTENER_PATH "/org/qemu/Display1/Listener"
 #define X8R8G8B8 0x20020888u
@@ -624,16 +629,25 @@ int main(void)
     dframes_free(g7);
     g_usleep(300 * 1000);                 /* the producer's thread runs; the receiver's context is not iterated */
     bool kept7 = g_atomic_int_get(&S.closed) == cl7 && fr_count() == c7 && T.zc_live > 0;
-    kl_done(k);                           /* the caller's kms_close: its off refused (logged), imports and fbs removed */
+    kl_done(k);                           /* the caller's lease close: kms_close (its off refused, logged; imports and
+                                             fbs removed), then the lessee's fd closed */
     T.crtc_off_errno = 0;
+    /* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF (DC-07 R6): the refused off sends nothing - no FetchReady, no Off - and the
+     * close alone is no terminal, so the connection is not closed as an orphan: it is kept, held, until the caller
+     * reports the lessee's DRM fd closed; that close is the acknowledged off (the kernel removes the lessee file's frame
+     * buffers, disabling any plane scanning one: drm_file_free -> drm_fb_release), so then Off(the generation sent)
+     * and the close come, and the producer releases the slot (no orphan) */
+    run_for(300);
+    bool kept7b = g_atomic_int_get(&S.closed) == cl7 && fr_count() == c7 && g_atomic_int_get(&S.off_count) == o7;
+    if (dframes_lessee_closed) dframes_lessee_closed();
     closed_target = cl7 + 1;
     bool closed7 = run_until(closed_reached, 1000);
-    CHECK(reg7 && m7 && fr7a && kept7 && closed7 && fr_count() == c7, "DC-07 dframes_free, off refused: no FetchReady "
-          "and the listener connection open until the caller's kms_close (%d); closed after it (%d); %d signal(s)",
-          kept7, closed7, fr_count() - c7);
-    CHECK(closed7 && g_atomic_int_get(&S.off_count) == o7 && g_atomic_int_get(&S.closed_orphan) == orp7 + 1,
-          "DC-07 R5: no Off either: the producer keeps the slot held across that close (an orphan, the ruling's "
-          "terminal not established) (Off %d, orphaned %d)", g_atomic_int_get(&S.off_count) - o7,
+    CHECK(reg7 && m7 && fr7a && kept7 && kept7b && fr_count() == c7, "DC-07 dframes_free, off refused: no FetchReady, "
+          "the listener connection open, with no Off, through the caller's kms_close and lessee fd close (%d, %d); %d "
+          "FetchReady signal(s)", kept7, kept7b, fr_count() - c7);
+    CHECK(closed7 && g_atomic_int_get(&S.off_count) == o7 + 1 && g_atomic_int_get(&S.closed_orphan) == orp7,
+          "DC-07 R6: once the lessee's fd close is reported (%d): Off(the generation sent) %d (expected 1) and the close "
+          "(%d); orphaned %d (expected 0)", dframes_lessee_closed != NULL, g_atomic_int_get(&S.off_count) - o7, closed7,
           g_atomic_int_get(&S.closed_orphan) - orp7);
     act(A_STOP);
 
