@@ -5577,8 +5577,9 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
  * selected for that display, its scanout is the presented surface (QMetal's mode_change size), and a qdp cursor is in
  * scanout pixels, as are the glyph and its hotspot.  The guest never reports its timing; the plugin knows it when it
  * installed the slot's only timing (pvg_display_attach under display-ppi, the VZ shape): then the point is mapped into
- * the scanout last handed the host, as port 0's (pvg_display_mode_point_to_scanout).  With more than one installed mode
- * the reference pass-through stands (the guest's timing is not the plugin's). */
+ * the scanout last handed the host, as port 0's (pvg_display_mode_point_to_scanout).  Without display-ppi (even with a
+ * one-mode attach) or with more than one installed mode the reference pass-through stands (the guest's timing is not
+ * the plugin's; QMAC 20261223T094840Z finding 1). */
 static bool pvg_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
 {
     PvgState *s = priv;
@@ -5591,7 +5592,9 @@ static bool pvg_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
     if (!pvg_slot_cursor_port_ok(s, port)) {
         return false;
     }
-    if (s->slots[port].attached && s->slots[port].nmodes == 1) {   /* host main loop state, as this call */
+    /* display-ppi only: there the one installed mode is the plugin's VZ single timing (pvg_display_attach); without it
+     * a one-mode attach is a host list like any other (display-verb.c), the reference-QEMU shape: pass-through */
+    if (s->display_ppi && s->slots[port].attached && s->slots[port].nmodes == 1) {   /* host main loop state */
         mode_w = s->slots[port].modes[0].width;
         mode_h = s->slots[port].modes[0].height;
     }
