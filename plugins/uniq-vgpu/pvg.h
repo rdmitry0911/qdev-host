@@ -422,6 +422,9 @@ typedef struct PvgSlotScanout {
     uint32_t gen, held_gen, prev_held_gen;
     int front, held, prev_held;  /* -1: none */
     uint32_t width, height, stride;   /* of the front */
+    /* L177 D-SLOT-CURSOR-SPACE: the size of the last scanout get_scanout_port handed the host (0x0: none enabled), the
+     * scanout the slot's cursor position is mapped into (as port 0's fetched_width/height).  Host main loop. */
+    uint32_t fetched_width, fetched_height;
     bool shown;                  /* a display is connected and has a mode: the front is shown */
     bool sleeping;               /* the guest put the slot's display to sleep (mode_change_port 0x0) */
     uint64_t seq;

@@ -5571,20 +5571,35 @@ static bool pvg_get_cursor(void *priv, qdp_cursor *out)
     return true;
 }
 
-/* qdp v6 get_cursor_port (L152 DISP-SLOT-CURSOR-01), host main loop: slot `port`'s cursor plane.  A slot's scanout is
- * its mode's size (pvg_slot_mode_change: the port's target and buffers at the mode QMetal reported for it) and its
- * pointer position is in that mode's pixels (the port's +0xe00), so the point maps 1:1 (port 0's D-CURSOR-1X-EDGE
- * mapping concerns the mode list this plugin installs for port 0).  The serial and visibility are reported with or
- * without an image (a released slot: a new serial, no pixels, not visible). */
+/* qdp v6 get_cursor_port (L152 DISP-SLOT-CURSOR-01), host main loop: slot `port`'s cursor plane.  The serial and
+ * visibility are reported with or without an image (a released slot: a new serial, no pixels, not visible).
+ * L177 D-SLOT-CURSOR-SPACE: the slot's pointer position (the port's +0xe00) is in the pixels of the timing the guest
+ * selected for that display, its scanout is the presented surface (QMetal's mode_change size), and a qdp cursor is in
+ * scanout pixels, as are the glyph and its hotspot.  The guest never reports its timing; the plugin knows it when it
+ * installed the slot's only timing (pvg_display_attach under display-ppi, the VZ shape): then the point is mapped into
+ * the scanout last handed the host, as port 0's (pvg_display_mode_point_to_scanout).  With more than one installed mode
+ * the reference pass-through stands (the guest's timing is not the plugin's). */
 static bool pvg_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
 {
     PvgState *s = priv;
     PvgCursor *c;
+    PvgSlotScanout *sc;
+    uint32_t mode_w = 0, mode_h = 0, scan_w, scan_h;
+    int32_t px, py;
 
     memset(out, 0, sizeof(*out));
     if (!pvg_slot_cursor_port_ok(s, port)) {
         return false;
     }
+    if (s->slots[port].attached && s->slots[port].nmodes == 1) {   /* host main loop state, as this call */
+        mode_w = s->slots[port].modes[0].width;
+        mode_h = s->slots[port].modes[0].height;
+    }
+    sc = &s->slot_out[port].scan;
+    pthread_mutex_lock(&sc->lock);
+    scan_w = sc->fetched_width;
+    scan_h = sc->fetched_height;
+    pthread_mutex_unlock(&sc->lock);
     c = &s->slot_cursor[port];
     pthread_mutex_lock(&c->lock);
     out->visible = c->visible;
@@ -5604,8 +5619,11 @@ static bool pvg_get_cursor_port(void *priv, uint32_t port, qdp_cursor *out)
         out->hot_y = c->hot_y;
         out->pixels = c->host_copy;
     }
-    out->x = c->x - (int32_t)out->hot_x;
-    out->y = c->y - (int32_t)out->hot_y;
+    px = c->x;
+    py = c->y;
+    pvg_display_mode_point_to_scanout(mode_w, mode_h, scan_w, scan_h, &px, &py);
+    out->x = px - (int32_t)out->hot_x;
+    out->y = py - (int32_t)out->hot_y;
     pthread_mutex_unlock(&c->lock);
     return true;
 }
@@ -6295,6 +6313,16 @@ static int pvg_display_attach(void *priv, uint32_t port, const qdp_display_attac
     if (pvg_display_slot_attach(a, port, next->modes, &next->desc) != 0) {
         free(next);
         return -EINVAL;
+    }
+    /* L177 D-SLOT-CURSOR-SPACE: under display-ppi (VZ's shape: one timing per display, port 0's
+     * D-ARM64-DISPLAY-SINGLE-TIMING) a slot is one timing too: the list's first, the connector's preferred mode
+     * (qdev-disp's attach order, the mode kms-sink scales a non-exact scanout into), so the slot's cursor position,
+     * in that timing's pixels, maps into its scanout (pvg_get_cursor_port).  The guest still offers its scaled modes. */
+    if (s->display_ppi && next->nmodes > 1) {
+        pvg_log(s, "[uniq-vgpu-ml][display] slot %u: one timing %ux%u @ %.3f Hz of the %u offered (display-ppi: VZ's "
+                "single timing per display)\n", port, next->modes[0].width, next->modes[0].height,
+                next->modes[0].refresh_hz, next->nmodes);
+        next->nmodes = 1;
     }
     if (keep) {
         r = pvg_slot_keep_attach(s, port, next);
@@ -7053,6 +7081,8 @@ static bool pvg_get_scanout_port(void *priv, uint32_t port, qdp_scanout *out)
         out->stride = sc->stride;
         out->pixman_format = PIXMAN_x8r8g8b8;
     }
+    sc->fetched_width = out->width;      /* L177: the scanout the slot's cursor is mapped into */
+    sc->fetched_height = out->height;
     pthread_mutex_unlock(&sc->lock);
     return true;
 }
