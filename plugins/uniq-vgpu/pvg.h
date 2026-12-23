@@ -446,6 +446,11 @@ typedef struct PvgSlotOut {
     bool again;                          /* a signal came meanwhile: one more frame after it (merged) */
     PvgHostWork again_owner;             /* that signal's host work, for the chained frame */
     uint64_t frames, dropped, signals;
+    /* L177 SLOT-FRAME-STATS (behaviour-neutral diagnostic): signals that came while a frame was in flight (merged,
+     * each one, whether or not it armed `again`), frame jobs started (jobs: busy set by pvg_slot_kick), and the
+     * started jobs' kick -> pvg_slot_frame_completed_bh monotonic time in us (sum, max).  Written on the device loop
+     * with relaxed atomics (as signals and dropped), read by the backend report on the host main loop. */
+    uint64_t merged, jobs, job_us_sum, job_us_max;
     uint64_t log_count;
     PvgSlotScanout scan;
 } PvgSlotOut;

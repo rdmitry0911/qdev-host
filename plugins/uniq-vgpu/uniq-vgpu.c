@@ -1786,6 +1786,7 @@ typedef struct PvgFrameJob {
     uint32_t width, height, stride;
     uint32_t port;            /* L118 U6b-1: the display port it was prepared for (0: port 0's chain) */
     uint32_t done_port;       /* the port QMetal's done_port named (slots only) */
+    int64_t kick_us;          /* L177 SLOT-FRAME-STATS: the slot job's kick (g_get_monotonic_time); 0: not timed */
 } PvgFrameJob;
 
 struct PvgRenderJob {
@@ -1796,11 +1797,12 @@ struct PvgRenderJob {
     /* completion envelope and its work, owned before native prepare */
     PvgJob *completion;
     uint32_t port;            /* L118 U6b-1: 0, or the slot whose frame this is */
+    int64_t kick_us;          /* L177 SLOT-FRAME-STATS: a slot job's kick, for its pvg_slot_frame_failed */
 };
 
 static void pvg_frame_completed_bh(void *opaque);
 static void pvg_frame_completed(void *ctx, int frame_expected);
-static void pvg_slot_frame_failed(PvgState *s, uint32_t port);   /* L118 U6b-1, with the slots' frames below */
+static void pvg_slot_frame_failed(PvgState *s, uint32_t port, int64_t kick_us);   /* L118 U6b-1, the slots' frames */
 
 static void pvg_free_frame_job(PvgFrameJob *job)
 {
@@ -1877,7 +1879,7 @@ static void pvg_render_submit_call(void *opaque)
                 rc, pvg_atomic_read(&s->pending_frames));
     }
     if (job->port) {
-        pvg_slot_frame_failed(s, job->port);   /* L118 U6b-1: a slot's frame; port 0's chain is not touched */
+        pvg_slot_frame_failed(s, job->port, job->kick_us);   /* L118 U6b-1: a slot's frame; port 0's chain untouched */
         return;
     }
     pvg_frame_completed(s, 0);
@@ -6770,6 +6772,29 @@ static bool pvg_slot_apply_frame(PvgState *s, uint32_t port, PvgFrameJob *job)
     return true;
 }
 
+/* L177 SLOT-FRAME-STATS: the slot frame counters (PvgSlotOut signals .. job_us_max), written on the device loop and
+ * read by pvg_backend_report on the host main loop: relaxed atomics, no lock, nothing else ordered by them */
+static inline void pvg_slot_stat_add(uint64_t *c, uint64_t v)
+{
+    __atomic_fetch_add(c, v, __ATOMIC_RELAXED);
+}
+
+static inline uint64_t pvg_slot_stat(const uint64_t *c)
+{
+    return __atomic_load_n(c, __ATOMIC_RELAXED);
+}
+
+/* a started job's kick -> completion time (us; a negative one, never from the monotonic clock, counts 0) */
+static void pvg_slot_stat_job_time(PvgSlotOut *o, int64_t us)
+{
+    const uint64_t d = us > 0 ? (uint64_t)us : 0;
+    uint64_t max = pvg_slot_stat(&o->job_us_max);
+
+    pvg_slot_stat_add(&o->job_us_sum, d);
+    while (d > max && !__atomic_compare_exchange_n(&o->job_us_max, &max, d, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
 static void pvg_slot_kick(PvgState *s, uint32_t port);
 
 static void pvg_slot_kick_call(void *opaque)
@@ -6792,6 +6817,9 @@ static void pvg_slot_frame_completed_bh(void *opaque)
         return;
     }
     o = &s->slot_out[job->port];
+    if (job->kick_us) {                       /* L177 SLOT-FRAME-STATS: the job's kick -> here */
+        pvg_slot_stat_job_time(o, g_get_monotonic_time() - job->kick_us);
+    }
     o->busy = false;
     if (job->terminal_frame) {
         if (job->frame_expected) {
@@ -6820,12 +6848,13 @@ static void pvg_slot_frame_completed_bh(void *opaque)
     pvg_free_frame_job(job);
 }
 
-static void pvg_slot_frame_failed(PvgState *s, uint32_t port)
+static void pvg_slot_frame_failed(PvgState *s, uint32_t port, int64_t kick_us)
 {
     PvgFrameJob *job = g_new0(PvgFrameJob, 1);
 
     job->state = s;
     job->port = port;
+    job->kick_us = kick_us;
     pvg_schedule_host_bh(s, pvg_slot_frame_completed_bh, job);
 }
 
@@ -6858,16 +6887,19 @@ static void pvg_slot_kick(PvgState *s, uint32_t port)
     int rc;
 
     if (!vk || !o->target || !pvg_qvt->vk_prepare_owned_display_frame_port) {
-        o->dropped++;
+        pvg_slot_stat_add(&o->dropped, 1);
         return;
     }
     o->busy = true;
+    const int64_t kick_us = g_get_monotonic_time();   /* L177 SLOT-FRAME-STATS: a job started, timed from here */
+    pvg_slot_stat_add(&o->jobs, 1);
     o->render_w = o->width;
     o->render_h = o->height;
     o->render_target = o->target;
     job = g_new0(PvgRenderJob, 1);
     job->state = s;
     job->port = port;
+    job->kick_us = kick_us;
     job->owner = pvg_host_work_ref(s, false);
     job->completion = g_new0(PvgJob, 1);
     job->completion->owner = pvg_host_work_ref(s, false);
@@ -6875,6 +6907,7 @@ static void pvg_slot_kick(PvgState *s, uint32_t port)
     frame = g_new0(PvgFrameJob, 1);
     frame->state = s;
     frame->port = port;
+    frame->kick_us = kick_us;
     job->completion->opaque = frame;
     rc = pvg_qvt->vk_prepare_owned_display_frame_port(vk, port, o->target, pvg_slot_owned_display_done,
                                                        job->completion, &job->prepared_frame);
@@ -6888,7 +6921,7 @@ static void pvg_slot_kick(PvgState *s, uint32_t port)
     g_assert(!job->prepared_frame);           /* a returned rejection is unsubmitted and owes no callback */
     pvg_discard_unsubmitted_completion(job);
     pvg_render_job_destroy(job);
-    pvg_slot_frame_failed(s, port);
+    pvg_slot_frame_failed(s, port, kick_us);
 }
 
 /* device loop, in the signal's host work: one frame per slot in flight; signals meanwhile merge into one more */
@@ -6900,14 +6933,15 @@ static void pvg_slot_frame_handler_bh(void *opaque)
     PvgSlotOut *o = &s->slot_out[port];
 
     g_free(sig);
-    o->signals++;
+    pvg_slot_stat_add(&o->signals, 1);
     /* no mode yet, or the display is gone.  D-L165-DISPATCH-ENVELOPE: a start job; one dequeued while the device is
      * unavailable is refused at its dispatch (pvg_slot_signal_dropped) and never reaches this function */
     if (!s->qmu_dev || !o->target) {
-        o->dropped++;
+        pvg_slot_stat_add(&o->dropped, 1);
         return;
     }
     if (o->busy) {
+        pvg_slot_stat_add(&o->merged, 1);     /* L177 SLOT-FRAME-STATS: each one, armed `again` or not */
         if (!o->again) {
             o->again = true;
             o->again_owner = pvg_host_work_ref(s, false);
@@ -6925,8 +6959,8 @@ static void pvg_slot_signal_dropped(void *opaque)
     PvgSlotOut *o = &sig->state->slot_out[sig->port];
 
     g_free(sig);
-    o->signals++;
-    o->dropped++;
+    pvg_slot_stat_add(&o->signals, 1);
+    pvg_slot_stat_add(&o->dropped, 1);
 }
 
 /* any QMetal thread, inside the Session's host work: port k's new frame signal */
@@ -8466,16 +8500,49 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
      * device_available (before state_handover, so the documented "handover_flush, then the intx_* tokens" order holds);
      * qdev-host refuses a reload of a device whose device_lost=1 (the gpu tokens) without it, before the QMP stop */
     const uint32_t caps = pvg_qvt && pvg_qvt->suspend_state_capabilities ? pvg_qvt->suspend_state_capabilities() : 0;
-    g_snprintf(buf, len,
-               "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64
-               " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p device_available=%d"
-               " lost_device_close=%d state_handover=%d handover_flush=%d%s %s %s path=%s %s banner='%s'"
-               " last_reload_error='%s'",
-               PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,
-               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,
-               (caps & PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE) ? 1 : 0,
-               handover ? 1 : 0, (handover && (caps & 1u)) ? 1 : 0,
-               kept, intx, gpu, path, irq, s->backend_banner, s->last_reload_error);
+    /* L177 SLOT-FRAME-STATS (behaviour-neutral diagnostic, the D1 J8 discriminator: the guest's port-k frame signal
+     * rate vs the host's slot frame jobs and their latency): per exported slot k (1 .. display-ports - 1) the slot
+     * frame counters, structured tokens right after the slot<k>_kept tokens (before the intx_* tokens, so before
+     * path= and the first quoted value; qdev-host's control "stats" repeats them, plugin_intx_tokens):
+     *   slot<k>_signals    the port's new-frame signals that reached pvg_slot_frame_handler_bh or were refused at
+     *                      its dispatch (pvg_slot_signal_dropped)
+     *   slot<k>_merged     those that came while a frame was in flight (each one, whether or not it armed `again`)
+     *   slot<k>_dropped    those with no target to serve them (and a kick that found no Vulkan context)
+     *   slot<k>_jobs       frame jobs started (pvg_slot_kick set busy), the one more of a merge included
+     *   slot<k>_job_ms_sum, slot<k>_job_ms_max   the started jobs' kick -> pvg_slot_frame_completed_bh time
+     *                      (g_get_monotonic_time), ms with three decimals; a job in flight is not yet counted
+     * So signals = jobs started by a signal + merged + dropped.  Cumulative for the plugin instance (not reset by a
+     * reload); readers take rates from two reads.  Never a cut token: when the report with them does not fit LEN, it
+     * is written again without them (exactly the report as before). */
+    char fstats[16 * 6 * 40] = "";
+    for (uint32_t k = 1, n = 0; k < s->display_ports && k < G_N_ELEMENTS(s->slot_out) && n < sizeof fstats; k++) {
+        const PvgSlotOut *o = &s->slot_out[k];
+        const uint64_t sum = pvg_slot_stat(&o->job_us_sum), max = pvg_slot_stat(&o->job_us_max);
+
+        n += (uint32_t)g_snprintf(fstats + n, sizeof fstats - n,
+                                  " slot%u_signals=%" PRIu64 " slot%u_merged=%" PRIu64 " slot%u_dropped=%" PRIu64
+                                  " slot%u_jobs=%" PRIu64 " slot%u_job_ms_sum=%" PRIu64 ".%03u"
+                                  " slot%u_job_ms_max=%" PRIu64 ".%03u",
+                                  k, pvg_slot_stat(&o->signals), k, pvg_slot_stat(&o->merged), k,
+                                  pvg_slot_stat(&o->dropped), k, pvg_slot_stat(&o->jobs), k, sum / 1000,
+                                  (unsigned)(sum % 1000), k, max / 1000, (unsigned)(max % 1000));
+    }
+#define PVG_BACKEND_REPORT_FORMAT(frame_stats)                                                                         \
+    g_snprintf(buf, len,                                                                                               \
+               "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64                                                \
+               " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p device_available=%d"             \
+               " lost_device_close=%d state_handover=%d handover_flush=%d%s%s %s %s path=%s %s banner='%s'"            \
+               " last_reload_error='%s'",                                                                              \
+               PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,                                         \
+               s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,              \
+               (caps & PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE) ? 1 : 0,                                                 \
+               handover ? 1 : 0, (handover && (caps & 1u)) ? 1 : 0,                                                    \
+               kept, (frame_stats), intx, gpu, path, irq, s->backend_banner, s->last_reload_error)
+    const int need = PVG_BACKEND_REPORT_FORMAT(fstats);
+    if ((need < 0 || (size_t)need >= len) && fstats[0]) {
+        (void)PVG_BACKEND_REPORT_FORMAT("");
+    }
+#undef PVG_BACKEND_REPORT_FORMAT
     pthread_mutex_unlock(&s->backing_lock);
     return buf;
 }

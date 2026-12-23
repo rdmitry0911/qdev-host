@@ -1010,6 +1010,25 @@ static gboolean plugin_tick(gpointer data) { ops->tick(priv); return G_SOURCE_CO
  * Every backend_report caller runs on this main loop, as do the plugin's other backing_lock holders (reload, swap).
  * uniq-vgpu's report also takes its irq_lock briefly for the INTx snapshot (see the R3 evidence on that wait). */
 #define BACKEND_REPORT_MAX 4096
+/* L177 SLOT-FRAME-STATS: one of uniq-vgpu's slot frame tokens, slot<k>_signals|merged|dropped|jobs|job_ms_sum|
+ * job_ms_max=<value> (k: decimal digits; uniq-vgpu pvg_backend_report).  slot<k>_kept and every other slot<k>_ name
+ * are not: they are no stats */
+static bool plugin_slot_frame_token(const char *t, size_t len)
+{
+    static const char *const keys[] = { "signals=", "merged=", "dropped=", "jobs=", "job_ms_sum=", "job_ms_max=" };
+    size_t i = 4;
+
+    if (len <= 4 || strncmp(t, "slot", 4)) return false;
+    while (i < len && t[i] >= '0' && t[i] <= '9') i++;
+    if (i == 4 || i >= len || t[i] != '_') return false;
+    i++;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        const size_t kl = strlen(keys[k]);
+        if (len - i > kl && !strncmp(t + i, keys[k], kl)) return true;
+    }
+    return false;
+}
+
 static const char *plugin_intx_tokens(char *out, size_t outlen)
 {
     char rep[BACKEND_REPORT_MAX];
@@ -1025,7 +1044,9 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
         if (memchr(t, '\'', len)) break;            /* the first quoted free-text value: the structured part ends */
         /* D-PVG-MSI-DISABLED-RAISE: irq_* tokens too (irq_msi_disabled_raises: raises while the client had MSI
          * disabled, not signalled and not counted in irqs dropped), so they appear wherever irqs dropped does */
-        if (((len > 5 && !strncmp(t, "intx_", 5)) || (len > 4 && !strncmp(t, "irq_", 4))) && n + len + 2 <= outlen) {
+        /* L177 SLOT-FRAME-STATS: and the slot frame tokens (plugin_slot_frame_token), for the D1 J8 discriminator */
+        if (((len > 5 && !strncmp(t, "intx_", 5)) || (len > 4 && !strncmp(t, "irq_", 4)) ||
+             plugin_slot_frame_token(t, len)) && n + len + 2 <= outlen) {
             n += (size_t)snprintf(out + n, outlen - n, "%s%.*s", n ? " " : "", (int)len, t);
         }
     }
@@ -1094,7 +1115,7 @@ static void print_stats(bool reset)
         LOG("stats: slot %u: frames %" PRIu64 ", seq %" PRIu64 ", cursor %" PRIu64 "/%" PRIu64, k, sd->frames, sd->seq,
             sd->cursor_sent, calls);
     }
-    char intx[1024];
+    char intx[BACKEND_REPORT_MAX];   /* L177: room for the slot frame tokens too */
     if (*plugin_intx_tokens(intx, sizeof(intx))) LOG("stats: plugin %s", intx);
     uint64_t lw, lr, lmax;   /* D9: what the bounded admission wait of qdev-host's own records cost (process total) */
     if (host_logger && qdp_host_async_admit_stats_v1(host_logger, &lw, &lr, &lmax) == 0)
@@ -2766,8 +2787,9 @@ static void ctl_command(ctl_t *c, char *line)
         else ctl_reply(c, "ok %" PRIu64 " off", disp.seq);
     } else if (!strcmp(line, "stats")) {
         struct rusage ru; getrusage(RUSAGE_SELF, &ru);
-        char intx[1024];
-        plugin_intx_tokens(intx, sizeof(intx));     /* L93: the plugin's intx_* report tokens, appended */
+        char intx[BACKEND_REPORT_MAX];              /* L177: room for the slot frame tokens too */
+        plugin_intx_tokens(intx, sizeof(intx));     /* L93: the plugin's intx_* report tokens, appended (L177: and the
+                                                     * slot<k>_signals .. job_ms_max tokens) */
         /* L152 DISP-SLOT-CURSOR-01: each exported slot's frames and cursor, before the plugin's tokens */
         char slots[512];
         size_t sn = 0;
