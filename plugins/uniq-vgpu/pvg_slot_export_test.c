@@ -132,6 +132,14 @@
  *         max <= sum <= the scenario's wall time; the frame flow unchanged (2 prepares, 2 frames announced)
  *  SFS-09 slot1_ingress and slot1_jobs_timed (and slot2's, 0) once each, before path=
  *  SFS-06 (R2) covers all eight slot frame token names per slot
+ * R3 (QMAC REWORK 20261223T184238Z finding 1, the timing snapshot): (jobs_timed, job_ms_sum, job_ms_max) is one
+ * per-slot tuple: a report that overlaps a completion's update gives the whole tuple before it or the whole tuple
+ * after it, never a count with the other's time.  Test seam: PVG_TEST_SLOT_JOB_STATS_PAUSE(o), defined here before
+ * uniq-vgpu.c is included (a no-op in the plugin build), is the point inside the writer's tuple update after the
+ * completion count; the case pauses the device loop there, starts a report on another thread, then releases it.
+ *  SFS-10 after one completed job (the pre tuple), job B's completion pauses inside its tuple update (the writer
+ *         reached the seam); a report started meanwhile has not returned while the writer is paused; released, it
+ *         gives exactly the pre tuple or exactly the post tuple (the final report's), never a mix
  */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -141,6 +149,10 @@
  * calls, as pvg_scanout_cache_contract_test.c observes them */
 static int slot_test_ioctl(int fd, unsigned long req, ...);
 #define ioctl slot_test_ioctl
+/* R3 SFS-10: the writer's pause point inside the slot job timing tuple update (uniq-vgpu.c) */
+struct PvgSlotOut;
+static void slot_job_stats_pause(const struct PvgSlotOut *o);
+#define PVG_TEST_SLOT_JOB_STATS_PAUSE(o) slot_job_stats_pause(o)
 /* Stop setup immediately after host-service admission; no real PCI device is touched. */
 #define vfu_pci_init slot_test_vfu_pci_init
 #include "uniq-vgpu.c"
@@ -1168,6 +1180,102 @@ static void case_slot_frame_stats(void)
     destroy_state(s);
 }
 
+/* ------------------------------------------------------------------ R3 SFS-10: one timing tuple */
+static pthread_mutex_t jp_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jp_cond = PTHREAD_COND_INITIALIZER;
+static bool jp_armed, jp_paused, jp_release, rd_started, rd_done;
+static void slot_job_stats_pause(const struct PvgSlotOut *o)
+{
+    (void)o;
+    pthread_mutex_lock(&jp_lock);
+    if (jp_armed) {
+        jp_armed = false;
+        jp_paused = true;
+        pthread_cond_broadcast(&jp_cond);
+        while (!jp_release) pthread_cond_wait(&jp_cond, &jp_lock);
+    }
+    pthread_mutex_unlock(&jp_lock);
+}
+/* wait (bounded: 2 s, a safety ceiling, not a timing condition) until *flag under jp_lock */
+static bool jp_wait(bool *flag)
+{
+    struct timespec dl;
+    bool v;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 2;
+    pthread_mutex_lock(&jp_lock);
+    while (!*flag && pthread_cond_timedwait(&jp_cond, &jp_lock, &dl) == 0) {
+    }
+    v = *flag;
+    pthread_mutex_unlock(&jp_lock);
+    return v;
+}
+typedef struct { PvgState *s; char rep[4096]; } ReportArg;
+static void *report_thread(void *opaque)
+{
+    ReportArg *a = opaque;
+    pthread_mutex_lock(&jp_lock); rd_started = true; pthread_cond_broadcast(&jp_cond); pthread_mutex_unlock(&jp_lock);
+    frame_report(a->s, a->rep, sizeof a->rep);
+    pthread_mutex_lock(&jp_lock); rd_done = true; pthread_cond_broadcast(&jp_cond); pthread_mutex_unlock(&jp_lock);
+    return NULL;
+}
+/* slot 1's timing tuple of REP as "jobs_timed/sum/max" (empty when a token is missing) */
+static void timing_tuple(const char *rep, char *out, size_t len)
+{
+    char a[32], b[32], c[32];
+    if (rep_count(rep, "slot1_jobs_timed", a, sizeof a) != 1 || rep_count(rep, "slot1_job_ms_sum", b, sizeof b) != 1 ||
+        rep_count(rep, "slot1_job_ms_max", c, sizeof c) != 1) {
+        out[0] = 0;
+        return;
+    }
+    g_snprintf(out, len, "%s/%s/%s", a, b, c);
+}
+
+static void case_slot_frame_stats_snapshot(void)
+{
+    PvgState *s = create_state(3, 1, &hops);
+    static ReportArg ra;
+    char r0[4096], r2[4096], pre[128], mid[128], post[128];
+    pthread_t rt;
+
+    pthread_mutex_init(&s->irq_lock, NULL);
+    pthread_mutex_init(&s->backing_lock, NULL);
+    qmode(s, 1, 64, 32);
+    unsigned f1 = rp(1);
+    qsignal(s, 1);                                 /* job A completes: the pre tuple is 1 timed completion */
+    WaitArg w = { 1, f1 + 1 };
+    bool got = wait_for(ready_reached, &w);
+    drain(s);
+    frame_report(s, r0, sizeof r0);
+    timing_tuple(r0, pre, sizeof pre);
+
+    pthread_mutex_lock(&jp_lock); jp_armed = true; jp_paused = jp_release = rd_started = rd_done = false;
+    pthread_mutex_unlock(&jp_lock);
+    qsignal(s, 1);                                 /* job B: its completion pauses inside its tuple update */
+    const bool paused = jp_wait(&jp_paused);
+    ra.s = s;
+    if (pthread_create(&rt, NULL, report_thread, &ra)) { perror("pthread_create"); exit(2); }
+    const bool started = jp_wait(&rd_started);
+    pthread_mutex_lock(&jp_lock);
+    const bool overlapped = rd_started && !rd_done;   /* the report began and has not returned: the writer is paused */
+    jp_armed = false; jp_release = true; pthread_cond_broadcast(&jp_cond);
+    pthread_mutex_unlock(&jp_lock);
+    pthread_join(rt, NULL);
+    timing_tuple(ra.rep, mid, sizeof mid);
+    w = (WaitArg){ 1, f1 + 2 };
+    got = wait_for(ready_reached, &w) && got;
+    drain(s);
+    frame_report(s, r2, sizeof r2);
+    timing_tuple(r2, post, sizeof post);
+    check(got && paused && started && overlapped && !strncmp(pre, "1/", 2) && !strncmp(post, "2/", 2),
+          "SFS-10 job B's completion paused inside its timing tuple update (%d), a report started meanwhile (%d) had "
+          "not returned (%d); pre %s, post %s", paused, started, overlapped, pre, post);
+    check(mid[0] && (!strcmp(mid, pre) || !strcmp(mid, post)),
+          "SFS-10 the overlapping report's tuple jobs_timed/sum/max '%s' is the whole pre tuple '%s' or the whole post "
+          "tuple '%s'", mid, pre, post);
+    destroy_state(s);
+}
+
 /* R2: SFS-07..09, a held apply (fresh fixture: job_ms_max is cumulative for the plugin instance) */
 static void case_slot_frame_stats_apply_hold(void)
 {
@@ -1269,6 +1377,7 @@ int main(void)
     r |= run("cursor", case_cursor);
     r |= run("slot-frame-stats", case_slot_frame_stats);
     r |= run("slot-frame-stats-apply-hold", case_slot_frame_stats_apply_hold);
+    r |= run("slot-frame-stats-snapshot", case_slot_frame_stats_snapshot);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }
