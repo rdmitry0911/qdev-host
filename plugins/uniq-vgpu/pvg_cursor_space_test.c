@@ -342,6 +342,18 @@ static void slot_cases(void)
     check(ok && px == 3838 && py == 2158,
           "CS-15 slot 1 with two installed modes: the word is passed through (3838,2158 -> %d,%d)", px, py);
 
+    /* CS-18 (QMAC 20261223T094840Z finding 1): display-ppi off (the reference-QEMU shape): a one-mode attach is a
+     * supported input there too (display-verb.c "display <k> attach WxH@Hz"), but the timing is not the plugin's
+     * single VZ timing: the word passes through, even with one installed mode and a scanout of another size */
+    s->display_ppi = 0;
+    slot_timing(s, 1, 3840, 2160);
+    slot_publish(s, 5120, 2880);
+    slot_fetch(s);
+    ok = pointer_at(s, 3838, 2158, &px, &py, NULL);
+    check(ok && px == 3838 && py == 2158,
+          "CS-18 display-ppi off, one installed timing 3840x2160, scanout 5120x2880: the word is passed through "
+          "(3838,2158 -> %d,%d)", px, py);
+
     read_port = 0;
     g_free(s->slot_cursor[1].data);
     g_free(s->slot_cursor[1].host_copy);
