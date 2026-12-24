@@ -1083,8 +1083,12 @@ static void scanout_set(kms_t *k, const uint8_t *pix, uint32_t w, uint32_t h, ui
     if (!enabled) { scanout_off(k); return; }
     bool was_on = k->enabled && !k->off_failed;
     k->enabled = true;
-    /* pick the connector mode: exact size match if available, else keep the preferred one and center */
-    drmModeConnector *conn = drmModeGetConnector(k->fd, k->conn_id);
+    /* pick the connector mode: exact size match if available, else keep the preferred one and center.
+     * L177 KMS-NOPROBE-01: from the connector's current state - a frame never forces a probe (drmModeGetConnector's
+     * fill_modes under mode_config.mutex: 155-303 ms on A16 HDMI-A-1, stamps of the open's probes).  The list is the
+     * kernel's as the last probe left it (a lessee's: disp-follow, kms_open_lessee; the panel's: debt
+     * D-PANEL-MODES-REPROBE); no connector or no modes: the acknowledged mode, as before */
+    drmModeConnector *conn = drmModeGetConnectorCurrent(k->fd, k->conn_id);
     drmModeModeInfo best = k->mode; bool exact = false, preferred = false;
     if (conn) {
         for (int i = 0; i < conn->count_modes; i++) {
