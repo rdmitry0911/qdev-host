@@ -1950,9 +1950,11 @@ int main(int argc, char **argv)
         };
         /* accepted: the VM118 window sizes, the 1x1 minimum, the former 800x600
          * policy's edges, the pixel bound and the largest 60 Hz clock */
-        static const struct { uint32_t w, h; } good[] = {
-            { 1630, 572 }, { 1324, 626 }, { 1, 1 }, { 799, 600 }, { 800, 599 },
-            { 4096, 4096 }, { 16384, 1024 }, { 1024, 16384 },
+        /* fw x fh: the first X86-SCALED-MODES-01 size (0: none at least 640x480 below the request), computed apart
+         * from the plugin (IEEE float32 height (uint32)(w / (W / (float)H)), the plist's widths) */
+        static const struct { uint32_t w, h, fw, fh; } good[] = {
+            { 1630, 572, 1600, 561 }, { 1324, 626, 1280, 605 }, { 1, 1, 0, 0 }, { 799, 600, 640, 480 },
+            { 800, 599, 0, 0 }, { 4096, 4096, 3840, 3840 }, { 16384, 1024, 0, 0 }, { 1024, 16384, 800, 12800 },
         };
         int errors0 = get_int(&plugin_errors);
         uint32_t m0, m1;
@@ -1963,8 +1965,11 @@ int main(int argc, char **argv)
         m0 = rd(PVG_REG_IOSFC_DATA);
         wr(PVG_REG_IOSFC_CMD, 1);
         m1 = rd(PVG_REG_IOSFC_DATA);
-        CHECK(r == 0 && m0 == ((900u << 16) | 1600u) && m1 == 0,
-              "ui_info 1600x900: %d; mode list [1600x900] (IOSFC_DATA 0x%08x, then 0x%08x)", r, m0, m1);
+        /* X86-SCALED-MODES-01 (L177): this x86 (4 KiB page) device's UI list is the request, then the guest OS's
+         * scaled sizes (Tahoe 25C56 IOGraphicsProperties.plist scale-resolutions-4k widths below it); the first for
+         * 1600x900 is 1440x810 */
+        CHECK(r == 0 && m0 == ((900u << 16) | 1600u) && m1 == ((810u << 16) | 1440u),
+              "ui_info 1600x900: %d; mode list [1600x900, 1440x810 ...] (IOSFC_DATA 0x%08x, then 0x%08x)", r, m0, m1);
         r = ops->ui_info(priv, &ui);
         CHECK(r == QDP_UI_INFO_UNCHANGED, "the same request again: %d (QDP_UI_INFO_UNCHANGED)", r);
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -1990,9 +1995,9 @@ int main(int argc, char **argv)
             m0 = rd(PVG_REG_IOSFC_DATA);
             wr(PVG_REG_IOSFC_CMD, 1);
             m1 = rd(PVG_REG_IOSFC_DATA);
-            CHECK(r == 0 && m0 == ((good[i].h << 16) | good[i].w) && m1 == 0,
-                  "ui_info %ux%u accepted: %d; mode list [%ux%u] (IOSFC_DATA 0x%08x, then 0x%08x)",
-                  good[i].w, good[i].h, r, good[i].w, good[i].h, m0, m1);
+            CHECK(r == 0 && m0 == ((good[i].h << 16) | good[i].w) && m1 == ((good[i].fh << 16) | good[i].fw),
+                  "ui_info %ux%u accepted: %d; mode list [%ux%u, then %ux%u] (IOSFC_DATA 0x%08x, then 0x%08x)",
+                  good[i].w, good[i].h, r, good[i].w, good[i].h, good[i].fw, good[i].fh, m0, m1);
         }
         ui.width = 2560;
         ui.height = 1440;
@@ -2521,9 +2526,9 @@ int main(int argc, char **argv)
                         m0 = rd(PVG_REG_IOSFC_DATA);
                         wr(PVG_REG_IOSFC_CMD, 1);
                         m1 = rd(PVG_REG_IOSFC_DATA);
-                        CHECK(m0 == ((1440u << 16) | 2560u) && m1 == 0,
-                              "hand-over reload: B serves the accepted ui_info mode list [2560x1440] "
-                              "(IOSFC_DATA 0x%08x, then 0x%08x)", m0, m1);
+                        CHECK(m0 == ((1440u << 16) | 2560u) && m1 == ((1296u << 16) | 2304u),
+                              "hand-over reload: B serves the accepted ui_info mode list [2560x1440, 2304x1296 ...] "
+                              "(X86-SCALED-MODES-01; IOSFC_DATA 0x%08x, then 0x%08x)", m0, m1);
                     }
                     ops->backend_report(priv, rep, sizeof(rep));
                     char hs_after[64] = "";
@@ -3160,8 +3165,9 @@ int main(int argc, char **argv)
                     m0 = rd(PVG_REG_IOSFC_DATA);
                     wr(PVG_REG_IOSFC_CMD, 1);
                     mm1 = rd(PVG_REG_IOSFC_DATA);
-                    CHECK(m0 == ((800u << 16) | 1280u) && mm1 == 0,
-                          "ui_info hand-over: B2 serves [1280x800] (IOSFC_DATA 0x%08x, then 0x%08x)", m0, mm1);
+                    CHECK(m0 == ((800u << 16) | 1280u) && mm1 == ((640u << 16) | 1024u),
+                          "ui_info hand-over: B2 serves [1280x800, 1024x640] (X86-SCALED-MODES-01; IOSFC_DATA 0x%08x, "
+                          "then 0x%08x)", m0, mm1);
                     CHECK(get_int(&qmetal_errors) == errs_before, "ui_info hand-over: 0 new QMU [ERROR] lines (%d)",
                           get_int(&qmetal_errors) - errs_before);
 #undef PAGE_ACK

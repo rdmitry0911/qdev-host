@@ -149,6 +149,53 @@ bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mod
     return true;
 }
 
+/* X86-SCALED-MODES-01: the distinct widths of Tahoe 25C56 IOGraphicsProperties.plist "scale-resolutions-4k" (sha256
+ * edca76be31a62aa0375c26b9fe41ef5f428d188922553771e33719a11d87df80), from its width-only entries and its
+ * width-with-height-0 entries (flags 9). The plist's own WxH entries are left out (pvg-display-size.h). */
+static const uint32_t pvg_scale_resolutions_4k_widths[] = {
+    640, 800, 1024, 1280, 1344, 1440, 1600, 1680, 1920, 2048, 2304, 2560, 3008, 3200, 3360, 3840, 4096, 4608, 5120,
+    6016, 6400, 6720,
+};
+
+uint32_t pvg_display_x86_scaled_modes(qmu_display_mode *modes)
+{
+    const uint32_t pw = modes[0].width, ph = modes[0].height;
+    const uint32_t mhz = (uint32_t)(modes[0].refresh_hz * 1000.0 + 0.5);
+    const size_t nw = sizeof(pvg_scale_resolutions_4k_widths) / sizeof(pvg_scale_resolutions_4k_widths[0]);
+    uint32_t n = 1;
+
+    if (!pw || !ph) {
+        return 1;
+    }
+    const float aspect = (float)pw / (float)ph;   /* CoreDisplay's nativeAspect (float) */
+    for (size_t i = nw; i-- > 0 && n < QMU_DISPLAY_MODE_LIST_MAX;) {
+        const uint32_t w = pvg_scale_resolutions_4k_widths[i];
+        const uint32_t h = (uint32_t)((float)w / aspect);
+        bool seen = false;
+
+        if (w >= pw || w < 640 || h < 480) {
+            continue;
+        }
+        for (uint32_t j = 0; j < n && !seen; j++) {
+            seen = modes[j].width == w && modes[j].height == h;
+        }
+        if (seen || pvg_display_mode_refusal(w, h, mhz)) {
+            continue;
+        }
+        modes[n++] = (qmu_display_mode){ w, h, modes[0].refresh_hz, 0 };
+    }
+    return n;
+}
+
+uint32_t pvg_ui_info_mode_list_for_guest(const qdp_ui_info *req, uint32_t ppi, bool x86_scaled, qmu_display_mode *modes,
+                                         qmu_display_settings *settings)
+{
+    if (!pvg_ui_info_mode_list(req, ppi, &modes[0], settings)) {
+        return 0;
+    }
+    return x86_scaled ? pvg_display_x86_scaled_modes(modes) : 1;
+}
+
 /* num / den to the nearest integer, halves up (as qdev-host kms-sink.c scale_round) */
 static int32_t pvg_div_round(int64_t num, uint32_t den)
 {

@@ -5727,9 +5727,17 @@ static const char *pvg_ui_info_refusal(const qdp_ui_info *in)
     return pvg_display_mode_refusal(in->width, in->height, in->refresh_mhz);
 }
 
+/* X86-SCALED-MODES-01 (pvg-display-size.h): a UI size request gives an x86 guest (4 KiB guest pages: the x86
+ * AppleParavirtGPU framebuffer or the eee1 kext, which show only the host's modes) the request plus the guest OS's
+ * scaled sizes; an arm64 guest (16 KiB pages) keeps VZ's one timing (D-ARM64-DISPLAY-SINGLE-TIMING). */
+static bool pvg_ui_info_x86_scaled(const PvgState *s)
+{
+    return s->guest_page_shift == 12;
+}
+
 typedef struct PvgModeListCall {
     PvgState *state;
-    qmu_display_mode modes[QMU_DISPLAY_MODE_LIST_MAX];   /* L130: a panel's list (at most 128), else 1..3 */
+    qmu_display_mode modes[QMU_DISPLAY_MODE_LIST_MAX];   /* L130: a panel's list (at most 128); an x86 UI list (L177) */
     uint32_t count;
     qmu_display_settings settings;
     qmu_status status;
@@ -5827,8 +5835,11 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
                 s->ui_info_last.height);
         return -ENOSYS;
     }
-    (void)pvg_ui_info_mode_list(&s->ui_info_last, s->display_ppi, &call.modes[0], &call.settings);
-    call.count = 1;
+    call.count = pvg_ui_info_mode_list_for_guest(&s->ui_info_last, s->display_ppi, pvg_ui_info_x86_scaled(s),
+                                                 call.modes, &call.settings);
+    if (!call.count) {
+        call.count = 1;   /* not reached: the request was accepted with the same inputs */
+    }
     owner = pvg_host_work_ref(s, true);
     pvg_host_work_invoke(&owner, pvg_mode_list_call, &call);
     pvg_host_work_unref(&owner);
@@ -5837,8 +5848,8 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
                 "status %d\n", who, s->ui_info_last.width, s->ui_info_last.height, (int)call.status);
         return -EIO;
     }
-    pvg_log(s, "[uniq-vgpu-ml][reload] %s: ui_info mode list [%ux%u @ %u mHz] re-installed\n", who,
-            s->ui_info_last.width, s->ui_info_last.height, s->ui_info_last.refresh_mhz);
+    pvg_log(s, "[uniq-vgpu-ml][reload] %s: ui_info mode list [%ux%u @ %u mHz] re-installed (%u mode(s))\n", who,
+            s->ui_info_last.width, s->ui_info_last.height, s->ui_info_last.refresh_mhz, call.count);
     return 0;
 }
 
@@ -5876,10 +5887,13 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
         return -ENOTSUP;
     }
     reason = pvg_ui_info_refusal(&req);
-    if (!reason && !pvg_ui_info_mode_list(&req, s->display_ppi, &call.modes[0], &call.settings)) {
-        reason = "a physical size above the display page's 65535 mm at display-ppi";
+    if (!reason) {
+        call.count = pvg_ui_info_mode_list_for_guest(&req, s->display_ppi, pvg_ui_info_x86_scaled(s), call.modes,
+                                                     &call.settings);
+        if (!call.count) {
+            reason = "a physical size above the display page's 65535 mm at display-ppi";
+        }
     }
-    call.count = 1;
     if (reason) {
         pvg_log(s, "[uniq-vgpu-ml][display][WARN] ui_info %ux%u %ux%umm %u mHz refused: %s\n",
                 req.width, req.height, req.width_mm, req.height_mm, req.refresh_mhz, reason);
@@ -5915,6 +5929,11 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
             req.width, req.height, req.refresh_mhz, (double)call.settings.size_mm_width,
             (double)call.settings.size_mm_height,
             mm_given ? "" : s->display_ppi ? " (display-ppi)" : " (4.8 px/mm policy)");
+    if (call.count > 1) {
+        pvg_log(s, "[uniq-vgpu-ml][display] ui_info: + %u x86 scaled sizes %ux%u .. %ux%u (X86-SCALED-MODES-01)\n",
+                call.count - 1, call.modes[1].width, call.modes[1].height, call.modes[call.count - 1].width,
+                call.modes[call.count - 1].height);
+    }
     return 0;
 }
 
