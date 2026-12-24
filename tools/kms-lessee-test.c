@@ -48,9 +48,24 @@
  *         buffers and imports released, the lessee's fd left open, no SET_MASTER / DROP_MASTER
  *   KL-07 take is a no-op (no SET_MASTER), release and lease refused (-EPERM) and change nothing
  *   KL-08 close with the CRTC off refused (EACCES: the lease already lost): logged, the close completes, the fd open
- *   KL-10 L177 KMS-NOPROBE-01 (oracle and NP-01..03: tools/kms-preferred-fallback-test.c): the D1 receiver's sink as
- *         qdev-disp opens it - after the open (its probe is the lease's, not the frame path's), copied scanouts,
- *         zero-copy slot flips and a geometry change force no connector probe and each reads the current state
+ *   L177 KMS-NOPROBE-01 (FIX_CANDIDATE D1-RECV-FORCED-PROBE-PER-FRAME, /srv/project/_l177, 2026-12-24; R2 after the
+ *   audit REWORK 20261224T182926Z: the lessee sink only - the owner sink keeps its probe, kms-panel-test.c KP-14):
+ *   the lessee sink's frames pick their mode from the connector's current state and never force a connector probe.
+ *   Oracle (not kms-sink.c): the reference presents a frame without touching the display configuration (QEMU
+ *   apple-gfx.m / host-lc PGDisplay change modes only on a guest mode set or a host display change; L152 section 2);
+ *   the lessee's list is refreshed at every lease (disp-follow probe, kms_open_lessee: forced, the lessee being current
+ *   master while its lessor is).  Linux drm_connector.c drm_mode_getconnector: count_modes 0 from the current master
+ *   runs fill_modes (the forced probe, libdrm drmModeGetConnector); drmModeGetConnectorCurrent reads connector->status
+ *   and connector->modes without it.  The doubles count both forms (kms-cursor-test.c kct_connector_state); a case that
+ *   changes t_modes plays the probe that refreshed the kernel's list.
+ *   NP-01 copied scanouts, the same geometry repeated, then a change: no forced probe; each scanout reads the current
+ *         state; the centred preferred mode, then the exact mode, with the guest frame on screen
+ *   NP-02 zero-copy: the first slot's mode set, slot flips of the same geometry, then a geometry change: the same
+ *   NP-03 the kernel's list changed (another monitor, as the probe left it): the next scanout takes its exact mode, a
+ *         size it lacks its preferred mode centred; no forced probe
+ *   KL-10 the D1 receiver's sink as qdev-disp opens it - after the open (its probe is the lease's, not the frame path's),
+ *         copied scanouts, zero-copy slot flips and a geometry change in one sequence force no connector probe
+ *   (0 modes / no connector: kms-preferred-fallback-test PREF-08 - the acknowledged mode is kept, as before)
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -442,7 +457,91 @@ static void test_refused_off(void)
 }
 
 /* L177 KMS-NOPROBE-01 */
-static void test_noprobe(void)
+static void kl_copy(kms_t *k, int w, int h) { scan(k, w, h, true, -1, 0); settle(k); }
+static void test_noprobe_copied(void)          /* NP-01 */
+{
+    kms_t *k = kl_open(false);
+    if (!k) { CHECK(false, "NP-01 no lessee sink"); kl_done(NULL); return; }
+    const int f0 = T.n_conn_forced, c0 = T.n_conn_current;
+    bool centred = true, exact = true;
+    for (int i = 0; i < 3; i++) {                 /* the same geometry, repeated: 64x48, no exact mode */
+        kl_copy(k, 64, 48);
+        centred &= kmw() == MW && kmh() == MH && k->ox == 16 && k->oy == 8 && frame_diff(k, NULL, 0, 0, 0, 0) == 0;
+    }
+    for (int i = 0; i < 3; i++) {                 /* a geometry change, then repeated: 48x32 exact (copied: no memfd) */
+        kl_copy(k, 48, 32);
+        exact &= kmw() == 48 && kmh() == 32 && frame_diff(k, NULL, 0, 0, 0, 0) == 0;
+    }
+    CHECK(T.n_conn_forced == f0, "NP-01 copied: 6 scanouts (3 x 64x48, a change to 48x32, 2 x 48x32) force no connector "
+          "probe (%d forced)", T.n_conn_forced - f0);
+    CHECK(T.n_conn_current - c0 >= 6, "NP-01 copied: each scanout reads the connector's current state (%d reads)",
+          T.n_conn_current - c0);
+    CHECK(centred && exact, "NP-01 copied: 64x48 centred +16+8 in the preferred 96x64 (%d), then 48x32 exact (%d), the "
+          "guest frame on screen", centred, exact);
+    T.k = NULL;
+    kms_close(k);
+    kl_done(NULL);
+}
+
+static void test_noprobe_zero_copy(void)       /* NP-02 */
+{
+    kms_t *k = kl_open(false);
+    if (!k) { CHECK(false, "NP-02 no lessee sink"); kl_done(NULL); return; }
+    exact_modes(k);                               /* the same list; zero-copy allowed */
+    const int f0 = T.n_conn_forced, c0 = T.n_conn_current;
+    kl_frame(k, 0);                               /* the first slot: the mode set */
+    settle(k);
+    const bool set = kms_zero_copy(k) && T.scan_fb >= 2000 && T.ack_w == 48 && T.ack_h == 32;
+    const int flips0 = T.n_flip;
+    bool flips = true;
+    for (int i = 1; i <= 5; i++) {                /* slots of the same geometry: page flips */
+        kl_frame(k, (uint32_t)(i % 3) * 65536);
+        settle(k);
+        flips &= kms_zero_copy(k) && T.scan_fb >= 2000;
+    }
+    flips &= T.n_flip - flips0 == 5 && T.ack_w == 48 && T.ack_h == 32;
+    static uint32_t full[MW * MH];                /* (the zero-copy path does not read pix) */
+    kms_scanout(k, (const uint8_t *)full, MW, MH, MW * 4, true, zmem, 0);   /* a geometry change: 96x64 exact */
+    settle(k);
+    const bool changed = kms_zero_copy(k) && T.scan_fb >= 2000 && T.ack_w == MW && T.ack_h == MH &&
+                         k->mode.hdisplay == MW && k->mode.vdisplay == MH;
+    CHECK(T.n_conn_forced == f0, "NP-02 zero-copy: the mode set, 5 slot flips and a geometry change force no connector "
+          "probe (%d forced)", T.n_conn_forced - f0);
+    CHECK(T.n_conn_current - c0 >= 7, "NP-02 zero-copy: each scanout reads the connector's current state (%d reads)",
+          T.n_conn_current - c0);
+    CHECK(set && flips && changed, "NP-02 zero-copy: 48x32 exact set (%d), 5 slot flips in it (%d), then 96x64 exact (%d)",
+          set, flips, changed);
+    T.k = NULL;
+    kms_close(k);
+    kl_done(NULL);
+}
+
+static void test_noprobe_list_change(void)     /* NP-03 */
+{
+    kms_t *k = kl_open(false);
+    if (!k) { CHECK(false, "NP-03 no lessee sink"); kl_done(NULL); return; }
+    kl_copy(k, 64, 48);
+    const bool before = kmw() == MW && kmh() == MH && k->ox == 16 && k->oy == 8;
+    const int f0 = T.n_conn_forced;
+    /* another monitor: a probe left 128x96 (preferred) and 64x48 in the kernel's list */
+    t_modes[0] = mode_of(128, 96, true);
+    t_modes[1] = mode_of(64, 48, false);
+    kl_copy(k, 64, 48);
+    CHECK(before && kmw() == 64 && kmh() == 48 && k->ox == 0 && k->oy == 0 && frame_diff(k, NULL, 0, 0, 0, 0) == 0,
+          "NP-03 the kernel's list changed: the next 64x48 scanout takes the new exact mode (%dx%d +%d+%d), frame on screen",
+          kmw(), kmh(), k->ox, k->oy);
+    kl_copy(k, 48, 32);
+    CHECK(kmw() == 128 && kmh() == 96 && k->ox == 40 && k->oy == 32 && frame_diff(k, NULL, 0, 0, 0, 0) == 0,
+          "NP-03 a size the new list lacks (48x32): its preferred 128x96, centred +40+32 (%dx%d +%d+%d)", kmw(), kmh(),
+          k->ox, k->oy);
+    CHECK(T.n_conn_forced == f0, "NP-03 the list change reached the frame path without a forced probe (%d forced)",
+          T.n_conn_forced - f0);
+    T.k = NULL;
+    kms_close(k);
+    kl_done(NULL);
+}
+
+static void test_noprobe(void)                 /* KL-10 */
 {
     kms_t *k = kl_open(false);
     if (!k) { CHECK(false, "KL-10 no lessee sink"); kl_done(NULL); return; }
@@ -480,6 +579,9 @@ int main(void)
     test_zero_copy();
     test_bracket();
     test_refused_off();
+    test_noprobe_copied();
+    test_noprobe_zero_copy();
+    test_noprobe_list_change();
     test_noprobe();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

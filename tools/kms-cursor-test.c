@@ -380,13 +380,21 @@ static int t_nmodes;
  * connector->status.  Oracle (not kms-sink.c): Linux drm_connector.c drm_mode_getconnector copies connector->status and
  * connector->modes either way; count_modes 0 from the current master first runs fill_modes - the forced probe
  * (libdrm 2.4.124 xf86drmMode.h: drmModeGetConnector "will do a forced probe", drmModeGetConnectorCurrent "will not do
- * any probing ... only reports what is currently known").  The probe's re-read of the display is not modelled (the
- * display holds t_modes): the two forms differ here only by their counters. */
+ * any probing ... only reports what is currently known").  By default the kernel's list already holds the display's
+ * modes (t_modes), so the two forms differ only by their counters.
+ * R2 (audit REWORK 20261224T182926Z): t_unprobed - a display (t_modes) connected since the last probe: the kernel knows
+ * the status (detect: connected) but its list is empty until fill_modes, which only a forced GETCONNECTOR from the
+ * current master runs; one from a file that is not (a released or standby sink) is demoted to the read (the same
+ * drm_mode_getconnector; drm_auth.c drm_is_current_master).  KCT_IS_MASTER(fd): a including test's master model
+ * (kms-panel-test.c); by default every caller holds master. */
+static bool t_unprobed;
 static drmModeConnectorPtr kct_connector_state(uint32_t id)
 {
     if (!t_nmodes) return NULL;
     drmModeConnectorPtr c = calloc(1, sizeof(*c));   /* freed by libdrm's drmModeFreeConnector */
-    c->connector_id = id; c->connection = W7H_TEST_CONNECTOR_STATUS; c->count_modes = t_nmodes;
+    c->connector_id = id; c->connection = W7H_TEST_CONNECTOR_STATUS;
+    if (t_unprobed) return c;                      /* the status, no modes yet */
+    c->count_modes = t_nmodes;
     c->modes = calloc(t_nmodes, sizeof(drmModeModeInfo));
     memcpy(c->modes, t_modes, t_nmodes * sizeof(drmModeModeInfo));
     return c;
@@ -394,6 +402,10 @@ static drmModeConnectorPtr kct_connector_state(uint32_t id)
 drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
 {
     T.n_conn_forced++;
+#ifdef KCT_IS_MASTER
+    if (KCT_IS_MASTER(fd))
+#endif
+        t_unprobed = false;                        /* fill_modes: the display's modes into the kernel's list */
     drmModeConnectorPtr c = kct_connector_state(id);
 #ifdef KCT_CONNECTOR_HOOK
     if (c) KCT_CONNECTOR_HOOK(c);                  /* L124: the card's connector identity (type, encoders) */
@@ -513,7 +525,7 @@ static uint32_t scan_handle(void) { return T.scan_fb > 1000 && T.scan_fb < 1000 
 static kms_t *mk_ex(int setcursor2_errno, uint64_t cap, bool scan)
 {
     memset(&T, 0, sizeof(T));
-    t_nmodes = 0;
+    t_nmodes = 0; t_unprobed = false;
     T.capw = T.caph = cap; T.setcursor2_errno = setcursor2_errno; T.no_plane = setcursor2_errno == ENXIO;
     T.ack_w = MW; T.ack_h = MH;
     T.fd = memfd_create("kms-cursor-test", MFD_CLOEXEC);

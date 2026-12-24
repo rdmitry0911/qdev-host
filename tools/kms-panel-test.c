@@ -41,6 +41,13 @@
  *         host may fetch again (the zero-copy wait ended with the output)
  *   KP-13 (R3) two sinks, the next holder with no cursor of its own: a refused clear keeps the panel with the holder
  *         (the other's take EBUSY); once acknowledged, the other takes a plane that binds no buffer of the first
+ *   KP-14 L177 KMS-NOPROBE-01 R2 (audit REWORK 20261224T182926Z), the primary sink's cold start: opened standby on a
+ *         named connector with a CRTC and no modes (kms_probe keeps such a connector, its read made without master,
+ *         k->mode zero); the monitor then connects - the kernel knows it connected, its modes come only with a forced
+ *         probe by the current master (kms-cursor-test.c t_unprobed).  After the take and a scanout: the monitor's
+ *         preferred mode acknowledged and the guest frame on it.  Oracle: the owner interface above ("panel take" =
+ *         drmSetMaster, a modeset to its own mode, the current frame presented again); Linux drm_mode_getconnector
+ *         (fill_modes only for count_modes 0 from the current master).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -228,6 +235,7 @@ static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
 #define drmModeRevokeLease t_drmModeRevokeLease
 #define drmModeListLessees t_drmModeListLessees
 #define KCT_MASTER_HOOK(fd, op) kp_master_hook(fd, op)
+#define KCT_IS_MASTER(fd) (M->holder == kp_ident(fd))   /* L177 KMS-NOPROBE-01 R2: whose GETCONNECTOR is a forced probe */
 #define KCT_SET_MASTER_HOOK(fd) kp_set_master(fd)
 #define KCT_DROP_MASTER_HOOK(fd) kp_drop_master(fd)
 #define KCT_SETCRTC_HOOK(fb, m) kp_setcrtc(fb)
@@ -1095,11 +1103,40 @@ static void test_lease_obligations(void)
     done(a);
 }
 
+/* KP-14 (L177 KMS-NOPROBE-01 R2) */
+static void test_cold_start(void)
+{
+    kp_reset();                                    /* no file holds master */
+    kms_t *k = mk_ex(0, 64, false);                /* connector 1, CRTC 37 */
+    memset(&k->mode, 0, sizeof(k->mode));          /* kms_probe found no mode on the named connector */
+    k->standby = true;                             /* ... and left the sink standby (master dropped) */
+    t_modes[0] = mode_of(MW, MH, true); t_nmodes = 1;   /* the monitor connects: 96x64 preferred, */
+    t_unprobed = true;                             /* not yet in the kernel's list */
+    T.ack_w = T.ack_h = 0;                         /* no mode set of this sink acknowledged yet */
+    const int f0 = T.n_conn_forced;
+    const bool wait = kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);   /* standby: recorded */
+    const int r = kms_take(k);
+    present(k);
+    uint32_t w = 0, h = 0, hz = 0;
+    const bool lit = kms_mode(k, &w, &h, &hz);
+    CHECK(!wait && r == 0 && kms_is_owner(k) && M->holder == k->fd && M->denied == 0, "KP-14 cold start: the take (%d) "
+          "makes the standby sink the owner (denied %d)", r, M->denied);
+    CHECK(lit && w == MW && h == MH && hz == 60 && T.ack_w == MW && T.ack_h == MH, "KP-14 cold start: the monitor's "
+          "preferred mode is acknowledged (kms_mode %d %ux%u@%u, SETCRTC %dx%d; %d forced probe(s))", lit, w, h, hz,
+          T.ack_w, T.ack_h, T.n_conn_forced - f0);
+    const uint32_t sh = scan_handle();
+    CHECK(scans(k) && sh && T.bw[sh] == MW && T.bh[sh] == MH && frame_diff(k, NULL, 0, 0, 0, 0) == 0, "KP-14 cold start: "
+          "the guest frame is on it, centred (scanned buffer %u: %ux%u)", sh, sh ? T.bw[sh] : 0, sh ? T.bh[sh] : 0);
+    t_unprobed = false; t_nmodes = 0;
+    done(k);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     test_two_sinks();
     test_zero_copy();
+    test_cold_start();
     test_asleep_and_rollback();
     test_release_refusals();
     test_leases();
