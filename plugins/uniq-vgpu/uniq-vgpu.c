@@ -2479,6 +2479,7 @@ static void pvg_schedule_display_completion(void *ctx, void (*fn)(void *), void 
 {
     PvgState *s = ctx;
     PvgJob *job;
+    uint64_t n;
 
     if (!s || !fn) {
         return;
@@ -2487,7 +2488,11 @@ static void pvg_schedule_display_completion(void *ctx, void (*fn)(void *), void 
     job->owner = pvg_host_work_ref(s, false);
     job->fn = fn;
     job->opaque = comp_ctx;
-    pvg_log(s, "[uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=%d\n", 0);
+    /* D-VM103-COMPLETION-LOG-RATE: one completion per guest frame - the hot-path rate rule (as raise_irq) */
+    n = pvg_atomic_fetch_inc(&s->display_completion_count) + 1;
+    if (n <= AGFX_LOG_INITIAL_COUNT || (n % AGFX_LOG_INTERVAL) == 0) {
+        pvg_log(s, "[uniq-vgpu-ml] schedule_display_completion: enqueue mmio_wait=%d count=%" PRIu64 "\n", 0, n);
+    }
     pvg_loop_enqueue(s, job);
 }
 

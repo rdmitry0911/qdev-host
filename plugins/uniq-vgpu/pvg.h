@@ -687,6 +687,7 @@ typedef struct PvgState {
     uint64_t frame_completed_log_count;
     uint64_t new_frame_handler_log_count;
     uint64_t new_frame_signal_log_count;
+    uint64_t display_completion_count;   /* QMetal display completions scheduled (atomic: any client thread) */
     uint64_t render_worker_log_count;
     uint64_t bootstrap_present_log_count;
     PvgScanout scan;
