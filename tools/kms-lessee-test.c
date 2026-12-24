@@ -48,6 +48,9 @@
  *         buffers and imports released, the lessee's fd left open, no SET_MASTER / DROP_MASTER
  *   KL-07 take is a no-op (no SET_MASTER), release and lease refused (-EPERM) and change nothing
  *   KL-08 close with the CRTC off refused (EACCES: the lease already lost): logged, the close completes, the fd open
+ *   KL-10 L177 KMS-NOPROBE-01 (oracle and NP-01..03: tools/kms-preferred-fallback-test.c): the D1 receiver's sink as
+ *         qdev-disp opens it - after the open (its probe is the lease's, not the frame path's), copied scanouts,
+ *         zero-copy slot flips and a geometry change force no connector probe and each reads the current state
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -438,6 +441,37 @@ static void test_refused_off(void)
     kl_done(NULL);
 }
 
+/* L177 KMS-NOPROBE-01 */
+static void test_noprobe(void)
+{
+    kms_t *k = kl_open(false);
+    if (!k) { CHECK(false, "KL-10 no lessee sink"); kl_done(NULL); return; }
+    const int open_forced = T.n_conn_forced, c0 = T.n_conn_current;
+    bool copied = true;
+    for (int i = 0; i < 3; i++) {                 /* copied 64x48, centred in the preferred 96x64 */
+        kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+        settle(k);
+        copied &= !kms_zero_copy(k) && kmw() == MW && kmh() == MH && frame_diff(k, NULL, 0, 0, 0, 0) == 0;
+    }
+    exact_modes(k);                               /* the same list; 48x32 exact: zero-copy */
+    for (int i = 0; i < 6; i++) { kl_frame(k, (uint32_t)(i % 3) * 65536); settle(k); }   /* the mode set, 5 flips */
+    const int zc_commits = L.zc_commits;
+    const bool zc = kms_zero_copy(k) && T.scan_fb >= 2000 && zc_commits == 6 && T.ack_w == 48 && T.ack_h == 32;
+    static uint32_t full[MW * MH];                /* (the zero-copy path does not read pix) */
+    kms_scanout(k, (const uint8_t *)full, MW, MH, MW * 4, true, zmem, 0);   /* a geometry change: 96x64 exact */
+    settle(k);
+    const bool changed = kms_zero_copy(k) && T.scan_fb >= 2000 && T.ack_w == MW && T.ack_h == MH;
+    CHECK(T.n_conn_forced == open_forced, "KL-10 lessee sink: after the open's probe (%d), 10 scanouts (3 copied, a "
+          "zero-copy mode set, 5 slot flips, a geometry change) force no connector probe (%d forced)", open_forced,
+          T.n_conn_forced - open_forced);
+    CHECK(T.n_conn_current - c0 >= 10 && copied && zc && changed, "KL-10 lessee sink: each scanout reads the current "
+          "state (%d reads); copied centred (%d), zero-copy 48x32 set and flipped (%d, %d commits), then 96x64 (%d)",
+          T.n_conn_current - c0, copied, zc, zc_commits, changed);
+    T.k = NULL;
+    kms_close(k);
+    kl_done(NULL);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -446,6 +480,7 @@ int main(void)
     test_zero_copy();
     test_bracket();
     test_refused_off();
+    test_noprobe();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

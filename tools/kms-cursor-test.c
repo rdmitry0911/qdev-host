@@ -150,6 +150,7 @@ int t_ioctl(int fd, unsigned long req, ...);
 #define drmModeSetCrtc t_drmModeSetCrtc
 #define drmModePageFlip t_drmModePageFlip
 #define drmModeGetConnector t_drmModeGetConnector
+#define drmModeGetConnectorCurrent t_drmModeGetConnectorCurrent   /* L177 KMS-NOPROBE-01 (a test may bring its own) */
 #define drmGetCap t_drmGetCap
 #define drmDropMaster t_drmDropMaster
 #define drmSetMaster t_drmSetMaster
@@ -213,6 +214,7 @@ static struct {
     int zc_live; uint8_t zc_handle[NSLOT];
     uint32_t next_handle, bw[NSLOT], bh[NSLOT], bpitch[NSLOT];
     int n_getcap_w, n_getcap_h, n_create, n_setcursor2, n_off, n_move, n_flip;
+    int n_conn_forced, n_conn_current;   /* L177 KMS-NOPROBE-01: GETCONNECTOR forced (a probe) / of the current state */
     uint32_t s2_crtc, s2_bo, s2_w, s2_h; int32_t s2_hx, s2_hy;
     int mx, my;
 } T;
@@ -373,18 +375,38 @@ static int t_nmodes;
 #ifndef W7H_TEST_CONNECTOR_STATUS
 #define W7H_TEST_CONNECTOR_STATUS DRM_MODE_CONNECTED
 #endif
-drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
+/* L177 KMS-NOPROBE-01.  One model of the connector as the kernel holds it, read by both GETCONNECTOR forms: t_modes is
+ * connector->modes as the last probe left it (a case that changes t_modes plays the hotplug owner's probe), the status
+ * connector->status.  Oracle (not kms-sink.c): Linux drm_connector.c drm_mode_getconnector copies connector->status and
+ * connector->modes either way; count_modes 0 from the current master first runs fill_modes - the forced probe
+ * (libdrm 2.4.124 xf86drmMode.h: drmModeGetConnector "will do a forced probe", drmModeGetConnectorCurrent "will not do
+ * any probing ... only reports what is currently known").  The probe's re-read of the display is not modelled (the
+ * display holds t_modes): the two forms differ here only by their counters. */
+static drmModeConnectorPtr kct_connector_state(uint32_t id)
 {
     if (!t_nmodes) return NULL;
     drmModeConnectorPtr c = calloc(1, sizeof(*c));   /* freed by libdrm's drmModeFreeConnector */
     c->connector_id = id; c->connection = W7H_TEST_CONNECTOR_STATUS; c->count_modes = t_nmodes;
     c->modes = calloc(t_nmodes, sizeof(drmModeModeInfo));
     memcpy(c->modes, t_modes, t_nmodes * sizeof(drmModeModeInfo));
+    return c;
+}
+drmModeConnectorPtr t_drmModeGetConnector(int fd, uint32_t id)
+{
+    T.n_conn_forced++;
+    drmModeConnectorPtr c = kct_connector_state(id);
 #ifdef KCT_CONNECTOR_HOOK
-    KCT_CONNECTOR_HOOK(c);                         /* L124: the card's connector identity (type, encoders) */
+    if (c) KCT_CONNECTOR_HOOK(c);                  /* L124: the card's connector identity (type, encoders) */
 #endif
     return c;
 }
+#ifndef KCT_OWN_CONNECTOR_CURRENT                  /* kms-panel-test.c: its own (the card's identities), the same model */
+drmModeConnectorPtr t_drmModeGetConnectorCurrent(int fd, uint32_t id)
+{
+    T.n_conn_current++;
+    return kct_connector_state(id);
+}
+#endif
 int t_drmGetCap(int fd, uint64_t cap, uint64_t *v)
 {
     if (cap == DRM_CAP_CURSOR_WIDTH) { T.n_getcap_w++; if (T.getcap_errno) goto refuse; *v = T.capw; return 0; }

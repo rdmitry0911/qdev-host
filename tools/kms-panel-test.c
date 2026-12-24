@@ -221,6 +221,7 @@ static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
 /* L118 U5: the lease/resource entry points kms_lease uses (doubles below the include) */
 #define drmModeGetResources t_drmModeGetResources
 #define drmModeGetConnectorCurrent t_drmModeGetConnectorCurrent
+#define KCT_OWN_CONNECTOR_CURRENT 1                /* L177 KMS-NOPROBE-01: this file's (the card's identities), below */
 #define drmModeGetEncoder t_drmModeGetEncoder
 #define drmSetClientCap t_drmSetClientCap
 #define drmModeCreateLease t_drmModeCreateLease
@@ -297,9 +298,13 @@ drmModeResPtr t_drmModeGetResources(int fd)
 drmModeConnectorPtr t_drmModeGetConnectorCurrent(int fd, uint32_t id)
 {
     static const uint32_t type[] = { 0, DRM_MODE_CONNECTOR_eDP, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_DisplayPort };
+    T.n_conn_current++;
     if (id < 1 || id > 3) { errno = ENOENT; return NULL; }
-    drmModeConnectorPtr c = calloc(1, sizeof(*c));
-    c->connector_id = id; c->connector_type = type[id]; c->connector_type_id = 1; c->connection = DRM_MODE_CONNECTED;
+    /* L177 KMS-NOPROBE-01: the kernel's current status and modes of the connector are the cursor test's one model, which
+     * its forced GETCONNECTOR reads too (kct_connector_state); with no list yet, the identity alone, connected */
+    drmModeConnectorPtr c = kct_connector_state(id);
+    if (!c) { c = calloc(1, sizeof(*c)); c->connector_id = id; c->connection = DRM_MODE_CONNECTED; }
+    c->connector_type = type[id]; c->connector_type_id = 1;
     c->count_encoders = 1; c->encoders = calloc(1, sizeof(uint32_t)); c->encoders[0] = 100u + id;
     return c;
 }
