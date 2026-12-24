@@ -78,6 +78,38 @@ int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
 bool pvg_ui_info_mode_list(const qdp_ui_info *req, uint32_t ppi, qmu_display_mode *mode,
                            qmu_display_settings *settings);
 
+/* X86-SCALED-MODES-01 (L177).
+ *
+ * An x86 guest (AppleParavirtGPU's IOFramebuffer, or the eee1 kext built on it) offers only the host's modes:
+ * - Stock 25C56 x86 AppleParavirtFramebuffer publishes no IOFBScalerInfo; its getAttributeForConnection answers only
+ *   'cena', 'enab' and 'hddc'.
+ * - The x86 25C56 CoreDisplay IOFBBuildModeList installs scaled resolutions, the half-size HiDPI one included, only for
+ *   a framebuffer with IOFBScalerInfo.
+ * - So every option the guest's Displays shows is a host mode.
+ *
+ * The scaled sizes come from the guest OS's own list, Tahoe 25C56
+ * CoreDisplay.framework/Resources/IOGraphicsProperties.plist "scale-resolutions-4k" (sha256 edca76be..., the list
+ * CoreDisplay installs for a 4K display with a scaler):
+ * - Each width below the preferred mode's is taken with a height of (uint32)(w / (W / (float)H)), CoreDisplay's
+ *   height for an entry without one.
+ * - At least 640x480 (IOFBInstallScaledResolution's minimum).
+ * - Each size once, kept only if the guest can take it (pvg_display_mode_refusal), at the preferred mode's rate, flags 0.
+ * - The preferred mode stays first (the guest's EDID marks it preferred); then the widths, largest first; at most
+ *   QMU_DISPLAY_MODE_LIST_MAX in all.
+ *
+ * Entries the list gives with their own height (1440x900, 1920x1200, 2560x1600 ...) are not added: they are another
+ * aspect ratio than the preferred mode's.
+ *
+ * modes[0] holds the preferred mode on entry. Returns the new count (at least 1). */
+uint32_t pvg_display_x86_scaled_modes(qmu_display_mode *modes);
+
+/* The UI size request's list: pvg_ui_info_mode_list's mode, then for an x86 guest (x86_scaled) the scaled sizes of
+ * pvg_display_x86_scaled_modes. An arm64 guest keeps the one mode (D-ARM64-DISPLAY-SINGLE-TIMING).
+ * Returns the count (at least 1), or 0 when pvg_ui_info_mode_list returns false; modes holds
+ * QMU_DISPLAY_MODE_LIST_MAX entries. */
+uint32_t pvg_ui_info_mode_list_for_guest(const qdp_ui_info *req, uint32_t ppi, bool x86_scaled, qmu_display_mode *modes,
+                                         qmu_display_settings *settings);
+
 /* D-CURSOR-1X-EDGE (apple-virgl L61, UVG-CURSOR-SPACE-01): a point (*x, *y) in the pixels of the guest's display
  * mode, mode_w x mode_h, into the pixels of a scan_w x scan_h scanout that the mode shows aspect-fit and centred,
  * to the nearest scanout pixel (halves up); a point outside the scanout's rectangle maps outside the scanout,

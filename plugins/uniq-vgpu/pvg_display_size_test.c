@@ -367,6 +367,105 @@ static void test_panel_modes(void)
           "PM-05 refusals: '%s', '%s', '%s', '%s'", r1 ? r1 : "-", r2 ? r2 : "-", r3 ? r3 : "-", r4 ? r4 : "-");
 }
 
+/* X86-SCALED-MODES-01 (L177): an x86 guest's UI list = the request, then the widths of Tahoe 25C56
+ * IOGraphicsProperties.plist "scale-resolutions-4k" below it, height (uint32)(w / (W / (float)H)) (CoreDisplay's
+ * height for an entry without one), each >= 640x480, largest first. Oracle: the plist (sha256 edca76be...,
+ * decoded on the warm build guest 25C56) and x86 CoreDisplay 25C56 IOFBBuildModeList / IOFBInstallScaledResolution;
+ * the expected lists were computed apart from the production code (IEEE float32 emulation), literal below. */
+static bool list_is(const qmu_display_mode *m, uint32_t n, const uint32_t (*want)[2], uint32_t wn, double hz)
+{
+    if (n != wn) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (m[i].width != want[i][0] || m[i].height != want[i][1] || m[i].refresh_hz != hz || m[i].flags) {
+            printf("  mode %u: %ux%u @%.3f flags %u, want %ux%u\n", i, m[i].width, m[i].height, m[i].refresh_hz,
+                   m[i].flags, want[i][0], want[i][1]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_x86_scaled(void)
+{
+    qmu_display_mode m[QMU_DISPLAY_MODE_LIST_MAX];
+    qmu_display_settings st, st1;
+    qdp_ui_info req;
+    uint32_t n;
+
+    memset(&req, 0, sizeof(req));
+    req.size = sizeof(req);
+    req.width = 3840; req.height = 2160; req.width_mm = 448; req.height_mm = 252; req.refresh_mhz = 60000;
+    static const uint32_t w4k[][2] = {{3840, 2160}, {3360, 1890}, {3200, 1800}, {3008, 1692}, {2560, 1440},
+        {2304, 1296}, {2048, 1152}, {1920, 1080}, {1680, 945}, {1600, 900}, {1440, 810}, {1344, 756}, {1280, 720},
+        {1024, 576}};
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(list_is(m, n, w4k, 14, 60.0), "XS-01 x86 3840x2160 448x252 mm: the request first, then 13 scaled sizes "
+          "3360x1890 .. 1024x576 (got %u)", n);
+    check(st.size_mm_width == 448.0f && st.size_mm_height == 252.0f, "XS-01 the request's mm for the whole list");
+    check(pvg_ui_info_mode_list(&req, 0, &m[0], &st1) && st1.size_mm_width == st.size_mm_width &&
+          st1.size_mm_height == st.size_mm_height && st1.serial_num == st.serial_num && st1.scale_factor == st.scale_factor,
+          "XS-01 settings equal the one-mode path's");
+
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, false, m, &st);
+    check(n == 1 && m[0].width == 3840 && m[0].height == 2160 && m[0].refresh_hz == 60.0,
+          "XS-02 arm64 (not x86): the one mode only (D-ARM64-DISPLAY-SINGLE-TIMING), got %u", n);
+
+    req.width = 2880; req.height = 1800;
+    static const uint32_t w1610[][2] = {{2880, 1800}, {2560, 1600}, {2304, 1440}, {2048, 1280}, {1920, 1200},
+        {1680, 1050}, {1600, 1000}, {1440, 900}, {1344, 840}, {1280, 800}, {1024, 640}, {800, 500}};
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(list_is(m, n, w1610, 12, 60.0), "XS-03 x86 2880x1800 (16:10): 11 scaled sizes, 640x400 under 480 left out "
+          "(got %u)", n);
+
+    req.width = 1024; req.height = 768;
+    static const uint32_t w43[][2] = {{1024, 768}, {800, 600}, {640, 480}};
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(list_is(m, n, w43, 3, 60.0), "XS-04 x86 1024x768: 800x600 and the 640x480 floor (got %u)", n);
+
+    req.width = 640; req.height = 480;
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(n == 1 && m[0].width == 640, "XS-05 x86 640x480: nothing smaller to offer, one mode (got %u)", n);
+
+    req.width = 1366; req.height = 768;
+    static const uint32_t wodd[][2] = {{1366, 768}, {1344, 755}, {1280, 719}, {1024, 575}};
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(list_is(m, n, wodd, 4, 60.0), "XS-06 x86 1366x768: heights truncated as CoreDisplay's (uint32) "
+          "(1344x755, 1280x719, 1024x575; got %u)", n);
+
+    req.width = 16384; req.height = 1024;
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    check(n == 1, "XS-07 x86 16384x1024: every scaled height is under 480, one mode (got %u)", n);
+
+    req.width = 5120; req.height = 2880;
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    bool refused_none = true;
+    for (uint32_t i = 0; i < n; i++) {
+        refused_none = refused_none && !pvg_display_mode_refusal(m[i].width, m[i].height, 60000);
+    }
+    check(n == 17 && m[1].width == 4608 && m[1].height == 2592 && m[3].width == 3840 && m[3].height == 2160 &&
+          refused_none, "XS-08 x86 5120x2880: 16 scaled sizes, all within the guest limits (got %u)", n);
+
+    /* a size the display page cannot hold at display-ppi: no list (the caller refuses the request) */
+    req.width = 16384; req.height = 1024; req.width_mm = 0; req.height_mm = 0;
+    n = pvg_ui_info_mode_list_for_guest(&req, 1, true, m, &st);
+    check(n == 0, "XS-09 x86 16384x1024 at display-ppi=1 without mm: 0 (the request is refused), got %u", n);
+
+    /* every list stays within QMU_DISPLAY_MODE_LIST_MAX and holds each size once */
+    req.width = 7680; req.height = 2160; req.width_mm = 1200; req.height_mm = 338;
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, m, &st);
+    bool unique = n <= QMU_DISPLAY_MODE_LIST_MAX;
+    for (uint32_t i = 0; i < n && unique; i++) {
+        for (uint32_t j = i + 1; j < n; j++) {
+            unique = unique && !(m[i].width == m[j].width && m[i].height == m[j].height);
+        }
+    }
+    check(unique && n == 1 + 14 && m[1].width == 6720 && m[1].height == 1890 && m[n - 1].width == 1920 &&
+          m[n - 1].height == 540, "XS-10 x86 7680x2160 (32:9): 14 scaled sizes (6720x1890 .. 1920x540), each once, "
+          "<= 128 (got %u)", n);
+}
+
 int main(void)
 {
     test_panel_modes();
@@ -381,6 +480,7 @@ int main(void)
     test_ui();
     test_mm_bounds();
     test_parse();
+    test_x86_scaled();
     printf("SUMMARY pvg_display_size_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
