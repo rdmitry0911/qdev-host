@@ -495,6 +495,12 @@ uniq-vgpu-log-admission-test: $(VFU_DEP)
 uniq-vgpu-log-shared-sink-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-log-shared-sink-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_log_shared_sink_test.sh
+# D-VM103-COMPLETION-LOG-RATE: production uniq-vgpu.c's per-frame display-completion line under the hot-path rate rule
+# (first AGFX_LOG_INITIAL_COUNT, then every AGFX_LOG_INTERVAL-th), the completion queue unchanged.  No VM or GPU.
+.PHONY: uniq-vgpu-completion-log-rate-test
+uniq-vgpu-completion-log-rate-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-completion-log-rate-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_INCLUDE=$(QMETAL_INCLUDE) VFU_PREFIX=$(VFU_PREFIX) bash plugins/uniq-vgpu/run_completion_log_rate_test.sh
 
 # L153 U1-A (QMetal QMU-GUEST-PERSONALITY-01): production uniq-vgpu.c declares the eee1 guest personality at Session
 # creation (realize and reload) only for device-id=0xeee1, before stand-in libmlapi objects bound by the production
