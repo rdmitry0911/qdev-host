@@ -177,6 +177,11 @@ scanout-flip-test: tools/scanout-flip-test
 tools/kms-cursor-test: tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
+# L177 D1-RECV-STATS: the receiver sink's behaviour-neutral flip and cursor-ioctl counters (kms_recv_stats), the
+# production kms-sink.c on the cursor test's doubles
+tools/kms-recv-stats-test: tools/kms-recv-stats-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
+	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+
 tools/kms-preferred-fallback-test: tools/kms-preferred-fallback-test.c tools/kms-cursor-test.c kms-sink.c kms-sink.h screen-dump.c screen-dump.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< screen-dump.c $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
 
@@ -272,9 +277,11 @@ w6-tests: $(addprefix $(W6_OUT)/,$(W6_TESTS) w6_host_production_test qdev-host-w
 	timeout 60 $(W6_OUT)/w6_host_owner_admission_test $(W6_OUT)/qdev-host-admitprobe plugins/test-v2/test-v2.so || { echo "FAILED w6_host_owner_admission_test"; fail=$$((fail + 1)); }; \
 	echo "w6-tests: $$fail failed suite(s)"; [ $$fail -eq 0 ]
 
-.PHONY: kms-cursor-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test vfu-erom-test vfu-caphdr-test
+.PHONY: kms-cursor-test kms-recv-stats-test kms-preferred-fallback-test kms-zc-scale-test kms-zc-scale-host-test kms-cursor-e01 kms-dump-test screen-dump-test control-dump-test intx-resamplefd-test vfu-log-diag-test vfu-erom-test vfu-caphdr-test
 kms-cursor-test: tools/kms-cursor-test
 	tools/kms-cursor-test
+kms-recv-stats-test: tools/kms-recv-stats-test
+	tools/kms-recv-stats-test
 kms-preferred-fallback-test: tools/kms-preferred-fallback-test
 	tools/kms-preferred-fallback-test
 kms-zc-scale-test: tools/kms-zc-scale-test
@@ -571,7 +578,7 @@ clean:
 	rm -f qdev-host plugins/*/*.so pve/libqdev-vugpu-guard.so plugins/uniq-vgpu/selftest plugins/uniq-vgpu/pvg_process_vm_test plugins/uniq-vgpu/pvg_intx_test plugins/uniq-vgpu/pvg_intx_xnu_model_test plugins/uniq-vgpu/pvg_display_size_test plugins/uniq-vgpu/pvg_protocol_test tools/display1-input-bench tools/display1-uiinfo-test tools/vfu-test-client dbus/dbus-display1.c dbus/dbus-display1.h
 	rm -f tools/screen-dump-test tools/control-dump-test tools/control-dump-hold.so tools/vfu-log-diag-test tools/vfu-erom-test tools/vfu-caphdr-test
 	rm -f tools/qdev-panelctl tools/kms-panel-test tools/panel-owner-test qdev-disp tools/disp-follow-test
-	rm -f tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so tools/cpu-affinity-test
+	rm -f tools/kms-recv-stats-test tools/kms-lessee-test tools/disp-frames-test tools/disp-xproc-test plugins/slot-test/slot-test.so tools/cpu-affinity-test
 	rm -rf $(VT_DIR)/build $(USC_DIR)/build
 
 distclean: clean

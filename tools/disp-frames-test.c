@@ -40,6 +40,10 @@
  *   DR-07 an unsupported format, a slot beyond its memfd: org.qemu.Display1.Error.Invalid, the output off
  *   DR-08 the listener connection closed by the server, then the server gone and back: registered again, paced
  *   DR-09 dframes_free: the listener connection closed; free during a pending attempt is safe; no master calls
+ *   DR-10 L177 D1-RECV-STATS (behaviour-neutral diagnostic; disp-frames.h dframes_stats, kms-sink.h kms_recv_stats):
+ *         (a) one MouseSet: handled 1, backlog max 1, received +1, the cursor placed as DR-05; (b) a burst of 5 MouseSet
+ *         received while the receiver's context is not iterated: handled 5, backlog max 5, the last one placed;
+ *         (c) DR-02's zero-copy slot flip: one flip counted with its request -> event time
  *
  * L118 U6b-2 R4 (the U6b-2 R3 HOLD ruling, finding 2; design analysis/20261208-L118-U6B-R4-NONBLOCKING-CUSTODY-DESIGN.md,
  * GO by the coordinator; the custody rule agreed with L124's panel R2/R3): the receiver's half of the slot custody.  The
@@ -118,7 +122,7 @@ static struct {
 } S;
 /* one action at a time, run on the server thread; the main thread iterates its own context until done */
 typedef enum { A_START, A_STOP, A_SCANOUT_MAP, A_UPDATE_MAP, A_SCANOUT, A_UPDATE, A_DISABLE, A_CURSOR, A_MOUSE,
-               A_CLOSE_LISTENER, A_CLOSE_CONSOLE } act_kind_t;
+               A_CLOSE_LISTENER, A_CLOSE_CONSOLE, A_MOUSE_BURST } act_kind_t;
 static struct {
     act_kind_t kind;
     int fd; uint32_t off, w, h, stride, fmt; int x, y, on;
@@ -286,6 +290,12 @@ static gboolean s_act(gpointer data)
                 g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, ACT.data, TRUE), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err))
             s_fail(err);
         break;
+    case A_MOUSE_BURST:                   /* L177 D1-RECV-STATS DR-10: ACT.w MouseSet calls, sent without waiting */
+        if (!S.proxy) { ACT.ok = false; snprintf(ACT.err, sizeof(ACT.err), "no listener"); break; }
+        for (guint i = 0; i < ACT.w; i++)
+            qemu_dbus_display1_listener_call_mouse_set(S.proxy, ACT.x + (gint)i, ACT.y, ACT.on, G_DBUS_CALL_FLAGS_NONE, 5000,
+                                                       NULL, NULL, NULL);
+        break;
     case A_MOUSE:
         if (!S.proxy || !qemu_dbus_display1_listener_call_mouse_set_sync(S.proxy, ACT.x, ACT.y, ACT.on, G_DBUS_CALL_FLAGS_NONE,
                 5000, NULL, &err))
@@ -409,6 +419,7 @@ int main(void)
           "(%d, %.0f ms from the start) with Unix.Map (%d)", tries, DFRAMES_RETRY_FAST_MS, none, reg, took,
           g_atomic_int_get(&S.can_map));
 
+    kms_recv_stats(k, NULL, true);        /* L177 D1-RECV-STATS DR-10c: a window from here */
     /* DR-02 (the producer wrote and bracketed the slots before publishing them: KMS-ZC-CACHE-01 R2) */
     bool m1 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     bool zc1 = kms_zero_copy(k) && scanned_offset() == 0;
@@ -420,6 +431,13 @@ int main(void)
           "UpdateMap (%d), the next slot flipped (offset %lld); %d commits; no sync of the received slots by the receiver "
           "or the sink (%d); %s", zc1, u1, (long long)scanned_offset(), L.zc_commits, L.slot_syncs, ACT.err);
 
+    {                                     /* L177 D1-RECV-STATS DR-10c */
+        kms_recv_stats_t r;
+        kms_recv_stats(k, &r, true);
+        CHECK(r.flips == 1 && r.flip_ms_max >= 0 && r.flip_ms_max < 2000.0, "DR-10c DR-02's zero-copy slot flip: 1 flip "
+              "counted (%llu; the zero-copy entry is a mode set, no flip), request -> event %.2f ms",
+              (unsigned long long)r.flips, r.flip_ms_max);
+    }
     /* DR-03 */
     kms_set_allow_zero_copy(k, false);
     SW = 64; SH = 48; fill_src(0x123456);
@@ -463,6 +481,41 @@ int main(void)
     CHECK(c5 && p5 && T.n_setcursor2 >= 1 && T.s2_crtc == KL_CRTC && T.bound != 0 && T.mx == k->ox + 9 &&
           T.my == k->oy + 11, "DR-05 CursorDefine + MouseSet(10, 12): the plane of CRTC %u (bound %u), placed at %d,%d "
           "(want %d,%d); %s", T.s2_crtc, T.bound, T.mx, T.my, k->ox + 9, k->oy + 11, ACT.err);
+
+    /* DR-10 L177 D1-RECV-STATS: the receiver's MouseSet backlog (dframes_stats), counted on arrival by the listener
+     * connection's message filter, handled on the receiver's loop.  Oracle: dframes_stats' definition (disp-frames.h);
+     * the burst's calls are all received (worker thread) while the receiver's context is not iterated, so the first one
+     * handled sees all of them (backlog = the burst, itself included) */
+    {
+        dframes_stats_t m0, m;
+        dframes_stats(f, &m0, true);
+        ACT.x = 20; ACT.y = 12; ACT.on = 1;
+        bool one = act(A_MOUSE);
+        dframes_stats(f, &m, true);
+        CHECK(one && m.mouse_sets == 1 && m.backlog_max == 1 && m.mouse_received == m0.mouse_received + 1 &&
+              T.mx == k->ox + 19 && T.my == k->oy + 11, "DR-10a one MouseSet: handled 1 (%llu), backlog max 1 (%u), "
+              "received +1 (%llu -> %llu), placed %d,%d; %s", (unsigned long long)m.mouse_sets, m.backlog_max,
+              (unsigned long long)m0.mouse_received, (unsigned long long)m.mouse_received, T.mx, T.my, ACT.err);
+        const uint64_t base = m.mouse_received;
+        ACT.w = 5; ACT.x = 30; ACT.y = 12; ACT.on = 1; ACT.data = NULL;
+        ACT.kind = A_MOUSE_BURST;
+        g_atomic_int_set(&ACT.done, 0);
+        g_main_context_invoke(S.ctx, s_act, NULL);
+        bool sent = false, arrived = false;
+        for (int i = 0; i < 4000 && !(sent && arrived); i++) {   /* the receiver's context is NOT iterated here */
+            sent = a_done();
+            dframes_stats(f, &m, false);
+            arrived = m.mouse_received >= base + 5;
+            g_usleep(500);
+        }
+        run_for(200);
+        dframes_stats(f, &m, true);
+        CHECK(sent && arrived && ACT.ok && m.mouse_sets == 5 && m.backlog_max == 5 && m.mouse_received == base + 5 &&
+              T.mx == k->ox + 33 && T.my == k->oy + 11, "DR-10b a burst of 5 received before the loop runs: handled 5 "
+              "(%llu), backlog max 5 (%u), received %llu (want %llu); the last placed %d,%d (want %d,%d); %s",
+              (unsigned long long)m.mouse_sets, m.backlog_max, (unsigned long long)m.mouse_received,
+              (unsigned long long)(base + 5), T.mx, T.my, k->ox + 33, k->oy + 11, ACT.err);
+    }
 
     /* DR-06 */
     bool d6 = act(A_DISABLE);

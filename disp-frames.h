@@ -84,6 +84,12 @@ void dframes_parked_off_acknowledged(void);
 bool dframes_registered(const dframes_t *f);
 /* connection attempts made so far (the first included) */
 unsigned dframes_attempts(const dframes_t *f);
+/* L177 D1-RECV-STATS (behaviour-neutral diagnostic): mouse_received - the Listener.MouseSet calls received on the current
+ * listener connection (counted on arrival, before their dispatch; 0 without one); mouse_sets - the MouseSet calls
+ * handled since the last reset; backlog_max - the largest number of received, not yet handled MouseSet calls one of them
+ * saw at its start (itself included: 1 = no queue).  reset: the window starts again. */
+typedef struct { uint64_t mouse_received, mouse_sets; unsigned backlog_max; } dframes_stats_t;
+void dframes_stats(dframes_t *f, dframes_stats_t *out, bool reset);
 /* L118 U6b-2 R6 (audit HOLD 20261208T073354Z): the Off and the close dframes_free (and a retired connection) sends are
  * flushed asynchronously; the flush completes on the thread-default main context.  A process that exits after
  * dframes_free first runs that context until no such flush (of any receiver) has its callback pending, at most ms:

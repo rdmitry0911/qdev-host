@@ -57,12 +57,15 @@ typedef struct {
     disp_status_t last;
     int nl;
     guint nl_src;                         /* its watch */
+    unsigned stats_s;                     /* L177 D1-RECV-STATS: --stats-interval (0: off) */
+    guint stats_src;
+    gint64 stats_t0;                      /* the window's start (monotonic us) */
 } app_t;
 
 static void usage(void)
 {
     fprintf(stderr, "usage: qdev-disp --vmid ID --connector NAME --card cardN --slot K [--control SOCKET] "
-                    "[--owner-file PATH] [--sysfs-root DIR] [--display-socket PATH] [--kms-copy]\n");
+                    "[--owner-file PATH] [--sysfs-root DIR] [--display-socket PATH] [--kms-copy] [--stats-interval S]\n");
     exit(2);
 }
 
@@ -202,6 +205,30 @@ static gboolean uevent_cb(gint fd, GIOCondition cond, gpointer data)
     if (n > 0 && disp_uevent_is_hotplug(a->d, buf, (size_t)n)) wake(a, true);
     return G_SOURCE_CONTINUE;
 }
+/* L177 D1-RECV-STATS (behaviour-neutral diagnostic, --stats-interval S): every S s one line with the window's flips
+ * (request -> event), cursor ioctls (no flip pending / a flip pending) and the MouseSet backlog of the current sink and
+ * receiver (kms_recv_stats, dframes_stats), then a new window; nothing while no sink is open */
+static gboolean stats_cb(gpointer data)
+{
+    app_t *a = data;
+    const gint64 now = g_get_monotonic_time();
+    const double dt = (now - a->stats_t0) / 1e6;
+    a->stats_t0 = now;
+    if (!a->k) return G_SOURCE_CONTINUE;
+    kms_recv_stats_t r;
+    dframes_stats_t m;
+    kms_recv_stats(a->k, &r, true);
+    dframes_stats(a->f, &m, true);
+    fprintf(stderr, "qdev-disp %s: recv-stats %.1f s: flips %llu (%.1f/s) req->event avg %.2f max %.2f ms; cursor ioctls "
+                    "idle %llu avg %.2f max %.2f ms, flip-pending %llu avg %.2f max %.2f ms; mouse_set %llu backlog max %u "
+                    "(received %llu)\n", a->tag, dt, (unsigned long long)r.flips, dt > 0 ? r.flips / dt : 0.0,
+            r.flips ? r.flip_ms_sum / r.flips : 0.0, r.flip_ms_max,
+            (unsigned long long)r.cursor_ioctls[0], r.cursor_ioctls[0] ? r.cursor_ms_sum[0] / r.cursor_ioctls[0] : 0.0,
+            r.cursor_ms_max[0],
+            (unsigned long long)r.cursor_ioctls[1], r.cursor_ioctls[1] ? r.cursor_ms_sum[1] / r.cursor_ioctls[1] : 0.0,
+            r.cursor_ms_max[1], (unsigned long long)m.mouse_sets, m.backlog_max, (unsigned long long)m.mouse_received);
+    return G_SOURCE_CONTINUE;
+}
 static gboolean signal_cb(gpointer data)
 {
     app_t *a = data;
@@ -214,7 +241,7 @@ int main(int argc, char **argv)
     static const struct option o[] = {
         { "vmid", 1, 0, 'v' }, { "connector", 1, 0, 'c' }, { "card", 1, 0, 'k' }, { "slot", 1, 0, 's' },
         { "control", 1, 0, 'C' }, { "owner-file", 1, 0, 'o' }, { "sysfs-root", 1, 0, 'r' },
-        { "display-socket", 1, 0, 'D' }, { "kms-copy", 0, 0, 'K' }, { 0, 0, 0, 0 } };
+        { "display-socket", 1, 0, 'D' }, { "kms-copy", 0, 0, 'K' }, { "stats-interval", 1, 0, 'S' }, { 0, 0, 0, 0 } };
     static app_t app = { .cfg = { .sysfs_root = "/sys" }, .k_fd = -1, .last = DISP_IDLE, .nl = -1, .parked_pid = -1,
                          .parked_pidfd = -1 };
     app_t *a = &app;
@@ -231,6 +258,13 @@ int main(int argc, char **argv)
         case 'r': a->cfg.sysfs_root = optarg; break;
         case 'D': a->display_socket = optarg; break;
         case 'K': a->kms_copy = true; break;
+        case 'S': {
+            char *end = NULL;
+            const long v = strtol(optarg, &end, 10);
+            if (!end || *end || v < 0 || v > 3600) usage();
+            a->stats_s = (unsigned)v;
+            break;
+        }
         default: usage();
         }
     }
@@ -265,7 +299,9 @@ int main(int argc, char **argv)
     a->d = disp_new(&a->cfg);
     if (!a->d) return 1;
     wake(a, false);                       /* the first pass is due at once (a new follower's due time is 0) */
+    if (a->stats_s) { a->stats_t0 = g_get_monotonic_time(); a->stats_src = g_timeout_add_seconds(a->stats_s, stats_cb, a); }
     g_main_loop_run(a->loop);
+    if (a->stats_src) { g_source_remove(a->stats_src); a->stats_src = 0; }
     if (a->step_src) { g_source_remove(a->step_src); a->step_src = 0; }
     if (a->nl_src) { g_source_remove(a->nl_src); a->nl_src = 0; }   /* R6: no wakeup of the follower after disp_free */
     disp_free(a->d);                      /* detach, the hook (frames stop), the CRTC off, the lease closed */

@@ -151,6 +151,10 @@ struct kms {
              uint32_t fit_w, fit_h, fit_key[4];  /* the last image/scale logged as drawn smaller to fit the plane */ } cursor;
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
+    /* L177 D1-RECV-STATS (behaviour-neutral diagnostic, kms_recv_stats): t_flip_req - the monotonic time of the page
+     * flip in flight (0: none, or abandoned); the window's completed flips and their request -> event dispatch time;
+     * the cursor ioctls and their duration, [1] issued while a page flip was pending, [0] not */
+    struct { double t_flip_req; kms_recv_stats_t w; } rs;
 };
 
 static void cursor_sync(kms_t *k);
@@ -183,6 +187,19 @@ static void slow_end(slow_t *s)
     if (ms > 100) LOG("slow: %s took %.0f ms on the main loop (%s %s)", s->what, ms, s->k->card, s->k->conn_name);
 }
 #define SLOW_NOTE(k, what) slow_t slow_ __attribute__((cleanup(slow_end))) = { (k), (what), now_s() }
+
+/* L177 D1-RECV-STATS: one cursor ioctl of duration since t0, issued with a page flip pending or not (counters only) */
+static void rs_cursor_note(kms_t *k, bool pending, double t0)
+{
+    const double ms = (now_s() - t0) * 1e3;
+    const int i = pending ? 1 : 0;
+    k->rs.w.cursor_ioctls[i]++;
+    k->rs.w.cursor_ms_sum[i] += ms;
+    if (ms > k->rs.w.cursor_ms_max[i]) k->rs.w.cursor_ms_max[i] = ms;
+}
+/* the call is made exactly as before; only its duration and the flip state at its issue are recorded */
+#define RS_CURSOR(k, call) __extension__ ({ const bool rs_p_ = (k)->flip_pending; const double rs_t_ = now_s(); \
+                                            const int rs_r_ = (call); rs_cursor_note((k), rs_p_, rs_t_); rs_r_; })
 
 static void zc_slot_free(kms_t *k, int i)
 {
@@ -550,6 +567,7 @@ static void zc_try_flip(kms_t *k)
     if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; zc_hard_reset(k); zc_retry_set(k, 0); return; }
     int r = drmModePageFlip(k->fd, k->crtc_id, k->zc[k->zc_want - 1].fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r == 0) {
+        k->rs.t_flip_req = now_s();               /* L177 D1-RECV-STATS */
         k->zc_pend = k->zc_want; k->zc_want = 0; k->zc_refusals = 0;
         zc_hard_reset(k); zc_retry_set(k, 0);      /* R2: in flight: its event, not a timer, goes on */
         k->flip_pending = true; k->flip_failed = false;
@@ -927,6 +945,7 @@ static void do_flip(kms_t *k)
     }
     k->flip_failed = false;
     k->flip_pending = true;
+    k->rs.t_flip_req = now_s();                   /* L177 D1-RECV-STATS */
 }
 
 /* every flip goes through here: none while scanout is off, not set up, or zero-copy */
@@ -942,6 +961,7 @@ static void flip_abandon(kms_t *k)
 {
     k->flips_abandoned += k->flip_pending;
     k->flip_pending = false;
+    k->rs.t_flip_req = 0;                         /* L177 D1-RECV-STATS: its completion is swallowed, not timed */
     k->damage_while_pending = false;
 }
 
@@ -949,6 +969,13 @@ static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec,
 {
     kms_t *k = data;
     if (k->flips_abandoned) { k->flips_abandoned--; return; }
+    if (k->rs.t_flip_req > 0) {                   /* L177 D1-RECV-STATS: request -> this event's dispatch */
+        const double ms = (now_s() - k->rs.t_flip_req) * 1e3;
+        k->rs.w.flips++;
+        k->rs.w.flip_ms_sum += ms;
+        if (ms > k->rs.w.flip_ms_max) k->rs.w.flip_ms_max = ms;
+        k->rs.t_flip_req = 0;
+    }
     if (k->zero_copy) {                           /* KMS-ZC-FLIP-01: the pending slot is on screen from this vblank */
         k->flip_pending = false;
         if (k->zc_pend) { k->zc_scan = k->zc_pend; k->zc_pend = 0; }
@@ -1517,7 +1544,7 @@ static bool cursor_clear(kms_t *k)
 {
     if (!k->cursor.on) return true;
     if (k->standby) return false;                  /* PANEL-HANDOVER-01: no master; retried once the panel is taken */
-    int r = drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
+    int r = RS_CURSOR(k, drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0));
     if (r < 0) {
         if (!k->cursor.clear_failed)
             LOG("cursor: clearing the plane: %s: it keeps cursor buffer %d, retried on the next event", strerror(drm_err(r)),
@@ -1678,15 +1705,15 @@ static void cursor_sync(kms_t *k)
          * checked before the handle) from one that has it; once per image */
         if (live && k->cursor.owner == CUR_PROBE && !k->cursor.have && k->cursor.img && !k->cursor.probed) {
             k->cursor.probed = true;
-            int r = drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0);
+            int r = RS_CURSOR(k, drmModeSetCursor(k->fd, k->crtc_id, 0, 0, 0));
             if (r < 0 && drm_err(r) == ENXIO) cursor_to_sw(k, ENXIO);
         }
         return;
     }
     if (!k->cursor.on || k->cursor.bound != k->cursor.cur || k->cursor.epoch != k->crtc_epoch) {
         dumb_t *b = &k->cursor.bo[k->cursor.cur];
-        int r = drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
-                                  (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y);
+        int r = RS_CURSOR(k, drmModeSetCursor2(k->fd, k->crtc_id, b->handle, k->cursor.cw, k->cursor.ch,
+                                               (int32_t)k->cursor.hot_x, (int32_t)k->cursor.hot_y));
         if (r < 0) {
             int e = drm_err(r);
             if (e == ENXIO && k->cursor.owner == CUR_PROBE) { cursor_to_sw(k, e); return; }
@@ -1718,7 +1745,7 @@ static void cursor_sync(kms_t *k)
     }
     int32_t mx = (int32_t)(k->ox + px - k->cursor.hot_x);
     int32_t my = (int32_t)(k->oy + py - k->cursor.hot_y);
-    int r = drmModeMoveCursor(k->fd, k->crtc_id, mx, my);
+    int r = RS_CURSOR(k, drmModeMoveCursor(k->fd, k->crtc_id, mx, my));
     if (r < 0 && !k->cursor.move_failed)
         LOG("cursor: drmModeMoveCursor: %s: the plane stays where it was until a move is accepted", strerror(drm_err(r)));
     k->cursor.move_failed = r < 0;
@@ -1874,6 +1901,14 @@ void kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
         k->spix_in = NULL;
     }
     zc_ready(k, false);                            /* held: queued for kms_unhold, on the owner's loop */
+}
+
+/* L177 D1-RECV-STATS (kms-sink.h) */
+void kms_recv_stats(kms_t *k, kms_recv_stats_t *out, bool reset)
+{
+    if (!k) { if (out) memset(out, 0, sizeof(*out)); return; }
+    if (out) *out = k->rs.w;
+    if (reset) memset(&k->rs.w, 0, sizeof(k->rs.w));
 }
 
 void kms_stats(kms_t *k, FILE *out, bool reset)

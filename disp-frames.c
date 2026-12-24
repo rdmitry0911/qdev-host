@@ -61,7 +61,51 @@ struct dframes {
     unsigned reg, shown_reg;
     GPtrArray *retired;
     guint off_retry;
+    /* L177 D1-RECV-STATS (behaviour-neutral diagnostic, dframes_stats): mq - the current listener connection's MouseSet
+     * arrivals, counted by a message filter on the connection's worker thread (mq_filter its id); mq_handled - those the
+     * main loop has handled; the window's handled calls and the largest backlog one of them saw at its start (the
+     * received calls not yet handled, itself included) */
+    struct mouse_q *mq;
+    guint mq_filter;
+    uint64_t mq_handled, w_mouse_sets;
+    unsigned w_backlog_max;
 };
+
+/* ------------------------------------------------------------------ L177 D1-RECV-STATS: the MouseSet backlog */
+struct mouse_q { gint ref; gint arrived; };
+static void mq_unref(gpointer p)
+{
+    struct mouse_q *q = p;
+    if (q && g_atomic_int_dec_and_test(&q->ref)) g_free(q);
+}
+/* GDBus worker thread: every message received on the listener connection passes here before its dispatch to the main
+ * loop; a Listener.MouseSet call of the handler's signature is counted.  The message is returned unchanged. */
+static GDBusMessage *mq_filter_cb(GDBusConnection *c, GDBusMessage *m, gboolean incoming, gpointer data)
+{
+    (void)c;
+    struct mouse_q *q = data;
+    if (incoming && g_dbus_message_get_message_type(m) == G_DBUS_MESSAGE_TYPE_METHOD_CALL &&
+        !g_strcmp0(g_dbus_message_get_member(m), "MouseSet") &&
+        !g_strcmp0(g_dbus_message_get_interface(m), "org.qemu.Display1.Listener") &&
+        !g_strcmp0(g_dbus_message_get_signature(m), "iii"))
+        g_atomic_int_inc(&q->arrived);
+    return m;
+}
+static void mq_attach(dframes_t *f, GDBusConnection *c)
+{
+    struct mouse_q *q = g_new0(struct mouse_q, 1);
+    q->ref = 2;                           /* the receiver's and the filter's (released by its destroy notify) */
+    f->mq = q;
+    f->mq_handled = 0;
+    f->mq_filter = g_dbus_connection_add_filter(c, mq_filter_cb, q, mq_unref);
+}
+static void mq_detach(dframes_t *f, GDBusConnection *c)
+{
+    if (f->mq_filter && c) g_dbus_connection_remove_filter(c, f->mq_filter);
+    f->mq_filter = 0;
+    mq_unref(f->mq);
+    f->mq = NULL;
+}
 
 /* ------------------------------------------------------------------ lifetime of the async operations */
 typedef struct { dframes_t *f; unsigned gen; } op_t;
@@ -263,6 +307,12 @@ static gboolean on_mouse_set(QemuDBusDisplay1Listener *obj, GDBusMethodInvocatio
                              gpointer data)
 {
     dframes_t *f = data;
+    if (f->mq) {                          /* L177 D1-RECV-STATS: the backlog this call saw, itself included */
+        const int64_t backlog = (int64_t)g_atomic_int_get(&f->mq->arrived) - (int64_t)f->mq_handled;
+        if (backlog > (int64_t)f->w_backlog_max) f->w_backlog_max = (unsigned)backlog;
+        f->mq_handled++;
+    }
+    f->w_mouse_sets++;
     f->px = x; f->py = y; f->cvisible = on != 0;
     kms_cursor(f->k, NULL, 0, 0, 0, 0, false, f->cvisible, x - f->hot_x, y - f->hot_y);
     qemu_dbus_display1_listener_complete_mouse_set(obj, inv);
@@ -474,6 +524,7 @@ static GDBusConnection *lconn_detach(dframes_t *f)
     if (f->listener) { unexport(f->listener, f); g_clear_object(&f->listener); }
     if (f->map) { unexport(f->map, f); g_clear_object(&f->map); }
     g_signal_handlers_disconnect_by_data(c, f);
+    mq_detach(f, c);                      /* L177 D1-RECV-STATS */
     f->lconn = NULL;
     return c;
 }
@@ -531,6 +582,7 @@ static void conn_drop(dframes_t *f)
     if (f->custody_id) { g_dbus_connection_unregister_object(f->lconn, f->custody_id); f->custody_id = 0; }
     if (f->listener) { unexport(f->listener, f); g_clear_object(&f->listener); }
     if (f->map) { unexport(f->map, f); g_clear_object(&f->map); }
+    if (f->lconn) mq_detach(f, f->lconn);   /* L177 D1-RECV-STATS: the connection leaves the receiver below */
     if (f->lconn && !f->dead) {
         /* R5: the sink shows nothing of this registration (never given its frames, or their off acknowledged) */
         g_signal_handlers_disconnect_by_data(f->lconn, f);
@@ -592,6 +644,7 @@ static void lconn_ready(GObject *src, GAsyncResult *res, gpointer data)
     }
     f->lconn = lc;
     g_signal_connect(lc, "closed", G_CALLBACK(on_closed), f);
+    mq_attach(f, lc);                     /* L177 D1-RECV-STATS: before message processing starts */
     static const char *const ifaces[] = { "org.qemu.Display1.Listener.Unix.Map", CUSTODY_IFACE, NULL };
     f->listener = qemu_dbus_display1_listener_skeleton_new();
     qemu_dbus_display1_listener_set_interfaces(f->listener, ifaces);
@@ -765,4 +818,16 @@ void dframes_free(dframes_t *f)
     unref(f);
 }
 bool dframes_registered(const dframes_t *f) { return f && f->registered; }
+/* L177 D1-RECV-STATS (disp-frames.h) */
+void dframes_stats(dframes_t *f, dframes_stats_t *out, bool reset)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!f) return;
+    if (out) {
+        out->mouse_received = f->mq ? (uint64_t)g_atomic_int_get(&f->mq->arrived) : 0;
+        out->mouse_sets = f->w_mouse_sets;
+        out->backlog_max = f->w_backlog_max;
+    }
+    if (reset) { f->w_mouse_sets = 0; f->w_backlog_max = 0; }
+}
 unsigned dframes_attempts(const dframes_t *f) { return f ? f->attempts : 0; }
