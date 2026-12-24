@@ -70,6 +70,10 @@
 typedef struct dframes dframes_t;
 /* socket: the slot's Display1 p2p socket path; sink: the lessee sink (borrowed); tag: the log prefix */
 dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag);
+/* L177 D1-RECV-STATS: as dframes_new; recv_stats true also counts the MouseSet backlog (dframes_stats: a message filter on
+ * each listener connection, installed before its message processing starts).  false (dframes_new): no filter, no
+ * counter - the receiver as without the diagnostic */
+dframes_t *dframes_new_ex(const char *socket, kms_t *sink, const char *tag, bool recv_stats);
 void dframes_free(dframes_t *f);
 /* L177 D-DISP-RELEASE-AFTER-REFUSED-OFF: the listener connections kept since a refused off (process-wide).
  * dframes_parked_off_acknowledged: precondition - the caller holds the owning lessor's acknowledged off of the grant
@@ -84,7 +88,7 @@ void dframes_parked_off_acknowledged(void);
 bool dframes_registered(const dframes_t *f);
 /* connection attempts made so far (the first included) */
 unsigned dframes_attempts(const dframes_t *f);
-/* L177 D1-RECV-STATS (behaviour-neutral diagnostic): mouse_received - the Listener.MouseSet calls received on the current
+/* L177 D1-RECV-STATS (behaviour-neutral diagnostic; all 0 for a receiver made without recv_stats): mouse_received - the Listener.MouseSet calls received on the current
  * listener connection (counted on arrival, before their dispatch; 0 without one); mouse_sets - the MouseSet calls
  * handled since the last reset; backlog_max - the largest number of received, not yet handled MouseSet calls one of them
  * saw at its start (itself included: 1 = no queue).  reset: the window starts again. */

@@ -43,7 +43,12 @@
  *   DR-10 L177 D1-RECV-STATS (behaviour-neutral diagnostic; disp-frames.h dframes_stats, kms-sink.h kms_recv_stats):
  *         (a) one MouseSet: handled 1, backlog max 1, received +1, the cursor placed as DR-05; (b) a burst of 5 MouseSet
  *         received while the receiver's context is not iterated: handled 5, backlog max 5, the last one placed;
- *         (c) DR-02's zero-copy slot flip: one flip counted with its request -> event time
+ *         (c) DR-02's zero-copy slot flip, its ioctl made to take 25 ms: one flip counted, request -> event >= 25 ms
+ *         (the submission included).  DR-10 runs with --stats (every receiver and the sink enabled; the other cases too)
+ *   DR-11 L177 D1-RECV-STATS, the default run (disabled, as qdev-disp without --stats-interval): the same MouseSet and
+ *         burst traffic through the real handlers places the cursor as DR-10 does, with no message filter installed
+ *         (-Wl,--wrap=g_dbus_connection_add_filter), no counter, no sink sample and no diagnostic clock read
+ *         (kms-cursor-test.c KMS_RS_CLOCK), over the whole run's receivers; with --stats: the filter per connection
  *
  * L118 U6b-2 R4 (the U6b-2 R3 HOLD ruling, finding 2; design analysis/20261208-L118-U6B-R4-NONBLOCKING-CUSTODY-DESIGN.md,
  * GO by the coordinator; the custody rule agreed with L124's panel R2/R3): the receiver's half of the slot custody.  The
@@ -384,9 +389,25 @@ static int64_t scanned_offset(void)
     return -1;
 }
 
-int main(void)
+/* L177 D1-RECV-STATS: the run's mode (--stats: every receiver and the sink with the diagnostic enabled; default: off, as
+ * production without --stats-interval) and the receiver's message-filter installs (-Wl,--wrap) */
+static bool rs_mode;
+static int rs_filter_installs;
+guint __real_g_dbus_connection_add_filter(GDBusConnection *c, GDBusMessageFilterFunction fn, gpointer data,
+                                          GDestroyNotify destroy);
+guint __wrap_g_dbus_connection_add_filter(GDBusConnection *c, GDBusMessageFilterFunction fn, gpointer data,
+                                          GDestroyNotify destroy)
+{
+    g_atomic_int_inc(&rs_filter_installs);
+    return __real_g_dbus_connection_add_filter(c, fn, data, destroy);
+}
+static dframes_t *mkf(const char *path, kms_t *k, const char *tag) { return dframes_new_ex(path, k, tag, rs_mode); }
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    rs_mode = argc > 1 && !strcmp(argv[1], "--stats");
+    printf("mode: recv stats %s\n", rs_mode ? "enabled (--stats)" : "disabled (the default)");
     char dir[] = "/tmp/disp-frames-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
     snprintf(S.path, sizeof(S.path), "%s/display1.sock", dir);
@@ -405,7 +426,8 @@ int main(void)
     if (!k) k = kl_manual();              /* no kms_open_lessee: the sink built by hand, so the receiver is still tested */
 
     /* DR-01 */
-    dframes_t *f = dframes_new(S.path, k, "test");
+    kms_set_recv_stats(k, rs_mode);       /* L177 D1-RECV-STATS: as qdev-disp frames_sync, before any frame */
+    dframes_t *f = mkf(S.path, k, "test");
     double t0 = now_ms();
     run_for(1100);
     unsigned tries = dframes_attempts(f);
@@ -424,19 +446,21 @@ int main(void)
     bool m1 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     bool zc1 = kms_zero_copy(k) && scanned_offset() == 0;
     bool u1 = update_map(0, 0, 48, 32);
+    kl_flip_delay_ms = 25;                /* L177 D1-RECV-STATS DR-10c: the slot flip's ioctl takes 25 ms */
     bool m2 = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
+    kl_flip_delay_ms = 0;
     settle(k);
     CHECK(m1 && zc1 && u1 && m2 && kms_zero_copy(k) && scanned_offset() == 65536 && L.zc_commits == 2 &&
           L.slot_syncs == 0 && L.foreign == 0 && L.other_crtc == 0, "DR-02 ScanoutMap: zero-copy of offset 0 (%d), "
           "UpdateMap (%d), the next slot flipped (offset %lld); %d commits; no sync of the received slots by the receiver "
           "or the sink (%d); %s", zc1, u1, (long long)scanned_offset(), L.zc_commits, L.slot_syncs, ACT.err);
 
-    {                                     /* L177 D1-RECV-STATS DR-10c */
+    if (rs_mode) {                        /* L177 D1-RECV-STATS DR-10c */
         kms_recv_stats_t r;
         kms_recv_stats(k, &r, true);
-        CHECK(r.flips == 1 && r.flip_ms_max >= 0 && r.flip_ms_max < 2000.0, "DR-10c DR-02's zero-copy slot flip: 1 flip "
-              "counted (%llu; the zero-copy entry is a mode set, no flip), request -> event %.2f ms",
-              (unsigned long long)r.flips, r.flip_ms_max);
+        CHECK(r.flips == 1 && r.flip_ms_max >= 25.0 && r.flip_ms_max < 2000.0, "DR-10c DR-02's zero-copy slot flip, its "
+              "ioctl 25 ms: 1 flip counted (%llu; the zero-copy entry is a mode set, no flip), request -> event %.2f ms "
+              "(want >= 25: the submission included)", (unsigned long long)r.flips, r.flip_ms_max);
     }
     /* DR-03 */
     kms_set_allow_zero_copy(k, false);
@@ -486,7 +510,7 @@ int main(void)
      * connection's message filter, handled on the receiver's loop.  Oracle: dframes_stats' definition (disp-frames.h);
      * the burst's calls are all received (worker thread) while the receiver's context is not iterated, so the first one
      * handled sees all of them (backlog = the burst, itself included) */
-    {
+    if (rs_mode) {
         dframes_stats_t m0, m;
         dframes_stats(f, &m0, true);
         ACT.x = 20; ACT.y = 12; ACT.on = 1;
@@ -515,6 +539,33 @@ int main(void)
               "(%llu), backlog max 5 (%u), received %llu (want %llu); the last placed %d,%d (want %d,%d); %s",
               (unsigned long long)m.mouse_sets, m.backlog_max, (unsigned long long)m.mouse_received,
               (unsigned long long)(base + 5), T.mx, T.my, k->ox + 33, k->oy + 11, ACT.err);
+    }
+
+    /* DR-11 L177 D1-RECV-STATS, disabled (the default): the same MouseSet traffic through the real handlers - placed as
+     * with the diagnostic, but no message filter, no MouseSet counter, no sink sample and no diagnostic clock read */
+    if (!rs_mode) {
+        dframes_stats_t m;
+        kms_recv_stats_t r;
+        ACT.x = 20; ACT.y = 12; ACT.on = 1;
+        bool one = act(A_MOUSE);
+        bool p1 = T.mx == k->ox + 19 && T.my == k->oy + 11;
+        ACT.w = 5; ACT.x = 30; ACT.y = 12; ACT.on = 1; ACT.data = NULL;
+        bool burst = act(A_MOUSE_BURST);
+        run_for(200);
+        dframes_stats(f, &m, false);
+        kms_recv_stats(k, &r, false);
+        CHECK(one && p1 && burst && T.mx == k->ox + 33 && T.my == k->oy + 11 && g_atomic_int_get(&rs_filter_installs) == 0 &&
+              m.mouse_received == 0 && m.mouse_sets == 0 && m.backlog_max == 0 && r.flips == 0 &&
+              r.cursor_ioctls[0] == 0 && r.cursor_ioctls[1] == 0 && kct_rs_clock_reads == 0,
+              "DR-11 disabled: MouseSet and a burst of 5 placed as enabled (%d, last %d,%d want %d,%d); filter installs %d, "
+              "received %llu, handled %llu, backlog %u, flips %llu, cursor ioctls %llu/%llu, diagnostic clock reads %lu "
+              "(want all 0); %s", p1, T.mx, T.my, k->ox + 33, k->oy + 11, g_atomic_int_get(&rs_filter_installs),
+              (unsigned long long)m.mouse_received, (unsigned long long)m.mouse_sets, m.backlog_max,
+              (unsigned long long)r.flips, (unsigned long long)r.cursor_ioctls[0], (unsigned long long)r.cursor_ioctls[1],
+              kct_rs_clock_reads, ACT.err);
+    } else {
+        CHECK(g_atomic_int_get(&rs_filter_installs) >= 1 && kct_rs_clock_reads > 0, "DR-11 enabled: the filter installed "
+              "(%d) and the diagnostic clock read (%lu)", g_atomic_int_get(&rs_filter_installs), kct_rs_clock_reads);
     }
 
     /* DR-06 */
@@ -660,10 +711,10 @@ int main(void)
           g_atomic_int_get(&S.off_count) - o6, g_atomic_int_get(&S.off_last),
           g_atomic_int_get(&S.closed_released) - rel6, g_atomic_int_get(&S.closed_orphan) - orp6, T.scan_fb,
           T.zc_live);
-    dframes_t *g = dframes_new(S.path, k, "test-free");
+    dframes_t *g = mkf(S.path, k, "test-free");
     dframes_free(g);                       /* an attempt in flight */
     act(A_STOP);
-    dframes_t *h = dframes_new(S.path, k, "test-absent");
+    dframes_t *h = mkf(S.path, k, "test-absent");
     run_for(30);
     dframes_free(h);
     run_for(300);
@@ -674,7 +725,7 @@ int main(void)
     /* DC-07: dframes_free with the off refused; the caller's kms_close then removes the sink's imports */
     act(A_START);
     const int r7 = i_registered();
-    dframes_t *g7 = dframes_new(S.path, k, "test-held");
+    dframes_t *g7 = mkf(S.path, k, "test-held");
     bool reg7 = wait_registered(r7 + 1, 2000);
     bool m7 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     settle(k);
@@ -725,6 +776,13 @@ int main(void)
     g_thread_join(S.th);
     unlink(S.path);
     rmdir(dir);
+    /* DR-11 (whole run): every receiver of this run, its reconnections and frees included */
+    if (!rs_mode)
+        CHECK(g_atomic_int_get(&rs_filter_installs) == 0 && kct_rs_clock_reads == 0, "DR-11 disabled, the whole run: filter "
+              "installs %d, diagnostic clock reads %lu (want 0, 0)", g_atomic_int_get(&rs_filter_installs), kct_rs_clock_reads);
+    else
+        CHECK(g_atomic_int_get(&rs_filter_installs) >= 2, "DR-11 enabled, the whole run: a filter per listener connection "
+              "(%d installs over the re-registrations)", g_atomic_int_get(&rs_filter_installs));
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

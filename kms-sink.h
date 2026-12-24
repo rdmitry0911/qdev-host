@@ -201,9 +201,11 @@ void kms_set_escalate(kms_t *k, void (*ask)(void *), void *ctx);
 bool kms_escalation_owed(const kms_t *k);
 void kms_escalate_snapshot(kms_t *k, struct _GBytes *pix, uint32_t stride);
 void kms_stats(kms_t *k, FILE *out, bool reset);
-/* L177 D1-RECV-STATS (behaviour-neutral diagnostic): the sink's flips and cursor ioctls since the last reset.  flips: page
- * flip events of requested flips (copied and zero-copy; an abandoned flip's swallowed event is not one), flip_ms: each
- * one's request -> event dispatch on the sink's loop; cursor_*[1]: cursor ioctls (SetCursor2, MoveCursor, the clears)
+/* L177 D1-RECV-STATS (behaviour-neutral diagnostic): the sink's flips and cursor ioctls since the last reset, counted only
+ * once kms_set_recv_stats(k, true) enabled them (a new sink: off - no diagnostic clock read, no counter written, the
+ * ioctls made as without it; off again clears them).  flips: page flip events of requested flips (copied and zero-copy;
+ * an abandoned flip's swallowed event is not one), flip_ms: each one's interval from just before its request ioctl (the
+ * submission included) to the event's dispatch on the sink's loop; cursor_*[1]: cursor ioctls (SetCursor2, MoveCursor, the clears)
  * issued while a page flip of the sink was pending, [0]: none pending; cursor_ms: each ioctl's duration.  reset: the
  * window starts again (a flip in flight stays timed from its request). */
 typedef struct {
@@ -212,6 +214,7 @@ typedef struct {
     uint64_t cursor_ioctls[2];
     double cursor_ms_sum[2], cursor_ms_max[2];
 } kms_recv_stats_t;
+void kms_set_recv_stats(kms_t *k, bool on);
 void kms_recv_stats(kms_t *k, kms_recv_stats_t *out, bool reset);
 /* Capture the currently scanned-out buffer for asynchronous PPM output. The
  * optional callback reports the completed output, including any I/O failure. */

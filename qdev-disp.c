@@ -167,8 +167,9 @@ static void frames_sync(app_t *a)
     }
     a->open_said = false;
     kms_set_allow_zero_copy(a->k, !a->kms_copy);
+    kms_set_recv_stats(a->k, a->stats_s > 0);   /* L177 D1-RECV-STATS: each new sink, before any frame reaches it */
     a->k_fd = lfd;
-    a->f = dframes_new(a->display_socket, a->k, a->tag);
+    a->f = dframes_new_ex(a->display_socket, a->k, a->tag, a->stats_s > 0);
 }
 
 /* One wakeup of the loop.  Whether it runs a pass is disp_wakeup's rule (disp-follow.h, U4 R8/R9): a relevant hotplug

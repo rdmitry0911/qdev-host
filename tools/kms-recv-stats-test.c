@@ -8,16 +8,23 @@
  * GPU, guest or display process: boundary doubles, not panel or E2E evidence.
  *
  * Contract (the counters' definition, kms-sink.h; not derived from the implementation):
- *   - flips: one per page-flip event of a requested flip (copied or zero-copy), request -> event dispatch time; the
- *     swallowed event of a flip a transition abandoned is none;
+ *   - off by default (a new sink; kms_set_recv_stats(k, false)): no diagnostic clock read (KMS_RS_CLOCK, counted by
+ *     kms-cursor-test.c), no counter written, the ioctls and the placement as without the diagnostic;
+ *   - flips (enabled): one per page-flip event of a requested flip (copied or zero-copy), the interval from just
+ *     before the request ioctl (its submission included) to the event's dispatch; the swallowed event of a flip a
+ *     transition abandoned is none;
  *   - cursor_ioctls[1]: cursor ioctls (SetCursor2, MoveCursor, the clears) issued while a page flip of the sink was
  *     pending, [0] with none pending; cursor_ms: each ioctl's duration;
  *   - reset starts a new window (all zero);
  *   - behaviour-neutral: the ioctl sequence the doubles see is the one kms-cursor-test's oracle expects (H-01/H-02:
  *     SetCursor2 then MoveCursor to the placement) whether or not the counters are read.
  *
- *   RS-01 a new sink after its first settled copied frame: one flip counted, no cursor ioctl; reset -> all zero
- *   RS-02 a copied frame flipped, its event delivered 30 ms later: one flip, request -> event >= 30 ms (< 2 s)
+ *   RS-00 disabled (the default): a copied frame, its flip and event, define + show and a move with a flip pending -
+ *         the same ioctls and placement as RS-03/RS-04 want, zero diagnostic clock reads, all counters zero
+ *   RS-01 enabled before its first frame: the first settled copied frame - one flip counted, no cursor ioctl; reset ->
+ *         all zero
+ *   RS-02 a copied frame whose flip ioctl takes 25 ms, its event delivered 30 ms after that ioctl returned: one flip,
+ *         request -> event >= 55 ms (the submission included; a clock started after the ioctl gives ~30 ms) (< 2 s)
  *   RS-03 define + show with no flip pending: SetCursor2 + MoveCursor counted idle (2), none flip-pending; the plane
  *         bound and placed as H-01 wants
  *   RS-04 a move while a copied flip is pending, the MoveCursor taking 20 ms: one flip-pending ioctl, avg and max
@@ -47,10 +54,38 @@ int main(void)
 {
     kms_recv_stats_t r;
 
+    /* RS-00: the default - no diagnostic at all */
+    {
+        kms_t *k0 = mk(0, 64);            /* a new sink: recv stats off; its first copied frame settled */
+        make_A();
+        fill_src(0x0a0a0a);
+        kms_update(k0, (const uint8_t *)src, SW * 4, 0, 0, (int)SW, (int)SH);
+        settle(k0);
+        const int n2 = T.n_setcursor2;
+        kms_cursor(k0, A, 16, 16, 3, 4, true, true, 20, 10);
+        const bool placed = T.n_setcursor2 == n2 + 1 && T.bound && T.mx == ox() + 20 && T.my == oy() + 10;
+        fill_src(0x0b0b0b);
+        kms_update(k0, (const uint8_t *)src, SW * 4, 0, 0, (int)SW, (int)SH);
+        const bool pend = k0->flip_pending;
+        kms_cursor(k0, NULL, 0, 0, 0, 0, false, true, 30, 12);
+        const bool moved = T.mx == ox() + 30 && T.my == oy() + 12;
+        settle(k0);
+        kms_recv_stats(k0, &r, false);
+        CHECK(placed && pend && moved && kct_rs_clock_reads == 0 && r.flips == 0 && r.flip_ms_max == 0 &&
+              r.cursor_ioctls[0] == 0 && r.cursor_ioctls[1] == 0 && k0->rs.t_flip_req == 0,
+              "RS-00 disabled: placed (%d) and moved with a flip pending (%d, %d) as enabled; diagnostic clock reads %lu "
+              "(want 0), flips %llu, cursor ioctls %llu/%llu (want all 0)", placed, pend, moved, kct_rs_clock_reads,
+              (unsigned long long)r.flips, (unsigned long long)r.cursor_ioctls[0], (unsigned long long)r.cursor_ioctls[1]);
+        done(k0);
+    }
+
     /* RS-01 */
-    kms_t *k = mk(0, 64);
+    kms_t *k = mk_ex(0, 64, false);
+    kms_set_recv_stats(k, true);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(k);
     kms_recv_stats(k, &r, true);
-    CHECK(r.flips == 1 && r.cursor_ioctls[0] == 0 && r.cursor_ioctls[1] == 0,
+    CHECK(r.flips == 1 && r.cursor_ioctls[0] == 0 && r.cursor_ioctls[1] == 0 && kct_rs_clock_reads > 0,
           "RS-01 the first settled copied frame: 1 flip (%llu), no cursor ioctl (%llu/%llu)",
           (unsigned long long)r.flips, (unsigned long long)r.cursor_ioctls[0], (unsigned long long)r.cursor_ioctls[1]);
     kms_recv_stats(k, &r, false);
@@ -59,14 +94,16 @@ int main(void)
 
     /* RS-02 */
     fill_src(0x111111);
+    slow("flip", 25);
     kms_update(k, (const uint8_t *)src, SW * 4, 0, 0, (int)SW, (int)SH);
+    slow(NULL, 0);
     const bool pend2 = k->flip_pending && T.nq == 1;
     usleep(30000);
     settle(k);
     kms_recv_stats(k, &r, true);
-    CHECK(pend2 && r.flips == 1 && r.flip_ms_max >= 30.0 && r.flip_ms_max < 2000.0 && r.flip_ms_sum == r.flip_ms_max,
-          "RS-02 a copied flip, its event 30 ms later: 1 flip (%llu, pending %d), request -> event %.2f ms",
-          (unsigned long long)r.flips, pend2, r.flip_ms_max);
+    CHECK(pend2 && r.flips == 1 && r.flip_ms_max >= 55.0 && r.flip_ms_max < 2000.0 && r.flip_ms_sum == r.flip_ms_max,
+          "RS-02 a 25 ms flip ioctl, its event 30 ms after it returned: 1 flip (%llu, pending %d), request -> event "
+          "%.2f ms (want >= 55: the submission included)", (unsigned long long)r.flips, pend2, r.flip_ms_max);
 
     /* RS-03 */
     make_A();

@@ -113,7 +113,8 @@ static void kl_commit(uint32_t fb)    /* a commit that makes the display read fb
     else if (fb > 1000 && fb < 1064) kl_commit_dumb(fb - 1000, "commit of a frame buffer");   /* dumb: 1000 + handle */
 }
 static void kl_setcrtc(uint32_t fb) { if (!fb) L.offs++; kl_commit(fb); }
-static int kl_flip(uint32_t fb) { kl_commit(fb); return 0; }
+static unsigned kl_flip_delay_ms;      /* L177 D1-RECV-STATS DR-10c: the flip ioctl takes this long (0: no delay) */
+static int kl_flip(uint32_t fb) { if (kl_flip_delay_ms) usleep(kl_flip_delay_ms * 1000u); kl_commit(fb); return 0; }
 int kl_rmfb(int fd, uint32_t id);
 #define drmModeGetResources t_drmModeGetResources
 #define drmPrimeHandleToFD t_drmPrimeHandleToFD

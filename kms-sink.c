@@ -151,10 +151,11 @@ struct kms {
              uint32_t fit_w, fit_h, fit_key[4];  /* the last image/scale logged as drawn smaller to fit the plane */ } cursor;
     /* stats */
     struct { uint64_t flips, bytes; double lat_sum, lat_max, copy_sum, copy_max; double t_first_damage; double t_last_print; } st;
-    /* L177 D1-RECV-STATS (behaviour-neutral diagnostic, kms_recv_stats): t_flip_req - the monotonic time of the page
+    /* L177 D1-RECV-STATS (behaviour-neutral diagnostic, kms_recv_stats): on - kms_set_recv_stats (off by default: no
+     * diagnostic clock read, no counter written); t_flip_req - the monotonic time just before the request of the page
      * flip in flight (0: none, or abandoned); the window's completed flips and their request -> event dispatch time;
      * the cursor ioctls and their duration, [1] issued while a page flip was pending, [0] not */
-    struct { double t_flip_req; kms_recv_stats_t w; } rs;
+    struct { bool on; double t_flip_req; kms_recv_stats_t w; } rs;
 };
 
 static void cursor_sync(kms_t *k);
@@ -188,18 +189,26 @@ static void slow_end(slow_t *s)
 }
 #define SLOW_NOTE(k, what) slow_t slow_ __attribute__((cleanup(slow_end))) = { (k), (what), now_s() }
 
-/* L177 D1-RECV-STATS: one cursor ioctl of duration since t0, issued with a page flip pending or not (counters only) */
+/* L177 D1-RECV-STATS: the diagnostic's clock (a test may count its reads; the same monotonic clock as now_s) */
+#ifndef KMS_RS_CLOCK
+#define KMS_RS_CLOCK() now_s()
+#endif
+/* one cursor ioctl of duration since t0, issued with a page flip pending or not (counters only; enabled sinks only) */
 static void rs_cursor_note(kms_t *k, bool pending, double t0)
 {
-    const double ms = (now_s() - t0) * 1e3;
+    const double ms = (KMS_RS_CLOCK() - t0) * 1e3;
     const int i = pending ? 1 : 0;
     k->rs.w.cursor_ioctls[i]++;
     k->rs.w.cursor_ms_sum[i] += ms;
     if (ms > k->rs.w.cursor_ms_max[i]) k->rs.w.cursor_ms_max[i] = ms;
 }
-/* the call is made exactly as before; only its duration and the flip state at its issue are recorded */
-#define RS_CURSOR(k, call) __extension__ ({ const bool rs_p_ = (k)->flip_pending; const double rs_t_ = now_s(); \
-                                            const int rs_r_ = (call); rs_cursor_note((k), rs_p_, rs_t_); rs_r_; })
+/* the call is made exactly as before (once, its result returned); a disabled sink only makes it, an enabled one also
+ * records its duration and the flip state at its issue */
+#define RS_CURSOR(k, call) __extension__ ({ int rs_r_;                                                               \
+        if (!(k)->rs.on) rs_r_ = (call);                                                                          \
+        else { const bool rs_p_ = (k)->flip_pending; const double rs_t_ = KMS_RS_CLOCK(); rs_r_ = (call);         \
+               rs_cursor_note((k), rs_p_, rs_t_); }                                                               \
+        rs_r_; })
 
 static void zc_slot_free(kms_t *k, int i)
 {
@@ -565,9 +574,10 @@ static void zc_try_flip(kms_t *k)
 {
     if (k->zc_pend || !k->zc_want) return;
     if (k->zc_want == k->zc_scan) { k->zc_want = 0; k->zc_refusals = 0; zc_hard_reset(k); zc_retry_set(k, 0); return; }
+    const double rs_t = k->rs.on ? KMS_RS_CLOCK() : 0;   /* L177 D1-RECV-STATS: just before the request */
     int r = drmModePageFlip(k->fd, k->crtc_id, k->zc[k->zc_want - 1].fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r == 0) {
-        k->rs.t_flip_req = now_s();               /* L177 D1-RECV-STATS */
+        if (k->rs.on) k->rs.t_flip_req = rs_t;    /* kept only for a request the kernel took */
         k->zc_pend = k->zc_want; k->zc_want = 0; k->zc_refusals = 0;
         zc_hard_reset(k); zc_retry_set(k, 0);      /* R2: in flight: its event, not a timer, goes on */
         k->flip_pending = true; k->flip_failed = false;
@@ -936,6 +946,7 @@ static void do_flip(kms_t *k)
     cpu_end(k, b, begun);                         /* before the flip that scans it */
     double tc = now_s() - t0;
     k->st.copy_sum += tc; if (tc > k->st.copy_max) k->st.copy_max = tc; k->st.bytes += bytes;
+    const double rs_t = k->rs.on ? KMS_RS_CLOCK() : 0;   /* L177 D1-RECV-STATS: just before the request */
     int r = drmModePageFlip(k->fd, k->crtc_id, b->fb, DRM_MODE_PAGE_FLIP_EVENT, k);
     if (r < 0) {                                  /* not shown: b keeps its damage for the next flip */
         if (!k->flip_failed) LOG("page flip: %s (retried on the next update)", strerror(drm_err(r)));
@@ -945,7 +956,7 @@ static void do_flip(kms_t *k)
     }
     k->flip_failed = false;
     k->flip_pending = true;
-    k->rs.t_flip_req = now_s();                   /* L177 D1-RECV-STATS */
+    if (k->rs.on) k->rs.t_flip_req = rs_t;        /* L177 D1-RECV-STATS: kept only for a request the kernel took */
 }
 
 /* every flip goes through here: none while scanout is off, not set up, or zero-copy */
@@ -961,7 +972,7 @@ static void flip_abandon(kms_t *k)
 {
     k->flips_abandoned += k->flip_pending;
     k->flip_pending = false;
-    k->rs.t_flip_req = 0;                         /* L177 D1-RECV-STATS: its completion is swallowed, not timed */
+    if (k->rs.on) k->rs.t_flip_req = 0;           /* L177 D1-RECV-STATS: its completion is swallowed, not timed */
     k->damage_while_pending = false;
 }
 
@@ -969,8 +980,8 @@ static void page_flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec,
 {
     kms_t *k = data;
     if (k->flips_abandoned) { k->flips_abandoned--; return; }
-    if (k->rs.t_flip_req > 0) {                   /* L177 D1-RECV-STATS: request -> this event's dispatch */
-        const double ms = (now_s() - k->rs.t_flip_req) * 1e3;
+    if (k->rs.on && k->rs.t_flip_req > 0) {       /* L177 D1-RECV-STATS: request -> this event's dispatch */
+        const double ms = (KMS_RS_CLOCK() - k->rs.t_flip_req) * 1e3;
         k->rs.w.flips++;
         k->rs.w.flip_ms_sum += ms;
         if (ms > k->rs.w.flip_ms_max) k->rs.w.flip_ms_max = ms;
@@ -1904,6 +1915,12 @@ void kms_escalate_snapshot(kms_t *k, GBytes *pix, uint32_t stride)
 }
 
 /* L177 D1-RECV-STATS (kms-sink.h) */
+void kms_set_recv_stats(kms_t *k, bool on)
+{
+    if (!k) return;
+    if (!on) memset(&k->rs, 0, sizeof(k->rs));
+    k->rs.on = on;
+}
 void kms_recv_stats(kms_t *k, kms_recv_stats_t *out, bool reset)
 {
     if (!k) { if (out) memset(out, 0, sizeof(*out)); return; }

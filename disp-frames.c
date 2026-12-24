@@ -65,6 +65,7 @@ struct dframes {
      * arrivals, counted by a message filter on the connection's worker thread (mq_filter its id); mq_handled - those the
      * main loop has handled; the window's handled calls and the largest backlog one of them saw at its start (the
      * received calls not yet handled, itself included) */
+    bool stats_on;                        /* dframes_new_ex(.., true): fixed before the first connection; false - none of it */
     struct mouse_q *mq;
     guint mq_filter;
     uint64_t mq_handled, w_mouse_sets;
@@ -307,12 +308,14 @@ static gboolean on_mouse_set(QemuDBusDisplay1Listener *obj, GDBusMethodInvocatio
                              gpointer data)
 {
     dframes_t *f = data;
-    if (f->mq) {                          /* L177 D1-RECV-STATS: the backlog this call saw, itself included */
-        const int64_t backlog = (int64_t)g_atomic_int_get(&f->mq->arrived) - (int64_t)f->mq_handled;
-        if (backlog > (int64_t)f->w_backlog_max) f->w_backlog_max = (unsigned)backlog;
-        f->mq_handled++;
+    if (f->stats_on) {                    /* L177 D1-RECV-STATS: the backlog this call saw, itself included */
+        if (f->mq) {
+            const int64_t backlog = (int64_t)g_atomic_int_get(&f->mq->arrived) - (int64_t)f->mq_handled;
+            if (backlog > (int64_t)f->w_backlog_max) f->w_backlog_max = (unsigned)backlog;
+            f->mq_handled++;
+        }
+        f->w_mouse_sets++;
     }
-    f->w_mouse_sets++;
     f->px = x; f->py = y; f->cvisible = on != 0;
     kms_cursor(f->k, NULL, 0, 0, 0, 0, false, f->cvisible, x - f->hot_x, y - f->hot_y);
     qemu_dbus_display1_listener_complete_mouse_set(obj, inv);
@@ -644,7 +647,7 @@ static void lconn_ready(GObject *src, GAsyncResult *res, gpointer data)
     }
     f->lconn = lc;
     g_signal_connect(lc, "closed", G_CALLBACK(on_closed), f);
-    mq_attach(f, lc);                     /* L177 D1-RECV-STATS: before message processing starts */
+    if (f->stats_on) mq_attach(f, lc);    /* L177 D1-RECV-STATS: before message processing starts; disabled: no filter */
     static const char *const ifaces[] = { "org.qemu.Display1.Listener.Unix.Map", CUSTODY_IFACE, NULL };
     f->listener = qemu_dbus_display1_listener_skeleton_new();
     qemu_dbus_display1_listener_set_interfaces(f->listener, ifaces);
@@ -753,10 +756,12 @@ static void attempt_start(dframes_t *f)
 }
 
 /* ------------------------------------------------------------------ API */
-dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag)
+dframes_t *dframes_new(const char *socket, kms_t *sink, const char *tag) { return dframes_new_ex(socket, sink, tag, false); }
+dframes_t *dframes_new_ex(const char *socket, kms_t *sink, const char *tag, bool recv_stats)
 {
     dframes_t *f = g_new0(dframes_t, 1);
     f->ref = 1; f->lsock = -1; f->mfd = -1; f->first_fail = -1;
+    f->stats_on = recv_stats;             /* L177 D1-RECV-STATS: before attempt_start, so before any listener connection */
     f->k = sink;
     f->retired = g_ptr_array_new_with_free_func(g_object_unref);
     kms_set_fetch_ready(sink, frames_fetch_ready, f);   /* U6b-2 R4: the sink's terminal, the only release */

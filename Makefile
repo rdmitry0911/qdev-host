@@ -135,12 +135,13 @@ tools/kms-lessee-test: tools/kms-lessee-test.c tools/kms-cursor-test.c kms-sink.
 tools/disp-frames-test: tools/disp-frames-test.c tools/kms-lessee-test.c tools/kms-cursor-test.c disp-frames.c disp-frames.h \
                         kms-sink.c kms-sink.h screen-dump.c screen-dump.h dbus/dbus-display1.c dbus/dbus-display1.h
 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) $(DRM_CFLAGS) -o $@ $< disp-frames.c dbus/dbus-display1.c screen-dump.c \
-	    $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen
+	    $(GLIB_LIBS) $(DRM_LIBS) -pthread -Wl,--wrap=fopen -Wl,--wrap=g_dbus_connection_add_filter
 .PHONY: kms-lessee-test disp-frames-test
 kms-lessee-test: tools/kms-lessee-test
 	tools/kms-lessee-test
 disp-frames-test: tools/disp-frames-test
 	tools/disp-frames-test
+	tools/disp-frames-test --stats
 # L118 D-U6B-XPROC-TEST: the production qdev-host (a separate process, with the slot test plugin
 # plugins/slot-test/slot-test.so) against the production receiver disp-frames.c on the lessee sink of the DRM double;
 # R6: also the production qdev-disp.c main (included) as the receiver process, on a disp-follow double

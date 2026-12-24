@@ -157,6 +157,16 @@ int t_ioctl(int fd, unsigned long req, ...);
 #define drmModeAddFB2 t_drmModeAddFB2
 #define drmIoctl t_drmIoctl
 #define drmModeGetCrtc t_drmModeGetCrtc
+/* L177 D1-RECV-STATS: the sink's diagnostic clock, counted (the same monotonic clock; kms-sink.c KMS_RS_CLOCK) */
+static unsigned long kct_rs_clock_reads;
+static double kct_rs_clock(void)
+{
+    struct timespec t;
+    kct_rs_clock_reads++;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+#define KMS_RS_CLOCK() kct_rs_clock()
 #include "kms-sink.c"
 #undef mmap
 #undef realloc
