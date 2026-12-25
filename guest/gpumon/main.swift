@@ -189,7 +189,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fresh = problem == nil && last != nil
         if fresh, let r = last {
             let g = r["gpu"] as? [String: Any], me = r["me"] as? [String: Any]
-            s = "GPU \(pct(g?["busy"])) | \(T("я", "me")) \(pct(me?["busy"]))"
+            // figure spaces keep the width steady from 0 % to 100 %, so the menu bar does not shift every second
+            func p(_ v: Any?) -> String {
+                guard let x = num(v) else { return "n/a" }
+                let d = String(format: "%.0f", x)
+                return String(repeating: "\u{2007}", count: max(0, 3 - d.count)) + d + "%"
+            }
+            s = "GPU \(p(g?["busy"])) | \(T("я", "me")) \(p(me?["busy"]))"
         }
         item.button?.attributedTitle = NSAttributedString(string: s, attributes: [
             .font: font, .foregroundColor: fresh ? NSColor.labelColor : NSColor.disabledControlTextColor])
