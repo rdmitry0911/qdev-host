@@ -770,8 +770,8 @@ def compute(prev, cur, show_others="aggregate"):
     out_v = {}
     for vid, v in cur["vms"].items():
         per = vmg.get(vid, {})
-        me = {"gpu": None, "busy": None, "engines": {}, "vram": None, "gtt": None, "mem": None, "cpu_pct": None,
-              "displays": [], "irqs_s": None}
+        me = {"gpu": None, "busy": None, "share": None, "engines": {}, "vram": None, "gtt": None, "mem": None,
+              "cpu_pct": None, "displays": [], "irqs_s": None}
         best, others_busy = None, None
         for key, x in per.items():
             eng = {e: _pct(ns, dt) for e, ns in x["engines_ns"].items()}
@@ -826,7 +826,12 @@ def compute(prev, cur, show_others="aggregate"):
         if host is not None and me["busy"] is not None:
             if host["busy"] is None or host["busy"] < me["busy"]:
                 host = dict(host, busy=me["busy"])      # never "me" above "host" on screen; raw values stay
-            me["share"] = me["busy"] / host["busy"] * 100 if host["busy"] else None
+            # this guest's part of the measured GPU work, both sides measured alike (job time or NVML per process)
+            if others_busy is not None:
+                total = me["busy"] + others_busy
+                me["share"] = me["busy"] / total * 100 if total > 0 else None
+            else:
+                me["share"] = me["busy"] / host["busy"] * 100 if host["busy"] else None
         others = {"busy": others_busy}
         if show_others == "names":
             others["guests"] = []

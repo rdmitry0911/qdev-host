@@ -248,7 +248,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func hostRows(_ g: [String: Any], _ others: [String: Any]?) {
-        note(T("Загрузка: ", "Load: ") + pct(g["busy"]), indent: 1)
+        var load = T("Загрузка: ", "Load: ") + pct(g["busy"])
+        // amdgpu: the driver's busy counter and the clients' job time can differ (an APU: 43 % vs 14 %); show both
+        if let s = num(g["busy_sysfs"]), let f = num(g["busy_fdinfo"]), abs(s - f) >= 5 {
+            load += T(" (счётчик драйвера \(pct(s)), задания клиентов \(pct(f)))", " (driver counter \(pct(s)), clients' jobs \(pct(f)))")
+        }
+        note(load, indent: 1)
         if let e = engines(g["engines"]) { note(T("Блоки: ", "Engines: ") + e, indent: 1) }
         if num(g["mem_busy"]) != nil { note(T("Загрузка памяти: ", "Memory load: ") + pct(g["mem_busy"]), indent: 1) }
         if let u = bytes(g["vram_used"]), let t = bytes(g["vram_total"]) { note("VRAM: \(u) / \(t)", indent: 1) }
@@ -282,7 +287,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func guestRows(_ me: [String: Any]) {
         var load = T("Загрузка: ", "Load: ") + pct(me["busy"])
-        if let s = num(me["share"]) { load += T(String(format: " (%.0f%% загрузки хоста)", s), String(format: " (%.0f%% of the host's load)", s)) }
+        if let s = num(me["share"]) { load += T(String(format: " (%.0f%% всей работы GPU)", s), String(format: " (%.0f%% of all GPU work)", s)) }
         note(load, indent: 1)
         if let e = engines(me["engines"]) { note(T("Блоки: ", "Engines: ") + e, indent: 1) }
         let mem = [("VRAM", me["vram"]), ("GTT", me["gtt"]), (T("Память", "Memory"), me["mem"])].compactMap { k, v in bytes(v).map { "\(k) \($0)" } }

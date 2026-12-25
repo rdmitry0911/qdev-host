@@ -185,6 +185,7 @@ class ComputeTest(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertAlmostEqual(r["me"]["busy"], gfx118, places=6)
         self.assertAlmostEqual(r["others"]["busy"], other, places=6)   # measured, not "76 - me"
+        self.assertAlmostEqual(r["me"]["share"], gfx118 / (gfx118 + other) * 100, places=6)   # like with like
         self.assertLessEqual(r["me"]["busy"], r["gpu"]["busy"])
         self.assertEqual(r["me"]["displays"][0]["mode"], "1920x1080")
         self.assertAlmostEqual(r["me"]["displays"][0]["fps"], (68608 - 68562) / dt, places=6)
@@ -205,6 +206,7 @@ class ComputeTest(unittest.TestCase):
         pids = {str(p) for p in b["vms"]["104"]["pids"]}
         self.assertEqual(r["me"]["vram"], sum(v for p, v in nv["proc_mem"].items() if p in pids))
         self.assertEqual(r["others"]["busy"], 45.0)
+        self.assertEqual(r["me"]["share"], 0.0)
         self.assertEqual(r["gpu"]["busy"], 22)
         self.assertEqual(r["gpu"]["power_cap_w"], 320.0)
         self.assertAlmostEqual(r["me"]["displays"][0]["fps"], (69584 - 69537) / dt, places=6)
@@ -222,7 +224,7 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(r["me"]["busy"], 32.0)
         self.assertEqual(r["gpu"]["busy"], 32.0)                  # shown host never below me
         self.assertEqual(r["gpu"]["busy_nvml"], 28)                # raw kept
-        self.assertEqual(r["me"]["share"], 100.0)
+        self.assertAlmostEqual(r["me"]["share"], 32 / (32 + 45) * 100)   # CT100's 45 % in B is measured too
 
     def test_msm_synthetic(self):
         vms = {"105": vm("macos-arm", [1, 50])}
