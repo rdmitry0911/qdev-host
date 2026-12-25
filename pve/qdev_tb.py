@@ -16,13 +16,17 @@ The bus is a set of pcie-root-ports qdev-tb0..N-1 at pcie.0 slot 0x09
 VM start by the hookscript, so the VM's args only name the two files.  While
 the VM runs, devices are hot-plugged and unplugged over QMP.
 
+Runtime block devices (tb-blk, see blk_attach) are not in VMID.json: a host disk the
+caller has opened goes to the running VM as virtio-blk on a free port and is gone
+when QEMU stops.
+
 PCI pass-through devices are hot-plugged right after the start (post-start)
 instead: QEMU pins all of the VM's memory for the first one before it
 daemonizes, and qemu-server's start timeout grows only for its own hostpciN,
 so a 32 GiB VM with one in -readconfig was killed after 32 s.
 """
 from __future__ import annotations
-import json, os, random, re, subprocess, time, uuid
+import fcntl, json, os, random, re, socket, stat, subprocess, time, uuid
 from pathlib import Path
 
 import qdev_pve as Q
@@ -878,6 +882,220 @@ def unplug(vmid: int, dev: dict, timeout: float = 30.0) -> str:
         except Q.QdevError as e:
             Q.log(f"{dev['id']}: releasing the PCI reservation: {e}")
     return f"{dev['id']}: detached"
+
+# ------------------------------------------------- runtime block devices (tb-blk)
+# A host block device (a USB disk, an NVMe namespace, ...) goes to the guest as virtio-blk
+# on a free TB port.  The host's own driver speaks the device's protocol once; the guest
+# gets a paravirtual disk: a request is one queue notify (ioeventfd, in the host kernel)
+# and a completion one MSI-X (irqfd), with no exit to QEMU on the vCPU's path.  The
+# alternative, QEMU's usb-storage on an emulated xHCI, packs the host's block requests
+# into USB again for the guest to unpack: on macOS x86 about 26 xHCI register exits to
+# QEMU per interrupt, 116k exits/s and ~1.4 guest cores for a 50 MB/s copy (2026-12-25).
+# Runtime only: nothing goes into VMID.json or the VM's config, and QEMU drops the device
+# when it stops.  The caller opens the disk (O_EXCL keeps the host from mounting it while
+# the guest has it) and hands the fd over; QEMU gets it with add-fd over the VM's QMP
+# socket (SCM_RIGHTS), the block node reads it as /dev/fdset/N.
+BLK_OPAQUE = "qdev-tb-blk:"
+BLK_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+BLK_SERIAL_MAX = 20                 # VIRTIO_BLK_ID_BYTES
+QMP_SOCK = "/var/run/qemu-server/{vmid}.qmp"
+
+class NoPort(Q.QdevError):
+    """No TB port can take a runtime device now (none free, or the guest takes no hot-plug):
+    the caller's fallback, not a failure of the device."""
+
+class QMP:
+    """One QMP connection to a VM, for what qemu-server's mon_cmd cannot carry: a file descriptor."""
+    def __init__(self, vmid: int, timeout: float = 30.0):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(timeout)
+        try:
+            self.s.connect(QMP_SOCK.format(vmid=vmid))
+        except OSError as e:
+            self.s.close()
+            raise Q.QdevError(f"VM {vmid}: QMP socket: {e.strerror}") from None
+        self.f = self.s.makefile("rb")
+        self._reply()                                   # greeting
+        self("qmp_capabilities")
+
+    def _reply(self) -> dict:
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise Q.QdevError("QMP connection closed")
+            msg = json.loads(line)
+            if "event" not in msg:
+                return msg
+
+    def __call__(self, cmd: str, _fd: int | None = None, **args):
+        data = (json.dumps({"execute": cmd, "arguments": args}) + "\n").encode()
+        if _fd is None:
+            self.s.sendall(data)
+        else:
+            socket.send_fds(self.s, [data], [_fd])
+        r = self._reply()
+        if "error" in r:
+            raise Q.QdevError(f"{cmd}: {r['error'].get('desc', r['error'])}")
+        return r.get("return")
+
+    def close(self) -> None:
+        self.f.close(); self.s.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+def _blk_lock(vmid: int):
+    """Serialises runtime attach/detach of one VM (two callers must not pick the same port)."""
+    Q.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(Q.RUN_DIR / f"tb-blk-{vmid}.lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+def _blk_node(qid: str) -> str:
+    return f"{qid}-drive"
+
+def _port_children(vmid: int) -> dict[str, list[str]]:
+    """TB port -> qdev ids of the devices behind it, as the running VM has them."""
+    out: dict[str, list[str]] = {}
+    for d in Q.pci_devices(vmid):
+        if is_port(d["parent"]):
+            out.setdefault(d["parent"], []).append(d["qdev_id"])
+    return out
+
+def blk_free_port(vmid: int, conf: dict, bus: str | None = None) -> str:
+    """A TB port of the running VM with nothing behind it and no device of VMID.json on it."""
+    present = peripherals(vmid)
+    ports = [port_id(i) for i in range(MAX_PORTS) if port_id(i) in present]
+    if not ports:
+        raise NoPort(f"VM {vmid} has no TB bus in its running QEMU (qdevctl tb {vmid}, then a VM restart)")
+    taken = {d["bus"] for d in on_port(conf)} | {p for p, kids in _port_children(vmid).items() if kids}
+    if bus:
+        if bus not in ports:
+            raise Q.QdevError(f"{bus} is not a TB port of the running VM {vmid} ({', '.join(ports)})")
+        if bus in taken:
+            raise NoPort(f"{bus} is in use")
+        return bus
+    for p in ports:
+        if p not in taken:
+            return p
+    raise NoPort(f"all {len(ports)} TB ports of VM {vmid} are in use")
+
+def _blk_check(qid: str, serial: str, logical: int, physical: int) -> None:
+    if not BLK_ID_RE.match(qid) or re.match(r"^(net|hostpci|usb|qdev-tb)\d", qid):
+        raise Q.QdevError(f"{qid!r}: an id is a letter, then letters, digits, - or _ (32 at most), "
+                          "and not one of PVE's netN/hostpciN/usbN or a port name")
+    if len(serial.encode()) > BLK_SERIAL_MAX or not all(32 < ord(c) < 127 for c in serial):
+        raise Q.QdevError(f"serial {serial!r}: at most {BLK_SERIAL_MAX} printable ASCII characters, no spaces")
+    for name, v in (("logical", logical), ("physical", physical)):
+        if v < 512 or v > 65536 or v & (v - 1):
+            raise Q.QdevError(f"{name} block size {v}: a power of two from 512 to 65536")
+    if physical < logical:
+        raise Q.QdevError(f"physical block size {physical} is below the logical one ({logical})")
+
+def blk_attach(vmid: int, qid: str, fd: int, *, serial: str = "", logical: int = 512, physical: int = 512,
+               ro: bool = False, bus: str | None = None, queues: int = 1, timeout: float = 30.0) -> str:
+    """Hot-plug the open block device FD into the running VM as virtio-blk QID on a free TB port
+    (or BUS).  QEMU takes its own copy of FD; the caller may close its one afterwards.  Returns
+    the port.  NoPort: no port can take it now (the caller falls back to its other way).
+
+    queues=1: one virtqueue (two MSI-X vectors); arm64 guests have a pool of 64 vectors."""
+    _blk_check(qid, serial, logical, physical)
+    if not stat.S_ISBLK(os.fstat(fd).st_mode):
+        raise Q.QdevError(f"{qid}: fd {fd} is not a block device")
+    if not Q.vm_running(vmid):
+        raise Q.QdevError(f"VM {vmid} is not running")
+    conf, vmcfg = Q.load_conf(vmid), Q.vm_config(vmid)
+    if macos_guest(vmcfg) and Q.is_arm_virt(vmcfg):
+        raise NoPort(f"VM {vmid}: macOS on arm64 virt takes no hot-plugged PCIe devices (its ports never enable "
+                     "hot-plug interrupts)")
+    with _blk_lock(vmid):
+        if qid in peripherals(vmid) or any(d["id"] == qid for d in conf["devices"]):
+            raise Q.QdevError(f"VM {vmid} already has a device {qid}")
+        port = blk_free_port(vmid, conf, bus)
+        node = _blk_node(qid)
+        with QMP(vmid, timeout) as q:
+            fdset = q("add-fd", _fd=fd, opaque=BLK_OPAQUE + qid)["fdset-id"]
+            try:
+                # in the same connection: QEMU drops an fd set nothing uses when its monitor goes
+                q("blockdev-add", **{"driver": "raw", "node-name": node, "read-only": ro,
+                                     "cache": {"direct": True, "no-flush": False},
+                                     "file": {"driver": "host_device", "filename": f"/dev/fdset/{fdset}",
+                                              "read-only": ro, "locking": "off", "cache": {"direct": True}}})
+            except Q.QdevError:
+                q("remove-fd", **{"fdset-id": fdset})
+                raise
+        try:
+            power_slot(vmid, conf, vmcfg, port)
+            props = {"driver": "virtio-blk-pci", "id": qid, "bus": port, "addr": "0.0", "drive": node,
+                     "logical_block_size": logical, "physical_block_size": physical, "num-queues": queues,
+                     "rerror": "report", "werror": "report"}
+            if serial:
+                props["serial"] = serial
+            with QMP(vmid, timeout) as q:
+                q("device_add", **props)
+        except Q.QdevError:
+            with QMP(vmid, timeout) as q:
+                _blk_drop(q, qid, 3.0)
+            raise
+        Q.log(f"VM {vmid}: tb-blk {qid} on {port} (serial {serial or '-'}, {logical}/{physical}{', ro' if ro else ''})")
+        return port
+
+def _blk_drop(q: QMP, qid: str, wait: float) -> bool:
+    """The block node and the fd set of QID, once the device is gone (blockdev-del refuses before)."""
+    node, done = _blk_node(qid), False
+    end = time.time() + wait
+    while True:
+        if not any(n.get("node-name") == node for n in q("query-named-block-nodes", flat=True)):
+            done = True
+            break
+        try:
+            q("blockdev-del", **{"node-name": node})
+            done = True
+            break
+        except Q.QdevError:
+            if time.time() >= end:
+                break
+            time.sleep(0.25)
+    for s in q("query-fdsets"):
+        if any(f.get("opaque") == BLK_OPAQUE + qid for f in s["fds"]):
+            q("remove-fd", **{"fdset-id": s["fdset-id"]})
+    return done
+
+def blk_detach(vmid: int, qid: str, timeout: float = 30.0) -> str:
+    """Hot-unplug QID, then free its block node and fd: the host may use the disk again.
+    A macOS guest releases the device through the attention button (about 6 s; unmount first:
+    it does not ask).  QdevError when the guest keeps the device past TIMEOUT."""
+    if not Q.vm_running(vmid):
+        return f"{qid}: VM {vmid} is not running (QEMU closed the disk when it stopped)"
+    with _blk_lock(vmid):
+        if qid in peripherals(vmid):
+            Q.mon_cmd(vmid, "device_del", id=qid)
+            if not _wait_gone(vmid, [qid], timeout):
+                conf = Q.load_conf(vmid)
+                if power_controller(conf, Q.read_vm_config(vmid)) == "off":
+                    raise Q.QdevError(f"{qid}: device_del sent; the guest cannot switch off a port without a power "
+                                      "controller, so QEMU releases the disk only when the VM stops")
+                raise Q.QdevError(f"{qid}: device_del sent, the guest has not released it within {timeout:.0f} s "
+                                  "(still mounted?); detach again later")
+        with QMP(vmid) as q:
+            if not _blk_drop(q, qid, 8.0):
+                raise Q.QdevError(f"{qid}: the device is gone but QEMU still holds its block node")
+    Q.log(f"VM {vmid}: tb-blk {qid} detached")
+    return f"{qid}: detached"
+
+def blk_list(vmid: int) -> list[dict]:
+    """The runtime block devices of the running VM: id, port (None while unplugging), read-only."""
+    if not Q.vm_running(vmid):
+        return []
+    with QMP(vmid) as q:
+        ids = [f["opaque"][len(BLK_OPAQUE):] for s in q("query-fdsets") for f in s["fds"]
+               if str(f.get("opaque", "")).startswith(BLK_OPAQUE)]
+        nodes = {n.get("node-name"): n for n in q("query-named-block-nodes", flat=True)}
+    where = {qdev: p for p, kids in _port_children(vmid).items() for qdev in kids}
+    return [{"id": i, "port": where.get(i), "ro": bool(nodes.get(_blk_node(i), {}).get("ro"))} for i in ids]
 
 # ------------------------------------------------------------ operations
 def on_port(conf: dict) -> list[dict]:
