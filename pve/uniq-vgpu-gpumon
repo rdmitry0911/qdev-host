@@ -384,6 +384,7 @@ class Host:
         self.nvml, self.nvml_tried = None, False
         self.pci_files = conf["PCI_IDS"].split()
         self.busy_paths, self.busy_acc = set(), {}
+        self.dpm = {}                                       # card -> ((sclk cur, top), (mclk cur, top)) read once
 
     # -- the VMs and their processes
     def vms(self):
@@ -495,19 +496,23 @@ class Host:
             self.rdev_key[rdev] = os.path.basename(dev) or c["driver"]
         return self.rdev_key[rdev]
 
-    def clients(self, now):
+    def clients(self, now, cards=None):
+        if cards and all(c["driver"] == "nvidia" for c in cards.values()):
+            return []           # nvidia-drm has no usage stats; NVML covers it (.20: the walk cost 72 ms CPU, for nothing)
         if now - self.walked >= 10 or not self.walked:
             self.drm_fds, self.walked = self._walk_drm(), now
-        out = []
+        out, keep = [], []
         for pid, fd in self.drm_fds:
             text = read(f"{self.proc}/{pid}/fdinfo/{fd}")
             if text is None:
                 continue
             c = parse_fdinfo(text)
             if c is None or c["cid"] is None:
-                continue
+                continue        # no DRM usage stats (nvidia-drm: .20 has 545 such fds): not read again until the next walk
+            keep.append((pid, fd))
             c["pid"], c["gpu"] = pid, self._gpu_key(pid, fd, c)
             out.append(c)
+        self.drm_fds = keep
         return out
 
     # -- sysfs GPUs
@@ -568,9 +573,13 @@ class Host:
         r = {"busy": self._busy(f"{d}/gpu_busy_percent"), "mem_busy": self._busy(f"{d}/mem_busy_percent"),
              "vram_used": read_int(f"{d}/mem_info_vram_used"), "vram_total": read_int(f"{d}/mem_info_vram_total"),
              "gtt_used": read_int(f"{d}/mem_info_gtt_used"), "gtt_total": read_int(f"{d}/mem_info_gtt_total")}
-        r["sclk_mhz"], r["sclk_max_mhz"] = parse_pp_dpm(read(f"{d}/pp_dpm_sclk"))
-        r["mclk_mhz"], r["mclk_max_mhz"] = parse_pp_dpm(read(f"{d}/pp_dpm_mclk"))
+        # pp_dpm_* asks the SMU on every read: read once for the top level; the current clocks come from hwmon below
+        # (pp_dpm_* again only when hwmon has no freq<N>_input)
+        if d not in self.dpm:
+            self.dpm[d] = (parse_pp_dpm(read(f"{d}/pp_dpm_sclk")), parse_pp_dpm(read(f"{d}/pp_dpm_mclk")))
+        (r["sclk_mhz"], r["sclk_max_mhz"]), (r["mclk_mhz"], r["mclk_max_mhz"]) = self.dpm[d]
         r["temps"], r["power_w"], r["power_cap_w"], r["fan_rpm"] = {}, None, None, None
+        hw_freq = set()
         try:
             hw = [h for h in os.listdir(f"{d}/hwmon") if h.startswith("hwmon")]
         except OSError:
@@ -592,6 +601,10 @@ class Host:
                 f, label = read_int(f"{p}/freq{i}_input"), read(f"{p}/freq{i}_label")
                 if f is not None and label in ("sclk", "mclk"):
                     r[f"{label}_mhz"] = round(f / 1e6)
+                    hw_freq.add(label)
+        for label in ("sclk", "mclk"):
+            if label not in hw_freq:
+                r[f"{label}_mhz"] = parse_pp_dpm(read(f"{d}/pp_dpm_{label}"))[0]
         return r
 
     def _devfreq(self, d):
@@ -663,7 +676,8 @@ class Host:
         """One raw sample (JSON-serialisable; dump --raw writes these as test fixtures)."""
         now = time.monotonic()
         vms = self.vms() if vms is None else vms
-        raw = {"t": now, "vms": vms, "clients": self.clients(now), "cards": self.cards(), "nvml": self.nvidia(),
+        cards = self.cards()
+        raw = {"t": now, "vms": vms, "clients": self.clients(now, cards), "cards": cards, "nvml": self.nvidia(),
                "qdev": {}, "proc_cpu": {}}
         for vid, v in vms.items():
             for dev, d in v["devs"].items():

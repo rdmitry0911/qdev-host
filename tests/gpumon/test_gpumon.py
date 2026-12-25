@@ -353,10 +353,17 @@ class TreeTest(unittest.TestCase):
         self.link("sys/class/drm/card1/device", f"{self.r}/{fdev}")
         self.link(f"{fdev}/driver", f"{self.r}/sys/bus/faux/drivers/faux_driver")
         os.makedirs(f"{self.r}/sys/bus/faux/drivers/faux_driver")
+        self.proc(601)                                             # an nvidia-drm style fd: no usage stats
+        self.link("proc/601/fd/5", "/dev/dri/renderD129")
+        self.put("proc/601/fdinfo/5", "pos:\t0\nflags:\t02\nmnt_id:\t29\n")
         h = G.Host(self.conf)
         cl = h.clients(1.0)
         self.assertEqual(len(cl), 2)
         self.assertEqual({(c["pid"], c["gpu"], c["cid"]) for c in cl}, {(600, "0000:0d:00.0", "52766")})
+        self.assertEqual(sorted(h.drm_fds), [(600, "10"), (600, "9")])   # 601/5 is not read again until the next walk
+        self.assertEqual(len(h.clients(12.0)), 2)                  # the 10 s walk finds every DRM fd again
+        self.assertEqual(h.clients(30.0, {"0000:61:00.0": {"driver": "nvidia"}}), [])   # NVIDIA only: no walk at all
+        self.assertEqual(len(h.clients(30.0, {"0000:0d:00.0": {"driver": "amdgpu"}})), 2)
         cards = h.cards()
         self.assertEqual(sorted(cards), ["0000:0d:00.0"])
         c = cards["0000:0d:00.0"]
