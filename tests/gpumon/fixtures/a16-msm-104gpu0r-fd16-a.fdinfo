@@ -1,0 +1,7 @@
+drm-driver:	msm
+drm-client-id:	50
+drm-engine-gpu:	0 ns
+drm-cycles-gpu:	0
+drm-maxfreq-gpu:	1850000000 Hz
+drm-total-memory:	0
+drm-shared-memory:	0

@@ -219,7 +219,10 @@ VENDORS = {"1002": "AMD", "10de": "NVIDIA", "8086": "Intel", "5143": "Qualcomm",
 NOT_GPUS = {"ast", "mgag200", "simpledrm", "simple-framebuffer", "efi-framebuffer", "bochs-drm", "bochs_drm", "cirrus",
             "cirrus-qemu", "vkms", "evdi", "udl", "hyperv_drm", "vboxvideo", "virtio_gpu", "virtio-pci", "qxl", "faux_driver"}
 # SoC GPUs sit on platform devices (no PCI vendor file); the msm card's device is the display subsystem or the GPU.
+# Such a card counts only when it renders (Host._renders): with the GPU and KMS split (A16 12-25) the msm_dpu card is
+# display-only beside the adreno card.
 SOC_GPUS = ("msm", "adreno", "panfrost", "panthor", "etnaviv", "v3d", "lima", "asahi", "powervr", "mali")
+SOC_NAMES = (("adreno", "Qualcomm Adreno"), ("msm", "Qualcomm Adreno"))    # platform devices have no pci.ids entry
 
 
 def pci_name(vendor, device, files):
@@ -425,8 +428,11 @@ class Host:
                     continue
                 pids = self._cgroup_pids(f"{cg}/{s}/{u}")
                 if pids:
-                    ctl = f"{self.c['QDEV_RUN']}/{m[2]}-{m[3]}/ctl.sock"
-                    out[m[2]]["devs"][m[3]] = {"pids": pids, "ctl": ctl if os.path.exists(ctl) else None}
+                    # qdev_pve.py device_control() names it control.sock (A16 qdev-host-device@104-gpu0r, qdev-disp's
+                    # default); the x86 uniq-vgpu units' run dirs have ctl.sock (.20, hz-main 12-25)
+                    run = f"{self.c['QDEV_RUN']}/{m[2]}-{m[3]}"
+                    ctl = next((p for p in (f"{run}/control.sock", f"{run}/ctl.sock") if os.path.exists(p)), None)
+                    out[m[2]]["devs"][m[3]] = {"pids": pids, "ctl": ctl}
         for one in self.c["VMDEV"]:
             parts = one.split(":")
             if len(parts) < 3 or parts[0] not in out:
@@ -507,8 +513,10 @@ class Host:
             if text is None:
                 continue
             c = parse_fdinfo(text)
-            if c is None or c["cid"] is None:
-                continue        # no DRM usage stats (nvidia-drm: .20 has 545 such fds): not read again until the next walk
+            if c is None or c["cid"] is None or not (c["engines"] or c["cycles"] or c["mem"]):
+                # no DRM usage stats (nvidia-drm: .20 has 545 such fds; a display-only msm-kms fd has a client id and
+                # nothing else, A16 12-25): not read again until the next walk
+                continue
             keep.append((pid, fd))
             c["pid"], c["gpu"] = pid, self._gpu_key(pid, fd, c)
             out.append(c)
@@ -530,8 +538,8 @@ class Host:
                 continue
             drv = os.path.basename(os.path.realpath(f"{d}/driver"))
             vendor, device = read(f"{d}/vendor"), read(f"{d}/device")
-            if drv in NOT_GPUS or (vendor is None and not drv.startswith(SOC_GPUS)):
-                continue                    # a BMC, firmware framebuffer or virtual seat (faux_driver), not a GPU
+            if drv in NOT_GPUS or (vendor is None and not (drv.startswith(SOC_GPUS) and self._renders(d))):
+                continue        # a BMC, firmware framebuffer, virtual seat (faux_driver) or display controller, not a GPU
             card = {"driver": drv, "vendor": vendor, "device": device, "name": self._card_name(d, vendor, device)}
             if drv == "amdgpu":
                 card.update(self._amdgpu(d))
@@ -540,11 +548,24 @@ class Host:
             out[key] = card
         return out
 
+    @staticmethod
+    def _renders(d):
+        """The DRM device has a render node: drm_dev_init() allocates DRM_MINOR_RENDER only for a DRIVER_RENDER driver.
+        A16 12-25: card1 (adreno, 3d00000.gpu) carries renderD128; card2 (msm_dpu, fdinfo drm-driver msm-kms) is KMS."""
+        try:
+            return any(n.startswith("renderD") for n in os.listdir(f"{d}/drm"))
+        except OSError:
+            return False
+
     def _card_name(self, d, vendor, device):
         k = (vendor, device) if vendor else d
         if k not in self.names:
+            soc = None
+            if vendor is None:
+                drv = os.path.basename(os.path.realpath(f"{d}/driver"))
+                soc = next((n for p, n in SOC_NAMES if drv.startswith(p)), None)
             self.names[k] = read(f"{d}/product_name") or pci_name(vendor, device, self.pci_files) or \
-                (f"{vendor}:{device}" if vendor else os.path.basename(d))
+                (f"{vendor}:{device}" if vendor else soc or os.path.basename(d))
         return self.names[k]
 
     def tick(self):
@@ -609,26 +630,29 @@ class Host:
 
     def _devfreq(self, d):
         r = {"clk_hz": None, "clk_max_hz": None}
+        base = f"{self.sys}/class/devfreq"
         try:
-            for n in os.listdir(f"{self.sys}/class/devfreq"):
-                p = os.path.realpath(f"{self.sys}/class/devfreq/{n}/device")
-                if p == d or "gpu" in n:
-                    r["clk_hz"] = read_int(f"{self.sys}/class/devfreq/{n}/cur_freq")
-                    r["clk_max_hz"] = read_int(f"{self.sys}/class/devfreq/{n}/max_freq")
-                    break
+            names = sorted(os.listdir(base))
         except OSError:
-            pass
-        temps = {}
+            names = []
+        # the card's own device (A16: devfreq 3d00000.gpu); a "gpu" name only when none is (a combined msm card's
+        # device is the display controller, its GPU's devfreq is not)
+        own = [n for n in names if os.path.realpath(f"{base}/{n}/device") == d]
+        for n in (own or [n for n in names if "gpu" in n])[:1]:
+            r["clk_hz"] = read_int(f"{base}/{n}/cur_freq")
+            r["clk_max_hz"] = read_int(f"{base}/{n}/max_freq")
+        hottest = None
         try:
             for z in os.listdir(f"{self.sys}/class/thermal"):
                 typ = read(f"{self.sys}/class/thermal/{z}/type") or ""
                 if z.startswith("thermal_zone") and "gpu" in typ.lower():
                     t = read_int(f"{self.sys}/class/thermal/{z}/temp")
                     if t is not None:
-                        temps[typ] = t / 1000
+                        hottest = t if hottest is None else max(hottest, t)
         except OSError:
             pass
-        r["temps"] = temps
+        # one value, the hottest GPU zone: the A16 has 14 (gpu-<n>-<m>-thermal, gpuss-<n>-thermal), one menu row each
+        r["temps"] = {"gpu": hottest / 1000} if hottest is not None else {}
         return r
 
     def nvidia(self):

@@ -9,9 +9,10 @@ The exporter runs as is (loaded from pve/uniq-vgpu-gpumon). Fixtures, all read-o
   snapshot A and B about 1.07 s apart (capture tool: _gpumon/tools/capture-samples.sh). fd 9 and fd 10 are one client (52766).
 - hzmain-amdgpu-raw-*.json, vilnius20-nvidia-raw-*.json: `uniq-vgpu-gpumon dump --raw` on hz-main (amdgpu) and on .20
   (RTX 3080, NVML through ctypes, driver 595.91.07), two samples about 1 s apart, with qdev-host's control "stats" lines.
-- msm: NO captured sample (the A16 host is operated by osx-over-proxmox only). MSM_SYNTHETIC follows the kernel's printers
-  (drivers/gpu/drm/msm/msm_gpu.c msm_gpu_show_fdinfo: drm-engine-gpu / drm-cycles-gpu / drm-maxfreq-gpu; drm_file.c
-  drm_show_memory_stats: drm-{total,shared,active,resident,purgeable}-memory). It is a qualification hold, not evidence.
+- a16-*: the A16 host (arm64, Adreno / msm, kernel 7.3.5-1-pve) R2a read-only capture by osx-over-proxmox, 2026-12-25
+  12:39:36Z (_gpumon/from-osxpve-a16-capture-20261225T123936Z, SHA256SUMS verified): fdinfo of qdev-host-device@104-gpu0r
+  (fd 16/17 -> renderD128, drm-driver msm; fd 8 -> card2, drm-driver msm-kms), the devfreq and thermal lists of
+  capture-samples.sh, and `dump --raw` of the b25b444 exporter (two samples about 1 s apart, VM 104 idle).
 Doubles: a fake /proc and /sys tree (files and symlinks in a temp dir), a fake QMP server and a fake qdev-host control socket,
 each scoped to one test. They are not evidence for a host, a QEMU or a guest.
 """
@@ -23,6 +24,7 @@ import socket
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import patch
 
@@ -44,20 +46,6 @@ def fx(name):
 def raw(name):
     with open(os.path.join(FIX, name)) as f:
         return json.load(f)
-
-
-MSM_SYNTHETIC_A = """drm-driver:\tmsm
-drm-client-id:\t7
-drm-engine-gpu:\t1000000000 ns
-drm-cycles-gpu:\t500000000
-drm-maxfreq-gpu:\t1250000000 Hz
-drm-total-memory:\t200 MiB
-drm-shared-memory:\t0
-drm-active-memory:\t12 MiB
-drm-resident-memory:\t150 MiB
-drm-purgeable-memory:\t0
-"""
-MSM_SYNTHETIC_B = MSM_SYNTHETIC_A.replace("1000000000 ns", "1400000000 ns").replace("500000000\n", "700000000\n")
 
 
 def client(text, pid, gpu=None):
@@ -92,13 +80,18 @@ class ParserTest(unittest.TestCase):
     def test_fdinfo_not_drm(self):
         self.assertIsNone(G.parse_fdinfo("pos:\t0\nflags:\t02\nmnt_id:\t29\n"))     # nvidia-drm on .20: no drm- keys
 
-    def test_fdinfo_msm_synthetic(self):
-        c = G.parse_fdinfo(MSM_SYNTHETIC_A)
-        self.assertEqual(c["engines"], {"gpu": 1000000000})
-        self.assertEqual(c["cycles"], {"gpu": 500000000})
-        self.assertEqual(c["maxfreq"], {"gpu": 1250000000})
-        self.assertEqual(c["mem"]["memory"]["resident"], 150 << 20)
+    def test_fdinfo_msm_captured(self):
+        c = G.parse_fdinfo(fx("a16-msm-104gpu0r-fd17-a.fdinfo"))
+        self.assertEqual((c["driver"], c["cid"]), ("msm", "51"))
+        self.assertEqual(c["engines"], {"gpu": 609647491519})
+        self.assertEqual(c["cycles"], {"gpu": 276887743280})
+        self.assertEqual(c["maxfreq"], {"gpu": 1850000000})
+        self.assertEqual(c["mem"]["memory"], {"total": 4277700 * 1024, "shared": 426532 * 1024, "resident": 4277700 * 1024})
         self.assertIsNone(c["pdev"])                               # a platform device: the key comes from the render node
+        z = G.parse_fdinfo(fx("a16-msm-104gpu0r-fd16-a.fdinfo"))  # a second, unused context: bare 0, no resident line
+        self.assertEqual((z["cid"], z["engines"], z["mem"]["memory"]), ("50", {"gpu": 0}, {"total": 0, "shared": 0}))
+        k = G.parse_fdinfo(fx("a16-msmkms-104gpu0r-card2-fd8-a.fdinfo"))   # the display-only card: an id, no stats
+        self.assertEqual((k["driver"], k["cid"], k["engines"], k["cycles"], k["mem"]), ("msm-kms", "49", {}, {}, {}))
 
     def test_sizes(self):
         self.assertEqual(G.parse_size("4112 KiB"), 4112 * 1024)
@@ -244,19 +237,32 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(r["me"]["busy"], 0.0)
         self.assertEqual(r["me"]["engines"]["enc"], 2.0)
 
-    def test_msm_synthetic(self):
-        vms = {"105": vm("macos-arm", [1, 50])}
-        a = sample(10.0, [client(MSM_SYNTHETIC_A, 50, "3d00000.gpu")], vms,
-                   cards={"3d00000.gpu": {"driver": "msm", "name": "Adreno", "clk_hz": 800000000, "clk_max_hz": 1250000000,
-                                          "temps": {"gpu-top-thermal": 45.5}}})
-        b = sample(11.0, [client(MSM_SYNTHETIC_B, 50, "3d00000.gpu")], vms, cards=a["cards"])
-        r = G.reply_for(G.compute(a, b), "105", "a16", 0)
-        self.assertAlmostEqual(r["me"]["busy"], 40.0)
-        self.assertEqual(r["me"]["mem"], 150 << 20)
-        self.assertEqual(r["gpu"]["clock_mhz"], 800)
-        self.assertEqual(r["gpu"]["clock_max_mhz"], 1250)
-        self.assertEqual(r["gpu"]["temp_c"], 45.5)
-        self.assertAlmostEqual(r["gpu"]["busy"], 40.0)
+    def test_msm_captured(self):
+        """A16 dump --raw: VM 104's gpu0r (pid 877943) owns msm clients 50 and 51 on 3d00000.gpu, idle in this second."""
+        d = raw("a16-msm-raw-20261225T123936Z.json")
+        a, b = d["a"], d["b"]
+        dt = b["t"] - a["t"]
+        r = G.reply_for(G.compute(a, b), "104", "a16", 0)
+        self.assertEqual(r["vm"], {"id": "104", "name": "lg-Gram-17"})
+        self.assertEqual(r["me"]["gpu"], "3d00000.gpu")            # renderD128's device (no drm-pdev on a platform GPU)
+        self.assertEqual(r["me"]["busy"], 0.0)                     # client 51's 609647491519 ns did not move: measured
+        self.assertEqual(r["me"]["engines"], {"gpu": 0.0})
+        self.assertEqual(r["me"]["mem"], 4277700 * 1024)           # client 51 resident; client 50 total 0
+        self.assertAlmostEqual(r["me"]["cpu_pct"], 1 / G.HZ / dt * 100, places=6)   # pid 878193: 2263 -> 2264 ticks
+        self.assertEqual((r["gpu"]["clock_mhz"], r["gpu"]["clock_max_mhz"]), (310, 1850))
+        self.assertEqual(r["gpu"]["clients"], 2)
+        self.assertEqual(r["gpu"]["temp_c"], 41.5)
+        self.assertEqual(r["others"]["busy"], 0.0)
+        self.assertIsNone(r["me"]["share"])                        # no work on either side
+        self.assertEqual(r["me"]["displays"], [])                  # the b25b444 collector found no control socket here
+        # derived from the captured sample, not captured: client 51's counter advanced by 40 % of the interval
+        b = json.loads(json.dumps(b))
+        next(c for c in b["clients"] if c["cid"] == "51")["engines"]["gpu"] += round(0.4 * dt * 1e9)
+        r = G.reply_for(G.compute(a, b), "104", "a16", 0)
+        self.assertAlmostEqual(r["me"]["busy"], 40.0, places=6)
+        self.assertAlmostEqual(r["gpu"]["busy"], 40.0, places=6)
+        self.assertEqual(r["others"]["busy"], 0.0)
+        self.assertAlmostEqual(r["me"]["share"], 100.0)
 
     def test_capacity_counter_reset_and_new_client(self):
         base = "drm-driver:\tamdgpu\ndrm-client-id:\t{cid}\ndrm-pdev:\t0000:03:00.0\ndrm-engine-capacity-gfx:\t2\n" \
@@ -394,6 +400,101 @@ class TreeTest(unittest.TestCase):
         h.tick()
         self.put(f"{dev}/gpu_busy_percent", "60\n")
         self.assertEqual(h.cards()["0000:0d:00.0"]["busy"], 50)    # (90 + 0 + 60) / 3: ticks are averaged in
+
+    def a16_samples(self):
+        """The A16 layout of the R2a capture: card1 (adreno, 3d00000.gpu) renders through renderD128; card2 (msm_dpu, the
+        display controller, fdinfo msm-kms) is display-only. VM 104's gpu0r holds both; its control socket is control.sock.
+        -> (vms, sample A, sample B 1 s later, the DRM fds kept after A)."""
+        soc = "sys/devices/platform/soc@0"
+        gpu, dpu = f"{soc}/3d00000.gpu", f"{soc}/ae00000.display-subsystem/ae01000.display-controller"
+        for card, dev, drv, minors in (("card1", gpu, "adreno", ("card1", "renderD128")),
+                                       ("card2", dpu, "msm_dpu", ("card2",))):
+            self.link(f"sys/class/drm/{card}/device", f"{self.r}/{dev}")
+            self.link(f"{dev}/driver", f"{self.r}/sys/bus/platform/drivers/{drv}")
+            os.makedirs(f"{self.r}/sys/bus/platform/drivers/{drv}")
+            for m in minors:                                       # DRM minors sit under their parent device
+                os.makedirs(f"{self.r}/{dev}/drm/{m}")
+        self.link("sys/dev/char/226:128/device", f"{self.r}/{gpu}")
+        hottest = 0
+        for line in fx("a16-devfreq-thermal-20261225T123936Z.txt").splitlines():
+            if line.startswith("#"):
+                continue
+            name, *kv = line.split()
+            kv = dict(x.split("=", 1) for x in kv)
+            if name.startswith("thermal_zone"):
+                self.put(f"sys/class/thermal/{name}/type", kv["type"] + "\n")
+                self.put(f"sys/class/thermal/{name}/temp", kv["temp"] + "\n")
+                if "gpu" in kv["type"]:
+                    hottest = max(hottest, int(kv["temp"]))
+            else:                                                  # 3d00000.gpu, the card's own devfreq
+                self.link(f"sys/class/devfreq/{name}/device", f"{self.r}/{gpu}")
+                for k in ("cur_freq", "max_freq"):
+                    self.put(f"sys/class/devfreq/{name}/{k}", kv[k] + "\n")
+        self.assertEqual(hottest, 41800)                           # gpu-1-1-thermal; cpu-2-1-1-thermal's 46100 is no GPU
+        # a double, not captured: another devfreq with "gpu" in its name that sorts first; the card's own one wins
+        self.link("sys/class/devfreq/1-gpu-bwmon/device", f"{self.r}/{soc}/1-gpu-bwmon")
+        self.put("sys/class/devfreq/1-gpu-bwmon/cur_freq", "777000000\n")
+        self.proc(878020, "/usr/bin/kvm\0-id\0" "104\0-name\0lg-Gram-17,debug-threads=on\0")
+        self.put("qs/104.pid", "878020\n")
+        self.proc(877943)
+        self.proc(897223)
+        self.put("cg/system-qdev\\x2dhost\\x2ddevice.slice/qdev-host-device@104-gpu0r.service/cgroup.procs", "877943\n")
+        self.put("cg/system-qdev\\x2dhost\\x2ddisp.slice/qdev-host-disp@104-disp1.service/cgroup.procs", "897223\n")
+        self.put("qrun/104-gpu0r/control.sock", "")
+        rdev = {}
+        for fd, node, name in ((16, "renderD128", "a16-msm-104gpu0r-fd16-a.fdinfo"),
+                               (17, "renderD128", "a16-msm-104gpu0r-fd17-a.fdinfo"),
+                               (8, "card2", "a16-msmkms-104gpu0r-card2-fd8-a.fdinfo")):
+            self.link(f"proc/877943/fd/{fd}", f"/dev/dri/{node}")
+            self.put(f"proc/877943/fdinfo/{fd}", fx(name))
+            rdev[f"{self.r}/proc/877943/fd/{fd}"] = os.makedev(226, 128 if node == "renderD128" else 2)
+        real_stat = os.stat
+
+        def fd_stat(p, *a, **kw):           # the fds' character devices; every other path is the real stat
+            return types.SimpleNamespace(st_rdev=rdev[p]) if p in rdev else real_stat(p, *a, **kw)
+
+        h = G.Host(self.conf)
+        with patch.object(G.os, "stat", fd_stat):
+            v = h.vms()
+            a = h.sample(v)
+            fds = sorted(h.drm_fds)
+            # derived from the capture, not captured: client 51's counter advanced by 0.4 s
+            self.put("proc/877943/fdinfo/17",
+                     fx("a16-msm-104gpu0r-fd17-a.fdinfo").replace("609647491519 ns", f"{609647491519 + 400000000} ns"))
+            b = h.sample(v)
+        a["t"], b["t"] = 0.0, 1.0
+        return v, a, b, fds
+
+    def test_a16_kms_fd_is_no_client(self):
+        _, a, _, fds = self.a16_samples()
+        self.assertEqual(sorted((c["pid"], c["cid"], c["gpu"]) for c in a["clients"]),
+                         [(877943, "50", "3d00000.gpu"), (877943, "51", "3d00000.gpu")])
+        self.assertEqual(fds, [(877943, "16"), (877943, "17")])    # the KMS fd: not read again until the next walk
+
+    def test_a16_display_controller_is_no_gpu(self):
+        _, a, _, _ = self.a16_samples()
+        self.assertEqual(list(a["cards"]), ["3d00000.gpu"])        # card2 has no render node
+
+    def test_a16_own_devfreq_and_hottest_zone(self):
+        _, a, _, _ = self.a16_samples()
+        c = a["cards"]["3d00000.gpu"]
+        self.assertEqual((c["driver"], c["clk_hz"], c["clk_max_hz"], c["temps"]),
+                         ("adreno", 310000000, 1850000000, {"gpu": 41.8}))
+
+    def test_a16_control_socket(self):
+        v, _, _, _ = self.a16_samples()
+        self.assertEqual(v["104"]["name"], "lg-Gram-17")
+        self.assertEqual(v["104"]["devs"]["gpu0r"]["ctl"], f"{self.r}/qrun/104-gpu0r/control.sock")
+        self.assertIsNone(v["104"]["devs"]["disp1"]["ctl"])
+
+    def test_a16_reply(self):
+        _, a, b, _ = self.a16_samples()
+        r = G.reply_for(G.compute(a, b), "104", "a16", 0)
+        self.assertEqual(r["gpu"]["name"], "Qualcomm Adreno")
+        self.assertEqual(r["gpus"], [])                            # no second "GPU" row in the menu
+        self.assertEqual(r["me"]["gpu"], "3d00000.gpu")
+        self.assertAlmostEqual(r["me"]["busy"], 40.0)
+        self.assertEqual(r["gpu"]["temp_c"], 41.8)
 
     def test_qdev_stats_socket(self):
         line = raw("vilnius20-nvidia-raw-20261225T120448Z.json")["b"]["qdev"]["104"]["pvg0"]["_line"]

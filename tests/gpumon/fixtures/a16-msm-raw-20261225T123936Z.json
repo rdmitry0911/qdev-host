@@ -1,0 +1,538 @@
+{
+ "a": {
+  "cards": {
+   "3d00000.gpu": {
+    "clk_hz": 310000000,
+    "clk_max_hz": 1850000000,
+    "device": null,
+    "driver": "adreno",
+    "name": "3d00000.gpu",
+    "temps": {
+     "gpu-0-0-thermal": 41.1,
+     "gpu-0-1-thermal": 41.5,
+     "gpu-0-2-thermal": 41.5,
+     "gpu-1-0-thermal": 41.5,
+     "gpu-1-1-thermal": 41.5,
+     "gpu-1-2-thermal": 41.8,
+     "gpu-2-0-thermal": 41.1,
+     "gpu-2-1-thermal": 41.1,
+     "gpu-2-2-thermal": 41.5,
+     "gpu-3-0-thermal": 41.5,
+     "gpu-3-1-thermal": 41.1,
+     "gpu-3-2-thermal": 41.5,
+     "gpuss-0-thermal": 41.5,
+     "gpuss-1-thermal": 41.8
+    },
+    "vendor": null
+   },
+   "ae01000.display-controller": {
+    "clk_hz": 310000000,
+    "clk_max_hz": 1850000000,
+    "device": null,
+    "driver": "msm_dpu",
+    "name": "ae01000.display-controller",
+    "temps": {
+     "gpu-0-0-thermal": 41.1,
+     "gpu-0-1-thermal": 41.5,
+     "gpu-0-2-thermal": 41.5,
+     "gpu-1-0-thermal": 41.5,
+     "gpu-1-1-thermal": 41.5,
+     "gpu-1-2-thermal": 41.5,
+     "gpu-2-0-thermal": 41.5,
+     "gpu-2-1-thermal": 41.5,
+     "gpu-2-2-thermal": 41.5,
+     "gpu-3-0-thermal": 41.5,
+     "gpu-3-1-thermal": 41.5,
+     "gpu-3-2-thermal": 41.5,
+     "gpuss-0-thermal": 41.5,
+     "gpuss-1-thermal": 41.5
+    },
+    "vendor": null
+   }
+  },
+  "clients": [
+   {
+    "capacity": {},
+    "cid": "49",
+    "cycles": {},
+    "driver": "msm-kms",
+    "engines": {},
+    "gpu": "ae01000.display-controller",
+    "maxfreq": {},
+    "mem": {},
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "50",
+    "cycles": {
+     "gpu": 0
+    },
+    "driver": "msm",
+    "engines": {
+     "gpu": 0
+    },
+    "gpu": "3d00000.gpu",
+    "maxfreq": {
+     "gpu": 1850000000
+    },
+    "mem": {
+     "memory": {
+      "shared": 0,
+      "total": 0
+     }
+    },
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "51",
+    "cycles": {
+     "gpu": 276887743280
+    },
+    "driver": "msm",
+    "engines": {
+     "gpu": 609647491519
+    },
+    "gpu": "3d00000.gpu",
+    "maxfreq": {
+     "gpu": 1850000000
+    },
+    "mem": {
+     "memory": {
+      "resident": 4380364800,
+      "shared": 436768768,
+      "total": 4380364800
+     }
+    },
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "62",
+    "cycles": {},
+    "driver": "msm-kms",
+    "engines": {},
+    "gpu": "ae01000.display-controller",
+    "maxfreq": {},
+    "mem": {},
+    "pdev": null,
+    "pid": 897223
+   }
+  ],
+  "nvml": {},
+  "proc_cpu": {
+   "877939": 2683,
+   "877943": 189976,
+   "878085": 2377,
+   "878113": 2592,
+   "878124": 3022,
+   "878142": 5407,
+   "878154": 7934,
+   "878168": 2853,
+   "878180": 2443,
+   "878193": 2263,
+   "878209": 2658,
+   "878484": 0,
+   "878485": 0,
+   "878486": 0,
+   "878487": 0,
+   "897223": 1135
+  },
+  "qdev": {},
+  "t": 139897.003704211,
+  "vms": {
+   "104": {
+    "devs": {
+     "bat0": {
+      "ctl": null,
+      "pids": [
+       878124,
+       878484,
+       878485,
+       878486,
+       878487
+      ]
+     },
+     "bl0": {
+      "ctl": null,
+      "pids": [
+       878113
+      ]
+     },
+     "bt0": {
+      "ctl": null,
+      "pids": [
+       878168
+      ]
+     },
+     "disp1": {
+      "ctl": null,
+      "pids": [
+       897223
+      ]
+     },
+     "gpu0r": {
+      "ctl": null,
+      "pids": [
+       877943
+      ]
+     },
+     "kb0": {
+      "ctl": null,
+      "pids": [
+       878085
+      ]
+     },
+     "kb1": {
+      "ctl": null,
+      "pids": [
+       878180
+      ]
+     },
+     "sd0": {
+      "ctl": null,
+      "pids": [
+       878209
+      ]
+     },
+     "snd0": {
+      "ctl": null,
+      "pids": [
+       878142
+      ]
+     },
+     "tp0": {
+      "ctl": null,
+      "pids": [
+       877939
+      ]
+     },
+     "tp1": {
+      "ctl": null,
+      "pids": [
+       878193
+      ]
+     },
+     "wifi0": {
+      "ctl": null,
+      "pids": [
+       878154
+      ]
+     }
+    },
+    "name": "lg-Gram-17",
+    "pids": [
+     877939,
+     877943,
+     878020,
+     878085,
+     878113,
+     878124,
+     878142,
+     878154,
+     878168,
+     878180,
+     878193,
+     878209,
+     878484,
+     878485,
+     878486,
+     878487,
+     897223
+    ],
+    "qdev_pids": [
+     877939,
+     877943,
+     878085,
+     878113,
+     878124,
+     878142,
+     878154,
+     878168,
+     878180,
+     878193,
+     878209,
+     878484,
+     878485,
+     878486,
+     878487,
+     897223
+    ],
+    "qemu_pid": 878020,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   }
+  }
+ },
+ "b": {
+  "cards": {
+   "3d00000.gpu": {
+    "clk_hz": 310000000,
+    "clk_max_hz": 1850000000,
+    "device": null,
+    "driver": "adreno",
+    "name": "3d00000.gpu",
+    "temps": {
+     "gpu-0-0-thermal": 41.1,
+     "gpu-0-1-thermal": 41.5,
+     "gpu-0-2-thermal": 41.5,
+     "gpu-1-0-thermal": 41.5,
+     "gpu-1-1-thermal": 41.1,
+     "gpu-1-2-thermal": 41.5,
+     "gpu-2-0-thermal": 41.1,
+     "gpu-2-1-thermal": 41.1,
+     "gpu-2-2-thermal": 41.5,
+     "gpu-3-0-thermal": 41.5,
+     "gpu-3-1-thermal": 41.1,
+     "gpu-3-2-thermal": 41.1,
+     "gpuss-0-thermal": 41.1,
+     "gpuss-1-thermal": 41.5
+    },
+    "vendor": null
+   },
+   "ae01000.display-controller": {
+    "clk_hz": 310000000,
+    "clk_max_hz": 1850000000,
+    "device": null,
+    "driver": "msm_dpu",
+    "name": "ae01000.display-controller",
+    "temps": {
+     "gpu-0-0-thermal": 41.1,
+     "gpu-0-1-thermal": 41.1,
+     "gpu-0-2-thermal": 41.5,
+     "gpu-1-0-thermal": 41.1,
+     "gpu-1-1-thermal": 41.5,
+     "gpu-1-2-thermal": 41.5,
+     "gpu-2-0-thermal": 41.5,
+     "gpu-2-1-thermal": 41.1,
+     "gpu-2-2-thermal": 41.5,
+     "gpu-3-0-thermal": 41.5,
+     "gpu-3-1-thermal": 41.1,
+     "gpu-3-2-thermal": 41.5,
+     "gpuss-0-thermal": 41.1,
+     "gpuss-1-thermal": 41.5
+    },
+    "vendor": null
+   }
+  },
+  "clients": [
+   {
+    "capacity": {},
+    "cid": "49",
+    "cycles": {},
+    "driver": "msm-kms",
+    "engines": {},
+    "gpu": "ae01000.display-controller",
+    "maxfreq": {},
+    "mem": {},
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "50",
+    "cycles": {
+     "gpu": 0
+    },
+    "driver": "msm",
+    "engines": {
+     "gpu": 0
+    },
+    "gpu": "3d00000.gpu",
+    "maxfreq": {
+     "gpu": 1850000000
+    },
+    "mem": {
+     "memory": {
+      "shared": 0,
+      "total": 0
+     }
+    },
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "51",
+    "cycles": {
+     "gpu": 276887743280
+    },
+    "driver": "msm",
+    "engines": {
+     "gpu": 609647491519
+    },
+    "gpu": "3d00000.gpu",
+    "maxfreq": {
+     "gpu": 1850000000
+    },
+    "mem": {
+     "memory": {
+      "resident": 4380364800,
+      "shared": 436768768,
+      "total": 4380364800
+     }
+    },
+    "pdev": null,
+    "pid": 877943
+   },
+   {
+    "capacity": {},
+    "cid": "62",
+    "cycles": {},
+    "driver": "msm-kms",
+    "engines": {},
+    "gpu": "ae01000.display-controller",
+    "maxfreq": {},
+    "mem": {},
+    "pdev": null,
+    "pid": 897223
+   }
+  ],
+  "nvml": {},
+  "proc_cpu": {
+   "877939": 2683,
+   "877943": 189976,
+   "878085": 2377,
+   "878113": 2592,
+   "878124": 3022,
+   "878142": 5407,
+   "878154": 7934,
+   "878168": 2853,
+   "878180": 2443,
+   "878193": 2264,
+   "878209": 2658,
+   "878484": 0,
+   "878485": 0,
+   "878486": 0,
+   "878487": 0,
+   "897223": 1135
+  },
+  "qdev": {},
+  "t": 139898.015435981,
+  "vms": {
+   "104": {
+    "devs": {
+     "bat0": {
+      "ctl": null,
+      "pids": [
+       878124,
+       878484,
+       878485,
+       878486,
+       878487
+      ]
+     },
+     "bl0": {
+      "ctl": null,
+      "pids": [
+       878113
+      ]
+     },
+     "bt0": {
+      "ctl": null,
+      "pids": [
+       878168
+      ]
+     },
+     "disp1": {
+      "ctl": null,
+      "pids": [
+       897223
+      ]
+     },
+     "gpu0r": {
+      "ctl": null,
+      "pids": [
+       877943
+      ]
+     },
+     "kb0": {
+      "ctl": null,
+      "pids": [
+       878085
+      ]
+     },
+     "kb1": {
+      "ctl": null,
+      "pids": [
+       878180
+      ]
+     },
+     "sd0": {
+      "ctl": null,
+      "pids": [
+       878209
+      ]
+     },
+     "snd0": {
+      "ctl": null,
+      "pids": [
+       878142
+      ]
+     },
+     "tp0": {
+      "ctl": null,
+      "pids": [
+       877939
+      ]
+     },
+     "tp1": {
+      "ctl": null,
+      "pids": [
+       878193
+      ]
+     },
+     "wifi0": {
+      "ctl": null,
+      "pids": [
+       878154
+      ]
+     }
+    },
+    "name": "lg-Gram-17",
+    "pids": [
+     877939,
+     877943,
+     878020,
+     878085,
+     878113,
+     878124,
+     878142,
+     878154,
+     878168,
+     878180,
+     878193,
+     878209,
+     878484,
+     878485,
+     878486,
+     878487,
+     897223
+    ],
+    "qdev_pids": [
+     877939,
+     877943,
+     878085,
+     878113,
+     878124,
+     878142,
+     878154,
+     878168,
+     878180,
+     878193,
+     878209,
+     878484,
+     878485,
+     878486,
+     878487,
+     897223
+    ],
+    "qemu_pid": 878020,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   }
+  }
+ }
+}

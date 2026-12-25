@@ -1,0 +1,8 @@
+drm-driver:	msm
+drm-client-id:	51
+drm-engine-gpu:	609647491519 ns
+drm-cycles-gpu:	276887743280
+drm-maxfreq-gpu:	1850000000 Hz
+drm-total-memory:	4277700 KiB
+drm-shared-memory:	426532 KiB
+drm-resident-memory:	4277700 KiB
