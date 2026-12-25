@@ -11,6 +11,13 @@
   qdevctl stop VMID [ID]       hot-unplug and stop device process(es)
   qdevctl hook VMID PHASE      called by the guest hookscript (post-start, post-stop, ...)
   qdevctl tb VMID [--ports N]  the VM's TB bus: hot-plug PCIe root ports with Thunderbolt ACPI properties
+  qdevctl blk-attach VMID ID /dev/BLOCKDEV [--bus qdev-tbN] [--serial S] [--ro]
+                               a host disk into the running VM as virtio-blk on a free TB port, until blk-detach
+                               or the VM's stop (not kept in any config). The disk is opened O_EXCL: nothing on
+                               the host can mount it meanwhile. Exit 3: no port can take it now.
+  qdevctl blk-detach VMID ID [--timeout S]
+                               hot-unplug it (unmount it in the guest first) and give the disk back to the host
+  qdevctl blk-list VMID        the VM's runtime disks and their ports
   qdevctl reboot-policy VMID [cold|reset]
                                cold: an in-guest reboot (or QMP system_reset) becomes a VM-level cold restart
                                (new QEMU, new device processes); reset (default): QEMU's in-process reset.
@@ -369,6 +376,51 @@ def cmd_hook(a):
                 Q.stop_process(a.vmid, d["id"])
     return rc
 
+def _sysfs(name, rel, default=""):
+    try:
+        return open(f"/sys/class/block/{name}/{rel}").read().strip()
+    except OSError:
+        return default
+
+def _host_serial(name):
+    """The disk's serial as the host reads it: sysfs serial (NVMe, virtio) or SCSI VPD page 0x80 (SATA, USB)."""
+    raw = _sysfs(name, "device/serial")
+    if not raw:
+        try:
+            raw = open(f"/sys/class/block/{name}/device/vpd_pg80", "rb").read()[4:].decode("ascii", "replace")
+        except OSError:
+            raw = ""
+    return re.sub(r"[^\x21-\x7e]", "", raw)[-20:]
+
+def cmd_blk_attach(a):
+    import os, stat
+    path = os.path.realpath(a.device)
+    if not os.path.exists(path) or not stat.S_ISBLK(os.stat(path).st_mode):
+        raise Q.QdevError(f"{a.device}: not a block device")
+    name = os.path.basename(path)
+    ro = a.ro or _sysfs(name, "ro") == "1"
+    serial = a.serial if a.serial is not None else _host_serial(name)
+    try:
+        fd = os.open(path, (os.O_RDONLY if ro else os.O_RDWR) | os.O_DIRECT | os.O_EXCL | os.O_CLOEXEC)
+    except OSError as e:
+        raise Q.QdevError(f"{path}: {e.strerror} (mounted or in use on the host?)") from None
+    try:
+        port = TB.blk_attach(a.vmid, a.id, fd, serial=serial, ro=ro, bus=a.bus or None,
+                             logical=int(_sysfs(name, "queue/logical_block_size", "512")),
+                             physical=int(_sysfs(name, "queue/physical_block_size", "512")))
+    except TB.NoPort as e:
+        print(f"qdevctl: {e}", file=sys.stderr); return 3
+    finally:
+        os.close(fd)
+    print(f"VM {a.vmid}: {a.id} = {path} as virtio-blk on {port}{' (read-only)' if ro else ''}")
+
+def cmd_blk_detach(a):
+    print(TB.blk_detach(a.vmid, a.id, a.timeout))
+
+def cmd_blk_list(a):
+    for d in TB.blk_list(a.vmid):
+        print(f"{d['id']}\t{d['port'] or '(unplugging)'}\t{'ro' if d['ro'] else 'rw'}")
+
 def cmd_tb_boot(a):
     return TB.boot_attach(a.vmid)
 
@@ -406,6 +458,16 @@ def main():
     for key, default in (("io-reserve", "0"), ("mem-reserve", "32M"), ("pref64-reserve", "1G")):
         s.add_argument(f"--{key}", help=f"window the firmware reserves per port (default {default}; '' = QEMU's default)")
     s.set_defaults(fn=cmd_tb)
+    s = sub.add_parser("blk-attach", help="a host disk into the running VM as virtio-blk on a free TB port (runtime only)")
+    s.add_argument("vmid", type=int); s.add_argument("id"); s.add_argument("device")
+    s.add_argument("--bus", help="the TB port (default: a free one)"); s.add_argument("--ro", action="store_true")
+    s.add_argument("--serial", help="the disk's serial in the guest (default: the host disk's, last 20 characters)")
+    s.set_defaults(fn=cmd_blk_attach)
+    s = sub.add_parser("blk-detach", help="hot-unplug a runtime disk and give it back to the host")
+    s.add_argument("vmid", type=int); s.add_argument("id"); s.add_argument("--timeout", type=float, default=30.0)
+    s.set_defaults(fn=cmd_blk_detach)
+    s = sub.add_parser("blk-list", help="the running VM's runtime disks")
+    s.add_argument("vmid", type=int); s.set_defaults(fn=cmd_blk_list)
     s = sub.add_parser("reboot-policy", help="cold: an in-guest reboot becomes a VM-level cold restart; reset: in-process reset")
     s.add_argument("vmid", type=int); s.add_argument("policy", nargs="?", choices=Q.REBOOT_POLICIES)
     s.set_defaults(fn=cmd_reboot_policy)

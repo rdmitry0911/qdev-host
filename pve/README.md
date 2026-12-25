@@ -293,6 +293,36 @@ qdevctl tb 990 --acpi hotplug                                                  #
 qdevctl status 990
 ```
 
+A host disk (a USB disk, an NVMe namespace, any block device) can go to a
+running VM as **virtio-blk on a free TB port** for as long as it is needed. It
+is not a VM device in any config: nothing in `VMID.json` or the VM's config,
+gone when QEMU stops.
+
+```bash
+qdevctl blk-attach 990 disk1 /dev/sdb       # opened O_EXCL: the host cannot mount it meanwhile; exit 3 = no port free
+qdevctl blk-list 990                        # disk1  qdev-tb2  rw
+qdevctl blk-detach 990 disk1                # unmount it in the guest first; then the host has the disk again
+```
+
+Programs call `qdev_tb.blk_attach(vmid, id, fd, serial=, logical=, physical=,
+ro=)` with a block device they have opened themselves (the fd goes to QEMU with
+`add-fd` over the VM's QMP socket; QEMU keeps its own copy) and
+`qdev_tb.blk_detach(vmid, id)`; `qdev_tb.NoPort` means no port can take it now
+(none free, or macOS on arm64 virt, which takes no hot-plugged PCIe device), so
+the caller uses its other way. Why not QEMU's `usb-storage`: the host's own
+driver already speaks the disk's protocol, and `usb-storage` on an emulated xHCI
+packs the block requests into USB again for the guest to unpack. On a macOS x86
+guest that was about 26 xHCI register exits to QEMU per interrupt (116k exits/s,
+~1.4 guest cores for a 50 MB/s copy). virtio-blk is one queue notify per request,
+which KVM handles in the kernel (ioeventfd), and one MSI-X per completion
+(irqfd). On VM 150 (macOS 26.7, 2026-12-25), compared with `usb-storage`:
+single 4 KB reads ran at 62-70 MB/s instead of 6.5, with one notify per request.
+In macOS the disk was there 2.6 s after `blk-attach` returned (the slot power
+handshake takes about 15 s). `blk-detach` took 6.4 s, also under a running read
+(`Device not configured` in the guest, no panic). macOS shows such a disk as
+internal (`diskutil eject` refuses it, `unmountDisk` works), with its serial as
+the media name.
+
 In the web UI the dialogs of PVE's own *PCI Device*, *Network Device* and *USB
 Device* get a **Bus** field: *Standard (PVE)* keeps PVE's behaviour, *TB bus*
 hands the device to qdev-host. The USB dialog lists the VM's TB USB
