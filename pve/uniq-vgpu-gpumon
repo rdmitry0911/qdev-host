@@ -802,16 +802,21 @@ def compute(prev, cur, show_others="aggregate"):
             util = [u for p, u in nv["proc_util"].items() if p in pids]
             mem = [m for p, m in nv["proc_mem"].items() if p in pids]
             if util or mem:
-                me.update(gpu=key, busy=min(100.0, sum(u["sm"] for u in util)),
-                          engines={"enc": min(100.0, sum(u["enc"] for u in util)),
-                                   "dec": min(100.0, sum(u["dec"] for u in util))},
-                          vram=sum(mem) if mem else None)
-                others_busy = min(100.0, sum(u["sm"] for p, u in nv["proc_util"].items() if p not in pids))
+                me.update(gpu=key, busy=None, engines={}, vram=sum(mem) if mem else None)
+                # NVML reports memory residency even when it has no recent utilization sample for the process.
+                if util:
+                    me["busy"] = min(100.0, sum(u["sm"] for u in util))
+                    me["engines"] = {"enc": min(100.0, sum(u["enc"] for u in util)),
+                                     "dec": min(100.0, sum(u["dec"] for u in util))}
+                if nv["proc_util"]:
+                    others_busy = min(100.0, sum(u["sm"] for p, u in nv["proc_util"].items() if p not in pids))
                 break
         if me["gpu"] is None and len(out_g) == 1:
             me["gpu"] = next(iter(out_g))
-            me["busy"] = 0.0
-        if others_busy is None and me["gpu"] in out_g and out_g[me["gpu"]]["busy_fdinfo"] is not None:
+            if out_g[me["gpu"]]["vendor"] != "nvidia":
+                me["busy"] = 0.0
+        if (others_busy is None and me["busy"] is not None and me["gpu"] in out_g
+                and out_g[me["gpu"]]["busy_fdinfo"] is not None):
             # measured the same way as "me" (the other DRM clients' job time), not "host minus me": the driver's own
             # busy counter and the clients' job time are different measures (hz-main 12-25: 84 % vs 21 %)
             others_busy = max(0.0, out_g[me["gpu"]]["busy_fdinfo"] - (me["busy"] or 0.0))
@@ -838,8 +843,6 @@ def compute(prev, cur, show_others="aggregate"):
             me["irqs_s"] = irqs
         host = out_g.get(me["gpu"]) if me["gpu"] else None
         if host is not None and me["busy"] is not None:
-            if host["busy"] is None or host["busy"] < me["busy"]:
-                host = dict(host, busy=me["busy"])      # never "me" above "host" on screen; raw values stay
             # this guest's part of the measured GPU work, both sides measured alike (job time or NVML per process)
             if others_busy is not None:
                 total = me["busy"] + others_busy
@@ -1012,13 +1015,15 @@ def drop_port(qmp_path):
     with Qmp(qmp_path) as q:
         if any(qid == PORTDEV for qid, _ in q.peripherals()):
             q("device_del", id=PORTDEV)
-        for _ in range(20):
+        for attempt in range(20):
             if not any(c.get("label") == CHARDEV for c in q("query-chardev")):
                 return
             try:
                 q("chardev-remove", id=CHARDEV)
                 return
             except QmpError:
+                if attempt == 19:
+                    raise
                 time.sleep(0.25)                             # the port is still going away
 
 

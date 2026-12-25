@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.join(HERE, "fixtures")
@@ -201,12 +202,13 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(r["gpu"]["name"], "NVIDIA GeForce RTX 3080")
         self.assertEqual(r["gpu"]["vendor"], "nvidia")
         self.assertEqual(r["me"]["gpu"], "0000:61:00.0")
-        self.assertEqual(r["me"]["busy"], 0.0)
+        self.assertIsNone(r["me"]["busy"])
+        self.assertEqual(r["me"]["engines"], {})
         nv = b["nvml"]["0000:61:00.0"]
         pids = {str(p) for p in b["vms"]["104"]["pids"]}
         self.assertEqual(r["me"]["vram"], sum(v for p, v in nv["proc_mem"].items() if p in pids))
         self.assertEqual(r["others"]["busy"], 45.0)
-        self.assertEqual(r["me"]["share"], 0.0)
+        self.assertIsNone(r["me"]["share"])
         self.assertEqual(r["gpu"]["busy"], 22)
         self.assertEqual(r["gpu"]["power_cap_w"], 320.0)
         self.assertAlmostEqual(r["me"]["displays"][0]["fps"], (69584 - 69537) / dt, places=6)
@@ -214,7 +216,7 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(len(r["me"]["displays"]), 1)
         self.assertEqual(r["gpus"], [])
 
-    def test_nvidia_me_above_host_is_clamped(self):
+    def test_nvidia_host_keeps_the_device_reading(self):
         d = raw("vilnius20-nvidia-raw-20261225T120448Z.json")
         a, b = d["a"], d["b"]
         b = json.loads(json.dumps(b))
@@ -222,9 +224,25 @@ class ComputeTest(unittest.TestCase):
         b["nvml"]["0000:61:00.0"]["util"] = 28
         r = G.reply_for(G.compute(a, b), "104", "Vilnius", 0)
         self.assertEqual(r["me"]["busy"], 32.0)
-        self.assertEqual(r["gpu"]["busy"], 32.0)                  # shown host never below me
-        self.assertEqual(r["gpu"]["busy_nvml"], 28)                # raw kept
+        self.assertEqual(r["gpu"]["busy"], 28)                    # different sampling windows
+        self.assertEqual(r["gpu"]["busy_nvml"], 28)
         self.assertAlmostEqual(r["me"]["share"], 32 / (32 + 45) * 100)   # CT100's 45 % in B is measured too
+
+    def test_nvidia_no_process_readings_and_measured_zero(self):
+        d = raw("vilnius20-nvidia-raw-20261225T120448Z.json")
+        a, b = d["a"], d["b"]
+        nv = b["nvml"]["0000:61:00.0"]
+        nv["proc_mem"] = {}
+        nv["proc_util"] = {}
+        r = G.reply_for(G.compute(a, b), "104", "Vilnius", 0)
+        self.assertEqual(r["me"]["gpu"], "0000:61:00.0")
+        self.assertIsNone(r["me"]["busy"])
+        self.assertIsNone(r["me"]["share"])
+        self.assertIsNone(r["others"]["busy"])
+        nv["proc_util"]["1985688"] = {"sm": 0.0, "mem": 0.0, "enc": 2.0, "dec": 0.0}
+        r = G.reply_for(G.compute(a, b), "104", "Vilnius", 0)
+        self.assertEqual(r["me"]["busy"], 0.0)
+        self.assertEqual(r["me"]["engines"]["enc"], 2.0)
 
     def test_msm_synthetic(self):
         vms = {"105": vm("macos-arm", [1, 50])}
@@ -507,6 +525,16 @@ class PortTest(unittest.TestCase):
         q.close()
         self.assertEqual([c for c, _ in q.cmds], ["qmp_capabilities", "qom-list", "device_del", "query-chardev", "chardev-remove"])
         self.assertEqual(dict(q.cmds)["device_del"], {"id": "uvgpu-gpumon-port"})
+
+    def test_drop_port_reports_exhausted_removal_attempts(self):
+        t = self.table([{"label": "uvgpu-gpumon"}], [("uvgpu-gpumon-port", "virtserialport")])
+        t["chardev-remove"] = {"error": {"class": "GenericError", "desc": "chardev is busy"}}
+        q = FakeQmp(self.qmp, t)
+        self.addCleanup(q.close)
+        with patch.object(G.time, "sleep"):
+            with self.assertRaisesRegex(G.QmpError, "chardev is busy"):
+                G.drop_port(self.qmp)
+        self.assertEqual(sum(cmd == "chardev-remove" for cmd, _ in q.cmds), 20)
 
 
 class LinkTest(unittest.TestCase):
