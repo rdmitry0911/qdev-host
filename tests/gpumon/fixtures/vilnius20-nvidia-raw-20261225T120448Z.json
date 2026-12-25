@@ -1,0 +1,362 @@
+{
+ "a": {
+  "cards": {
+   "0000:61:00.0": {
+    "device": "0x2216",
+    "driver": "nvidia",
+    "name": "NVIDIA GA102 [GeForce RTX 3080 Lite Hash Rate]",
+    "vendor": "0x10de"
+   }
+  },
+  "clients": [],
+  "nvml": {
+   "0000:61:00.0": {
+    "clk": 360,
+    "clk_max": 2100,
+    "dec": 0,
+    "enc": 0,
+    "fan_pct": 30,
+    "mclk": 405,
+    "mclk_max": 9501,
+    "mem_total": 10737418240,
+    "mem_used": 1745944576,
+    "mem_util": 3,
+    "name": "NVIDIA GeForce RTX 3080",
+    "power_cap_w": 320.0,
+    "power_w": 25.719,
+    "proc_mem": {
+     "1840480": 104394752,
+     "1840504": 18153472,
+     "1985677": 226492416,
+     "1985688": 157057024,
+     "2081609": 167739392,
+     "2081655": 226492416,
+     "2735555": 16842752,
+     "2735557": 16842752,
+     "4087": 226492416
+    },
+    "proc_util": {
+     "1985688": {
+      "dec": 0.0,
+      "enc": 0.0,
+      "mem": 1.0,
+      "sm": 14.0
+     },
+     "2081609": {
+      "dec": 0.0,
+      "enc": 0.0,
+      "mem": 2.0,
+      "sm": 19.0
+     }
+    },
+    "temp": 40,
+    "util": 23
+   }
+  },
+  "proc_cpu": {
+   "1840480": 28142,
+   "1985677": 1944,
+   "1985688": 33619
+  },
+  "qdev": {
+   "104": {
+    "pvg0": {
+     "_line": "ok seq=69538 mode=1920x1080 frames=69537 frame_calls=69537 ticks=0 damaged=0 idle_s=0.1 irqs=710916 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=20 cursor_calls=42 cursor_sent=18 listeners=0 attached=1 cpu_s=336.20 intx_fail_total=0 intx_fail_episode=0 intx_fail_open=0 intx_fail_in_episode=0 intx_fail_last_errno=0 intx_fail_last_path=none intx_fail_last_seq=0 intx_fail_last_asserts=0 intx_asserted=0 intx_masked=0 intx_trigger_index=none intx_line_gen=1 intx_fail_last_gen=0 irq_msi_disabled_raises=2",
+     "attached": 1,
+     "cpu_s": 336.2,
+     "cursor_calls": 42,
+     "cursor_sent": 18,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 69537,
+     "frames": 69537,
+     "idle_s": 0.1,
+     "intx_asserted": 0,
+     "intx_fail_episode": 0,
+     "intx_fail_in_episode": 0,
+     "intx_fail_last_asserts": 0,
+     "intx_fail_last_errno": 0,
+     "intx_fail_last_gen": 0,
+     "intx_fail_last_seq": 0,
+     "intx_fail_open": 0,
+     "intx_fail_total": 0,
+     "intx_line_gen": 1,
+     "intx_masked": 0,
+     "irq_msi_disabled_raises": 2,
+     "irqs": 710916,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "1920x1080",
+     "quiesce": 20,
+     "seq": 69538,
+     "slots": {},
+     "ticks": 0
+    },
+    "vt0": {
+     "_line": "ok seq=0 mode=0x0 frames=0 frame_calls=0 ticks=0 damaged=0 idle_s=-1.0 irqs=0 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=0 cursor_calls=0 cursor_sent=0 listeners=0 attached=1 cpu_s=19.45",
+     "attached": 1,
+     "cpu_s": 19.45,
+     "cursor_calls": 0,
+     "cursor_sent": 0,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 0,
+     "frames": 0,
+     "idle_s": -1.0,
+     "irqs": 0,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "0x0",
+     "quiesce": 0,
+     "seq": 0,
+     "slots": {},
+     "ticks": 0
+    }
+   }
+  },
+  "t": 8392424.606126495,
+  "vms": {
+   "103": {
+    "devs": {
+     "virglgpu0": {
+      "ctl": null,
+      "pids": [
+       1840480
+      ]
+     }
+    },
+    "name": "kubuntu",
+    "pids": [
+     1840480,
+     1840504
+    ],
+    "qdev_pids": [
+     1840480
+    ],
+    "qemu_pid": 1840504,
+    "qmp": "/var/run/qemu-server/103.qmp"
+   },
+   "104": {
+    "devs": {
+     "pvg0": {
+      "ctl": "/run/qdev-host/104-pvg0/ctl.sock",
+      "pids": [
+       1985688
+      ]
+     },
+     "vt0": {
+      "ctl": "/run/qdev-host/104-vt0/ctl.sock",
+      "pids": [
+       1985677
+      ]
+     }
+    },
+    "name": "macos",
+    "pids": [
+     1985677,
+     1985688,
+     1985738
+    ],
+    "qdev_pids": [
+     1985677,
+     1985688
+    ],
+    "qemu_pid": 1985738,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   },
+   "150": {
+    "devs": {},
+    "name": "macos-dbg",
+    "pids": [
+     3999688
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3999688,
+    "qmp": "/var/run/qemu-server/150.qmp"
+   }
+  }
+ },
+ "b": {
+  "cards": {
+   "0000:61:00.0": {
+    "device": "0x2216",
+    "driver": "nvidia",
+    "name": "NVIDIA GA102 [GeForce RTX 3080 Lite Hash Rate]",
+    "vendor": "0x10de"
+   }
+  },
+  "clients": [],
+  "nvml": {
+   "0000:61:00.0": {
+    "clk": 420,
+    "clk_max": 2100,
+    "dec": 0,
+    "enc": 0,
+    "fan_pct": 30,
+    "mclk": 405,
+    "mclk_max": 9501,
+    "mem_total": 10737418240,
+    "mem_used": 1745944576,
+    "mem_util": 3,
+    "name": "NVIDIA GeForce RTX 3080",
+    "power_cap_w": 320.0,
+    "power_w": 25.9,
+    "proc_mem": {
+     "1840480": 104394752,
+     "1840504": 18153472,
+     "1985677": 226492416,
+     "1985688": 157057024,
+     "2081609": 167739392,
+     "2081655": 226492416,
+     "2735555": 16842752,
+     "2735557": 16842752,
+     "4087": 226492416
+    },
+    "proc_util": {
+     "2081609": {
+      "dec": 0.0,
+      "enc": 0.0,
+      "mem": 6.0,
+      "sm": 45.0
+     }
+    },
+    "temp": 40,
+    "util": 22
+   }
+  },
+  "proc_cpu": {
+   "1840480": 28143,
+   "1985677": 1944,
+   "1985688": 33637
+  },
+  "qdev": {
+   "104": {
+    "pvg0": {
+     "_line": "ok seq=69585 mode=1920x1080 frames=69584 frame_calls=69584 ticks=0 damaged=0 idle_s=0.2 irqs=711243 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=20 cursor_calls=42 cursor_sent=18 listeners=0 attached=1 cpu_s=336.37 intx_fail_total=0 intx_fail_episode=0 intx_fail_open=0 intx_fail_in_episode=0 intx_fail_last_errno=0 intx_fail_last_path=none intx_fail_last_seq=0 intx_fail_last_asserts=0 intx_asserted=0 intx_masked=0 intx_trigger_index=none intx_line_gen=1 intx_fail_last_gen=0 irq_msi_disabled_raises=2",
+     "attached": 1,
+     "cpu_s": 336.37,
+     "cursor_calls": 42,
+     "cursor_sent": 18,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 69584,
+     "frames": 69584,
+     "idle_s": 0.2,
+     "intx_asserted": 0,
+     "intx_fail_episode": 0,
+     "intx_fail_in_episode": 0,
+     "intx_fail_last_asserts": 0,
+     "intx_fail_last_errno": 0,
+     "intx_fail_last_gen": 0,
+     "intx_fail_last_seq": 0,
+     "intx_fail_open": 0,
+     "intx_fail_total": 0,
+     "intx_line_gen": 1,
+     "intx_masked": 0,
+     "irq_msi_disabled_raises": 2,
+     "irqs": 711243,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "1920x1080",
+     "quiesce": 20,
+     "seq": 69585,
+     "slots": {},
+     "ticks": 0
+    },
+    "vt0": {
+     "_line": "ok seq=0 mode=0x0 frames=0 frame_calls=0 ticks=0 damaged=0 idle_s=-1.0 irqs=0 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=0 cursor_calls=0 cursor_sent=0 listeners=0 attached=1 cpu_s=19.45",
+     "attached": 1,
+     "cpu_s": 19.45,
+     "cursor_calls": 0,
+     "cursor_sent": 0,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 0,
+     "frames": 0,
+     "idle_s": -1.0,
+     "irqs": 0,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "0x0",
+     "quiesce": 0,
+     "seq": 0,
+     "slots": {},
+     "ticks": 0
+    }
+   }
+  },
+  "t": 8392425.74336292,
+  "vms": {
+   "103": {
+    "devs": {
+     "virglgpu0": {
+      "ctl": null,
+      "pids": [
+       1840480
+      ]
+     }
+    },
+    "name": "kubuntu",
+    "pids": [
+     1840480,
+     1840504
+    ],
+    "qdev_pids": [
+     1840480
+    ],
+    "qemu_pid": 1840504,
+    "qmp": "/var/run/qemu-server/103.qmp"
+   },
+   "104": {
+    "devs": {
+     "pvg0": {
+      "ctl": "/run/qdev-host/104-pvg0/ctl.sock",
+      "pids": [
+       1985688
+      ]
+     },
+     "vt0": {
+      "ctl": "/run/qdev-host/104-vt0/ctl.sock",
+      "pids": [
+       1985677
+      ]
+     }
+    },
+    "name": "macos",
+    "pids": [
+     1985677,
+     1985688,
+     1985738
+    ],
+    "qdev_pids": [
+     1985677,
+     1985688
+    ],
+    "qemu_pid": 1985738,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   },
+   "150": {
+    "devs": {},
+    "name": "macos-dbg",
+    "pids": [
+     3999688
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3999688,
+    "qmp": "/var/run/qemu-server/150.qmp"
+   }
+  }
+ }
+}

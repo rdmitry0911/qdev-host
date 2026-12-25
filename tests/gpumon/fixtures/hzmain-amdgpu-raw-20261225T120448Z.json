@@ -1,0 +1,3036 @@
+{
+ "a": {
+  "cards": {
+   "0000:0d:00.0": {
+    "busy": 0,
+    "device": "0x164e",
+    "driver": "amdgpu",
+    "fan_rpm": null,
+    "gtt_total": 67042275328,
+    "gtt_used": 429740032,
+    "mclk_max_mhz": 1800,
+    "mclk_mhz": 1800,
+    "mem_busy": null,
+    "name": "AMD Raphael",
+    "power_cap_w": null,
+    "power_w": 22.101,
+    "sclk_max_mhz": 2200,
+    "sclk_mhz": 600,
+    "temps": {
+     "edge": 56.0
+    },
+    "vendor": "0x1002",
+    "vram_total": 536870912,
+    "vram_used": 190889984
+   }
+  },
+  "clients": [
+   {
+    "capacity": {},
+    "cid": "19",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931291582
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931291582
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931291582
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "21",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "18",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270044339
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270044339
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270044339
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "20",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52766",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "gfx": 179813545036
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 326619136,
+      "shared": 983040,
+      "total": 326619136
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 167755776,
+      "shared": 0,
+      "total": 167755776
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323764
+   },
+   {
+    "capacity": {},
+    "cid": "52766",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "gfx": 179813545036
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 326619136,
+      "shared": 983040,
+      "total": 326619136
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 167755776,
+      "shared": 0,
+      "total": 167755776
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323764
+   }
+  ],
+  "nvml": {},
+  "proc_cpu": {
+   "1323752": 102,
+   "1323764": 54546
+  },
+  "qdev": {
+   "118": {
+    "pvg0": {
+     "_line": "ok seq=68563 mode=1920x1080 frames=68562 frame_calls=68562 ticks=0 damaged=0 idle_s=0.1 irqs=1776443 irqs_dropped=4 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=20 cursor_calls=21 cursor_sent=1 listeners=0 attached=1 cpu_s=545.47",
+     "attached": 1,
+     "cpu_s": 545.47,
+     "cursor_calls": 21,
+     "cursor_sent": 1,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 68562,
+     "frames": 68562,
+     "idle_s": 0.1,
+     "irqs": 1776443,
+     "irqs_dropped": 4,
+     "listeners": 0,
+     "mode": "1920x1080",
+     "quiesce": 20,
+     "seq": 68563,
+     "slots": {},
+     "ticks": 0
+    },
+    "vt0": {
+     "_line": "ok seq=0 mode=0x0 frames=0 frame_calls=0 ticks=0 damaged=0 idle_s=-1.0 irqs=0 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=0 cursor_calls=0 cursor_sent=0 listeners=0 attached=1 cpu_s=1.03",
+     "attached": 1,
+     "cpu_s": 1.03,
+     "cursor_calls": 0,
+     "cursor_sent": 0,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 0,
+     "frames": 0,
+     "idle_s": -1.0,
+     "irqs": 0,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "0x0",
+     "quiesce": 0,
+     "seq": 0,
+     "slots": {},
+     "ticks": 0
+    }
+   }
+  },
+  "t": 427479.981918053,
+  "vms": {
+   "100": {
+    "devs": {},
+    "name": "Debian-10",
+    "pids": [
+     3095
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3095,
+    "qmp": "/var/run/qemu-server/100.qmp"
+   },
+   "101": {
+    "devs": {},
+    "name": "Ubuntu-last-Desktop",
+    "pids": [
+     3348
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3348,
+    "qmp": "/var/run/qemu-server/101.qmp"
+   },
+   "102": {
+    "devs": {},
+    "name": "omr-vps-6.1-ipv6",
+    "pids": [
+     3434
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3434,
+    "qmp": "/var/run/qemu-server/102.qmp"
+   },
+   "103": {
+    "devs": {},
+    "name": "omr-vps-6.1-isolated",
+    "pids": [
+     3556
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3556,
+    "qmp": "/var/run/qemu-server/103.qmp"
+   },
+   "104": {
+    "devs": {},
+    "name": "sip.tg.openwrt",
+    "pids": [
+     3674
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3674,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   },
+   "105": {
+    "devs": {},
+    "name": "DM-dr-outlook-050615-JP",
+    "pids": [
+     3724
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3724,
+    "qmp": "/var/run/qemu-server/105.qmp"
+   },
+   "108": {
+    "devs": {},
+    "name": "Debian-for-build-openwrt",
+    "pids": [
+     3853
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3853,
+    "qmp": "/var/run/qemu-server/108.qmp"
+   },
+   "111": {
+    "devs": {},
+    "name": "debian-for-amneziaWG",
+    "pids": [
+     3969
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3969,
+    "qmp": "/var/run/qemu-server/111.qmp"
+   },
+   "112": {
+    "devs": {},
+    "name": "new-pipa",
+    "pids": [
+     4110
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 4110,
+    "qmp": "/var/run/qemu-server/112.qmp"
+   },
+   "118": {
+    "devs": {
+     "pvg0": {
+      "ctl": "/run/qdev-host/118-pvg0/ctl.sock",
+      "pids": [
+       1323764
+      ]
+     },
+     "vt0": {
+      "ctl": "/run/qdev-host/118-vt0/ctl.sock",
+      "pids": [
+       1323752
+      ]
+     }
+    },
+    "name": "macOS",
+    "pids": [
+     1323752,
+     1323764,
+     1323816
+    ],
+    "qdev_pids": [
+     1323752,
+     1323764
+    ],
+    "qemu_pid": 1323816,
+    "qmp": "/var/run/qemu-server/118.qmp"
+   },
+   "120": {
+    "devs": {},
+    "name": "MultiLink",
+    "pids": [
+     4252
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 4252,
+    "qmp": "/var/run/qemu-server/120.qmp"
+   }
+  }
+ },
+ "b": {
+  "cards": {
+   "0000:0d:00.0": {
+    "busy": 76,
+    "device": "0x164e",
+    "driver": "amdgpu",
+    "fan_rpm": null,
+    "gtt_total": 67042275328,
+    "gtt_used": 429740032,
+    "mclk_max_mhz": 1800,
+    "mclk_mhz": 1800,
+    "mem_busy": null,
+    "name": "AMD Raphael",
+    "power_cap_w": null,
+    "power_w": 21.008,
+    "sclk_max_mhz": 2200,
+    "sclk_mhz": 600,
+    "temps": {
+     "edge": 56.0
+    },
+    "vendor": "0x1002",
+    "vram_total": 536870912,
+    "vram_used": 190889984
+   }
+  },
+  "clients": [
+   {
+    "capacity": {},
+    "cid": "19",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931417438
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931417438
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "16",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 183657,
+     "gfx": 110931417438
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 45056,
+      "shared": 8896512,
+      "total": 29818880
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "21",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "23",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 10997
+   },
+   {
+    "capacity": {},
+    "cid": "18",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270114140
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270114140
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "17",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "compute": 130706,
+     "gfx": 116270114140
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 46579712,
+      "shared": 0,
+      "total": 16805888
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 61440,
+      "shared": 8896512,
+      "total": 29835264
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "20",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 2097152,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 0,
+      "total": 12288
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "22",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 10993664,
+      "shared": 0,
+      "total": 2097152
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 12288,
+      "shared": 8896512,
+      "total": 8908800
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 11003
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52765",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {},
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 4210688,
+      "shared": 0,
+      "total": 4210688
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 6316032,
+      "shared": 0,
+      "total": 6316032
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323752
+   },
+   {
+    "capacity": {},
+    "cid": "52766",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "gfx": 180060128786
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 326619136,
+      "shared": 983040,
+      "total": 326619136
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 167755776,
+      "shared": 0,
+      "total": 167755776
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323764
+   },
+   {
+    "capacity": {},
+    "cid": "52766",
+    "cycles": {},
+    "driver": "amdgpu",
+    "engines": {
+     "gfx": 180060128786
+    },
+    "gpu": "0000:0d:00.0",
+    "maxfreq": {},
+    "mem": {
+     "cpu": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "doorbell": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gds": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "gtt": {
+      "purgeable": 0,
+      "resident": 326619136,
+      "shared": 983040,
+      "total": 326619136
+     },
+     "gws": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "mmioremap": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "oa": {
+      "purgeable": 0,
+      "resident": 0,
+      "shared": 0,
+      "total": 0
+     },
+     "vram": {
+      "purgeable": 0,
+      "resident": 167755776,
+      "shared": 0,
+      "total": 167755776
+     }
+    },
+    "pdev": "0000:0d:00.0",
+    "pid": 1323764
+   }
+  ],
+  "nvml": {},
+  "proc_cpu": {
+   "1323752": 102,
+   "1323764": 54612
+  },
+  "qdev": {
+   "118": {
+    "pvg0": {
+     "_line": "ok seq=68609 mode=1920x1080 frames=68608 frame_calls=68608 ticks=0 damaged=0 idle_s=0.1 irqs=1777499 irqs_dropped=4 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=20 cursor_calls=21 cursor_sent=1 listeners=0 attached=1 cpu_s=546.13",
+     "attached": 1,
+     "cpu_s": 546.13,
+     "cursor_calls": 21,
+     "cursor_sent": 1,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 68608,
+     "frames": 68608,
+     "idle_s": 0.1,
+     "irqs": 1777499,
+     "irqs_dropped": 4,
+     "listeners": 0,
+     "mode": "1920x1080",
+     "quiesce": 20,
+     "seq": 68609,
+     "slots": {},
+     "ticks": 0
+    },
+    "vt0": {
+     "_line": "ok seq=0 mode=0x0 frames=0 frame_calls=0 ticks=0 damaged=0 idle_s=-1.0 irqs=0 irqs_dropped=0 dma_regions=5 dma_mib=32703 dma_maps=12 dma_unmaps=7 quiesce=0 cursor_calls=0 cursor_sent=0 listeners=0 attached=1 cpu_s=1.03",
+     "attached": 1,
+     "cpu_s": 1.03,
+     "cursor_calls": 0,
+     "cursor_sent": 0,
+     "damaged": 0,
+     "dma_maps": 12,
+     "dma_mib": 32703,
+     "dma_regions": 5,
+     "dma_unmaps": 7,
+     "frame_calls": 0,
+     "frames": 0,
+     "idle_s": -1.0,
+     "irqs": 0,
+     "irqs_dropped": 0,
+     "listeners": 0,
+     "mode": "0x0",
+     "quiesce": 0,
+     "seq": 0,
+     "slots": {},
+     "ticks": 0
+    }
+   }
+  },
+  "t": 427481.034274419,
+  "vms": {
+   "100": {
+    "devs": {},
+    "name": "Debian-10",
+    "pids": [
+     3095
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3095,
+    "qmp": "/var/run/qemu-server/100.qmp"
+   },
+   "101": {
+    "devs": {},
+    "name": "Ubuntu-last-Desktop",
+    "pids": [
+     3348
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3348,
+    "qmp": "/var/run/qemu-server/101.qmp"
+   },
+   "102": {
+    "devs": {},
+    "name": "omr-vps-6.1-ipv6",
+    "pids": [
+     3434
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3434,
+    "qmp": "/var/run/qemu-server/102.qmp"
+   },
+   "103": {
+    "devs": {},
+    "name": "omr-vps-6.1-isolated",
+    "pids": [
+     3556
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3556,
+    "qmp": "/var/run/qemu-server/103.qmp"
+   },
+   "104": {
+    "devs": {},
+    "name": "sip.tg.openwrt",
+    "pids": [
+     3674
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3674,
+    "qmp": "/var/run/qemu-server/104.qmp"
+   },
+   "105": {
+    "devs": {},
+    "name": "DM-dr-outlook-050615-JP",
+    "pids": [
+     3724
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3724,
+    "qmp": "/var/run/qemu-server/105.qmp"
+   },
+   "108": {
+    "devs": {},
+    "name": "Debian-for-build-openwrt",
+    "pids": [
+     3853
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3853,
+    "qmp": "/var/run/qemu-server/108.qmp"
+   },
+   "111": {
+    "devs": {},
+    "name": "debian-for-amneziaWG",
+    "pids": [
+     3969
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 3969,
+    "qmp": "/var/run/qemu-server/111.qmp"
+   },
+   "112": {
+    "devs": {},
+    "name": "new-pipa",
+    "pids": [
+     4110
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 4110,
+    "qmp": "/var/run/qemu-server/112.qmp"
+   },
+   "118": {
+    "devs": {
+     "pvg0": {
+      "ctl": "/run/qdev-host/118-pvg0/ctl.sock",
+      "pids": [
+       1323764
+      ]
+     },
+     "vt0": {
+      "ctl": "/run/qdev-host/118-vt0/ctl.sock",
+      "pids": [
+       1323752
+      ]
+     }
+    },
+    "name": "macOS",
+    "pids": [
+     1323752,
+     1323764,
+     1323816
+    ],
+    "qdev_pids": [
+     1323752,
+     1323764
+    ],
+    "qemu_pid": 1323816,
+    "qmp": "/var/run/qemu-server/118.qmp"
+   },
+   "120": {
+    "devs": {},
+    "name": "MultiLink",
+    "pids": [
+     4252
+    ],
+    "qdev_pids": [],
+    "qemu_pid": 4252,
+    "qmp": "/var/run/qemu-server/120.qmp"
+   }
+  }
+ }
+}

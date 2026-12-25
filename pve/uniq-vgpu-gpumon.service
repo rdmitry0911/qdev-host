@@ -1,0 +1,24 @@
+[Unit]
+Description=uniq-vgpu GPU monitor: the host GPU's load for the guests' menu-bar app (read-only)
+Documentation=https://github.com/rdmitry0911/qdev-host
+After=pve-guests.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/lib/qdev-host/pve/uniq-vgpu-gpumon run
+Restart=on-failure
+RestartSec=2
+# QEMU's chardev sockets live here; kept across restarts so that a running VM's port stays reachable
+RuntimeDirectory=uniq-vgpu-gpumon
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+# It only reads /proc, /sys and NVML, connects to QMP and qdev-host control sockets and serves the ports.
+Nice=10
+CPUQuota=10%
+MemoryMax=256M
+ProtectSystem=full
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

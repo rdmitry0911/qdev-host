@@ -1,0 +1,1123 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""uniq-vgpu-gpumon: the host GPU's load, whole and for one guest, for the guest's menu-bar app (guest/gpumon).
+
+  uniq-vgpu-gpumon run            the service (uniq-vgpu-gpumon.service, root)
+  uniq-vgpu-gpumon dump [VMID]    two samples 1 s apart, printed as the guests would get them; read-only: no QMP, no port
+  uniq-vgpu-gpumon dump --raw     the raw samples instead (test fixtures)
+  uniq-vgpu-gpumon detach VMID    remove our port from a running VM (rollback)
+
+Each running VM named in VMS (/etc/uniq-vgpu/gpumon.conf) gets a virtio-serial port "org.uniq-vgpu.gpumon" on its running
+QEMU (macOS: /dev/cu.org.uniq-vgpu.gpumon), added over QMP like v-aux's HostUSB port: chardev-add (unix socket, server)
+and device_add virtserialport on the VM's existing virtio-serial-pci controller. No QEMU patch, no kext, no restart.
+One JSON object a line, from the app:   {"id":N,"op":"stats"}
+and from here:                          {"re":N,"ok":true,"v":1,"host":...,"vm":{...},"gpu":{...},"me":{...},...}
+The VM is known by its socket, not by anything it says. Its GPU work is the processes of its qdev-host units
+(qdev-host-device@VMID-*, qdev-host-vugpu@VMID-*, qdev-host-disp@VMID-*) and its QEMU.
+
+Read-only: sysfs, /proc/PID/fdinfo of DRM fds, NVML queries, qdev-host's control "stats". It never writes sysfs (no fan, pwm,
+power or dpm), never opens a DRM node and never submits GPU work. No network listener. Samples are taken at 1 Hz only while a
+guest asked within the last 5 s.
+"""
+import ctypes
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+CONF = os.environ.get("UVGPU_GPUMON_CONF", "/etc/uniq-vgpu/gpumon.conf")
+PORT = "org.uniq-vgpu.gpumon"
+CHARDEV = "uvgpu-gpumon"
+PORTDEV = "uvgpu-gpumon-port"
+MAX_LINE = 65536
+VERSION = 1
+DEFAULTS = {
+    "VMS": "",                  # VMIDs that get the port, or "all"; empty: nobody
+    "SHOW_OTHERS": "aggregate",  # what a guest sees of the others: "aggregate" (one number) or "names"
+    "RUN": "/run/uniq-vgpu-gpumon",
+    "PROC": "/proc",            # tests
+    "SYS": "/sys",              # tests
+    "QEMU_SERVER": "/var/run/qemu-server",
+    "QDEV_RUN": "/run/qdev-host",
+    "CGROUP": "/sys/fs/cgroup/system.slice",
+    "PCI_IDS": "/usr/share/misc/pci.ids /usr/share/hwdata/pci.ids",
+    "NVML": "libnvidia-ml.so.1",
+}
+UNIT_RE = re.compile(r"^(qdev-host-(?:device|vugpu|disp))@(\d+)-(.+)\.service$")
+HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def log(msg):
+    print("uniq-vgpu-gpumon:", msg, flush=True)
+
+
+def load_conf(path=CONF):
+    """KEY=VALUE lines; VM= and VMDEV= may repeat (non-Proxmox VMs, see gpumon.conf)."""
+    c = dict(DEFAULTS)
+    c["VM"], c["VMDEV"] = [], []
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\s*([A-Z_]+)\s*=\s*(.*?)\s*$", line)
+                if not m:
+                    continue
+                k, v = m[1], m[2].strip("\"'")
+                if k in ("VM", "VMDEV"):
+                    if v:
+                        c[k].append(v)
+                elif k in c:
+                    c[k] = v
+    except FileNotFoundError:
+        pass
+    return c
+
+
+def read(path, default=None):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_int(path):
+    v = read(path)
+    try:
+        return int(v) if v is not None else None
+    except ValueError:
+        return None
+
+
+# ---- parsers (pure; tests/gpumon) ------------------------------------------------------------------
+
+SIZE_UNITS = {"": 1, "b": 1, "kib": 1 << 10, "kb": 1 << 10, "mib": 1 << 20, "mb": 1 << 20, "gib": 1 << 30, "gb": 1 << 30}
+
+
+def parse_size(v):
+    """'4112 KiB' -> bytes; DRM usage stats: a bare number is bytes; units KiB, MiB, GiB."""
+    m = re.match(r"^\s*(\d+)\s*([A-Za-z]*)\s*$", v)
+    if not m or m[2].lower() not in SIZE_UNITS:
+        return None
+    return int(m[1]) * SIZE_UNITS[m[2].lower()]
+
+
+def parse_fdinfo(text):
+    """One DRM fd's fdinfo (Documentation/gpu/drm-usage-stats.rst) -> dict, or None when it is no DRM client.
+    engines: name -> ns; capacity: name -> n; cycles: name -> n; maxfreq: name -> Hz; mem: region -> {total, resident, ...}
+    (bytes). The older drm-memory-<region> key counts as resident when drm-resident-<region> is absent."""
+    c = {"driver": None, "cid": None, "pdev": None, "engines": {}, "capacity": {}, "cycles": {}, "maxfreq": {}, "mem": {}}
+    legacy = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition(":")
+        if not sep:
+            continue
+        k, v = k.strip(), v.strip()
+        if k == "drm-driver":
+            c["driver"] = v
+        elif k == "drm-client-id":
+            c["cid"] = v
+        elif k == "drm-pdev":
+            c["pdev"] = v.lower()
+        elif k.startswith("drm-engine-capacity-"):
+            try:
+                c["capacity"][k[20:]] = max(1, int(v))
+            except ValueError:
+                pass
+        elif k.startswith("drm-engine-"):
+            m = re.match(r"^(\d+)\s*ns$", v)
+            if m:
+                c["engines"][k[11:]] = int(m[1])
+        elif k.startswith("drm-cycles-"):
+            try:
+                c["cycles"][k[11:]] = int(v)
+            except ValueError:
+                pass
+        elif k.startswith("drm-maxfreq-"):
+            m = re.match(r"^(\d+)\s*Hz$", v)
+            if m:
+                c["maxfreq"][k[12:]] = int(m[1])
+        else:
+            m = re.match(r"^drm-(total|shared|resident|purgeable|active)-(.+)$", k)
+            if m:
+                sz = parse_size(v)
+                if sz is not None:
+                    c["mem"].setdefault(m[2], {})[m[1]] = sz
+                continue
+            m = re.match(r"^drm-memory-(.+)$", k)
+            if m:
+                sz = parse_size(v)
+                if sz is not None:
+                    legacy[m[1]] = sz
+    if not c["driver"]:
+        return None
+    for region, sz in legacy.items():
+        c["mem"].setdefault(region, {}).setdefault("resident", sz)
+    return c
+
+
+def parse_pp_dpm(text):
+    """amdgpu pp_dpm_sclk/mclk ('1: 600Mhz *') -> (current MHz, highest MHz)."""
+    cur, top = None, None
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*\d+:\s*(\d+)\s*[Mm]hz\s*(\*)?", line)
+        if m:
+            f = int(m[1])
+            top = f if top is None else max(top, f)
+            if m[2]:
+                cur = f
+    return cur, top
+
+
+def parse_qdev_stats(line):
+    """qdev-host control "stats" reply ('ok seq=.. mode=WxH frames=.. slot1_frames=..') -> dict, or None.
+    Numbers become int/float; mode stays text; slot<k>_frames go to "slots"; quoted free text is ignored."""
+    if not line or not line.startswith("ok"):
+        return None
+    out, slots = {}, {}
+    for tok in line[2:].split():
+        k, sep, v = tok.partition("=")
+        if not sep or "'" in v or '"' in v:
+            continue
+        m = re.match(r"^slot(\d+)_frames$", k)
+        if k == "mode":
+            out["mode"] = v
+            continue
+        try:
+            num = float(v) if ("." in v or "e" in v.lower()) else int(v)
+        except ValueError:
+            continue
+        if m:
+            slots[m[1]] = num
+        else:
+            out[k] = num
+    out["slots"] = slots
+    return out
+
+
+def parse_proc_stat(text):
+    """/proc/PID/stat -> utime + stime in clock ticks (the comm field may hold spaces and parentheses)."""
+    try:
+        rest = text[text.rindex(")") + 2:].split()
+        return int(rest[11]) + int(rest[12])
+    except (ValueError, IndexError):
+        return None
+
+
+def norm_pci(bus_id):
+    """'00000000:61:00.0' (NVML) or '0000:61:00.0' -> '0000:61:00.0'."""
+    m = re.match(r"^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$", (bus_id or "").strip())
+    if not m:
+        return None
+    dom = int(m[1] or "0", 16)
+    return f"{dom:04x}:{m[2].lower()}:{m[3].lower()}.{m[4]}"
+
+
+VENDORS = {"1002": "AMD", "10de": "NVIDIA", "8086": "Intel", "5143": "Qualcomm", "17cb": "Qualcomm"}
+NOT_GPUS = {"ast", "mgag200", "simpledrm", "simple-framebuffer", "efi-framebuffer", "bochs-drm", "bochs_drm", "cirrus",
+            "cirrus-qemu", "vkms", "evdi", "udl", "hyperv_drm", "vboxvideo", "virtio_gpu", "virtio-pci", "qxl", "faux_driver"}
+# SoC GPUs sit on platform devices (no PCI vendor file); the msm card's device is the display subsystem or the GPU.
+SOC_GPUS = ("msm", "adreno", "panfrost", "panthor", "etnaviv", "v3d", "lima", "asahi", "powervr", "mali")
+
+
+def pci_name(vendor, device, files):
+    """'0x1002', '0x164e' -> 'AMD Raphael' from pci.ids, or None."""
+    try:
+        v, d = f"{int(vendor, 16):04x}", f"{int(device, 16):04x}"
+    except (TypeError, ValueError):
+        return None
+    for path in files:
+        try:
+            with open(path, errors="replace") as f:
+                vname = None
+                for line in f:
+                    if line.startswith("#") or not line.strip():
+                        continue
+                    if not line.startswith("\t"):
+                        if vname is not None:
+                            return vname          # the vendor's device list ended: vendor name only
+                        if line[:4].lower() == v:
+                            vname = line[4:].strip()
+                    elif vname is not None and not line.startswith("\t\t") and line[1:5].lower() == d:
+                        dev = line[5:].strip()
+                        return f"{VENDORS.get(v) or vname.split()[0]} {dev}" if vname else dev
+                if vname is not None:
+                    return vname
+        except OSError:
+            continue
+    return None
+
+
+# ---- collectors (read-only) ------------------------------------------------------------------------
+
+class Nvml:
+    """NVML through ctypes: whole-GPU and per-process numbers, no nvidia-smi process per sample. Read-only queries only."""
+
+    class Util(ctypes.Structure):
+        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+    class Mem(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    class Pci(ctypes.Structure):
+        _fields_ = [("busIdLegacy", ctypes.c_char * 16), ("domain", ctypes.c_uint), ("bus", ctypes.c_uint),
+                    ("device", ctypes.c_uint), ("pciDeviceId", ctypes.c_uint), ("pciSubSystemId", ctypes.c_uint),
+                    ("busId", ctypes.c_char * 32)]
+
+    class ProcUtil(ctypes.Structure):
+        _fields_ = [("pid", ctypes.c_uint), ("timeStamp", ctypes.c_ulonglong), ("smUtil", ctypes.c_uint),
+                    ("memUtil", ctypes.c_uint), ("encUtil", ctypes.c_uint), ("decUtil", ctypes.c_uint)]
+
+    class ProcInfo(ctypes.Structure):
+        _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong), ("gpuInstanceId", ctypes.c_uint),
+                    ("computeInstanceId", ctypes.c_uint)]
+
+    INSUFFICIENT_SIZE = 7
+    NOT_AVAILABLE = (1 << 64) - 1
+
+    def __init__(self, lib):
+        self.lib = ctypes.CDLL(lib)
+        if self.lib.nvmlInit_v2() != 0:
+            raise OSError("nvmlInit_v2 failed")
+        n = ctypes.c_uint()
+        if self.lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) != 0:
+            raise OSError("nvmlDeviceGetCount_v2 failed")
+        self.devs, self.seen = [], {}
+        for i in range(n.value):
+            h = ctypes.c_void_p()
+            if self.lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) == 0:
+                self.devs.append(h)
+        self.static = [self._static(h) for h in self.devs]
+
+    def _uint(self, fn, h, *args):
+        v = ctypes.c_uint()
+        f = getattr(self.lib, fn, None)
+        if f is None or f(h, *args, ctypes.byref(v)) != 0:
+            return None
+        return v.value
+
+    def _static(self, h):
+        name = ctypes.create_string_buffer(96)
+        nm = name.value.decode(errors="replace") if self.lib.nvmlDeviceGetName(h, name, 96) == 0 else None
+        key = None
+        pci = self.Pci()
+        f = getattr(self.lib, "nvmlDeviceGetPciInfo_v3", None)
+        if f is not None and f(h, ctypes.byref(pci)) == 0:
+            key = norm_pci(pci.busId.decode(errors="replace")) or norm_pci(pci.busIdLegacy.decode(errors="replace"))
+        return {"name": nm, "key": key,
+                "clk_max": self._uint("nvmlDeviceGetMaxClockInfo", h, 0),
+                "mclk_max": self._uint("nvmlDeviceGetMaxClockInfo", h, 2)}
+
+    def _procs(self, h):
+        mem = {}
+        for fn in ("nvmlDeviceGetGraphicsRunningProcesses", "nvmlDeviceGetComputeRunningProcesses"):
+            f = getattr(self.lib, fn + "_v3", None) or getattr(self.lib, fn + "_v2", None)
+            if f is None:
+                continue
+            cnt = ctypes.c_uint(0)
+            rc = f(h, ctypes.byref(cnt), None)
+            if rc not in (0, self.INSUFFICIENT_SIZE) or cnt.value == 0:
+                continue
+            cnt = ctypes.c_uint(cnt.value + 8)
+            arr = (self.ProcInfo * cnt.value)()
+            if f(h, ctypes.byref(cnt), arr) != 0:
+                continue
+            for p in arr[:cnt.value]:
+                if p.usedGpuMemory != self.NOT_AVAILABLE:
+                    mem[str(p.pid)] = max(mem.get(str(p.pid), 0), p.usedGpuMemory)
+        return mem
+
+    def _proc_util(self, i, h):
+        f = getattr(self.lib, "nvmlDeviceGetProcessUtilization", None)
+        if f is None:
+            return {}
+        last = self.seen.get(i, 0)
+        cnt = ctypes.c_uint(0)
+        rc = f(h, None, ctypes.byref(cnt), ctypes.c_ulonglong(last))
+        if rc not in (0, self.INSUFFICIENT_SIZE) or cnt.value == 0:
+            return {}
+        arr = (self.ProcUtil * cnt.value)()
+        if f(h, arr, ctypes.byref(cnt), ctypes.c_ulonglong(last)) != 0:
+            return {}
+        acc = {}
+        for s in arr[:cnt.value]:
+            if s.timeStamp <= last:
+                continue
+            a = acc.setdefault(str(s.pid), [0, 0, 0, 0, 0])
+            a[0] += s.smUtil; a[1] += s.memUtil; a[2] += s.encUtil; a[3] += s.decUtil; a[4] += 1
+            self.seen[i] = max(self.seen.get(i, 0), s.timeStamp)
+        return {pid: {"sm": a[0] / a[4], "mem": a[1] / a[4], "enc": a[2] / a[4], "dec": a[3] / a[4]} for pid, a in acc.items()}
+
+    def sample(self):
+        out = {}
+        for i, h in enumerate(self.devs):
+            st = self.static[i]
+            u, m = self.Util(), self.Mem()
+            util = (u.gpu, u.memory) if self.lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u)) == 0 else (None, None)
+            mem = (m.used, m.total) if self.lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m)) == 0 else (None, None)
+            enc = ctypes.c_uint(); dec = ctypes.c_uint(); per = ctypes.c_uint()
+            e = enc.value if self.lib.nvmlDeviceGetEncoderUtilization(h, ctypes.byref(enc), ctypes.byref(per)) == 0 else None
+            d = dec.value if self.lib.nvmlDeviceGetDecoderUtilization(h, ctypes.byref(dec), ctypes.byref(per)) == 0 else None
+            pw, cap = self._uint("nvmlDeviceGetPowerUsage", h), self._uint("nvmlDeviceGetEnforcedPowerLimit", h)
+            out[st["key"] or f"nvidia{i}"] = {
+                "name": st["name"], "util": util[0], "mem_util": util[1], "mem_used": mem[0], "mem_total": mem[1],
+                "temp": self._uint("nvmlDeviceGetTemperature", h, 0),
+                "power_w": pw / 1000 if pw is not None else None, "power_cap_w": cap / 1000 if cap is not None else None,
+                "clk": self._uint("nvmlDeviceGetClockInfo", h, 0), "clk_max": st["clk_max"],
+                "mclk": self._uint("nvmlDeviceGetClockInfo", h, 2), "mclk_max": st["mclk_max"],
+                "fan_pct": self._uint("nvmlDeviceGetFanSpeed", h), "enc": e, "dec": d,
+                "proc_util": self._proc_util(i, h), "proc_mem": self._procs(h)}
+        return out
+
+
+class Host:
+    """Everything one sample reads. Roots come from the configuration so that tests can point them at fixtures."""
+
+    def __init__(self, conf):
+        self.c = conf
+        self.proc, self.sys = conf["PROC"], conf["SYS"]
+        self.drm_fds, self.walked = [], 0.0          # [(pid, fd)] of every DRM client, refreshed every 10 s
+        self.rdev_key = {}
+        self.names = {}
+        self.nvml, self.nvml_tried = None, False
+        self.pci_files = conf["PCI_IDS"].split()
+        self.busy_paths, self.busy_acc = set(), {}
+
+    # -- the VMs and their processes
+    def vms(self):
+        """{vmid: {"name", "qemu_pid", "qmp", "pids": [...], "devs": {dev: {"pids": [...], "ctl": path}}}} of running VMs."""
+        out = {}
+        qs = self.c["QEMU_SERVER"]
+        try:
+            pidfiles = [f for f in os.listdir(qs) if f.endswith(".pid")]
+        except OSError:
+            pidfiles = []
+        for f in pidfiles:
+            vid = f[:-4]
+            pid = read_int(f"{qs}/{f}")
+            if not vid.isdigit() or not pid or not os.path.exists(f"{self.proc}/{pid}"):
+                continue
+            out[vid] = {"name": self._vm_name(pid), "qemu_pid": pid, "qmp": f"{qs}/{vid}.qmp", "devs": {}}
+        for one in self.c["VM"]:
+            parts = one.split(":")
+            if len(parts) < 4:
+                continue
+            vid, name, qmp, pidfile = parts[:4]
+            pid = read_int(pidfile)
+            if pid and os.path.exists(f"{self.proc}/{pid}"):
+                out[vid] = {"name": name, "qemu_pid": pid, "qmp": qmp, "devs": {}}
+        cg = self.c["CGROUP"]
+        try:
+            slices = [s for s in os.listdir(cg) if s.endswith(".slice")]
+        except OSError:
+            slices = []
+        for s in slices:
+            try:
+                units = os.listdir(f"{cg}/{s}")
+            except OSError:
+                continue
+            for u in units:
+                m = UNIT_RE.match(u)
+                if not m or m[2] not in out:
+                    continue
+                pids = self._cgroup_pids(f"{cg}/{s}/{u}")
+                if pids:
+                    ctl = f"{self.c['QDEV_RUN']}/{m[2]}-{m[3]}/ctl.sock"
+                    out[m[2]]["devs"][m[3]] = {"pids": pids, "ctl": ctl if os.path.exists(ctl) else None}
+        for one in self.c["VMDEV"]:
+            parts = one.split(":")
+            if len(parts) < 3 or parts[0] not in out:
+                continue
+            pid = read_int(parts[2])
+            if pid and os.path.exists(f"{self.proc}/{pid}"):
+                out[parts[0]]["devs"][parts[1]] = {"pids": [pid], "ctl": parts[3] if len(parts) > 3 and parts[3] else None}
+        for v in out.values():
+            pids = {v["qemu_pid"]}
+            for d in v["devs"].values():
+                pids.update(d["pids"])
+            v["pids"] = sorted(pids)
+            v["qdev_pids"] = sorted({p for d in v["devs"].values() for p in d["pids"]})
+        return out
+
+    def _vm_name(self, pid):
+        if pid in self.names:
+            return self.names[pid]
+        args = (read(f"{self.proc}/{pid}/cmdline", "") or "").split("\0")
+        name = ""
+        for i, a in enumerate(args[:-1]):
+            if a == "-name":
+                name = args[i + 1].split(",")[0]
+                break
+        self.names[pid] = name
+        return name
+
+    def _cgroup_pids(self, path):
+        pids = []
+        for root, _dirs, files in os.walk(path):
+            if "cgroup.procs" in files:
+                for line in (read(f"{root}/cgroup.procs", "") or "").split():
+                    if line.isdigit():
+                        pids.append(int(line))
+        return sorted(set(pids))
+
+    # -- DRM clients
+    def _walk_drm(self):
+        fds = []
+        try:
+            pids = [p for p in os.listdir(self.proc) if p.isdigit()]
+        except OSError:
+            pids = []
+        for p in pids:
+            try:
+                names = os.listdir(f"{self.proc}/{p}/fd")
+            except OSError:
+                continue
+            for n in names:
+                try:
+                    t = os.readlink(f"{self.proc}/{p}/fd/{n}")
+                except OSError:
+                    continue
+                if t.startswith("/dev/dri/"):
+                    fds.append((int(p), n))
+        return fds
+
+    def _gpu_key(self, pid, fd, c):
+        if c["pdev"]:
+            return c["pdev"]
+        try:
+            rdev = os.stat(f"{self.proc}/{pid}/fd/{fd}").st_rdev
+        except OSError:
+            return c["driver"]
+        if rdev not in self.rdev_key:
+            dev = os.path.realpath(f"{self.sys}/dev/char/{os.major(rdev)}:{os.minor(rdev)}/device")
+            self.rdev_key[rdev] = os.path.basename(dev) or c["driver"]
+        return self.rdev_key[rdev]
+
+    def clients(self, now):
+        if now - self.walked >= 10 or not self.walked:
+            self.drm_fds, self.walked = self._walk_drm(), now
+        out = []
+        for pid, fd in self.drm_fds:
+            text = read(f"{self.proc}/{pid}/fdinfo/{fd}")
+            if text is None:
+                continue
+            c = parse_fdinfo(text)
+            if c is None or c["cid"] is None:
+                continue
+            c["pid"], c["gpu"] = pid, self._gpu_key(pid, fd, c)
+            out.append(c)
+        return out
+
+    # -- sysfs GPUs
+    def cards(self):
+        out = {}
+        base = f"{self.sys}/class/drm"
+        try:
+            names = sorted(n for n in os.listdir(base) if re.match(r"^card\d+$", n))
+        except OSError:
+            names = []
+        for n in names:
+            d = os.path.realpath(f"{base}/{n}/device")
+            key = os.path.basename(d)
+            if key in out:
+                continue
+            drv = os.path.basename(os.path.realpath(f"{d}/driver"))
+            vendor, device = read(f"{d}/vendor"), read(f"{d}/device")
+            if drv in NOT_GPUS or (vendor is None and not drv.startswith(SOC_GPUS)):
+                continue                    # a BMC, firmware framebuffer or virtual seat (faux_driver), not a GPU
+            card = {"driver": drv, "vendor": vendor, "device": device, "name": self._card_name(d, vendor, device)}
+            if drv == "amdgpu":
+                card.update(self._amdgpu(d))
+            elif drv not in ("nvidia", "i915", "xe", "nouveau"):
+                card.update(self._devfreq(d))               # msm and other SoC GPUs: devfreq + "gpu" thermal zones
+            out[key] = card
+        return out
+
+    def _card_name(self, d, vendor, device):
+        k = (vendor, device) if vendor else d
+        if k not in self.names:
+            self.names[k] = read(f"{d}/product_name") or pci_name(vendor, device, self.pci_files) or \
+                (f"{vendor}:{device}" if vendor else os.path.basename(d))
+        return self.names[k]
+
+    def tick(self):
+        """Between samples, every 200 ms: the driver's busy percentages are instantaneous, so they are averaged."""
+        for path in self.busy_paths:
+            v = read_int(path)
+            if v is not None:
+                a = self.busy_acc.setdefault(path, [0, 0])
+                a[0] += v
+                a[1] += 1
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            time.sleep(min(0.2, left))
+            self.tick()
+
+    def _busy(self, path):
+        self.busy_paths.add(path)
+        v, (s, n) = read_int(path), self.busy_acc.pop(path, (0, 0))
+        if v is None:
+            return s / n if n else None
+        return (s + v) / (n + 1)
+
+    def _amdgpu(self, d):
+        r = {"busy": self._busy(f"{d}/gpu_busy_percent"), "mem_busy": self._busy(f"{d}/mem_busy_percent"),
+             "vram_used": read_int(f"{d}/mem_info_vram_used"), "vram_total": read_int(f"{d}/mem_info_vram_total"),
+             "gtt_used": read_int(f"{d}/mem_info_gtt_used"), "gtt_total": read_int(f"{d}/mem_info_gtt_total")}
+        r["sclk_mhz"], r["sclk_max_mhz"] = parse_pp_dpm(read(f"{d}/pp_dpm_sclk"))
+        r["mclk_mhz"], r["mclk_max_mhz"] = parse_pp_dpm(read(f"{d}/pp_dpm_mclk"))
+        r["temps"], r["power_w"], r["power_cap_w"], r["fan_rpm"] = {}, None, None, None
+        try:
+            hw = [h for h in os.listdir(f"{d}/hwmon") if h.startswith("hwmon")]
+        except OSError:
+            hw = []
+        for h in hw[:1]:
+            p = f"{d}/hwmon/{h}"
+            for i in range(1, 6):
+                t = read_int(f"{p}/temp{i}_input")
+                if t is not None:
+                    r["temps"][read(f"{p}/temp{i}_label") or f"temp{i}"] = t / 1000
+            pw = read_int(f"{p}/power1_average")
+            if pw is None:
+                pw = read_int(f"{p}/power1_input")
+            cap = read_int(f"{p}/power1_cap")
+            r["power_w"] = pw / 1e6 if pw is not None else None
+            r["power_cap_w"] = cap / 1e6 if cap else None
+            r["fan_rpm"] = read_int(f"{p}/fan1_input")
+            for i in (1, 2):
+                f, label = read_int(f"{p}/freq{i}_input"), read(f"{p}/freq{i}_label")
+                if f is not None and label in ("sclk", "mclk"):
+                    r[f"{label}_mhz"] = round(f / 1e6)
+        return r
+
+    def _devfreq(self, d):
+        r = {"clk_hz": None, "clk_max_hz": None}
+        try:
+            for n in os.listdir(f"{self.sys}/class/devfreq"):
+                p = os.path.realpath(f"{self.sys}/class/devfreq/{n}/device")
+                if p == d or "gpu" in n:
+                    r["clk_hz"] = read_int(f"{self.sys}/class/devfreq/{n}/cur_freq")
+                    r["clk_max_hz"] = read_int(f"{self.sys}/class/devfreq/{n}/max_freq")
+                    break
+        except OSError:
+            pass
+        temps = {}
+        try:
+            for z in os.listdir(f"{self.sys}/class/thermal"):
+                typ = read(f"{self.sys}/class/thermal/{z}/type") or ""
+                if z.startswith("thermal_zone") and "gpu" in typ.lower():
+                    t = read_int(f"{self.sys}/class/thermal/{z}/temp")
+                    if t is not None:
+                        temps[typ] = t / 1000
+        except OSError:
+            pass
+        r["temps"] = temps
+        return r
+
+    def nvidia(self):
+        if not self.nvml_tried:
+            self.nvml_tried = True
+            try:
+                self.nvml = Nvml(self.c["NVML"])
+            except (OSError, AttributeError):                # no driver, or one without these entry points
+                self.nvml = None
+        if self.nvml is None:
+            return {}
+        try:
+            return self.nvml.sample()
+        except (OSError, AttributeError, ValueError):
+            return {}
+
+    # -- qdev-host control "stats"
+    def qdev_stats(self, path):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(0.5)
+        try:
+            s.connect(path)
+            s.sendall(b"stats\n")
+            buf = b""
+            while b"\n" not in buf and len(buf) < MAX_LINE:
+                d = s.recv(8192)
+                if not d:
+                    break
+                buf += d
+            line = buf.split(b"\n")[0].decode(errors="replace")
+            st = parse_qdev_stats(line)
+            if st is not None and self.c.get("KEEP_LINES"):
+                st["_line"] = line[:4096]                    # dump --raw: the reply as qdev-host gave it (fixtures)
+            return st
+        except OSError:
+            return None
+        finally:
+            s.close()
+
+    def proc_ticks(self, pid):
+        t = read(f"{self.proc}/{pid}/stat")
+        return parse_proc_stat(t) if t else None
+
+    def sample(self, vms=None):
+        """One raw sample (JSON-serialisable; dump --raw writes these as test fixtures)."""
+        now = time.monotonic()
+        vms = self.vms() if vms is None else vms
+        raw = {"t": now, "vms": vms, "clients": self.clients(now), "cards": self.cards(), "nvml": self.nvidia(),
+               "qdev": {}, "proc_cpu": {}}
+        for vid, v in vms.items():
+            for dev, d in v["devs"].items():
+                if d.get("ctl"):
+                    st = self.qdev_stats(d["ctl"])
+                    if st is not None:
+                        raw["qdev"].setdefault(vid, {})[dev] = st
+            for p in v["qdev_pids"]:
+                t = self.proc_ticks(p)
+                if t is not None:
+                    raw["proc_cpu"][str(p)] = t
+        return raw
+
+
+# ---- metrics from two samples (pure; tests/gpumon) -------------------------------------------------
+
+def _dedup(clients):
+    """One entry per (gpu, client id): the largest counters (the latest read of the same monotonic client)."""
+    out = {}
+    for c in clients:
+        k = (c["gpu"], c["cid"])
+        o = out.get(k)
+        if o is None:
+            out[k] = {**c, "engines": dict(c["engines"]), "cycles": dict(c.get("cycles", {}))}
+            continue
+        for e, ns in c["engines"].items():
+            o["engines"][e] = max(o["engines"].get(e, 0), ns)
+        for e, n in c.get("cycles", {}).items():
+            o["cycles"][e] = max(o["cycles"].get(e, 0), n)
+    return out
+
+
+def _pct(ns, dt):
+    return min(100.0, max(0.0, ns / (dt * 1e9) * 100.0)) if dt > 0 else None
+
+
+def _mem(c, region):
+    m = c["mem"].get(region) or {}
+    return m.get("resident", m.get("total"))
+
+
+def compute(prev, cur, show_others="aggregate"):
+    """-> {"gpus": {key: host metrics}, "vms": {vmid: guest metrics}} from two raw samples."""
+    dt = cur["t"] - prev["t"]
+    pid2vm = {p: vid for vid, v in cur["vms"].items() for p in v["pids"]}
+    pc, cc = _dedup(prev["clients"]), _dedup(cur["clients"])
+    gpus, vmg = {}, {}
+
+    def g(key):
+        return gpus.setdefault(key, {"key": key, "engines_ns": {}, "clients": 0, "vendor": None})
+
+    for k, c in cc.items():
+        gg = g(c["gpu"])
+        gg["clients"] += 1
+        gg["vendor"] = gg["vendor"] or c["driver"]
+        vid = pid2vm.get(c["pid"])
+        vm = vmg.setdefault(vid, {}).setdefault(c["gpu"], {"engines_ns": {}, "mem": {}, "cycles": 0}) if vid else None
+        if vm is not None:
+            for region in c["mem"]:
+                v = _mem(c, region)
+                if v is not None:
+                    vm["mem"][region] = vm["mem"].get(region, 0) + v
+        p = pc.get(k)
+        if p is None:
+            continue                                     # a new client: its delta starts with the next sample
+        for e, ns in c["engines"].items():
+            d = ns - p["engines"].get(e, 0)
+            if d < 0:
+                continue
+            d /= c["capacity"].get(e, 1)
+            gg["engines_ns"][e] = gg["engines_ns"].get(e, 0) + d
+            if vm is not None:
+                vm["engines_ns"][e] = vm["engines_ns"].get(e, 0) + d
+    out_g = {}
+    keys = set(gpus) | set(cur["cards"]) | set(cur["nvml"])
+    for key in sorted(keys):
+        gg = gpus.get(key, {"engines_ns": {}, "clients": 0, "vendor": None})
+        card, nv = cur["cards"].get(key, {}), cur["nvml"].get(key)
+        engines = {e: _pct(ns, dt) for e, ns in gg["engines_ns"].items()}
+        r = {"key": key, "name": card.get("name"), "vendor": gg["vendor"] or card.get("driver"), "clients": gg["clients"],
+             "engines": engines, "busy_fdinfo": max(engines.values()) if engines else None, "busy_sysfs": None,
+             "mem_busy": card.get("mem_busy"), "vram_used": card.get("vram_used"), "vram_total": card.get("vram_total"),
+             "gtt_used": card.get("gtt_used"), "gtt_total": card.get("gtt_total"),
+             "clock_mhz": card.get("sclk_mhz"), "clock_max_mhz": card.get("sclk_max_mhz"),
+             "mem_clock_mhz": card.get("mclk_mhz"), "mem_clock_max_mhz": card.get("mclk_max_mhz"),
+             "temps": card.get("temps") or {}, "power_w": card.get("power_w"), "power_cap_w": card.get("power_cap_w"),
+             "fan_rpm": card.get("fan_rpm"), "fan_pct": None, "enc": None, "dec": None}
+        r["busy_sysfs"] = card.get("busy")                  # averaged over the 200 ms ticks since the last sample
+        if card.get("clk_hz"):
+            r["clock_mhz"] = round(card["clk_hz"] / 1e6)
+            r["clock_max_mhz"] = round(card["clk_max_hz"] / 1e6) if card.get("clk_max_hz") else None
+        if nv:
+            r.update({"name": nv["name"], "vendor": "nvidia", "busy_nvml": nv["util"], "mem_busy": nv["mem_util"],
+                      "vram_used": nv["mem_used"], "vram_total": nv["mem_total"], "clock_mhz": nv["clk"],
+                      "clock_max_mhz": nv["clk_max"], "mem_clock_mhz": nv["mclk"], "mem_clock_max_mhz": nv["mclk_max"],
+                      "power_w": nv["power_w"], "power_cap_w": nv["power_cap_w"], "fan_pct": nv["fan_pct"],
+                      "enc": nv["enc"], "dec": nv["dec"], "clients": max(r["clients"], len(nv["proc_mem"]))})
+            if nv.get("temp") is not None:
+                r["temps"] = {"gpu": float(nv["temp"])}
+        cand = [x for x in (r["busy_fdinfo"], r["busy_sysfs"], r.get("busy_nvml")) if x is not None]
+        r["busy"] = max(cand) if cand else None
+        r["temp_c"] = max(r["temps"].values()) if r["temps"] else None
+        out_g[key] = r
+    out_v = {}
+    for vid, v in cur["vms"].items():
+        per = vmg.get(vid, {})
+        me = {"gpu": None, "busy": None, "engines": {}, "vram": None, "gtt": None, "mem": None, "cpu_pct": None,
+              "displays": [], "irqs_s": None}
+        best, others_busy = None, None
+        for key, x in per.items():
+            eng = {e: _pct(ns, dt) for e, ns in x["engines_ns"].items()}
+            busy = max(eng.values()) if eng else 0.0
+            score = (busy, sum(x["mem"].values()))
+            if best is None or score > best[0]:
+                best = (score, key, eng, busy, x)
+        if best:
+            _, key, eng, busy, x = best
+            me.update(gpu=key, busy=busy, engines=eng, vram=x["mem"].get("vram"), gtt=x["mem"].get("gtt"),
+                      mem=x["mem"].get("memory") or x["mem"].get("system"))
+        for key, nv in cur["nvml"].items():
+            pids = {str(p) for p in v["pids"]}
+            util = [u for p, u in nv["proc_util"].items() if p in pids]
+            mem = [m for p, m in nv["proc_mem"].items() if p in pids]
+            if util or mem:
+                me.update(gpu=key, busy=min(100.0, sum(u["sm"] for u in util)),
+                          engines={"enc": min(100.0, sum(u["enc"] for u in util)),
+                                   "dec": min(100.0, sum(u["dec"] for u in util))},
+                          vram=sum(mem) if mem else None)
+                others_busy = min(100.0, sum(u["sm"] for p, u in nv["proc_util"].items() if p not in pids))
+                break
+        if me["gpu"] is None and len(out_g) == 1:
+            me["gpu"] = next(iter(out_g))
+            me["busy"] = 0.0
+        if others_busy is None and me["gpu"] in out_g and out_g[me["gpu"]]["busy_fdinfo"] is not None:
+            # measured the same way as "me" (the other DRM clients' job time), not "host minus me": the driver's own
+            # busy counter and the clients' job time are different measures (hz-main 12-25: 84 % vs 21 %)
+            others_busy = max(0.0, out_g[me["gpu"]]["busy_fdinfo"] - (me["busy"] or 0.0))
+        ticks = [(cur["proc_cpu"].get(str(p)), prev["proc_cpu"].get(str(p))) for p in v["qdev_pids"]]
+        ticks = [a - b for a, b in ticks if a is not None and b is not None and a >= b]
+        if ticks and dt > 0:
+            me["cpu_pct"] = sum(ticks) / HZ / dt * 100
+        irqs = 0.0
+        for dev, st in sorted(cur["qdev"].get(vid, {}).items()):
+            pst = prev["qdev"].get(vid, {}).get(dev)
+            if not pst or dt <= 0:
+                continue
+            if "irqs" in st and "irqs" in pst and st["irqs"] >= pst["irqs"]:
+                irqs += (st["irqs"] - pst["irqs"]) / dt
+            mode = st.get("mode", "0x0")
+            if mode != "0x0" and "frames" in st and "frames" in pst:
+                me["displays"].append({"dev": dev, "slot": 0, "mode": mode,
+                                       "fps": max(0.0, (st["frames"] - pst["frames"]) / dt), "idle_s": st.get("idle_s")})
+            for k, n in sorted(st.get("slots", {}).items()):
+                if k in pst.get("slots", {}):
+                    me["displays"].append({"dev": dev, "slot": int(k), "mode": None,
+                                           "fps": max(0.0, (n - pst["slots"][k]) / dt), "idle_s": None})
+        if cur["qdev"].get(vid):
+            me["irqs_s"] = irqs
+        host = out_g.get(me["gpu"]) if me["gpu"] else None
+        if host is not None and me["busy"] is not None:
+            if host["busy"] is None or host["busy"] < me["busy"]:
+                host = dict(host, busy=me["busy"])      # never "me" above "host" on screen; raw values stay
+            me["share"] = me["busy"] / host["busy"] * 100 if host["busy"] else None
+        others = {"busy": others_busy}
+        if show_others == "names":
+            others["guests"] = []
+        out_v[vid] = {"vm": {"id": vid, "name": v["name"]}, "gpu": host, "me": me, "others": others}
+    if show_others == "names":
+        for vid, o in out_v.items():
+            for vid2, o2 in out_v.items():
+                if vid2 != vid and o2["me"]["gpu"] == o["me"]["gpu"] and o2["me"]["busy"]:
+                    o["others"]["guests"].append({"id": vid2, "name": o2["vm"]["name"], "busy": o2["me"]["busy"]})
+    return {"gpus": out_g, "vms": out_v}
+
+
+def reply_for(metrics, vid, hostname, age_ms):
+    """The answer one guest gets: its own block, its GPU, the host's other GPUs in brief."""
+    m = metrics["vms"].get(vid)
+    if m is None:
+        return {"ok": False, "error": "no_vm"}
+    gkey = m["me"]["gpu"]
+    rest = [{"key": k, "name": g["name"], "busy": g["busy"]} for k, g in metrics["gpus"].items() if k != gkey]
+    return {"ok": True, "v": VERSION, "host": hostname, "age_ms": age_ms, **m, "gpus": rest}
+
+
+# ---- the sampler -----------------------------------------------------------------------------------
+
+class Sampler(threading.Thread):
+    """1 Hz while some guest asked within the last 5 s; idle otherwise."""
+
+    def __init__(self, host, show_others):
+        super().__init__(daemon=True)
+        self.host, self.show_others = host, show_others
+        self.cv = threading.Condition()
+        self.want = 0.0
+        self.metrics, self.at = None, 0.0
+        self.prev = None
+
+    def touch(self):
+        with self.cv:
+            self.want = time.monotonic() + 5
+            self.cv.notify_all()
+
+    def run(self):
+        while True:
+            with self.cv:
+                while time.monotonic() >= self.want:
+                    self.prev = None
+                    self.cv.wait()
+            try:
+                if self.prev is None or time.monotonic() - self.prev["t"] > 3:
+                    self.prev = self.host.sample()
+                    self.host.wait(0.5)
+                cur = self.host.sample()
+                m = compute(self.prev, cur, self.show_others)
+                with self.cv:
+                    self.metrics, self.at = m, time.monotonic()
+                    self.cv.notify_all()
+                self.prev = cur
+            except Exception as e:                           # a bad sample is skipped, never the service
+                log(f"sample: {type(e).__name__}: {e}")
+                self.prev = None
+                time.sleep(1)
+                continue
+            self.host.wait(max(0.0, 1.0 - (time.monotonic() - self.prev["t"])))
+
+    def reply(self, vid, hostname):
+        self.touch()
+        with self.cv:
+            if self.metrics is None or time.monotonic() - self.at > 3:
+                self.cv.wait(1.5)
+            if self.metrics is None or time.monotonic() - self.at > 3:
+                return {"ok": False, "error": "no_data"}
+            return reply_for(self.metrics, vid, hostname, int((time.monotonic() - self.at) * 1000))
+
+
+# ---- QMP and a VM's port ---------------------------------------------------------------------------
+
+class QmpError(Exception):
+    pass
+
+
+class Qmp:
+    """A short session: the QMP socket has one client at a time, and Proxmox needs it too."""
+
+    def __init__(self, path, timeout=5):
+        self.path, self.timeout = path, timeout
+
+    def __enter__(self):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(self.timeout)
+        try:
+            self.s.connect(self.path)
+            self.f = self.s.makefile("rwb")
+            self._line()                                     # greeting
+            self("qmp_capabilities")
+        except (OSError, QmpError):
+            self.s.close()
+            raise
+        return self
+
+    def __exit__(self, *a):
+        try:
+            self.f.close()
+        finally:
+            self.s.close()
+
+    def _line(self):
+        line = self.f.readline()
+        if not line:
+            raise QmpError("QMP closed")
+        return json.loads(line)
+
+    def __call__(self, cmd, **args):
+        msg = {"execute": cmd}
+        if args:
+            msg["arguments"] = args
+        self.f.write(json.dumps(msg).encode() + b"\n")
+        self.f.flush()
+        while True:
+            r = self._line()
+            if "return" in r:
+                return r["return"]
+            if "error" in r:
+                raise QmpError(f"{cmd}: {r['error'].get('desc', r['error'])}")
+
+    def peripherals(self):
+        """(id, qom type) of every -device/device_add with an id."""
+        return [(c["name"], c["type"][6:-1]) for c in self("qom-list", path="/machine/peripheral")
+                if c.get("type", "").startswith("child<")]
+
+
+def serial_bus(devices):
+    """The bus name of the VM's virtio-serial controller ('qga0.0'), or None."""
+    for qid, typ in devices:
+        if typ.startswith("virtio-serial") and not typ.startswith("virtio-serial-bus"):
+            return f"{qid}.0"
+    return None
+
+
+def make_port(qmp_path, sock_path):
+    """Our chardev + virtserialport on the running QEMU; nothing when it is there already."""
+    with Qmp(qmp_path) as q:
+        devs = q.peripherals()
+        have_chr = any(c.get("label") == CHARDEV for c in q("query-chardev"))
+        have_port = any(qid == PORTDEV for qid, _ in devs)
+        if have_chr and have_port:
+            return False
+        bus = serial_bus(devs)
+        if not bus and not have_port:
+            raise QmpError("no virtio-serial controller: give the VM -device virtio-serial-pci,id=uvgpu-serial (or agent: 1)")
+        if not have_chr:
+            q("chardev-add", id=CHARDEV, backend={"type": "socket", "data": {
+                "addr": {"type": "unix", "data": {"path": sock_path}}, "server": True, "wait": False}})
+        if not have_port:
+            try:
+                q("device_add", driver="virtserialport", id=PORTDEV, bus=bus, chardev=CHARDEV, name=PORT)
+            except QmpError:
+                if not have_chr:
+                    q("chardev-remove", id=CHARDEV)
+                raise
+        return True
+
+
+def drop_port(qmp_path):
+    """Rollback: remove our port and chardev from the running QEMU."""
+    with Qmp(qmp_path) as q:
+        if any(qid == PORTDEV for qid, _ in q.peripherals()):
+            q("device_del", id=PORTDEV)
+        for _ in range(20):
+            if not any(c.get("label") == CHARDEV for c in q("query-chardev")):
+                return
+            try:
+                q("chardev-remove", id=CHARDEV)
+                return
+            except QmpError:
+                time.sleep(0.25)                             # the port is still going away
+
+
+class Link(threading.Thread):
+    def __init__(self, svc, vid):
+        super().__init__(daemon=True)
+        self.svc, self.vid = svc, vid
+        self.path = f"{svc.conf['RUN']}/{vid}.sock"
+        self.said = ""
+
+    def say(self, msg):
+        if msg != self.said:
+            log(f"VM {self.vid}: {msg}")
+            self.said = msg
+
+    def run(self):
+        while True:
+            vm = self.svc.host.vms().get(self.vid)
+            if vm is None:
+                self.said = ""
+                time.sleep(3)
+                continue
+            sock = None
+            try:
+                if make_port(vm["qmp"], self.path):
+                    self.say(f"port {PORT} added")
+                sock = socket.socket(socket.AF_UNIX)
+                sock.connect(self.path)
+                self.say(f"port {PORT} ready")
+                self.serve(sock)
+            except (OSError, QmpError, ValueError) as e:
+                self.say(f"no port: {e}")
+            finally:
+                if sock:
+                    sock.close()
+            time.sleep(3)
+
+    def serve(self, sock):
+        buf = b""
+        while True:
+            d = sock.recv(65536)
+            if not d:
+                return
+            buf += d
+            *lines, buf = buf.split(b"\n")
+            if len(buf) > MAX_LINE:
+                buf = b""
+            for line in lines:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(m, dict) or "op" not in m:
+                    continue
+                r = self.svc.sampler.reply(self.vid, self.svc.hostname) if m["op"] == "stats" else {"ok": False, "error": "op"}
+                r = {"re": m.get("id"), **r}
+                # The guest app may not be reading: never wait long on QEMU's buffer, drop the line instead.
+                sock.settimeout(1.0)
+                try:
+                    sock.sendall(json.dumps(r, separators=(",", ":")).encode() + b"\n")
+                except socket.timeout:
+                    self.say("guest not reading; a reply was dropped")
+                    return
+                finally:
+                    sock.settimeout(None)
+
+
+class Service:
+    def __init__(self, conf):
+        self.conf = conf
+        self.host = Host(conf)
+        self.sampler = Sampler(self.host, conf["SHOW_OTHERS"])
+        self.hostname = socket.gethostname()
+
+    def run(self):
+        os.makedirs(self.conf["RUN"], mode=0o750, exist_ok=True)
+        want = self.conf["VMS"].split()
+        log(f"guests: {self.conf['VMS'] or 'none (VMS in ' + CONF + ')'}")
+        self.sampler.start()
+        links = {}
+        while True:
+            for vid in self.host.vms():
+                if vid not in links and (vid in want or want == ["all"]):
+                    links[vid] = Link(self, vid)
+                    links[vid].start()
+            time.sleep(5)
+
+
+def main(argv):
+    conf = load_conf()
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "run":
+        Service(conf).run()
+    elif cmd == "dump":
+        raw = "--raw" in argv
+        conf["KEEP_LINES"] = raw
+        host = Host(conf)
+        only = [a for a in argv[2:] if a != "--raw"]
+        a = host.sample()
+        host.wait(1)
+        b = host.sample()
+        if raw:
+            print(json.dumps({"a": a, "b": b}, indent=1, sort_keys=True))
+            return 0
+        m = compute(a, b, conf["SHOW_OTHERS"])
+        name = socket.gethostname()
+        vids = only or sorted(m["vms"], key=lambda v: int(v) if v.isdigit() else 0)
+        print(json.dumps({"gpus": m["gpus"], "replies": {v: reply_for(m, v, name, 0) for v in vids}}, indent=1, sort_keys=True))
+    elif cmd == "detach" and len(argv) > 2:
+        vm = Host(conf).vms().get(argv[2])
+        if vm is None:
+            sys.exit(f"VM {argv[2]} is not running")
+        drop_port(vm["qmp"])
+        print(f"VM {argv[2]}: {PORT} removed")
+    else:
+        sys.exit(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
