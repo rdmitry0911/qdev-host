@@ -146,8 +146,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(t, forMode: .common)       // menus track the mouse in their own run-loop mode
         timer = t
-        title()
-        refresh()
+        // Nothing resizes the item while AppKit lays it out for the first time (VM 104, macOS 26.7.3, R1 re-run 2026-12-25:
+        // "It's not legal to call -layoutSubtreeIfNeeded on a view which is already being laid out", 115 ms after launch,
+        // amid the item's first scene updates). The first title waits for the next turn of the main loop, after the item
+        // is installed; the first question waits for the timer's first tick, because its answer widens the title.
+        DispatchQueue.main.async { [weak self] in self?.title() }
     }
 
     @objc private func screensOff() { paused = true }

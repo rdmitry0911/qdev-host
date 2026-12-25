@@ -5,7 +5,7 @@
 OUT     ?= build
 UARCHS  ?= x86_64 arm64
 MINOS   ?= 12.0
-VERSION ?= 0.1
+VERSION ?= 0.2
 NAME    := uniq-vgpu-gpumon
 APP     := $(OUT)/$(NAME).app
 
