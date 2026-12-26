@@ -1,6 +1,6 @@
 // Native test of menu.swift (MenuRows) on real AppKit NSMenu / NSMenuItem objects; no window server needed (no menu
 // is shown). Built and run by `make test` on the macOS build guest:
-//   swiftc -swift-version 5 ../menu.swift menu_test.swift -framework AppKit -o menu-test && ./menu-test
+//   swiftc -swift-version 5 ../menu.swift main.swift -framework AppKit -o menu-test && ./menu-test   (top-level code: the file must be main.swift)
 // Contract GPUMON-MENU-01 (R1 retry 2026-12-26, VM 104 macOS 26.7.3): while the menu tracks (open), no item is added,
 // removed or replaced: the existing NSMenuItem objects keep their identity and only changed texts are written; a change
 // of the row structure is not applied while open; a closed menu takes any new rows.

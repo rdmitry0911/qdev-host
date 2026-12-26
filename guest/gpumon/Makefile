@@ -1,6 +1,6 @@
 # uniq-vgpu-gpumon.app (pve/uniq-vgpu-gpumon), built on macOS with the Xcode toolchain:
 #   make -C guest/gpumon dist   -> build/uniq-vgpu-gpumon.tar.gz (the app, install.sh, the LaunchAgent)
-#   make -C guest/gpumon test   -> builds and runs test/menu_test.swift (menu.swift on real NSMenu objects)
+#   make -C guest/gpumon test   -> builds and runs test/main.swift (menu.swift on real NSMenu objects)
 #   make -C guest/gpumon pkg    -> build/uniq-vgpu-gpumon-$(VERSION).pkg (unsigned; sudo installer -pkg ... -target /)
 # Build into a fresh OUT; nothing here deletes files.
 OUT     ?= build
@@ -21,9 +21,9 @@ $(APP)/Contents/MacOS/$(NAME): main.swift menu.swift Info.plist
 	codesign -f -s - $(APP)
 
 # native test of menu.swift on real NSMenu objects (no window server needed): contract GPUMON-MENU-01
-test: menu.swift test/menu_test.swift
+test: menu.swift test/main.swift
 	mkdir -p $(OUT)
-	xcrun swiftc -swift-version 5 -target $$(uname -m)-apple-macos$(MINOS) -o $(OUT)/menu-test menu.swift test/menu_test.swift \
+	xcrun swiftc -swift-version 5 -target $$(uname -m)-apple-macos$(MINOS) -o $(OUT)/menu-test menu.swift test/main.swift \
 	    -framework AppKit
 	$(OUT)/menu-test
 
