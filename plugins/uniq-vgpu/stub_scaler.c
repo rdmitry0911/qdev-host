@@ -5,7 +5,7 @@
  * 20261219T110736Z finding 1): with stub_scaler_block_ms > 0 a call stays in execution (stub_scaler_in_call 1) until
  * stub_scaler_release is set or block_ms elapsed, as QMetal's wait for queue order and the fence does.  A boundary
  * double, explicit in scope: no Session, no Vulkan, no guest, no transform.  This is not libmlapi and not E2E evidence.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_vt_identity: the apple-videotoolbox plugin's PCI identity and interrupt resources per plugin args, as the
  * vfio-user client sees them (the real plugin .so, set up on a real libvfio-user context; an in-process client reads

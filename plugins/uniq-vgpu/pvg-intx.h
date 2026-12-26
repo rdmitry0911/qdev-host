@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * pvg-intx: the device side of a level-triggered PCI INTx line over vfio-user (D-ARM64-INTX).
  *

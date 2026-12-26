@@ -4,7 +4,7 @@
  * and the reload contract of pvg-gpu-select.h (coordinator 2026-12-18: plugin-side ",gpu=SEL" suffix; G1-R-HOLD-1: the
  * selector goes explicitly through qmu_get_private_physical_gpu_v1, never the environment; G4 report tokens).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg-gpu-select.h"
 

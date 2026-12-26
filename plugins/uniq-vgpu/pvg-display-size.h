@@ -22,7 +22,7 @@
  *   ((float)N / 25.46f) mm, unrounded (pvg_display_mm_at_ppi). The mode list
  *   is VZ's too: that one mode (D-ARM64-DISPLAY-SINGLE-TIMING).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #ifndef PVG_DISPLAY_SIZE_H
 #define PVG_DISPLAY_SIZE_H

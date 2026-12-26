@@ -3,7 +3,7 @@
 # when its bridge lines reach the ML fallback's stream (pvg_log_shared_sink_test.c).  The QMetal instance's vtable
 # entries and the host's log service are boundary doubles.  No GPU, guest, Session, libmlapi or qdev-host process.
 # QMETAL_INCLUDE: a QMetal include directory (the plugin's headers only); VFU_PREFIX: libvfio-user.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

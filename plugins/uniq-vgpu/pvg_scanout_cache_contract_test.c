@@ -20,7 +20,7 @@
  * host's frame_ready; /dev/udmabuf and DMA_BUF_IOCTL_SYNC are the REAL kernel's (passed through and observed).  No GPU,
  * guest, Session, DRM device or display: this is a call-order / access-interval contract, not evidence that a display
  * shows the bytes.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

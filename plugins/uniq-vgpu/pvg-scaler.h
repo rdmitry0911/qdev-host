@@ -27,7 +27,7 @@
  *     answer (pvg_scaler_answer, sent inside the callback's custody); the hello's readiness is the ready
  *     callback's (uniq-vgpu.c: a live Session, the export bound, host work admitted).
  * The file has no QMetal or plugin-state dependency, so the native test drives it with a stub executor.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #ifndef PVG_SCALER_H
 #define PVG_SCALER_H
 

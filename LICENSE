@@ -50,8 +50,7 @@ control sockets, its D-Bus interfaces and its command-line tools.
 An "independent module" is a module which is not derived from or based on
 qdev-host, other than by using the plugin API. This includes:
   - a plugin, a shared object that qdev-host loads through its plugin interface
-    (for example uniq-vgpu.so or v-aux.so when built from sources that are not
-    part of qdev-host), and
+    (for example uniq-vgpu.so, apple-videotoolbox.so or v-aux.so), and
   - a library that a plugin, including a plugin that is part of qdev-host, links
     or loads (for example QMetal's libmlapi.so), and
   - a program that uses qdev-host only through these interfaces (for example
@@ -68,6 +67,27 @@ If you modify qdev-host, you may extend this exception to your version of
 qdev-host, but you are not obliged to do so. If you do not wish to do so,
 delete this exception statement from your version.
 
+
+Files under the osx-over-proxmox binary licence
+-----------------------------------------------
+
+From commit "LICENSE: the plugins and the uniq-vgpu tools under the binary
+licence" on, these files are not under the GNU General Public License. They are
+under the osx-over-proxmox binary components licence in LICENSE-BINARY
+(SPDX label LicenseRef-osxpve-binary):
+  - plugins/uniq-vgpu/ (uniq-vgpu.so, backing_A.so, backing_B.so), including
+    the QMetal interface headers in plugins/uniq-vgpu/qmu-private/;
+  - plugins/apple-videotoolbox/ (apple-videotoolbox.so);
+  - plugins/uvg-scaler/ (uvg-scaler.so);
+  - bin/uniq-vgpu* (the uniq-vgpu tools).
+Their source is visible in this repository; no right to copy, modify or
+distribute it is granted beyond what LICENSE-BINARY grants. Copies of these files
+taken from earlier commits, which were published under the GNU General Public
+License, keep that licence. Third-party code these plugins use keeps its own
+licence (for example the LGPL FFmpeg libraries apple-videotoolbox links).
+The rest of qdev-host, including qdp.h, stays under the GNU General Public
+License with the exception above. The exception lets these plugins load into
+qdev-host.
 
 Other files
 -----------

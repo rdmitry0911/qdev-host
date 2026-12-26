@@ -68,7 +68,7 @@
  *        double in the stop phase's quiesce slot and the answer held at the send (--wrap=send): ingress closed on
  *        the route; while the answer is held the orchestration has not completed and the root host work is held;
  *        the answer (the executor's own status) is sent before the orchestration completes; the Session unchanged.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
 

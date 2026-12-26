@@ -41,7 +41,7 @@
  * - VM 104 (2026-12-23, osx): the TV's 3840x2160 timing with a 5120x2880 surface ("looks like 2560x1440"), presented by
  *   qdev-disp scaled 5120x2880 -> 3840x2160; the native surface 3840x2160 is the timing (L152: words up to 3838,2158).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"

@@ -22,7 +22,7 @@
  * its mapping and a region pin, not a descriptor: one guest page per range gave
  * one fd per page (~100k fds under GPU work).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg-process-vm.h"
 #include <errno.h>

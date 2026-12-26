@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_wire.h - the paravirt scaler wire protocol of the uvg-scaler device (block B1 of apple-virgl lane L156's
  * design, /srv/project/_l156/20261219-L156-ARM64-PARAVIRT-SCALER-DESIGN.md §4.4, §4.5, §4.8): the request

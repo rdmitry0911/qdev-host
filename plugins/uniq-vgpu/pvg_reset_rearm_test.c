@@ -187,7 +187,7 @@
  * shared objects (stub_reset_successor.c, its build variants) that the production reload loads, binds and creates a
  * token Session on.  libvfio-user is the real library: one context with a PCI config space, never attached (its
  * socket is in the given directory; vfu_destroy_ctx removes it).  No GPU, Vulkan, QMetal Session, guest or QEMU.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE   /* as uniq-vgpu.c defines it, before the first system header */
 #include <pthread.h>
 /* the display workers' launches and joins, observed (and a launch failed) at the libc boundary of uniq-vgpu.c */

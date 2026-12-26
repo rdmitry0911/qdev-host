@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_uvg_scaler: the uvg-scaler plugin (the real .so, dlopen) on a real libvfio-user context, driven by an
  * in-process vfio-user client over the socket: config space, BAR0 register writes, DMA_MAP of a memfd guest RAM,

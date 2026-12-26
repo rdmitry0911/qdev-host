@@ -793,5 +793,7 @@ third_party/       vendored libvfio-user (BSD-3-Clause), with the local patches 
 
 GPL-2.0-or-later with a plugin and library exception: plugins loaded by qdev-host
 and the libraries they link may be under licenses of their own (see `LICENSE`).
+The plugins uniq-vgpu, apple-videotoolbox and uvg-scaler and the `bin/uniq-vgpu*` tools
+are under the osx-over-proxmox binary licence (`LICENSE-BINARY`), not the GPL.
 `third_party/libvfio-user` is BSD-3-Clause (Nutanix). `dbus/qdev-display1.xml`
 is our own interop description of org.qemu.Display1; no QEMU file is included.

@@ -13,7 +13,7 @@
 #                native:  /lib64/ld-linux-x86-64.so.2
 #                aarch64: "qemu-aarch64 -L SYSROOT SYSROOT/lib/ld-linux-aarch64.so.1"
 # READELF (default llvm-readelf-20) reads both machines.  Exit 0 when every gate passes.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -u
 stage=${1:?usage: stage-check.sh STAGE [SYSROOT]}
 sysroot=${2:-/}

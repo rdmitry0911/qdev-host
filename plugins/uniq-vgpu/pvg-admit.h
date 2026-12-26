@@ -8,7 +8,7 @@
  * inside a catch-all and turns an exception into "nothing admitted".  QMetal admits nothing when its acquire throws
  * (the allocation or the lock come before the owner count is raised, qmu_admit_host_work_root_locked), so NULL is
  * the whole outcome: no Work to release.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #ifndef PVG_ADMIT_H
 #define PVG_ADMIT_H
 
