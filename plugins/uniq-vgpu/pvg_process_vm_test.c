@@ -88,7 +88,7 @@
  * Build + run: make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-pvm-test
  *              make QMETAL_INCLUDE=<qmetal>/include uniq-vgpu-capture-size-test
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #define _GNU_SOURCE
 #include "pvg-process-vm.h"

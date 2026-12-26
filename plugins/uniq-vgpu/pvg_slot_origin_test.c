@@ -15,7 +15,7 @@
  * Without display-ppi (the reference-QEMU shape) the whole list is installed, as before.  Reason: the stock arm64
  * guest's cursor word is in the selected timing's pixels and the guest never reports which timing it selected
  * (apple-virgl analysis/20261223-L177-HDMI-SCALED-CURSOR-FIX-CANDIDATE.md section 1).
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "uniq-vgpu.c"
 

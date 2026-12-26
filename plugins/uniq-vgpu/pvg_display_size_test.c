@@ -20,7 +20,7 @@
  * evidence/runs/arm64-display-physical-size-h1-20261130/RECEIPT.txt:71-76) or
  * the same float32 sequence where the receipt has none (marked).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg-display-size.h"
 #include <errno.h>

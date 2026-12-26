@@ -1,5 +1,5 @@
 /* pvg-scaler.c - the scaler executor's USC1 listener (pvg-scaler.h; D-MIRROR-PANEL-FREEZE block B2, lane L158).
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
 #include "pvg-scaler.h"
 

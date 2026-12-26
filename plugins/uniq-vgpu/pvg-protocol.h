@@ -21,7 +21,7 @@
  * qmu_session.cpp qmu_iosfc_mapper_window_base) and the uniq-vgpu arm bridge
  * places the stock mapper nub on it (uvab_core.h kHostMapperWindowBase).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #ifndef PVG_PROTOCOL_H
 #define PVG_PROTOCOL_H

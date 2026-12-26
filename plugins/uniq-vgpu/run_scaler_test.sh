@@ -3,7 +3,7 @@
 # production uniq-vgpu.c's arg, binder, open/close and dispatch hunks (pvg_scaler_test.c), against a stub executor and
 # stand-in libmlapi shared objects (stub_a64v_lib.c + stub_scaler.c, boundary doubles of the qmu_* exports).  No GPU,
 # guest, Session or qdev-host.  QMETAL_INCLUDE: a QMetal include directory; VFU_PREFIX: libvfio-user.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

@@ -21,7 +21,7 @@
  * - The plugin checks the selector's GRAMMAR before any teardown (a malformed one refuses the reload with nothing torn
  *   down); whether it MATCHES a GPU is QMetal's answer at Session creation (a refusal then takes the reload rollback).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #ifndef PVG_GPU_SELECT_H
 #define PVG_GPU_SELECT_H

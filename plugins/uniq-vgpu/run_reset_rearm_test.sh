@@ -6,7 +6,7 @@
 # Vulkan, QMetal Session, guest or QEMU.  QMETAL_INCLUDE: a QMetal include directory; VFU_PREFIX: libvfio-user;
 # OUTPUT_DIR: the binary, the fixture/ stand-ins and the context's socket (default: a new directory under /tmp, named
 # below and kept; the test's own socket is removed by libvfio-user at the end).
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

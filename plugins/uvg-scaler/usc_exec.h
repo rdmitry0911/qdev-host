@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_exec.h - the uvg-scaler device's client of the scaler executor (design §4.3, §4.6: channel debt D-SC-2).
  *

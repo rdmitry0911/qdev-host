@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 #
 # uniq-vgpu-guest-install - install/update the FIXED resident Uni-Q vGPU kext
 # into the macOS guest's Auxiliary Kernel Collection, under sudo. ONE command,

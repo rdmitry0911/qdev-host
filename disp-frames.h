@@ -5,7 +5,7 @@
  * peer-to-peer server (U6b-1, DIR/display<k>.sock): one Console (/org/qemu/Display1/Console_0, head 0) whose
  * RegisterListener takes the listener's end of a socket pair; the gpu0r is the authentication server on that connection
  * and calls the Listener object /org/qemu/Display1/Listener (the protocol of qdev-host's --display-p2p server and of
- * QEMU's dbus display; dbus/dbus-display1.xml).
+ * QEMU's dbus display; dbus/qdev-display1.xml).
  *
  * dframes_new connects to the socket (GDBus peer-to-peer, authentication client), registers a Listener (the socket pair:
  * our end an authentication client exporting org.qemu.Display1.Listener and org.qemu.Display1.Listener.Unix.Map, the

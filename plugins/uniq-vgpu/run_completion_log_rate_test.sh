@@ -3,7 +3,7 @@
 # the completion queue unchanged (pvg_completion_log_rate_test.c).  The host's log service is a boundary double.
 # No GPU, guest, Session or qdev-host process.
 # QMETAL_INCLUDE: a QMetal include directory (the plugin's headers only); VFU_PREFIX: libvfio-user.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

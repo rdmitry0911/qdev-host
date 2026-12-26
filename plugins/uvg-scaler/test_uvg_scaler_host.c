@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_uvg_scaler_host: design §4.3 (a) at the process boundary.  The REAL qdev-host binary loads the uvg-scaler
  * plugin (fork + exec, as tools/vfu-log-diag-test.c spawns it):

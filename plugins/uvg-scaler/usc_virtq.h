@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_virtq.h - the split virtqueue of the uvg-scaler device: pop one descriptor chain as a segment list (direct
  * or one indirect table at the head), gather its device-readable bytes, scatter the answer into its device-writable

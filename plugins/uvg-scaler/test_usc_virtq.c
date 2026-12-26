@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_usc_virtq: the uvg-scaler split virtqueue (production usc_virtq.c) on a synthetic ring in a flat guest RAM.
  * Contract: VIRTIO 1.x §2.7 (split virtqueue, indirect descriptors) and the reference chain shape
