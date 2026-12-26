@@ -124,6 +124,7 @@ func engines(_ v: Any?) -> String? {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
+    private lazy var view = MenuRows(menu: menu, quitTitle: T("Завершить", "Quit"))
     private let port = Port()
     private var last: [String: Any]?
     private var lastAt: Date?
@@ -156,8 +157,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func screensOff() { paused = true }
     @objc private func screensOn() { paused = false; refresh() }
 
+    // The rows reach the menu through MenuRows (menu.swift): a new row structure only here, before AppKit shows the menu;
+    // while it is open, refresh() changes the texts of the existing items and nothing else.
     private var menuOpen = false
-    func menuWillOpen(_ m: NSMenu) { menuOpen = true; rebuild() }
+    func menuNeedsUpdate(_ m: NSMenu) { rebuild(tracking: menuOpen) }   // AppKit: before it shows the menu
+    func menuWillOpen(_ m: NSMenu) { menuOpen = true }
     func menuDidClose(_ m: NSMenu) { menuOpen = false }
 
     private func refresh() {
@@ -181,7 +185,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let at = self.lastAt, Date().timeIntervalSince(at) > 10 { self.last = nil }
             }
             self.title()
-            if self.menuOpen { self.rebuild() }
+            if self.menuOpen { self.rebuild(tracking: true) }
         }
     }
 
@@ -205,30 +209,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.appearsDisabled = !fresh
     }
 
-    // The menu as rows: rebuilt only when a row changed, so an open menu does not flicker without a reason.
-    private enum Row: Equatable { case header(String), note(String, Int), separator, quit }
-    private var rows: [Row] = [], shown: [Row] = []
+    // The menu as rows (menu.swift): the items change only where a row changed, so an open menu does not flicker.
+    private var rows: [MenuRow] = []
 
     private func note(_ s: String, indent: Int = 0) { rows.append(.note(s, indent)) }
 
-    private func rebuild() {
+    private func rebuild(tracking: Bool) {
         rows = []
         compose()
-        guard rows != shown else { return }
-        shown = rows
-        menu.removeAllItems()
-        for r in rows {
-            switch r {
-            case .header(let s): menu.addItem(.header(s))
-            case .separator: menu.addItem(.separator())
-            case .quit: menu.addItem(NSMenuItem(title: T("Завершить", "Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-            case .note(let s, let indent):
-                let i = NSMenuItem(title: s, action: nil, keyEquivalent: "")
-                i.isEnabled = false
-                i.indentationLevel = indent
-                menu.addItem(i)
-            }
-        }
+        view.apply(rows, tracking: tracking)
     }
 
     private func compose() {
@@ -308,15 +297,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let c = num(me["cpu_pct"]) { note(T("CPU хоста (процесс устройства): ", "Host CPU (device process): ") + String(format: "%.0f%%", c), indent: 1) }
         if let i = num(me["irqs_s"]) { note(T("Прерывания: ", "Interrupts: ") + String(format: T("%.0f/с", "%.0f/s"), i), indent: 1) }
-    }
-}
-
-extension NSMenuItem {
-    static func header(_ s: String) -> NSMenuItem {
-        if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: s) }
-        let i = NSMenuItem(title: s, action: nil, keyEquivalent: "")
-        i.isEnabled = false
-        return i
     }
 }
 
