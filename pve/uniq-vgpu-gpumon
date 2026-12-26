@@ -5,11 +5,20 @@
   uniq-vgpu-gpumon run            the service (uniq-vgpu-gpumon.service, root)
   uniq-vgpu-gpumon dump [VMID]    two samples 1 s apart, printed as the guests would get them; read-only: no QMP, no port
   uniq-vgpu-gpumon dump --raw     the raw samples instead (test fixtures)
-  uniq-vgpu-gpumon detach VMID    remove our port from a running VM (rollback)
+  uniq-vgpu-gpumon detach VMID    rollback: the service is stopped first; the port stays on the running VM (see below)
+  uniq-vgpu-gpumon detach VMID --unplug
+                                  also device_del the port and remove its chardev; the guest node stays until a guest reboot
 
 Each running VM named in VMS (/etc/uniq-vgpu/gpumon.conf) gets a virtio-serial port "org.uniq-vgpu.gpumon" on its running
 QEMU (macOS: /dev/cu.org.uniq-vgpu.gpumon), added over QMP like v-aux's HostUSB port: chardev-add (unix socket, server)
 and device_add virtserialport on the VM's existing virtio-serial-pci controller. No QEMU patch, no kext, no restart.
+The port is added once per QEMU run and is not hot-unplugged by default. macOS's AppleVirtIOConsole (AppleVirtIO 248)
+handles only PORT_ADD (answers PORT_READY) and PORT_NAME (creates an IOSerialStreamSync nub and its /dev node) on the control
+queue: PORT_REMOVE and PORT_OPEN are ignored, and a port nub is torn down only when the whole console stops. A device_del
+therefore leaves /dev/cu.org.uniq-vgpu.gpumon until the guest reboots, and every later add in that boot creates one more nub
+(/dev/cu.org.uniq-vgpu.gpumonN). With the port kept, the node stays backed by our port: no stale node and no extra nubs.
+The port id is pinned to the controller's last id (max_ports - 1), so that a re-add after an --unplug lands on the slot the
+guest's existing node is bound to, and no other port that takes the lowest free id can end up behind our node.
 One JSON object a line, from the app:   {"id":N,"op":"stats"}
 and from here:                          {"re":N,"ok":true,"v":1,"host":...,"vm":{...},"gpu":{...},"me":{...},...}
 The VM is known by its socket, not by anything it says. Its GPU work is the processes of its qdev-host units
@@ -1010,6 +1019,14 @@ def serial_bus(devices):
     return None
 
 
+def port_nr(q, bus):
+    """Our pinned port id: the controller's last one, max_ports - 1 (QEMU default max_ports 31 -> 30)."""
+    n = q("qom-get", path=f"/machine/peripheral/{bus[:-2]}", property="max_ports")
+    if not isinstance(n, int) or n < 2:
+        raise QmpError(f"{bus}: max_ports {n!r} leaves no id for our port")
+    return n - 1
+
+
 def make_port(qmp_path, sock_path):
     """Our chardev + virtserialport on the running QEMU; nothing when it is there already."""
     with Qmp(qmp_path) as q:
@@ -1021,12 +1038,13 @@ def make_port(qmp_path, sock_path):
         bus = serial_bus(devs)
         if not bus and not have_port:
             raise QmpError("no virtio-serial controller: give the VM -device virtio-serial-pci,id=uvgpu-serial (or agent: 1)")
+        nr = None if have_port else port_nr(q, bus)
         if not have_chr:
             q("chardev-add", id=CHARDEV, backend={"type": "socket", "data": {
                 "addr": {"type": "unix", "data": {"path": sock_path}}, "server": True, "wait": False}})
         if not have_port:
             try:
-                q("device_add", driver="virtserialport", id=PORTDEV, bus=bus, chardev=CHARDEV, name=PORT)
+                q("device_add", driver="virtserialport", id=PORTDEV, bus=bus, chardev=CHARDEV, name=PORT, nr=nr)
             except QmpError:
                 if not have_chr:
                     q("chardev-remove", id=CHARDEV)
@@ -1034,8 +1052,15 @@ def make_port(qmp_path, sock_path):
         return True
 
 
+def port_state(qmp_path):
+    """(chardev present, port present) on the running QEMU."""
+    with Qmp(qmp_path) as q:
+        return (any(c.get("label") == CHARDEV for c in q("query-chardev")),
+                any(qid == PORTDEV for qid, _ in q.peripherals()))
+
+
 def drop_port(qmp_path):
-    """Rollback: remove our port and chardev from the running QEMU."""
+    """detach --unplug: remove our port and chardev from the running QEMU (the guest's node stays until it reboots)."""
     with Qmp(qmp_path) as q:
         if any(qid == PORTDEV for qid, _ in q.peripherals()):
             q("device_del", id=PORTDEV)
@@ -1156,12 +1181,18 @@ def main(argv):
         name = socket.gethostname()
         vids = only or sorted(m["vms"], key=lambda v: int(v) if v.isdigit() else 0)
         print(json.dumps({"gpus": m["gpus"], "replies": {v: reply_for(m, v, name, 0) for v in vids}}, indent=1, sort_keys=True))
-    elif cmd == "detach" and len(argv) > 2:
+    elif cmd == "detach" and len(argv) > 2 and set(argv[3:]) <= {"--unplug"}:
         vm = Host(conf).vms().get(argv[2])
         if vm is None:
             sys.exit(f"VM {argv[2]} is not running")
-        drop_port(vm["qmp"])
-        print(f"VM {argv[2]}: {PORT} removed")
+        if "--unplug" in argv[3:]:
+            drop_port(vm["qmp"])
+            print(f"VM {argv[2]}: {PORT} removed from QEMU; the guest keeps /dev/cu.{PORT} until it reboots "
+                  f"(AppleVirtIOConsole ignores PORT_REMOVE), and a re-add in this boot adds /dev/cu.{PORT}N")
+        else:
+            have_chr, have_port = port_state(vm["qmp"])
+            print(f"VM {argv[2]}: {PORT} kept (chardev {'present' if have_chr else 'absent'}, port "
+                  f"{'present' if have_port else 'absent'}); nothing serves it while the service is stopped")
     else:
         sys.exit(__doc__)
     return 0
