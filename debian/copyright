@@ -4,7 +4,7 @@ Source: https://github.com/rdmitry0911/qdev-host
 
 Files: *
 Copyright: 2026 Dmitry R <rdmitry0911@gmail.com>
-License: GPL-2.0-or-later with qdev-host-plugin exception
+License: GPL-2.0-or-later WITH qdev-host-plugin-exception
 Comment: dbus/qdev-display1.xml is qdev-host's own description of the
  org.qemu.Display1 D-Bus interface for interoperability with QEMU; no file from
  QEMU is included.
@@ -13,7 +13,7 @@ Files: third_party/libvfio-user/*
 Copyright: 2020 Nutanix
 License: BSD-3-Clause
 
-License: GPL-2.0-or-later with qdev-host-plugin exception
+License: GPL-2.0-or-later WITH qdev-host-plugin-exception
  This program is free software; you can redistribute it and/or modify it under
  the terms of the GNU General Public License as published by the Free Software
  Foundation; either version 2 of the License, or (at your option) any later
@@ -47,13 +47,20 @@ License: GPL-2.0-or-later with qdev-host-plugin exception
  and inline functions they contain) does not by itself make that module a work
  based on qdev-host.
  .
+ The plugin API also includes the program interfaces qdev-host offers to other
+ programs: the functions of its Python modules installed in /usr/lib/qdev-host/pve
+ (for example qdev_tb.blk_attach) when a program imports and calls them, its
+ control sockets, its D-Bus interfaces and its command-line tools.
+ .
  An "independent module" is a module which is not derived from or based on
  qdev-host, other than by using the plugin API. This includes:
    - a plugin, a shared object that qdev-host loads through its plugin interface
      (for example uniq-vgpu.so or v-aux.so when built from sources that are not
      part of qdev-host), and
    - a library that a plugin, including a plugin that is part of qdev-host, links
-     or loads (for example QMetal's libmlapi.so).
+     or loads (for example QMetal's libmlapi.so), and
+   - a program that uses qdev-host only through these interfaces (for example
+     v-aux-usbd, which imports qdev_tb).
  Code taken from qdev-host other than through the plugin API is part of
  qdev-host, not of an independent module, and stays under the GNU General Public
  License.
