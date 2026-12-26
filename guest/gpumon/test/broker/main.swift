@@ -200,10 +200,11 @@ var refused = false
 do { try second.start() } catch Broker.StartError.alreadyRunning { refused = true } catch {}
 check(refused, "T5 a second broker refuses a live socket")
 
-// T9 while the broker holds the port, another opener is refused (TIOCEXCL; the test runs as a normal user)
-let other = open(devLink, O_RDWR | O_NOCTTY | O_NONBLOCK)
-check(other < 0 && errno == EBUSY, "T9 a second opener of the port gets EBUSY (fd \(other), errno \(errno))")
-if other >= 0 { close(other) }
+// T9 exclusivity is a qualification HOLD here, not a case: a macOS pty slave ignores TIOCEXCL (build guest probe
+// 2026-12-26: open, TIOCEXCL = 0, a second open by the same non-root user succeeds), so this double cannot show it. The real
+// AppleVirtIOConsole tty does refuse a second opener (VM 104 2026-12-26: the second user's 0.3 app was locked out with the
+// first holding the port); the 0.4 rollout gate checks it on VM 104 (a non-root open of the port fails with EBUSY).
+print("HOLD T9 TIOCEXCL exclusivity: not observable on a pty; VM 104 rollout gate")
 
 // T6 host silent: no_host after the timeout; then answers again
 host.set(silent: true)
@@ -228,13 +229,14 @@ check(ok(r8b), "T8 a new host behind the same path answers (got \(err(r8b)))")
 check(broker.stats().deviceOpens > opens8, "T8 the broker opened the port again (\(opens8) -> \(broker.stats().deviceOpens))")
 
 // T7 no port: no_port; logged once, not per question
+logLock.lock(); let logsBefore7 = logs.count; logLock.unlock()
 point(dir + "/absent")
 host.close()
 usleep(300_000)
 _ = ask(a)                                          // notices EOF of the old port
 let r7 = ask(a), r7b = ask(a)
 check(err(r7) == "no_port" && err(r7b) == "no_port", "T7 absent port: no_port (got \(err(r7)), \(err(r7b)))")
-logLock.lock(); let absentLogs = logs.filter { $0.contains("No such file") }.count; logLock.unlock()
+logLock.lock(); let absentLogs = logs[logsBefore7...].filter { $0.contains("No such file") }.count; logLock.unlock()
 check(absentLogs == 1, "T7 the absent port is logged once (\(absentLogs))")
 
 broker.stop()
