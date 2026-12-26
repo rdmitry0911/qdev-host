@@ -1,102 +1,15 @@
 // uniq-vgpu-gpumon.app: the host GPU's load in the menu bar, whole and for this guest (pve/uniq-vgpu-gpumon).
 // Asks uniq-vgpu-gpumon on the host once a second through the virtio-serial port org.uniq-vgpu.gpumon, which macOS shows
 // as /dev/cu.org.uniq-vgpu.gpumon; one JSON object a line. Read-only: it never sends anything but {"op":"stats"}.
+// 0.4: the port belongs to the LaunchDaemon uniq-vgpu-gpumond (broker.swift), which serves every logged-in user; this app
+// asks it through /var/run/org.uniq-vgpu.gpumon.sock (port.swift).
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
 
-let devicePath = ProcessInfo.processInfo.environment["UVGPU_GPUMON_PORT"] ?? "/dev/cu.org.uniq-vgpu.gpumon"
+let devicePath = "/dev/cu.org.uniq-vgpu.gpumon"
+let socketPath = ProcessInfo.processInfo.environment["UVGPU_GPUMON_SOCKET"] ?? defaultSocketPath
 let russian = Locale.preferredLanguages.first?.hasPrefix("ru") ?? false
 func T(_ ru: String, _ en: String) -> String { russian ? ru : en }
-
-// MARK: the host's port
-
-final class Port {
-    private let q = DispatchQueue(label: "org.uniq-vgpu.gpumon.port")
-    private var fd: Int32 = -1
-    private var source: DispatchSourceRead?
-    private var buf = Data()
-    private var seq = 0
-    private var waiting: [Int: ([String: Any]) -> Void] = [:]
-
-    var exists: Bool { FileManager.default.fileExists(atPath: devicePath) }
-
-    private func open() -> Bool {
-        if fd >= 0 { return true }
-        let f = Darwin.open(devicePath, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)
-        guard f >= 0 else { return false }
-        var t = termios()
-        // One reader at a time: another user's copy of the app may have it.
-        guard ioctl(f, TIOCEXCL) == 0, tcgetattr(f, &t) == 0 else { close(f); return false }
-        cfmakeraw(&t)
-        t.c_cflag |= tcflag_t(CLOCAL | CREAD)
-        tcsetattr(f, TCSANOW, &t)
-        fd = f
-        buf.removeAll()
-        let s = DispatchSource.makeReadSource(fileDescriptor: f, queue: q)
-        s.setEventHandler { [weak self] in self?.readable() }
-        s.setCancelHandler { close(f) }
-        source = s
-        s.resume()
-        _ = write(Data("\n".utf8))      // ends whatever a former writer left half written
-        return true
-    }
-
-    private func drop() {
-        source?.cancel(); source = nil; fd = -1
-        let w = waiting; waiting = [:]
-        for f in w.values { DispatchQueue.main.async { f(["ok": false, "error": "no_host"]) } }
-    }
-
-    private func readable() {
-        var b = [UInt8](repeating: 0, count: 65536)
-        let n = read(fd, &b, b.count)
-        if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-        guard n > 0 else { drop(); return }
-        buf.append(contentsOf: b[0..<n])
-        while let nl = buf.firstIndex(of: 10) {
-            let line = buf.subdata(in: buf.startIndex..<nl)
-            buf = buf.subdata(in: (nl + 1)..<buf.endIndex)
-            guard let m = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                  let re = m["re"] as? Int, let f = waiting.removeValue(forKey: re) else { continue }
-            DispatchQueue.main.async { f(m) }
-        }
-        if buf.count > 1 << 20 { buf.removeAll() }
-    }
-
-    private func write(_ d: Data) -> Bool {
-        var off = 0, tries = 0
-        while off < d.count {
-            let n = d.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + off, d.count - off) }
-            if n > 0 { off += n; continue }
-            if errno == EINTR { continue }
-            guard errno == EAGAIN, tries < 20 else { return false }
-            tries += 1; usleep(5_000)
-        }
-        return true
-    }
-
-    /// The answer comes on the main queue; none in `timeout` seconds: error "no_host". Never blocks the caller.
-    func ask(_ m: [String: Any], timeout: Double, _ done: @escaping ([String: Any]) -> Void) {
-        q.async {
-            self.seq += 1
-            let id = self.seq
-            var m = m; m["id"] = id
-            self.waiting[id] = done
-            guard self.open(), var d = try? JSONSerialization.data(withJSONObject: m) else {
-                if let f = self.waiting.removeValue(forKey: id) { DispatchQueue.main.async { f(["ok": false, "error": "no_port"]) } }
-                return
-            }
-            d.append(10)
-            if !self.write(d) {
-                self.drop()
-                return
-            }
-            self.q.asyncAfter(deadline: .now() + timeout) {
-                if let f = self.waiting.removeValue(forKey: id) { DispatchQueue.main.async { f(["ok": false, "error": "no_host"]) } }
-            }
-        }
-    }
-}
 
 // MARK: formatting
 
@@ -125,7 +38,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private lazy var view = MenuRows(menu: menu, quitTitle: T("Завершить", "Quit"))
-    private let port = Port()
+    private let port = Port(path: socketPath)
     private var last: [String: Any]?
     private var lastAt: Date?
     private var problem: String?
@@ -174,8 +87,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.last = r; self.lastAt = Date(); self.problem = nil
             } else {
                 switch r["error"] as? String ?? "" {
-                case "no_port": self.problem = self.port.exists ? T("Порт занят другой программой", "Another program has the port")
-                                                                : T("Нет порта \(devicePath)", "No port \(devicePath)")
+                case "no_port": self.problem = T("Нет порта \(devicePath)", "No port \(devicePath)")
+                case "port_busy": self.problem = T("Порт занят другой программой", "Another program has the port")
+                case "no_broker": self.problem = T("Служба GPUMON не запущена", "The GPUMON service is not running")
                 case "no_host": self.problem = T("Хост не отвечает", "The host does not answer")
                 case "no_vm": self.problem = T("Хост не знает эту VM", "The host does not know this VM")
                 case "no_data": self.problem = T("Хост ещё собирает данные", "The host has no sample yet")
