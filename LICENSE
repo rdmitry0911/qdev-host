@@ -1,7 +1,79 @@
-This project is licensed under the GNU General Public License, version 2 or
-(at your option) any later version (SPDX-License-Identifier: GPL-2.0-or-later).
+qdev-host
+Copyright (C) 2026 Dmitry R <rdmitry0911@gmail.com>
 
-dbus/dbus-display1.xml is the org.qemu.Display1 interface definition from the
-QEMU project (ui/dbus-display1.xml), GPL-2.0-or-later.
+SPDX-License-Identifier: GPL-2.0-or-later WITH qdev-host-plugin-exception
+(the exception identifier is a descriptive label of this project, not an SPDX
+list entry)
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation; either version 2 of the License, or (at your option) any later
+version, with the plugin and library exception below.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
 
 See https://www.gnu.org/licenses/old-licenses/gpl-2.0.html for the license text.
+
+
+Plugin and library exception
+----------------------------
+
+Linking qdev-host statically or dynamically with other modules, or loading
+other modules into it at run time, makes a combined work based on qdev-host.
+Thus, the terms and conditions of the GNU General Public License cover the
+whole combination.
+
+As a special exception, the copyright holder of qdev-host gives you permission
+to link qdev-host and its plugin API with independent modules, statically or
+dynamically, including loading them into the qdev-host process at run time
+(dlopen), regardless of the license terms of these independent modules, and to
+copy and distribute the resulting combination, and the independent modules,
+under terms of your choice, provided that you also meet, for each independent
+module, the terms and conditions of the license of that module, and that you
+follow the GNU General Public License for qdev-host itself (every part of the
+combination that is not an independent module, with its corresponding source).
+
+"The plugin API" means the header qdp.h and the other header files of qdev-host
+that a plugin includes in order to be loaded by qdev-host and to use the
+services qdev-host provides to it, and the interfaces described by them. Using
+these headers in an independent module (including the macros, type definitions
+and inline functions they contain) does not by itself make that module a work
+based on qdev-host.
+
+An "independent module" is a module which is not derived from or based on
+qdev-host, other than by using the plugin API. This includes:
+  - a plugin, a shared object that qdev-host loads through its plugin interface
+    (for example uniq-vgpu.so or v-aux.so when built from sources that are not
+    part of qdev-host), and
+  - a library that a plugin, including a plugin that is part of qdev-host, links
+    or loads (for example QMetal's libmlapi.so).
+Code taken from qdev-host other than through the plugin API is part of
+qdev-host, not of an independent module, and stays under the GNU General Public
+License.
+
+This exception applies to the code of qdev-host whose copyright is held by the
+copyright holder named above. It does not change the license of the
+third-party code in third_party/ (see below).
+
+If you modify qdev-host, you may extend this exception to your version of
+qdev-host, but you are not obliged to do so. If you do not wish to do so,
+delete this exception statement from your version.
+
+
+Other files
+-----------
+
+third_party/libvfio-user is a vendored copy of libvfio-user, Copyright (c) 2020
+Nutanix, under the BSD 3-Clause License (third_party/libvfio-user/LICENSE),
+with the local changes listed in third_party/libvfio-user/PATCHES. A binary
+distribution that contains it (for example libvfio-user.so.0 in the qdev-host
+package) must carry its copyright notice, list of conditions and disclaimer.
+
+dbus/qdev-display1.xml is qdev-host's own description of the org.qemu.Display1
+D-Bus interface, written for interoperability with QEMU's dbus display: the
+interface, member and argument names and type signatures are those of the wire
+protocol. It is part of qdev-host under the license above; qdev-host contains no
+file from the QEMU project. dbus/dbus-display1.{c,h} are generated from it at
+build time with GLib's gdbus-codegen.

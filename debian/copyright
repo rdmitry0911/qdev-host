@@ -4,12 +4,95 @@ Source: https://github.com/rdmitry0911/qdev-host
 
 Files: *
 Copyright: 2026 Dmitry R <rdmitry0911@gmail.com>
-License: GPL-2.0-or-later
-
-Files: dbus/dbus-display1.xml
-Copyright: QEMU Project developers
-License: GPL-2.0-or-later
+License: GPL-2.0-or-later with qdev-host-plugin exception
+Comment: dbus/qdev-display1.xml is qdev-host's own description of the
+ org.qemu.Display1 D-Bus interface for interoperability with QEMU; no file from
+ QEMU is included.
 
 Files: third_party/libvfio-user/*
 Copyright: 2020 Nutanix
 License: BSD-3-Clause
+
+License: GPL-2.0-or-later with qdev-host-plugin exception
+ This program is free software; you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation; either version 2 of the License, or (at your option) any later
+ version.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ .
+ Plugin and library exception
+ ----------------------------
+ .
+ Linking qdev-host statically or dynamically with other modules, or loading
+ other modules into it at run time, makes a combined work based on qdev-host.
+ Thus, the terms and conditions of the GNU General Public License cover the
+ whole combination.
+ .
+ As a special exception, the copyright holder of qdev-host gives you permission
+ to link qdev-host and its plugin API with independent modules, statically or
+ dynamically, including loading them into the qdev-host process at run time
+ (dlopen), regardless of the license terms of these independent modules, and to
+ copy and distribute the resulting combination, and the independent modules,
+ under terms of your choice, provided that you also meet, for each independent
+ module, the terms and conditions of the license of that module, and that you
+ follow the GNU General Public License for qdev-host itself (every part of the
+ combination that is not an independent module, with its corresponding source).
+ .
+ "The plugin API" means the header qdp.h and the other header files of qdev-host
+ that a plugin includes in order to be loaded by qdev-host and to use the
+ services qdev-host provides to it, and the interfaces described by them. Using
+ these headers in an independent module (including the macros, type definitions
+ and inline functions they contain) does not by itself make that module a work
+ based on qdev-host.
+ .
+ An "independent module" is a module which is not derived from or based on
+ qdev-host, other than by using the plugin API. This includes:
+   - a plugin, a shared object that qdev-host loads through its plugin interface
+     (for example uniq-vgpu.so or v-aux.so when built from sources that are not
+     part of qdev-host), and
+   - a library that a plugin, including a plugin that is part of qdev-host, links
+     or loads (for example QMetal's libmlapi.so).
+ Code taken from qdev-host other than through the plugin API is part of
+ qdev-host, not of an independent module, and stays under the GNU General Public
+ License.
+ .
+ This exception applies to the code of qdev-host whose copyright is held by the
+ copyright holder named above. It does not change the license of the
+ third-party code in third_party/.
+ .
+ If you modify qdev-host, you may extend this exception to your version of
+ qdev-host, but you are not obliged to do so. If you do not wish to do so,
+ delete this exception statement from your version.
+
+License: BSD-3-Clause
+ BSD 3-Clause License
+ .
+ Copyright (c) 2020, Nutanix
+ All rights reserved.
+ .
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+ .
+ 1. Redistributions of source code must retain the above copyright notice, this
+    list of conditions and the following disclaimer.
+ .
+ 2. Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+ .
+ 3. Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

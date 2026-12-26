@@ -791,4 +791,7 @@ third_party/       vendored libvfio-user (BSD-3-Clause), with the local patches 
 
 ## License
 
-GPL-2.0-or-later. `dbus/dbus-display1.xml` comes from QEMU (GPL-2.0-or-later).
+GPL-2.0-or-later with a plugin and library exception: plugins loaded by qdev-host
+and the libraries they link may be under licenses of their own (see `LICENSE`).
+`third_party/libvfio-user` is BSD-3-Clause (Nutanix). `dbus/qdev-display1.xml`
+is our own interop description of org.qemu.Display1; no QEMU file is included.
