@@ -143,8 +143,10 @@ host and v2 plugins rely on; an upstream build does not compile with the host (`
   DMA regions are removed (upstream removed them first, although its documentation
   says the context is cleaned up after the callback).
 
-`dbus/dbus-display1.xml` is QEMU's interface definition (Linux variant); the GDBus
-glue is generated at build time with `gdbus-codegen`.
+`dbus/qdev-display1.xml` is our own description of the org.qemu.Display1 wire
+interface (only the members qdev-host uses, with QEMU's names and signatures);
+the GDBus glue `dbus/dbus-display1.{c,h}` is generated from it at build time
+with `gdbus-codegen`.
 
 ## Run
 

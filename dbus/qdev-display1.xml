@@ -1,0 +1,195 @@
+<?xml version="1.0"?>
+<!--
+  qdev-host's description of the org.qemu.Display1 D-Bus wire interface, written
+  for interoperability with QEMU's dbus display and its clients.  It lists only
+  the interfaces, members and arguments qdev-host and its tools use; their names
+  and type signatures follow the wire protocol.  gdbus-codegen turns it into
+  dbus/dbus-display1.{c,h} (Makefile); ForceGVariant keeps byte-array payloads
+  as GVariants in the generated C API.
+  SPDX-License-Identifier: GPL-2.0-or-later WITH qdev-host-plugin-exception
+-->
+<node>
+  <interface name="org.qemu.Display1.VM">
+    <property name="Name" type="s" access="read"/>
+    <property name="UUID" type="s" access="read"/>
+    <property name="ConsoleIDs" type="au" access="read"/>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Console">
+    <method name="RegisterListener">
+      <arg type="h" name="listener" direction="in"/>
+    </method>
+    <method name="SetUIInfo">
+      <arg type="q" name="width_mm" direction="in"/>
+      <arg type="q" name="height_mm" direction="in"/>
+      <arg type="i" name="xoff" direction="in"/>
+      <arg type="i" name="yoff" direction="in"/>
+      <arg type="u" name="width" direction="in"/>
+      <arg type="u" name="height" direction="in"/>
+    </method>
+    <property name="Label" type="s" access="read"/>
+    <property name="Head" type="u" access="read"/>
+    <property name="Type" type="s" access="read"/>
+    <property name="Width" type="u" access="read"/>
+    <property name="Height" type="u" access="read"/>
+    <property name="DeviceAddress" type="s" access="read"/>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Keyboard">
+    <method name="Press">
+      <arg type="u" name="keycode" direction="in"/>
+    </method>
+    <method name="Release">
+      <arg type="u" name="keycode" direction="in"/>
+    </method>
+    <!-- not set by qdev-host; kept so clients that read it on our Keyboard find it -->
+    <property name="Modifiers" type="u" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Mouse">
+    <method name="Press">
+      <arg type="u" name="button" direction="in"/>
+    </method>
+    <method name="Release">
+      <arg type="u" name="button" direction="in"/>
+    </method>
+    <method name="SetAbsPosition">
+      <arg type="u" name="x" direction="in"/>
+      <arg type="u" name="y" direction="in"/>
+    </method>
+    <method name="RelMotion">
+      <arg type="i" name="dx" direction="in"/>
+      <arg type="i" name="dy" direction="in"/>
+    </method>
+    <property name="IsAbsolute" type="b" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Listener">
+    <method name="Scanout">
+      <arg type="u" name="width" direction="in"/>
+      <arg type="u" name="height" direction="in"/>
+      <arg type="u" name="stride" direction="in"/>
+      <arg type="u" name="pixman_format" direction="in"/>
+      <arg type="ay" name="data" direction="in">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <method name="Update">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+      <arg type="i" name="width" direction="in"/>
+      <arg type="i" name="height" direction="in"/>
+      <arg type="u" name="stride" direction="in"/>
+      <arg type="u" name="pixman_format" direction="in"/>
+      <arg type="ay" name="data" direction="in">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <method name="Disable"/>
+    <method name="MouseSet">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+      <arg type="i" name="on" direction="in"/>
+    </method>
+    <method name="CursorDefine">
+      <arg type="i" name="width" direction="in"/>
+      <arg type="i" name="height" direction="in"/>
+      <arg type="i" name="hot_x" direction="in"/>
+      <arg type="i" name="hot_y" direction="in"/>
+      <arg type="ay" name="data" direction="in">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Listener.Unix.Map">
+    <method name="ScanoutMap">
+      <arg type="h" name="handle" direction="in"/>
+      <arg type="u" name="offset" direction="in"/>
+      <arg type="u" name="width" direction="in"/>
+      <arg type="u" name="height" direction="in"/>
+      <arg type="u" name="stride" direction="in"/>
+      <arg type="u" name="pixman_format" direction="in"/>
+    </method>
+    <method name="UpdateMap">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+      <arg type="i" name="width" direction="in"/>
+      <arg type="i" name="height" direction="in"/>
+    </method>
+  </interface>
+
+  <interface name="org.qemu.Display1.Clipboard">
+    <method name="Register"/>
+    <method name="Unregister"/>
+    <method name="Grab">
+      <arg type="u" name="selection"/>
+      <arg type="u" name="serial"/>
+      <arg type="as" name="mimes"/>
+    </method>
+    <method name="Release">
+      <arg type="u" name="selection"/>
+    </method>
+    <method name="Request">
+      <arg type="u" name="selection"/>
+      <arg type="as" name="mimes"/>
+      <arg type="s" name="reply_mime" direction="out"/>
+      <arg type="ay" name="data" direction="out">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+
+  <interface name="org.qemu.Display1.Audio">
+    <method name="RegisterOutListener">
+      <arg type="h" name="listener" direction="in"/>
+    </method>
+    <method name="RegisterInListener">
+      <arg type="h" name="listener" direction="in"/>
+    </method>
+    <property name="NSamples" type="u" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="const"/>
+    </property>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+
+  <!-- Served by tools/display1-audio-test.py on the connection it registers. -->
+  <interface name="org.qemu.Display1.AudioOutListener">
+    <method name="Init">
+      <arg type="t" name="id" direction="in"/>
+      <arg type="y" name="bits" direction="in"/>
+      <arg type="b" name="is_signed" direction="in"/>
+      <arg type="b" name="is_float" direction="in"/>
+      <arg type="u" name="freq" direction="in"/>
+      <arg type="y" name="nchannels" direction="in"/>
+      <arg type="u" name="bytes_per_frame" direction="in"/>
+      <arg type="u" name="bytes_per_second" direction="in"/>
+      <arg type="b" name="be" direction="in"/>
+    </method>
+    <method name="Fini">
+      <arg type="t" name="id" direction="in"/>
+    </method>
+    <method name="SetEnabled">
+      <arg type="t" name="id" direction="in"/>
+      <arg type="b" name="enabled" direction="in"/>
+    </method>
+    <method name="SetVolume">
+      <arg type="t" name="id" direction="in"/>
+      <arg type="b" name="mute" direction="in"/>
+      <arg type="ay" name="volume" direction="in">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <method name="Write">
+      <arg type="t" name="id" direction="in"/>
+      <arg type="ay" name="data" direction="in">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+    </method>
+    <property name="Interfaces" type="as" access="read"/>
+  </interface>
+</node>
