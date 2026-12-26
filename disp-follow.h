@@ -15,9 +15,17 @@
  *     attached; "err no-slot":
  *     status no-slot, the lease closed, logged once, nothing more until the owner or the connection changes; any other
  *     refusal: status attach-refused, the lease closed, retried at the next change or hotplug event;
- *   - inactive or disconnected: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is
- *     closed (status idle).  U4 lit nothing on the leased CRTC; U6b-2's frames do, so every lease close puts it off
- *     first (the lease close, below).
+ *   - inactive: "display <k> detach" if attached (the guest sees a real disconnect), then the lease is closed (status
+ *     idle).  U4 lit nothing on the leased CRTC; U6b-2's frames do, so every lease close puts it off first (the lease
+ *     close, below);
+ *   - D-DISP-HPD-SLEEP-01 F-A (owner ruling 2026-12-26 «1 - A», replacing L118 4.3's "disconnected: detach"): active
+ *     and disconnected while attached: NO detach - the guest display stays attached (the reference host changes a
+ *     guest display only at its client's request: PG detachDisplay:port: only from -[_PGDisplay unplug]/dealloc; the VZ
+ *     VM service unplugs only in its client's remove and reconfigure handlers and has no physical-display input); its
+ *     frames stop and the lease is closed (status attached).  Connected again: lease and probe as usual; the same
+ *     attach line is the same display (no guest event), another one is a "display <k> detach" and "display <k> attach"
+ *     back to back in that pass (the reference's reconfigure shape).  Disconnected while not attached, or with a detach
+ *     owed: as inactive.
  *   U4 R2 (QMAC 20261207T163236Z):
  *   - a held lease is checked at every active pass (GET_LEASE lists its objects; a revoked lease, or one whose owner is
  *     no longer the device's master, does not): a lost lease is closed and acquired again, probed and attached again,
@@ -39,7 +47,7 @@
  *   4. the reply of each request the pass makes, in order: an owed detach, then "panel lease", then "display <k> attach",
  *      each only after the one before it succeeded (one pass may make all three): ok / err-kind / malformed / timeout /
  *      transport or no reply.
- *   Inactive or disconnected: an attach becomes an owed detach; the owed detach is sent (acknowledged: cleared; any
+ *   Inactive, or disconnected while not held by F-A (above): an attach becomes an owed detach; the owed detach is sent (acknowledged: cleared; any
  *     other outcome: still owed, retried at every inactive pass); the lease is closed after that attempt; idle.  A
  *     reactivation attaches nothing before the owed detach is acknowledged.
  *   Active, lease lost: the fd is closed in that pass, whatever is owed; an attach becomes an owed detach.

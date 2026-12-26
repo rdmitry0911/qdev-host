@@ -27,6 +27,11 @@ struct disp {
                                        * yet read ("display <k> status"); attached stays true meanwhile (every removal
                                        * rule treats it as attached) */
     bool status_said;                 /* SLOT-REPLAY-REFUSED log latch: one line per failed-status streak */
+    bool sink_held;                   /* D-DISP-HPD-SLEEP-01 F-A (owner ruling 2026-12-26 «1 - A»): attached, and the
+                                       * monitor is not connected; the guest display stays attached (no detach) until
+                                       * the monitor is back, the owner changes or this process exits */
+    char *att_line;                   /* F-A: the acknowledged attach line (the guest's descriptor), compared when the
+                                       * monitor is back; NULL while nothing is attached */
     bool detach_owed;                 /* U4 R2: a "display <k> detach" not yet acknowledged (a refused or unanswered
                                        * detach, an unanswered attach, an attach of a lost lease): nothing new is
                                        * attached before it is */
@@ -159,6 +164,12 @@ static uint32_t grant_crtc(int lfd, const char *reply)
     return id;
 }
 
+static void forget_attach(disp_t *d)   /* F-A: the guest display is no longer attached by this process */
+{
+    d->sink_held = false;
+    free(d->att_line);
+    d->att_line = NULL;
+}
 /* "display <k> detach" if attached or owed (an unacknowledged one stays owed), then the lease closed at once, its CRTC
  * put off first (U6b-2: lease_close) */
 static void go_idle(disp_t *d, const char *why)
@@ -167,6 +178,7 @@ static void go_idle(disp_t *d, const char *why)
         d->attached = false;
         d->detach_owed = true;
     }
+    forget_attach(d);
     d->kept = false;                  /* SLOT-REPLAY-REFUSED: the owed detach withdraws a kept attach */
     if (d->detach_owed && send_detach(d, why)) d->detach_owed = false;
     if (d->lfd >= 0) {
@@ -329,12 +341,14 @@ static disp_status_t kept_check(disp_t *d)
             d->status = DISP_ATTACHED;
         } else if (!strcmp(w, "refused")) {
             d->attached = false;
+            forget_attach(d);
             d->status = DISP_ATTACH_REFUSED;
             lease_close(d, disp_status_name(d->status));
             DLOG(d, "%s: the kept attach was refused when the device recovered: lease closed, retried at the next "
                  "hotplug event", disp_status_name(d->status));
         } else {
             DLOG(d, "the kept attach has no outcome at the gpu0r: reconciled by a detach before anything else");
+            forget_attach(d);
             d->attached = false;
             d->detach_owed = true;
             d->probe_due = true;
@@ -347,6 +361,33 @@ static disp_status_t kept_check(disp_t *d)
     d->status_said = true;
     block(d, disp_now(d));
     return d->status;
+}
+
+/* D-DISP-HPD-SLEEP-01 F-A (owner ruling 2026-12-26 «1 - A»; analysis apple-virgl _display/ANALYSIS-VM104-DISPLAY-
+ * FREEZE-20261226.md section 10): the monitor's connection is not the guest's display set.  The reference host changes a
+ * guest display only at its client's request: arm64e 25G83 ParavirtualizedGraphics detachDisplay:port: is reached only
+ * from -[_PGDisplay unplug]/dealloc, and the VZ VM service 25C56 (arm64e) unplugs only in its client's remove and
+ * reconfigure handlers (the reconfigure: unplug, newDisplayWithDescriptor and setModeList back to back in one block); it
+ * has no physical-display input.  So a monitor that disconnects (a TV in standby drops HPD) while attached keeps the
+ * guest display attached: its frames stop and the lease closes (as before), no "display <k> detach" is sent.  When it is
+ * connected again, the lease and the probe run again; the same attach line means the same display (no guest event),
+ * another one is attached by a detach and an attach back to back in that pass (the reference's reconfigure shape). */
+static void hold_sink(disp_t *d)
+{
+    if (!d->sink_held)
+        DLOG(d, "disconnected: display %u stays attached (F-A: the monitor's connection is not the guest's display set)",
+             d->slot);
+    d->sink_held = true;
+    if (d->lfd >= 0) {
+        lease_close(d, "disconnected");
+        DLOG(d, "disconnected: lease closed");
+    }
+    if (!d->kept) d->status = DISP_ATTACHED;
+    d->first_fail = -1;
+    d->next_lease = 0;
+    d->probe_due = false;
+    d->hotplug_pending = false;
+    d->waiting_said = d->empty_said = false;
 }
 
 /* One pass of the state machine of disp-follow.h, in its order: (1) observe activity and connection; (2) observe the
@@ -363,6 +404,10 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
     if (!d->have_view || active != d->was_active || connected != d->was_connected)
         DLOG(d, "%s, %s", active ? "active (display-owner names this VM)" : "inactive", connected ? "connected" : "not connected");
     d->have_view = true; d->was_active = active; d->was_connected = connected;
+    if (active && !connected && d->attached && !d->detach_owed) {
+        hold_sink(d);
+        return d->status;
+    }
     if (!active || !connected) {
         go_idle(d, active ? "disconnected" : "the panel is not with this VM");
         /* U4 R8 (QMAC 20261207T191124Z finding 1): an owed detach still unacknowledged after this pass's attempt is
@@ -392,6 +437,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
             d->attached = false;
             d->detach_owed = true;
         }
+        forget_attach(d);
         d->kept = false;
         lease_close(d, "lease lost");
         d->status = DISP_IDLE;
@@ -422,7 +468,7 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
         d->status = DISP_IDLE;
     }
     if (d->kept) return kept_check(d);
-    if (d->attached) return d->status;
+    if (d->attached && !d->sink_held) return d->status;
     if (d->lfd < 0) {
         if (disp_now(d) < d->next_lease) return d->status;
         char line[64], reply[PANEL_REPLY_MAX];
@@ -487,9 +533,41 @@ static disp_status_t step_pass(disp_t *d, bool hotplug)
     d->empty_said = false;
     char *line = attach_line(d, p);
     free(p);
+    if (d->sink_held && d->attached) {
+        if (!line) {                      /* no descriptor to compare: still held, probed again after DISP_POLL_MS */
+            d->probe_due = true;
+            block(d, disp_now(d));
+            return d->status;
+        }
+        if (d->att_line && !strcmp(line, d->att_line)) {
+            DLOG(d, "connected again: the same display (its attach line unchanged): no guest event");
+            free(line);
+            d->sink_held = false;
+            d->status = d->kept ? DISP_ATTACH_KEPT : DISP_ATTACHED;
+            return d->status;
+        }
+        DLOG(d, "connected again with another descriptor: display %u detached and attached back to back", d->slot);
+        d->attached = false;
+        d->kept = false;
+        forget_attach(d);
+        if (!send_detach(d, "reconfigure")) {
+            /* the owed detach rule (U4 R2): nothing is attached before it is acknowledged */
+            d->detach_owed = true;
+            d->probe_due = true;
+            d->status = DISP_IDLE;
+            free(line);
+            block(d, disp_now(d));
+            return d->status;
+        }
+    }
     char reply[PANEL_REPLY_MAX] = "";
     int r = line ? panel_request(d->control, line, reply, sizeof(reply), DISP_REQUEST_MS) : -ENOMEM;
     DLOG(d, "%s: %s", line ? line : "display attach", r ? strerror(-r) : reply);
+    if (r == 0 && !strncmp(reply, "ok", 2)) {    /* F-A: the guest's descriptor, compared when the monitor is back */
+        free(d->att_line);
+        d->att_line = line;
+        line = NULL;
+    }
     free(line);
     if (r == 0 && !strncmp(reply, "ok kept ", 8)) {
         /* SLOT-REPLAY-REFUSED: the gpu0r kept it (its device is stopped); its outcome is read at the next passes */

@@ -27,7 +27,15 @@
  *   DF-01 owner = this VM and connected: one "panel lease HDMI-A-1", a probe on the lessee's fd, one
  *         "display 1 attach ..." with the guest list, mm, serial and name; status attached
  *   DF-02 the owner changes to another VM: "display 1 detach", then the lease closed; status idle; no lease asked
- *   DF-03 the connector disconnects (a hotplug event): detach, lease closed
+ *   DF-03 (owner ruling 2026-12-26 «1 - A», D-DISP-HPD-SLEEP-01 F-A; replaces "detach, lease closed") the connector
+ *         disconnects (a hotplug event) while attached: no detach (the guest display stays attached), the lease closed;
+ *         a second disconnected pass changes nothing
+ *   DF-54 (F-A) the same monitor connects again (identical probe): a new lease and probe, no detach and no second
+ *         attach; status attached on the new lease
+ *   DF-55 (F-A) it connects again with another descriptor: exactly one detach immediately followed by one attach in the
+ *         same pass (the reference's reconfigure shape: VZ unplug + newDisplay + setModeList in one block), the new
+ *         descriptor attached
+ *   DF-56 (F-A) the owner changes while the guest display is held without its monitor: one detach, status idle
  *   DF-04 a connect while another VM owns the panel: nothing asked
  *   DF-05 "err no-slot": status no-slot, the lease closed, no further request until the owner changes
  *   DF-06 the lease refused: retried every 20 ms for 3 s, then every 1 s; the next grant attaches
@@ -704,17 +712,64 @@ int main(void)
               "lease closed no grant is reported (%d); the next lease's grant: serial %llu (expected 2), lessor pid %d, "
               "pidfd %d", no_grant15, (unsigned long long)g.serial, (int)g.lessor_pid, g.lessor_pidfd);
     }
-    /* DF-03 */
+    /* DF-03 (owner ruling «1 - A»: F-A) */
     set_status("disconnected");
     st = disp_step(d, 1000, true);
-    CHECK(G.detaches == 2 && disp_lease_fd(d) < 0 && st == DISP_IDLE, "DF-03 disconnected: detach (%d), lease closed, "
-          "status %s", G.detaches, disp_status_name(st));
+    const int leases03 = G.leases;
+    disp_status_t st03b = disp_step(d, 1250, false);
+    CHECK(G.detaches == 1 && disp_lease_fd(d) < 0 && st == DISP_ATTACHED && st03b == DISP_ATTACHED &&
+          G.leases == leases03 && G.detaches == 1, "DF-03 disconnected: no detach (%d), lease closed (fd %d), the guest "
+          "display kept (status %s, then %s), no lease asked while disconnected (%d)", G.detaches, disp_lease_fd(d),
+          disp_status_name(st), disp_status_name(st03b), G.leases - leases03);
+    /* DF-54 */
+    {
+        const int probes = P.probes, attaches = G.attaches;
+        set_status("connected");
+        st = disp_step(d, 1500, true);
+        CHECK(G.leases == leases03 + 1 && P.probes == probes + 1 && disp_lease_fd(d) >= 0 && G.attaches == attaches &&
+              G.detaches == 1 && st == DISP_ATTACHED, "DF-54 the same monitor back: a new lease (%d) and probe (%d), no "
+              "attach (%d) and no detach (%d), status %s", G.leases - leases03, P.probes - probes, G.attaches - attaches,
+              G.detaches - 1, disp_status_name(st));
+    }
     /* DF-11 */
-    set_status("connected");
-    st = disp_step(d, 1100, true);
     int dets = G.detaches;
     disp_free(d);
     CHECK(st == DISP_ATTACHED && G.detaches == dets + 1, "DF-11 freed while attached: detach (%d -> %d)", dets, G.detaches);
+
+    /* DF-55 (F-A) */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    st = disp_step(d, 0, false);
+    set_status("disconnected");
+    disp_step(d, 250, true);
+    P.mm_w = 700;                                   /* the monitor comes back with another descriptor */
+    set_status("connected");
+    {
+        const int lines0 = G.nlines, det0 = G.detaches, att0 = G.attaches;
+        st = disp_step(d, 500, true);
+        char want55[512];
+        snprintf(want55, sizeof(want55), "display 1 attach %s mm=700x340 serial=16909060 name=DELL%%20U2720Q",
+                 kExpectedModes);
+        const int det = nth_line("display 1 detach"), att = nth_line("display 1 attach");
+        CHECK(G.detaches == det0 + 1 && G.attaches == att0 + 1 && det >= lines0 && att == det + 1 &&
+              !strcmp(G.last_attach, want55) && st == DISP_ATTACHED, "DF-55 another descriptor: one detach (%d) then "
+              "one attach (%d) in the same pass, back to back (lines %d, %d from %d): '%s', status %s",
+              G.detaches - det0, G.attaches - att0, det, att, lines0, G.last_attach, disp_status_name(st));
+    }
+    disp_free(d);
+
+    /* DF-56 (F-A) */
+    reset_gpu(); monitor(); set_owner("101"); set_status("connected");
+    d = disp_new(&cfg);
+    disp_step(d, 0, false);
+    set_status("disconnected");
+    disp_step(d, 250, true);
+    set_owner("102");
+    st = disp_step(d, 500, false);
+    CHECK(G.detaches == 1 && st == DISP_IDLE && disp_lease_fd(d) < 0, "DF-56 held without its monitor, the owner "
+          "changes: one detach (%d), status %s", G.detaches, disp_status_name(st));
+    disp_free(d);
+    CHECK(G.detaches == 1, "DF-56 freed after that: no second detach (%d)", G.detaches);
 
     /* DF-05 */
     reset_gpu(); monitor(); set_owner("101"); set_status("connected");
