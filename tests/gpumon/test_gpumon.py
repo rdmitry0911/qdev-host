@@ -565,20 +565,45 @@ class PortTest(unittest.TestCase):
     def table(self, chardevs, devices):
         return {"qmp_capabilities": {}, "query-chardev": {"return": chardevs},
                 "qom-list": {"return": [{"name": n, "type": f"child<{t}>"} for n, t in devices] + [{"name": "type", "type": "string"}]},
-                "chardev-add": {}, "device_add": {}, "device_del": {}, "chardev-remove": {}}
+                "chardev-add": {}, "device_add": {}, "device_del": {}, "chardev-remove": {}, "qom-get": {"return": 31}}
 
     def test_adds_port_on_the_serial_controller(self):
         q = FakeQmp(self.qmp, self.table([{"label": "qga0"}], [("qga0", "virtio-serial-pci"), ("vaux-xhci", "qemu-xhci")]))
         self.assertTrue(G.make_port(self.qmp, "/run/uniq-vgpu-gpumon/104.sock"))
         q.close()
         names = [c for c, _ in q.cmds]
-        self.assertEqual(names, ["qmp_capabilities", "qom-list", "query-chardev", "chardev-add", "device_add"])
+        self.assertEqual(names, ["qmp_capabilities", "qom-list", "query-chardev", "qom-get", "chardev-add", "device_add"])
+        self.assertEqual(dict(q.cmds)["qom-get"], {"path": "/machine/peripheral/qga0", "property": "max_ports"})
         add = dict(q.cmds)["chardev-add"]
         self.assertEqual(add["id"], "uvgpu-gpumon")
         self.assertEqual(add["backend"], {"type": "socket", "data": {"addr": {"type": "unix", "data": {
             "path": "/run/uniq-vgpu-gpumon/104.sock"}}, "server": True, "wait": False}})
         self.assertEqual(dict(q.cmds)["device_add"], {"driver": "virtserialport", "id": "uvgpu-gpumon-port", "bus": "qga0.0",
-                                                      "chardev": "uvgpu-gpumon", "name": "org.uniq-vgpu.gpumon"})
+                                                      "chardev": "uvgpu-gpumon", "name": "org.uniq-vgpu.gpumon", "nr": 30})
+
+    def test_pinned_id_is_the_controllers_last(self):
+        # AppleVirtIOConsole binds the /dev name to the port id at its first PORT_NAME for the whole boot (it ignores
+        # PORT_REMOVE): a fixed id keeps a re-add on the slot of the guest's existing node.
+        t = self.table([], [("qsm-direct-serial", "virtio-serial-pci")])
+        t["qom-get"] = {"return": 8}
+        q = FakeQmp(self.qmp, t)
+        self.assertTrue(G.make_port(self.qmp, "/x.sock"))
+        q.close()
+        self.assertEqual(dict(q.cmds)["qom-get"]["path"], "/machine/peripheral/qsm-direct-serial")
+        self.assertEqual(dict(q.cmds)["device_add"]["nr"], 7)
+        self.assertEqual(dict(q.cmds)["device_add"]["bus"], "qsm-direct-serial.0")
+
+    def test_unreadable_max_ports_refuses_without_changes(self):
+        for ans in ({"error": {"class": "GenericError", "desc": "Property 'max_ports' not found"}}, {"return": 1}):
+            t = self.table([], [("qga0", "virtio-serial-pci")])
+            t["qom-get"] = ans
+            q = FakeQmp(self.qmp, t)
+            with self.assertRaises(G.QmpError):
+                G.make_port(self.qmp, "/x.sock")
+            q.close()
+            os.unlink(self.qmp)
+            self.assertNotIn("chardev-add", [c for c, _ in q.cmds])
+            self.assertNotIn("device_add", [c for c, _ in q.cmds])
 
     def test_present_port_is_left_alone(self):
         q = FakeQmp(self.qmp, self.table([{"label": "uvgpu-gpumon"}], [("qga0", "virtio-serial-pci"),
@@ -636,6 +661,60 @@ class PortTest(unittest.TestCase):
             with self.assertRaisesRegex(G.QmpError, "chardev is busy"):
                 G.drop_port(self.qmp)
         self.assertEqual(sum(cmd == "chardev-remove" for cmd, _ in q.cmds), 20)
+
+
+class DetachTest(unittest.TestCase):
+    """detach keeps the port by default; --unplug removes it (the guest keeps its node until it reboots)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.qmp = os.path.join(self.td.name, "104.qmp")
+        self.state = {"chr": [{"label": "uvgpu-gpumon"}], "dev": [("qsm-direct-serial", "virtio-serial-pci"),
+                                                                    ("uvgpu-gpumon-port", "virtserialport")]}
+        st = self.state
+
+        def remove(a):
+            st["chr"] = []
+            return {}
+
+        def delete(a):
+            st["dev"] = [d for d in st["dev"] if d[0] != a["id"]]
+            return {}
+        self.q = FakeQmp(self.qmp, {
+            "qmp_capabilities": {}, "query-chardev": lambda a: {"return": st["chr"]},
+            "qom-list": lambda a: {"return": [{"name": n, "type": f"child<{t}>"} for n, t in st["dev"]]},
+            "device_del": delete, "chardev-remove": remove})
+        host = types.SimpleNamespace(vms=lambda: {"104": {"qmp": self.qmp}})
+        self.patches = [patch.object(G, "load_conf", lambda: dict(G.DEFAULTS)), patch.object(G, "Host", lambda conf: host)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.q.close()
+        self.td.cleanup()
+
+    def test_detach_keeps_the_port(self):
+        with patch("builtins.print") as pr:
+            self.assertEqual(G.main(["uniq-vgpu-gpumon", "detach", "104"]), 0)
+        names = [c for c, _ in self.q.cmds]
+        self.assertNotIn("device_del", names)
+        self.assertNotIn("chardev-remove", names)
+        self.assertIn("kept (chardev present, port present)", pr.call_args[0][0])
+
+    def test_detach_unplug_removes_port_and_chardev(self):
+        with patch("builtins.print") as pr:
+            self.assertEqual(G.main(["uniq-vgpu-gpumon", "detach", "104", "--unplug"]), 0)
+        names = [c for c, _ in self.q.cmds]
+        self.assertLess(names.index("device_del"), names.index("chardev-remove"))
+        self.assertEqual(self.state["chr"], [])
+        self.assertIn("until it reboots", pr.call_args[0][0])
+
+    def test_detach_unknown_flag_changes_nothing(self):
+        with self.assertRaises(SystemExit):
+            G.main(["uniq-vgpu-gpumon", "detach", "104", "--force"])
+        self.assertEqual(self.q.cmds, [])
 
 
 class LinkTest(unittest.TestCase):
