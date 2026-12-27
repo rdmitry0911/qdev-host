@@ -406,23 +406,28 @@ out:
  * panel's CRTC next to our primary: two cursors.  Kept: the CRTC's primary plane (primary_plane; when that is not
  * identifiable, every primary-type plane - our present replaces the primary's fb in this take).  Our own cursor is never
  * up at a take (kms_release clears it; cursor_sync does not run in standby): cursor_sync sets it again after the present.
- * Switching a plane off needs no modeset (flags 0, blocking).  No foreign plane: no commit and no line. */
-static void foreign_planes_off(kms_t *k)
+ * Switching a plane off needs no modeset (flags 0, blocking).  No foreign plane: no commit and no line.
+ * PANEL-LEASE-FOREIGN-PLANES-02 (coordinator 2026-12-27): the same for the CRTC kms_lease is about to lease (the lessor,
+ * top-level master, owns it until the grant; debugfs 20261227T202007Z: kwin's plane 104 stayed on the HDMI lessee's
+ * CRTC 111) - there `own` is false: every primary-type plane is kept (the lessee's mode set rebinds that CRTC's primary;
+ * which plane that is, is the kernel's knowledge) and the lease proceeds on a refusal.
+ * what: the line's step ("panel take", "lease HDMI-A-1"); goes_on: what proceeds on a refusal ("take", "lease"). */
+static void foreign_planes_off(kms_t *k, uint32_t crtc, bool own, const char *what, const char *goes_on)
 {
     int r = drmSetClientCap(k->fd, DRM_CLIENT_CAP_ATOMIC, 1);
     if (r < 0) {
-        LOG("%s %s: panel take: no atomic modesetting (%s): planes another master left on CRTC %u are not checked",
-            k->card, k->conn_name, strerror(drm_err(r)), k->crtc_id);
+        LOG("%s %s: %s: no atomic modesetting (%s): planes another master left on CRTC %u are not checked",
+            k->card, k->conn_name, what, strerror(drm_err(r)), crtc);
         return;
     }
     k->atomic_cap = true;                          /* as scaled_commit: universal planes are on for this file from now on */
     drmModePlaneRes *pr = drmModeGetPlaneResources(k->fd);
     if (!pr) {
-        LOG("%s %s: panel take: the plane list is not readable (%s): planes another master left on CRTC %u are not checked",
-            k->card, k->conn_name, strerror(errno), k->crtc_id);
+        LOG("%s %s: %s: the plane list is not readable (%s): planes another master left on CRTC %u are not checked",
+            k->card, k->conn_name, what, strerror(errno), crtc);
         return;
     }
-    const uint32_t keep = primary_plane(k);
+    const uint32_t keep = own ? primary_plane(k) : 0;
     uint32_t *ids = calloc(pr->count_planes ? pr->count_planes : 1, sizeof(uint32_t));
     char names[256] = "";
     size_t nl = 0;
@@ -430,7 +435,7 @@ static void foreign_planes_off(kms_t *k)
     for (uint32_t i = 0; ids && i < pr->count_planes; i++) {
         drmModePlane *p = drmModeGetPlane(k->fd, pr->planes[i]);
         if (!p) continue;
-        const bool ours_crtc = p->crtc_id == k->crtc_id;
+        const bool ours_crtc = p->crtc_id == crtc;
         drmModeFreePlane(p);
         if (!ours_crtc || pr->planes[i] == keep) continue;
         uint64_t type = DRM_PLANE_TYPE_OVERLAY;
@@ -456,11 +461,11 @@ static void foreign_planes_off(kms_t *k)
     if (req) drmModeAtomicFree(req);
     free(ids);
     if (e)
-        LOG("%s %s: panel take: switching off %d plane(s) another master left on CRTC %u (%s) refused: %s; they stay visible, "
-            "the take proceeds", k->card, k->conn_name, n, k->crtc_id, names, strerror(e));
+        LOG("%s %s: %s: switching off %d plane(s) another master left on CRTC %u (%s) refused: %s; they stay visible, "
+            "the %s proceeds", k->card, k->conn_name, what, n, crtc, names, strerror(e), goes_on);
     else
-        LOG("%s %s: panel take: %d plane(s) another master left on CRTC %u switched off (%s)", k->card, k->conn_name, n,
-            k->crtc_id, names);
+        LOG("%s %s: %s: %d plane(s) another master left on CRTC %u switched off (%s)", k->card, k->conn_name, what, n,
+            crtc, names);
 }
 
 /* the mode set that starts (or re-places) zero-copy: SETCRTC straight to the slot's fb, or with f (KMS-ZC-SCALE) the
@@ -1326,7 +1331,7 @@ int kms_take(kms_t *k)
         k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
         k->took = true;
     }
-    foreign_planes_off(k);                         /* PANEL-TAKE-FOREIGN-PLANES-01: the CRTC's full plane state is ours */
+    foreign_planes_off(k, k->crtc_id, true, "panel take", "take");   /* PANEL-TAKE-FOREIGN-PLANES-01: all of its planes ours */
     connector_dpms_on(k);
     LOG("%s %s: panel taken (DRM master)", k->card, k->conn_name);
     return 0;
@@ -1512,6 +1517,11 @@ int kms_lease(kms_t *k, const char *name, kms_lease_info_t *info)
         if (!leased) crtc = id;
     }
     if (!crtc) { r = -ENOSPC; goto out; }
+    {   /* PANEL-LEASE-FOREIGN-PLANES-02: the CRTC is handed over with no plane another master left on it */
+        char what[48];
+        snprintf(what, sizeof(what), "lease %s", name);
+        foreign_planes_off(k, crtc, false, what, "lease");
+    }
     /* fill_object_idr adds a leased CRTC's own primary and cursor planes only while the lessor's universal planes are
      * off (with them on, validate_lease wants the planes listed, and which plane is that CRTC's primary is the kernel's
      * knowledge): an atomic sink clears the cap for the call (drm_setclientcap: independent of ATOMIC) */

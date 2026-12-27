@@ -142,9 +142,21 @@ static void kp_lev(char op, uint32_t id)
     __atomic_store_n(&M->lev[i].op, op, __ATOMIC_SEQ_CST);
 }
 static const char *kp_ctl_probe;   /* panel-handover-test: this process's control socket (kpt_ctl_probe) */
+/* PANEL-LEASE-FOREIGN-PLANES-02: the card's planes beyond the CRTCs' own (as the A16's DPU virtual planes: any plane
+ * can drive any CRTC; debugfs 20261227T202007Z) - 64 an overlay and 70 a cursor-type plane that is no CRTC's
+ * crtc->cursor, both possible on every CRTC - and what other masters left bound (fb 4321, no owner file).  Kept per
+ * process (panel-handover-test's instances each see none bound). */
+struct kp_planes {
+    int atomic;                 /* the sink file's DRM_CLIENT_CAP_ATOMIC */
+    uint32_t bound[128];        /* plane id -> the CRTC another master left it on (0: none) */
+    int disable_errno;          /* refuse the disable-only commit (after its checks) */
+    int n_disable, n_disable_ok, other_commit, at_lev;   /* at_lev: M->nlev when the last disable was acknowledged */
+};
+static struct kp_planes KPL;
 static void kp_reset(void)
 {
     memset(M, 0, sizeof(*M));
+    memset(&KPL, 0, sizeof(KPL));
     M->holder = M->last = M->scan = M->refuse_set = M->refuse_setcrtc = M->refuse_drop = -1;
     M->refuse_crtc_off = M->refuse_cursor_clear = M->slow_setcrtc = -1;
     M->slow_id = -1;
@@ -234,6 +246,15 @@ static int kp_other_crtc(int fd, uint32_t crtc, uint32_t fb)
 #define drmModeCreateLease t_drmModeCreateLease
 #define drmModeRevokeLease t_drmModeRevokeLease
 #define drmModeListLessees t_drmModeListLessees
+/* PANEL-LEASE-FOREIGN-PLANES-02: the planes and the disable-only atomic commit (doubles below the include) */
+#define drmModeGetPlaneResources t_drmModeGetPlaneResources
+#define drmModeGetPlane t_drmModeGetPlane
+#define drmModeObjectGetProperties t_drmModeObjectGetProperties
+#define drmModeGetProperty t_drmModeGetProperty
+#define drmModeAtomicAlloc t_drmModeAtomicAlloc
+#define drmModeAtomicFree t_drmModeAtomicFree
+#define drmModeAtomicAddProperty t_drmModeAtomicAddProperty
+#define drmModeAtomicCommit t_drmModeAtomicCommit
 #define KCT_MASTER_HOOK(fd, op) kp_master_hook(fd, op)
 #define KCT_IS_MASTER(fd) (M->holder == kp_ident(fd))   /* L177 KMS-NOPROBE-01 R2: whose GETCONNECTOR is a forced probe */
 #define KCT_SET_MASTER_HOOK(fd) kp_set_master(fd)
@@ -293,6 +314,98 @@ static void kp_connector(void *cv)
  * too), drm_auth.c drm_is_current_master (a lessee is master only while its lessor is). */
 static uint32_t kp_primary_of(uint32_t crtc) { return crtc == 37 ? 50 : crtc == 39 ? 56 : crtc == 41 ? 58 : 0; }
 static uint32_t kp_cursor_of(uint32_t crtc) { return crtc == 37 ? 60 : crtc == 39 ? 62 : 0; }
+/* PANEL-LEASE-FOREIGN-PLANES-02: the planes.  Oracle: Linux v7.3 drm_plane.c (GETPLANERESOURCES lists cursor and primary
+ * planes only with universal planes on; GETPLANE crtc_id/fb_id = the plane's current state), drm_atomic_uapi.c /
+ * drm_atomic.c drm_atomic_plane_check (CRTC_ID without FB_ID or FB_ID without CRTC_ID: EINVAL; both 0 = disabled; no
+ * modeset needed; all or nothing; DRM_MASTER and the client cap ATOMIC required).  A CRTC's own primary is bound while
+ * that CRTC scans (37: the sink's frame, 39/41: M->lit); its own cursor 60 while the sink's cursor buffer is bound; any
+ * plane may also hold another master's fb (KPL.bound, fb 4321). */
+enum { KP_PR_TYPE = 700, KP_PR_FB_ID, KP_PR_CRTC_ID };
+static const uint32_t kp_planes[] = { 50, 56, 58, 60, 62, 64, 70 };
+#define KP_NPLANES ((int)(sizeof(kp_planes) / sizeof(kp_planes[0])))
+static uint64_t kp_plane_type(uint32_t id)
+{
+    return id == 50 || id == 56 || id == 58 ? DRM_PLANE_TYPE_PRIMARY : id == 64 ? DRM_PLANE_TYPE_OVERLAY : DRM_PLANE_TYPE_CURSOR;
+}
+static uint32_t kp_plane_crtc(uint32_t id)
+{
+    if (id < 128 && KPL.bound[id]) return KPL.bound[id];
+    if (id == 50) return T.scan_fb ? CRTC : 0;
+    if (id == 56) return M->lit[0] ? 39 : 0;
+    if (id == 58) return M->lit[1] ? 41 : 0;
+    if (id == 60) return T.bound ? CRTC : 0;
+    return 0;
+}
+drmModePlaneResPtr t_drmModeGetPlaneResources(int fd)
+{
+    drmModePlaneResPtr r = calloc(1, sizeof(*r));
+    r->planes = calloc(KP_NPLANES, sizeof(uint32_t));
+    for (int i = 0; i < KP_NPLANES; i++)
+        if (M->universal || kp_plane_type(kp_planes[i]) == DRM_PLANE_TYPE_OVERLAY) r->planes[r->count_planes++] = kp_planes[i];
+    return r;
+}
+drmModePlanePtr t_drmModeGetPlane(int fd, uint32_t id)
+{
+    for (int i = 0; i < KP_NPLANES; i++)
+        if (kp_planes[i] == id) {
+            drmModePlanePtr p = calloc(1, sizeof(*p));
+            p->plane_id = id;
+            p->possible_crtcs = id == 50 || id == 60 ? 1 : id == 56 || id == 62 ? 2 : id == 58 ? 4 : 7;
+            p->crtc_id = kp_plane_crtc(id);
+            p->fb_id = !p->crtc_id ? 0 : id < 128 && KPL.bound[id] ? 4321 : id == 50 ? T.scan_fb : 9000;
+            return p;
+        }
+    errno = ENOENT; return NULL;
+}
+drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uint32_t type)
+{
+    if (type != DRM_MODE_OBJECT_PLANE) { errno = EINVAL; return NULL; }   /* connectors/CRTCs: as before (no props) */
+    drmModeObjectPropertiesPtr r = calloc(1, sizeof(*r));
+    r->props = calloc(3, sizeof(uint32_t)); r->prop_values = calloc(3, sizeof(uint64_t));
+    r->props[0] = KP_PR_TYPE; r->prop_values[0] = kp_plane_type(id);
+    r->props[1] = KP_PR_FB_ID; r->props[2] = KP_PR_CRTC_ID;
+    r->count_props = 3;
+    return r;
+}
+drmModePropertyPtr t_drmModeGetProperty(int fd, uint32_t id)
+{
+    const char *n = id == KP_PR_TYPE ? "type" : id == KP_PR_FB_ID ? "FB_ID" : id == KP_PR_CRTC_ID ? "CRTC_ID" : NULL;
+    if (!n) { errno = ENOENT; return NULL; }
+    drmModePropertyPtr p = calloc(1, sizeof(*p));
+    p->prop_id = id; snprintf(p->name, sizeof(p->name), "%s", n);
+    return p;
+}
+struct kp_req { int n; struct { uint32_t obj, prop; uint64_t v; } p[32]; };
+drmModeAtomicReqPtr t_drmModeAtomicAlloc(void) { return (drmModeAtomicReqPtr)calloc(1, sizeof(struct kp_req)); }
+void t_drmModeAtomicFree(drmModeAtomicReqPtr r) { free(r); }
+int t_drmModeAtomicAddProperty(drmModeAtomicReqPtr rq, uint32_t obj, uint32_t prop, uint64_t v)
+{
+    struct kp_req *r = (struct kp_req *)rq;
+    if (r->n >= 32) return -ENOMEM;
+    r->p[r->n].obj = obj; r->p[r->n].prop = prop; r->p[r->n].v = v;
+    return ++r->n;
+}
+int t_drmModeAtomicCommit(int fd, drmModeAtomicReqPtr rq, uint32_t flags, void *ud)
+{
+    const struct kp_req *r = (const struct kp_req *)rq;
+    if (M->holder != kp_ident(fd)) { __atomic_fetch_add(&M->denied, 1, __ATOMIC_SEQ_CST); errno = EACCES; return -EACCES; }
+    if (!KPL.atomic) return -EINVAL;
+    bool dis = r->n > 0;
+    for (int i = 0; i < r->n && dis; i++) dis = (r->p[i].prop == KP_PR_FB_ID || r->p[i].prop == KP_PR_CRTC_ID) && r->p[i].v == 0;
+    if (!dis) { KPL.other_commit++; return -EINVAL; }      /* this model knows disable-only requests */
+    KPL.n_disable++;
+    for (int i = 0; i < r->n; i++) {                       /* drm_atomic_plane_check: both properties, per plane */
+        bool fb = false, crtc = false;
+        for (int j = 0; j < r->n; j++)
+            if (r->p[j].obj == r->p[i].obj) { fb |= r->p[j].prop == KP_PR_FB_ID; crtc |= r->p[j].prop == KP_PR_CRTC_ID; }
+        if (!fb || !crtc) return -EINVAL;
+    }
+    if (KPL.disable_errno) return -KPL.disable_errno;
+    for (int i = 0; i < r->n; i++) if (r->p[i].obj < 128) KPL.bound[r->p[i].obj] = 0;
+    KPL.n_disable_ok++;
+    KPL.at_lev = M->nlev;
+    return 0;
+}
 drmModeResPtr t_drmModeGetResources(int fd)
 {
     drmModeResPtr r = calloc(1, sizeof(*r));
@@ -325,6 +438,7 @@ drmModeEncoderPtr t_drmModeGetEncoder(int fd, uint32_t id)
 }
 int t_drmSetClientCap(int fd, uint64_t cap, uint64_t v)
 {
+    if (cap == DRM_CLIENT_CAP_ATOMIC) KPL.atomic = (int)v;
     if (cap == DRM_CLIENT_CAP_UNIVERSAL_PLANES || cap == DRM_CLIENT_CAP_ATOMIC) { M->universal = (int)v; return 0; }
     errno = EINVAL; return -EINVAL;
 }
@@ -1131,6 +1245,62 @@ static void test_cold_start(void)
     done(k);
 }
 
+/* PANEL-LEASE-FOREIGN-PLANES-02 (coordinator 2026-12-27; FIX_CANDIDATE-PANEL-TAKE-FOREIGN-PLANES-20261227 section R):
+ * the lessor hands the CRTC over with no plane another master left on it.  Evidence: A16 debugfs dri/2 state
+ * 20261227T202007Z - kwin's cursor plane 104 (fb "allocated by = kwin_wayland", no kwin alive) stayed on crtc-1 (111),
+ * the HDMI lessee's CRTC, with qdev-disp's primary.  Oracles: the DRM uAPI only (above) - atomic commits are incremental
+ * and the lessee's mode set rebinds crtc->primary only, so nothing the lessee does removes such a plane, and a plane that
+ * is not that CRTC's own cursor (70) is not even in its lease (fill_object_idr adds crtc->primary/cursor only).
+ *   LS-13 the rescue master left its cursor on CRTC 39's own cursor plane 62 and on the any-CRTC cursor plane 70, plus
+ *         an overlay 64 on CRTC 41: the lease of HDMI-A-1 (CRTC 39) switches 62 and 70 off in one disable-only commit
+ *         before CREATE_LEASE; 64 on the other CRTC and the panel's own planes stay; the primaries are not in the
+ *         request; the lease is made as before (universal planes off at the call, {HDMI-A-1, 39, 56, 62})
+ *   LS-14 the switch-off refused: one line names the refusal and the planes, nothing half-applied, the lease is made
+ *   LS-15 no plane left by another master: the lease makes no commit and logs nothing about planes */
+static void test_lease_foreign_planes(void)
+{
+    for (int c = 13; c <= 15; c++) {
+        kms_t *a = mk_owner();
+        present(a);
+        if (c != 15) { KPL.bound[62] = 39; KPL.bound[70] = 39; KPL.bound[64] = 41; }
+        if (c == 14) KPL.disable_errno = EINVAL;
+        kms_lease_info_t li = {0};
+        const int lev0 = M->nlev, oc = KPL.other_commit;
+        log_begin();
+        int lfd = kms_lease(a, "HDMI-A-1", &li);
+        const char *lg = log_end();
+        const int lev_lease = lev_at(lev0, 'L', li.lessee_id);
+        CHECK(lfd >= 0 && li.crtc_id == 39 && lev_lease >= 0 && M->universal_at_lease == 0 && M->lease[0].nobj == 4 &&
+              lease_has(0, 39) && lease_has(0, 56) && lease_has(0, 62) && scans(a) && M->denied == 0 &&
+              KPL.other_commit == oc,
+              "LS-%d the lease of HDMI-A-1 is made as before (fd %d, CRTC %u, universal planes at the call %d, %d objects), "
+              "the panel keeps its output", c, lfd, li.crtc_id, M->universal_at_lease, M->nlease ? M->lease[0].nobj : -1);
+        if (c == 13) {
+            CHECK(KPL.bound[62] == 0 && KPL.bound[70] == 0 && KPL.n_disable == 1 && KPL.n_disable_ok == 1 &&
+                  KPL.at_lev <= lev_lease, "LS-13 one disable-only commit before CREATE_LEASE (at event %d, lease at %d) "
+                  "switches off 62 and 70 on CRTC 39 (%u, %u)", KPL.at_lev, lev_lease, KPL.bound[62], KPL.bound[70]);
+            CHECK(KPL.bound[64] == 41 && kp_plane_crtc(50) == CRTC, "LS-13 the other CRTC's plane 64 (%u) and the panel's "
+                  "primary 50 (%u) are untouched", KPL.bound[64], kp_plane_crtc(50));
+            CHECK(count_of(lg, "another master") == 1 && strstr(lg, "lease HDMI-A-1") && strstr(lg, "62 cursor") &&
+                  strstr(lg, "70 cursor") && !strstr(lg, "64") && !strstr(lg, "56 ") && !strstr(lg, "refused"),
+                  "LS-13 one line names the lease and the planes switched off (62, 70; not 64 or a primary)");
+        } else if (c == 14) {
+            CHECK(KPL.bound[62] == 39 && KPL.bound[70] == 39 && KPL.bound[64] == 41 && KPL.n_disable == 1 &&
+                  KPL.n_disable_ok == 0, "LS-14 the refused switch-off changes nothing (62 on %u, 70 on %u)",
+                  KPL.bound[62], KPL.bound[70]);
+            CHECK(count_of(lg, "refused") == 1 && strstr(lg, "lease HDMI-A-1") && strstr(lg, "62") && strstr(lg, "70") &&
+                  strstr(lg, "Invalid argument") && strstr(lg, "the lease proceeds"),
+                  "LS-14 one line names the refusal, its reason and the planes left; the lease proceeds");
+        } else {
+            CHECK(KPL.n_disable == 0 && !strstr(lg, "another master"), "LS-15 nothing left by another master: no commit "
+                  "(%d disable requests) and no line", KPL.n_disable);
+        }
+        T.k = a;
+        kms_close(a);
+        if (lfd >= 0) close(lfd);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1143,6 +1313,7 @@ int main(void)
     test_lease_obligations();
     test_lease_held();
     test_lease_id_reuse();
+    test_lease_foreign_planes();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

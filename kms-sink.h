@@ -52,7 +52,9 @@ int  kms_release(kms_t *k);
  * drm_is_current_master).
  *   kms_lease: the owner leases the connector `name` (the kernel name, e.g. "HDMI-A-1") with one CRTC that one of its
  *     encoders can drive and that is neither the panel's nor already leased.  The lease lists the connector and the
- *     CRTC; the kernel adds that CRTC's own primary and cursor planes because the call is made with this file's
+ *     CRTC (PANEL-LEASE-FOREIGN-PLANES-02: first, every non-primary plane another master left bound to that CRTC is
+ *     switched off in one atomic commit; a refusal is logged with the plane ids and the lease proceeds); the kernel adds
+ *     that CRTC's own primary and cursor planes because the call is made with this file's
  *     universal planes off (drm_lease.c fill_object_idr; a sink that enabled atomic has the cap cleared for the call
  *     and set again after it).  Returns the lessee's DRM fd (O_CLOEXEC: the caller hands it over, then closes its copy)
  *     and fills info, or -errno: -EPERM standby (no master), -ENOENT no such connector, -EINVAL the panel's own
