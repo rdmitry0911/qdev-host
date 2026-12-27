@@ -397,6 +397,72 @@ out:
     return e;
 }
 
+/* PANEL-TAKE-FOREIGN-PLANES-01 (apple-virgl _display FIX_CANDIDATE-PANEL-TAKE-FOREIGN-PLANES-20261227; coordinator
+ * decision 2026-12-27: a refused switch-off is logged and the take proceeds).  At the take, every plane another master
+ * left bound to the CRTC we present on (k->crtc_id, and only that CRTC) is switched off in one atomic commit, before our
+ * first present: atomic commits are incremental and a legacy SETCRTC rebinds crtc->primary only, so nothing of ours would
+ * ever replace such a plane.  Evidence: A16 debugfs dri/2 state 20261227T202007Z - after the rescue kwin had the panel,
+ * plane 98 (cursor-type, fb "allocated by = kwin_wayland", no kwin process alive: its fb outlives its file) stayed on the
+ * panel's CRTC next to our primary: two cursors.  Kept: the CRTC's primary plane (primary_plane; when that is not
+ * identifiable, every primary-type plane - our present replaces the primary's fb in this take).  Our own cursor is never
+ * up at a take (kms_release clears it; cursor_sync does not run in standby): cursor_sync sets it again after the present.
+ * Switching a plane off needs no modeset (flags 0, blocking).  No foreign plane: no commit and no line. */
+static void foreign_planes_off(kms_t *k)
+{
+    int r = drmSetClientCap(k->fd, DRM_CLIENT_CAP_ATOMIC, 1);
+    if (r < 0) {
+        LOG("%s %s: panel take: no atomic modesetting (%s): planes another master left on CRTC %u are not checked",
+            k->card, k->conn_name, strerror(drm_err(r)), k->crtc_id);
+        return;
+    }
+    k->atomic_cap = true;                          /* as scaled_commit: universal planes are on for this file from now on */
+    drmModePlaneRes *pr = drmModeGetPlaneResources(k->fd);
+    if (!pr) {
+        LOG("%s %s: panel take: the plane list is not readable (%s): planes another master left on CRTC %u are not checked",
+            k->card, k->conn_name, strerror(errno), k->crtc_id);
+        return;
+    }
+    const uint32_t keep = primary_plane(k);
+    uint32_t *ids = calloc(pr->count_planes ? pr->count_planes : 1, sizeof(uint32_t));
+    char names[256] = "";
+    size_t nl = 0;
+    int n = 0;
+    for (uint32_t i = 0; ids && i < pr->count_planes; i++) {
+        drmModePlane *p = drmModeGetPlane(k->fd, pr->planes[i]);
+        if (!p) continue;
+        const bool ours_crtc = p->crtc_id == k->crtc_id;
+        drmModeFreePlane(p);
+        if (!ours_crtc || pr->planes[i] == keep) continue;
+        uint64_t type = DRM_PLANE_TYPE_OVERLAY;
+        obj_prop(k, pr->planes[i], DRM_MODE_OBJECT_PLANE, "type", &type);
+        if (!keep && type == DRM_PLANE_TYPE_PRIMARY) continue;
+        ids[n++] = pr->planes[i];
+        if (nl < sizeof(names))
+            nl += (size_t)snprintf(names + nl, sizeof(names) - nl, "%s%u %s", n > 1 ? ", " : "", pr->planes[i],
+                                   type == DRM_PLANE_TYPE_CURSOR ? "cursor" : type == DRM_PLANE_TYPE_PRIMARY ? "primary" : "overlay");
+    }
+    drmModeFreePlaneResources(pr);
+    if (!n) { free(ids); return; }
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    bool ok = req != NULL;
+    for (int i = 0; i < n && ok; i++) {
+        uint32_t fb_prop = obj_prop(k, ids[i], DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
+        uint32_t crtc_prop = obj_prop(k, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
+        ok = fb_prop && crtc_prop && drmModeAtomicAddProperty(req, ids[i], fb_prop, 0) >= 0 &&
+             drmModeAtomicAddProperty(req, ids[i], crtc_prop, 0) >= 0;
+    }
+    int e = ok ? 0 : ENOMEM;
+    if (ok) { r = drmModeAtomicCommit(k->fd, req, 0, NULL); if (r < 0) e = drm_err(r); }
+    if (req) drmModeAtomicFree(req);
+    free(ids);
+    if (e)
+        LOG("%s %s: panel take: switching off %d plane(s) another master left on CRTC %u (%s) refused: %s; they stay visible, "
+            "the take proceeds", k->card, k->conn_name, n, k->crtc_id, names, strerror(e));
+    else
+        LOG("%s %s: panel take: %d plane(s) another master left on CRTC %u switched off (%s)", k->card, k->conn_name, n,
+            k->crtc_id, names);
+}
+
 /* the mode set that starts (or re-places) zero-copy: SETCRTC straight to the slot's fb, or with f (KMS-ZC-SCALE) the
  * atomic commit scaling it into f (the old picture, ours or not, stays until this commit replaces it); the sink's mode is
  * the caller's to commit after this acknowledgement.  A refused scaled commit is the caller's to log (*why, *err). */
@@ -1260,6 +1326,7 @@ int kms_take(kms_t *k)
         k->saved = drmModeGetCrtc(k->fd, k->crtc_id);
         k->took = true;
     }
+    foreign_planes_off(k);                         /* PANEL-TAKE-FOREIGN-PLANES-01: the CRTC's full plane state is ours */
     connector_dpms_on(k);
     LOG("%s %s: panel taken (DRM master)", k->card, k->conn_name);
     return 0;

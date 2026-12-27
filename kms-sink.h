@@ -28,8 +28,10 @@ bool kms_opened(kms_t *k);                         /* its card is open (kms_prob
  * "no CRTC: ...", or the DRM master drop), NULL when it did not */
 const char *kms_probe_failed(kms_t *k);
 /* PANEL-HANDOVER-01: several instances may open one connector; the one holding DRM master shows its scanout.
- *   kms_take: drmSetMaster (0, or -errno: -EBUSY while another process holds it), DPMS on.  The CRTC as found at the
- *     first take is what kms_close restores.  Nothing is presented yet: the caller hands the current scanout to
+ *   kms_take: drmSetMaster (0, or -errno: -EBUSY while another process holds it), DPMS on.  PANEL-TAKE-FOREIGN-PLANES-01:
+ *     every plane another master left bound to this sink's CRTC (not its primary) is switched off first, in one atomic
+ *     commit (planes of other CRTCs never); a refusal is logged with the plane ids and the take proceeds.  The CRTC as
+ *     found at the first take is what kms_close restores.  Nothing is presented yet: the caller hands the current scanout to
  *     kms_scanout (or kms_blank when it has none), then checks kms_mode.
  *   kms_release: the flips stop (one in flight is abandoned), the cursor plane and the CRTC go off, the imports and
  *     frame buffers are released, a fetch waiting for a flip may go on (fetch_ready, deferred), drmDropMaster.

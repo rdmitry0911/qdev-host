@@ -132,6 +132,9 @@ static struct {
     int no_scaler;                 /* the plane has no scaler (DPU DMA SSPP): any src != dst is ERANGE */
     int commit_errno;              /* refuse the commit (after the checks) */
     int n_commit, n_commit_ok, n_setcrtc_fb, wrong_plane, stolen, no_modeset_flag, bad_flip, outside, blobs_live;
+    /* PANEL-TAKE-FOREIGN-PLANES-01: disable-only commits (planes CRTC_ID 0 + FB_ID 0) and their refusal; presents of ours
+     * (an acknowledged commit or SETCRTC with a frame buffer) while another master's plane is still on the target CRTC */
+    int disable_errno, n_disable, n_disable_ok, present_foreign, disabled_own_primary;
     uint32_t mw, mh;               /* the CRTC's mode */
     /* the primary plane of CRTC 37 as the kernel holds it (its fb is T.scan_fb) */
     uint32_t sx, sy, sw, sh;       /* src, whole pixels */
@@ -141,6 +144,7 @@ static struct {
 } S;
 static bool s_scaled(void) { return S.sw != S.cw || S.sh != S.ch; }
 static void pl_default(void);
+static int foreign_on_target(void);
 static void s_reset(void) { memset(&S, 0, sizeof(S)); S.mw = MW; S.mh = MH; S.sw = S.cw = MW; S.sh = S.ch = MH; pl_default(); }
 
 static void s_setcrtc(uint32_t fb, const void *mv)    /* legacy SETCRTC: the primary plane covers the whole mode */
@@ -148,6 +152,7 @@ static void s_setcrtc(uint32_t fb, const void *mv)    /* legacy SETCRTC: the pri
     const drmModeModeInfo *m = mv;
     if (fb && fb != 777 && m) {
         S.n_setcrtc_fb++;
+        if (foreign_on_target()) S.present_foreign++;
         S.mw = m->hdisplay; S.mh = m->vdisplay;
         S.sx = S.sy = 0; S.sw = S.cw = m->hdisplay; S.sh = S.ch = m->vdisplay; S.cx = S.cy = 0;
     }
@@ -200,10 +205,20 @@ drmModePlanePtr t_drmModeGetPlane(int fd, uint32_t id)
         if (PL[i].id == id) {
             drmModePlanePtr p = calloc(1, sizeof(*p));
             p->plane_id = id; p->possible_crtcs = PL[i].possible; p->crtc_id = pl_crtc(i);
-            p->fb_id = p->crtc_id ? (p->crtc_id == target_crtc() ? T.scan_fb : 4321) : 0;
+            /* the target CRTC's primary scans ours (T.scan_fb); any other bound plane holds another master's fb, which
+             * outlives its file (CLOSEFB, or the plane's own reference: debugfs 20261227T202007Z, "allocated by =
+             * kwin_wayland" with no kwin process alive) */
+            p->fb_id = p->crtc_id ? (PL[i].id == prim_of(target_crtc()) ? T.scan_fb : 4321) : 0;
             return p;
         }
     return NULL;
+}
+/* another master's plane (not the target CRTC's primary, which is ours) bound to the target CRTC */
+static int foreign_on_target(void)
+{
+    int n = 0;
+    for (int i = 0; i < NPL; i++) if (PL[i].id != prim_of(target_crtc()) && PL[i].bound == target_crtc()) n++;
+    return n;
 }
 static uint64_t pl_type(uint32_t id) { for (int i = 0; i < NPL; i++) if (PL[i].id == id) return PL[i].type; return DRM_PLANE_TYPE_OVERLAY; }
 drmModeObjectPropertiesPtr t_drmModeObjectGetProperties(int fd, uint32_t id, uint32_t type)
@@ -266,6 +281,35 @@ int t_drmModeAtomicCommit(int fd, drmModeAtomicReqPtr rq, uint32_t flags, void *
     if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) s_latch("modeset-commit");   /* L118: a mode set waiting in the kernel */
 #endif
     S.n_commit++;
+    /* PANEL-TAKE-FOREIGN-PLANES-01: a disable-only request - every property a plane's FB_ID or CRTC_ID, every value 0.
+     * Oracle: Linux v7.3 drm_atomic_uapi.c / drm_atomic.c drm_atomic_plane_check - a plane with a CRTC needs an FB and
+     * one with an FB needs a CRTC (EINVAL otherwise); both 0 = the plane disabled; switching a plane off on an active CRTC
+     * is no modeset (no ALLOW_MODESET); all or nothing.  Applied to the plane model (PL[].bound); the target CRTC's
+     * primary going off would blank our own scanout (counted: disabled_own_primary). */
+    {
+        bool dis = r->n > 0;
+        for (int i = 0; i < r->n && dis; i++) {
+            bool isplane = false;
+            for (int j = 0; j < NPL; j++) isplane |= PL[j].id == r->p[i].obj;
+            dis = isplane && (r->p[i].prop == PR_FB_ID || r->p[i].prop == PR_CRTC_ID) && r->p[i].v == 0;
+        }
+        if (dis) {
+            S.n_disable++;
+            if (!S.atomic) return -EINVAL;
+            uint64_t v;
+            for (int i = 0; i < r->n; i++)
+                if (!rq_get(r, r->p[i].obj, PR_FB_ID, &v) || !rq_get(r, r->p[i].obj, PR_CRTC_ID, &v)) return -EINVAL;
+            if (S.disable_errno) return -S.disable_errno;
+            for (int i = 0; i < r->n; i++)
+                for (int j = 0; j < NPL; j++)
+                    if (PL[j].id == r->p[i].obj) {
+                        if (PL[j].id == prim_of(target_crtc())) { if (T.scan_fb) S.disabled_own_primary++; T.scan_fb = 0; }
+                        else PL[j].bound = 0;
+                    }
+            S.n_disable_ok++;
+            return 0;
+        }
+    }
     if (T.k && (T.k->mode.hdisplay != T.ack_w || T.k->mode.vdisplay != T.ack_h)) T.early_commit++;   /* I10 */
     if (!S.atomic) return -EINVAL;                       /* drm_mode_atomic_ioctl without the client cap */
     memset(&L, 0, sizeof(L)); L.flags = flags;
@@ -310,6 +354,7 @@ int t_drmModeAtomicCommit(int fd, drmModeAtomicReqPtr rq, uint32_t flags, void *
     S.sx = (uint32_t)(L.sx >> 16); S.sy = (uint32_t)(L.sy >> 16); S.sw = (uint32_t)(L.sw >> 16); S.sh = (uint32_t)(L.sh >> 16);
     S.cx = (int)L.cx; S.cy = (int)L.cy; S.cw = (uint32_t)L.cw; S.ch = (uint32_t)L.ch;
     S.n_commit_ok++;
+    if (foreign_on_target()) S.present_foreign++;
     return 0;
 }
 
@@ -1143,6 +1188,79 @@ const char *kzs_log_end(void) { return log_end(); }
 int kzs_count(const char *s, const char *what) { return count_of(s, what); }
 void kzs_done(void) { if (T.k) done(T.k); }
 #endif
+/* ------------------------------------------------------------------ FP: PANEL-TAKE-FOREIGN-PLANES-01
+ * Contract (apple-virgl/_display FIX_CANDIDATE-PANEL-TAKE-FOREIGN-PLANES-20261227, coordinator decision 2026-12-27): the
+ * panel take owns the full plane state of the CRTC it presents on - every plane another master left bound to that CRTC
+ * is switched off (one disable-only atomic commit, before our first present); planes on other CRTCs are never touched;
+ * no foreign plane, no commit; a refused switch-off is logged with the plane ids and the take proceeds (it presents).
+ * Runtime evidence (A16 debugfs dri/2 state 20261227T202007Z): plane 98 (cursor-type, 512x512, fb "allocated by =
+ * kwin_wayland", no kwin process alive) on crtc-0 with the panel's primary (qdev-host fb), plane 104 likewise on crtc-1
+ * (the HDMI lessee's CRTC).  Oracles: DRM uAPI only (atomic commits are incremental: a plane the commit does not name
+ * keeps its CRTC_ID/FB_ID; legacy SETCRTC rebinds crtc->primary only) - not kms-sink.c.  Model: a foreign plane is
+ * PL[].bound = the target CRTC with fb 4321 and no owner file (it is never released by the model). */
+static void fp_take(int exact, int other_crtc, int refuse, int none)
+{
+    const char *tag = none ? "FP-3" : refuse ? "FP-4" : other_crtc ? "FP-2" : exact ? "FP-1b" : "FP-1";
+    const uint32_t gw = exact ? PW : 1440, gh = exact ? PH : 1080;
+    kms_t *k = mkp(PW, PH);
+    gscan(k, gw, gh, 0); settle(k);
+    int r = kms_release(k);
+    CHECK(r == 0 && !kms_is_owner(k), "%s precondition: the panel released (%d)", tag, r);
+    /* another master (the rescue kwin) took the panel, put its cursor on our CRTC (and, FP-2, an overlay on the other
+     * CRTC), then exited: its planes stay with no owner (FP-3: it left none) */
+    if (!none) {
+        PL[3].bound = CRTC;                                   /* P_CURSOR (98) on the panel's CRTC */
+        PL[2].bound = other_crtc ? CRTC2 : CRTC;              /* P_OVERLAY (62): ours too, or the other CRTC's */
+    }
+    if (refuse) S.disable_errno = EINVAL;
+    int commits = S.n_commit, dis = S.n_disable, pf = S.present_foreign, sc = S.n_setcrtc_fb;
+    log_begin();
+    r = kms_take(k);
+    int take_commits = S.n_commit - commits;
+    gscan(k, gw, gh, 1); settle(k);
+    const char *lg = log_end();
+    CHECK(r == 0 && kms_is_owner(k) && zc_scanned() && (exact ? S.n_setcrtc_fb == sc + 1 : L.plane == P_PRIMARY),
+          "%s the take succeeds and presents the guest's own buffer (%s, fb %u)", tag, exact ? "SETCRTC" : "scaled commit",
+          T.scan_fb);
+    CHECK(S.disabled_own_primary == 0, "%s our primary plane is never switched off (%d)", tag, S.disabled_own_primary);
+    if (none) {
+        CHECK(take_commits == 0 && S.n_disable == dis && !strstr(lg, "another master"),
+              "%s no foreign plane: the take makes no commit (+%d, disable requests +%d) and logs nothing about planes", tag,
+              take_commits, S.n_disable - dis);
+    } else if (refuse) {
+        CHECK(PL[3].bound == CRTC && PL[2].bound == CRTC && S.n_disable == dis + 1 && S.n_disable_ok == 0,
+              "%s the refused switch-off changes nothing (all or nothing): 98 on %u, 62 on %u", tag, PL[3].bound, PL[2].bound);
+        CHECK(count_of(lg, "refused") == 1 && strstr(lg, "98") && strstr(lg, "62") && strstr(lg, "Invalid argument"),
+              "%s one log line names the refusal, its reason and the planes left visible", tag);
+        CHECK(S.present_foreign == pf + 1, "%s the present goes ahead with the foreign planes still up (the named debt, %d)",
+              tag, S.present_foreign - pf);
+    } else {
+        CHECK(PL[3].bound == 0 && (other_crtc ? PL[2].bound == CRTC2 : PL[2].bound == 0) && S.n_disable_ok == 1 &&
+              take_commits == 1,
+              "%s one disable-only commit in the take (+%d) switches off the foreign plane(s) on our CRTC: 98 -> %u, 62 -> %u",
+              tag, take_commits, PL[3].bound, PL[2].bound);
+        CHECK(S.present_foreign == pf, "%s no frame of ours is presented while a foreign plane is on our CRTC (+%d)", tag,
+              S.present_foreign - pf);
+        CHECK(PL[1].bound == CRTC2, "%s the other CRTC's own primary (56) stays bound there (%u)", tag, PL[1].bound);
+        CHECK(count_of(lg, "another master") == 1 && strstr(lg, "98") && (other_crtc ? !strstr(lg, " 62") : !!strstr(lg, "62")),
+              "%s one log line names the plane(s) switched off%s", tag, other_crtc ? " (98 only, not the other CRTC's 62)" : "");
+        make_G();
+        kms_cursor(k, G, 16, 16, 3, 4, true, true, 100, 200);
+        CHECK(T.s2_crtc == CRTC && is_cursor_bo(T.s2_bo), "%s our own cursor is set on our CRTC after the take (%u)", tag,
+              T.s2_crtc);
+    }
+    S.disable_errno = 0;
+    done(k);
+}
+static void sc_take_foreign_planes(void)
+{
+    fp_take(0, 0, 0, 0);        /* FP-1: scaled present, cursor + overlay of a gone master on our CRTC */
+    fp_take(1, 0, 0, 0);        /* FP-1b: exact present (SETCRTC) */
+    fp_take(0, 1, 0, 0);        /* FP-2: a foreign plane on the other CRTC is never touched */
+    fp_take(0, 0, 0, 1);        /* FP-3: no foreign plane: no commit */
+    fp_take(0, 0, 1, 0);        /* FP-4: the switch-off refused: logged, the take proceeds */
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1163,6 +1281,7 @@ int main(void)
     sc_busy_rate();
     sc_retry_transitions();
     sc_mixed_refusals();
+    sc_take_foreign_planes();
     printf("KMS-ZC-SCALE: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
