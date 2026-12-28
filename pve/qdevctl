@@ -10,7 +10,8 @@
   qdevctl start VMID [ID]      start device process(es) and hot-plug into the running VM
   qdevctl stop VMID [ID]       hot-unplug and stop device process(es)
   qdevctl hook VMID PHASE      called by the guest hookscript (post-start, post-stop, ...)
-  qdevctl tb VMID [--ports N]  the VM's TB bus: hot-plug PCIe root ports with Thunderbolt ACPI properties
+  qdevctl tb VMID [--ports N] [--remove]
+                               the VM's TB bus: hot-plug PCIe root ports with Thunderbolt ACPI properties
   qdevctl blk-attach VMID ID /dev/BLOCKDEV [--bus qdev-tbN] [--serial S] [--ro]
                                a host disk into the running VM as virtio-blk on a free TB port, until blk-detach
                                or the VM's stop (not kept in any config). The disk is opened O_EXCL: nothing on
@@ -132,19 +133,19 @@ def cmd_set(a):
     kms = "" if a.no_kms else a.kms
     display = True if a.display else (False if a.no_display else None)
     persistent = True if a.persistent else (False if a.no_persistent else None)
-    for m in Q.update_device(a.vmid, a.id, a.args, kms, display, persistent):
+    extra = [] if a.no_extra else a.extra
+    for m in Q.update_device(a.vmid, a.id, a.args, kms, display, persistent, extra):
         print(m)
 
 def cmd_tb(a):
     conf = Q.load_conf(a.vmid)
     if not Q.is_pcie_machine(Q.vm_config(a.vmid)):
         raise Q.QdevError(f"VM {a.vmid} is not a q35 or arm64 virt machine")
-    for key in ("io_reserve", "mem_reserve", "pref64_reserve"):
-        value = getattr(a, key)
-        if value is not None:
-            if value and not re.match(r"^[0-9]+[KMG]?$", value):
-                raise Q.QdevError(f"--{key.replace('_', '-')} takes a size such as 32M (empty: QEMU's default)")
-            conf.setdefault("tb", {})[key.replace("_", "-")] = value
+    if a.remove:
+        for m in Q.remove_bus(a.vmid):
+            print(m)
+        return
+    TB.set_reserves(conf, {key: getattr(a, key.replace("-", "_")) for key in TB.RESERVES})
     for m in TB.set_ports(a.vmid, conf, a.ports or TB.port_count(conf), a.acpi, a.hotplug, a.power_controller):
         print(m)
 
@@ -232,8 +233,8 @@ def cmd_displays(a):
     if a.clear and a.connectors:
         raise Q.QdevError("--clear takes no connector")
     kms_copy = True if a.kms_copy else (False if a.no_kms_copy else None)
-    if a.clear or a.connectors or kms_copy is not None:
-        for m in Q.set_displays(a.vmid, [] if a.clear else (a.connectors or None), kms_copy):
+    if a.clear or a.connectors or kms_copy is not None or a.source is not None:
+        for m in Q.set_displays(a.vmid, [] if a.clear else (a.connectors or None), kms_copy, a.source):
             print(m)
         return 0
     conf = Q.load_conf(a.vmid)
@@ -376,43 +377,11 @@ def cmd_hook(a):
                 Q.stop_process(a.vmid, d["id"])
     return rc
 
-def _sysfs(name, rel, default=""):
-    try:
-        return open(f"/sys/class/block/{name}/{rel}").read().strip()
-    except OSError:
-        return default
-
-def _host_serial(name):
-    """The disk's serial as the host reads it: sysfs serial (NVMe, virtio) or SCSI VPD page 0x80 (SATA, USB)."""
-    raw = _sysfs(name, "device/serial")
-    if not raw:
-        try:
-            raw = open(f"/sys/class/block/{name}/device/vpd_pg80", "rb").read()[4:].decode("ascii", "replace")
-        except OSError:
-            raw = ""
-    return re.sub(r"[^\x21-\x7e]", "", raw)[-20:]
-
 def cmd_blk_attach(a):
-    import os, stat
-    path = os.path.realpath(a.device)
-    if not os.path.exists(path) or not stat.S_ISBLK(os.stat(path).st_mode):
-        raise Q.QdevError(f"{a.device}: not a block device")
-    name = os.path.basename(path)
-    ro = a.ro or _sysfs(name, "ro") == "1"
-    serial = a.serial if a.serial is not None else _host_serial(name)
     try:
-        fd = os.open(path, (os.O_RDONLY if ro else os.O_RDWR) | os.O_DIRECT | os.O_EXCL | os.O_CLOEXEC)
-    except OSError as e:
-        raise Q.QdevError(f"{path}: {e.strerror} (mounted or in use on the host?)") from None
-    try:
-        port = TB.blk_attach(a.vmid, a.id, fd, serial=serial, ro=ro, bus=a.bus or None,
-                             logical=int(_sysfs(name, "queue/logical_block_size", "512")),
-                             physical=int(_sysfs(name, "queue/physical_block_size", "512")))
+        print(TB.blk_attach_path(a.vmid, a.id, a.device, a.serial, a.ro, a.bus))
     except TB.NoPort as e:
         print(f"qdevctl: {e}", file=sys.stderr); return 3
-    finally:
-        os.close(fd)
-    print(f"VM {a.vmid}: {a.id} = {path} as virtio-blk on {port}{' (read-only)' if ro else ''}")
 
 def cmd_blk_detach(a):
     print(TB.blk_detach(a.vmid, a.id, a.timeout))
@@ -438,6 +407,9 @@ def main():
     g = s.add_mutually_exclusive_group(); g.add_argument("--kms"); g.add_argument("--no-kms", action="store_true")
     g = s.add_mutually_exclusive_group(); g.add_argument("--display", action="store_true"); g.add_argument("--no-display", action="store_true")
     g = s.add_mutually_exclusive_group(); g.add_argument("--persistent", action="store_true"); g.add_argument("--no-persistent", action="store_true")
+    g = s.add_mutually_exclusive_group(); g.add_argument("--extra", action="append",
+        help="qdev-host options, --extra=--fps=60 (repeatable; they replace the device's present ones)")
+    g.add_argument("--no-extra", action="store_true")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("remove"); s.add_argument("vmid", type=int); s.add_argument("id")
     s.add_argument("--keep-process", action="store_true"); s.add_argument("--purge-port", action="store_true"); s.set_defaults(fn=cmd_remove)
@@ -456,7 +428,9 @@ def main():
                    help="slot power controller of the ports (QEMU default on; macOS: on = hot-plug and "
                         "hot-unplug through the slot power handshake, off = hot-plug only)")
     for key, default in (("io-reserve", "0"), ("mem-reserve", "32M"), ("pref64-reserve", "1G")):
-        s.add_argument(f"--{key}", help=f"window the firmware reserves per port (default {default}; '' = QEMU's default)")
+        s.add_argument(f"--{key}", help=f"window the firmware reserves per port (default {default}; '' = QEMU's default; "
+                       "default = qdev-host's)")
+    s.add_argument("--remove", action="store_true", help="take the bus out of a VM without devices on it")
     s.set_defaults(fn=cmd_tb)
     s = sub.add_parser("blk-attach", help="a host disk into the running VM as virtio-blk on a free TB port (runtime only)")
     s.add_argument("vmid", type=int); s.add_argument("id"); s.add_argument("device")
@@ -481,6 +455,7 @@ def main():
                                         "guest's display slots 1..n while the VM owns the panel (next VM start)")
     s.add_argument("vmid", type=int); s.add_argument("connectors", nargs="*", metavar="CONNECTOR")
     s.add_argument("--clear", action="store_true", help="no extra displays")
+    s.add_argument("--source", metavar="ID", help="the device whose card and display slots they use (default gpu0r)")
     g = s.add_mutually_exclusive_group(); g.add_argument("--kms-copy", action="store_true"); g.add_argument("--no-kms-copy", action="store_true")
     s.set_defaults(fn=cmd_displays)
     s = sub.add_parser("display-args", help="the display source's additions (PLUGIN_ARGS=, QDEV_ARGS= lines) for a "

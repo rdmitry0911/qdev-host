@@ -1043,6 +1043,60 @@ def blk_attach(vmid: int, qid: str, fd: int, *, serial: str = "", logical: int =
         Q.log(f"VM {vmid}: tb-blk {qid} on {port} (serial {serial or '-'}, {logical}/{physical}{', ro' if ro else ''})")
         return port
 
+def _sysfs(name, rel, default=""):
+    try:
+        return open(f"/sys/class/block/{name}/{rel}").read().strip()
+    except OSError:
+        return default
+
+def _host_serial(name):
+    """The disk's serial as the host reads it: sysfs serial (NVMe, virtio) or SCSI VPD page 0x80 (SATA, USB)."""
+    raw = _sysfs(name, "device/serial")
+    if not raw:
+        try:
+            raw = open(f"/sys/class/block/{name}/device/vpd_pg80", "rb").read()[4:].decode("ascii", "replace")
+        except OSError:
+            raw = ""
+    return re.sub(r"[^\x21-\x7e]", "", raw)[-20:]
+
+def blk_attach_path(vmid: int, qid: str, device: str, serial: str | None = None, ro: bool = False,
+                    bus: str | None = None) -> str:
+    """blk_attach of the host's block device DEVICE, opened O_EXCL (refused while mounted or in use here)."""
+    path = os.path.realpath(device)
+    if not os.path.exists(path) or not stat.S_ISBLK(os.stat(path).st_mode):
+        raise Q.QdevError(f"{device}: not a block device")
+    name = os.path.basename(path)
+    ro = ro or _sysfs(name, "ro") == "1"
+    try:
+        fd = os.open(path, (os.O_RDONLY if ro else os.O_RDWR) | os.O_DIRECT | os.O_EXCL | os.O_CLOEXEC)
+    except OSError as e:
+        raise Q.QdevError(f"{path}: {e.strerror} (mounted or in use on the host?)") from None
+    try:
+        port = blk_attach(vmid, qid, fd, serial=_host_serial(name) if serial is None else serial, ro=ro, bus=bus or None,
+                          logical=int(_sysfs(name, "queue/logical_block_size", "512")),
+                          physical=int(_sysfs(name, "queue/physical_block_size", "512")))
+    finally:
+        os.close(fd)
+    return f"VM {vmid}: {qid} = {path} as virtio-blk on {port}{' (read-only)' if ro else ''}"
+
+SYS_BLOCK = Path("/sys/block")
+
+def host_disks() -> list[dict]:
+    """The node's disks for the panel's dialog; in_use: the host has it (mounted, ZFS, LVM, RAID)."""
+    out = []
+    for d in sorted(SYS_BLOCK.iterdir()):
+        size = int(_sysfs(d.name, "size", "0")) * 512
+        if re.match(r"(loop|ram|zram|zd|dm-|md|sr|fd|nbd|rbd)", d.name) or not size:
+            continue
+        try:
+            os.close(os.open(f"/dev/{d.name}", os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK | os.O_CLOEXEC))
+            in_use = False
+        except OSError:
+            in_use = True
+        out.append({"path": f"/dev/{d.name}", "size": size, "model": _sysfs(d.name, "device/model"),
+                    "serial": _host_serial(d.name), "in_use": in_use})
+    return out
+
 def _blk_drop(q: QMP, qid: str, wait: float) -> bool:
     """The block node and the fd set of QID, once the device is gone (blockdev-del refuses before)."""
     node, done = _blk_node(qid), False
@@ -1237,6 +1291,22 @@ def purge(vmid: int, conf: dict, vmcfg: dict) -> None:
     for p in (cfg_path(vmid), aml_path(vmid)):
         p.unlink(missing_ok=True)
 
+RESERVES = ("io-reserve", "mem-reserve", "pref64-reserve")
+
+def set_reserves(conf: dict, values: dict[str, str | None]) -> None:
+    """The windows reserved per port: a size, '' for QEMU's default, "default" for qdev-host's, None keeps."""
+    for key, value in values.items():
+        if key not in RESERVES:
+            raise Q.QdevError(f"unknown window {key}")
+        if value is None:
+            continue
+        if value == "default":
+            conf.get("tb", {}).pop(key, None)
+            continue
+        if value and not re.fullmatch(r"[0-9]+[KMG]?", value):
+            raise Q.QdevError(f"--{key} takes a size such as 32M (empty: QEMU's default; default: qdev-host's)")
+        conf.setdefault("tb", {})[key] = value
+
 def set_ports(vmid: int, conf: dict, n: int, acpi: str | None = None, hotplug: str | None = None,
               power_controller: str | None = None) -> list[str]:
     if acpi is not None and acpi not in ACPI_MODES and acpi != "auto":
@@ -1357,5 +1427,11 @@ def describe(vmid: int, conf: dict, vmcfg: dict, running: bool) -> tuple[dict, d
     ports_in_vm = running and port_id(0) in (present or peripherals(vmid))
     info = {"enabled": bool(conf.get("tb")), "ports": port_count(conf), "acpi": acpi_mode(conf, vmcfg), "in_args": in_args(vmid, vmcfg, conf), "hotplug": hotplug_mode(conf, vmcfg),
             "power_controller": power_controller(conf, vmcfg) or "on", "slot_power": slot_handshake(conf, vmcfg),
-            "in_vm": bool(ports_in_vm)}
+            "in_vm": bool(ports_in_vm), "max_ports": MAX_PORTS,
+            "free": [p for p in map(port_id, range(port_count(conf))) if p not in {d["bus"] for d in on_port(conf)}],
+            # as set, not as resolved ("auto", "default": not set)
+            "settings": {"acpi": conf.get("tb", {}).get("acpi", "auto"),
+                         "hotplug": conf.get("tb", {}).get("hotplug", "auto"),
+                         "power_controller": conf.get("tb", {}).get("power-controller", "default"),
+                         **{k.replace("-", "_"): conf.get("tb", {}).get(k, "default") for k in RESERVES}}}
     return info, where
