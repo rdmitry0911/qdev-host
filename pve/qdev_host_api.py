@@ -12,11 +12,20 @@ reserves to root).  Nothing is registered inside pveproxy or pvedaemon.
 
   GET    /                                   plain page (open once to accept the certificate)
   GET    /api/v1/vms/VMID                    devices with live state, plugins, KMS outputs
-  POST   /api/v1/vms/VMID/devices            {id, plugin, args, kms, display, persistent}
-  PUT    /api/v1/vms/VMID/devices/ID         {args, kms, display, persistent}: change a device
+  POST   /api/v1/vms/VMID/devices            {id, plugin, args, bus, kms, display, persistent, options, extra}
+  PUT    /api/v1/vms/VMID/devices/ID         {args, kms, display, persistent, options, extra}: change a device
   DELETE /api/v1/vms/VMID/devices/ID[?purge_port=1&keep_process=1]
   POST   /api/v1/vms/VMID/devices/ID/attach  start the device process and hot-plug
   POST   /api/v1/vms/VMID/devices/ID/detach  hot-unplug and stop the process
+  PUT    /api/v1/vms/VMID/tb                 {ports, acpi, hotplug, power_controller, *_reserve}: the TB bus
+  DELETE /api/v1/vms/VMID/tb                 take the TB bus out of a VM without devices on it
+  PUT    /api/v1/vms/VMID/policies           {reboot, powerdown, keys, hold_ms}
+  PUT    /api/v1/vms/VMID/displays           {connectors, kms_copy, source}: extra host displays
+  GET    /api/v1/vms/VMID/disks              the node's disks
+  POST   /api/v1/vms/VMID/disks              {id, device, bus, serial, ro}: one into the running VM (root@pam)
+  DELETE /api/v1/vms/VMID/disks/ID           take it back (root@pam)
+
+`extra` (free-form qdev-host options, which can name a program to run) is root@pam's alone.
 
 Configuration (optional): /etc/qdev-host/ui.json
   {"port": 8017, "listen": "", "users": ["root@pam"], "privilege": "VM.Config.HWType"}
@@ -28,11 +37,13 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qdev_pve as Q  # noqa: E402
+import qdev_tb as TB  # noqa: E402
 
 CONFIG_PATH = Path("/etc/qdev-host/ui.json")
 DEFAULTS: dict[str, Any] = {"port": 8017, "listen": "", "users": ["root@pam"], "privilege": "VM.Config.HWType"}
 MAX_BODY = 64 * 1024
 MAX_TICKET = 4096
+ROOT = "root@pam"
 REQUEST_TIMEOUT = 10
 _USER = re.compile(r"^[A-Za-z0-9._@+-]{3,128}$")
 _ORIGIN = re.compile(r"^https://[A-Za-z0-9.\-:\[\]]{1,255}$")
@@ -59,6 +70,23 @@ class ApiError(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+def opt_str(body: dict[str, Any], key: str, limit: int = 512) -> str | None:
+    """A string of the request; None: not named (null counts as empty)."""
+    if key not in body:
+        return None
+    value = "" if body[key] is None else body[key]
+    if not isinstance(value, str) or len(value) > limit:
+        raise ApiError(400, f"{key}: must be a string")
+    return value.strip()
+
+def opt_int(body: dict[str, Any], key: str) -> int | None:
+    value = body.get(key)
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]{1,6}", str(value)):
+        raise ApiError(400, f"{key}: must be a number")
+    return int(value)
 
 class PveAuthority:
     """Authentication and ACL checks are delegated to the node's own pveproxy."""
@@ -129,9 +157,20 @@ class Service:
             raise ApiError(409, f"VM {vmid} is on node {node}: open the web UI of that node to manage its qdev-host devices")
         with self.lock(vmid):
             if rest == "" and method == "GET":
-                return Q.describe_vm(vmid)
+                return {**Q.describe_vm(vmid), "may_extra": confirmed == ROOT}
             if rest == "/devices" and method == "POST":
                 return self.add(vmid, body, confirmed)
+            if rest == "/tb" and method == "PUT":
+                return self.tb(vmid, body, confirmed)
+            if rest == "/tb" and method == "DELETE":
+                log(f"{confirmed}: remove the TB bus from VM {vmid}")
+                return {"messages": Q.remove_bus(vmid)}
+            if rest == "/policies" and method == "PUT":
+                return self.policies(vmid, body, confirmed)
+            if rest == "/displays" and method == "PUT":
+                return self.displays(vmid, body, confirmed)
+            if rest == "/disks" or rest.startswith("/disks/"):
+                return self.disks(method, vmid, rest[len("/disks/"):], body, confirmed)
             d = _DEV_PATH.match(rest)
             if d and d.group("action") is None and method == "PUT":
                 return self.update(vmid, d.group("id"), body, confirmed)
@@ -152,6 +191,73 @@ class Service:
                 return {"messages": [Q.detach(vmid, dev, keep_process=False)]}
         raise ApiError(404, "not found")
 
+    def extra(self, old: list[str], body: dict[str, Any], confirmed: str) -> list[str] | None:
+        """The device's extra options after this request; None: the request does not name them."""
+        if "extra" not in body and "options" not in body:
+            return None
+        text = opt_str(body, "extra", 2048)
+        if text is not None and text.split() != " ".join(Q.split_extra(old)[0]).split() and confirmed != ROOT:
+            raise ApiError(403, f"only {ROOT} may change a device's extra qdev-host options")
+        return Q.join_extra(old, text, body.get("options"))
+
+    def tb(self, vmid: int, body: dict[str, Any], confirmed: str) -> Any:
+        conf = Q.load_conf(vmid)
+        if not Q.is_pcie_machine(Q.vm_config(vmid)):
+            raise ApiError(409, f"VM {vmid} is not a q35 or arm64 virt machine")
+        ports = opt_int(body, "ports")
+        choices = [opt_str(body, k) for k in ("acpi", "hotplug", "power_controller")]
+        TB.set_reserves(conf, {k: opt_str(body, k.replace("-", "_")) for k in TB.RESERVES})
+        log(f"{confirmed}: TB bus of VM {vmid}: {body}")
+        return {"messages": TB.set_ports(vmid, conf, TB.port_count(conf) if ports is None else ports, *choices)}
+
+    def policies(self, vmid: int, body: dict[str, Any], confirmed: str) -> Any:
+        reboot, powerdown = opt_str(body, "reboot"), opt_str(body, "powerdown")
+        keys, hold = opt_str(body, "keys"), opt_int(body, "hold_ms")
+        # both are checked before the first change
+        if reboot is not None and reboot not in Q.REBOOT_POLICIES:
+            raise ApiError(400, f"reboot: {', '.join(Q.REBOOT_POLICIES)}")
+        if powerdown is not None and powerdown not in Q.POWERDOWN_POLICIES:
+            raise ApiError(400, f"powerdown: {', '.join(Q.POWERDOWN_POLICIES)}")
+        if powerdown is None and (keys is not None or hold is not None):
+            raise ApiError(400, "keys and hold_ms go with powerdown")
+        log(f"{confirmed}: policies of VM {vmid}: {body}")
+        messages = []
+        if powerdown is not None:
+            if keys == "":
+                keys = Q.POWERDOWN_KEYS_DEFAULT if powerdown == "keys" else None
+            messages += Q.set_powerdown_policy(vmid, powerdown, keys, hold)
+        if reboot is not None:
+            messages += Q.set_reboot_policy(vmid, reboot)
+        return {"messages": messages}
+
+    def disks(self, method: str, vmid: int, disk_id: str, body: dict[str, Any], confirmed: str) -> Any:
+        if confirmed != ROOT:       # as PVE itself does for a disk given by its path
+            raise ApiError(403, f"only {ROOT} may give a VM the node's disks")
+        if method == "GET" and not disk_id:
+            return TB.host_disks()
+        if method == "POST" and not disk_id:
+            device, name = opt_str(body, "device") or "", opt_str(body, "id") or ""
+            if not device.startswith("/dev/"):
+                raise ApiError(400, "device: must be a path under /dev")
+            log(f"{confirmed}: disk {device} as {name} to VM {vmid}")
+            return {"messages": [TB.blk_attach_path(vmid, name, device, opt_str(body, "serial") or None,
+                                                    bool(body.get("ro")), opt_str(body, "bus"))]}
+        if method == "DELETE" and disk_id:
+            if disk_id not in [d["id"] for d in TB.blk_list(vmid)]:
+                raise ApiError(404, f"VM {vmid} has no disk {disk_id} of this node")
+            log(f"{confirmed}: take disk {disk_id} from VM {vmid}")
+            return {"messages": [TB.blk_detach(vmid, disk_id)]}
+        raise ApiError(404, "not found")
+
+    def displays(self, vmid: int, body: dict[str, Any], confirmed: str) -> Any:
+        connectors = body.get("connectors")
+        if connectors is not None and not (isinstance(connectors, list) and all(isinstance(c, str) for c in connectors)):
+            raise ApiError(400, "connectors: must be a list of names")
+        kms_copy = body.get("kms_copy")
+        log(f"{confirmed}: extra displays of VM {vmid}: {body}")
+        return {"messages": Q.set_displays(vmid, connectors, None if kms_copy is None else bool(kms_copy),
+                                           opt_str(body, "source"))}
+
     def update(self, vmid: int, dev_id: str, body: dict[str, Any], confirmed: str) -> Any:
         def opt_text(key: str) -> str | None:
             if key not in body:
@@ -166,7 +272,9 @@ class Service:
             return None if key not in body else bool(body[key])
         args, kms = opt_text("args"), opt_text("kms")
         log(f"{confirmed}: update {dev_id} on VM {vmid} (args='{args}', kms={kms if kms is not None else 'unchanged'})")
-        return {"messages": Q.update_device(vmid, dev_id, args, kms, opt_bool("display"), opt_bool("persistent"))}
+        dev = Q.find_device(Q.load_conf(vmid), dev_id) or {}
+        return {"messages": Q.update_device(vmid, dev_id, args, kms, opt_bool("display"), opt_bool("persistent"),
+                                            self.extra(dev.get("extra") or [], body, confirmed))}
 
     def add(self, vmid: int, body: dict[str, Any], confirmed: str) -> Any:
         def text(key: str, default: str = "") -> str:
@@ -181,7 +289,8 @@ class Service:
         display = bool(body.get("display", True))
         persistent = bool(body.get("persistent", False))
         log(f"{confirmed}: add {dev_id} ({plugin}, args='{args}', kms={kms or '-'}) to VM {vmid}")
-        return {"messages": Q.add_device(vmid, dev_id, plugin, args, bus, display, kms or None, persistent)}
+        extra = self.extra([], body, confirmed)
+        return {"messages": Q.add_device(vmid, dev_id, plugin, args, bus, display, kms or None, persistent, None, extra)}
 
 def log(msg: str) -> None:
     print(f"qdev-host-api: {msg}", file=sys.stderr, flush=True)

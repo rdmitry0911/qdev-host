@@ -125,6 +125,8 @@ qdevctl powerdown-policy 104 none                 # remove it again
 Display1 export and persistence of a device; the device ID and plugin stay. A
 vfio-user device of a running VM gets a new process and is unplugged and plugged
 again; `set` without options applies a device's settings to the VM config again.
+`--extra=--fps=60` (repeatable) replaces the device's extra qdev-host options and
+`--no-extra` drops them.
 
 ### Extra host displays (`qdevctl displays VMID CONNECTOR...`)
 
@@ -136,6 +138,7 @@ display-owner), and go to the next owner's guest with it.
 qdevctl displays 102 HDMI-A-1      # connector 1 = guest display slot 1; effective at the next VM start
 qdevctl displays 102               # list, with the units' states
 qdevctl displays 102 --kms-copy    # scan out by copying (no udmabuf zero-copy)
+qdevctl displays 102 --source pvg0 # the device they belong to (default gpu0r)
 qdevctl displays 102 --clear
 qdevctl display-args 102           # PLUGIN_ARGS=display-ports=2 / QDEV_ARGS=--display-slot-p2p DIR
 ```
@@ -290,6 +293,8 @@ qdevctl add 990 tbpci0 --plugin tb-pci --args host=0000:08:00.3               # 
 qdevctl stop 990 tbusb0; qdevctl start 990 tbusb0                              # unplug / plug again
 qdevctl tb 990 --ports 6                                                       # more ports, from the next VM start
 qdevctl tb 990 --acpi hotplug                                                  # ACPI properties: thunderbolt|hotplug|none
+qdevctl tb 990 --mem-reserve default                                           # a window back to qdev-host's default
+qdevctl tb 990 --remove                                                        # no devices on it: take the bus out
 qdevctl status 990
 ```
 
@@ -453,7 +458,24 @@ PCI slot view and so the names of its network interfaces.
 
 Installing `qdev-host-pve` adds qdev-host devices to the VM *Hardware* panel of
 the stock PVE 9 web UI: one row per device with its live state, *Add > qdev-host
-Device* and *Remove*. Two parts, modelled on QSM Direct's PVE integration:
+Device*, *Edit* and *Remove*. Every setting of `qdevctl` is there:
+
+| In the panel | `qdevctl` |
+|---|---|
+| *Add > qdev-host Device*, *Edit*: plugin arguments (*More plugin arguments*: known ones the plugin does not describe, and any other by name), port, KMS output, Display1, persistent | `add`, `set` |
+| there, *Device process options*: frame rates, KMS copy and standby, statistics...; *Other options* (any other qdev-host option, `root@pam` only) | `--extra` |
+| *Remove*: *Keep its process running*, *Also remove the TB bus* (last device) | `remove --keep-process`, `--purge-port` |
+| *qdev-host > Attach / Detach the device* | `start`, `stop` |
+| *qdev-host > Attach a host disk* (`root@pam` only), *Remove* on its row | `blk-attach`, `blk-detach`, `blk-list` |
+| *qdev-host > TB bus*, *Remove the TB bus* | `tb`, `tb --remove` |
+| *qdev-host > Reboot and shutdown* | `reboot-policy`, `powerdown-policy` |
+| *qdev-host > Extra host displays* | `displays` |
+
+The maintenance commands `device-abi`, `device-swap` and `device-reload` (they load
+another library into a running device), `migrate-args` and `display-args` (for
+other tools) are command line only.
+
+Two parts, modelled on QSM Direct's PVE integration:
 
 1. **Overlay**: `/usr/share/pve-manager/js/qdev-host-hardware.js`, an ExtJS
    override of `PVE.qemu.HardwareView`, described by
@@ -501,8 +523,13 @@ Device* and *Remove*. Two parts, modelled on QSM Direct's PVE integration:
    | Method | Path | Action |
    |---|---|---|
    | GET | `/api/v1/vms/VMID` | devices with state, plugins (+ argument schema), KMS outputs |
-   | POST | `/api/v1/vms/VMID/devices` | `{id, plugin, args, bus, kms, display, persistent}` = `qdevctl add` |
-   | PUT | `/api/v1/vms/VMID/devices/ID` | `{args, kms, display, persistent}` = `qdevctl set` |
+   | POST | `/api/v1/vms/VMID/devices` | `{id, plugin, args, bus, kms, display, persistent, options, extra}` = `qdevctl add` |
+   | PUT | `/api/v1/vms/VMID/devices/ID` | `{args, kms, display, persistent, options, extra}` = `qdevctl set` |
+   | PUT, DELETE | `/api/v1/vms/VMID/tb` | `{ports, acpi, hotplug, power_controller, io_reserve, mem_reserve, pref64_reserve}` = `qdevctl tb` |
+   | GET, POST | `/api/v1/vms/VMID/disks` | the node's disks; `{id, device, bus, serial, ro}` = `qdevctl blk-attach` |
+   | DELETE | `/api/v1/vms/VMID/disks/ID` | = `qdevctl blk-detach` |
+   | PUT | `/api/v1/vms/VMID/policies` | `{reboot, powerdown, keys, hold_ms}` = `qdevctl reboot-policy`, `powerdown-policy` |
+   | PUT | `/api/v1/vms/VMID/displays` | `{connectors, kms_copy, source}` = `qdevctl displays` |
    | DELETE | `/api/v1/vms/VMID/devices/ID[?purge_port=1]` | = `qdevctl remove` |
    | POST | `/api/v1/vms/VMID/devices/ID/attach` / `detach` | = `qdevctl start` / `stop` |
 
@@ -515,13 +542,16 @@ Configuration, optional: `/etc/qdev-host/ui.json`
 `users` defaults to `root@pam` on purpose: adding a device appends a root port to
 the VM's `args` and starts a root process with plugin arguments, both things PVE
 itself allows only root to do. `"users": ["*"]` leaves only the privilege check.
+The free-form `extra` options can name a program or library that runs as root, so
+only `root@pam` may change them whatever `users` says.
 Change the port here and run `pve-ui-overlays reconcile` (the port is published
 to the page as `window.QDEV_HOST_ENDPOINT` through the descriptor's `globals`).
 
 Plugins describe their arguments for the dialog in a sidecar next to the `.so`
 (`/usr/lib/qdev-host/plugins/tb-vga.json`: `args: [{name, label, type:
-int|path|string|bool, default, min, max, hint}]`); a plugin without one gets no
-argument fields.
+int|path|string|bool|choice|render, choices, default, min, max, hint, list}]`,
+`list: true` for a value that is itself a comma separated list); arguments it does
+not describe are typed in *Other arguments* and are kept by *Edit*.
 
 Troubleshooting:
 

@@ -153,6 +153,8 @@
         if (dev.kms) { text += `, kms=${dev.kms}`; }
         if (dev.display === false && dev.kind !== 'vhost-user-gpu') { text += ', no Display1'; }
         if (dev.persistent) { text += ', persistent'; }
+        Object.keys(dev.options || {}).forEach((name) => { text += `, ${name}=${dev.options[name]}`; });
+        if (dev.extra) { text += ', extra options'; }
         text = `${text} — ${stateText(dev, info)}`;
         return dev.warning ? `${text} — ${dev.warning}: open and save it before the next start` : text;
     };
@@ -172,13 +174,29 @@
         }
     };
 
+    // "a=1,dev=/dev/x,/dev/y" as [[name, value], ...]; a part without "=" continues the value before it
+    const splitArgs = (text) => {
+        const out = [];
+        String(text || '').split(',').forEach((part) => {
+            const i = part.indexOf('=');
+            if (i > 0) { out.push([part.slice(0, i), part.slice(i + 1)]); } else if (part && out.length) { out[out.length - 1][1] += `,${part}`; }
+        });
+        return out;
+    };
+    const comboOf = (config, choices) => Ext.apply({
+        xtype: 'combobox', editable: false, queryMode: 'local', displayField: 'label', valueField: 'value',
+        store: { fields: ['value', 'label'], data: choices.map((c) => ({ value: c[0], label: c[1] })) },
+    }, config);
+    const maxWindowHeight = () => Math.max(400, Ext.getBody().getViewSize().height - 40);
+
     // ---- Add dialog ------------------------------------------------------
     Ext.define('PVE.qdevHost.DeviceEdit', {
         extend: 'Proxmox.window.Edit',
         subject: 'qdev-host Device',
         isCreate: true,
         isAdd: true,
-        width: 560,
+        width: 600,
+        scrollable: 'y',
         url: '/qdev-host', // unused: submit() below talks to the node service
         qdevInfo: null,
         qdevVmid: null,
@@ -205,10 +223,9 @@
                 return;
             }
             me.qdevEditDev = editDev;
-            const editArgs = {};
-            if (editDev && editDev.args) {
-                editDev.args.split(',').forEach((kv) => { const i = kv.indexOf('='); if (i > 0) { editArgs[kv.slice(0, i)] = kv.slice(i + 1); } });
-            }
+            const editPairs = splitArgs(editDev && editDev.args);
+            const editArgs = Object.fromEntries(editPairs);
+            me.maxHeight = maxWindowHeight();
             // devices that PVE's own dialogs add (p.dialog) are not offered here, only edited
             const plugins = (info.plugins || []).filter((p) => (editDev ? p.name === editDev.plugin : !p.dialog));
             const used = new Set((info.devices || []).map((d) => d.id));
@@ -221,42 +238,101 @@
             const argsPanel = Ext.create('Ext.container.Container', {
                 layout: 'anchor', defaults: { anchor: '100%' }, items: [],
             });
+            const fieldSet = (itemId, title) => Ext.create('Ext.form.FieldSet', {
+                itemId, title, collapsible: true, collapsed: true, layout: 'anchor', defaults: { anchor: '100%' },
+                fieldDefaults: { labelWidth: 170 },
+            });
+            // known arguments the plugin's own description lacks, and any other by name
+            const morePanel = fieldSet('qdevMoreArgs', 'More plugin arguments');
+            // options of the qdev-host process itself
+            const hostPanel = fieldSet('qdevHostOptions', 'Device process options');
+            const buildHost = (vfioUser) => {
+                hostPanel.removeAll();
+                hostPanel.setHidden(!vfioUser);
+                if (!vfioUser) { return; }
+                const options = (editDev && editDev.options) || {};
+                (info.host_options || []).forEach((opt) => {
+                    const common = { fieldLabel: opt.label, qdevOption: opt.name, submitValue: false, allowBlank: true,
+                        emptyText: opt.hint || '', autoEl: { 'data-qtip': Ext.htmlEncode(`--${opt.name}${opt.hint ? `: ${opt.hint}` : ''}`) } };
+                    const value = options[opt.name];
+                    if (opt.type === 'bool') {
+                        hostPanel.add(Ext.apply(common, { xtype: 'proxmoxcheckbox', checked: value === '1', boxLabel: opt.hint || '' }));
+                    } else if (opt.type === 'int') {
+                        hostPanel.add(Ext.apply(common, { xtype: 'proxmoxintegerfield', minValue: opt.min, maxValue: opt.max, value }));
+                    } else {
+                        hostPanel.add(Ext.apply(common, { xtype: 'textfield', value: value || '',
+                            regex: new RegExp(`^(?:${opt.pattern})$`), regexText: opt.hint || '' }));
+                    }
+                });
+                hostPanel.add({
+                    xtype: 'textfield', itemId: 'qdevExtra', fieldLabel: 'Other options', submitValue: false,
+                    value: (editDev && editDev.extra) || '', disabled: !info.may_extra,
+                    emptyText: info.may_extra ? '--qemu-console=1 ...' : 'only root@pam may set them',
+                    autoEl: { 'data-qtip': 'Any other option of qdev-host (qdev-host --help), as on its command line' },
+                });
+                if (Object.keys(options).length || (editDev && editDev.extra)) { hostPanel.expand(); }
+            };
             const buildArgs = (plugin) => {
                 argsPanel.removeAll();
+                morePanel.removeAll();
                 const def = plugins.find((p) => p.name === plugin);
                 const spec = (def && def.args) || [];
                 const current = (name, fallback) => (editDev && editArgs[name] !== undefined ? editArgs[name] : fallback);
+                const vfioUser = !def || !def.kind || def.kind === 'vfio-user';
+                const known = new Set();
+                let moreSet = false;
                 spec.forEach((arg) => {
+                    known.add(arg.name);
+                    // the choice that replaced this older argument shows and rewrites it
+                    if (arg.legacy) { known.add(arg.legacy.name); }
+                    (arg.alias || []).forEach((name) => {
+                        known.add(name);
+                        if (editArgs[name] !== undefined && editArgs[arg.name] === undefined) { editArgs[arg.name] = editArgs[name]; }
+                    });
+                    const panel = arg.more ? morePanel : argsPanel;
+                    if (arg.more && editArgs[arg.name] !== undefined) { moreSet = true; }
+                    // an argument the edited device does not have stays unset: the plugin's default applies
+                    const preset = editDev ? '' : arg.default;
                     const common = { name: `arg_${arg.name}`, fieldLabel: arg.label || arg.name, qdevArg: arg.name,
                         qdevType: arg.type, emptyText: arg.hint || '', submitValue: false, allowBlank: true };
                     if (arg.hint) { common.autoEl = { 'data-qtip': arg.hint }; }
                     if (arg.type === 'int') {
-                        argsPanel.add(Ext.apply(common, { xtype: 'proxmoxintegerfield', minValue: arg.min,
-                            maxValue: arg.max, value: current(arg.name, arg.default) }));
+                        if (!common.emptyText && arg.default !== undefined) { common.emptyText = String(arg.default); }
+                        panel.add(Ext.apply(common, { xtype: 'proxmoxintegerfield', minValue: arg.min,
+                            maxValue: arg.max, value: current(arg.name, preset) }));
                     } else if (arg.type === 'bool') {
                         const value = current(arg.name, arg.default ? '1' : '0');
-                        argsPanel.add(Ext.apply(common, { xtype: 'proxmoxcheckbox', checked: value === true || value === '1' }));
+                        panel.add(Ext.apply(common, { xtype: 'proxmoxcheckbox', checked: value === true || value === '1' }));
                     } else if (arg.type === 'choice') {
                         // a choice may replace an older argument (`legacy`): show what that one meant
                         let value = current(arg.name, undefined);
                         if (value === undefined && editDev && arg.legacy && editArgs[arg.legacy.name] !== undefined) {
                             value = (arg.legacy.map || {})[editArgs[arg.legacy.name]];
                         }
-                        argsPanel.add(Ext.apply(common, {
-                            xtype: 'combobox', editable: false, queryMode: 'local', displayField: 'label', valueField: 'value',
-                            value: value !== undefined ? value : arg.default,
-                            store: { fields: ['value', 'label'], data: (arg.choices || []).map((c) => ({ value: c[0], label: c[1] })) },
-                        }));
+                        if (value === undefined) { value = arg.default !== undefined ? arg.default : ''; }
+                        const choices = arg.choices || [];
+                        // a value set by hand that the description does not list stays selectable
+                        panel.add(comboOf(Ext.apply(common, { value }),
+                            choices.some((c) => c[0] === value) ? choices : choices.concat([[value, value]])));
                     } else if (arg.type === 'render') {
-                        argsPanel.add(Ext.apply(common, {
+                        panel.add(Ext.apply(common, {
                             xtype: 'combobox', editable: true, queryMode: 'local', displayField: 'label', valueField: 'path',
-                            value: current(arg.name, arg.default || ''),
+                            value: current(arg.name, preset || ''),
                             store: { fields: ['path', 'label'], data: (info.render_nodes || []).map((n) => ({ path: n.path, label: `${n.path} (${n.driver}, ${n.pci})` })) },
                         }));
                     } else {
-                        argsPanel.add(Ext.apply(common, { xtype: 'textfield', value: current(arg.name, arg.default || '') }));
+                        panel.add(Ext.apply(common, { xtype: 'textfield', value: current(arg.name, preset || '') }));
                     }
                 });
+                // everything else the device was given stays, and any argument can be given by name
+                const other = editPairs.filter((p) => !known.has(p[0])).map((p) => `${p[0]}=${p[1]}`).join(',');
+                morePanel.setHidden(!vfioUser);
+                morePanel.add({
+                    xtype: 'textfield', itemId: 'qdevOtherArgs', fieldLabel: 'Other arguments', submitValue: false,
+                    value: other, emptyText: 'name=value,name=value', regex: /^[^\s=,]+=[^\s]*$/, regexText: 'name=value,name=value',
+                });
+                if (other || moreSet) { morePanel.expand(); }
+                buildHost(vfioUser);
                 const descr = me.down('#qdevPluginDescr');
                 if (descr) { descr.setValue(def && def.description ? Ext.htmlEncode(def.description) : ''); }
                 // fields a plugin kind does not use (a GPU of QEMU's display has no KMS output of its own)
@@ -289,6 +365,13 @@
                     value: editDev ? editDev.id : freeId(first), readOnly: !!editDev,
                     listeners: { change: (field) => { field.qdevTouched = true; } },
                 },
+                editDev ? { xtype: 'displayfield', fieldLabel: 'Port', value: Ext.htmlEncode(editDev.bus || '') } : {
+                    xtype: 'combobox', itemId: 'qdevPort', fieldLabel: 'Port', editable: true, queryMode: 'local', submitValue: false,
+                    displayField: 'label', valueField: 'value', value: '', emptyText: 'a free port of the TB bus',
+                    regex: /^[A-Za-z0-9_.-]{1,32}$/, regexText: 'the ID of a PCIe port in this VM',
+                    store: { fields: ['value', 'label'], data: ((info.tb && info.tb.free) || []).map((p) => ({ value: p, label: p })) },
+                    autoEl: { 'data-qtip': 'A TB port (qdev-tbN), or another PCIe port of the VM such as ich9-pcie-port-1' },
+                },
                 argsPanel,
                 {
                     xtype: 'combobox', name: 'kms', fieldLabel: 'KMS output', editable: true, queryMode: 'local',
@@ -306,6 +389,8 @@
                     xtype: 'proxmoxcheckbox', name: 'persistent', fieldLabel: gettext('Persistent'), checked: editDev ? !!editDev.persistent : false,
                     boxLabel: 'keep the device process running while the VM is stopped',
                 },
+                morePanel,
+                hostPanel,
                 {
                     xtype: 'displayfield', fieldLabel: ' ', labelSeparator: '', userCls: 'pmx-hint', itemId: 'qdevPortHint',
                     hidden: !!(info.tb && info.tb.in_args) || !!editDev, value: TB_HINT,
@@ -313,6 +398,8 @@
             ];
             me.callParent();
             buildArgs(first);
+            // an opened section makes the window higher: keep all of it on the screen
+            me.on('resize', () => me.center());
         },
 
         submit: function () {
@@ -321,10 +408,11 @@
             if (!form.isValid()) { return; }
             const field = (name) => me.down(`[name=${name}]`);
             const args = [];
+            const given = new Set(splitArgs(me.qdevEditDev && me.qdevEditDev.args).map((p) => p[0]));
             me.formPanel.query('[qdevArg]').forEach((f) => {
                 const value = f.getValue();
-                if (f.xtype === 'proxmoxcheckbox' && !value && !me.qdevEditDev) {
-                    // a new device: an unticked box stays out unless the plugin's default is on
+                if (f.xtype === 'proxmoxcheckbox' && !value && !given.has(f.qdevArg)) {
+                    // an unticked box the device did not have stays out unless the plugin's default is on
                     const def = (me.qdevInfo.plugins || []).find((p) => p.name === field('plugin').getValue());
                     const spec = def && (def.args || []).find((a) => a.name === f.qdevArg);
                     if (!spec || !spec.default) { return; }
@@ -333,12 +421,28 @@
                 if (f.xtype === 'proxmoxcheckbox') { args.push(`${f.qdevArg}=${value ? 1 : 0}`); return; }
                 args.push(`${f.qdevArg}=${value}`);
             });
+            const other = me.down('#qdevOtherArgs');
+            if (other && other.getValue()) { args.push(other.getValue().trim()); }
             const body = {
                 id: field('id').getValue(), plugin: field('plugin').getValue(), args: args.join(','),
                 kms: field('kms').getValue() || null, display: !!field('display').getValue(),
                 persistent: !!field('persistent').getValue(),
             };
             const edit = me.qdevEditDev;
+            const port = me.down('#qdevPort');
+            if (port && port.getValue()) { body.bus = port.getValue(); }
+            const hostFields = me.formPanel.query('[qdevOption]');
+            if (hostFields.length) {
+                body.options = {};
+                hostFields.forEach((f) => {
+                    const value = f.getValue();
+                    if (value !== '' && value !== null && value !== undefined && value !== false) {
+                        body.options[f.qdevOption] = f.xtype === 'proxmoxcheckbox' ? true : String(value);
+                    }
+                });
+                const extra = me.down('#qdevExtra');
+                if (extra && !extra.isDisabled()) { body.extra = extra.getValue() || ''; }
+            }
             if (edit) { delete body.id; delete body.plugin; }
             me.setLoading(gettext('Please wait...'));
             const call = edit
@@ -355,6 +459,143 @@
             });
         },
     });
+
+    // ---- Settings of the VM: TB bus, policies, extra displays ------------
+    Ext.define('PVE.qdevHost.SettingsEdit', {
+        extend: 'Proxmox.window.Edit',
+        isCreate: false,
+        autoLoad: false,
+        width: 600,
+        url: '/qdev-host', // unused, as in DeviceEdit
+        fieldDefaults: { labelWidth: 170 },
+        qdevMethod: 'PUT',
+        qdevPath: null,   // below /api/v1/vms/VMID
+        qdevBody: null,   // (window) => the request's body
+        submit: function () {
+            const me = this;
+            if (!me.formPanel.getForm().isValid()) { return; }
+            me.setLoading(gettext('Please wait...'));
+            request(me.qdevMethod, `/api/v1/vms/${me.qdevVmid}/${me.qdevPath}`, me.qdevBody(me)).then((result) => {
+                me.setLoading(false);
+                me.close();
+                showMessages(result);
+            }).catch((error) => {
+                me.setLoading(false);
+                showError(error);
+            });
+        },
+    });
+    const valueOf = (win, name) => win.down(`[name=${name}]`).getValue();
+    const NEXT_START = { xtype: 'displayfield', userCls: 'pmx-hint', value: 'Changes apply from the next VM start.' };
+    const editBus = (config, info) => {
+        const tb = info.tb || {};
+        const set = tb.settings || {};
+        const reserve = (name, label, preset) => ({
+            xtype: 'combobox', name, fieldLabel: label, editable: true, queryMode: 'local', displayField: 'label', valueField: 'value',
+            value: set[name] === '' ? 'qemu' : set[name], allowBlank: false,
+            regex: /^(?:qdev-host's.*|QEMU's.*|default|qemu|[0-9]+[KMG]?)$/, regexText: 'a size such as 32M',
+            store: { fields: ['value', 'label'], data: [
+                { value: 'default', label: `qdev-host's default (${preset}; QEMU's for macOS)` }, { value: 'qemu', label: "QEMU's default" }] },
+        });
+        const size = (win, name) => { const v = valueOf(win, name); return v === 'qemu' ? '' : v; };
+        return Ext.create('PVE.qdevHost.SettingsEdit', Ext.apply({
+            title: 'TB bus', qdevPath: 'tb',
+            items: [
+                { xtype: 'proxmoxintegerfield', name: 'ports', fieldLabel: 'Ports', minValue: 1, maxValue: tb.max_ports, value: tb.ports, allowBlank: false },
+                comboOf({ name: 'acpi', fieldLabel: 'ACPI properties', value: set.acpi }, [['auto', `Automatic (now: ${tb.acpi})`],
+                    ['thunderbolt', 'Thunderbolt'], ['hotplug', 'Hot-plug'], ['none', gettext('None')]]),
+                comboOf({ name: 'hotplug', fieldLabel: 'Hot-plug', value: set.hotplug }, [['auto', `Automatic (now: ${tb.hotplug})`],
+                    ['native', 'PCIe native (macOS needs it)'], ['acpi', 'ACPI (QEMU\'s q35 default)']]),
+                comboOf({ name: 'power_controller', fieldLabel: 'Slot power controller', value: set.power_controller },
+                    [['default', `Automatic (now: ${tb.power_controller})`], ['on', gettext('On')], ['off', gettext('Off')]]),
+                reserve('io_reserve', 'I/O window per port', '0'),
+                reserve('mem_reserve', 'Memory window per port', '32M'),
+                reserve('pref64_reserve', 'Prefetchable window per port', '1G'),
+                Ext.apply({}, tb.enabled ? {} : { value: 'OK adds the bus to the VM. It exists from the next VM start.' }, NEXT_START),
+            ],
+            qdevBody: (win) => ({
+                ports: valueOf(win, 'ports'), acpi: valueOf(win, 'acpi'), hotplug: valueOf(win, 'hotplug'),
+                power_controller: valueOf(win, 'power_controller'), io_reserve: size(win, 'io_reserve'),
+                mem_reserve: size(win, 'mem_reserve'), pref64_reserve: size(win, 'pref64_reserve'),
+            }),
+            isCreate: !tb.enabled, submitText: tb.enabled ? undefined : gettext('Add'),
+        }, config));
+    };
+    const editPolicies = (config, info) => {
+        const now = info.policies;
+        const live = (p) => (p.live && p.live !== p.policy ? ` (the running VM: ${p.live})` : '');
+        const keyFields = (win) => ['keys', 'hold_ms'].forEach((name) => win.down(`[name=${name}]`).setDisabled(valueOf(win, 'powerdown') !== 'keys'));
+        return Ext.create('PVE.qdevHost.SettingsEdit', Ext.apply({
+            title: 'Reboot and shutdown', qdevPath: 'policies',
+            items: [
+                comboOf({ name: 'reboot', fieldLabel: `Reboot in the guest${live(now.reboot)}`, value: now.reboot.policy }, [
+                    ['reset', 'Reset inside the running QEMU (default)'], ['cold', 'Cold restart: new QEMU, new device processes']]),
+                comboOf({ name: 'powerdown', fieldLabel: `Shutdown from PVE${live(now.powerdown)}`, value: now.powerdown.policy,
+                    listeners: { change: (field) => keyFields(field.up('window')) } }, [
+                    ['none', "QEMU's power button (default)"], ['keys', 'Key combination through the v-aux keyboard']]),
+                { xtype: 'textfield', name: 'keys', fieldLabel: 'Key combination', value: now.powerdown.keys, maxLength: 120,
+                    emptyText: 'control+option+command+power', regex: /^[A-Za-z0-9_:-]+(?:\+[A-Za-z0-9_:-]+)*$/, regexText: 'control+option+command+power' },
+                { xtype: 'proxmoxintegerfield', name: 'hold_ms', fieldLabel: 'Held for (ms)', minValue: 0, maxValue: 10000, value: now.powerdown.hold_ms },
+                NEXT_START,
+            ],
+            listeners: { afterrender: keyFields },
+            qdevBody: (win) => {
+                const body = {};
+                if (valueOf(win, 'reboot') !== now.reboot.policy) { body.reboot = valueOf(win, 'reboot'); }
+                const powerdown = valueOf(win, 'powerdown');
+                const keys = valueOf(win, 'keys') || '';
+                const hold = valueOf(win, 'hold_ms');
+                if (powerdown !== now.powerdown.policy || (powerdown === 'keys' && (keys !== now.powerdown.keys || hold !== now.powerdown.hold_ms))) {
+                    body.powerdown = powerdown;
+                    if (powerdown === 'keys') { body.keys = keys; body.hold_ms = hold; }
+                }
+                return body;
+            },
+        }, config));
+    };
+    const editDisplays = (config, info) => {
+        const now = info.displays;
+        const names = now.available.map((c) => c.name).concat(now.connectors.filter((n) => !now.available.some((c) => c.name === n)));
+        const status = Object.fromEntries(now.available.map((c) => [c.name, c.status]));
+        return Ext.create('PVE.qdevHost.SettingsEdit', Ext.apply({
+            title: 'Extra host displays', qdevPath: 'displays',
+            items: [
+                { xtype: 'textfield', name: 'source', fieldLabel: 'Display source', value: now.source, regex: ID_RE, allowBlank: false,
+                    autoEl: { 'data-qtip': 'The GPU device of this VM whose KMS card and display slots are used' } },
+                { xtype: 'tagfield', name: 'connectors', fieldLabel: 'Monitors', queryMode: 'local', displayField: 'label', valueField: 'value',
+                    value: now.connectors, emptyText: gettext('none'), filterPickList: true, forceSelection: false, createNewOnEnter: true,
+                    store: { fields: ['value', 'label'], data: names.map((n) => ({ value: n, label: status[n] ? `${n} (${status[n]})` : n })) } },
+                { xtype: 'proxmoxcheckbox', name: 'kms_copy', fieldLabel: 'Always copy', checked: now.kms_copy, boxLabel: 'no zero-copy scanout' },
+                { xtype: 'displayfield', userCls: 'pmx-hint', hidden: !now.error, value: Ext.htmlEncode(now.error || '') },
+                Ext.apply({}, { value: 'The first monitor shows the guest\'s second display, and so on. Changes apply from the next VM start.' }, NEXT_START),
+            ],
+            qdevBody: (win) => ({ source: valueOf(win, 'source'), connectors: valueOf(win, 'connectors') || [], kms_copy: !!valueOf(win, 'kms_copy') }),
+        }, config));
+    };
+
+    const addDisk = (config, info, disks) => {
+        const used = new Set((info.devices || []).concat(info.blk || []).map((d) => d.id));
+        let n = 0;
+        while (used.has(`disk${n}`)) { n++; }
+        const free = disks.filter((d) => !d.in_use);
+        const label = (d) => `${d.path} — ${[d.model, Proxmox.Utils.format_size(d.size), d.serial].filter(Boolean).join(', ')}`;
+        return Ext.create('PVE.qdevHost.SettingsEdit', Ext.apply({
+            title: 'Attach a host disk', qdevMethod: 'POST', qdevPath: 'disks', isCreate: true, submitText: gettext('Add'),
+            items: [
+                { xtype: 'combobox', name: 'device', fieldLabel: 'Disk', editable: true, queryMode: 'local', displayField: 'label', valueField: 'value',
+                    allowBlank: false, emptyText: free.length ? '' : 'every disk of this node is in use',
+                    store: { fields: ['value', 'label'], data: free.map((d) => ({ value: d.path, label: label(d) })) } },
+                { xtype: 'textfield', name: 'id', fieldLabel: gettext('Device ID'), value: `disk${n}`, allowBlank: false, regex: ID_RE },
+                { xtype: 'combobox', name: 'bus', fieldLabel: 'Port', editable: false, queryMode: 'local', displayField: 'value', valueField: 'value',
+                    emptyText: 'a free port of the TB bus', store: { fields: ['value'], data: ((info.tb && info.tb.free) || []).map((p) => ({ value: p })) } },
+                { xtype: 'textfield', name: 'serial', fieldLabel: 'Serial', maxLength: 20, emptyText: "the disk's own" },
+                { xtype: 'proxmoxcheckbox', name: 'ro', fieldLabel: gettext('Read-only') },
+                { xtype: 'displayfield', userCls: 'pmx-hint', value: 'The running VM gets the whole disk until it stops or the disk is removed here; '
+                    + 'it is not kept in the configuration. Disks in use on this node are not listed; one that another VM uses is not recognised.' },
+            ],
+            qdevBody: (win) => ({ device: valueOf(win, 'device'), id: valueOf(win, 'id'), bus: valueOf(win, 'bus') || '', serial: valueOf(win, 'serial') || '', ro: !!valueOf(win, 'ro') }),
+        }, config));
+    };
 
     // ---- Hardware panel rows ------------------------------------------
     Ext.define('PVE.qdevHost.HardwareViewOverlay', {
@@ -393,6 +634,14 @@
                         };
                         store.add({ key, value: describe(dev, me.qdevInfo) });
                     });
+                    (me.qdevInfo.blk || []).forEach((disk, index) => {
+                        const key = `${ROW_PREFIX}disk:${disk.id}`;
+                        me.rows[key] = {
+                            group: GROUP, order: 400 + index, header: `Host Disk (${disk.id})`, iconCls: 'hdd-o',
+                            never_delete: !me.qdevInfo.may_extra, renderer: (value) => Ext.htmlEncode(value),
+                        };
+                        store.add({ key, value: `${disk.port ? `TB port ${disk.port}` : 'being unplugged'}${disk.ro ? ', read-only' : ''} — until the VM stops` });
+                    });
                 } else if (me.qdevError) {
                     me.rows[ERROR_KEY] = {
                         group: GROUP, header: 'qdev-host', iconCls: 'exclamation-triangle', never_delete: true,
@@ -428,7 +677,8 @@
                     if (addItem) {
                         addItem.setDisabled(!mayEdit || !!(me.qdevInfo && me.qdevInfo.q35 === false) || !!me.qdevUnreachable);
                     }
-                    const signature = JSON.stringify([me.qdevInfo && me.qdevInfo.devices, me.qdevError]);
+                    if (me.qdevMenuState) { me.qdevMenuState(); }
+                    const signature = JSON.stringify([me.qdevInfo && me.qdevInfo.devices, me.qdevInfo && me.qdevInfo.blk, me.qdevError]);
                     if (signature !== shown && !me.destroyed) {
                         shown = signature;
                         me.reload();
@@ -452,8 +702,21 @@
                     const key = record && record.data ? String(record.data.key) : '';
                     if (!key.startsWith(ROW_PREFIX)) { return stockHandler.apply(this, arguments); }
                     const id = key.slice(ROW_PREFIX.length);
-                    Ext.MessageBox.defaultButton = 2;
-                    Ext.Msg.show({
+                    if (id.startsWith('disk:')) {
+                        const disk = id.slice(5);
+                        Ext.Msg.confirm(gettext('Confirm'), `Take the disk ${Ext.htmlEncode(disk)} from the running VM? Unmount it in the guest first.`, (answer) => {
+                            if (answer === 'yes') { me.qdevAct('DELETE', `disks/${encodeURIComponent(disk)}`); }
+                        });
+                        return undefined;
+                    }
+                    const dev = ((me.qdevInfo && me.qdevInfo.devices) || []).find((d) => d.id === id) || {};
+                    const box = Ext.create('Ext.window.MessageBox', { closeAction: 'destroy' });
+                    const keep = Ext.create('Ext.form.field.Checkbox', { boxLabel: 'Keep its process running', hidden: !!dev.kind && dev.kind !== 'vfio-user' });
+                    const purge = Ext.create('Ext.form.field.Checkbox', { boxLabel: 'Also remove the TB bus from the VM',
+                        hidden: !me.qdevInfo || me.qdevInfo.devices.length !== 1 });
+                    box.promptContainer.add([keep, purge]);
+                    box.defaultButton = 2;
+                    box.show({
                         title: gettext('Confirm'), icon: Ext.Msg.WARNING, buttons: Ext.Msg.YESNO, defaultFocus: 'no',
                         message: Ext.String.format(gettext('Are you sure you want to remove entry {0}'),
                             `'${Ext.htmlEncode(record.get('key') && me.rows[key] ? me.rows[key].header : `qdev-host (${id})`)}'`)
@@ -462,8 +725,13 @@
                                 : '<br>The device is hot-unplugged and its process stopped.'),
                         callback: (answer) => {
                             if (answer !== 'yes') { return; }
+                            const keepProcess = !keep.hidden && keep.getValue();
+                            const purgePort = !purge.hidden && purge.getValue();
                             me.setLoading(gettext('Please wait...'));
-                            request('DELETE', `/api/v1/vms/${vmid}/devices/${encodeURIComponent(id)}`)
+                            const flags = [];
+                            if (keepProcess) { flags.push('keep_process=1'); }
+                            if (purgePort) { flags.push('purge_port=1'); }
+                            request('DELETE', `/api/v1/vms/${vmid}/devices/${encodeURIComponent(id)}${flags.length ? `?${flags.join('&')}` : ''}`)
                                 .then(showMessages)
                                 .catch(showError)
                                 .finally(() => { me.setLoading(false); shown = ''; refresh(); });
@@ -489,6 +757,68 @@
                         if (me.qdevInfo) { open(); } else { refresh().then(open); }
                     },
                 });
+
+                // qdev-host: actions on the selected device, settings of the VM
+                const selected = () => {
+                    const record = me.getSelectionModel().getSelection()[0];
+                    const key = record && record.data ? String(record.data.key) : '';
+                    return ((me.qdevInfo && me.qdevInfo.devices) || []).find((d) => ROW_PREFIX + d.id === key);
+                };
+                const act = (method, path) => {
+                    me.setLoading(gettext('Please wait...'));
+                    return request(method, `/api/v1/vms/${vmid}/${path}`).then((result) => {
+                        const messages = (result && result.messages) || [];
+                        if (messages.length) { Ext.Msg.show({ title: 'qdev-host', msg: messages.map(Ext.htmlEncode).join('<br>'), buttons: Ext.Msg.OK, icon: Ext.Msg.INFO }); }
+                    }).catch(showError).finally(() => { if (!me.destroyed) { me.setLoading(false); shown = ''; refresh(); } });
+                };
+                me.qdevAct = act;
+                const settings = (edit, extra) => () => {
+                    const win = edit({ qdevVmid: vmid }, me.qdevInfo, extra);
+                    win.on('destroy', () => { if (!me.destroyed) { shown = ''; refresh(); } });
+                    win.show();
+                };
+                const menuItem = (itemId, text, icon, handler) => ({ itemId, text, iconCls: `fa fa-fw fa-${icon} black`, handler });
+                const menuBtn = Ext.create('Ext.button.Button', {
+                    text: 'qdev-host', itemId: 'qdevMenu', hidden: !mayEdit, disabled: true,
+                    menu: [
+                        menuItem('qdevAttach', 'Attach the device', 'plug', () => { const d = selected(); if (d) { act('POST', `devices/${encodeURIComponent(d.id)}/attach`); } }),
+                        menuItem('qdevDetach', 'Detach the device', 'eject', () => {
+                            const d = selected();
+                            if (!d) { return; }
+                            Ext.Msg.confirm(gettext('Confirm'), `Detach ${Ext.htmlEncode(d.id)}? The running guest loses the device; it comes back at the next VM start.`,
+                                (answer) => { if (answer === 'yes') { act('POST', `devices/${encodeURIComponent(d.id)}/detach`); } });
+                        }),
+                        menuItem('qdevDisk', 'Attach a host disk', 'hdd-o', () => {
+                            me.setLoading(gettext('Please wait...'));
+                            request('GET', `/api/v1/vms/${vmid}/disks`).then((disks) => settings(addDisk, disks)())
+                                .catch(showError).finally(() => { if (!me.destroyed) { me.setLoading(false); } });
+                        }),
+                        '-',
+                        menuItem('qdevBusEdit', 'TB bus', 'sitemap', settings(editBus)),
+                        menuItem('qdevBusRemove', 'Remove the TB bus', 'trash-o', () => {
+                            Ext.Msg.confirm(gettext('Confirm'), 'Remove the TB bus from this VM?', (answer) => { if (answer === 'yes') { act('DELETE', 'tb'); } });
+                        }),
+                        '-',
+                        menuItem('qdevPolicies', 'Reboot and shutdown', 'power-off', settings(editPolicies)),
+                        menuItem('qdevDisplays', 'Extra host displays', 'desktop', settings(editDisplays)),
+                    ],
+                });
+                me.qdevMenuState = () => {
+                    if (me.destroyed || menuBtn.destroyed) { return; }
+                    const info = me.qdevInfo;
+                    menuBtn.setDisabled(!(info && info.local && info.policies));
+                    if (!info || !info.local) { return; }
+                    const dev = selected();
+                    const enable = (id, on) => menuBtn.menu.down(`#${id}`).setDisabled(!on);
+                    const plugs = !!dev && dev.kind !== 'vhost-user-gpu' && info.running;
+                    enable('qdevAttach', plugs && dev.state !== 'attached');
+                    enable('qdevDetach', !!dev && (dev.state === 'process' || (plugs && dev.state === 'attached')));
+                    enable('qdevDisk', info.may_extra && info.running && info.tb && info.tb.in_vm);
+                    enable('qdevBusEdit', info.q35);
+                    enable('qdevBusRemove', info.tb && (info.tb.enabled || info.tb.in_args) && info.tb.free && info.tb.free.length === info.tb.ports);
+                };
+                addBtn.ownerCt.add(menuBtn);
+                me.mon(me.getSelectionModel(), 'selectionchange', me.qdevMenuState);
             }
         },
     });

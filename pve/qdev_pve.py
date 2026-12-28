@@ -98,6 +98,44 @@ PLUGIN_DEFAULTS = {
                            "env": {"PVG_MAPPER_BRIDGE_SHM": "/pvg-mapper-bridge"}},
 }
 PLUGIN_FIELDS = ("kms", "display", "persistent")
+ON_OFF = [["", "plugin default"], ["on", "on"], ["off", "off"]]
+# Arguments a plugin takes that an installed sidecar may not describe (a sidecar shipped with another package, or an
+# older one): the dialog shows them after the sidecar's own.  All are empty by default, and an empty one is not passed.
+PLUGIN_ARGS = {
+    "uniq-vgpu": [
+        {"name": "xres", "label": "Width", "type": "int", "min": 1, "max": 65535},
+        {"name": "yres", "label": "Height", "type": "int", "min": 1, "max": 65535},
+        {"name": "vram_size_mb", "label": "VRAM (MiB)", "type": "int", "min": 1, "alias": ["vram"]},
+        {"name": "gpu", "label": "Host GPU", "type": "string",
+         "hint": "PCI address or UUID of the GPU that renders; empty: the first one"},
+        {"name": "device-id", "label": "PCI device ID", "type": "string", "alias": ["x-pci-device-id"]},
+        {"name": "vendor-id", "label": "PCI vendor ID", "type": "string", "alias": ["x-pci-vendor-id"]},
+        {"name": "fw-device-id", "label": "Firmware PCI device ID", "type": "string"},
+        {"name": "fw-vendor-id", "label": "Firmware PCI vendor ID", "type": "string"},
+        {"name": "guest-page-shift", "label": "Guest page size", "type": "choice",
+         "choices": [["", "plugin default"], ["12", "4 KiB (x86-64 guest)"], ["14", "16 KiB (arm64 guest)"]]},
+        {"name": "irq", "label": "Interrupts", "type": "choice",
+         "choices": [["", "plugin default"], ["msi", "MSI"], ["intx", "INTx"], ["auto", "MSI, INTx until the guest enables it"]]},
+        {"name": "display-ppi", "label": "Display density (ppi)", "type": "int", "min": 1,
+         "hint": "pixels per inch of the guest's display; an arm64 macOS guest takes its native mode from it"},
+        {"name": "display-modes", "label": "Display modes", "type": "choice",
+         "choices": [["", "plugin default"], ["follow", "follow the console's size"], ["fixed", "fixed"]]},
+        {"name": "panel-modes", "label": "Modes of the KMS monitor", "type": "choice", "choices": ON_OFF,
+         "hint": "on: the guest gets the mode list of the monitor in KMS output"},
+        {"name": "display-ports", "label": "Display ports", "type": "int", "min": 1, "max": 16,
+         "hint": "set by qdev-host itself when the VM has extra host displays"},
+        {"name": "vsync", "label": "VSync", "type": "choice", "choices": ON_OFF},
+        {"name": "direct_scanout", "label": "Direct scanout", "type": "choice", "choices": ON_OFF},
+        {"name": "scaler-sock", "label": "Scaler socket", "type": "path"},
+        {"name": "spirv_cache_dir", "label": "Shader cache", "type": "path"},
+        {"name": "exit-on-disconnect", "label": "Exit when QEMU leaves", "type": "choice", "choices": ON_OFF},
+        {"name": "log", "label": "Device log", "type": "choice",
+         "choices": [["", "plugin default"], ["stderr", "stderr"], ["host", "qdev-host's log"]]},
+        {"name": "debug", "label": "Debug level", "type": "int", "min": 0},
+    ],
+}
+# arguments whose value may be a comma separated list (dev=A,B); a sidecar says so with "list": true
+PLUGIN_LIST_ARGS = {"v-aux": ("dev",)}
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 def plugin_meta(plugin: str) -> dict:
@@ -151,6 +189,29 @@ def plugin_available(plugin: str) -> bool:
     if plugin in BUILTIN_PLUGINS:
         return VUG_BINARY.exists()
     return (PLUGIN_DIR / f"{plugin}.so").exists()
+
+def plugin_args(plugin: str, meta: dict) -> list[dict]:
+    """The dialog's arguments: the sidecar's, then the known ones it does not describe."""
+    own = [a for a in (meta.get("args") or []) if isinstance(a, dict) and a.get("name")]
+    names = {a["name"] for a in own}
+    return own + [{**a, "more": bool(own)} for a in PLUGIN_ARGS.get(plugin, []) if not names & {a["name"], *a.get("alias", [])}]
+
+def list_args(plugin: str) -> set[str]:
+    own = plugin_meta(plugin).get("args") or []
+    return {*PLUGIN_LIST_ARGS.get(plugin, ()), *(a.get("name") for a in own if isinstance(a, dict) and a.get("list"))}
+
+def args_well_formed(plugin: str, args: str) -> bool:
+    """key=value pairs; a part without '=' only continues the value of a list argument."""
+    lists, key = list_args(plugin), None
+    for part in args.split(","):
+        name, eq, _ = part.partition("=")
+        if eq:
+            if not name:
+                return False
+            key = name
+        elif not part or key not in lists:
+            return False
+    return True
 
 def parse_args(args: str) -> dict[str, str]:
     out = {}
@@ -1008,6 +1069,101 @@ def check_source_extras(vmid: int, conf: dict, dev: dict | None = None) -> None:
                         f"replace the generated {', '.join('--' + o for o in SOURCE_OWNED_LONG)} (qdev-host takes the "
                         "last value); remove the conflicting extras or clear the displays")
 
+# Options of the device process that the dialog has a field for.  They only tune it, so every user of the node service
+# may set them; the others (--plugin, --on-connect, sockets...) stay in the free-form text, which is root@pam's.
+HOST_OPTIONS = [
+    {"name": "fps", "label": "Frame rate", "type": "int", "min": 1, "max": 240,
+     "hint": "damage polls per second while the picture changes (default 30)"},
+    {"name": "idle-fps", "label": "Idle frame rate", "type": "int", "min": 0, "max": 240,
+     "hint": "polls per second without changes (default 10; 0: off)"},
+    {"name": "idle-after", "label": "Idle after (s)", "type": "int", "min": 0, "max": 86400,
+     "hint": "seconds without changes before the idle rate (default 2)"},
+    {"name": "kms-copy", "label": "KMS: always copy", "type": "bool", "hint": "no zero-copy scanout"},
+    {"name": "kms-standby", "label": "KMS: standby", "type": "bool",
+     "hint": "open the KMS output without taking the monitor"},
+    {"name": "panel-id", "label": "KMS: owner ID", "type": "string", "pattern": "[0-9A-Za-z_.-]{1,31}",
+     "hint": "this device's name in display-owner (default: the VM ID)"},
+    {"name": "head-origin", "label": "Position on the desktop", "type": "string", "pattern": "auto|-?[0-9]{1,5},-?[0-9]{1,5}",
+     "hint": "X,Y or auto (default: right of the VM console)"},
+    {"name": "desktop", "label": "Desktop size", "type": "string", "pattern": "auto|[0-9]{1,5}x[0-9]{1,5}",
+     "hint": "WxH or auto, for pointer mapping"},
+    {"name": "stats-interval", "label": "Log statistics every (s)", "type": "int", "min": 0, "max": 86400,
+     "hint": "default 0: never"},
+    {"name": "verbose", "label": "Verbose log", "type": "bool"},
+]
+EXTRA_WORD_RE = re.compile(r"^[A-Za-z0-9_=,./:+@%-]+$")
+
+def split_extra(extra: list[str] | None) -> tuple[list[str], dict[str, str]]:
+    """A device's extra options as (the free-form words, {HOST_OPTIONS name: value}); options with quoting stay
+    free-form, as they are."""
+    text = " ".join(extra or [])
+    if re.search(r"[\"'\\\\]", text):
+        return list(extra or []), {}
+    known = {o["name"] for o in HOST_OPTIONS}
+    argv, rest, opts, i = text.split(), [], {}, 0
+    while i < len(argv):
+        t = argv[i]
+        if t == "--":
+            rest += argv[i:]
+            break
+        name, eq, val = None, "", ""
+        if t.startswith("--"):
+            word, eq, val = t[2:].partition("=")
+            cands = [word] if word in QDEV_HOST_LONG else [o for o in QDEV_HOST_LONG if word and o.startswith(word)]
+            name = cands[0] if len(cands) == 1 else None
+        elif len(t) == 2 and t[0] == "-":
+            name = QDEV_HOST_SHORT.get(t[1])
+        n = 2 if name and QDEV_HOST_LONG[name] and not eq else 1
+        if name in known and i + n <= len(argv):
+            opts[name] = (val if eq else argv[i + 1]) if QDEV_HOST_LONG[name] else "1"
+        else:
+            rest += argv[i:i + n]
+        i += n
+    return rest, opts
+
+def join_extra(old: list[str] | None, text: str | None, options: dict | None) -> list[str]:
+    """The extra options after an edit: TEXT replaces the free-form words, OPTIONS the HOST_OPTIONS (None keeps)."""
+    rest, opts = split_extra(old)
+    new_rest = rest if text is None or text.split() == " ".join(rest).split() else text.split()
+    new_opts = opts
+    if options is not None:
+        if not isinstance(options, dict):
+            raise QdevError("options: must be an object")
+        new_opts = {}
+        specs = {o["name"]: o for o in HOST_OPTIONS}
+        for name, value in options.items():
+            spec = specs.get(name)
+            if not spec:
+                raise QdevError(f"unknown qdev-host option {name}")
+            if value is None or value == "" or value is False:
+                continue
+            if spec["type"] == "bool":
+                if str(value) not in ("0", "False"):
+                    new_opts[name] = "1"
+                continue
+            value = str(value)
+            if spec["type"] == "int":
+                if not re.fullmatch(r"[0-9]{1,6}", value) or not spec["min"] <= int(value) <= spec["max"]:
+                    raise QdevError(f"{spec['label']} (--{name}) takes {spec['min']}..{spec['max']}")
+            elif not re.fullmatch(spec["pattern"], value):
+                raise QdevError(f"{spec['label']} (--{name}): {value!r} is not valid ({spec['hint']})")
+            new_opts[name] = value
+    if new_rest == rest and new_opts == opts:
+        return list(old or [])
+    if new_rest != rest:
+        for word in new_rest:
+            if not EXTRA_WORD_RE.match(word):
+                raise QdevError(f"extra options: {word!r} has characters the unit's command line cannot carry")
+        bad = [t for o, _, t, _ in qdev_host_options(new_rest) if o is None]
+        if bad:
+            raise QdevError(f"extra options: qdev-host has no option {' '.join(bad)}")
+    out = list(new_rest)
+    for o in HOST_OPTIONS:
+        if o["name"] in new_opts:
+            # one word, so that a value such as -10,0 is not read as an option
+            out.append(f"--{o['name']}" + (f"={new_opts[o['name']]}" if QDEV_HOST_LONG[o["name"]] else ""))
+    return out
+
 def kms_option(argv: list[str]) -> str | None:
     """The --kms value qdev-host takes from argv (--kms V, --kms=V, -K V, -KV): the last one wins."""
     vals = [v for o, v, _, _ in qdev_host_options(argv) if o == "kms"]
@@ -1101,9 +1257,37 @@ def stop_displays(vmid: int, conf: dict) -> tuple[list[str], list[str]]:
         stopped.append(u)
     return stopped, failures
 
-def set_displays(vmid: int, connectors: list[str] | None, kms_copy: bool | None = None) -> list[str]:
-    """`qdevctl displays VMID CONNECTOR...` ([] clears; None keeps the list and changes only kms_copy)."""
+def describe_displays(vmid: int, conf: dict) -> dict:
+    """The extra host displays for the panel: the setting and the connectors the source's card offers."""
+    out = {"connectors": list(conf.get("displays") or []), "kms_copy": bool(conf.get("display_kms_copy")),
+           "source": conf.get("display_source") or "gpu0r", "available": [], "error": None}
+    try:
+        path, own = source_kms(vmid, conf).rsplit(":", 1)
+        card = Path(os.path.realpath(path)).name
+        for p in sorted(DRM_SYSFS.glob(f"{card}-*")):
+            conn = p.name[len(card) + 1:]
+            if conn == own or conn.startswith("Writeback"):
+                continue
+            try:
+                status = (p / "status").read_text().strip()
+            except OSError:
+                status = "unknown"
+            out["available"].append({"name": conn, "status": status})
+    except (QdevError, OSError, ValueError) as e:
+        out["error"] = str(e)
+    return out
+
+def set_displays(vmid: int, connectors: list[str] | None, kms_copy: bool | None = None,
+                 source: str | None = None) -> list[str]:
+    """`qdevctl displays VMID CONNECTOR...` ([] clears; None keeps the list and changes only kms_copy or source)."""
     conf = load_conf(vmid)
+    if source is not None:
+        if source and not ID_RE.match(source):
+            raise QdevError(f"display source {source!r} is not a device id")
+        if source and source != "gpu0r":
+            conf["display_source"] = source
+        else:
+            conf.pop("display_source", None)
     if connectors is not None:
         for c in connectors:
             if not CONNECTOR_RE.match(c):
@@ -1259,6 +1443,7 @@ POWERDOWN_POLICIES = ("keys", "none")
 # fullmatch only (a '$' lets a trailing LF through: two FIFO records); every '+' joins two non-empty elements
 POWERDOWN_KEYS_RE = re.compile(r"[A-Za-z0-9_:-]+(?:\+[A-Za-z0-9_:-]+)*")
 POWERDOWN_KEYS_MAX = 120
+POWERDOWN_KEYS_DEFAULT = "control+option+command+power"
 
 def power_relay_socket(vmid: int) -> Path:
     return RUN_DIR / f"power-relay-{vmid}.qmp"
@@ -1431,7 +1616,8 @@ def validate_device(dev_id: str, plugin: str, args: str, bus: str, kms: str | No
     # PVE's netN syntax of a TB network device starts with a bare model ("virtio,bridge=vmbr0")
     bare_ok = plugin_kind(plugin) == "tb"
     if args and (not ARGS_RE.match(args) or
-                 any(not kv.split("=", 1)[0] or ("=" not in kv and not bare_ok) for kv in args.split(","))):
+                 (any(not kv.split("=", 1)[0] for kv in args.split(",")) if bare_ok
+                  else not args_well_formed(plugin, args))):
         raise QdevError("plugin args must be a comma separated list of key=value pairs")
     if not BUS_RE.match(bus or ""):
         raise QdevError("invalid bus id")
@@ -1737,7 +1923,7 @@ def list_plugins() -> list[dict]:
                 meta = {}
         meta = {**PLUGIN_DEFAULTS.get(so.stem, {}), **(meta if isinstance(meta, dict) else {})}
         out.append({"name": so.stem, "kind": "vfio-user", "title": meta.get("title", so.stem),
-                    "description": meta.get("description", ""), "args": meta.get("args", []),
+                    "description": meta.get("description", ""), "args": plugin_args(so.stem, meta), "list_args": sorted(list_args(so.stem)),
                     "fields": plugin_fields(so.stem), "shared_memory": bool(meta.get("shared_memory"))})
     for name, meta in BUILTIN_PLUGINS.items():  # after the .so plugins: tb-vga stays the dialog's default
         if plugin_available(name):
@@ -1884,8 +2070,9 @@ def add_vug_device(vmid: int, conf: dict, cfg: dict[str, str], dev: dict, had_tb
     return msgs
 
 def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | None = None,
-                  display: bool | None = None, persistent: bool | None = None) -> list[str]:
-    """Change a device's settings: kms '' removes the KMS output, None keeps a value."""
+                  display: bool | None = None, persistent: bool | None = None,
+                  extra: list[str] | None = None) -> list[str]:
+    """Change a device's settings: kms '' removes the KMS output, None keeps a value; extra replaces the options."""
     conf = load_conf(vmid)
     dev = find_device(conf, dev_id)
     if not dev:
@@ -1899,6 +2086,11 @@ def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | No
         new["display"] = bool(display)
     if persistent is not None:
         new["persistent"] = bool(persistent)
+    if extra is not None:
+        if extra and dev_kind(dev) != "vfio-user":
+            raise QdevError(f"{dev['plugin']} is not a qdev-host process: it takes no extra options")
+        new["extra"] = list(extra)
+        check_source_extras(vmid, conf, new)
     if dev_kind(dev) == "vfio-user":
         clamp_to_fields(new)
     validate_device(dev_id, new["plugin"], new.get("args", ""), new["bus"], new.get("kms"))
@@ -1972,24 +2164,68 @@ def remove_device(vmid: int, dev_id: str, keep_process: bool = False, purge_port
         env.unlink()
     if not conf["devices"] and not keep_process:
         cfg = vm_config(vmid)
-        restore_hookscript(vmid, conf)
+        keep_hook = vm_settings(conf)      # the policies and the extra displays work through the hookscript
+        if not keep_hook:
+            restore_hookscript(vmid, conf)
         if purge_port:
             remove_port_from_args(vmid, vm_config(vmid))
             if conf.get("tb"):
                 import qdev_tb
                 qdev_tb.purge(vmid, conf, vm_config(vmid))
-        if conf.get("tb") and not purge_port:
+        if (conf.get("tb") and not purge_port) or keep_hook:
             # the bus stays in args: keep its settings for the files written at the next start
-            conf["previous_hookscript"] = None
+            if not keep_hook:
+                conf["previous_hookscript"] = None
             save_conf(conf)
         else:
             conf_path(vmid).unlink(missing_ok=True)
-        msgs.append(f"VM {vmid}: no devices left, hookscript restored" +
+        msgs.append(f"VM {vmid}: no devices left, hookscript " +
+                    ("kept for the VM's policies or displays" if keep_hook else "restored") +
                     (", root port and TB bus removed from args" if purge_port else
                      " (root port and TB bus kept in args; --purge-port removes them)"))
     else:
         save_conf(conf)
     return msgs
+
+def vm_settings(conf: dict) -> bool:
+    """The VM's file holds settings of the VM itself, which outlive its last device."""
+    return (conf.get("reboot_policy", "reset") != "reset" or conf.get("powerdown_policy", "none") != "none"
+            or bool(conf.get("displays")))
+
+def remove_bus(vmid: int) -> list[str]:
+    """Take the TB bus, and the root port of versions before 0.6.0, out of a VM without devices on them."""
+    import qdev_tb
+    conf = load_conf(vmid)
+    users = [d["id"] for d in conf["devices"] if qdev_tb.is_port(d.get("bus", "")) or d.get("bus") == PORT_ID]
+    if users:
+        raise QdevError(f"remove the devices on the bus first: {', '.join(users)}")
+    check_editable(vmid)
+    remove_port_from_args(vmid, vm_config(vmid))
+    qdev_tb.purge(vmid, conf, vm_config(vmid))
+    if conf["devices"] or vm_settings(conf):
+        save_conf(conf)
+    else:
+        if vm_config(vmid).get("hookscript", "").endswith("/" + HOOK_NAME):
+            restore_hookscript(vmid, conf)      # else the last device's removal has restored the VM's own already
+        conf_path(vmid).unlink(missing_ok=True)
+    return [f"VM {vmid}: TB bus removed from args" +
+            (": the running VM keeps it until it stops" if vm_running(vmid) else "")]
+
+def runtime_disks(vmid: int) -> list[dict]:
+    import qdev_tb
+    try:
+        return qdev_tb.blk_list(vmid)
+    except (QdevError, OSError, ValueError) as e:       # the rest of the panel does not depend on it
+        log(f"VM {vmid}: runtime disks: {e}")
+        return []
+
+def describe_policies(vmid: int, conf: dict, cfg: dict[str, str]) -> dict:
+    args = cfg.get("args", "")
+    return {"reboot": {"policy": conf.get("reboot_policy", "reset"), "args": args_reboot_policy(args, vmid),
+                       "live": live_reboot_policy(vmid)},
+            "powerdown": {"policy": conf.get("powerdown_policy", "none"), "args": args_powerdown_policy(args, vmid),
+                          "live": live_powerdown_policy(vmid), "keys": conf.get("powerdown_keys") or "",
+                          "hold_ms": conf.get("powerdown_hold_ms", 200)}}
 
 def describe_vm(vmid: int) -> dict:
     """Everything the UI needs for one VM: devices with live state, plugins, KMS outputs."""
@@ -2031,14 +2267,18 @@ def describe_vm(vmid: int) -> dict:
         else:
             state = "stopped"
         restart = (d["id"] not in present) if kind == "vhost-user-gpu" else (d["bus"] not in buses)
+        rest, options = split_extra(d.get("extra"))
         devices.append({**{k: d.get(k) for k in ("id", "plugin", "args", "bus", "display", "kms", "persistent")},
                         "kind": kind, "state": state, "process_active": active, "pci": present.get(d["id"]),
-                        "needs_restart": bool(running and restart),
+                        "needs_restart": bool(running and restart), "extra": " ".join(rest), "options": options,
                         "warning": mismatch if kind == "vhost-user-gpu" else None})
     return {"vmid": vmid, "node": me, "local": True, "running": running, "q35": is_pcie_machine(cfg),
             "machine": cfg.get("machine", ""), "port_addr": conf.get("port_addr", "0x08"),
             "port_in_args": f"id={PORT_ID}" in cfg.get("args", ""), "port_in_vm": PORT_ID in buses,
             "hookscript": cfg.get("hookscript"), "devices": devices, "tb": tb_info,
+            "blk": runtime_disks(vmid) if tb_info["in_vm"] else [],
+            "policies": describe_policies(vmid, conf, cfg), "displays": describe_displays(vmid, conf),
+            "host_options": HOST_OPTIONS,
             "plugins": list_plugins(), "kms_outputs": list_kms_outputs(), "render_nodes": list_render_nodes()}
 
 
