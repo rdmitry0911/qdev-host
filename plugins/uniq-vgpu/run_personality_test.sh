@@ -4,7 +4,7 @@
 # (stub_a64v_lib.c + stub_personality.c, boundary doubles of the qmu_* exports).  No GPU, guest, Session or qdev-host.
 # QMETAL_INCLUDE: a QMetal include directory with qmu_guest_personality (QMetal main 4a7520464 or later);
 # VFU_PREFIX: libvfio-user.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_include=${QMETAL_INCLUDE:?QMETAL_INCLUDE=<QMetal include directory with qmu_guest_personality>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

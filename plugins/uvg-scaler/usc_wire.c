@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_wire.c - the uvg-scaler wire layer (see usc_wire.h).  CLEAN-ROOM ports of the recovered reference code;
  * each function names its origin (binary, version, address, local decompile path).

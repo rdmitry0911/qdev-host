@@ -10,7 +10,7 @@
  * which the plugin maps itself, so a mapping handed to QMetal stays valid
  * while QMetal holds it, as a MemoryRegion reference does in the fork.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #ifndef UNIQ_VGPU_H
 #define UNIQ_VGPU_H

@@ -3,7 +3,7 @@
  * Oracle: the personality condition of ARM64-PVG-CHANNEL-01 (uniq-vgpu.c: device 0xeeee with 16 KiB guest pages is the
  * arm64e stock driver) and the L50 ceilings (arm64 stock 31, every other personality 10).  No VM, GPU or libmlapi.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include <stdbool.h>
 #include <stdio.h>

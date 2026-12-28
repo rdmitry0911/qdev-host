@@ -7,7 +7,7 @@
  * | MAP_FIXED of the saved region fds), owning one reference to each piece's
  * region; a dma-buf export is one UDMABUF_CREATE_LIST over the same pieces.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #ifndef UNIQ_VGPU_PROCESS_VM_H
 #define UNIQ_VGPU_PROCESS_VM_H

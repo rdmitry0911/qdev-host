@@ -25,7 +25,7 @@
  *         as before where it did; panel-modes=maybe is refused at parsing
  *   PM-16 QMetal refuses the list: -EIO, no panel list in force (ui_info still followed)
  *   PM-17 port 0 is not a slot: detach(0) -ENOENT; an unusable panel list -EINVAL
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "uniq-vgpu.c"
 

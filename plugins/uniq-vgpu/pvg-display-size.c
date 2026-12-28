@@ -2,7 +2,7 @@
  * uniq-vgpu plugin: the display's mode lists and its physical size
  * (D-ARM64-DISPLAY-PHYSICAL-SIZE); see pvg-display-size.h.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg-display-size.h"
 #include <errno.h>

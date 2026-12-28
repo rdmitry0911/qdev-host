@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_usc_exec: the uvg-scaler executor client (production usc_exec.c) against a BOUNDARY DOUBLE of the executor.
  * Double scope: only the USC1 socket peer (an AF_UNIX SOCK_SEQPACKET listener in a thread of this process) with a

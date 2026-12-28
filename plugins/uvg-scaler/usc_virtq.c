@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_virtq.c - split virtqueue of the uvg-scaler device (see usc_virtq.h).  CLEAN-ROOM from VIRTIO 1.x §2.7.
  */

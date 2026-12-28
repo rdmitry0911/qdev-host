@@ -143,8 +143,10 @@ host and v2 plugins rely on; an upstream build does not compile with the host (`
   DMA regions are removed (upstream removed them first, although its documentation
   says the context is cleaned up after the callback).
 
-`dbus/dbus-display1.xml` is QEMU's interface definition (Linux variant); the GDBus
-glue is generated at build time with `gdbus-codegen`.
+`dbus/qdev-display1.xml` is our own description of the org.qemu.Display1 wire
+interface (only the members qdev-host uses, with QEMU's names and signatures);
+the GDBus glue `dbus/dbus-display1.{c,h}` is generated from it at build time
+with `gdbus-codegen`.
 
 ## Run
 
@@ -789,4 +791,9 @@ third_party/       vendored libvfio-user (BSD-3-Clause), with the local patches 
 
 ## License
 
-GPL-2.0-or-later. `dbus/dbus-display1.xml` comes from QEMU (GPL-2.0-or-later).
+GPL-2.0-or-later with a plugin and library exception: plugins loaded by qdev-host
+and the libraries they link may be under licenses of their own (see `LICENSE`).
+The plugins uniq-vgpu, apple-videotoolbox and uvg-scaler and the `bin/uniq-vgpu*` tools
+are under the osx-over-proxmox binary licence (`LICENSE-BINARY`), not the GPL.
+`third_party/libvfio-user` is BSD-3-Clause (Nutanix). `dbus/qdev-display1.xml`
+is our own interop description of org.qemu.Display1; no QEMU file is included.

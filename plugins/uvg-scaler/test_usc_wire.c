@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * test_usc_wire: reference-contract tests of the uvg-scaler wire layer (production usc_wire.c), no virtqueue, no
  * libvfio-user, no executor.

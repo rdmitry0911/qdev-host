@@ -4,7 +4,7 @@
  * 4a7520464) as a recorder: each call is counted and its arguments, the record's bytes included, are kept for the test.
  * A boundary double, explicit in scope: no Session, no Vulkan, no guest; it returns an opaque non-NULL pointer that is
  * never dereferenced.  This is not libmlapi and not E2E evidence.
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #include <string.h>
 
 #include "qmu/qmetal_unified.h"

@@ -1,5 +1,5 @@
 /* pvg-admit.cpp - see pvg-admit.h (rework of audit decision 20261219T135556Z finding 1, lane L157).
- * SPDX-License-Identifier: GPL-2.0-or-later */
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #include "pvg-admit.h"
 
 extern "C" qmu_session_work *pvg_admit_root_work(qmu_session_work *(*acquire)(qmu_session *), qmu_session *s,

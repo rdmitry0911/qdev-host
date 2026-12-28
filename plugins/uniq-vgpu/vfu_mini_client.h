@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * vfu_mini_client.h: a minimal in-process vfio-user client for native plugin tests (pvg_intx_test,
  * apple-videotoolbox test_vt_identity).  It speaks the protocol itself (vfio-user.h): VERSION, region read, config

@@ -7,7 +7,7 @@
  * whole allocation. The fds are the plugin's dups of the client's DMA region
  * fds (QEMU memory-backend-memfd, seal=on).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg-process-vm.h"
 #include <fcntl.h>

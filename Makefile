@@ -101,8 +101,9 @@ $(VFU_LOCAL)/lib/libvfio-user.so.0: $(wildcard $(VFU_SRC)/lib/*.[ch] $(VFU_SRC)/
 	ninja -C build/vfu-build install >/dev/null
 	touch $@
 
-dbus/dbus-display1.c dbus/dbus-display1.h: dbus/dbus-display1.xml
-	cd dbus && gdbus-codegen dbus-display1.xml --glib-min-required 2.64 --output-directory . \
+# org.qemu.Display1 client and server code from our own interop description of the wire interface
+dbus/dbus-display1.c dbus/dbus-display1.h: dbus/qdev-display1.xml
+	cd dbus && gdbus-codegen qdev-display1.xml --glib-min-required 2.64 --output-directory . \
 	    --interface-prefix org.qemu. --c-namespace QemuDBus --generate-c-code dbus-display1
 
 qdev-host: qdev-host.c cpu-affinity.h qdp-host-async.c qdp-host-async.h qdp-log-format.c qdp-log-format.h qdp-log-frame.h qdp-stderr.h kms-sink.c kms-sink.h panel-owner.c panel-owner.h screen-dump.c screen-dump.h ppm-format.h ui-info-reply.h scanout-flip.h dbus/dbus-display1.c dbus/dbus-display1.h qdp.h display-verb.c display-verb.h panel-modes.h $(VFU_DEP)

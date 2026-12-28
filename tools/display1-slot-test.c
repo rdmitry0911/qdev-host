@@ -14,7 +14,7 @@
  *    enabled false while the slot shows nothing; frame_ready_port(port) announces a new frame in that slot; the host
  *    asks every port 1..QDP_DISPLAY_PORTS_MAX-1 once after setup and exports one Display1 server per slot it learns
  *    (--display-slot-p2p DIR: DIR/display<k>.sock); port 0 stays frame_ready() / get_scanout() / --display-p2p.
- *  - org.qemu.Display1 (QEMU ui/dbus-display1.xml = dbus/dbus-display1.xml): VM.ConsoleIDs, Console Head / Width /
+ *  - org.qemu.Display1 (dbus/qdev-display1.xml): VM.ConsoleIDs, Console Head / Width /
  *    Height / Interfaces / RegisterListener / SetUIInfo, Listener Scanout / Update / Disable, Listener.Unix.Map
  *    ScanoutMap(fd, offset, width, height, stride, format) / UpdateMap(x, y, width, height).  QEMU's console answers
  *    SetUIInfo it cannot serve with org.qemu.Display1.Error.Unsupported "SetUIInfo is not supported"

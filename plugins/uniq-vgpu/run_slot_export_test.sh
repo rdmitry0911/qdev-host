@@ -4,7 +4,7 @@
 # and the host's services are boundary doubles.  QMETAL_SOURCE is a QMetal tree whose include/ has the per-port
 # callback record (qmu_display_port_callbacks, QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC: L124 U3 R2), e.g.
 # origin/lane/l124-u3c-disp-port-wake-20261207.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail
 qmetal_src=${QMETAL_SOURCE:?QMETAL_SOURCE=<QMetal tree with the DISP-PORT-FRAMES-01 header>}
 vfu_prefix=${VFU_PREFIX:-$PWD/build/vfu}

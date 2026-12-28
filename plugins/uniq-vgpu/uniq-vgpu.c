@@ -109,7 +109,7 @@
  *                                 given (default): no listener. A libmlapi
  *                                 without that export: no listener (logged).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg.h"
 #include <dlfcn.h>

@@ -14,7 +14,7 @@
  * Non-RAM targets (no region, or a region without an fd) fail: there is no
  * message-DMA fallback. Every refusal is logged.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "pvg.h"
 #include <fcntl.h>

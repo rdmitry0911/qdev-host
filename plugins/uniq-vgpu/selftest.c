@@ -40,7 +40,7 @@
  * qmu_a64_verdict_query/abi), arms the verdict page through BAR0 and reloads to real-library successors with and
  * without the qmu_a64_verdict_abi export; then it ends with teardown.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #define _GNU_SOURCE
 #include <assert.h>

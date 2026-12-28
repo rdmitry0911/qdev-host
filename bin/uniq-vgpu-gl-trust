@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 """uniq-vgpu-gl-trust: write the host GL trust file the uniq-vgpu Session serves to the guest as UQTL.
 
 UD1-W1 CH-1 / CH-f (apple-virgl analysis/20261203-FIX-CANDIDATE-UD1-HOST-CHANNEL.md section 4 CH-1 "Host"; USER

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * uvg-scaler.c - qdev-host plugin: the host side of the paravirt scaler device the stock arm64 guest kext
  * AppleM2ScalerParavirtDriver binds (apple-virgl lane L156 design, block B1: D-MIRROR-PANEL-FREEZE).

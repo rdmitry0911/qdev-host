@@ -12,7 +12,7 @@ from gi.repository import Gio, GLib
 addr, seconds = sys.argv[1], float(sys.argv[2])
 expect_cursor = "--expect-cursor" in sys.argv
 expect_frames = int(sys.argv[sys.argv.index("--expect-frames") + 1]) if "--expect-frames" in sys.argv else 0
-xml = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dbus", "dbus-display1.xml")).read()
+xml = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dbus", "qdev-display1.xml")).read()
 node = Gio.DBusNodeInfo.new_for_xml(xml)
 iface = node.lookup_interface("org.qemu.Display1.Listener")
 

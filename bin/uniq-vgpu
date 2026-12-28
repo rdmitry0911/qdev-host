@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-osxpve-binary
 """uniq-vgpu: one-command live-update for the uniq-vGPU host stack.
 
 Increment 3 of the fixed-resident-kext / variable-host-backend architecture

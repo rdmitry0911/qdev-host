@@ -11,7 +11,7 @@
  * guest: boundary doubles, not panel or E2E evidence.
  *
  * Contract sources (the oracle; not derived from disp-frames.c):
- *   - dbus/dbus-display1.xml (QEMU's org.qemu.Display1): Console.RegisterListener(h) - the listener end of a socket
+ *   - dbus/qdev-display1.xml (org.qemu.Display1): Console.RegisterListener(h) - the listener end of a socket
  *     pair, the display the authentication server on it; Listener.Scanout(u w, u h, u stride, u pixman_format, ay data),
  *     Update(i x, i y, i w, i h, u stride, u pixman_format, ay data), Disable(), CursorDefine(i w, i h, i hot_x,
  *     i hot_y, ay data), MouseSet(i x, i y, i on) (the pointer position); Listener.Unix.Map.ScanoutMap(h memfd,

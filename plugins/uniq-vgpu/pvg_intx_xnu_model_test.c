@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * pvg_intx_xnu_model_test: storm/loss model of the arm64 F5 INTx path (D-ARM64-WAKE-WS-HANG, B'').
  *

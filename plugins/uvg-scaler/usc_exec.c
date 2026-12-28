@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-osxpve-binary */
 /*
  * usc_exec.c - the uvg-scaler executor client, channel USC1 (see usc_exec.h).  Our own protocol (design §4.6,
  * debt D-SC-2): no reference code exists for it; the reference only fixes the outcomes it must produce (VZ
