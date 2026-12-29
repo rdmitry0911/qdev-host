@@ -1,3 +1,30 @@
+qdev-host (0.6.9) unstable; urgency=medium
+
+  * Hardware panel: every per-VM setting of qdevctl. Add/Edit take the port
+    (Add only), options of the device process and any plugin argument; Edit
+    no longer drops arguments the dialog has no field for. New qdev-host
+    menu: attach/detach a device, give a host disk to the running VM, TB bus
+    settings, reboot and shutdown policies, extra host displays. Free-form
+    options and the node's disks are for root@pam only.
+  * qdevctl refuses to hot-unplug a plugin device with MSI-X (today:
+    apple-videotoolbox) from a running VM: QEMU aborts when it frees such a
+    device, and the VM is lost. Remove it, or edit it, with the VM stopped.
+  * qdevctl blk-attach, blk-detach, blk-list: a host disk into the running VM
+    as virtio-blk on a free TB port, until it is detached or the VM stops.
+  * qdevctl powerdown-policy keys: PVE's Shutdown and Reboot press a key
+    combination in guests without an ACPI power button (v-aux keyboard).
+  * qdevctl displays: further monitors of the display source's card show the
+    guest's other displays (qdev-disp). --kms takes several connectors;
+    qdev-panelctl hands a panel over between running guests.
+  * A VM's policies and extra displays outlive its last device.
+  * Plugin ABI 6 (older plugins load as before); fixes to KMS output,
+    Display1 delivery, device reload and libvfio-user interrupts.
+  * On hosts with cores of different capacity (arm64) the device process runs
+    on one cache group of the fastest ones.
+  * License: GPL-2.0-or-later with an exception for plugins and libraries.
+
+ -- Dmitry R <rdmitry0911@gmail.com>  Tue, 29 Dec 2026 13:27:04 +0200
+
 qdev-host (0.6.8) unstable; urgency=medium
 
   * Shared memory follows the VM's memory: the memfd backend is no longer in
