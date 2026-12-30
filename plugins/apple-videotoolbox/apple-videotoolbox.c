@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <libvfio-user.h>
 
@@ -59,6 +60,7 @@
 #include "vt_scatter.h"   /* page-aware landing into a non-contiguous guest surface */
 #include "vt_submit.h"    /* queue-0 drain + P1 decode-ahead (D-AGVA-TIMEOUT-UNDER-LOAD) */
 #include "vt_land.h"      /* GVA-LAND-BOUNDS: only what fits the lent surface lands */
+#include "vt_hevc10.h"    /* which guest is given hardware HEVC Main 10 */
 #include "vt_worker.h"    /* VT-DECODE-WORKER: decode + landing off the device thread */
 #ifdef VTPV_HAVE_LAVC
 #define VT_LAVC_CLOSE(d) do { if ((d)->lavc) { vtpv_lavc_close((d)->lavc); (d)->lavc = NULL; } } while (0)
@@ -216,6 +218,8 @@ typedef struct vt_dev {
     PvgIrqLine       line;
     uint8_t          isr;          /* virtio ISR status: bit 0 queue, bit 1 config (INTx only) */
     aw_session_cfg   engine_cfg;   /* setup only: the engine's configuration */
+    vt_hevc10        h10;          /* HEVC Main 10 admission (d->m) */
+    int              h10_last;     /* the last answer that was logged, -1 = none */
 } vt_dev;
 
 /* the completion vq's MSI-X vector (set by the driver; config vector fallback) */
@@ -249,13 +253,6 @@ static void vt_log(vt_dev *d, int level, const char *fmt, ...)
     else
         fprintf(stderr, "apple-videotoolbox: %s\n", buf);
 }
-
-/* HEVC Main 10 admission when the plugin args do not say (`hevc10=`): off until the
- * 4K Main 10 playback rate reaches real time on every host class (D-GVA-P010:
- * warm-hzmain Raphael VA-API 19.4 fps hardware vs 29.2 fps software, 2026-11-22). */
-#ifndef VT_HEVC10_DEFAULT
-#define VT_HEVC10_DEFAULT 0
-#endif
 
 /* backend=sw (software decode on the host CPU, user decision 2026-12-02 for arm64 hosts with no
  * usable hardware decoder): libavcodec slice threads when the plugin args do not say (`threads=`,
@@ -697,6 +694,38 @@ static int vt_land_direct(vt_dev *d, const vtpv_decoded_frame *f, vt_landing *l)
 }
 #endif
 
+#ifdef VTPV_HAVE_LAVC
+/* D-GVA-HEVC10-AUTO (vt_hevc10.h); all under the device lock, called by the engine. */
+static uint64_t vt_now_ms(void *ctx)
+{
+    struct timespec ts;
+    (void)ctx;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void vt_before_open(void *ctx, const char *guest_build)
+{
+    vt_dev *d = ctx;
+    int on = vt_hevc10_admit(&d->h10, guest_build);
+    vtpv_lavc_set_hevc10(d->lavc, on);
+    if (on != d->h10_last)
+        vt_log(d, 2, "HEVC Main 10 for a guest of build %s: %s", guest_build[0] ? guest_build : "(not named)",
+               on ? "hardware" : d->h10.broken ? "refused (a synchronous wait expired early)" : "refused (build not in the list)");
+    d->h10_last = on;
+}
+
+static void vt_sync_wait_broken(void *ctx, const char *guest_build, uint64_t waited_ms)
+{
+    vt_dev *d = ctx;
+    if (!d->h10.broken)
+        vt_log(d, 1, "a synchronous decode of the guest (build %s) was given up after %llu ms (Apple waits 10 s): "
+                     "HEVC Main 10 is refused from now on; PVGPluginFix 1.5.1 or later repairs the wait",
+               guest_build[0] ? guest_build : "not named", (unsigned long long)waited_ms);
+    d->h10.broken = 1;
+}
+#endif
+
 static int vt_copy_frame(void *ctx, const vtpv_decoded_frame *f, const aw_out_buffer *b)
 {
     vt_dev *d = ctx;
@@ -858,7 +887,7 @@ static void vt_common_cfg(vt_dev *d, uint64_t off, char *buf, size_t n, bool wr)
         break;
     case 0x10: if (wr) d->msix_config = (uint16_t)v; else RD(d->msix_config); break;
     case 0x12: RD(VT_QUEUES); break;                       /* num_queues (RO) */
-    case 0x14: if (wr) { d->device_status = (uint8_t)v; if (!v) { d->needs_reset = 0; d->isr = 0; } } else RD(d->device_status); break;
+    case 0x14: if (wr) { d->device_status = (uint8_t)v; if (!v) { d->needs_reset = 0; d->isr = 0; d->h10.broken = 0; /* a guest that booted again may bring the repair */ } } else RD(d->device_status); break;
     case 0x15: RD(d->config_generation); break;            /* config_generation (RO) */
     case 0x16: if (wr) { if (v < VT_QUEUES) d->queue_select = (uint16_t)v; } else RD(d->queue_select); break;
     case 0x18: if (wr && vq) { if (v && v <= VTPV_VQ_MAX_SIZE) vq->size = (uint16_t)v; } else RD(vq ? vq->size : 0); break;
@@ -1138,6 +1167,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
     d->host = env->host_ops;
     pthread_mutex_init(&d->m, NULL);
     d->device_features = VT_DEVICE_FEATURES;
+    d->h10.mode = vt_hevc10_mode(args); d->h10_last = -1;
     if (vt_parse_identity_irq(d, args) < 0) {
         vt_log(d, 1, "bad vendor-id=/device-id=/irq= in the plugin args");
         pthread_mutex_destroy(&d->m);
@@ -1221,13 +1251,12 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         }
         if (!legacy) {
             if (d->lavc) {
-                /* `hevc10=0|1` (D-GVA-P010): HEVC Main 10 into 'x420'/'xf20' pools where the
-                 * device decodes it. Default VT_HEVC10_DEFAULT; 0 refuses Main 10 at dsta
-                 * (the guest decodes it in software, the pre-P010 behaviour). */
-                int h10 = VT_HEVC10_DEFAULT;
-                if (args && (q = strstr(args, "hevc10="))) h10 = q[7] == '1';
-                h10 = vtpv_lavc_set_hevc10(d->lavc, h10);
-                vt_log(d, 2, "stream core: HEVC Main 10 %s", h10 ? "on ('x420'/'xf20' pools)" : "off (refused at dsta)");
+                /* `hevc10=0|1|auto` (D-GVA-P010, D-GVA-HEVC10-AUTO): HEVC Main 10 into 'x420'/'xf20' pools
+                 * where the device decodes it. 0 refuses Main 10 at dsta (the guest decodes it in software);
+                 * auto (default) decides per guest right before each decoder opens (vt_hevc10.h). */
+                int can = vtpv_lavc_set_hevc10(d->lavc, d->h10.mode != VT_HEVC10_OFF);
+                vt_log(d, 2, "stream core: HEVC Main 10 %s", !can ? "off (refused at dsta)" :
+                       d->h10.mode == VT_HEVC10_ON ? "on ('x420'/'xf20' pools)" : "auto (by the guest's macOS build)");
                 d->be = vtpv_lavc_backend();
             }
         }
@@ -1268,6 +1297,12 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         cfg.copy_frame = vt_copy_frame;
         cfg.put_buffer = vt_put_buffer;
         cfg.buf_ctx = d;
+#ifdef VTPV_HAVE_LAVC
+        if (d->lavc && d->h10.mode == VT_HEVC10_AUTO) {
+            cfg.before_open = vt_before_open; cfg.sync_wait_broken = vt_sync_wait_broken;
+            cfg.now_ms = vt_now_ms; cfg.guest_ctx = d;
+        }
+#endif
         /* VT-DECODE-WORKER: on with a decoding backend (vt_worker_wanted); `worker=0` / `worker=1` decide explicitly. */
         {
             int nv = d->nvdec != NULL;
@@ -1418,6 +1453,7 @@ static int vt_reset(void *priv, vfu_reset_type_t type)
     d->device_status = 0;
     d->queue_select = 0;
     d->needs_reset = 0;
+    d->h10.broken = 0;
     d->msix_config = VT_MSIX_NO_VECTOR;
     d->isr = 0;
     pvg_irq_line_reset(&d->line);       /* INTx starts again from the client's enable */

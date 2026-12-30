@@ -49,8 +49,16 @@ $(BUILD)/test-aw-wire: aw_wire.c aw_wire.h test_aw_wire.c | $(BUILD)
 # Apple-wire sbuf reader (aw_sbuf, H3) + session engine (aw_session, H5+H6):
 # routing/status + decode-exchange wire ordering with a mock backend. No libva.
 AW_CORE := aw_wire.c aw_sbuf.c aw_bplist.c aw_session.c vt_scatter.c vt_land.c
-$(BUILD)/test-aw-session: $(AW_CORE) test_aw_session.c | $(BUILD)
+$(BUILD)/test-aw-session: $(AW_CORE) test_aw_session.c vt_hevc10.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(AW_CORE) test_aw_session.c
+
+# The builds of vt_hevc10.h against the VTWAIT rows of PVGPluginFix; not run (77) without an apple-virgl checkout.
+VTWAIT_DIR ?= ../../../apple-virgl/guest-plugins/PVGPluginFix/pvgc
+.PHONY: test-hevc10-builds
+test-hevc10-builds: | $(BUILD)
+	@$(CC) $(CFLAGS) $(if $(wildcard $(VTWAIT_DIR)/vtwait_page.h),-DHAVE_VTWAIT_ROWS -Wno-unused-function -I$(VTWAIT_DIR)) \
+	    -o $(BUILD)/test-hevc10-builds test_hevc10_builds.c
+	@$(BUILD)/test-hevc10-builds; rc=$$?; [ $$rc = 0 ] || [ $$rc = 77 ]
 
 # VT-DECODE-WORKER: drain + engine + decode worker on a synthetic ring, slow-decode / latched-landing
 # doubles, SYNC vs WORKER. TSan: make build/test-vt-worker-tsan. No libva/GPU/guest.
@@ -168,7 +176,7 @@ $(BUILD)/test-lavc-hevc10: vtpv_lavc.c vtpv_lavc.h test_lavc_hevc10.c test_lavc_
 $(BUILD)/gva-payload: gva_payload.c test_lavc_util.c test_lavc_util.h | $(BUILD)
 	$(CC) $(CFLAGS) $(LAVC_CFLAGS) -o $@ gva_payload.c test_lavc_util.c $(LAVC_LIBS) $(FMT_LIBS)
 
-$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_worker.h | $(BUILD)
+$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_hevc10.h vt_worker.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-unused-parameter -fPIC -shared $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) \
 	    -o $@ apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c $(PLUGIN_LAVC_SRC) $(VA_LIBS) $(if $(PLUGIN_LAVC_SRC),$(LAVC_LIBS)) -ldl
 
@@ -197,6 +205,7 @@ test: $(BUILD)/test-proto $(BUILD)/test-virtq $(BUILD)/test-aw-wire $(BUILD)/tes
 	@echo "== Apple real-wire codec =="; $(BUILD)/test-aw-wire
 	@echo "== binary-plist encoder (H4) =="; $(BUILD)/test-aw-bplist
 	@echo "== Apple-wire session engine (H3/H5/H6, mock backend) =="; $(BUILD)/test-aw-session
+	@echo "== HEVC Main 10 build list vs the guest fix's VTWAIT rows =="; $(MAKE) --no-print-directory test-hevc10-builds
 	@echo "== queue-0 drain: status retire vs deferred decodes (D-AGVA-TIMEOUT-UNDER-LOAD) =="; $(BUILD)/test-vt-submit
 	@echo "== decode worker: queue-0 status vs decode / landing (VT-DECODE-WORKER) =="; $(BUILD)/test-vt-worker
 	@echo "== scattered-page landing =="; $(BUILD)/test-vt-scatter

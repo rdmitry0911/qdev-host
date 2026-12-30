@@ -103,6 +103,8 @@ typedef struct aw_dsession {
     uint64_t     gone_dbuf[AW_GONE_MAX];
     unsigned     gone_head, gone_n;
     uint32_t     gave_up;       /* frames given up on (count, for the log)          */
+    char         guest_build[16]; /* +dec ,gin VTGuestBuildVersion, "" = not told    */
+    uint64_t     pend_t0;       /* now_ms when the in-flight frame started           */
 
     /* VT-DECODE-WORKER (worker mode only; all under the device lock) */
     uint64_t     epoch;         /* this session's identity for its jobs (0 = none yet) */
@@ -596,6 +598,12 @@ static int32_t handle_opendec(aw_engine *e, const aw_msg_view *v)
         return AW_ERR_MALFORMED;     /* a UUID that already has one: -19093, no reply */
     aw_dsession *s = alloc_session(e, v->uuid);
     if (!s) return AW_ERR_MALFORMED;
+    {
+        const uint8_t *gin; size_t gl;   /* {VTGuestBuildVersion: "25C56"}; anything else = not told */
+        if (aw_get_bytes(v, AW_KEY_GIN, AW_VT_PLS, &gin, &gl) != AW_PARSE_OK ||
+            aw_bplist_dict_string(gin, gl, "VTGuestBuildVersion", s->guest_build, sizeof s->guest_build) < 0)
+            s->guest_build[0] = 0;
+    }
 
     uint8_t buf[256];
     aw_builder b;
@@ -658,6 +666,7 @@ static int32_t handle_dsta(aw_engine *e, aw_dsession *s, const aw_msg_view *v)
     /* Open the backend decoder with the avcC/hvcC the ImageDescription carries. */
     void *dec = NULL;
     int br = -1;
+    if (e->cfg.before_open) e->cfg.before_open(e->cfg.guest_ctx, s->guest_build);
     if (e->cfg.be && e->cfg.be->open_decoder)
         br = e->cfg.be->open_decoder(e->cfg.be_ctx, codec, w, h, ext, ext_len, &dec);
 
@@ -818,6 +827,7 @@ static void start_frame(aw_engine *e, aw_dsession *s, const uint8_t *au, size_t 
     s->pend_inf = inf;
     s->pend_dfrm_reply_id = reply_id;
     s->pend_replied = 0;
+    s->pend_t0 = e->cfg.now_ms ? e->cfg.now_ms(e->cfg.guest_ctx) : 0;
     s->pend_state = AW_FRM_AWAIT_DBUF;
     s->pre_state = AW_PRE_PENDING;   /* decode it once the Dbuf is on its way (P1)  */
     s->frame_seq++;
@@ -946,11 +956,20 @@ static void start_next(aw_engine *e, aw_dsession *s)
     p->au = NULL;
 }
 
+/* The guest gave up on the in-flight frame: tell the integrator if its wait was far shorter than Apple's 10 s. */
+static void note_early_give_up(aw_engine *e, const aw_dsession *s)
+{
+    if (!e->cfg.sync_wait_broken || !e->cfg.now_ms || (s->pend_inf & AW_INFO_ASYNC)) return;
+    uint64_t ms = e->cfg.now_ms(e->cfg.guest_ctx) - s->pend_t0;
+    if (ms < AW_SYNC_WAIT_MIN_MS) e->cfg.sync_wait_broken(e->cfg.guest_ctx, s->guest_build, ms);
+}
+
 /* A dfrm arrived while the in-flight frame still waits for its Dbuf reply, so
  * its dfrm reply is owed: the guest gave up on it. Decode it (or keep what P1
  * decoded), reply, remember its Dbuf for the late reply, and go idle. */
 static void give_up_inflight(aw_engine *e, aw_dsession *s)
 {
+    note_early_give_up(e, s);
     if (s->pre_state != AW_PRE_DONE) {
         /* worker mode: a decode-ahead job of this frame in flight decodes it (its
          * picture is dropped on completion: frame_seq moves on below) */
@@ -971,6 +990,7 @@ static void give_up_inflight(aw_engine *e, aw_dsession *s)
  * without the wait - the guest has already moved on: rels, the reply, go idle. */
 static void give_up_demt(aw_engine *e, aw_dsession *s)
 {
+    note_early_give_up(e, s);
     emit_rels(e, s->pend_buf.mapping_id);
     if (e->cfg.put_buffer) e->cfg.put_buffer(e->cfg.buf_ctx, &s->pend_buf);
     reply_pending_dfrm(e, s);

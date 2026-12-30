@@ -104,7 +104,19 @@ typedef struct aw_session_cfg {
     aw_submit_job_fn     submit_job;  /* NULL: synchronous (decode / land inside deliver) */
     aw_wait_jobs_fn      wait_jobs;
     void                *job_ctx;
+    /* D-GVA-HEVC10-AUTO: called right before the backend's open_decoder with the macOS build the guest named in
+     * its +dec (,gin {VTGuestBuildVersion}), or "" when it named none. The integrator decides there what this
+     * guest may be given (HEVC Main 10). NULL: not called. */
+    void (*before_open)(void *ctx, const char *guest_build);
+    /* A guest's synchronous wait expired early: it gave up on a frame whose reply was owed, less than
+     * AW_SYNC_WAIT_MIN_MS after it had sent it. Apple's wait is 10 s; the x86_64 framework's expires at once
+     * (contract B; apple-virgl analysis/20261123-D-GVA-AERIAL-HEVC10.md section 4.2). NULL or now_ms NULL: not called. */
+    void (*sync_wait_broken)(void *ctx, const char *guest_build, uint64_t waited_ms);
+    uint64_t (*now_ms)(void *ctx);   /* a monotonic clock */
+    void                *guest_ctx;  /* for the three above */
 } aw_session_cfg;
+
+#define AW_SYNC_WAIT_MIN_MS 9000u
 
 typedef struct aw_engine aw_engine;
 

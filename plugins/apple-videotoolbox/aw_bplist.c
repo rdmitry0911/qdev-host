@@ -226,42 +226,82 @@ int aw_bplist_check(const uint8_t *buf, size_t len)
     return 0;
 }
 
-int aw_bplist_read_string(const uint8_t *buf, size_t len, char *out, size_t cap)
+/* The frame of a bplist00: where its offset table starts, how wide offsets and refs are, the top object. */
+typedef struct bpl_view { const uint8_t *buf; uint64_t table, nobj, top; int off_size, ref_size; } bpl_view;
+
+static int bpl_open(bpl_view *w, const uint8_t *buf, size_t len)
 {
-    if (!buf || !out || !cap || len < 8 + 32 || memcmp(buf, "bplist00", 8) != 0) return -1;
+    if (!buf || len < 8 + 32 || memcmp(buf, "bplist00", 8) != 0) return -1;
     const uint8_t *tr = buf + len - 32;
-    int off_size = tr[6];
-    if (off_size < 1 || off_size > 8) return -1;
-    uint64_t nobj = 0, top = 0, table = 0;
+    memset(w, 0, sizeof *w);
+    w->buf = buf;
+    w->off_size = tr[6]; w->ref_size = tr[7];
+    if (w->off_size < 1 || w->off_size > 8) return -1;
     for (int i = 0; i < 8; i++) {
-        nobj  = (nobj  << 8) | tr[8 + i];
-        top   = (top   << 8) | tr[16 + i];
-        table = (table << 8) | tr[24 + i];
+        w->nobj  = (w->nobj  << 8) | tr[8 + i];
+        w->top   = (w->top   << 8) | tr[16 + i];
+        w->table = (w->table << 8) | tr[24 + i];
     }
-    if (nobj == 0 || top >= nobj || table >= len || table + nobj * (uint64_t)off_size + 32 != len) return -1;
+    if (w->nobj == 0 || w->nobj > len || w->top >= w->nobj || w->table >= len ||
+        w->table + w->nobj * (uint64_t)w->off_size + 32 != len) return -1;
+    return 0;
+}
+
+/* Object `ref`: its kind (high nibble), its count and where its contents start. */
+static int bpl_object(const bpl_view *w, uint64_t ref, uint8_t *kind, uint64_t *n, uint64_t *p)
+{
+    if (ref >= w->nobj) return -1;
     uint64_t o = 0;
-    for (int k = 0; k < off_size; k++) o = (o << 8) | buf[table + top * off_size + k];
-    if (o < 8 || o >= table) return -1;
-    uint8_t m = buf[o], kind = m >> 4;
-    uint64_t n = m & 0xf, p = o + 1;
-    if (kind != 0x5 && kind != 0x6) return -1;
-    if (n == 0xf) {                         /* length follows as an int object */
-        if (p >= table || (buf[p] >> 4) != 0x1) return -1;
-        int ib = 1 << (buf[p] & 0xf);
-        if (ib > 8 || p + 1 + (uint64_t)ib > table) return -1;
-        n = 0;
-        for (int k = 0; k < ib; k++) n = (n << 8) | buf[p + 1 + k];
-        p += 1 + (uint64_t)ib;
+    for (int k = 0; k < w->off_size; k++) o = (o << 8) | w->buf[w->table + ref * w->off_size + k];
+    if (o < 8 || o >= w->table) return -1;
+    uint8_t m = w->buf[o];
+    *kind = m >> 4; *n = m & 0xf; *p = o + 1;
+    if (*n == 0xf) {                        /* length follows as an int object */
+        if (*p >= w->table || (w->buf[*p] >> 4) != 0x1) return -1;
+        int ib = 1 << (w->buf[*p] & 0xf);
+        if (ib > 8 || *p + 1 + (uint64_t)ib > w->table) return -1;
+        *n = 0;
+        for (int k = 0; k < ib; k++) *n = (*n << 8) | w->buf[*p + 1 + k];
+        *p += 1 + (uint64_t)ib;
     }
-    uint64_t bytes = kind == 0x5 ? n : 2 * n;
-    if (p + bytes > table || n + 1 > cap) return -1;
+    return 0;
+}
+
+static int bpl_string(const bpl_view *w, uint64_t ref, char *out, size_t cap)
+{
+    uint8_t kind; uint64_t n, p;
+    if (!out || !cap || bpl_object(w, ref, &kind, &n, &p) < 0) return -1;
+    if (kind != 0x5 && kind != 0x6) return -1;
+    if (n >= cap || p + (kind == 0x5 ? n : 2 * n) > w->table) return -1;
     for (uint64_t i = 0; i < n; i++) {
-        if (kind == 0x5) out[i] = (char)buf[p + i];
+        if (kind == 0x5) out[i] = (char)w->buf[p + i];
         else {
-            if (buf[p + 2 * i] != 0 || buf[p + 2 * i + 1] >= 0x80) return -1;
-            out[i] = (char)buf[p + 2 * i + 1];
+            if (w->buf[p + 2 * i] != 0 || w->buf[p + 2 * i + 1] >= 0x80) return -1;
+            out[i] = (char)w->buf[p + 2 * i + 1];
         }
     }
     out[n] = 0;
     return (int)n;
+}
+
+int aw_bplist_read_string(const uint8_t *buf, size_t len, char *out, size_t cap)
+{
+    bpl_view w;
+    return bpl_open(&w, buf, len) < 0 ? -1 : bpl_string(&w, w.top, out, cap);
+}
+
+int aw_bplist_dict_string(const uint8_t *buf, size_t len, const char *key, char *out, size_t cap)
+{
+    bpl_view w; uint8_t kind; uint64_t n, p; char k[64];
+    if (!key || bpl_open(&w, buf, len) < 0 || bpl_object(&w, w.top, &kind, &n, &p) < 0) return -1;
+    if (kind != 0xd || w.ref_size < 1 || w.ref_size > 8 || n > w.nobj || p + 2 * n * (uint64_t)w.ref_size > w.table) return -1;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t kr = 0, vr = 0;
+        for (int b = 0; b < w.ref_size; b++) {
+            kr = (kr << 8) | buf[p + i * w.ref_size + b];
+            vr = (vr << 8) | buf[p + (n + i) * w.ref_size + b];
+        }
+        if (bpl_string(&w, kr, k, sizeof k) >= 0 && strcmp(k, key) == 0) return bpl_string(&w, vr, out, cap);
+    }
+    return -1;
 }

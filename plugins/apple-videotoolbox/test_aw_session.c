@@ -981,6 +981,78 @@ static void test_sync_dfrm(void) {
     }
 }
 
+/* ---- H10-01..08 (D-GVA-HEVC10-AUTO, vt_hevc10.h): the engine names the guest's build before each decoder opens and
+ * reports a synchronous wait that expired early; the policy decides. The backend double refuses like vtpv_lavc's
+ * hevc10_off; every stream here counts as Main 10. */
+#include "vt_hevc10.h"
+static vt_hevc10 g_h10; static int g_h10_on; static uint64_t g_now; static char g_seen[32]; static int g_broken;
+static int h10_open(void *c, uint32_t codec, uint32_t w, uint32_t h, const uint8_t *x, size_t n, void **out) {
+    return g_h10_on ? MOCK.open_decoder(c, codec, w, h, x, n, out) : VTPV_ERR_UNSUPPORTED;
+}
+static void h10_before(void *c, const char *b) { (void)c; snprintf(g_seen, sizeof g_seen, "%s", b); g_h10_on = vt_hevc10_admit(&g_h10, b); }
+static void h10_broken(void *c, const char *b, uint64_t ms) { (void)c; (void)b; (void)ms; g_broken++; g_h10.broken = 1; }
+static uint64_t h10_now(void *c) { (void)c; return g_now; }
+static size_t build_pdec(uint8_t *m, const uint8_t *uuid, const char *build) {
+    aw_builder b; aw_builder_init(&b, m, 512);
+    aw_build_header(&b, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uuid, 5);
+    if (build) {
+        uint8_t p[128]; aw_bplist *l = aw_bplist_new(); int k = aw_bpl_string(l, "VTGuestBuildVersion"), v = aw_bpl_string(l, build);
+        size_t n = aw_bplist_finalize(l, aw_bpl_dict(l, &k, &v, 1), p, sizeof p); aw_bplist_free(l);
+        aw_put_bytes(&b, AW_KEY_GIN, AW_VT_PLS, p, n);
+    }
+    return aw_build_finalize(&b);
+}
+/* one guest session: +dec naming `build`, dsta; 1 = the hardware decoder opened, 0 = refused with -12911 */
+static int h10_session(aw_engine *e, uint8_t *uuid, uint8_t fill, const char *build) {
+    uint8_t m[512]; aw_msg_view v; int32_t err = 1;
+    memset(uuid, fill, 16);
+    aw_engine_deliver(e, m, build_pdec(m, uuid, build));
+    g_ne = 0;
+    aw_engine_deliver(e, m, build_dsta(m, uuid));
+    CHECK(is_msg(g_ne - 1, AW_MSG_DSTA, &v) && aw_get_s32(&v, AW_KEY_ERR, &err) == AW_PARSE_OK && (err == 0 || err == AW_ERR_UNSUPPORTED_FMT),
+          "H10: a dsta reply, noErr or -12911 (%d)", (int)err);
+    return err == 0;
+}
+static void test_hevc10_guest(void) {
+    printf("-- D-GVA-HEVC10-AUTO: Main 10 by the guest's build --\n");
+    static const uint8_t au[8] = { 0,0,0,4, 0x65, 1,2,3 };
+    vtpv_decoder_backend be = MOCK; be.open_decoder = h10_open;
+    aw_session_cfg cfg; uint8_t m[512], u[16]; int f = 1;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.be = &be; cfg.emit = cap_emit; cfg.resolve_buffer = mock_resolve; cfg.copy_frame = mock_copy; cfg.put_buffer = mock_putbuf;
+    cfg.before_open = h10_before; cfg.sync_wait_broken = h10_broken; cfg.now_ms = h10_now;
+    aw_engine *e = aw_engine_create(&cfg);
+
+    CHECK(vt_hevc10_mode(NULL) == VT_HEVC10_AUTO && vt_hevc10_mode("backend=vaapi") == VT_HEVC10_AUTO, "H10-01: without hevc10= the mode is auto");
+    CHECK(vt_hevc10_mode("gpu=0,hevc10=0") == VT_HEVC10_OFF && vt_hevc10_mode("hevc10=1") == VT_HEVC10_ON &&
+          vt_hevc10_mode("hevc10=auto,gpu=0") == VT_HEVC10_AUTO && vt_hevc10_mode("hevc10=yes") == VT_HEVC10_OFF, "H10-01: 0, 1, auto; else off");
+    g_h10 = (vt_hevc10){ vt_hevc10_mode(NULL), 0 }; g_now = 1000; g_broken = 0;
+    CHECK(h10_session(e, u, (uint8_t)f++, "25C56") == 1 && !strcmp(g_seen, "25C56"), "H10-02: 25C56 gets hardware");
+    CHECK(h10_session(e, u, (uint8_t)f++, "25E253") == 1 && h10_session(e, u, (uint8_t)f++, "25G342") == 1, "H10-02: 25E253, 25G342 too");
+    CHECK(h10_session(e, u, (uint8_t)f++, "25G450") == 0 && !strcmp(g_seen, "25G450"), "H10-03: a build without a proven row is refused");
+    CHECK(h10_session(e, u, (uint8_t)f++, NULL) == 0 && g_seen[0] == 0, "H10-04: a guest that names no build is refused");
+    CHECK(h10_session(e, u, (uint8_t)f++, "25C56-and-much-longer") == 0 && g_seen[0] == 0, "H10-04: a build that does not fit is none");
+
+    /* H10-05: an asynchronous frame overtaken, and a synchronous one given up after Apple's 10 s, are no broken wait */
+    CHECK(h10_session(e, u, (uint8_t)f++, "25G342") == 1, "H10-05: opens");
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 1, 11, au, 8, 1)); g_now += 5;
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 2, 12, au, 8, 1));
+    CHECK(g_broken == 0, "H10-05: async frames");
+    CHECK(h10_session(e, u, (uint8_t)f++, "25G342") == 1, "H10-05: opens");
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 1, 21, au, 8, 0)); g_now += 10000;
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 2, 22, au, 8, 0));
+    CHECK(g_broken == 0 && !g_h10.broken, "H10-05: a wait of 10 s is Apple's");
+    /* H10-06: given up after 3 ms: this guest lacks the repair; the next session goes to its software decoder */
+    CHECK(h10_session(e, u, (uint8_t)f++, "25G342") == 1, "H10-06: opens");
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 1, 31, au, 8, 0)); g_now += 3;
+    aw_engine_deliver(e, m, build_dfrm_f(m, u, 2, 32, au, 8, 0));
+    CHECK(g_broken == 1 && h10_session(e, u, (uint8_t)f++, "25G342") == 0, "H10-06: refused after an early expiry");
+    /* H10-07: the explicit settings win over both */
+    g_h10.mode = VT_HEVC10_ON;  CHECK(h10_session(e, u, (uint8_t)f++, NULL) == 1, "H10-07: hevc10=1 always");
+    g_h10 = (vt_hevc10){ VT_HEVC10_OFF, 0 }; CHECK(h10_session(e, u, (uint8_t)f++, "25G342") == 0, "H10-07: hevc10=0 never");
+    aw_engine_destroy(e);
+}
+
 int main(void) {
     test_sbuf();
     test_listlike_routing();
@@ -993,6 +1065,7 @@ int main(void) {
     test_dpba_extended();
     test_lend_failure();
     test_p1_decode_ahead();
+    test_hevc10_guest();
     if (g_fail) { printf("FAILED: %d check(s)\n", g_fail); return 1; }
     printf("OK: all aw_session checks passed\n");
     return 0;

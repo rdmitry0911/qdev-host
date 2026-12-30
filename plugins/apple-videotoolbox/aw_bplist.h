@@ -62,6 +62,11 @@ int aw_bplist_check(const uint8_t *buf, size_t len);
  * of a CFString). */
 int aw_bplist_read_string(const uint8_t *buf, size_t len, char *out, size_t cap);
 
+/* Read the string value of `key` from a bplist00 whose TOP object is a dict; same strings and
+ * same result as aw_bplist_read_string, <0 also when the key is not there or not a string.
+ * Used for the guest's +dec ,gin {VTGuestBuildVersion}. */
+int aw_bplist_dict_string(const uint8_t *buf, size_t len, const char *key, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

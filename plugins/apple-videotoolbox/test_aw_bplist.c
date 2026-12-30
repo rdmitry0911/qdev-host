@@ -8,6 +8,7 @@
 #include "aw_bplist.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail;
@@ -98,9 +99,31 @@ static void test_hin_and_edges(void) {
     aw_bplist_free(c);
 }
 
+/* D-GVA-HEVC10-AUTO: a string out of a dict, as the guest's +dec ,gin {VTGuestBuildVersion} */
+static void test_dict_string(void) {
+    printf("-- string value of a dict key --\n");
+    aw_bplist *b = aw_bplist_new();
+    int k[3] = { aw_bpl_string(b, "Other"), aw_bpl_string(b, "VTGuestBuildVersion"), aw_bpl_string(b, "N") };
+    int v[3] = { aw_bpl_string(b, "nope"), aw_bpl_string(b, "25G342"), aw_bpl_int(b, 7) };
+    uint8_t buf[256]; char out[16];
+    size_t n = aw_bplist_finalize(b, aw_bpl_dict(b, k, v, 3), buf, sizeof buf);
+    aw_bplist_free(b);
+    CHECK(n && aw_bplist_dict_string(buf, n, "VTGuestBuildVersion", out, sizeof out) == 6 && !strcmp(out, "25G342"), "the build");
+    CHECK(aw_bplist_dict_string(buf, n, "N", out, sizeof out) < 0, "a number is not a string");
+    CHECK(aw_bplist_dict_string(buf, n, "Missing", out, sizeof out) < 0, "a key that is not there");
+    CHECK(aw_bplist_dict_string(buf, n, "VTGuestBuildVersion", out, 6) < 0, "no room for the terminator");
+    CHECK(aw_bplist_read_string(buf, n, out, sizeof out) < 0, "a dict is not a string");
+    for (size_t cut = 0; cut < n; cut++) (void)aw_bplist_dict_string(buf, cut, "VTGuestBuildVersion", out, sizeof out);
+    for (size_t i = 8; i < n; i++) for (int x = 0; x < 256; x += 5) {   /* no byte of a hostile plist may lead outside it (ASan) */
+        uint8_t *h = malloc(n); memcpy(h, buf, n); h[i] = (uint8_t)x;
+        (void)aw_bplist_dict_string(h, n, "VTGuestBuildVersion", out, sizeof out); free(h);
+    }
+}
+
 int main(void) {
     test_dpba();
     test_hin_and_edges();
+    test_dict_string();
     if (g_fail) { printf("FAILED: %d check(s)\n", g_fail); return 1; }
     printf("OK: all aw_bplist checks passed\n");
     return 0;
