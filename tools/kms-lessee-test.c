@@ -42,7 +42,8 @@
  *   KL-09 the copy path's writer bracket: every CPU write of the sink into its frame and cursor buffers (the first
  *         frame, damage updates, the black fill of the off, the cursor image) lies inside START | WRITE .. END | WRITE
  *         on a dma-buf exported from that buffer on the lessee's fd, ended before the commit that scans it
- *   KL-04 scanout off: zero-copy - the CRTC off and the imports released; copy - the mode stays lit black
+ *   KL-04 scanout off: zero-copy - the CRTC off and the imports released; copy - the CRTC off and no frame buffer kept
+ *         (L178), and refused: the mode stays lit, black
  *   KL-05 the guest cursor on the leased CRTC's cursor plane
  *   KL-06 close (copy, zero-copy): the CRTC put off on the lessee's fd before any fb it scans is removed, the frame
  *         buffers and imports released, the lessee's fd left open, no SET_MASTER / DROP_MASTER
@@ -346,8 +347,18 @@ static void test_copy(void)
     int offs = L.offs;
     kms_scanout(k, NULL, 0, 0, 0, false, -1, 0);
     settle(k);
-    CHECK(L.offs == offs && scan_handle() != 0 && front_lit(k) == 0, "KL-04 copy scanout off: the mode stays lit "
-          "black (offs %d, lit pixels %d)", L.offs - offs, front_lit(k));
+    CHECK(L.offs == offs + 1 && T.scan_fb == 0 && !k->mode_set && !k->buf[0].fb && !k->buf[1].fb, "KL-04 copy scanout off: "
+          "the CRTC off (%d), no frame buffer kept", L.offs - offs);
+    fill_src(0x5a5a5a);
+    kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(k);
+    const bool relit = scan_handle() != 0 && front_lit(k) > 0;
+    T.crtc_off_errno = EACCES;
+    kms_scanout(k, NULL, 0, 0, 0, false, -1, 0);
+    T.crtc_off_errno = 0;
+    settle(k);
+    CHECK(relit && scan_handle() != 0 && front_lit(k) == 0, "KL-04 copy scanout off refused: the mode stays lit, black "
+          "(lit before %d, lit pixels now %d)", relit, front_lit(k));
     /* KL-05 */
     make_A();
     fill_src(0);
@@ -421,7 +432,9 @@ static void test_bracket(void)
     kms_cursor(k, A, 16, 16, 1, 1, true, true, 5, 6);                     /* a cursor image into a cursor buffer */
     for (int i = 0; i < 16 * 16; i++) A[i] ^= 0x00ffffffu;
     kms_cursor(k, A, 16, 16, 2, 2, true, true, 7, 8);                     /* another image: the other buffer */
-    kms_scanout(k, NULL, 0, 0, 0, false, -1, 0);                          /* off: both frame buffers filled black */
+    T.crtc_off_errno = EACCES;
+    kms_scanout(k, NULL, 0, 0, 0, false, -1, 0);                          /* off, refused: both frame buffers filled black */
+    T.crtc_off_errno = 0;
     settle(k);
     fill_src(0x445566);
     kms_scanout(k, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);   /* on again in the same mode: redrawn whole */

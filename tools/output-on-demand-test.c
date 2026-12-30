@@ -67,6 +67,8 @@
  *  OD-27 the same with a panel that may scan the plugin's buffers (zero-copy)
  *  OD-28 "panel take" with a card that hangs (no copy ever ends): after 3..4.5 s the monitor is taken all the same and
  *        shows the last picture there is; with a stopped device within 1 s
+ *  OD-29 the guest's display sleeps (copy path): the panel gets no signal and stays this guest's; the wake is one mode set
+ *        that shows the guest's newest picture, nothing older and no black before it
  *  OD-30 a new mode puts its black surface over the picture after "fresh" was said and before the fetch, for a viewer, for
  *        a dump, and with both announced late: never given as the current picture; that one follows
  *  OD-31 the picture is in the scanout and its frame_ready has not come when the 3 s are over: given, under its own number;
@@ -470,7 +472,10 @@ static int case_late_map(void)
     copy_end();
     double ms;
     g_autofree char *r = ctl_wait(q, 1, 8000, &ms);
+    int s0, s1, mw, mh, probes;
+    kpt_modesets(&s0, &mw, &mh, &probes);
     pump(700);
+    kpt_modesets(&s1, &mw, &mh, &probes);
     g_autofree char *d0 = ask("end\n", "dump");
     const unsigned c1 = o.copies, b0 = o.brought;
     const uint64_t f1 = hstat.frames;
@@ -486,9 +491,9 @@ static int case_late_map(void)
           (unsigned)(f1 - f0), (unsigned)(hstat.frames - f0));
     g_autofree char *log = log_text();
     check(tried >= 10 && occurrences(d0, "Disable") == 1 && occurrences(log, "scanout off 32x24") == 1 &&
-          occurrences(log, "screen blanked") == 1, "OD-32 tried %d times: the viewer was told once that there is nothing (%u), the "
-          "log says it once (%u), the panel was blanked once (%u)", tried, occurrences(d0, "Disable"),
-          occurrences(log, "scanout off 32x24"), occurrences(log, "screen blanked"));
+          !occurrences(log, "screen blanked") && s1 == s0, "OD-32 tried %d times: the viewer was told once that there is nothing "
+          "(%u), the log says it once (%u), the taken panel is lit black and left alone (%u offs, %d mode sets)", tried,
+          occurrences(d0, "Disable"), occurrences(log, "scanout off 32x24"), occurrences(log, "screen blanked"), s1 - s0);
     return done("late-map");
 }
 /* the answer "fresh", the buffer and its announcement come from two threads: every order of them */
@@ -1057,6 +1062,39 @@ static int case_wake_held(void)
           "OD-38 both dumps receive the fresh frame when fetch opens, shot reply: %s", r);
     return done("wake-held");
 }
+/* OD-29, L178 OUTPUT-OFF-ASLEEP: the guest says that its display sleeps (QMetal: the zero-size mode; the plugin: a
+ * disabled scanout, announced), a last frame ends in the sleep, then it wakes */
+static int case_sleep(void)
+{
+    int s0, s1, s2, w, h, p;
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_OWNER);
+    guest_frame(0x00f40001);
+    const uint32_t before = panel_px(100);
+    kpt_modesets(&s0, &w, &h, &p);
+    pp[0].enabled = false;
+    present(0x00f40001, o.front);
+    const uint32_t off = panel_px(200);
+    guest_frame(0x00f40002);               /* it becomes the plugin's front, not shown */
+    const uint32_t still_off = panel_px(100);
+    kpt_modesets(&s1, &w, &h, &p);
+    g_autofree char *st = ctl_ask("panel status", 1, 2000, NULL);
+    check(before == 0xf40001 && off == UINT32_MAX && still_off == UINT32_MAX && s1 == s0 && !strcmp(st, "owner"), "OD-29 the "
+          "guest's display sleeps: the panel showed %06x, then no signal (%08x), also when a last frame ends (%08x), and stays "
+          "this guest's (%s)", before, off, still_off, st);
+    pp[0].enabled = true;
+    present(0x00f40002, o.front);
+    uint32_t first = UINT32_MAX;
+    for (int i = 0; i < 500 && first == UINT32_MAX; i++) { pump(1); first = kpt_middle_px(); }   /* no vblank handled yet */
+    pump(100);
+    kpt_modesets(&s2, &w, &h, &p);
+    check(first == 0xf40002 && s2 - s1 == 1, "OD-29 the wake: the first thing on the panel is the guest's newest picture "
+          "(f40002): %06x, with the one mode set (%d) that brings the signal back", first, s2 - s1);
+    guest_frame(0x00f40003);
+    const uint32_t next = panel_px(100);
+    check(next == 0xf40003, "OD-29 then the next guest frame (f40003): %06x", next);
+    return done("sleep");
+}
 static int case_panel_start(void)
 {
     od_start(&dplugin7, PANEL_OWNER);
@@ -1080,7 +1118,7 @@ int main(void)
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },
         { "asleep", case_asleep }, { "falls-asleep", case_falls_asleep }, { "starts-dark", case_starts_dark },
-        { "wake-held", case_wake_held },
+        { "wake-held", case_wake_held }, { "sleep", case_sleep },
     };
     const char *only_one = getenv("OUTPUT_ON_DEMAND_TEST_ONLY");
     int r = 0;

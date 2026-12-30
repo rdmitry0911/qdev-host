@@ -36,7 +36,7 @@
  *   DR-04 inline Scanout and Update: the frame and the changed rectangle shown; the sink's copies into its own buffers
  *         bracketed
  *   DR-05 the cursor: CursorDefine + MouseSet on the leased CRTC's cursor plane, the hotspot at the pointer
- *   DR-06 Disable: copy - lit black; zero-copy - CRTC off, imports released
+ *   DR-06 Disable: copy - CRTC off (L178); zero-copy - CRTC off, imports released
  *   DR-07 an unsupported format, a slot beyond its memfd: org.qemu.Display1.Error.Invalid, the output off
  *   DR-08 the listener connection closed by the server, then the server gone and back: registered again, paced
  *   DR-09 dframes_free: the listener connection closed; free during a pending attempt is safe; no master calls
@@ -569,17 +569,18 @@ int main(int argc, char **argv)
     }
 
     /* DR-06 */
+    int offs6 = L.offs;
     bool d6 = act(A_DISABLE);
     settle(k);
-    bool black = scan_handle() != 0 && front_lit(k) == 0;
+    bool off6 = L.offs == offs6 + 1 && T.scan_fb == 0;
     kms_set_allow_zero_copy(k, true);
     bool m6 =scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     bool zc6 = kms_zero_copy(k);
     int offs = L.offs;
     bool d6b = act(A_DISABLE);
     settle(k);
-    CHECK(d6 && black && m6 && zc6 && d6b && L.offs == offs + 1 && T.scan_fb == 0 && T.zc_live == 0,
-          "DR-06 Disable: copy lit black (%d); zero-copy (%d): CRTC off (%d), imports released (%d live); %s", black, zc6,
+    CHECK(d6 && off6 && m6 && zc6 && d6b && L.offs == offs + 1 && T.scan_fb == 0 && T.zc_live == 0,
+          "DR-06 Disable: copy: CRTC off (%d); zero-copy (%d): CRTC off (%d), imports released (%d live); %s", off6, zc6,
           L.offs - offs, T.zc_live, ACT.err);
 
     /* DR-07 */

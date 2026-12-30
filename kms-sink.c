@@ -1101,35 +1101,46 @@ static void scanout_drop(kms_t *k, const char *what, int err)
     k->mode_set = false;
 }
 
+/* the copied scanout ends, the mode stays lit: both buffers black and no further flip (one still pending lands on black) */
+static void scanout_black(kms_t *k)
+{
+    k->enabled = false;
+    cursor_sync(k);                                /* clears the plane (checked) */
+    for (int i = 0; i < 2; i++) {
+        const bool begun = cpu_begin(k, &k->buf[i]);   /* L118 U6b-2: the writer's bracket (a lessee sink) */
+        memset(k->buf[i].map, 0, k->buf[i].size);
+        cpu_end(k, &k->buf[i], begun);
+        k->buf[i].dirty.any = false;
+    }
+    k->damage_while_pending = false;
+    k->scan_epoch++;
+}
+
+/* The guest shows nothing (its display sleeps): the CRTC off, so the monitor gets no signal and may sleep too.  L178
+ * OUTPUT-OFF-ASLEEP: in the copy path as with zero-copy (it left the mode lit black, and the monitor on). */
 static void scanout_off(kms_t *k)
 {
     k->enabled = false;
     cursor_sync(k);                                /* clears the plane (checked) */
-    if (k->zero_copy) {
-        int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
-        if (r < 0) {                               /* the monitor still shows the memfd: retried on the next call */
-            if (!k->off_failed)
-                LOG("scanout off refused: %s; the monitor still shows the device memfd", strerror(drm_err(r)));
-            k->off_failed = true;
-            return;
-        }
-        k->off_failed = false;
-        zc_release(k);                             /* the import goes with the CRTC */
-        k->mode_set = false;
-        k->crtc_epoch++; k->scan_epoch++;
-        LOG("scanout off, screen blanked");
-    } else if (k->mode_set) {
-        /* both buffers black and no further flip: a completion still pending lands on black */
-        for (int i = 0; i < 2; i++) {
-            const bool begun = cpu_begin(k, &k->buf[i]);   /* L118 U6b-2: the writer's bracket (a lessee sink) */
-            memset(k->buf[i].map, 0, k->buf[i].size);
-            cpu_end(k, &k->buf[i], begun);
-            k->buf[i].dirty.any = false;
-        }
-        k->damage_while_pending = false;
-        k->scan_epoch++;
-        LOG("scanout off, screen blanked");
+    if (!k->zero_copy && !k->mode_set) return;
+    int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (r < 0) {                                   /* zero-copy: the monitor still shows the memfd: retried on the next call */
+        if (!k->off_failed)
+            LOG("scanout off refused: %s; the monitor %s", strerror(drm_err(r)),
+                k->zero_copy ? "still shows the device memfd" : "stays on, black");
+        if (!k->zero_copy) scanout_black(k);
+        k->off_failed = true;
+        return;
     }
+    k->off_failed = false;
+    if (k->zero_copy) zc_release(k);               /* the import goes with the CRTC */
+    else {
+        flip_abandon(k);                           /* one in flight: its completion is swallowed */
+        for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);
+    }
+    k->mode_set = false;
+    k->crtc_epoch++; k->scan_epoch++;
+    LOG("scanout off, screen blanked");
 }
 
 /* L118 KMS-OWNER-FRAME-IOCTLS R2: the source pointer, and the snapshot it points into kept alive as long as it does: the
@@ -1595,7 +1606,7 @@ bool kms_blank(kms_t *k)
     if (k->standby) return false;
     if (k->mode_set) return true;
     scanout_set(k, NULL, 0, 0, 0, true, -1, 0);    /* the copied mode set of an empty scanout: the mode, black */
-    if (k->mode_set) scanout_off(k);               /* ... and the sink's copied off state in it */
+    if (k->mode_set) scanout_black(k);             /* ... and nothing shown in it: the monitor of a taken panel is lit */
     return k->mode_set;
 }
 

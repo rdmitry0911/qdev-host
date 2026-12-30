@@ -48,6 +48,9 @@
  *         preferred mode acknowledged and the guest frame on it.  Oracle: the owner interface above ("panel take" =
  *         drmSetMaster, a modeset to its own mode, the current frame presented again); Linux drm_mode_getconnector
  *         (fill_modes only for count_modes 0 from the current master).
+ *   KP-15 L178 OUTPUT-OFF-ASLEEP, the copy path: the owner's guest shows nothing (its display sleeps): the CRTC off, so
+ *         the monitor may sleep; master stays; damage and cursor meanwhile light nothing; the wake is one mode set with
+ *         the guest's frame.  The off refused: the monitor stays on, black
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -683,6 +686,50 @@ static void test_zero_copy(void)
     close(pfd);
 }
 
+/* KP-15 (L178) */
+static void test_sleep_off(void)
+{
+    kms_t *a = mk_owner();
+    present(a);
+    kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, (int)SW, (int)SH);   /* a flip in flight, more damage behind it */
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    const bool flying = a->flip_pending;
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);   /* the guest's display sleeps */
+    const int flips = T.n_flip;
+    settle(a);                                                              /* the flip's completion arrives late */
+    uint32_t w = 0, h = 0, hz = 0;
+    CHECK(flying && T.scan_fb == 0 && T.bound == 0 && !kms_mode(a, &w, &h, &hz) && !a->buf[0].fb && !a->buf[1].fb &&
+          T.n_flip == flips, "KP-15 the owner's guest sleeps, copy path, a flip in flight (%d): the CRTC off (fb %u), the "
+          "cursor plane clear, no frame buffer kept, no further flip", flying, T.scan_fb);
+    CHECK(kms_is_owner(a) && M->holder == a->fd, "KP-15 the panel stays this sink's");
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    kms_cursor(a, NULL, 0, 0, 0, 0, false, true, 11, 12);
+    settle(a);
+    CHECK(T.scan_fb == 0 && T.n_flip == flips && T.bound == 0, "KP-15 damage and cursor meanwhile light nothing");
+    const int sets0 = kp_setcrtcs;
+    fill_src(0x334455);
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);    /* ... and wakes */
+    settle(a);
+    const int sets1 = kp_setcrtcs;
+    CHECK(sets1 - sets0 == 1 && kms_mode(a, &w, &h, &hz) && w == MW && h == MH && scans(a) &&
+          frame_diff(a, NULL, 0, 0, 0, 0) == 0 && T.bound != 0, "KP-15 the wake: %d mode set, %ux%u, the guest's frame and "
+          "cursor", sets1 - sets0, w, h);
+    const int flips1 = T.n_flip;
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    settle(a);
+    CHECK(T.n_flip == flips1 + 1, "KP-15 then the guest's updates flip again (%d)", T.n_flip - flips1);
+    T.crtc_off_errno = EACCES;
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, false, -1, 0);
+    T.crtc_off_errno = 0;
+    settle(a);
+    CHECK(scans(a) && black_px() == 0, "KP-15 the off refused: the monitor stays on, black (%d pixels not black)", black_px());
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);
+    settle(a);
+    CHECK(scans(a) && frame_diff(a, NULL, 0, 0, 0, 0) == 0, "KP-15 the wake after it: the guest's frame");
+    kms_release(a);
+}
+
 static void test_asleep_and_rollback(void)
 {
     kms_t *a = mk_owner();
@@ -1310,6 +1357,7 @@ int main(void)
     test_zero_copy();
     test_cold_start();
     test_asleep_and_rollback();
+    test_sleep_off();
     test_release_refusals();
     test_leases();
     test_lease_obligations();
