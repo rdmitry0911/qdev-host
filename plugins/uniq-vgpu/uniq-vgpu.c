@@ -2394,10 +2394,7 @@ static void pvg_render_frame_complete(void *ctx, const qmu_render_frame_completi
         return;
     }
     job = g_new0(PvgFrameJob, 1);
-    job->state = s;
-    pthread_mutex_lock(&s->scan.lock);
-    job->output_gen = s->scan.started_gen;   /* L178: the frame it completes began no later than the last kick */
-    pthread_mutex_unlock(&s->scan.lock);
+    job->state = s;                    /* (L178: output_gen 0: nothing says which of the guest's frames this one is) */
     job->frame_expected = completion->frame_expected != 0;
     if (job->frame_expected && completion->pixels && completion->width &&
         completion->height && completion->stride) {

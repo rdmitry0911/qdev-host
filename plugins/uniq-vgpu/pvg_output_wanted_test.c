@@ -48,6 +48,7 @@
  *        further guest frame: asked again, it is made in the new mode
  *  OW-18 a read that gives no pixels: the front keeps its picture and its gen; asked again, it is made
  *  OW-19 (finding 6) the last viewer goes before the asked copy began: nothing is made, and it is no skipped frame
+ *  OW-21 a compatibility producer's picture has no number: it never counts as the one somebody needs
  *  OW-20 the display is asleep: 1 at once (nothing shown is its current state), nothing made; after the wake the newest
  * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
@@ -614,6 +615,31 @@ static void case_gone_before(void)
           "began (%d): %u made, and only the guest's own frame counts as skipped", in, q(&prepares) - p0);
 }
 
+static void case_compat_picture(void)
+{
+    PvgState *s = create_state();
+    qdp_scanout o;
+
+    guest_present(s, 1); follow(s); (void)shown(s, &o);
+    const uint32_t w = s->fb_width, h = s->fb_height;
+    uint32_t *px = g_new(uint32_t, (size_t)w * h);
+    for (size_t i = 0; i < (size_t)w * h; i++) px[i] = 0x77;
+    const qmu_render_frame_completion c = { .pixels = px, .width = w, .height = h, .stride = w * 4, .frame_expected = 1 };
+    scope++; pvg_render_frame_complete(s, &c); scope--;
+    follow(s);
+    g_free(px);
+    const uint32_t v = shown(s, &o);
+    const unsigned g = GEN(o), p0 = q(&prepares);
+    (void)nobody(s);
+    const uint64_t need = somebody(s);
+    const int in = bring(s, need);
+    follow(s);
+    const uint32_t then = shown(s, &o);
+    check(v == 0x77 && g == 0 && need == 1 && in == 0 && then == 1 && GEN(o) == 1 && q(&prepares) == p0 + 1,
+          "OW-21 a picture QMetal brought by itself (%x) is number %u: a viewer who needs %u gets a copy of its own (%d): %x, "
+          "number %u", v, g, (unsigned)need, in, then, GEN(o));
+}
+
 static void case_diagnostics(void)
 {
     setenv("AGFX_FRAME_CONTENT", "1", 1);
@@ -640,7 +666,8 @@ static int run(void (*fn)(void))
 int main(void)
 {
     int r = run(case_nobody) | run(case_mid_frame) | run(case_mode) | run(case_asleep) | run(case_failures) |
-            run(case_late_rejection) | run(case_no_buffer) | run(case_gone_before) | run(case_diagnostics);
+            run(case_late_rejection) | run(case_no_buffer) | run(case_gone_before) | run(case_compat_picture) |
+            run(case_diagnostics);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }

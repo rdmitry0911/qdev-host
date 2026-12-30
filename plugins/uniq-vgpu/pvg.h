@@ -389,8 +389,9 @@ typedef struct PvgScanout {
      * A picture's generation (qdp_scanout.gen) is the value of `signalled` - the guest's new-frame signals so far,
      * brought or not - when its copy began.  It goes with the picture: the frame job, owed_gen (with owed_frame),
      * front_gen; only pixels that become the front change front_gen.  black_gen: that of a black mode surface (0; after
-     * a display ended, its last frame's: nothing of the guest is newer than the black).  started_gen: of the last copy
-     * begun.  bring_gen: the newest one the host needs (qdp v7 output_bring). */
+     * a display ended, its last frame's: nothing of the guest is newer than the black).  A compatibility producer's
+     * picture (pvg_render_frame_complete) has 0: it does not say which frame it is.  started_gen: of the last copy begun.
+     * bring_gen: the newest one the host needs (qdp v7 output_bring). */
     bool unwatched;
     uint64_t signalled, output_skipped, front_gen, owed_gen, black_gen, started_gen, bring_gen;
     uint64_t output_log_count;
