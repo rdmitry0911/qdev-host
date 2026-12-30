@@ -384,6 +384,13 @@ typedef struct PvgScanout {
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
+    /* L178 OUTPUT-ON-DEMAND (under lock): unwatched: the host said nobody takes port 0's picture (qdp v7
+     * output_wanted): the guest's new-frame signals start no copy, each one counted in output_skipped.  output_shown:
+     * the output_skipped value at the start of the newest frame that is in (or newer than) the front.  The front is
+     * older than the guest's current frame while the two differ.  owed_gen: the owed frame's (with owed_frame). */
+    bool unwatched;
+    uint64_t output_skipped, output_shown, owed_gen;
+    uint64_t output_log_count;
     /* DISP-SLEEP-HANDLER-01 R3: QMetal delivered the PGDisplay sleepHandler (mode_change 0x0) and no wake (a nonzero
      * mode_change) since; get_scanout() reads as disabled meanwhile (the reference VZ client shows no surface).  Frames
      * published meanwhile become the front but do not end it.  Written on the device loop under lock. */

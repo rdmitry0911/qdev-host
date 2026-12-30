@@ -1471,14 +1471,30 @@ static uint8_t *pvg_scanout_buffer(PvgState *s, int idx)
     return s->scan.map + (size_t)idx * s->scan.slot_size;
 }
 
-/* Publish buffer idx (or, with idx < 0, the unchanged front) as a frame. */
-static void pvg_scanout_publish(PvgState *s, int idx)
+/* L178 OUTPUT-ON-DEMAND: the generation of a frame started now (it shows the guest's frames signalled so far) */
+static uint64_t pvg_output_gen(PvgState *s)
+{
+    uint64_t gen;
+
+    pthread_mutex_lock(&s->scan.lock);
+    gen = s->scan.output_skipped;
+    pthread_mutex_unlock(&s->scan.lock);
+    return gen;
+}
+
+/* Publish buffer idx (or, with idx < 0, the unchanged front) as a frame.  gen (L178; NULL: not a guest frame): the
+ * front now shows the frame started at that generation, or nothing newer could be made; set with the front, before
+ * frame_ready(). */
+static void pvg_scanout_publish_gen(PvgState *s, int idx, const uint64_t *gen)
 {
     PvgScanout *sc = &s->scan;
     qdp_frame_info info = { 0 };
     bool have;
 
     pthread_mutex_lock(&sc->lock);
+    if (gen && *gen > sc->output_shown) {
+        sc->output_shown = *gen;
+    }
     if (idx >= 0) {
         sc->owed_frame = sc->owed_mode = false;   /* a newer frame or surface of the current mode supersedes them */
         sc->owed_wait = false;
@@ -1494,6 +1510,11 @@ static void pvg_scanout_publish(PvgState *s, int idx)
     if (have && pvg_host_open(s)) {
         s->host_ops->frame_ready(s->host_ops->host, &info);
     }
+}
+
+static void pvg_scanout_publish(PvgState *s, int idx)
+{
+    pvg_scanout_publish_gen(s, idx, NULL);
 }
 
 /* DISP-SLEEP-HANDLER-01 R3, device loop (QMetal's client queue is pvg_schedule_display_completion): the PGDisplay
@@ -1561,6 +1582,16 @@ static void pvg_scanout_clear_sleep(PvgState *s, const char *why)
     }
 }
 
+/* L178 OUTPUT-ON-DEMAND: a display torn down (device reset, reload) has no frame newer than the front any more; its
+ * mode is published again (black), and the guest's next frame, or the one a reload's successor presents again
+ * (QMetal finishRestore), is signalled anew.  The host's word (unwatched) stays: it is the host's, not the Session's. */
+static void pvg_output_display_ended(PvgState *s)
+{
+    pthread_mutex_lock(&s->scan.lock);
+    s->scan.output_shown = s->scan.output_skipped;
+    pthread_mutex_unlock(&s->scan.lock);
+}
+
 /* KMS-ZC-FLIP-01, device loop: publish what is owed (pvg.h PvgScanout.owed*) if a buffer is free now; otherwise
  * leave owed_wait set (atomically with the search, so a fetch that frees one cannot be missed). */
 static void pvg_scanout_deliver_owed(PvgState *s)
@@ -1598,13 +1629,16 @@ static void pvg_scanout_deliver_owed(PvgState *s)
         return;
     }
     const bool begun = pvg_scanout_cpu_begin(s, idx);   /* KMS-ZC-CACHE-01 R2: before the first byte */
-    if (sc->owed_frame) {
+    const bool frame = sc->owed_frame;
+    const uint64_t gen = sc->owed_gen;
+    if (frame) {
         memcpy(pvg_scanout_buffer(s, idx), sc->owed, (size_t)sc->owed_h * sc->owed_stride);
     } else {
         memset(pvg_scanout_buffer(s, idx), 0, (size_t)s->fb_height * s->fb_stride);
     }
     pvg_scanout_cpu_end(s, idx, begun);                 /* after the last byte, before the publication */
-    pvg_scanout_publish(s, idx);          /* clears owed_frame / owed_mode */
+    /* clears owed_frame / owed_mode; L178: a black mode surface is no guest frame */
+    pvg_scanout_publish_gen(s, idx, frame ? &gen : NULL);
 }
 
 static void pvg_scanout_owed_bh(void *opaque)
@@ -1787,6 +1821,7 @@ typedef struct PvgFrameJob {
     uint32_t port;            /* L118 U6b-1: the display port it was prepared for (0: port 0's chain) */
     uint32_t done_port;       /* the port QMetal's done_port named (slots only) */
     int64_t kick_us;          /* L177 SLOT-FRAME-STATS: the slot job's kick (g_get_monotonic_time); 0: not timed */
+    uint64_t output_gen;      /* L178 OUTPUT-ON-DEMAND: port 0's generation at the frame's start (pvg_output_gen) */
 } PvgFrameJob;
 
 struct PvgRenderJob {
@@ -2009,6 +2044,7 @@ static void pvg_kick_display_render(PvgState *s, struct qmu_vulkan_ctx *vk)
     job->completion->fn = pvg_frame_completed_bh;
     frame = g_new0(PvgFrameJob, 1);
     frame->state = s;
+    frame->output_gen = pvg_output_gen(s);   /* L178: before the prepare selects the guest's current frame */
     job->completion->opaque = frame;
     rc = qmu_vk_prepare_owned_display_frame(vk, s->display_target, pvg_owned_display_done,
                                             job->completion, &job->prepared_frame);
@@ -2261,10 +2297,11 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
         stride = s->fb_stride;
     }
     if (idx < 0 && copy_pixels) {
+        s->scan.owed_gen = job->output_gen;
         pvg_scanout_owe_frame(s, width, height, stride);   /* KMS-ZC-FLIP-01: published when a buffer is free */
     } else {
         /* nil read: the displayed bytes stay as they are (fork: console bytes) */
-        pvg_scanout_publish(s, copy_pixels ? idx : -1);
+        pvg_scanout_publish_gen(s, copy_pixels ? idx : -1, &job->output_gen);
     }
     /* D-DISPD1-FINAL-RELEASE: a DISP-D1 destination stays reserved (unwritten, its generation mapped) whether it
      * is now the front or was dropped; only the frame's final release returns it (pvg_scanout_destination_released). */
@@ -2289,6 +2326,22 @@ static bool pvg_apply_staged_frame(PvgState *s, PvgFrameJob *job)
     return true;
 }
 
+/* L178 OUTPUT-ON-DEMAND, device loop: the last frame under way ended without a picture (a rejected prepare, a read that
+ * gave none, a mode change meanwhile) and no other follows it.  If the host waits for it as the fresh picture, it waits
+ * no longer: the newest there is stays the front. */
+static void pvg_output_unmade(PvgState *s, uint64_t gen)
+{
+    bool waited;
+
+    pthread_mutex_lock(&s->scan.lock);
+    waited = !s->scan.unwatched && gen > s->scan.output_shown;
+    pthread_mutex_unlock(&s->scan.lock);
+    if (waited) {
+        pvg_log(s, "[uniq-vgpu-ml] output_wanted: the fresh picture could not be made; the newest one stays\n");
+        pvg_scanout_publish_gen(s, -1, &gen);
+    }
+}
+
 /* fork apple_gfx_ml_frame_completed_bh, device loop */
 static void pvg_frame_completed_bh(void *opaque)
 {
@@ -2311,6 +2364,9 @@ static void pvg_frame_completed_bh(void *opaque)
         pvg_log(s, "[uniq-vgpu-ml] frame_completed_bh: pending_frames=%d frame_applied=%d"
                 " mmio_wait=%d\n", pvg_atomic_read(&s->pending_frames),
                 frame_applied ? 1 : 0, 0);
+    }
+    if (!frame_applied && !job->chain_needed) {
+        pvg_output_unmade(s, job->output_gen);
     }
     if (job->chain_needed && pvg_ingress_refused(s, PVG_INGRESS_RENDER)) {
         /* D-L165-AUTONOMOUS-WORK: an unavailable device starts no next frame; the chained frame's host work (retained
@@ -2353,6 +2409,7 @@ static void pvg_render_frame_complete(void *ctx, const qmu_render_frame_completi
     }
     job = g_new0(PvgFrameJob, 1);
     job->state = s;
+    job->output_gen = pvg_output_gen(s);
     job->frame_expected = completion->frame_expected != 0;
     if (job->frame_expected && completion->pixels && completion->width &&
         completion->height && completion->stride) {
@@ -2375,8 +2432,39 @@ static void pvg_frame_completed(void *ctx, int frame_expected)
     }
     job = g_new0(PvgFrameJob, 1);
     job->state = s;
+    job->output_gen = pvg_output_gen(s);
     job->frame_expected = frame_expected != 0;
     pvg_schedule_host_bh(s, pvg_frame_completed_bh, job);
+}
+
+/* L178 OUTPUT-ON-DEMAND: the plugin's own frame diagnostics (pvg_frame_diagnostics: AGFX_FRAME_CONTENT,
+ * AGFX_FRAME_CAPTURE_DIR_ALL) read every picture: with one of them set, every frame is brought whatever the host says */
+static bool pvg_output_diagnosed(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *dir = getenv("AGFX_FRAME_CAPTURE_DIR_ALL");
+
+        on = getenv("AGFX_FRAME_CONTENT") || (dir && dir[0]);
+    }
+    return on != 0;
+}
+
+/* L178 OUTPUT-ON-DEMAND, device loop: a new frame of port 0 while nobody takes its picture: counted, and not brought */
+static bool pvg_output_skip(PvgState *s)
+{
+    PvgScanout *sc = &s->scan;
+    bool skip;
+
+    if (pvg_output_diagnosed()) {
+        return false;
+    }
+    pthread_mutex_lock(&sc->lock);
+    skip = sc->unwatched;
+    sc->output_skipped += skip;
+    pthread_mutex_unlock(&sc->lock);
+    return skip;
 }
 
 /* fork agfx_new_frame_handler_bh: pending_frames throttle and kickoff */
@@ -2389,6 +2477,11 @@ static void pvg_new_frame_handler_bh(void *opaque)
     /* D-L165-DISPATCH-ENVELOPE: a start job; one dequeued while the device is unavailable is refused at its dispatch
      * (pvg_loop_thread) and never reaches this function */
     if (!s || !s->qmu_dev) {
+        return;
+    }
+    /* L178 OUTPUT-ON-DEMAND: the signal is acknowledged already (pvg_new_frame_signal) and the guest's own completions
+     * do not pass here, so nothing of the guest's waits for the picture.  A frame under way ends as usual. */
+    if (pvg_output_skip(s)) {
         return;
     }
     vk = qmu_session_get_vulkan(s->qmu_dev);
@@ -2471,6 +2564,52 @@ static void pvg_new_frame_signal(void *ctx)
                 pvg_atomic_read(&s->pending_frames), 0);
     }
     pvg_schedule_start_bh(s, PVG_INGRESS_FRAME_SIGNAL, pvg_new_frame_handler_bh, s, pvg_start_discard_none);
+}
+
+/* L178 OUTPUT-ON-DEMAND, in the Session's host work (pvg_output_wanted): the guest's current frame is brought as if it
+ * had been signalled now.  A frame under way chains it (pending_frames), as for a signal. */
+static void pvg_output_refresh_call(void *opaque)
+{
+    pvg_schedule_start_bh(opaque, PVG_INGRESS_FRAME_SIGNAL, pvg_new_frame_handler_bh, opaque, pvg_start_discard_none);
+}
+
+/* qdp v7 output_wanted (qdp.h), host main loop: port 0 only; a slot's frames are always brought (pvg_slot_kick). */
+static int pvg_output_wanted(void *priv, uint32_t port, bool wanted)
+{
+    PvgState *s = priv;
+    PvgScanout *sc = &s->scan;
+    PvgHostWork owner;
+    bool was_unwatched, older;
+    uint64_t skipped;
+
+    if (port != 0) {
+        return -ENOTSUP;
+    }
+    pthread_mutex_lock(&sc->lock);
+    was_unwatched = sc->unwatched;
+    sc->unwatched = !wanted;
+    skipped = sc->output_skipped;
+    older = skipped != sc->output_shown;
+    pthread_mutex_unlock(&sc->lock);
+    if (was_unwatched == wanted && pvg_log_should_emit(&sc->output_log_count)) {
+        pvg_log(s, "[uniq-vgpu-ml] output_wanted: port 0 %s (%" PRIu64 " frame(s) not brought so far%s)\n",
+                wanted ? "taken" : "taken by nobody", skipped, wanted && older ? "; a fresh picture follows" : "");
+    }
+    /* a stopped device brings nothing: what is there is the newest (no refusal is counted: the host asks, it does not
+     * enter the Session) */
+    if (!wanted || !older || !s->qmu_dev || s->retired ||
+        __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (was_unwatched) {
+        owner = pvg_host_work_ref(s, true);
+        if (!owner.work) {
+            return 0;
+        }
+        pvg_host_work_invoke(&owner, pvg_output_refresh_call, s);
+        pvg_host_work_unref(&owner);
+    }
+    return 1;
 }
 
 /* fork qemu_schedule_display_completion: the serial PGDisplay queue; each
@@ -3250,7 +3389,8 @@ static const char *pvg_unavailable_reason(PvgState *s)
  *   chained starts inside those terminals, entry render: port 0's chain (pvg_frame_completed_bh) and a slot's again
  *                 (pvg_slot_frame_completed_bh) are refused immediately before their invoke, the retained host work
  *                 released.  With the handlers above these are every caller of pvg_kick_display_render and
- *                 pvg_slot_kick: no frame is prepared while unavailable;
+ *                 pvg_slot_kick: no frame is prepared while unavailable (L178: the host's output_wanted starts port 0's
+ *                 fresh picture as a frame_signal start job, refused at its dispatch like a signal);
  *   render workers (pvg_render_thread), entry render: a prepared frame dequeued while unavailable is not encoded: its
  *                 prepared reference is released and its preowned completion runs on the device loop as the frame's
  *                 no-pixel terminal (pending_frames, a slot's busy and again: pvg_render_job_refused);
@@ -5280,6 +5420,7 @@ static void pvg_display_release_call(void *opaque)
     }
     s->display_published = false;
     s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
+    pvg_output_display_ended(s);
     pvg_scanout_clear_sleep(s, "display released");    /* DISP-SLEEP-HANDLER-01 R3 */
     pvg_atomic_set(&s->pending_frames, 0);
     if (s->deferred_frame_owner.state) {
@@ -7385,6 +7526,7 @@ static void pvg_reload_teardown(PvgState *s)
     /* display target already released above; force a fresh one on re-publish */
     s->display_published = false;
     s->scan.owed_frame = s->scan.owed_mode = false;   /* KMS-ZC-FLIP-01: the mode is published again after this */
+    pvg_output_display_ended(s);
     pvg_scanout_clear_sleep(s, "reload");               /* DISP-SLEEP-HANDLER-01 R3: the new Session starts awake */
     pvg_atomic_set(&s->pending_frames, 0);
     memset(&s->deferred_frame_owner, 0, sizeof(s->deferred_frame_owner));
@@ -8590,17 +8732,21 @@ static const char *pvg_backend_report(void *priv, char *buf, size_t len)
                                   k, timed, k, sum / 1000,
                                   (unsigned)(sum % 1000), k, max / 1000, (unsigned)(max % 1000));
     }
+    /* L178 OUTPUT-ON-DEMAND: output_skipped=N, port 0's frames not brought while nobody took them (cumulative for the
+     * plugin instance): a structured token after the slot<k>_kept ones, in every report */
+    const uint64_t output_skipped = pvg_output_gen(s);
 #define PVG_BACKEND_REPORT_FORMAT(frame_stats)                                                                         \
     g_snprintf(buf, len,                                                                                               \
                "envelope=%s reloads=%" PRIu64 " handshake_gen=%" PRIu64                                                \
                " qmu_errors=%" PRIu64 " gpu_restarts=%" PRIu64 " lmid=%ld instance=%p device_available=%d"             \
-               " lost_device_close=%d state_handover=%d handover_flush=%d%s%s %s %s path=%s %s banner='%s'"            \
+               " lost_device_close=%d state_handover=%d handover_flush=%d%s output_skipped=%" PRIu64 "%s %s %s path=%s" \
+               " %s banner='%s'"                                                                                       \
                " last_reload_error='%s'",                                                                              \
                PVG_ENVELOPE_VERSION, s->reload_count, s->handshake_generation,                                         \
                s->qmu_error_count, s->qmu_gpu_restart_count, s->qmu_lmid, s->qmu_ns, unavailable ? 0 : 1,              \
                (caps & PVG_QMU_SUSPEND_CAP_LOST_DEVICE_CLOSE) ? 1 : 0,                                                 \
                handover ? 1 : 0, (handover && (caps & 1u)) ? 1 : 0,                                                    \
-               kept, (frame_stats), intx, gpu, path, irq, s->backend_banner, s->last_reload_error)
+               kept, output_skipped, (frame_stats), intx, gpu, path, irq, s->backend_banner, s->last_reload_error)
     const int need = PVG_BACKEND_REPORT_FORMAT(fstats);
     if ((need < 0 || (size_t)need >= len) && fstats[0]) {
         (void)PVG_BACKEND_REPORT_FORMAT("");
@@ -8633,6 +8779,7 @@ static const qdp_device_ops ops = {
     .display_detach = pvg_display_detach,
     .get_scanout_port = pvg_get_scanout_port,            /* qdp v5 (L118 U6b-1) */
     .get_cursor_port = pvg_get_cursor_port,              /* qdp v6 (L152 DISP-SLOT-CURSOR-01) */
+    .output_wanted = pvg_output_wanted,                  /* qdp v7 (L178 OUTPUT-ON-DEMAND) */
 };
 
 __attribute__((visibility("default")))
