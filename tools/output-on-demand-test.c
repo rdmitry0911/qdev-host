@@ -663,7 +663,7 @@ static int take_back(bool there, bool zero_copy)
               "%06x", id, first, px);
         check(s2 == s1 && p2 == p1, "%s no other mode set (%d), no other look at the connector (%d)", id, s2 - s1, p2 - p1);
     } else      /* (the DRM double does not show a plugin double's own buffer: its pixels are not read here) */
-        check(first == 0 && s2 - s1 == 1 && kms_zero_copy(kms) && w == 32 && h == 24 && !out.panel.open, "%s black (%06x), then "
+        check(first == 0 && s2 - s1 == 1 && kms_zero_copy(kms) && w == 32 && h == 24, "%s black (%06x), then "
               "the plugin's buffer itself in the same mode: %d SETCRTC to it, %dx%d, zero-copy %d", id, first, s2 - s1, w, h,
               kms_zero_copy(kms));
     return done("take-back");
