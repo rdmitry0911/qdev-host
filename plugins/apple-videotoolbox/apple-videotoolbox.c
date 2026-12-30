@@ -250,12 +250,10 @@ static void vt_log(vt_dev *d, int level, const char *fmt, ...)
         fprintf(stderr, "apple-videotoolbox: %s\n", buf);
 }
 
-/* HEVC Main 10 admission when the plugin args do not say (`hevc10=`): off until the
- * 4K Main 10 playback rate reaches real time on every host class (D-GVA-P010:
- * warm-hzmain Raphael VA-API 19.4 fps hardware vs 29.2 fps software, 2026-11-22). */
-#ifndef VT_HEVC10_DEFAULT
-#define VT_HEVC10_DEFAULT 0
-#endif
+/* HEVC Main 10 on the GPU, plugin arg `hevc10=0|1|auto`. auto (the default) asks the guest: a client of an x86_64 macOS 26
+ * guest that decodes synchronously, the aerial screen saver among them, stays black with a hardware decoder unless
+ * PVGPluginFix repaired the framework's wait (apple-virgl analysis/20261230-FIX-CANDIDATE-VT-SYNC-WAIT-REPORT.md). */
+enum { VT_HEVC10_OFF = 0, VT_HEVC10_ON = 1, VT_HEVC10_AUTO = 2 };
 
 /* backend=sw (software decode on the host CPU, user decision 2026-12-02 for arm64 hosts with no
  * usable hardware decoder): libavcodec slice threads when the plugin args do not say (`threads=`,
@@ -1068,6 +1066,39 @@ static int vt_arg(const char *args, const char *key, char *out, size_t cap)
     return 0;
 }
 
+#ifdef VTPV_HAVE_LAVC
+/* hevc10=auto: asked by the stream core right before it opens a Main 10 decoder, inside that decoder's dsta. */
+static int vt_hevc10_admit(void *ctx)
+{
+    vt_dev *d = ctx;
+    int on = aw_engine_dsta_sync_wait(d->engine);
+    vt_log(d, 2, on ? "HEVC Main 10: admitted, the guest reports that its synchronous wait is repaired"
+                    : "HEVC Main 10: refused, the guest decodes it in software (no report of a repaired synchronous wait)");
+    return on;
+}
+
+/* `hevc10=` (D-GVA-P010): Main 10 into 'x420'/'xf20' pools where the device decodes it; refused at dsta the guest
+ * decodes it in software. The software core (backend=sw) takes Main 10 only with hevc10=1, as before auto. */
+static void vt_hevc10_setup(vt_dev *d, const char *args, int sw)
+{
+    char v[8];
+    int r = vt_arg(args, "hevc10", v, sizeof v), mode = VT_HEVC10_AUTO;
+    if (r != 0) {
+        if (r > 0 && !strcmp(v, "0")) mode = VT_HEVC10_OFF;
+        else if (r > 0 && !strcmp(v, "1")) mode = VT_HEVC10_ON;
+        else if (r < 0 || strcmp(v, "auto")) {
+            vt_log(d, 1, "hevc10= is 0, 1 or auto: anything else is taken as 0");
+            mode = VT_HEVC10_OFF;
+        }
+    }
+    if (sw && mode == VT_HEVC10_AUTO) mode = VT_HEVC10_OFF;
+    int on = vtpv_lavc_set_hevc10(d->lavc, mode != VT_HEVC10_OFF);
+    vtpv_lavc_set_hevc10_gate(d->lavc, mode == VT_HEVC10_AUTO ? vt_hevc10_admit : NULL, d);
+    vt_log(d, 2, "stream core: HEVC Main 10 %s", !on ? "off (refused at dsta)" :
+           mode == VT_HEVC10_ON ? "on ('x420'/'xf20' pools)" : "auto (for a guest that reports a repaired synchronous wait)");
+}
+#endif
+
 static int vt_parse_identity_irq(vt_dev *d, const char *args)
 {
     char v[32];
@@ -1221,13 +1252,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         }
         if (!legacy) {
             if (d->lavc) {
-                /* `hevc10=0|1` (D-GVA-P010): HEVC Main 10 into 'x420'/'xf20' pools where the
-                 * device decodes it. Default VT_HEVC10_DEFAULT; 0 refuses Main 10 at dsta
-                 * (the guest decodes it in software, the pre-P010 behaviour). */
-                int h10 = VT_HEVC10_DEFAULT;
-                if (args && (q = strstr(args, "hevc10="))) h10 = q[7] == '1';
-                h10 = vtpv_lavc_set_hevc10(d->lavc, h10);
-                vt_log(d, 2, "stream core: HEVC Main 10 %s", h10 ? "on ('x420'/'xf20' pools)" : "off (refused at dsta)");
+                vt_hevc10_setup(d, args, sw);
                 d->be = vtpv_lavc_backend();
             }
         }

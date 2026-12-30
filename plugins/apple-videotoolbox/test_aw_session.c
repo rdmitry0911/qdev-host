@@ -35,6 +35,8 @@ static int e_type(int i, aw_msg_view *v) { return aw_parse(g_e[i], g_el[i], v); 
 
 /* ---- mock backend --------------------------------------------------- */
 static int g_open_calls, g_decode_calls, g_close_calls, g_open_fail;
+static const aw_engine *g_asked;   /* VT-SYNC-WAIT-REPORT: the engine open_decoder asks, and the answer */
+static int g_answer;
 static int mock_query(void *c, vtpv_caps *o, size_t cap){
     (void)c;
     vtpv_codec_cap *cc = (vtpv_codec_cap *)((uint8_t *)o + sizeof(*o));
@@ -50,6 +52,7 @@ static int mock_open(void *c, uint32_t codec, uint32_t w, uint32_t h,
                      const uint8_t *ex, size_t exl, void **dec) {
     (void)c;(void)codec;(void)w;(void)h;(void)ex;(void)exl;
     g_open_calls++;
+    if (g_asked) g_answer = aw_engine_dsta_sync_wait(g_asked);
     if (g_open_fail) return VTPV_ERR_BACKEND;
     *dec = (void *)0xD0D0; return 0;
 }
@@ -981,6 +984,54 @@ static void test_sync_dfrm(void) {
     }
 }
 
+/* VT-SYNC-WAIT-REPORT: the reserved header word of a dsta reaches the backend's open, for that dsta only. The bytes are
+ * typed in; apple-virgl core/test/vt_guest_facts_tests.c checks that the guest's driver writes them. */
+static void test_sync_wait_report(void) {
+    static const uint8_t yes[8] = { 'u', 'q', 'g', 'f', 0, 1, 0, 1 };
+    static const struct { uint8_t w[8]; int says; const char *what; } c[] = {
+        { { 0 }, 0, "0 (Apple's framework, any older driver)" }, { { 'u', 'q', 'g', 'f', 0, 1, 0, 1 }, 1, "repaired" },
+        { { 0 }, 0, "0 right after a repaired one" }, { { 'u', 'q', 'g', 'f', 0, 2, 0, 1 }, 0, "a later version" },
+        { { 'u', 'q', 'g', 'f', 0, 1, 0, 0 }, 0, "version 1 without the fact" }, { { 0, 0, 0, 0, 0, 0, 0, 1 }, 0, "a bare 1" },
+        { { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, 0, "all ones" }, { { 0x5a, 0x17, 0x99, 0x03, 0xe1, 0x42, 0x10, 0x7c }, 0, "noise" },
+    };
+    uint8_t m[640];
+    printf("-- the guest's report on its synchronous wait --\n");
+    aw_session_cfg cfg = { .be = &MOCK, .emit = cap_emit };
+    aw_engine *e = aw_engine_create(&cfg);
+    g_asked = e;
+    CHECK(aw_engine_dsta_sync_wait(NULL) == 0 && aw_engine_dsta_sync_wait(e) == 0, "no dsta: no report");
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        uint8_t uuid[16] = { 0x90, (uint8_t)i };
+        aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uuid));
+        size_t n = build_dsta(m, uuid);
+        memcpy(m + 0x28, c[i].w, 8);
+        g_answer = -1;
+        CHECK(aw_engine_deliver(e, m, n) == AW_NOERR && g_answer == c[i].says, "%s: %d (got %d)", c[i].what, c[i].says, g_answer);
+        CHECK(aw_engine_dsta_sync_wait(e) == 0, "%s: gone after the dsta", c[i].what);
+    }
+    {   /* the header the word belongs to is the first vtpv atom; a word in the +dec says nothing about the dsta */
+        uint8_t uuid[16] = { 0x91 }, s[704];
+        static const uint64_t ids[AW_SUBS_IDS] = { 1 };
+        size_t n = msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uuid);
+        memcpy(m + 0x28, yes, 8);
+        aw_engine_deliver(e, m, n);
+        n = build_dsta(m, uuid);
+        size_t sl = aw_subs_write(s, sizeof s, ids);
+        memcpy(s + sl, m, n);
+        g_answer = -1;
+        CHECK(aw_engine_deliver(e, s, sl + n) == AW_NOERR && g_answer == 0, "a word in +dec only: 0 (got %d)", g_answer);
+        uuid[1] = 1;
+        aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uuid));
+        n = build_dsta(m, uuid);
+        memcpy(s + sl, m, n);
+        memcpy(s + sl + 0x28, yes, 8);
+        g_answer = -1;
+        CHECK(aw_engine_deliver(e, s, sl + n) == AW_NOERR && g_answer == 1, "after a subs box: 1 (got %d)", g_answer);
+    }
+    g_asked = NULL;
+    aw_engine_destroy(e);
+}
+
 int main(void) {
     test_sbuf();
     test_listlike_routing();
@@ -993,6 +1044,7 @@ int main(void) {
     test_dpba_extended();
     test_lend_failure();
     test_p1_decode_ahead();
+    test_sync_wait_report();
     if (g_fail) { printf("FAILED: %d check(s)\n", g_fail); return 1; }
     printf("OK: all aw_session checks passed\n");
     return 0;

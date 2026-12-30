@@ -3,6 +3,7 @@
  * the WIRE-CONTRACT doc and contract-B. CLEAN-ROOM. Lane L-VIDEO-IMPL, 2026-11-16.
  */
 #include "aw_session.h"
+#include "vt_guest_facts.h"
 #include "aw_sbuf.h"
 #include "aw_bplist.h"
 
@@ -152,6 +153,7 @@ struct aw_engine {
     uint64_t       next_epoch;    /* worker mode: session epochs                  */
     int            destroying;    /* aw_engine_destroy: close waits for no job     */
     size_t         held_bytes;    /* worker mode: bytes of all held messages      */
+    int            dsta_sync_wait; /* only while a dsta opens its decoder          */
 };
 
 #define AW_WM(e) ((e)->cfg.submit_job != NULL)
@@ -639,6 +641,8 @@ static void emit_dpba(aw_engine *e, aw_dsession *s)
     if (n) emit(e, buf, n);
 }
 
+int aw_engine_dsta_sync_wait(const aw_engine *e) { return e && e->dsta_sync_wait; }
+
 static int32_t handle_dsta(aw_engine *e, aw_dsession *s, const aw_msg_view *v)
 {
     const uint8_t *fds; size_t fds_len;
@@ -658,8 +662,10 @@ static int32_t handle_dsta(aw_engine *e, aw_dsession *s, const aw_msg_view *v)
     /* Open the backend decoder with the avcC/hvcC the ImageDescription carries. */
     void *dec = NULL;
     int br = -1;
+    e->dsta_sync_wait = vt_facts_sync_wait(v->data + v->hdr_off, v->len - v->hdr_off);
     if (e->cfg.be && e->cfg.be->open_decoder)
         br = e->cfg.be->open_decoder(e->cfg.be_ctx, codec, w, h, ext, ext_len, &dec);
+    e->dsta_sync_wait = 0;
 
     uint8_t buf[256];
     aw_builder b;
