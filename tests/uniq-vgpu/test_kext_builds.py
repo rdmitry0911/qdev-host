@@ -134,6 +134,7 @@ def main():
     for name, change in (("a damaged row in the middle", put(R, b"\0" * 8)), ("a damaged first row", put(0, b"\0" * 8)),
                          ("the last row 8 bytes further on", lambda raw: raw[:2 * R] + b"\7" * 8 + raw[2 * R:-8] + b"\0" * 8),
                          ("rows of different size", lambda raw: raw[:R] + b"\7" * 8 + raw[R:]), ("a damaged last row", put(2 * R, b"\0" * 8)),
+                         ("nothing left of the last row's texts", put(2 * R, b"\0" * 24)),
                          ("a name twice", lambda raw: raw[:R] + raw[:8] + raw[R + 8:]), ("no row", lambda raw: b"")):
         refused("PVGPluginFix's table: " + name, bundle(drv(), fix(fk.plugin(UUID, OLD, change=change))), "the build table of PVGPluginFix")
     refused("PVGPluginFix's table: the name damaged in every second row of four", bundle(drv(), fix(fk.plugin(
