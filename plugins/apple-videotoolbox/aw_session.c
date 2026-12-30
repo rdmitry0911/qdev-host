@@ -623,7 +623,8 @@ static int32_t handle_opendec(aw_engine *e, const aw_msg_view *v)
     aw_dsession *s = alloc_session(e, v->uuid);
     if (!s && e->cfg.note) {             /* the 1st, 2nd, 4th, 8th ... refusal: a guest may try for ever */
         char line[128];
-        if ((++e->full & (e->full - 1)) == 0) {
+        e->full++;
+        if ((e->full & (e->full - 1)) == 0) {
             snprintf(line, sizeof line, "no place for another decoder: all %u sessions are open (refused %llu so far)",
                      AW_MAX_SESSIONS, (unsigned long long)e->full);
             e->cfg.note(e->cfg.note_ctx, line);
