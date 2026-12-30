@@ -946,7 +946,8 @@ static void disp_notify_scanout(void)
 static bool disp_set_mode(const qdp_scanout *now)
 {
     const enum qdp_scanout_change ch = qdp_scanout_classify(&disp.cur, now);
-    if (ch == QDP_SC_SAME) return false;
+    /* A producer disable can share the descriptor of an unmapped scanout. */
+    if (ch == QDP_SC_SAME && !disp.unmapped) return false;
     if (ch == QDP_SC_FLIP && disp_map(now)) {
         disp.cur = *now;
         disp.flips++;
@@ -1050,7 +1051,7 @@ static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32
     if (v8.get_scanout_state) {
         if (!v8.get_scanout_state(priv, &now, st)) return false;
         /* Its notice may arrive after delivery. A mode change still has to reach the sinks. */
-        if (!out.waiting && out.early && st->seq == out.early &&
+        if (!out.waiting && !disp.unmapped && out.early && st->seq == out.early &&
             qdp_scanout_classify(&disp.cur, &now) == QDP_SC_SAME) return true;
         if (st->seq != seq) full = true;   /* the batch's damage describes a different publication */
     } else if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
@@ -1248,7 +1249,12 @@ static gboolean sleep_again(gpointer data)
 {
     (void)data;
     kx.off_src = 0;
-    if (kx.kind != KX_NONE) kx.off_src = g_timeout_add(SLEEP_RETRY_MS, sleep_again, NULL);   /* the sink is that one's now */
+    /* A wake publication can be waiting for the host to fetch it. */
+    pthread_mutex_lock(&hs_lock);
+    const bool frame_pending = hs.frame;
+    pthread_mutex_unlock(&hs_lock);
+    if (kx.kind != KX_NONE || port0_listener_held() || frame_pending)
+        kx.off_src = g_timeout_add(SLEEP_RETRY_MS, sleep_again, NULL);
     else if (guest_asleep() && kms_is_owner(kms)) {
         kx.off_only = true;
         kx_begin(KX_SCANOUT, NULL);                /* (always begins) */

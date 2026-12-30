@@ -116,6 +116,7 @@ static struct {
     unsigned making;                       /* the copy under way was asked for by this one, 0: none */
     uint32_t making_v;
     int auto_ms;                           /* a copy ends by itself after so long; < 0: not */
+    bool disabled_retains_mode;            /* a plugin may keep the previous descriptor fields when disabling */
     int fail;                              /* so many copies fail (they end after 10 ms, with nothing) */
     bool stuck;                            /* the guest's own frames are not copied either: no copy ends */
     bool quiet;                            /* what gets into the scanout is not announced yet: announce() does it */
@@ -183,6 +184,12 @@ static bool d_get_scanout_state(void *c, qdp_scanout *s, qdp_scanout_state *st)
 {
     cover();
     const bool r = d_get_scanout(c, s);
+    if (r && !s->enabled && o.disabled_retains_mode) {
+        const pport_t *p = &pp[0];
+        s->offset = (uint32_t)p->front * PSLOT;
+        s->width = p->w; s->height = p->h;
+        s->stride = p->w * 4; s->pixman_format = FMT;
+    }
     *st = (qdp_scanout_state){ .seq = pp[0].seq, .fresh = pp[0].enabled && o.front == o.wakes };
     return r;
 }
@@ -1135,8 +1142,10 @@ static int case_not_mapped(void)
     new_mode(32, 24);
     const uint32_t lit2 = panel_px(300);
     pp[0].enabled = false;
+    o.disabled_retains_mode = true;
     announce();
     const uint32_t off = panel_px(1500);
+    o.disabled_retains_mode = false;
     check(lit2 == 0 && off == DARK, "OD-39 not mapped again: %08x; then the guest's display sleeps: no signal (%08x)", lit2, off);
     map_fail = 0;
     pp[0].enabled = true;
@@ -1205,6 +1214,27 @@ static int case_off_refused(void)
           "(%08x)", busy, off5);
     return done("off-refused");
 }
+static int case_sleep_pending_wake(void)
+{
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_OWNER);
+    guest_frame(0x00fa0001);
+    check(panel_px(150) == 0xfa0001, "OD-41 a valid frame on the panel");
+    kpt_refuse_own_off(EBUSY);
+    guest_display(false);
+    check(panel_px(350) == 0, "OD-41 a refused CRTC off leaves the panel lit black");
+    listener_t hold = { .busy = true, .map_held = true };
+    g_ptr_array_add(listeners, &hold);
+    guest_display(true);
+    guest_frame(0x00fa0002);
+    kpt_refuse_own_off(0);
+    const uint32_t px = panel_px(1100);
+    check(hs.frame && px == 0, "OD-41 a pending wake held by Display1 postpones the old CRTC off: %08x", px);
+    g_ptr_array_remove(listeners, &hold);
+    disp_take_frame();
+    check(panel_px(300) == 0xfa0002, "OD-41 the fresh wake frame is visible after custody opens");
+    return done("sleep-pending-wake");
+}
 static int case_panel_start(void)
 {
     od_start(&dplugin7, PANEL_OWNER);
@@ -1229,7 +1259,7 @@ int main(void)
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },
         { "asleep", case_asleep }, { "falls-asleep", case_falls_asleep }, { "starts-dark", case_starts_dark },
         { "wake-held", case_wake_held }, { "sleep", case_sleep }, { "not-mapped", case_not_mapped },
-        { "off-refused", case_off_refused },
+        { "off-refused", case_off_refused }, { "sleep-pending-wake", case_sleep_pending_wake },
     };
     const char *only_one = getenv("OUTPUT_ON_DEMAND_TEST_ONLY");
     int r = 0;

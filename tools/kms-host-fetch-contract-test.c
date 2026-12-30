@@ -140,6 +140,7 @@ bool kms_lease_recorded(const kms_t *k, uint32_t lessee, uint64_t gen) { (void)k
 int kms_lease_held(kms_t *k, uint32_t lessee, uint64_t gen) { (void)k; (void)lessee; (void)gen; return 0; }
 void kms_lease_reconcile(kms_t *k) { (void)k; }   /* R4: the orphan terminal's owed off (never owed here) */
 bool kms_blank(kms_t *k) { (void)k; return false; }
+bool kms_sleep(kms_t *k) { (void)k; return true; }
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz) { (void)k; (void)w; (void)h; (void)hz; return false; }
 const char *kms_connector_name(kms_t *k) { (void)k; return "test"; }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: a guest scanout change runs on the transition thread with the sink held (KX_SCANOUT);
