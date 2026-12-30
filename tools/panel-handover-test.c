@@ -1211,14 +1211,37 @@ static const char *ev_text(int from, char *buf, size_t n)
     return buf;
 }
 
+/* the number of id's latest frame (control "frame"), 0: no answer, or not the plugin's picture yet (test-v2's 128x128;
+ * before it a fixture surface of another size) */
+static unsigned long long plugin_frame(const char *id)
+{
+    char r[PANEL_REPLY_MAX] = "";
+    return request_within(id, "frame", r, sizeof(r), 3000) && strstr(r, " 128x128 ") ? frame_seq(r) : 0;
+}
+/* id's instance p without a mode, master kept: its "panel release" with DROP_MASTER refused (reply in rel).  The guest
+ * goes on drawing (test-v2, 30 frames/s): a frame fetched while the release runs is owed to the sink, which rightly
+ * lights the mode again after the refusal.  So the plugin's first picture is awaited (a change of size, owed as a mode
+ * set), and the release is asked again until no frame came between the "frame" before it and the one after it.  That
+ * is told by the frame's number, not by time: the later "frame" is answered after kx_done, where owed frames go to the
+ * sink, and a release waits for such a mode set under way. */
+static void refused_release(const char *id, pid_t p, char *rel, size_t n)
+{
+    for (double t0 = now_ms(); now_ms() - t0 < 10000 && !plugin_frame(id); usleep(5000)) {}
+    bool quiet = false;
+    for (double t0 = now_ms(); now_ms() - t0 < 10000 && !quiet;) {
+        const unsigned long long before = plugin_frame(id);
+        M->refuse_drop = p; M->refuse_drop_errno = EACCES;
+        request_within(id, "panel release", rel, n, 5000);
+        M->refuse_drop = -1;
+        quiet = before && plugin_frame(id) == before;
+    }
+}
 /* D-PANEL-REOFFER R2 (PH-63d..h): id's instance p in the owner-origin state of PH-63 (master held and recorded, no
  * mode): its "panel release" with DROP_MASTER refused */
 static bool owner_origin_state(const char *id, pid_t p)
 {
     char rel[PANEL_REPLY_MAX] = "", want[PANEL_ID_MAX + 2];
-    M->refuse_drop = p; M->refuse_drop_errno = EACCES;
-    request_within(id, "panel release", rel, sizeof(rel), 5000);
-    M->refuse_drop = -1;
+    refused_release(id, p, rel, sizeof(rel));
     snprintf(want, sizeof(want), "%s\n", id);
     return !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p && !strcmp(owner(), want);
 }
@@ -1373,7 +1396,8 @@ int main(int argc, char **argv)
     /* PH-13 */
     ev0 = M->nev;
     pid_t p105 = spawn("105", "gpu0r", 1, true);
-    up = wait_answer("105", "gpu0r");
+    /* the start's take runs on its own thread: "frame" is answered meanwhile, the record names 105 once it is done */
+    up = wait_answer("105", "gpu0r") && wait_owner("105\n", 8000);
     int d103 = ev_find(ev0, 'D', p103), s105 = ev_find(ev0, 'S', p105);
     check(up && !strcmp(owner(), "105\n") && M->holder == p105 && M->scan == p105 && !strcmp(status("103"), "standby") &&
           d103 >= 0 && s105 > d103, "PH-13 a second --kms start: 103 released (event %d) before 105 took (event %d); "
@@ -2274,9 +2298,7 @@ int main(int argc, char **argv)
             double st58_ms = -1, pst_ms = 0, psw_ms = 0;
             request_within("120", "panel take", r, sizeof(r), 5000);
             bool own58 = !strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120;
-            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
-            request_within("120", "panel release", rel58, sizeof(rel58), 5000);
-            M->refuse_drop = -1;
+            refused_release("120", p120, rel58, sizeof(rel58));
             const int wrc58 = strncmp(rel58, "err ", 4);   /* 0: the release refused */
             bool off58 = M->scan == -1;
             bool still58 = M->holder == p120 && !strcmp(owner(), "120\n") && !strcmp(status("120"), "owner");
@@ -2317,9 +2339,7 @@ int main(int argc, char **argv)
             char rel[PANEL_REPLY_MAX] = "";
             request_within("120", "panel take", r, sizeof(r), 5000);
             bool own59 = !strncmp(r, "ok taken", 8) && M->holder == p120 && M->scan == p120;
-            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
-            request_within("120", "panel release", rel, sizeof(rel), 5000);
-            M->refuse_drop = -1;
+            refused_release("120", p120, rel, sizeof(rel));
             bool nomode59 = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p120 && !strcmp(owner(), "120\n") &&
                             !strcmp(status("120"), "owner");
             M->refuse_setcrtc = p120;
@@ -2355,8 +2375,8 @@ int main(int argc, char **argv)
             char rel[PANEL_REPLY_MAX] = "", psw[1024] = "";
             pid_t p135 = spawn("135", "gpu0r", 2, false);
             bool up135 = wait_answer("135", "gpu0r");
-            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;
-            request_within("120", "panel release", rel, sizeof(rel), 5000);
+            refused_release("120", p120, rel, sizeof(rel));
+            M->refuse_drop = p120; M->refuse_drop_errno = EACCES;   /* for the take's compensating release too */
             bool nomode59 = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p120 && !strcmp(status("120"), "owner");
             M->refuse_setcrtc = p120;
             ph59b_t X = { .fr = -1, .rc_sw = -1 };
@@ -3355,9 +3375,7 @@ int main(int argc, char **argv)
             char rel[PANEL_REPLY_MAX] = "";
             bool origin = true;
             if (v < 2) {                           /* the owner-origin state: master held and recorded, no mode */
-                M->refuse_drop = p180; M->refuse_drop_errno = EACCES;
-                request_within("180", "panel release", rel, sizeof(rel), 5000);
-                M->refuse_drop = -1;
+                refused_release("180", p180, rel, sizeof(rel));
                 origin = !strncmp(rel, "err ", 4) && M->scan == -1 && M->holder == p180 && !strcmp(owner(), "180\n");
             }
             const int ev0 = M->nev;
