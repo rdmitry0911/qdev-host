@@ -49,7 +49,7 @@ $(BUILD)/test-aw-wire: aw_wire.c aw_wire.h test_aw_wire.c | $(BUILD)
 # Apple-wire sbuf reader (aw_sbuf, H3) + session engine (aw_session, H5+H6):
 # routing/status + decode-exchange wire ordering with a mock backend. No libva.
 AW_CORE := aw_wire.c aw_sbuf.c aw_bplist.c aw_session.c vt_scatter.c vt_land.c
-$(BUILD)/test-aw-session: $(AW_CORE) test_aw_session.c | $(BUILD)
+$(BUILD)/test-aw-session: $(AW_CORE) vt_guest_facts.h test_aw_session.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(AW_CORE) test_aw_session.c
 
 # VT-DECODE-WORKER: drain + engine + decode worker on a synthetic ring, slow-decode / latched-landing
@@ -168,7 +168,7 @@ $(BUILD)/test-lavc-hevc10: vtpv_lavc.c vtpv_lavc.h test_lavc_hevc10.c test_lavc_
 $(BUILD)/gva-payload: gva_payload.c test_lavc_util.c test_lavc_util.h | $(BUILD)
 	$(CC) $(CFLAGS) $(LAVC_CFLAGS) -o $@ gva_payload.c test_lavc_util.c $(LAVC_LIBS) $(FMT_LIBS)
 
-$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_worker.h | $(BUILD)
+$(BUILD)/apple-videotoolbox.so: apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(PLUGIN_LAVC_SRC) $(BRIDGE_DIR)/pvg_mapper_bridge.h $(BRIDGE_DIR)/pvg-intx.c $(BRIDGE_DIR)/pvg-intx.h vt_scatter.h vt_land.h vt_submit.h vt_worker.h vt_guest_facts.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-unused-parameter -fPIC -shared $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) \
 	    -o $@ apple-videotoolbox.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c $(PLUGIN_LAVC_SRC) $(VA_LIBS) $(if $(PLUGIN_LAVC_SRC),$(LAVC_LIBS)) -ldl
 
@@ -178,6 +178,13 @@ VFU_LIBDIR := ../../build/vfu/lib
 $(BUILD)/test-vt-identity: test_vt_identity.c ../uniq-vgpu/vfu_mini_client.h $(BUILD)/apple-videotoolbox.so | $(BUILD)
 	$(CC) $(CFLAGS) $(QDP_INC) $(VFU_INC) -o $@ test_vt_identity.c -L$(VFU_LIBDIR) -lvfio-user \
 	    -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
+
+# hevc10=0|1|auto over the whole host path (VT-SYNC-WAIT-REPORT): dsta bytes -> session engine -> the plugin's rule -> stream
+# core, which opens or refuses a real Main 10 record. The software core stands in for the GPU's; exit 77 = no libx265.
+$(BUILD)/test-vt-hevc10: test_vt_hevc10.c test_lavc_util.c test_lavc_util.h $(BUILD)/apple-videotoolbox.so | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-unused-parameter -Wno-unused-function $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) $(LAVC_CFLAGS) \
+	    -o $@ test_vt_hevc10.c test_lavc_util.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c \
+	    $(PLUGIN_LAVC_SRC) $(LAVC_LIBS) $(FMT_LIBS) $(VA_LIBS) -L$(VFU_LIBDIR) -lvfio-user -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
 
 # The supported no-libavcodec configuration (VT_LAVC=0, no VTPV_HAVE_LAVC): it must build, and the same identity test
 # on it requires backend=sw to leave the device without codecs (QMAC ruling 20261202T121730Z, VT-SW-ARGS-01).
@@ -235,6 +242,11 @@ ifeq ($(HAVE_LAVC),1)
 	@echo "== HEVC Main 10 admission knob (hevc10=0 refuses as before P010, 1 takes the x420 path) =="; \
 	 $(BUILD)/test-lavc-hevc10 2>&1 | grep -v '^\[lib'; rc=$${PIPESTATUS[0]}; \
 	 if [ $$rc = 77 ]; then echo "(hevc10 knob test skipped: no encoder)"; \
+	 elif [ $$rc != 0 ]; then exit $$rc; fi
+	@$(MAKE) --no-print-directory $(BUILD)/test-vt-hevc10
+	@echo "== HEVC Main 10 by the guest's report (hevc10=auto), from the dsta's bytes to the opened decoder =="; \
+	 $(BUILD)/test-vt-hevc10 2>&1 | grep -v '^\[lib'; rc=$${PIPESTATUS[0]}; \
+	 if [ $$rc = 77 ]; then echo "(hevc10 report test skipped: no encoder)"; \
 	 elif [ $$rc != 0 ]; then exit $$rc; fi
 	@echo "== landing bounds on a decoded picture taller than its description (GVA-LAND-BOUNDS) =="; \
 	 $(BUILD)/test-vt-land-lavc > $(BUILD)/test-vt-land-lavc.out 2>&1; rc=$$?; grep -v '^\[lib' $(BUILD)/test-vt-land-lavc.out; \

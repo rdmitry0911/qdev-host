@@ -108,6 +108,10 @@ typedef struct aw_session_cfg {
 
 typedef struct aw_engine aw_engine;
 
+/* VT-SYNC-WAIT-REPORT, for the backend's open_decoder: 1 while the dsta being handled says that the guest's synchronous wait is
+ * repaired (vt_guest_facts.h). 0 for any other dsta and outside one: nothing is remembered. Device lock held. */
+int aw_engine_dsta_sync_wait(const aw_engine *e);
+
 /* Worker side of worker mode (see aw_session_cfg). aw_job_complete returns 1 when the job needs one more
  * aw_job_work (a decode-ahead whose lend arrived meanwhile: its landing follows), 0 when it is finished and freed.
  * aw_job_discard frees a job that will not run (device reset) under the device lock: a lent frame's buffer is put
