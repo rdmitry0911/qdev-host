@@ -1378,6 +1378,10 @@ void kpt_device(const char *card)
 }
 /* L124 D-KMS-OPEN-BEFORE-VFU PH-58c: this process's card open fails with e (0: opens) */
 void kpt_card_fail(int e) { kp_card_errno = e; }
+/* L178 (tools/output-on-demand-test.c): the pixel in the middle of what this process's CRTC scans; UINT32_MAX: dark */
+/* kpt_vblank: the page flips queued so far complete (this process's main loop only; no transition under way) */
+void kpt_vblank(kms_t *k) { settle(k); }
+uint32_t kpt_middle_px(void) { return T.scan_fb ? scr_mode(NULL, kmw() / 2, kmh() / 2) & 0xffffff : UINT32_MAX; }
 kms_t *kpt_sink(void)
 {
     kpt_memory();
