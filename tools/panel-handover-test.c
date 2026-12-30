@@ -3261,7 +3261,13 @@ int main(int argc, char **argv)
             /* the main loop serves the control socket (the plugin's setup may hold it up to its 500 ms EDID wait): a
              * status answer first, so the request below is read at once (and failover's 500 ms bounds are not spent) */
             char st0[PANEL_REPLY_MAX] = "";
-            const bool serving = request_within(id, "panel status", st0, sizeof(st0), 3000) && !strcmp(st0, "standby");
+            bool serving = false;
+            const double t_st0 = now_ms();
+            while (!serving && now_ms() - t_st0 < 8000) {   /* (a loaded machine: no bound of the product's) */
+                serving = request_within(id, "panel status", st0, sizeof(st0), 3000) && !strcmp(st0, "standby");
+                if (!serving) usleep(20000);
+            }
+            const double st0_ms = now_ms() - t_st0;
             areq_t a = { -1, -1 };
             if (v == 1) {
                 M->refuse_set = p; M->refuse_set_errno = EACCES;   /* the start's modelled outcome: standby */
@@ -3333,8 +3339,8 @@ int main(int argc, char **argv)
                   "PH-64%c %s: %s '%s' after %.0f ms; events (index:op pid, %s is %d%s): request read %d, "
                   "start SET_MASTER %d (refused %d), publication %d, release DROP_MASTER %d, record clear %d, reply "
                   "emitted %d (err %d); after the reply: SET_MASTER %d, refused SET_MASTER %d, publication %d%s; master %d, "
-                  "panel status '%s', display-owner '%s'%s (setup %d, entered %d, socket %d, serving %d, still latched "
-                  "%d, no holder before %d, start ended %d, drained %d, %d events (< 128); log %s) [%s]",
+                  "panel status '%s', display-owner '%s'%s (setup %d, entered %d, socket %d, serving %d after %.0f ms "
+                  "('%s'), still latched %d, no holder before %d, start ended %d, drained %d, %d events (< 128); log %s) [%s]",
                   'a' + v, v == 0 ? "a queued release is the final state" : v == 1 ? "a refused queued take is not "
                   "followed by the startup take; the failover asks the next candidate" : v == 2 ? "control: a queued take"
                   : "control: the start alone", req, v == 1 ? fo : rep, ms, id, p,
@@ -3342,7 +3348,8 @@ int main(int argc, char **argv)
                   b205, M->holder, st, own,
                   v == 1 ? (armed_left == 0 && injected == 1 ? "; the KX_TAKE worker's injected failure consumed"
                                                              : "; the KX_TAKE worker's injected failure NOT consumed") : "",
-                  setup, ent, sock, serving, still_latched, pre, started, quiet, nev, log64, ev_text(0, evs, sizeof(evs)));
+                  setup, ent, sock, serving, st0_ms, st0, still_latched, pre, started, quiet, nev, log64,
+                  ev_text(0, evs, sizeof(evs)));
             if (v == 1) {
                 printf("     PH-64b pids: 201 is %d, 205 is %d, 199 (crashed) was %d\n", p, p205, p199);
                 unlink(ringp);                     /* no ring: the exits below fail over to nobody */
