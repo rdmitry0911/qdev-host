@@ -838,8 +838,9 @@ static bool ctl_shots_pending(void);
  * frame_ready() (it was not seen yet, or the picture could not be mapped before).  Meanwhile a viewer is sent nothing, a
  * panel take stands at its beginning, a dump waits.  After OUTPUT_WAIT_MS, or from a stopped device, the viewers and
  * the panel get what there is (out.late, once), and the current picture as soon as it can be had; a dump, each with an
- * OUTPUT_WAIT_MS of its own, fails.  Whoever comes while the pictures are copied anyway gets what he always got.
- * Main loop only. */
+ * OUTPUT_WAIT_MS of its own, fails.  A guest whose display is off (out.dark) has no picture to wait for: they are told so
+ * at once, a dump fails, and the picture of the wake ends the wait.  Whoever comes while the pictures are copied anyway
+ * gets what he always got.  Main loop only. */
 enum { OUT_VIEWER = 1, OUT_PANEL = 2, OUT_DUMP = 4, OUT_START = 8 };
 #define OUTPUT_ASK_MS 250
 #define OUTPUT_WAIT_MS 3000
@@ -847,6 +848,7 @@ static struct {
     bool ready;                    /* the plugin copies on demand; false: every frame, whoever takes it */
     bool waiting, late;
     bool stopped;                  /* the plugin's last answer: the device makes no pictures */
+    bool dark;                     /* the scanout fetched last is disabled: the guest shows nothing (not: it cannot be mapped) */
     uint64_t early;                /* the last publication delivered without its frame_ready(), which may follow; 0: none */
     unsigned by;                   /* who took it at the last update (OUT_*); OUT_START: the plugin's initial state */
     double t0;                     /* waiting since */
@@ -1044,6 +1046,7 @@ static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32
             qdp_scanout_classify(&disp.cur, &now) == QDP_SC_SAME) return true;
         if (st->seq != seq) full = true;   /* the batch's damage describes a different publication */
     } else if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
+    out.dark = !now.enabled;
     if (disp_set_mode(&now)) full = true;
     if (now.enabled && !disp.cur.enabled) return false;
     hstat.frames++;
@@ -1063,6 +1066,7 @@ static void disp_initial(void)
     qdp_scanout now;
     output_start();
     if (abi < 2 || !ops->get_scanout || !ops->get_scanout(priv, &now)) return;
+    out.dark = !now.enabled;
     if (!disp_set_mode(&now) || !disp.cur.enabled) return;
     if (disp.shadow) memset(disp.shadow, 0xff, (size_t)disp.cur.width * 4 * disp.cur.height);   /* polling: first tick sends all */
     else disp_feed(0, 0, disp.cur.width, disp.cur.height);
@@ -3985,21 +3989,23 @@ static bool output_held(void) { return disp_fetch_shut() || port0_listener_held(
 static void output_overdue(bool ready)
 {
     const double t = now_s() - (ready && output_held() ? 2 : 1) * OUTPUT_WAIT_MS / 1e3;
-    const char *why = out.stopped ? "the device is stopped" : "it was not copied in time";
-    if (!out.late && (out.stopped || out.t0 <= t)) {
+    const bool none = out.stopped || out.dark;
+    const char *why = out.stopped ? "the device is stopped" : out.dark ? "the guest's display is off" : "it was not copied in time";
+    if (!out.late && (none || out.t0 <= t)) {
         out.late = true;
-        if (out.by & ~OUT_DUMP)
+        if ((out.by & ~OUT_DUMP) && (out.stopped || !out.dark))
             LOG("output: no current picture: %s: the last one there is is shown, the current one once it is there", why);
         output_show();
     }
-    if (out.usr1 && (out.stopped || out.usr1_t0 <= t)) {
+    if (out.usr1 && (none || out.usr1_t0 <= t)) {
         out.usr1 = false;
         LOG("dump: no current picture: %s: nothing written", why);
     }
     for (guint i = 0; ctls && i < ctls->len; i++) {
         ctl_t *c = g_ptr_array_index(ctls, i);
-        if (!c->shot || c->shot_job || !(out.stopped || c->shot_t0 <= t)) continue;
-        ctl_reply(c, "err no current picture: %s", why);
+        if (!c->shot || c->shot_job || !(none || c->shot_t0 <= t)) continue;
+        if (out.dark && !out.stopped) ctl_reply(c, "err scanout off");   /* as from ctl_shot_done */
+        else ctl_reply(c, "err no current picture: %s", why);
         g_clear_pointer(&c->shot, g_free);
         ctl_resume(c);                             /* its next lines may end or begin others: from the start */
         i = (guint)-1;

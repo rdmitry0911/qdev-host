@@ -77,6 +77,10 @@
  *  OD-33 the fetch is held throughout.  No picture: 3 s, not longer.  The device stops: noticed within 1 s.  The picture is
  *        ready: 6 s, then given up
  *  OD-34 a plugin with the ABI number 7 is not loaded
+ *  OD-36 the guest's display sleeps, nobody looks: a panel take, a viewer and a screendump do not wait for a picture there
+ *        cannot be: taken, told that there is nothing, "err scanout off", each within 1 s.  The wake: all get the guest's
+ *        newest picture, and who comes later waits for his copy again.  The same with a guest that has shown nothing yet
+ *  OD-37 the guest's display goes to sleep while a panel take and a screendump wait: answered within 1 s of that
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define D1S_LIB
 #include "display1-slot-test.c"
@@ -159,7 +163,7 @@ static int d_output_wanted(void *c, uint32_t port, bool w)
     if (o.force) return QDP_OUTPUT_ALWAYS;
     if (!w) return 0;
     if (o.dead) return -ESHUTDOWN;
-    if (o.front == o.wakes) { cover(); return QDP_OUTPUT_FRESH; }
+    if (o.front == o.wakes) { cover(); return pp[0].enabled ? QDP_OUTPUT_FRESH : QDP_OUTPUT_NOT_YET; }
     if (o.making == o.wakes) return QDP_OUTPUT_NOT_YET;
     o.making = o.wakes; o.making_v = o.guest;
     o.copies++;
@@ -171,7 +175,7 @@ static bool d_get_scanout_state(void *c, qdp_scanout *s, qdp_scanout_state *st)
 {
     cover();
     const bool r = d_get_scanout(c, s);
-    *st = (qdp_scanout_state){ .seq = pp[0].seq, .fresh = o.front == o.wakes };
+    *st = (qdp_scanout_state){ .seq = pp[0].seq, .fresh = pp[0].enabled && o.front == o.wakes };
     return r;
 }
 #define V7_OPS .output_wanted = d_output_wanted, .get_scanout = d_get_scanout, .get_scanout_state = d_get_scanout_state
@@ -209,7 +213,7 @@ static char *log_text(void)
     return g_file_get_contents(log_path, &b, NULL, NULL) ? b : g_strdup("");
 }
 static bool log_has(const char *t) { g_autofree char *b = log_text(); return strstr(b, t) != NULL; }
-static bool sealable;
+static bool sealable, starts_dark;
 enum { PANEL_NONE, PANEL_STANDBY, PANEL_OWNER };
 static void od_start(const qdp_device_ops *p, int panel)
 {
@@ -223,6 +227,7 @@ static void od_start(const qdp_device_ops *p, int panel)
         if (pp[0].fd < 0 || ftruncate(pp[0].fd, 4 * PSLOT) < 0) { perror("memfd"); exit(2); }
         p_fill(&pp[0], 0, pp[0].value);
     }
+    if (starts_dark) pp[0].enabled = false;
     o.wanted = true; o.wakes = o.front = 1; o.auto_ms = -1; o.said = g_string_new(NULL); o.guest = pp[0].value;
     /* the panel's files are the case's own, never the host's */
     snprintf(owner, sizeof(owner), "%s/display-owner", dir);
@@ -947,6 +952,82 @@ static int take_back(bool zero_copy)
 }
 static int case_take_back(void) { return take_back(false); }
 static int case_take_zc(void) { return take_back(true); }
+static int case_asleep(void)
+{
+    double t, v, d;
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_STANDBY);
+    client_start();
+    o.auto_ms = 10;
+    guest_frame(0x00f70001);
+    pp[0].enabled = false;
+    present(0x00f70001, o.front);
+    pump(60);
+    g_autofree char *r = ctl_ask("panel take", 1, 9000, &t);
+    g_autofree char *st = ctl_ask("panel status", 1, 2000, NULL);
+    const uint32_t px = panel_px(100);
+    check(!strncmp(r, "ok taken", 8) && t < 1000 && !strcmp(st, "owner") && (px == 0 || px == UINT32_MAX), "OD-36 the guest's "
+          "display sleeps: \"%s\" after %.0f ms, %s, nothing on the panel (%08x)", r, t, st, px);
+    const double t0 = now_ms();
+    g_autofree char *c0 = viewer("p0"), *d0 = NULL;
+    do { pump(20); g_free(d0); d0 = ask("end\n", "dump"); } while (!strcmp(d0, "end\n") && now_ms() - t0 < 5000);
+    v = now_ms() - t0;
+    check(occurrences(d0, "Disable") == 1 && !has(d0, "px=") && v < 1000, "OD-36 a viewer is told that there is nothing, after "
+          "%.0f ms: %s", v, sent(d0));
+    g_autofree char *e = ctl_wait(shot_send("asleep.ppm"), 1, 9000, &d);
+    check(!strcmp(e, "err scanout off") && d < 1500 && ppm_px("asleep.ppm") == UINT32_MAX, "OD-36 a screendump: \"%s\" after %.0f ms",
+          e, d);
+    /* the wake as the plugin shows it: the mode's black surface first.  The display that was off ended no wait: a screendump
+     * now gets the guest's picture, not the black one */
+    pp[0].enabled = true;
+    o.guest = 0x00f70002;
+    present(0, 0);
+    g_autofree char *e1 = ctl_wait(shot_send("awake.ppm"), 1, 9000, NULL);
+    const uint32_t up = panel_px(200);
+    g_autofree char *d1 = ask("end\n", "dump");
+    check(up == 0xf70002 && has(d1, "px=00f70002") && own_seq(e1) && ppm_px("awake.ppm") == 0xf70002, "OD-36 the wake: the panel "
+          "%06x, the viewer %s, a screendump \"%s\"", up, sent(d1), e1);
+    client_stop();
+    g_autofree char *rel = ctl_ask("panel release", 1, 5000, NULL);
+    pump(100);
+    o.auto_ms = 700;                               /* longer than the host's next look */
+    guest_frame(0x00f70003);
+    const bool nobody = said_ends('F');
+    g_autofree char *e2 = ctl_wait(shot_send("later.ppm"), 1, 9000, NULL);
+    check(nobody && own_seq(e2) && ppm_px("later.ppm") == 0xf70003, "OD-36 then nobody (%d, \"%s\"); a screendump waits for its "
+          "copy as always: \"%s\", %06x", nobody, rel, e2, ppm_px("later.ppm"));
+    return done("asleep");
+}
+static int case_starts_dark(void)
+{
+    double t, d;
+    starts_dark = true;
+    od_start(&dplugin7, PANEL_STANDBY);
+    g_autofree char *r = ctl_ask("panel take", 1, 9000, &t), *e = ctl_wait(shot_send("dark.ppm"), 1, 9000, &d);
+    check(!strncmp(r, "ok taken", 8) && t < 1000 && !strcmp(e, "err scanout off") && d < 1500, "OD-36 a guest that has shown "
+          "nothing yet: \"%s\" after %.0f ms, \"%s\" after %.0f ms", r, t, e, d);
+    return done("starts-dark");
+}
+static int case_falls_asleep(void)
+{
+    double t, d;
+    od_start(&dplugin7, PANEL_STANDBY);
+    guest_frame(0x00f80001);
+    req_t take = ctl_send("panel take"), shot = shot_send("falls-asleep.ppm");
+    pump(400);
+    const bool waits = o.making != 0;              /* no copy ends */
+    const double t0 = now_ms();
+    o.making = 0;
+    pp[0].enabled = false;
+    present(0x00f80001, 0);
+    g_autofree char *r = ctl_wait(take, 1, 9000, NULL);
+    t = now_ms() - t0;
+    g_autofree char *e = ctl_wait(shot, 1, 9000, NULL);
+    d = now_ms() - t0;
+    check(waits && !strncmp(r, "ok taken", 8) && t < 1000 && !strcmp(e, "err scanout off") && d < 1000, "OD-37 the guest's display "
+          "goes to sleep while they wait (%d): \"%s\" after %.0f ms, \"%s\" after %.0f ms", waits, r, t, e, d);
+    return done("falls-asleep");
+}
 static int case_panel_start(void)
 {
     od_start(&dplugin7, PANEL_OWNER);
@@ -969,6 +1050,7 @@ int main(void)
         { "mode", case_mode }, { "stopped", case_stopped }, { "always", case_always }, { "forced", case_forced },
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },
+        { "asleep", case_asleep }, { "falls-asleep", case_falls_asleep }, { "starts-dark", case_starts_dark },
     };
     const char *only_one = getenv("OUTPUT_ON_DEMAND_TEST_ONLY");
     int r = 0;
