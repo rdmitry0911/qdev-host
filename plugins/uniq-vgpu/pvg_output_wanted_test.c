@@ -37,6 +37,8 @@
  *  OW-12 a guest slot's port: -ENOTSUP, port 0 unchanged
  *  OW-13 the plugin's own frame diagnostics (AGFX_FRAME_CONTENT) read every picture: brought with nobody looking
  *  OW-14 a frame under way when the last viewer goes ends as usual: announced, its references returned
+ *  OW-15 a sleeping guest (its frames have stopped) and a mode change while nobody looks: a viewer still gets a defined
+ *        picture in the new size: the guest's last frame, or the mode's black surface when no frame was skipped
  * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -360,6 +362,39 @@ static void case_mode(void)
           "fresh picture (%d); then %d, %ux%u, the guest's frame %x", in, end, o.width, o.height, v);
 }
 
+/* a guest whose display sleeps: its frames stop, and a viewer that comes gets no new one from it */
+static void case_asleep(void)
+{
+    PvgState *s = create_state();
+    qdp_scanout o;
+
+    guest_present(s, 1); follow(s); (void)shown(s, &o);
+    (void)wanted(s, 0, false);
+    guest_present(s, 0x55); follow(s);                 /* the last frame before the sleep; nobody took it */
+    ModeArg m = { s, 48, 40 };
+    pvg_loop_run_sync(s, mode_call, &m);
+    follow(s);
+    const unsigned p0 = q(&prepares);
+    const int in = wanted(s, 0, true);
+    follow(s);
+    const int end = wanted(s, 0, true);
+    uint32_t v = shown(s, &o);
+    check(in == 1 && end == 0 && v == 0x55 && o.width == 48 && o.height == 40 && q(&prepares) == p0 + 1,
+          "OW-15 a mode change and no guest frame after it: %d, then %d: the guest's last frame (%x) in %ux%u, %u made", in,
+          end, v, o.width, o.height, q(&prepares) - p0);
+
+    (void)wanted(s, 0, false);
+    m.w = 64; m.h = 32;
+    pvg_loop_run_sync(s, mode_call, &m);
+    follow(s);
+    const int none = wanted(s, 0, true);
+    follow(s);
+    v = shown(s, &o);
+    check(HAVE_OP && none == 0 && v == 0 && o.enabled && o.width == 64 && o.height == 32 && q(&prepares) == p0 + 1,
+          "OW-15 the same with no frame skipped before it: %d, the new mode's black surface (%x) in %ux%u, as before v7", none,
+          v, o.width, o.height);
+}
+
 static void case_failures(void)
 {
     PvgState *s = create_state();
@@ -450,8 +485,8 @@ static int run(void (*fn)(void))
 
 int main(void)
 {
-    int r = run(case_nobody) | run(case_mid_frame) | run(case_mode) | run(case_failures) | run(case_no_buffer) |
-            run(case_diagnostics);
+    int r = run(case_nobody) | run(case_mid_frame) | run(case_mode) | run(case_asleep) | run(case_failures) |
+            run(case_no_buffer) | run(case_diagnostics);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }
