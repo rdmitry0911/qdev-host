@@ -4738,6 +4738,7 @@ static int pvg_pci_setup(PvgState *s, vfu_ctx_t *ctx)
 #include "pvg_mapper_bridge.h"
 
 static pvg_mapper_bridge *g_pvg_bridge = NULL;
+static int g_pvg_bridge_fd = -1;    /* the object that g_pvg_bridge maps, kept for giving memory to its slots */
 
 static const char *pvg_bridge_shm_name(void)
 {
@@ -4747,32 +4748,61 @@ static const char *pvg_bridge_shm_name(void)
 
 static pvg_mapper_bridge *pvg_bridge_get(void)
 {
+    char name[256];
+    const off_t bytes = (off_t)pvg_mapper_bridge_bytes();
+    int fd, e;
+    bool made;
+    void *p;
+
     if (g_pvg_bridge) return g_pvg_bridge;
-    const char *name = pvg_bridge_shm_name();
-    int fd = shm_open(name, O_CREAT | O_RDWR, 0600);
+    errno = ENAMETOOLONG;
+    if (pvg_mapper_bridge_object_name(name, sizeof name, pvg_bridge_shm_name()) != 0) return NULL;
+    fd = shm_open(name, O_CREAT | O_RDWR, 0600);
     if (fd < 0) return NULL;
-    if (ftruncate(fd, (off_t)pvg_mapper_bridge_bytes()) != 0) { close(fd); return NULL; }
-    void *p = mmap(NULL, pvg_mapper_bridge_bytes(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    pvg_mapper_bridge *b = p == MAP_FAILED ? NULL : (pvg_mapper_bridge *)p;
-    if (b && !pvg_mapper_bridge_valid(b)) {
-        /* init needs zeroes: give back what a plugin of another layout left in a region of this name */
-        if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, (off_t)pvg_mapper_bridge_bytes()) == 0) {
-            pvg_mapper_bridge_init(b, 4096);
-        } else {
-            munmap(p, pvg_mapper_bridge_bytes());
-            b = NULL;
-        }
+    made = pvg_mapper_bridge_fd_valid(fd);    /* by an earlier process of this device: its slots go on */
+    /* init needs zeroes, and memory for the head before anyone touches it */
+    if ((made || (ftruncate(fd, bytes) == 0 &&
+                  fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, bytes) == 0 &&
+                  pvg_bridge_give(fd, 0, PVG_BRIDGE_HEAD_BYTES))) &&
+        (p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) != MAP_FAILED) {
+        g_pvg_bridge = p;
+        g_pvg_bridge_fd = fd;
+        if (!made) pvg_mapper_bridge_init(g_pvg_bridge, 4096);
+        return g_pvg_bridge;
     }
+    e = errno;
     close(fd);
-    g_pvg_bridge = b;
-    return b;
+    errno = e;
+    return NULL;    /* tried again at the next MAP */
+}
+
+/* Is there a place, with memory, for this surface?  The reason for a no is logged when it changes. */
+static bool pvg_bridge_reserve(PvgState *s, const qmu_mapper_surface_pub *pub)
+{
+    static int said;
+    pvg_mapper_bridge *b = pvg_bridge_get();
+    const int open_error = b ? 0 : errno;
+    int e;
+
+    if (pvg_mapper_bridge_reserve(b, g_pvg_bridge_fd, pub->mapping_id, pub->pixel_format, pub->page_count)) {
+        return true;
+    }
+    e = open_error ? open_error : errno;
+    if (e != said) {
+        said = e;
+        pvg_log(s, "[uniq-vgpu][mapper-bridge][ERROR] no place for video surface %u (%ux%u, %u pages): %s\n",
+                pub->mapping_id, pub->width, pub->height, pub->page_count, strerror(e));
+    }
+    return false;
 }
 
 static void pvg_mapper_publish(void *ctx, const qmu_mapper_surface_pub *pub)
 {
-    (void)ctx;
-    pvg_mapper_bridge *b = pvg_bridge_get();
-    if (!b || !pub) return;
+    if (!pub) return;
+    /* again after the admission: a QMetal without qmu_set_mapper_admit asks nobody before */
+    (void)pvg_bridge_reserve(ctx, pub);
+    pvg_mapper_bridge *b = g_pvg_bridge;
+    if (!b) return;
     pvg_bridge_publish_info info;
     memset(&info, 0, sizeof info);
     info.pixel_format = pub->pixel_format;
@@ -4798,8 +4828,7 @@ static void pvg_mapper_publish(void *ctx, const qmu_mapper_surface_pub *pub)
  * place for the surface, so the video process could never write a picture into it. */
 static int pvg_mapper_admit(void *ctx, const qmu_mapper_surface_pub *pub)
 {
-    (void)ctx;
-    return pub && pvg_mapper_bridge_has_place(pvg_bridge_get(), pub->mapping_id, pub->pixel_format, pub->page_count);
+    return pub && pvg_bridge_reserve(ctx, pub);
 }
 
 static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)

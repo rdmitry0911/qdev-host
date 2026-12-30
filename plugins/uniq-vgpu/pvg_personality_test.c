@@ -30,9 +30,13 @@
  * MA-01..03 (MAPPER-BRIDGE-FULL-IS-SILENT; QMetal MAPPER-ADMIT-01, qmetal_unified.h qmu_set_mapper_admit): every new
  * Session gets the plugin's answer to "is there a place for this surface?", from the same creation call.  Oracle: 0
  * exactly for a surface that pvg_mapper_publish cannot put into the bridge region that the video process reads.  The
- * region is a real shm object of this test's own name (PVG_MAPPER_BRIDGE_SHM). */
+ * region is a real shm object of this test's own name (PVG_MAPPER_BRIDGE_SHM).
+ * MA-04..06: a writer of the older layout beside it, and a /dev/shm without space (needs unprivileged user namespaces). */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 
 static unsigned checks, failures;
 static void check(bool ok, const char *what)
@@ -115,10 +119,13 @@ static void mapper_admission(AdmitFn admit, const char *shm)
                                    .plane_count = 2, .page_count = 760, .page_size = 4096, .gpa_pages = pages };
     struct stat sb;
     bool all = true, zero;
-    int fd = shm_open(shm, O_CREAT | O_RDWR, 0600);
+    char object[80];
     uint32_t junk[1024];
 
-    /* what a plugin of the 64-slot layout left behind: its version, and slots at other places */
+    snprintf(object, sizeof(object), "%s.v3", shm);
+    int fd = shm_open(object, O_CREAT | O_RDWR, 0600);
+
+    /* an object of this name that is no region: it is made one, with nothing left of its content */
     for (size_t i = 0; i < G_N_ELEMENTS(junk); i++) junk[i] = 1;
     for (int i = 0; i < 1024; i++) if (pwrite(fd, junk, sizeof(junk), (off_t)i * 4096) < 0) all = false;
     for (size_t i = 0; i < G_N_ELEMENTS(pages); i++) pages[i] = 0x100000000ull + i * 4096;
@@ -127,8 +134,8 @@ static void mapper_admission(AdmitFn admit, const char *shm)
         all = all && admit(NULL, &pub);
         pvg_mapper_publish(NULL, &pub);
     }
-    const pvg_mapper_bridge *v = mmap(NULL, pvg_mapper_bridge_bytes(), PROT_READ, MAP_SHARED, fd, 0);
-    zero = v != MAP_FAILED && pvg_mapper_bridge_valid(v);
+    const pvg_mapper_bridge *v = pvg_mapper_bridge_open_reader(shm);    /* as the video process opens it */
+    zero = v != NULL;
     for (uint32_t id = 1; zero && id <= 100; id++) zero = pvg_bridge_find(v, id) == (int)id;
     check(all && zero, "MA-01 100 surfaces at a time: each is admitted and the video process finds each");
     for (uint32_t id = 101; zero && id < 200; id++) zero = pvg_bridge_find(v, id) == -1;
@@ -145,8 +152,100 @@ static void mapper_admission(AdmitFn admit, const char *shm)
     pub.pixel_format = 0x42475241;   /* BGRA: only the GPU uses it, the video process never writes into it */
     check(admit(NULL, &pub), "MA-02 the same size in BGRA: admitted");
     check(!admit(NULL, NULL), "MA-02 no record: not admitted");
-    if (v != MAP_FAILED) munmap((void *)v, pvg_mapper_bridge_bytes());
+
+    /* MA-04: the plugin of the 64-slot layout starts beside it, under the name that the launcher gives to both */
+    int old = shm_open(shm, O_CREAT | O_RDWR, 0600);
+    pub.mapping_id = 7000;
+    pub.pixel_format = 0x34323076;
+    pub.page_count = 760;
+    check(old >= 0 && ftruncate(old, 4208664) == 0 && admit(NULL, &pub) && video_finds(v, &pub) &&
+          fstat(fd, &sb) == 0 && (size_t)sb.st_size == pvg_mapper_bridge_bytes(),
+          "MA-04 a writer of the 64-slot layout cuts its own object, not this one");
+    close(old);
+    if (v) munmap((void *)v, pvg_mapper_bridge_bytes());
     close(fd);
+    shm_unlink(object);
+}
+
+/* one of the files that give a new user namespace its user and group */
+static bool put_proc(const char *file, const char *format, unsigned id)
+{
+    char path[64], text[32];
+    snprintf(path, sizeof(path), "/proc/self/%s", file);
+    snprintf(text, sizeof(text), format, id);
+    const int fd = open(path, O_WRONLY);
+    const bool ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+/* MA-05, MA-06: /dev/shm is full.  In a process and a mount namespace of its own, with a real tmpfs of `size`; touching a
+ * page that the tmpfs cannot give ends that process (SIGBUS), which the parent reports as a failure. */
+static void shm_full(AdmitFn admit, const char *shm, bool head_fits)
+{
+    const char *what = head_fits ? "MA-05 no space for more slots" : "MA-06 no space for the head";
+    const pid_t child = fork();
+    int status = 0;
+
+    if (child == 0) {
+        static uint64_t pages[6075];
+        qmu_mapper_surface_pub pub = { .pixel_format = 0x78343230 /* 'x420' */, .width = 3840, .height = 2160,
+                                       .plane_count = 2, .page_count = 6075, .page_size = 4096, .gpa_pages = pages };
+        uint32_t id = 1;
+        bool ok = true;
+
+        for (size_t i = 0; i < G_N_ELEMENTS(pages); i++) pages[i] = 0x100000000ull + i * 8192;
+        g_pvg_bridge = NULL;
+        g_pvg_bridge_fd = -1;
+        const unsigned uid = geteuid(), gid = getegid();
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || !put_proc("uid_map", "0 %u 1", uid) ||
+            !put_proc("setgroups", "deny", 0) || !put_proc("gid_map", "0 %u 1", gid) ||
+            mount("tmpfs", "/dev/shm", "tmpfs", 0, head_fits ? "size=1m" : "size=32k") != 0) {
+            printf("FAIL %s: no tmpfs of its own: %s\n", what, strerror(errno));
+            _exit(3);
+        }
+        const pvg_mapper_bridge *v = NULL;
+        for (; id < 100; id++) {
+            pub.mapping_id = id;
+            if (!admit(NULL, &pub)) break;
+            pvg_mapper_publish(NULL, &pub);
+            if (!v) v = pvg_mapper_bridge_open_reader(shm);
+            ok = ok && video_finds(v, &pub);
+        }
+        const uint32_t held = id - 1;
+        ok = ok && (head_fits ? held >= 5 && held < 25 : held == 0 && !pvg_mapper_bridge_open_reader(shm));
+        /* the refused one, published nevertheless (a QMetal that does not ask), and numbers that were never used */
+        if (v) {
+            static pvg_bridge_resolved r;
+            ok = ok && !video_finds(v, &pub) && pvg_mapper_bridge_lookup(v, 6000, &r) == -1;
+            for (uint32_t k = 1; k <= held; k++) ok = ok && pvg_mapper_bridge_lookup(v, k, &r) == 0;
+        } else {
+            pvg_mapper_publish(NULL, &pub);
+        }
+        pvg_mapper_retract(NULL, id);
+        pvg_mapper_retract(NULL, 6001);
+        pub.mapping_id = 6002;
+        pub.pixel_format = 0x42475241;    /* never stored, so it needs no space */
+        ok = ok && admit(NULL, &pub);
+        /* space again: the same surface is taken */
+        pub.mapping_id = id;
+        pub.pixel_format = 0x78343230;
+        ok = ok && !admit(NULL, &pub) && mount("tmpfs", "/dev/shm", "tmpfs", MS_REMOUNT, "size=4m") == 0 &&
+             admit(NULL, &pub);
+        if (!v) {
+            pvg_mapper_publish(NULL, &pub);
+            v = pvg_mapper_bridge_open_reader(shm);
+        }
+        ok = ok && video_finds(v, &pub);
+        printf("     %u surfaces of 6075 pages had a place\n", held);
+        fflush(stdout);
+        _exit(ok ? 0 : 1);
+    }
+    const bool ended = child > 0 && waitpid(child, &status, 0) == child;
+    char line[200];
+    snprintf(line, sizeof(line), "%s: refused before the guest hears of it, nobody dies, taken once there is space%s", what,
+             ended && WIFSIGNALED(status) ? " (the process was killed by a signal)" : "");
+    check(ended && WIFEXITED(status) && WEXITSTATUS(status) == 0, line);
 }
 
 static PvgState st;
@@ -201,7 +300,11 @@ int main(int argc, char **argv)
     void **a_admit_session = dlsym(a.h, "stub_mapper_admit_session");
     void *dev = create_on(&a, 0xeee1, 12, false);
     check(*a_admit && *a_admit_session == dev, "MA-03 the new Session gets the plugin's mapper admission");
-    if (*a_admit) mapper_admission(*a_admit, shm);
+    if (*a_admit) {
+        mapper_admission(*a_admit, shm);
+        shm_full(*a_admit, shm, true);
+        shm_full(*a_admit, shm, false);
+    }
     check(*a.calls == 1 && dev == (void *)a.calls, "PD-01 eee1: qmu_create_extended_with_personality called once, its "
           "Session returned");
     check(record_is_eee1(a.record), "PD-01 eee1: the record is {QMU_GUEST_PERSONALITY_ABI_MAGIC, version 1, "

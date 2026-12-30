@@ -12,15 +12,25 @@
  * the qdp DMA-region table), and lands the decoded NV12 there.
  *
  * Header-only + lock-free (a per-slot seqlock) so both plugins share it with no extra TU and no
- * cross-process mutex. Backed by a POSIX shm object both processes open by a VM-scoped name; for
- * unit tests it operates on any plain memory buffer of pvg_mapper_bridge_bytes().
+ * cross-process mutex. Backed by a POSIX shm object both processes open by a VM-scoped name
+ * (pvg_mapper_bridge_object_name).
+ *
+ * The object lies in a tmpfs whose space can run out. There, touching a page that was never given out ends the process
+ * (SIGBUS), and that holds for reading through a mapping, too. So nobody touches such a page: the head is given out
+ * before the region counts as valid, and a slot before its room[] entry says so.
  */
 #ifndef PVG_MAPPER_BRIDGE_H
 #define PVG_MAPPER_BRIDGE_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef __cplusplus
 #include <atomic>
@@ -43,7 +53,9 @@
  * writer of different versions see each other's region as invalid (no bridge), never as slots.
  * v3 (MAPPER-BRIDGE-FULL-IS-SILENT): one slot for every mapping number of the guest (QMetal MAPPING_ID_COUNT), found by
  * the number.  v2 had 64 slots for any number; the 65th surface found no place and its pictures were lost.  The region
- * is about 540 MiB of address space, but memory only where a slot was used: about 50 KiB for a 4K surface. */
+ * is about 540 MiB of address space, but memory only where a slot was used: about 50 KiB for a 4K surface.
+ * From v3 on, the version is also part of the object's name: a v2 writer cuts the object of the agreed name to its own
+ * size, under the feet of a v3 reader or writer that has it mapped. */
 #define PVG_BRIDGE_VERSION   3u
 #define PVG_BRIDGE_SLOTS     8192u  /* slots[mapping_id]; slot 0 stays empty */
 #define PVG_BRIDGE_MAX_PAGES 8192u  /* up to 32 MiB: a 4K x420 surface (6075 4 KiB pages) */
@@ -81,8 +93,10 @@ typedef struct pvg_mapper_bridge {
     uint32_t version;
     uint32_t slot_count;
     uint64_t page_size;
+    PVG_ATOMIC_U64 room[PVG_BRIDGE_SLOTS]; /* 0 = this slot has no memory yet, do not touch it; n+1 = for n pages */
     pvg_bridge_slot slots[PVG_BRIDGE_SLOTS];
 } pvg_mapper_bridge;
+#define PVG_BRIDGE_HEAD_BYTES offsetof(pvg_mapper_bridge, slots)
 
 /* The resolved view a reader gets back. */
 typedef struct pvg_bridge_resolved {
@@ -116,13 +130,20 @@ typedef struct pvg_bridge_publish_info {
 
 static inline size_t pvg_mapper_bridge_bytes(void) { return sizeof(pvg_mapper_bridge); }
 
-/* Writer: one-time init of a region that reads as zero (a new shm object, or one whose pages were given back).  Only
- * the head is written, so that the empty slots take no memory. */
+/* The shm object's name for the name that the launcher gave both processes: "/x" -> "/x.v3".  -1: it does not fit. */
+static inline int pvg_mapper_bridge_object_name(char *out, size_t size, const char *agreed) {
+    const int n = snprintf(out, size, "%s.v%u", agreed, PVG_BRIDGE_VERSION);
+    return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+/* Writer: one-time init of a region that reads as zero (a new shm object, or one whose pages were given back) and whose
+ * head has memory.  Only the head is written, so that the empty slots take none.  The magic last: it makes it valid. */
 static inline void pvg_mapper_bridge_init(pvg_mapper_bridge *b, uint64_t page_size) {
-    b->magic = PVG_BRIDGE_MAGIC;
     b->version = PVG_BRIDGE_VERSION;
     b->slot_count = PVG_BRIDGE_SLOTS;
     b->page_size = page_size;
+    PVG_THREAD_FENCE();
+    b->magic = PVG_BRIDGE_MAGIC;
 }
 
 static inline int pvg_mapper_bridge_valid(const pvg_mapper_bridge *b) {
@@ -130,9 +151,38 @@ static inline int pvg_mapper_bridge_valid(const pvg_mapper_bridge *b) {
            b->slot_count == PVG_BRIDGE_SLOTS;
 }
 
+/* Memory for [offset, offset + length) of the object; 1 = it is there and stays, 0 = none, errno says why. */
+static inline int pvg_bridge_give(int fd, size_t offset, size_t length) {
+    int e;
+    do e = posix_fallocate(fd, (off_t)offset, (off_t)length); while (e == EINTR);
+    if (e) errno = e;
+    return e == 0;
+}
+
+/* Is the object behind fd a valid region?  Asked with a read, which also answers where no page was given out. */
+static inline int pvg_mapper_bridge_fd_valid(int fd) {
+    struct { uint64_t magic; uint32_t version, slot_count; } h;
+    struct stat st;
+    return fstat(fd, &st) == 0 && (size_t)st.st_size >= pvg_mapper_bridge_bytes() &&
+           pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h && h.magic == PVG_BRIDGE_MAGIC &&
+           h.version == PVG_BRIDGE_VERSION && h.slot_count == PVG_BRIDGE_SLOTS;
+}
+
+/* Reader: the region under the agreed name, or NULL as long as no writer has made it. */
+static inline const pvg_mapper_bridge *pvg_mapper_bridge_open_reader(const char *agreed) {
+    char name[256];
+    if (pvg_mapper_bridge_object_name(name, sizeof name, agreed) != 0) return NULL;
+    const int fd = shm_open(name, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    void *p = pvg_mapper_bridge_fd_valid(fd)
+                  ? mmap(NULL, pvg_mapper_bridge_bytes(), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    return p == MAP_FAILED ? NULL : (const pvg_mapper_bridge *)p;
+}
+
 /* The slot holding mapping_id, or -1. */
 static inline int pvg_bridge_find(const pvg_mapper_bridge *b, uint32_t mapping_id) {
-    if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return -1;
+    if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS || PVG_ATOMIC_LOAD(&b->room[mapping_id]) == 0) return -1;
     const pvg_bridge_slot *s = &b->slots[mapping_id];
     return s->state == 1 && s->mapping_id == mapping_id ? (int)mapping_id : -1;
 }
@@ -162,30 +212,40 @@ static inline int pvg_mapper_bridge_decode_output_format(uint32_t pixel_format) 
            pixel_format == 0x78343230u /* 'x420' */ || pixel_format == 0x78663230u /* 'xf20' */;
 }
 
-/* Writer: will publish find a place for this surface?  1 = yes, also for a surface that it does not store because the
- * video device never writes into it, even if there is no table (b NULL); 0 = no.  Asked before the guest is told that
- * its MAP worked. */
-static inline int pvg_mapper_bridge_has_place(const pvg_mapper_bridge *b, uint32_t mapping_id,
-                                              uint32_t pixel_format, uint32_t page_count) {
+/* Writer: makes sure that publish will find a place for this surface, and memory for it in the object behind fd (which b
+ * maps).  1 = yes, also for a surface that is not stored because the video device never writes into it, even if there is
+ * no table (b NULL); 0 = no, errno says why.  Asked before the guest is told that its MAP worked.  What was given out
+ * stays with the slot: the next surface of that number finds it. */
+static inline int pvg_mapper_bridge_reserve(pvg_mapper_bridge *b, int fd, uint32_t mapping_id,
+                                            uint32_t pixel_format, uint32_t page_count) {
+    errno = EINVAL;
     if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return 0;
-    return !pvg_mapper_bridge_decode_output_format(pixel_format) ||
-           (pvg_mapper_bridge_valid(b) && page_count <= PVG_BRIDGE_MAX_PAGES);
+    if (!pvg_mapper_bridge_decode_output_format(pixel_format)) return 1;
+    errno = EFBIG;
+    if (page_count > PVG_BRIDGE_MAX_PAGES) return 0;
+    errno = ENODEV;
+    if (!pvg_mapper_bridge_valid(b)) return 0;
+    if (PVG_ATOMIC_LOAD(&b->room[mapping_id]) > page_count) return 1;
+    if (!pvg_bridge_give(fd, offsetof(pvg_mapper_bridge, slots) + mapping_id * sizeof(pvg_bridge_slot),
+                         offsetof(pvg_bridge_slot, gpa_pages) + page_count * sizeof(uint64_t))) return 0;
+    PVG_ATOMIC_STORE(&b->room[mapping_id], page_count + 1ull);
+    return 1;
 }
 
 /* Writer: publish mapping_id -> info. Returns 0 (stored), 1 (not a decode-output surface: not
- * stored), or -1 if has_place says no or there is no table. In the first two of these cases a
- * surface that the id held before is dropped: the id names another surface now. Idempotent on
- * the mapping_id (re-publish updates in place). */
+ * stored), or -1 (no table, no such number, or nothing reserved for that many pages). In the
+ * last two cases a surface that the id held before is dropped: the id names another surface now.
+ * Idempotent on the mapping_id (re-publish updates in place). */
 static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mapping_id,
                                             const pvg_bridge_publish_info *info) {
-    if (!pvg_mapper_bridge_valid(b)) return -1;
-    if (!pvg_mapper_bridge_has_place(b, mapping_id, info->pixel_format, info->page_count)) {
-        pvg_mapper_bridge_retract(b, mapping_id);
-        return -1;
-    }
+    if (!pvg_mapper_bridge_valid(b) || mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return -1;
     if (!pvg_mapper_bridge_decode_output_format(info->pixel_format)) {
         pvg_mapper_bridge_retract(b, mapping_id);
         return 1;
+    }
+    if (PVG_ATOMIC_LOAD(&b->room[mapping_id]) <= info->page_count) {
+        pvg_mapper_bridge_retract(b, mapping_id);
+        return -1;
     }
     pvg_bridge_slot *s = &b->slots[mapping_id];
 
