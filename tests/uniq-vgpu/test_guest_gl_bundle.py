@@ -615,6 +615,25 @@ def main():
           and not os.path.exists(os.path.join(root, "Library/Application Support/UniqVGPU/wallpaper"))
           and not os.path.exists(os.path.join(root, "Library/Extensions/UniqVGPU.kext")), out)
 
+    # an update of a guest that already has the tool: the installed one belongs to the backups it made
+    root = make_root(tmp, "wpkeep")
+    installed = os.path.join(root, "Library/Application Support/UniqVGPU/wallpaper/uniqvgpu-wallpaper.sh")
+    write(installed, FAKE_WP_TOOL + "# the installed, older tool\n", 0o755)
+    before = open(installed).read()
+    rc, out, calls = run_install(root, [fx_wp, "--dry-run"])
+    check("tool already installed: dry-run says it would be left alone",
+          rc == 0 and "it would be left alone" in out and "would run: bash wallpaper/" not in out, out)
+    rc, out, calls = run_install(root, [fx_wp, "--no-reboot", "--yes"])
+    st = open(os.path.join(root, state_rel)).read() if os.path.exists(os.path.join(root, state_rel)) else ""
+    check("tool already installed: update rc 0, kext + GL installed, no wp call, no WARN",
+          rc == 0 and "wp " not in calls and "WARN" not in out and "picture, backups and tool left alone" in out
+          and os.path.lexists(os.path.join(root, GLLINK)), out + calls)
+    check("tool already installed: the installed tool is unchanged, nothing recorded for the rollback",
+          open(installed).read() == before and st != "" and "WALLPAPER" not in st, st)
+    rc, out, calls = run_install(root, ["--rollback", "--no-reboot"])
+    check("tool already installed: rollback of the update leaves it alone",
+          rc == 0 and "wp " not in calls and open(installed).read() == before, out + calls)
+
     root = make_root(tmp, "wpopt")
     rc, out, calls = run_install(root, [fx_wp, "--no-reboot", "--yes", "--no-wallpaper"])
     st = open(os.path.join(root, state_rel)).read() if os.path.exists(os.path.join(root, state_rel)) else ""
@@ -628,7 +647,7 @@ def main():
     rc, out, calls = run_install(root, [fx_wp, "--yes"], extra_env={"FAKE_WP_FAIL": "1"})
     st = open(os.path.join(root, state_rel)).read() if os.path.exists(os.path.join(root, state_rel)) else ""
     check("wp failure is a WARN: rc 0, kext + GL installed, reboot proceeds, state lets --rollback revert",
-          rc == 0 and "WARN wallpaper step rc=1" in out and "REBOOT" in calls and "WALLPAPER_MANAGED=1" in st
+          rc == 0 and "WARN wallpaper step rc=1" in out and "revert, then the same with apply" in out and "REBOOT" in calls and "WALLPAPER_MANAGED=1" in st
           and os.path.lexists(os.path.join(root, GLLINK)), out + calls)
 
     root = make_root(tmp, "wpnone")

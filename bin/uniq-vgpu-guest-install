@@ -39,9 +39,10 @@
 # against SHA256SUMS before any change) `apply <picture>`: a stock static picture
 # for every logged-in user now (NSWorkspace in the user's session; the login
 # window shows the user's exported picture) and, through its login agent, for every
-# other or later user at the next login (once per user). A wallpaper failure is a
-# WARN (kext/GL stay installed). --rollback runs the tool's `revert` (each user's
-# prior wallpaper store back). --no-wallpaper skips the step.
+# other user at the next login (once per user). A wallpaper failure is a WARN
+# (kext/GL stay installed). A guest that already has the tool keeps it, its picture
+# and its backups (a tool belongs to the backups it made). --rollback runs the tool's
+# `revert` only if this install set the picture. --no-wallpaper skips the step.
 #
 # It performs EXACTLY the sequence validated end-to-end on a 25G342 clone
 # (evidence/runs/pvg-warmswap-25g342-*): verify binary sha+uuid -> back up any
@@ -508,7 +509,8 @@ if [ "$DRY_RUN" = "1" ]; then
     elif [ -d "$GL_LINK" ]; then say "  current GL: $GL_LINK (a real directory)"
     else say "  current GL: $GL_LINK absent"; fi
   fi
-  [ "$WP_DO" = "1" ] && say "  wallpaper: after the GL step it would run: bash $WP_TOOL_REL apply '$WP_PIC'"
+  if [ "$WP_DO" = "1" ] && [ -e "$WP_SUPPORT" ]; then say "  wallpaper: the tool is already installed in this guest: it would be left alone"
+  elif [ "$WP_DO" = "1" ]; then say "  wallpaper: after the GL step it would run: bash $WP_TOOL_REL apply '$WP_PIC'"; fi
   say "  (external-symbol resolution is checked during the real install -- kmutil libraries"
   say "   needs the kext installed root:wheel under /Library/Extensions; it is fail-closed +"
   say "   reversible: an unresolved symbol aborts before the AuxKC rebuild, undo with --rollback)"
@@ -628,8 +630,12 @@ if [ "$GL_DO" = "1" ]; then
   say "GL: the kext publishes IOGLBundleName $GL_NAME only if $GL_LINK is a directory at accelerator start -> needs the reboot"
 fi
 
-# -- 7) the static desktop picture (manifest "wallpaper" block): after the GL step; a failure is a WARN, not a STOP
-if [ "$WP_DO" = "1" ]; then
+# -- 7) the static desktop picture (manifest "wallpaper" block): after the GL step; a failure is a WARN, not a STOP.
+# Already installed: left alone, and not recorded, so --rollback of this install leaves it alone too
+if [ "$WP_DO" = "1" ] && [ -e "$WP_SUPPORT" ]; then
+  say "wallpaper: the tool is already installed in this guest: picture, backups and tool left alone"
+  say "  to set the picture anew: sudo bash '$WP_SUPPORT' revert, then sudo bash '$SRC/$WP_TOOL_REL' apply"
+elif [ "$WP_DO" = "1" ]; then
   say "wallpaper: bash $WP_TOOL_REL apply '$WP_PIC'"
   WOUT="$("$ROOT"/bin/bash "$SRC/$WP_TOOL_REL" apply "$WP_PIC" 2>&1)"; WRC=$?
   printf '%s\n' "$WOUT" | sed 's/^/    wp| /'
@@ -638,7 +644,7 @@ if [ "$WP_DO" = "1" ]; then
   if [ "$WRC" -eq 0 ] && printf '%s\n' "$WOUT" | grep -q '^WALLPAPER_APPLY_OK'; then
     ok "wallpaper: static picture set for logged-in users; others get it at their next login"
   else
-    say "  WARN wallpaper step rc=$WRC (see wp| lines); kext + GL are installed; retry: sudo bash $SRC/$WP_TOOL_REL apply"
+    say "  WARN wallpaper step rc=$WRC (see wp| lines); kext + GL are installed; retry: sudo bash '$SRC/$WP_TOOL_REL' revert, then the same with apply"
   fi
 fi
 
