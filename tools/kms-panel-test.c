@@ -48,6 +48,9 @@
  *         preferred mode acknowledged and the guest frame on it.  Oracle: the owner interface above ("panel take" =
  *         drmSetMaster, a modeset to its own mode, the current frame presented again); Linux drm_mode_getconnector
  *         (fill_modes only for count_modes 0 from the current master).
+ *   KP-15 L178 OUTPUT-OFF-ASLEEP, kms_sleep in the copy path: refused - lit black, both frame buffers kept; accepted -
+ *         the CRTC off, so the monitor may sleep, master stays, damage and cursor meanwhile light nothing; the wake is
+ *         one mode set with the guest's frame.  Nothing done while a scanout is on and for a standby sink
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -683,6 +686,53 @@ static void test_zero_copy(void)
     close(pfd);
 }
 
+/* KP-15 (L178) */
+static void test_sleep_off(void)
+{
+    kms_t *a = mk_owner();
+    present(a);
+    CHECK(kms_sleep(a) && scans(a) && frame_diff(a, NULL, 0, 0, 0, 0) == 0, "KP-15 a scanout is on: kms_sleep does nothing");
+    kms_cursor(a, G, 8, 8, 1, 1, true, true, 5, 6);
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, (int)SW, (int)SH);   /* a flip in flight, more damage behind it */
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    const bool flying = a->flip_pending;
+    kms_scanout(a, NULL, 0, 0, 0, false, -1, 0);                           /* the guest shows nothing */
+    T.crtc_off_errno = EIO;
+    const bool refused = !kms_sleep(a), again = !kms_sleep(a);
+    CHECK(refused && again && scans(a) && black_px() == 0 && a->buf[0].fb && a->buf[1].fb && a->buf[0].map && a->buf[1].map,
+          "KP-15 the off refused, twice: the monitor stays on, black (%d pixels not black), both frame buffers kept", black_px());
+    T.crtc_off_errno = 0;
+    const int flips = T.n_flip;
+    const bool off = kms_sleep(a);
+    settle(a);                                                              /* the flip's completion arrives late */
+    uint32_t w = 0, h = 0, hz = 0;
+    CHECK(flying && off && T.scan_fb == 0 && T.bound == 0 && !kms_mode(a, &w, &h, &hz) && !a->buf[0].fb && !a->buf[1].fb &&
+          T.n_flip == flips, "KP-15 then accepted, a flip in flight (%d): the CRTC off (fb %u), the cursor plane clear, no "
+          "frame buffer kept, no further flip", flying, T.scan_fb);
+    CHECK(kms_is_owner(a) && M->holder == a->fd && kms_sleep(a), "KP-15 the panel stays this sink's");
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    kms_cursor(a, NULL, 0, 0, 0, 0, false, true, 11, 12);
+    settle(a);
+    CHECK(T.scan_fb == 0 && T.n_flip == flips && T.bound == 0, "KP-15 damage and cursor meanwhile light nothing");
+    const int sets0 = kp_setcrtcs;
+    fill_src(0x334455);
+    kms_scanout(a, (const uint8_t *)src, SW, SH, SW * 4, true, -1, 0);    /* ... and wakes */
+    settle(a);
+    CHECK(kp_setcrtcs - sets0 == 1 && kms_mode(a, &w, &h, &hz) && w == MW && h == MH && scans(a) &&
+          frame_diff(a, NULL, 0, 0, 0, 0) == 0 && T.bound != 0, "KP-15 the wake: %d mode set, %ux%u, the guest's frame and "
+          "cursor", kp_setcrtcs - sets0, w, h);
+    const int flips1 = T.n_flip;
+    kms_update(a, (const uint8_t *)src, SW * 4, 0, 0, 4, 4);
+    settle(a);
+    CHECK(T.n_flip == flips1 + 1, "KP-15 then the guest's updates flip again (%d)", T.n_flip - flips1);
+    kms_scanout(a, NULL, 0, 0, 0, false, -1, 0);
+    const bool off2 = kms_sleep(a), lit = kms_blank(a);
+    CHECK(off2 && lit && scans(a) && black_px() == 0, "KP-15 kms_blank after it (a take while the guest sleeps): lit, black");
+    kms_release(a);
+    CHECK(kms_sleep(a) && T.scan_fb == 0 && M->denied == 0, "KP-15 a standby sink: nothing done, no master-only ioctl");
+    done(a);
+}
+
 static void test_asleep_and_rollback(void)
 {
     kms_t *a = mk_owner();
@@ -1310,6 +1360,7 @@ int main(void)
     test_zero_copy();
     test_cold_start();
     test_asleep_and_rollback();
+    test_sleep_off();
     test_release_refusals();
     test_leases();
     test_lease_obligations();
@@ -1384,6 +1435,8 @@ void kpt_card_fail(int e) { kp_card_errno = e; }
 /* kpt_vblank: the page flips queued so far complete (this process's main loop only; no transition under way) */
 void kpt_vblank(kms_t *k) { settle(k); }
 uint32_t kpt_middle_px(void) { return T.scan_fb ? scr_mode(NULL, kmw() / 2, kmh() / 2) & 0xffffff : UINT32_MAX; }
+/* this process's CRTC off is refused with e (0: accepted) */
+void kpt_refuse_own_off(int e) { T.crtc_off_errno = e; }
 /* the SETCRTCs with a picture so far, the last one's mode, and the looks at the connector that probe it */
 void kpt_modesets(int *sets, int *w, int *h, int *probes)
 {

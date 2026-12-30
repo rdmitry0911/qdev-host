@@ -175,6 +175,12 @@ static struct {
      * (never from inside the sink's call); esc_owed: asked while another transition ran: begun by kx_done */
     bool escalate, esc_owed;
     guint esc_src;
+    /* L178 OUTPUT-OFF-ASLEEP: this KX_SCANOUT presents a guest whose display sleeps: the output goes off too (kms_sleep);
+     * lit: the card refused, it stays lit black.  off_src: then it is asked again (off_only: just that), after 1 s, 2 s,
+     * 4 s ..., SLEEP_TRIES times, until the guest's next scanout change or a take; never once the panel is not ours */
+    bool asleep, lit, off_only;
+    guint off_src;
+    unsigned off_tries;
     /* L124 D-KMS-OPEN-BEFORE-VFU R8 (OBV audit HOLD 20261208T172240Z finding 2): a KX_PROBE's worker exists and its
      * open may hold the master the first open of an unowned primary node gets (Linux drm_master_open) - from its
      * creation on this loop until kms_probe's drop or close (kms_set_probe_settled, on the worker).  Meanwhile "panel
@@ -772,6 +778,7 @@ static GPtrArray *listeners;   /* listener_t*, Display1 listeners (defined below
 static bool port0_listener_held(void);
 static struct {
     qdp_scanout cur;        /* current scanout (enabled == false: blank) */
+    bool unmapped;          /* ... blank only because it cannot be mapped: the guest's display is on */
     qdp_scanout_maps maps;  /* IDLE-PATH-1a: the mapped slots of the current mode (scanout-flip.h), one map per slot */
     uint8_t *pix;           /* first pixel of the current slot */
     uint64_t flips;         /* slot flips taken without a mode change */
@@ -952,7 +959,8 @@ static bool disp_set_mode(const qdp_scanout *now)
     const qdp_scanout was = disp.cur;
     disp_unmap();
     disp.cur = *now;
-    if (now->enabled && !disp_map(now)) {
+    disp.unmapped = now->enabled && !disp_map(now);
+    if (disp.unmapped) {
         disp.cur.enabled = false;
         /* L178: again not mapped: the sinks were told */
         if (!was.enabled && was.width == now->width && was.height == now->height) return true;
@@ -1218,6 +1226,7 @@ static void disp_fetch_ready(void *ctx)
  * the whole current scanout goes to the sink once the transition ended (kx_done).  A deferred mode or flip keeps the
  * host from fetching a newer slot until the old scanout is replaced or stopped, so the producer retains it.
  * kms_sink_present: the current scanout to the sink on this loop (a flip, owed damage, the take's present). */
+static void sleep_later(void);
 static void kms_sink_present(sink_t *s)
 {
     if (kx.held) { kx.scanout_owed = true; if (kx.zc) disp.zc_wait = true; return; }
@@ -1226,10 +1235,37 @@ static void kms_sink_present(sink_t *s)
     if (kms_scanout(kms, disp.pix, disp.cur.width, disp.cur.height, disp.cur.stride, disp.cur.enabled,
                     disp.cur.fd, disp.cur.offset))
         disp.zc_wait = true;
+    sleep_later();
 }
 static bool kx_begin(kx_kind_t kind, void *client);
 static bool panel_take_clean(void);
 static void kx_resume_waiters(void);
+/* L178 OUTPUT-OFF-ASLEEP (kx.asleep): the output of a sleeping guest that is still lit is switched off a little later */
+#define SLEEP_RETRY_MS 1000
+#define SLEEP_TRIES 8
+static bool guest_asleep(void) { return !disp.cur.enabled && !disp.unmapped; }
+static gboolean sleep_again(gpointer data)
+{
+    (void)data;
+    kx.off_src = 0;
+    if (kx.kind != KX_NONE) kx.off_src = g_timeout_add(SLEEP_RETRY_MS, sleep_again, NULL);   /* the sink is that one's now */
+    else if (guest_asleep() && kms_is_owner(kms)) {
+        kx.off_only = true;
+        kx_begin(KX_SCANOUT, NULL);                /* (always begins) */
+    }
+    return G_SOURCE_REMOVE;
+}
+static void sleep_later(void)
+{
+    if (kx.off_src || !guest_asleep() || !kms_is_owner(kms) || kms_zero_copy(kms)) return;
+    if (kx.off_tries < SLEEP_TRIES) kx.off_src = g_timeout_add(SLEEP_RETRY_MS << kx.off_tries++, sleep_again, NULL);
+    else LOG("kms: the output could not be switched off: the monitor stays on, black, until the guest's next change");
+}
+static void sleep_forget(void)
+{
+    if (kx.off_src) { g_source_remove(kx.off_src); kx.off_src = 0; }
+    kx.off_tries = 0;
+}
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change (disp_notify_scanout).  The owner's mode set or CRTC off
  * may wait in the kernel (modeset lock, the commit itself): a KX_SCANOUT.  A standby sink only records it (no ioctl). */
 static void kms_sink_scanout(sink_t *s)
@@ -1295,6 +1331,7 @@ static void host_exit(int status)
     }
     if (kx.retry_src) { g_source_remove(kx.retry_src); kx.retry_src = 0; }   /* R2: a KX_SCANOUT still without a thread */
     if (kx.esc_src) { g_source_remove(kx.esc_src); kx.esc_src = 0; }       /* residual (a): not begun any more */
+    sleep_forget();
     if (kprobe_retry_src) { g_source_remove(kprobe_retry_src); kprobe_retry_src = 0; }   /* L124: no probe retry */
     if (kx.held) { kms_unhold(kms); kx.held = false; }
     kx.kind = KX_NONE;
@@ -2035,8 +2072,10 @@ static void *kx_thread(void *data)
     case KX_SCANOUT:               /* R2: the snapshot, never the plugin's mapping */
         if (kx.resume) { kms_update_snapshot(kms, kx.snap, kx.sc.stride); kx.r = 0; break; }   /* R4: copy only */
         if (kx.escalate) { kms_escalate_snapshot(kms, kx.snap, kx.sc.stride); kx.r = 0; break; }   /* residual (a) */
-        kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
-                                    kx.sc.offset);
+        if (!kx.off_only)
+            kx.r = kms_scanout_snapshot(kms, kx.snap, kx.sc.width, kx.sc.height, kx.sc.stride, kx.sc.enabled, kx.sc.fd,
+                                        kx.sc.offset);
+        kx.lit = kx.asleep && !kms_sleep(kms);
         break;
     case KX_LEASE_OFF: kms_lease_reconcile(kms); kx.r = 0; break;   /* R4: each owed off; a refused one keeps its record */
     case KX_PROBE:                                 /* L124 D-KMS-OPEN-BEFORE-VFU */
@@ -2161,6 +2200,9 @@ static bool kx_begin(kx_kind_t kind, void *client)
     /* residual part 1: a take presents it too, on its thread */
     if (kind == KX_SCANOUT || kind == KX_TAKE || kind == KX_START) {   /* kept while it runs: no fetch (disp_fetch_shut) */
         kx.sc = disp.cur;
+        kx.asleep = guest_asleep();                /* (KX_SCANOUT only: the monitor of a taken panel is lit) */
+        kx.lit = false;
+        if (!kx.off_only) sleep_forget();
         g_clear_pointer(&kx.snap, g_bytes_unref);
         /* R2 finding 1: the pixels copied here, on this loop; zero-copy reads none, but a refused zero-copy falls back
          * to copying them inside the very call */
@@ -2576,6 +2618,8 @@ static gboolean kx_done(gpointer data)
         kx_snap_end();
         kx.resume = false;
         kx.escalate = false;
+        kx.off_only = false;
+        if (kx.lit) sleep_later();
         break;
     case KX_PROBE: panel_probe_finish(kx.r); break;
     case KX_REOFFER:

@@ -67,6 +67,9 @@
  *  OD-27 the same with a panel that may scan the plugin's buffers (zero-copy)
  *  OD-28 "panel take" with a card that hangs (no copy ever ends): after 3..4.5 s the monitor is taken all the same and
  *        shows the last picture there is; with a stopped device within 1 s
+ *  OD-29 the guest's display sleeps (copy path): the panel gets no signal and stays this guest's.  The wake in the same
+ *        mode is one mode set that shows the guest's newest picture, nothing older and no black before it.  The wake in
+ *        another mode shows what the plugin publishes for it: its black surface, then the guest's picture
  *  OD-30 a new mode puts its black surface over the picture after "fresh" was said and before the fetch, for a viewer, for
  *        a dump, and with both announced late: never given as the current picture; that one follows
  *  OD-31 the picture is in the scanout and its frame_ready has not come when the 3 s are over: given, under its own number;
@@ -81,6 +84,10 @@
  *        cannot be: taken, told that there is nothing, "err scanout off", each within 1 s.  The wake: all get the guest's
  *        newest picture, and who comes later waits for his copy again.  The same with a guest that has shown nothing yet
  *  OD-37 the guest's display goes to sleep while a panel take and a screendump wait: answered within 1 s of that
+ *  OD-39 the guest's display is on and its scanout cannot be mapped: the panel stays on, black; then the picture is back.
+ *        If the guest goes to sleep meanwhile, the panel gets no signal
+ *  OD-40 the card refuses the off: the panel stays on, black, and with no further word from the guest it is asked again
+ *        after about 1 s: no signal.  Not asked again once the guest has woken, nor of a panel released and taken since
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define D1S_LIB
 #include "display1-slot-test.c"
@@ -93,6 +100,7 @@ void kpt_mode(int w, int h);
 uint32_t kpt_middle_px(void);
 void kpt_modesets(int *sets, int *w, int *h, int *probes);
 void kpt_vblank(kms_t *k);
+void kpt_refuse_own_off(int e);
 
 #if QDP_ABI_VERSION >= 7
 #define V7 1
@@ -1057,6 +1065,146 @@ static int case_wake_held(void)
           "OD-38 both dumps receive the fresh frame when fetch opens, shot reply: %s", r);
     return done("wake-held");
 }
+/* L178 OUTPUT-OFF-ASLEEP: the guest says that its display sleeps (QMetal: the zero-size mode; the plugin: a disabled
+ * scanout, announced), or wakes */
+#define DARK UINT32_MAX
+static void guest_display(bool on) { pp[0].enabled = on; present(o.guest, o.front); }
+static int modesets(void) { int s, w, h, p; kpt_modesets(&s, &w, &h, &p); return s; }
+static uint32_t first_px(void)              /* the first thing on a dark panel */
+{
+    uint32_t px = DARK;
+    for (int i = 0; i < 500 && px == DARK; i++) { pump(1); px = kpt_middle_px(); }   /* no vblank handled yet */
+    return px;
+}
+static int case_sleep(void)
+{
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_OWNER);
+    guest_frame(0x00f40001);
+    const uint32_t before = panel_px(100);
+    const int s0 = modesets();
+    guest_display(false);
+    const uint32_t off = panel_px(200);
+    guest_frame(0x00f40002);               /* a last frame ends in the sleep: the plugin's front, not shown */
+    const uint32_t still_off = panel_px(100);
+    const int s1 = modesets();
+    g_autofree char *st = ctl_ask("panel status", 1, 2000, NULL);
+    check(before == 0xf40001 && off == DARK && still_off == DARK && s1 == s0 && !strcmp(st, "owner"), "OD-29 the "
+          "guest's display sleeps: the panel showed %06x, then no signal (%08x), also when a last frame ends (%08x), and stays "
+          "this guest's (%s)", before, off, still_off, st);
+    guest_display(true);
+    const uint32_t first = first_px();
+    pump(100);
+    const int s2 = modesets();
+    check(first == 0xf40002 && s2 - s1 == 1, "OD-29 the wake: the first thing on the panel is the guest's newest picture "
+          "(f40002): %06x, with the one mode set (%d) that brings the signal back", first, s2 - s1);
+    guest_frame(0x00f40003);
+    const uint32_t next = panel_px(100);
+    check(next == 0xf40003, "OD-29 then the next guest frame (f40003): %06x", next);
+    guest_display(false);
+    const uint32_t off2 = panel_px(200);
+    pp[0].enabled = true;
+    new_mode(48, 24);                      /* the plugin's own black surface first: not fresh */
+    const uint32_t first2 = first_px();
+    guest_frame(0x00f40004);
+    const uint32_t then = panel_px(200);
+    check(off2 == DARK && first2 == 0 && then == 0xf40004, "OD-29 asleep (%08x), the wake in another mode: the plugin's black "
+          "surface (%06x), then the guest's picture (f40004): %06x", off2, first2, then);
+    return done("sleep");
+}
+static int case_not_mapped(void)
+{
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_OWNER);
+    guest_frame(0x00f50001);
+    const uint32_t before = panel_px(100);
+    const int s0 = modesets();
+    disp.maps.map = map_or_not;
+    map_fail = 100000;
+    new_mode(40, 20);
+    guest_frame(0x00f50002);
+    const uint32_t lit = panel_px(1500);
+    const int tried = 100000 - map_fail;
+    check(before == 0xf50001 && tried > 0 && lit == 0 && modesets() == s0, "OD-39 the guest's display is on, its new scanout not "
+          "mapped (%d tries): the panel stays on, black: %08x", tried, lit);
+    map_fail = 0;
+    guest_frame(0x00f50003);
+    const uint32_t back = panel_px(300);
+    check(back == 0xf50003, "OD-39 it can be mapped again: the guest's picture (f50003): %06x", back);
+    map_fail = 100000;
+    new_mode(32, 24);
+    const uint32_t lit2 = panel_px(300);
+    pp[0].enabled = false;
+    announce();
+    const uint32_t off = panel_px(1500);
+    check(lit2 == 0 && off == DARK, "OD-39 not mapped again: %08x; then the guest's display sleeps: no signal (%08x)", lit2, off);
+    map_fail = 0;
+    pp[0].enabled = true;
+    guest_frame(0x00f50004);
+    const uint32_t up = panel_px(300);
+    check(up == 0xf50004, "OD-39 the wake (f50004): %06x", up);
+    return done("not-mapped");
+}
+static int case_off_refused(void)
+{
+    opt.kms_copy = true;
+    od_start(&dplugin7, PANEL_OWNER);
+    guest_frame(0x00f60001); (void)panel_px(100);
+    const unsigned b0 = o.brought + 1;
+    kpt_refuse_own_off(EBUSY);
+    guest_display(false);
+    const uint32_t lit = panel_px(400);
+    kpt_refuse_own_off(0);
+    const uint32_t off = panel_px(1200);
+    g_autofree char *l1 = log_text();
+    check(lit == 0 && off == DARK && o.brought == b0 && occurrences(l1, "output off refused") == 1, "OD-40 the card refuses the "
+          "off: the panel stays on, black (%08x); asked again with no further word from the guest: no signal (%08x)", lit, off);
+    guest_display(true); (void)panel_px(200);
+    kpt_refuse_own_off(EBUSY);
+    guest_display(false);
+    const uint32_t lit2 = panel_px(300);
+    kpt_refuse_own_off(0);
+    guest_display(true);
+    guest_frame(0x00f60002);
+    const uint32_t up = panel_px(200), later = panel_px(1500);
+    check(lit2 == 0 && up == 0xf60002 && later == 0xf60002, "OD-40 refused (%08x), then the guest wakes: its picture (%06x), "
+          "and it stays (%06x)", lit2, up, later);
+    kpt_refuse_own_off(EBUSY);
+    guest_display(false);
+    const uint32_t lit3 = panel_px(100);
+    kpt_refuse_own_off(0);
+    const double t0 = now_ms();
+    g_autofree char *rel = ctl_ask("panel release", 1, 5000, NULL);
+    const uint32_t gone = panel_px(20);
+    g_autofree char *take = ctl_ask("panel take", 1, 9000, NULL);
+    const double t = now_ms() - t0;                /* the next question to the card was due 1 s after the refusal */
+    const uint32_t taken = panel_px(1500);
+    check(lit3 == 0 && !strcmp(rel, "ok released") && gone == DARK && !strncmp(take, "ok taken", 8) && t < 850 && taken == 0,
+          "OD-40 refused (%08x), then released (\"%s\", %08x) and taken again (\"%s\", %.0f ms): lit, black, and it stays (%08x)",
+          lit3, rel, gone, take, t, taken);
+    /* it refuses for longer: asked after 1 s, 2 s, 4 s, one line in the log */
+    guest_display(true); (void)panel_px(200);
+    g_autofree char *l2 = log_text();
+    const unsigned r0 = occurrences(l2, "output off refused");
+    kpt_refuse_own_off(EBUSY);
+    guest_display(false);
+    const uint32_t lit4 = panel_px(3600);
+    kpt_refuse_own_off(0);
+    const uint32_t still = panel_px(1500), off4 = panel_px(2600);
+    g_autofree char *l3 = log_text();
+    check(lit4 == 0 && still == 0 && off4 == DARK && occurrences(l3, "output off refused") == r0 + 1, "OD-40 refused for 3.6 s "
+          "(%08x): asked ever more seldom (%08x), then no signal (%08x), one line in the log", lit4, still, off4);
+    /* the panel asked back to another instance (a hand-back: a transition that holds no sink) */
+    guest_display(true); (void)panel_px(200);
+    kx.kind = KX_HANDBACK;
+    guest_display(false);
+    const uint32_t busy = panel_px(1500);
+    kx.kind = KX_NONE;
+    const uint32_t off5 = panel_px(1300);
+    check(busy == 0 && off5 == DARK, "OD-40 the guest goes to sleep during a hand-back: lit, black (%08x); after it, no signal "
+          "(%08x)", busy, off5);
+    return done("off-refused");
+}
 static int case_panel_start(void)
 {
     od_start(&dplugin7, PANEL_OWNER);
@@ -1080,7 +1228,8 @@ int main(void)
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },
         { "asleep", case_asleep }, { "falls-asleep", case_falls_asleep }, { "starts-dark", case_starts_dark },
-        { "wake-held", case_wake_held },
+        { "wake-held", case_wake_held }, { "sleep", case_sleep }, { "not-mapped", case_not_mapped },
+        { "off-refused", case_off_refused },
     };
     const char *only_one = getenv("OUTPUT_ON_DEMAND_TEST_ONLY");
     int r = 0;

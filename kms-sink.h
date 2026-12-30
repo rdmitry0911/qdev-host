@@ -131,6 +131,11 @@ void kms_lease_reconcile(kms_t *k);
 const char *kms_release_failed(const kms_t *k);
 bool kms_is_owner(kms_t *k);
 bool kms_blank(kms_t *k);
+/* L178 OUTPUT-OFF-ASLEEP: the guest's display sleeps: after kms_scanout(enabled false), which leaves the copy path's mode
+ * lit black, the CRTC off too, so that the monitor gets no signal and may sleep.  The next scanout sets the mode again.
+ * false: the card refused: lit black as before, both buffers kept; ask again later.  true: nothing of the copy path is
+ * lit.  Nothing to do in zero-copy (its scanout off is the CRTC off), for a standby sink and while a scanout is on. */
+bool kms_sleep(kms_t *k);
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz);
 /* L124 QDEVHOST-PANEL-BAR0-01: every entry point of a sink runs on the main loop, except between kms_hold and kms_unhold
  * (both called on the main loop): then exactly one other thread calls kms_take, kms_release or kms_lease - whose DRM

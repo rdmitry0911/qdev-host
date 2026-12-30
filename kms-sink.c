@@ -1599,6 +1599,25 @@ bool kms_blank(kms_t *k)
     return k->mode_set;
 }
 
+bool kms_sleep(kms_t *k)
+{
+    SLOW_NOTE(k, "sleep");
+    if (k->standby || k->zero_copy || k->enabled || !k->mode_set) return true;
+    int r = drmModeSetCrtc(k->fd, k->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    if (r < 0) {
+        if (!k->off_failed) LOG("output off refused: %s; the monitor stays on, black", strerror(drm_err(r)));
+        k->off_failed = true;
+        return false;
+    }
+    k->off_failed = false;
+    flip_abandon(k);                               /* one in flight: its completion is swallowed */
+    for (int i = 0; i < 2; i++) dumb_destroy(k, &k->buf[i]);   /* no longer scanned */
+    k->mode_set = false;
+    k->crtc_epoch++; k->scan_epoch++;
+    LOG("output off: the guest's display sleeps");
+    return true;
+}
+
 bool kms_mode(kms_t *k, uint32_t *w, uint32_t *h, uint32_t *hz)
 {
     if (!k->mode_set) return false;
