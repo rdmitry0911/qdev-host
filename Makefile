@@ -232,6 +232,11 @@ display-verb-test: $(VFU_DEP) dbus/dbus-display1.h
 .PHONY: display1-slot-test
 display1-slot-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-display1-slot-test.sh
+# L178 OUTPUT-ON-DEMAND: port 0's picture only while a viewer, the panel or a dump takes it (production qdev-host.c before
+# a qdp v7 plugin double, the Display1 client above and the DRM doubles)
+.PHONY: output-on-demand-test
+output-on-demand-test: $(VFU_DEP) dbus/dbus-display1.h
+	VFU_PREFIX=$(VFU_PREFIX) tools/run-output-on-demand-test.sh
 panel-tests: kms-panel-test panel-owner-test panel-handover-test
 
 # D-W6-NATIVE-TEST-EXIT1: the W6 host-logger native suite (tests/w6-host-logger).  Every test links the production
@@ -492,6 +497,12 @@ uniq-vgpu-slot-origin-test:
 uniq-vgpu-slot-export-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-slot-export-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_SOURCE=$(QMETAL_INCLUDE)/.. VFU_PREFIX=$(VFU_PREFIX) plugins/uniq-vgpu/run_slot_export_test.sh
+# L178 OUTPUT-ON-DEMAND: production uniq-vgpu.c as the maker of port 0's picture, told by the host whether anybody takes
+# it (qdp v7 output_wanted), before QMetal and host doubles.
+.PHONY: uniq-vgpu-output-wanted-test
+uniq-vgpu-output-wanted-test: $(VFU_DEP)
+	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-output-wanted-test needs QMETAL_INCLUDE" >&2; exit 1; }
+	QMETAL_SOURCE=$(QMETAL_INCLUDE)/.. VFU_PREFIX=$(VFU_PREFIX) plugins/uniq-vgpu/run_output_wanted_test.sh
 # D-PLUGIN-LOG-WARN-ADMIT: production uniq-vgpu.c's device log queue under a burst (WARN/ERROR admitted past the limit,
 # to a hard bound, a drop past it reported), before a host log double.  No VM or GPU; QMetal headers only.
 .PHONY: uniq-vgpu-log-admission-test

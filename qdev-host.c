@@ -184,6 +184,9 @@ static struct {
      * not begin).  Panel commands queued meanwhile (kx.waiters) run after the start's take, against its outcome; a
      * transition sent in the gap before the KX_START begins is queued too (as during the probe) */
     bool start_chain;
+    /* L178 OUTPUT-ON-DEMAND: a KX_TAKE from standby whose picture is awaited stands at its beginning: no thread, the
+     * sink not held, frames fetched; kx_take_go() begins it with the picture, or after OUTPUT_WAIT_MS without */
+    bool wait;
 } kx;
 static struct { double cmp_sum, cmp_max; uint64_t ticks, damaged; } tstat;   /* damage detection cost */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -390,6 +393,10 @@ static struct {
 static struct {
     bool (*get_cursor_port)(void *, uint32_t, qdp_cursor *);
 } v6;
+/* v7 fields (L178 OUTPUT-ON-DEMAND), likewise zero for an older plugin */
+static struct {
+    int (*output_wanted)(void *, uint32_t, bool);
+} v7;
 
 /* counters shown by SIGUSR2/--stats-interval and the control socket "stats";
  * the irq ones are bumped from plugin threads (atomics) */
@@ -606,6 +613,7 @@ static void adopt_plugin_ops(const qdp_device_ops *o)
     if (abi >= 4) { v2.reload = ops->reload; v2.backend_report = ops->backend_report; }
     if (abi >= 5) v5.get_scanout_port = ops->get_scanout_port;
     if (abi >= 6) v6.get_cursor_port = ops->get_cursor_port;
+    if (abi >= 7) v7.output_wanted = ops->output_wanted;
 }
 
 static void load_plugin(void)
@@ -811,6 +819,37 @@ static uint64_t slot_cursor_drops;                        /* L152: cursor_change
 static void disp_presented(uint64_t seq);
 static bool ctl_shots_pending(void);
 
+/* L178 OUTPUT-ON-DEMAND (qdp v7): port 0's picture is copied to host memory only while somebody takes it: a Display1
+ * listener, the --kms panel (held, or a transition of it under way), a screendump or SIGUSR1 dump that waits.
+ * output_by() is the one place that says who does; output_update() tells the plugin when "nobody" becomes "somebody"
+ * and back: before every wait of the main loop (output_source), and wherever somebody who came would be given something.
+ * From "somebody" on the display waits until a picture was fetched whose copy began after it (out.waiting): the plugin
+ * is asked before each fetch and, for a copy that failed, every OUTPUT_ASK_MS.  Meanwhile a viewer is sent nothing, a
+ * panel take stands at its beginning, a dump waits.  After OUTPUT_WAIT_MS, or from a stopped device, the viewers and
+ * the panel get what there is (out.late), and the current picture as soon as it comes; a dump, each with an
+ * OUTPUT_WAIT_MS of its own, fails.  Whoever comes while the pictures are copied anyway gets what he always got.
+ * Main loop only. */
+enum { OUT_VIEWER = 1, OUT_PANEL = 2, OUT_DUMP = 4, OUT_START = 8 };
+#define OUTPUT_ASK_MS 250
+#define OUTPUT_WAIT_MS 3000
+static struct {
+    bool ready;                    /* the plugin copies on demand; false: every frame, whoever takes it */
+    bool waiting, late;
+    bool stopped;                  /* the plugin's last answer: the device makes no pictures */
+    bool unmapped;                 /* the picture was fetched but not mapped: fetched again without a frame_ready() */
+    unsigned by;                   /* who took it at the last update (OUT_*); OUT_START: the plugin's initial state */
+    double t0;                     /* waiting since */
+    guint tick;
+    bool usr1;                     /* a SIGUSR1 dump waits, since */
+    double usr1_t0;
+    uint64_t waits;                /* how often it waited, and the longest wait that ended with the picture */
+    double wait_max;
+} out;
+static void output_start(void);
+static unsigned output_by(void);
+static void output_update(void);
+static bool output_awaited(void);
+
 static void *disp_mmap(void *ud, int fd, size_t aligned, size_t len)
 {
     (void)ud;
@@ -918,7 +957,7 @@ static void disp_feed(int x, int y, int w, int h)
  * slot it scans stays the producer's held one; kx_done fetches the frames batched meanwhile) */
 static bool disp_fetch_shut(void)
 {
-    return disp.zc_wait || kx.kind == KX_SCANOUT || kx.kind == KX_TAKE || kx.kind == KX_START;
+    return disp.zc_wait || kx.kind == KX_SCANOUT || (kx.kind == KX_TAKE && !kx.wait) || kx.kind == KX_START;
 }
 
 /* polling path (v1, and v2 without QDP_F_PLUGIN_DAMAGE): damage by comparison */
@@ -970,19 +1009,20 @@ static gboolean disp_tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-/* plugin damage path (QDP_F_PLUGIN_DAMAGE): one batch of frame_ready() calls */
-static void disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+/* plugin damage path (QDP_F_PLUGIN_DAMAGE): one batch of frame_ready() calls.  false: no scanout, or it was not mapped */
+static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
     qdp_scanout now;
     hstat.frames++;
-    if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return;
+    if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
     if (disp_set_mode(&now)) full = true;
-    if (!disp.cur.enabled) return;
+    if (!disp.cur.enabled) return !now.enabled;
     uint32_t W = disp.cur.width, H = disp.cur.height;
     if (full) { x0 = 0; y0 = 0; x1 = W; y1 = H; }
     x1 = MIN(x1, W); y1 = MIN(y1, H);
     if (x0 < x1 && y0 < y1) disp_feed(x0, y0, x1 - x0, y1 - y0);
     disp_presented(seq);
+    return true;
 }
 
 /* v2: the initial scanout, once right after setup() (a QDP_F_PLUGIN_DAMAGE
@@ -990,6 +1030,7 @@ static void disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32
 static void disp_initial(void)
 {
     qdp_scanout now;
+    output_start();
     if (abi < 2 || !ops->get_scanout || !ops->get_scanout(priv, &now)) return;
     if (!disp_set_mode(&now) || !disp.cur.enabled) return;
     if (disp.shadow) memset(disp.shadow, 0xff, (size_t)disp.cur.width * 4 * disp.cur.height);   /* polling: first tick sends all */
@@ -1046,7 +1087,9 @@ static const char *plugin_intx_tokens(char *out, size_t outlen)
         /* D-PVG-MSI-DISABLED-RAISE: irq_* tokens too (irq_msi_disabled_raises: raises while the client had MSI
          * disabled, not signalled and not counted in irqs dropped), so they appear wherever irqs dropped does */
         /* L177 SLOT-FRAME-STATS: and the slot frame tokens (plugin_slot_frame_token), for the D1 J8 discriminator */
+        /* L178 OUTPUT-ON-DEMAND: and output_skipped=, the frames not copied while nobody took port 0's picture */
         if (((len > 5 && !strncmp(t, "intx_", 5)) || (len > 4 && !strncmp(t, "irq_", 4)) ||
+             (len > 15 && !strncmp(t, "output_skipped=", 15)) ||
              plugin_slot_frame_token(t, len)) && n + len + 2 <= outlen) {
             n += (size_t)snprintf(out + n, outlen - n, "%s%.*s", n ? " " : "", (int)len, t);
         }
@@ -1150,6 +1193,7 @@ static void kms_sink_present(sink_t *s)
         disp.zc_wait = true;
 }
 static bool kx_begin(kx_kind_t kind, void *client);
+static bool panel_take_clean(void);
 static void kx_resume_waiters(void);
 /* L118 D-KMS-OWNER-FRAME-IOCTLS: the guest's scanout change (disp_notify_scanout).  The owner's mode set or CRTC off
  * may wait in the kernel (modeset lock, the commit itself): a KX_SCANOUT.  A standby sink only records it (no ioctl). */
@@ -1274,13 +1318,22 @@ static void dump_ppm(void)
     if (submit_scanout(name, fb_dump_done, NULL)) return;
     LOG("dump: %s: %s", name, strerror(errno));
 }
-static gboolean on_sigusr1(gpointer data)
+static void usr1_dump(void)
 {
     dump_ppm();
     if (kms && !kx.held) {                         /* L124: a held sink is the transition's */
         g_autofree char *name = g_strdup_printf("%s/qdev-kms-%u.ppm", opt.dump_dir, dump_count);
         if (!kms_dump_front(kms, name) && errno != ENODATA) LOG("dump: %s: %s", name, strerror(errno));
     }
+}
+static gboolean on_sigusr1(gpointer data)
+{
+    /* L178: with the current picture (output_end).  A signal while one waits is that dump too, at its time */
+    if (out.usr1) return G_SOURCE_CONTINUE;
+    out.usr1 = true;
+    out.usr1_t0 = now_s();
+    output_update();
+    if (!out.waiting) { out.usr1 = false; usr1_dump(); }
     return G_SOURCE_CONTINUE;
 }
 
@@ -1766,9 +1819,14 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  * Line protocol on a unix stream socket, one reply line per command, for test
  * harnesses (QMP screendump cannot see the display of an external device):
  *   screendump FILE  wait for the next presented frame (at most 1 s), write the
- *                    scanout as PPM P6 -> "ok <seq> <w>x<h>"
+ *                    scanout as PPM P6 -> "ok <seq> <w>x<h>".  L178 (plugin ABI v7), when no pictures were copied until
+ *                    now: it waits for the guest's current one, at most 3 s, else "err no current picture: ..."
  *   frame            -> "ok <seq> <w>x<h> stride <n> format 0x<pixman>" or "ok <seq> off"
- *   stats            -> "ok key=value ..."
+ *   stats            -> "ok key=value ..."; L178 OUTPUT-ON-DEMAND: output=on|idle|always (every frame copied to host
+ *                    memory | none, nobody takes them | all of them, the plugin's way, its diagnostics' or
+ *                    QDEV_HOST_OUTPUT_ALWAYS=1), output_by=viewer,panel,dump|none, output_waits=N output_wait_ms_max=X
+ *                    (the times somebody came and the current picture had to be copied first), output_skipped=N (the
+ *                    guest's frames not copied).  A speed measurement names the first two: they change its result
  *   uiinfo W H [WMM HMM]  ask for a W x H display (pixels; optional physical
  *                    size in mm) -> "ok queued WxH", "ok unchanged WxH" (same as
  *                    the last accepted request) or "err <reason>"; "frame"
@@ -1793,7 +1851,10 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  * half-closed (as `echo CMD | socat - UNIX-CONNECT:SOCK` does) while a reply was still owed: it is
  * kept until that reply is sent. */
 typedef struct ctl_shot_job ctl_shot_job_t;
-typedef struct { int fd; guint watch; GString *in; char *shot; guint shot_timer; bool busy, eof; ctl_shot_job_t *shot_job; } ctl_t;
+typedef struct {
+    int fd; guint watch; GString *in; char *shot; guint shot_timer; bool busy, eof; ctl_shot_job_t *shot_job;
+    double shot_t0;                /* L178: its screendump waits for the current picture (no shot_timer), since */
+} ctl_t;
 struct ctl_shot_job { ctl_t *client; uint64_t seq; uint32_t width, height; int error; };
 static GPtrArray *ctls;
 static double last_present_t;
@@ -2048,6 +2109,13 @@ static gboolean kx_probe_retry(gpointer data)
 static bool kx_begin(kx_kind_t kind, void *client)
 {
     kx.kind = kind; kx.client = client; kx.t0 = now_s(); kx.r = 0;
+    const bool waited = kx.wait;                   /* L178: kx_take_go() */
+    kx.wait = kind == KX_TAKE && !waited;
+    if (kx.wait && output_awaited()) {             /* L178: it stands here until its picture is there */
+        if (client) ((ctl_t *)client)->busy = true;
+        return true;
+    }
+    kx.wait = false;
     kx.t_thread = 0;
     kx.owner_origin = kind == KX_TAKE && kms_is_owner(kms);   /* R6: on this loop, before the thread exists */
     __atomic_store_n(&kx.owner_changing, 0, __ATOMIC_SEQ_CST);  /* R7 */
@@ -2119,11 +2187,22 @@ static bool kx_begin(kx_kind_t kind, void *client)
                       "mode: its mode set could not start (no thread: %s)", strerror(e));
             ((ctl_t *)client)->busy = false;
         } else if (client) {
-            ctl_reply(client, "err panel %s: cannot start thread: %s", kx_name(kind), strerror(e));
+            /* L178: a "take notify" that waited for its picture was answered "accepted": its outcome, proven */
+            ctl_reply(client, "err %spanel %s: cannot start thread: %s",
+                      waited && kx.notify && panel_take_clean() ? "clean: " : "", kx_name(kind), strerror(e));
             ((ctl_t *)client)->busy = false;
         }
     }
     return kx.threaded;
+}
+/* L178 OUTPUT-ON-DEMAND: the take that stood at its beginning goes on, with the scanout there is now */
+static void kx_take_go(void)
+{
+    ctl_t *c = kx.client;
+    if (kx.wait && !kx_begin(KX_TAKE, c)) {
+        kx.notify = false;
+        if (c) ctl_resume(c);
+    }
 }
 /* L118 D-KMS-OWNER-FRAME-IOCTLS residual (a): the mode set the sink's refused zero-copy flips escalated to (kms-sink.h
  * kms_set_escalate) is a KX_SCANOUT: kx_begin's snapshot, no fetch meanwhile (the sink's gate is shut anyway), panel
@@ -2568,16 +2647,20 @@ static gboolean ctl_shot_timeout(gpointer data)
     return G_SOURCE_REMOVE;
 }
 /* a frame went to the sinks: complete the screendumps that waited for it */
-static void disp_presented(uint64_t seq)
+static void ctl_shots_answer(void)
 {
-    disp.seq = seq; last_present_t = now_s();
-    if (!ctls) return;
+    if (!ctls || out.waiting) return;              /* L178: for the current picture: output_end */
     g_autoptr(GPtrArray) done = g_ptr_array_new();
     for (guint i = 0; i < ctls->len; i++) {
         ctl_t *c = g_ptr_array_index(ctls, i);
         if (c->shot && !c->shot_job) g_ptr_array_add(done, c);
     }
     for (guint i = 0; i < done->len; i++) ctl_shot_done(g_ptr_array_index(done, i));
+}
+static void disp_presented(uint64_t seq)
+{
+    disp.seq = seq; last_present_t = now_s();
+    ctl_shots_answer();
 }
 /* ------------------------------------------- reload with the guest's vCPUs stopped (--vm-qmp)
  * The backend reload runs on this main loop, which also serves the guest's BAR0 (vfu_run_ctx), so
@@ -2782,7 +2865,9 @@ static void ctl_command(ctl_t *c, char *line)
         char *path = g_strstrip(line + 10);
         if (!*path) { ctl_reply(c, "err usage: screendump FILE"); return; }
         c->shot = g_strdup(path);
-        c->shot_timer = g_timeout_add(1000, ctl_shot_timeout, c);
+        output_update();
+        if (out.waiting) c->shot_t0 = now_s();      /* L178: output_end, output_overdue */
+        else c->shot_timer = g_timeout_add(1000, ctl_shot_timeout, c);
     } else if (!strcmp(line, "frame")) {
         if (s->enabled) ctl_reply(c, "ok %" PRIu64 " %ux%u stride %u format 0x%08x", disp.seq, s->width, s->height, s->stride, s->pixman_format);
         else ctl_reply(c, "ok %" PRIu64 " off", disp.seq);
@@ -2806,16 +2891,24 @@ static void ctl_command(ctl_t *c, char *line)
             if (w < 0 || (size_t)w >= sizeof(slots) - sn) { slots[sn] = 0; break; }
             sn += (size_t)w;
         }
+        output_update();                           /* L178: as of now, not of the last wait of this loop */
+        const unsigned by = output_by();
+        char by_names[32];
+        snprintf(by_names, sizeof(by_names), "%s%s%s", by & OUT_VIEWER ? ",viewer" : "", by & OUT_PANEL ? ",panel" : "",
+                 by & OUT_DUMP ? ",dump" : "");
         ctl_reply(c, "ok seq=%" PRIu64 " mode=%ux%u frames=%" PRIu64 " frame_calls=%" PRIu64 " ticks=%" PRIu64 " damaged=%" PRIu64
                   " idle_s=%.1f irqs=%" PRIu64 " irqs_dropped=%" PRIu64 " dma_regions=%u dma_mib=%" PRIu64 " dma_maps=%" PRIu64
                   " dma_unmaps=%" PRIu64 " quiesce=%" PRIu64 " cursor_calls=%" PRIu64 " cursor_sent=%" PRIu64 " listeners=%u"
+                  " output=%s output_by=%s output_waits=%" PRIu64 " output_wait_ms_max=%.1f"
                   " attached=%d cpu_s=%.2f%s%s%s",
                   disp.seq, s->enabled ? s->width : 0, s->enabled ? s->height : 0, hstat.frames,
                   __atomic_load_n(&hstat.frame_calls, __ATOMIC_RELAXED), tstat.ticks, tstat.damaged,
                   last_present_t ? now_s() - last_present_t : -1.0,
                   __atomic_load_n(&hstat.irq_ok, __ATOMIC_RELAXED), __atomic_load_n(&hstat.irq_drop, __ATOMIC_RELAXED),
                   dma_map ? g_hash_table_size(dma_map) : 0, dma_bytes >> 20, hstat.dma_maps, hstat.dma_unmaps, hstat.quiesce,
-                  __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), hstat.cursor_sent, listeners->len, attached,
+                  __atomic_load_n(&hstat.cursor_calls, __ATOMIC_RELAXED), hstat.cursor_sent, listeners->len,
+                  !out.ready ? "always" : by ? "on" : "idle", by_names[0] ? by_names + 1 : "none", out.waits,
+                  out.wait_max * 1e3, attached,
                   ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6,
                   slots, *intx ? " " : "", intx);
     } else if (!strncmp(line, "uiinfo", 6) && (line[6] == ' ' || line[6] == 0)) {
@@ -3560,6 +3653,7 @@ static void slot_listener_send(listener_t *l)
 {
     const qdp_scanout *s = listener_cur(l);
     if (l->retiring) return;           /* D-U6B-ORDERLY-CUSTODY-RACE: nothing is sent after its Off */
+    if (!l->slot && output_awaited()) return;   /* L178: port 0's current picture first (output_show) */
     if (l->busy) { l->owe_scanout = true; return; }
     l->mapped = false;
     l->call_disable = false;
@@ -3704,6 +3798,7 @@ static void listener_send_scanout(listener_t *l) { slot_listener_send(l); }
 static void listener_send_update(listener_t *l, int x, int y, int w, int h)
 {
     if (l->retiring) return;           /* L118 D-U6B-ORDERLY-CUSTODY-RACE: a slot listener after its Off */
+    if (!l->slot && output_awaited()) return;   /* L178 */
     if (l->busy) {                     /* L118 U6b-1 R4: a slot's scanout in flight: the damage after it, as a union */
         if (!l->owe_update) { l->ux0 = x; l->uy0 = y; l->ux1 = x + w; l->uy1 = y + h; }
         else {
@@ -3738,6 +3833,7 @@ static struct {
 
 static void listener_send_cursor(listener_t *l, bool define)
 {
+    if (output_awaited()) return;      /* L178: after the first picture (output_show) */
     if (define && cur.img)
         qemu_dbus_display1_listener_call_cursor_define(l->proxy, cur.w, cur.h, cur.hot_x, cur.hot_y,
             g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, cur.img, TRUE),
@@ -3788,6 +3884,134 @@ static void kms_cursor_owed(void)
                cur.visible, cur.x, cur.y);
 }
 
+/* ---- L178 OUTPUT-ON-DEMAND (the state: out, above) */
+static unsigned output_by(void)
+{
+    unsigned by = 0;
+    if (listeners && listeners->len) by |= OUT_VIEWER;
+    if (out.usr1 || ctl_shots_pending()) by |= OUT_DUMP;
+    /* the panel is this instance's, or on the way (a held sink is the transition's: not asked) */
+    if (kms && (kx.start_chain || kx.wait || kx.held || kms_is_owner(kms))) by |= OUT_PANEL;
+    return by;
+}
+static gboolean output_tick(gpointer data);
+static void output_update(void)
+{
+    if (!out.ready) return;
+    const unsigned by = output_by(), was = out.by;
+    out.by = by;
+    if (!by == !was) return;
+    const int r = v7.output_wanted(priv, 0, by != 0);
+    if (r == QDP_OUTPUT_ALWAYS || r == -ENOTSUP) {
+        LOG("output: the plugin copies every frame to host memory, taken or not");
+        out.ready = false;
+        return;
+    }
+    if ((by | was) & ~OUT_DUMP)
+        LOG("output: %s", by ? "taken" : "nobody takes the picture: not copied to host memory");
+    out.waiting = by && r != QDP_OUTPUT_FRESH;
+    out.late = out.unmapped = false;
+    out.stopped = r == -ESHUTDOWN;
+    if (!out.waiting) return;
+    out.waits++;
+    out.t0 = now_s();
+    if (!out.tick) out.tick = g_timeout_add(OUTPUT_ASK_MS, output_tick, NULL);
+}
+/* whoever takes the picture is shown nothing yet */
+static bool output_awaited(void) { output_update(); return out.waiting && !out.late; }
+/* the plugin, asked (again): whether its scanout has the picture that is waited for */
+static bool output_fresh(void)
+{
+    if (!out.waiting) return false;
+    const int r = v7.output_wanted(priv, 0, true);
+    out.stopped = r == -ESHUTDOWN;
+    return r == QDP_OUTPUT_FRESH;
+}
+/* the current scanout and cursor to the viewers and the panel take that were shown nothing so far */
+static void output_show(void)
+{
+    for (guint i = 0; i < listeners->len; i++) {
+        slot_listener_send(g_ptr_array_index(listeners, i));
+        listener_cursor_initial(g_ptr_array_index(listeners, i));
+    }
+    kx_take_go();
+}
+/* the picture was fetched, mapped and fed to the sinks (whole, to those that were shown an older one) */
+static void output_end(void)
+{
+    const bool shown = out.late;
+    out.waiting = out.late = false;
+    out.wait_max = MAX(out.wait_max, now_s() - out.t0);
+    if (!shown) output_show();
+    if (out.usr1) { out.usr1 = false; usr1_dump(); }
+    ctl_shots_answer();
+}
+/* it did not come in time, or it will not come.  While the fetch is shut (a flip up to its vblank, a transition, a
+ * viewer's reply) it may be there already: as long again */
+static void output_overdue(void)
+{
+    const double t = now_s() - (disp_fetch_shut() || port0_listener_held() ? 2 : 1) * OUTPUT_WAIT_MS / 1e3;
+    const char *why = out.stopped ? "the device is stopped" : "it was not copied in time";
+    if (!out.late && (out.stopped || out.t0 <= t)) {
+        out.late = true;
+        if (out.by & ~OUT_DUMP)
+            LOG("output: no current picture: %s: the last one there is is shown, the current one once it is there", why);
+        output_show();
+    }
+    if (out.usr1 && (out.stopped || out.usr1_t0 <= t)) {
+        out.usr1 = false;
+        LOG("dump: no current picture: %s: nothing written", why);
+    }
+    for (guint i = 0; ctls && i < ctls->len; i++) {
+        ctl_t *c = g_ptr_array_index(ctls, i);
+        if (!c->shot || c->shot_job || !(out.stopped || c->shot_t0 <= t)) continue;
+        ctl_reply(c, "err no current picture: %s", why);
+        g_clear_pointer(&c->shot, g_free);
+        ctl_resume(c);                             /* its next lines may end or begin others: from the start */
+        i = (guint)-1;
+    }
+}
+/* while it waits */
+static gboolean output_tick(gpointer data)
+{
+    (void)data;
+    output_update();
+    disp_take_frame();                             /* asks the plugin again */
+    if (out.waiting) output_overdue();
+    if (out.waiting) return G_SOURCE_CONTINUE;
+    out.tick = 0;
+    return G_SOURCE_REMOVE;
+}
+/* output_update() before every wait of the main loop: whoever left; never ready itself */
+static gboolean output_prepare(GSource *src, gint *timeout)
+{
+    (void)src;
+    *timeout = -1;
+    output_update();
+    return FALSE;
+}
+static gboolean output_never(GSource *src, GSourceFunc fn, gpointer data)
+{
+    (void)src; (void)fn; (void)data;
+    return G_SOURCE_CONTINUE;
+}
+static GSourceFuncs output_source_funcs = { .prepare = output_prepare, .dispatch = output_never };
+/* the plugin is set up (disp_initial) */
+static void output_start(void)
+{
+    const char *e = getenv("QDEV_HOST_OUTPUT_ALWAYS");
+    out.by = OUT_START;
+    out.ready = v7.output_wanted && PLUGIN_DAMAGE;
+    if (e && !strcmp(e, "1")) {
+        LOG("output: QDEV_HOST_OUTPUT_ALWAYS=1 (test setting): every frame is copied to host memory, taken or not");
+        out.ready = false;
+    }
+    if (!out.ready) return;
+    GSource *src = g_source_new(&output_source_funcs, sizeof(GSource));
+    g_source_attach(src, NULL);
+    g_source_unref(src);
+}
+
 /* the batched frame_ready() calls; KMS-ZC-FLIP-01: while a zero-copy flip is in flight they stay batched in hs (latest
  * seq, union of the damage) and disp_fetch_ready() takes them */
 static void disp_take_frame(void)
@@ -3798,9 +4022,14 @@ static void disp_take_frame(void)
     uint64_t seq = hs.seq; uint32_t x0 = hs.x0, y0 = hs.y0, x1 = hs.x1, y1 = hs.y1;
     hs.frame = hs.full = false;
     pthread_mutex_unlock(&hs_lock);
-    if (frame) {
-        if (PLUGIN_DAMAGE) disp_frame(seq, full, x0, y0, x1, y1);
-        else DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE");
+    /* L178: asked after the batch was taken: the frame_ready() of a picture that gets there later is still to come */
+    const bool fresh = output_fresh();
+    if (frame || (fresh && out.unmapped && !out.late)) {
+        if (PLUGIN_DAMAGE) {
+            const bool got = disp_frame(seq, full || out.waiting, x0, y0, x1, y1);
+            out.unmapped = fresh && !got;
+            if (fresh && got) output_end();
+        } else DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE");
     }
 }
 

@@ -1861,6 +1861,7 @@ static int run(const char *name, int (*fn)(void))
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
+#ifndef D1S_LIB                        /* tools/output-on-demand-test.c includes this file for its client and doubles */
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1883,3 +1884,4 @@ int main(int argc, char **argv)
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }
+#endif
