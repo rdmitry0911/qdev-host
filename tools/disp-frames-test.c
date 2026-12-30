@@ -693,9 +693,11 @@ int main(int argc, char **argv)
           tries8);
 
     /* DR-09, with DC-06: a slot on screen, the next one's flip pending, then dframes_free (the off acknowledged) */
+    const int b6 = fr_count();             /* a new connection counts its generations from 1 again: an older signal may
+                                              carry the same number */
     bool m6c = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     settle(k);
-    bool fr6a = wait_fr(sent_gen(), 0, 1000);
+    bool fr6a = wait_fr(sent_gen(), b6, 1000);
     bool m6d = scanout_map(fmem, 65536, 48, 32, 48 * 4, X8R8G8B8);
     const int g6 = sent_gen(), o6 = g_atomic_int_get(&S.off_count);
     const int rel6 = g_atomic_int_get(&S.closed_released), orp6 = g_atomic_int_get(&S.closed_orphan);
@@ -727,9 +729,10 @@ int main(int argc, char **argv)
     const int r7 = i_registered();
     dframes_t *g7 = mkf(S.path, k, "test-held");
     bool reg7 = wait_registered(r7 + 1, 2000);
+    const int b7 = fr_count();             /* as b6 */
     bool m7 = scanout_map(fmem, 0, 48, 32, 48 * 4, X8R8G8B8);
     settle(k);
-    bool fr7a = wait_fr(sent_gen(), 0, 1000);
+    bool fr7a = wait_fr(sent_gen(), b7, 1000);
     const int c7 = fr_count(), cl7 = g_atomic_int_get(&S.closed), o7 = g_atomic_int_get(&S.off_count);
     const int orp7 = g_atomic_int_get(&S.closed_orphan);
     T.crtc_off_errno = EACCES;
