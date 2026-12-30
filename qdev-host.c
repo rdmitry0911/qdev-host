@@ -3989,11 +3989,18 @@ static bool output_held(void) { return disp_fetch_shut() || port0_listener_held(
 static void output_overdue(bool ready)
 {
     const double t = now_s() - (ready && output_held() ? 2 : 1) * OUTPUT_WAIT_MS / 1e3;
-    const bool none = out.stopped || out.dark;
-    const char *why = out.stopped ? "the device is stopped" : out.dark ? "the guest's display is off" : "it was not copied in time";
+    bool dark = out.dark && !ready;
+    if (dark) {
+        /* A new publication can wait behind a held scanout, including the wake's non-fresh mode. */
+        pthread_mutex_lock(&hs_lock);
+        dark = !hs.frame;
+        pthread_mutex_unlock(&hs_lock);
+    }
+    const bool none = out.stopped || dark;
+    const char *why = out.stopped ? "the device is stopped" : dark ? "the guest's display is off" : "it was not copied in time";
     if (!out.late && (none || out.t0 <= t)) {
         out.late = true;
-        if ((out.by & ~OUT_DUMP) && (out.stopped || !out.dark))
+        if ((out.by & ~OUT_DUMP) && (out.stopped || !dark))
             LOG("output: no current picture: %s: the last one there is is shown, the current one once it is there", why);
         output_show();
     }
@@ -4004,7 +4011,7 @@ static void output_overdue(bool ready)
     for (guint i = 0; ctls && i < ctls->len; i++) {
         ctl_t *c = g_ptr_array_index(ctls, i);
         if (!c->shot || c->shot_job || !(none || c->shot_t0 <= t)) continue;
-        if (out.dark && !out.stopped) ctl_reply(c, "err scanout off");   /* as from ctl_shot_done */
+        if (dark && !out.stopped) ctl_reply(c, "err scanout off");   /* as from ctl_shot_done */
         else ctl_reply(c, "err no current picture: %s", why);
         g_clear_pointer(&c->shot, g_free);
         ctl_resume(c);                             /* its next lines may end or begin others: from the start */
@@ -4068,7 +4075,10 @@ static void disp_fetch(bool ready)
     if (!frame && !ready) return;
     if (!PLUGIN_DAMAGE) { DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE"); return; }
     qdp_scanout_state st;
-    if (!disp_frame(seq, full || out.waiting, x0, y0, x1, y1, &st)) return;
+    if (!disp_frame(seq, full || out.waiting, x0, y0, x1, y1, &st)) {
+        out.dark = false;  /* the last disabled scanout cannot describe a publication we could not fetch */
+        return;
+    }
     if (!frame || st.seq != seq) out.early = st.seq;
     if (out.waiting && st.fresh && disp.cur.enabled) output_end();
 }

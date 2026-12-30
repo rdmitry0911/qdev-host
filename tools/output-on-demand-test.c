@@ -979,10 +979,20 @@ static int case_asleep(void)
           e, d);
     /* the wake as the plugin shows it: the mode's black surface first.  The display that was off ended no wait: a screendump
      * now gets the guest's picture, not the black one */
+    disp.zc_wait = true;                           /* a sink still holds the preceding scanout */
+    g_autofree char *held_off = ctl_wait(shot_send("held-asleep.ppm"), 1, 2000, &d);
+    check(!strcmp(held_off, "err scanout off") && d < 1500,
+          "OD-36 holding a known-off scanout with no new publication leaves the quick response: %s", held_off);
     pp[0].enabled = true;
     o.guest = 0x00f70002;
+    o.auto_ms = -1;
     present(0, 0);
-    g_autofree char *e1 = ctl_wait(shot_send("awake.ppm"), 1, 9000, NULL);
+    req_t wake_shot = shot_send("awake.ppm");
+    pump(350);
+    check(ctl_shots_pending(), "OD-36 the dump waits while the wake mode's scanout cannot yet be fetched");
+    disp_fetch_ready(NULL);
+    copy_end();
+    g_autofree char *e1 = ctl_wait(wake_shot, 1, 4000, NULL);
     const uint32_t up = panel_px(200);
     g_autofree char *d1 = ask("end\n", "dump");
     check(up == 0xf70002 && has(d1, "px=00f70002") && own_seq(e1) && ppm_px("awake.ppm") == 0xf70002, "OD-36 the wake: the panel "
@@ -1028,6 +1038,25 @@ static int case_falls_asleep(void)
           "goes to sleep while they wait (%d): \"%s\" after %.0f ms, \"%s\" after %.0f ms", waits, r, t, e, d);
     return done("falls-asleep");
 }
+static int case_wake_held(void)
+{
+    starts_dark = true;
+    od_start(&dplugin7, PANEL_NONE);
+    disp.zc_wait = true;
+    req_t shot = shot_send("wake-held.ppm");
+    on_sigusr1(NULL);
+    pp[0].enabled = true;
+    guest_frame(0x00f90001);
+    pump(350);
+    check(o.front == o.wakes && out.usr1 && ctl_shots_pending(),
+          "OD-38 a ready wake frame remains pending for the control and signal dumps while fetch is held");
+    disp_fetch_ready(NULL);
+    g_autofree char *r = ctl_wait(shot, 1, 4000, NULL);
+    pump(100);
+    check(own_seq(r) && ppm_px("wake-held.ppm") == 0xf90001 && ppm_px("qdev-fb-0.ppm") == 0xf90001,
+          "OD-38 both dumps receive the fresh frame when fetch opens, shot reply: %s", r);
+    return done("wake-held");
+}
 static int case_panel_start(void)
 {
     od_start(&dplugin7, PANEL_OWNER);
@@ -1051,6 +1080,7 @@ int main(void)
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },
         { "asleep", case_asleep }, { "falls-asleep", case_falls_asleep }, { "starts-dark", case_starts_dark },
+        { "wake-held", case_wake_held },
     };
     const char *only_one = getenv("OUTPUT_ON_DEMAND_TEST_ONLY");
     int r = 0;
