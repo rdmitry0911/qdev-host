@@ -124,7 +124,7 @@ while [ $# -gt 0 ]; do
     --expect-uuid) EXPECT_UUID="$2"; shift ;;
     --id)          KEXT_ID="$2"; shift ;;
     --builds)        VALIDATED_BUILDS="$2"; LIST_DUE=1; shift ;;   # both from `uniq-vgpu apply`, which sends the kext without its manifest
-    --builds-no-fix) NO_FIX_BUILDS="$2"; shift ;;
+    --builds-no-fix) NO_FIX_BUILDS="$2"; LIST_DUE=1; shift ;;
     --no-gl)       NO_GL=1 ;;
     --no-wallpaper) NO_WP=1 ;;
     -h|--help)     sed -n '3,54p' "$0"; exit 0 ;;
@@ -303,13 +303,15 @@ say "target kext: $KEXTDIR -> $DEST"
 GOT_ID="$("$ROOT"/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$KEXTDIR/Contents/Info.plist" 2>/dev/null)"
 [ "$GOT_ID" = "$KEXT_ID" ] || stop "CFBundleIdentifier '$GOT_ID' != expected '$KEXT_ID'"
 ok "identifier $GOT_ID"
+CHECKED="id"; UNCHECKED=""   # for the DRY-RUN line: it names only what was compared and passed
 
 # -- STOP-IF 2: binary sha (if expected)
 GOT_SHA="$("$ROOT"/usr/bin/shasum -a 256 "$BIN" | awk '{print $1}')"
 if [ -n "$EXPECT_SHA" ]; then
   [ "$GOT_SHA" = "$EXPECT_SHA" ] || stop "binary sha256 $GOT_SHA != expected $EXPECT_SHA"
-  ok "binary sha256 $GOT_SHA"
+  ok "binary sha256 $GOT_SHA"; CHECKED="$CHECKED, sha"
 else
+  UNCHECKED="$UNCHECKED; sha not checked: none given"
   say "  (no expected sha given; binary sha256 $GOT_SHA)"
 fi
 
@@ -381,8 +383,9 @@ macho_uuid "$BIN"; GOT_UUID="$MACHO_UUID"
 if [ -n "$EXPECT_UUID" ]; then
   [ -n "$GOT_UUID" ] || stop "LC_UUID of $BIN unreadable (reader $UUID_READER: $UUID_ERR); expected $EXPECT_UUID"
   [ "$GOT_UUID" = "$EXPECT_UUID" ] || stop "LC_UUID $GOT_UUID != expected $EXPECT_UUID (reader $UUID_READER)"
-  ok "binary uuid $GOT_UUID"
+  ok "binary uuid $GOT_UUID"; CHECKED="$CHECKED, uuid"
 else
+  UNCHECKED="$UNCHECKED; uuid not checked: none given"
   say "  (binary uuid ${GOT_UUID:-unreadable: reader $UUID_READER: $UUID_ERR})"
 fi
 
@@ -399,7 +402,11 @@ if [ -n "$VALIDATED_BUILDS" ] && [ "$FORCE_BUILD" != "1" ]; then
   fi
   echo " $VALIDATED_BUILDS " | grep -q " $BUILD " \
     || stop "build $BUILD not in validated set ($VALIDATED_BUILDS); re-validate kmutil create for it or pass --force-build"
-  ok "build $BUILD in validated set"
+  ok "build $BUILD in validated set"; CHECKED="$CHECKED, build"
+elif [ "$FORCE_BUILD" = "1" ]; then
+  UNCHECKED="$UNCHECKED; build not checked: --force-build"
+else
+  UNCHECKED="$UNCHECKED; build not checked: no list given"
 fi
 # KDK present for this build? -> build with it; else aux-only --allow-missing-kdk
 KDK_FLAG=""
@@ -427,8 +434,9 @@ if [ "$SIP_BLOCK" = "1" ]; then
     stop "Kext Signing is ENABLED; an unsigned kext will build but NOT load at boot. Disable it (recovery: csrutil enable --without kext, or set csr-active-config) then re-run, or pass --yes to proceed anyway."
   fi
   say "  WARNING: Kext Signing enabled; proceeding on --yes (the aux kext may not load at boot)"
+  UNCHECKED="$UNCHECKED; Kext Signing is enabled, accepted by --yes"
 else
-  ok "SIP posture permits an unsigned aux kext to load (Kext Signing not enforced)"
+  ok "SIP posture permits an unsigned aux kext to load (Kext Signing not enforced)"; CHECKED="$CHECKED, SIP"
 fi
 
 # -- STOP-IF 6: the guest GL bundle (manifest "gl" block), checked before ANY change
@@ -492,7 +500,7 @@ elif [ "$WP_PRESENT" = "1" ]; then
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
-  say "DRY-RUN: pre-install STOP-IF checks passed (id, sha, uuid, build, SIP); no changes made."
+  say "DRY-RUN: pre-install STOP-IF checks passed ($CHECKED$UNCHECKED); no changes made."
   if [ "$GL_DO" = "1" ]; then
     say "  GL: STOP-IF checks passed (SHA256SUMS, $GL_NAME sha256); after the AuxKC steps it would run:"
     say "         bash $GL_INST_REL install $GL_NAME <extracted bundle> $GL_SHA (+ retire $GL_OLD_NAMES if present)"

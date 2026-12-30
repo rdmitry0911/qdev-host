@@ -32,11 +32,15 @@ def main():
     def fix(binary=None):
         return fk.kext(fresh("fix"), "PVGPluginFix", "dev.uniqvgpu.PVGPluginFix", fk.plugin(UUID, OLD) if binary is None else binary)
 
-    def bundle(kext, plugin_fix, *more):
+    def sha_of(kext):
+        """of the driver in a .kext folder or in the tar made from it"""
+        kext = kext[:-4] if kext.endswith(".tar") else kext
+        return g.sha_file(os.path.join(kext, "Contents/MacOS", os.path.basename(kext)[:-5]))
+
+    def bundle(kext, plugin_fix, *more, tool=g.MKBUNDLE):
         """(rc, output, kext block or None, folder)"""
         out = fresh("bundle")
-        sha = g.sha_file(os.path.join(kext, "Contents/MacOS", os.path.basename(kext)[:-5])) if os.path.isdir(kext) else "0" * 64
-        rc, text = g.mkb(g.MKBUNDLE, out, "--name", "n", "--version", "1", "--kext", kext, "--kext-uuid", UUID, "--kext-sha", sha,
+        rc, text = g.mkb(tool, out, "--name", "n", "--version", "1", "--kext", kext, "--kext-uuid", UUID, "--kext-sha", sha_of(kext),
                          *(["--plugin-fix", plugin_fix] if plugin_fix else []), *more)
         path = os.path.join(out, MANIFEST)
         return rc, text, json.load(open(path))["kext"] if os.path.exists(path) else None, out
@@ -100,8 +104,12 @@ def main():
     changed("a build taken out by hand fails", lambda k, d: k["validated_builds"].remove("25G342"))
     changed("no list fails", lambda k, d: k.pop("validated_builds"))
     changed("the reason taken out fails", lambda k, d: k.pop("builds_without_plugin_fix"))
-    changed("the driver exchanged for one with another table fails", lambda k, d: open(
-        os.path.join(d, k["bundle"], "Contents/MacOS/UniqVGPU"), "wb").write(fk.driver(UUID, fk.MAIN[:2])) and None)
+
+    def exchanged(k, d):
+        with open(os.path.join(d, k["bundle"], "Contents/MacOS/UniqVGPU"), "wb") as f:
+            f.write(fk.driver(UUID, fk.MAIN[:2]))
+        k["binary_sha256"] = sha_of(os.path.join(d, k["bundle"]))
+    changed("the driver and its sha exchanged for one with another table fails", exchanged)
     m = fresh("m.json")
     json.dump({"schema": "s", "kext": {"validated_builds": ["25C56"], "origin": "o"}, "gl": {"name": "x"}}, open(m, "w"))
     rc, out = mode("--set-builds", m, "--kext", drv(), "--plugin-fix", f_old)
@@ -111,6 +119,26 @@ def main():
     before = open(m).read()
     rc, out = mode("--set-builds", m, "--kext", drv(fk.driver(UUID, symbols=False)), "--plugin-fix", f_old)
     check("set: a driver that cannot be read leaves the manifest as it was", rc != 0 and open(m).read() == before, out)
+
+    k_new = drv(fk.driver(UUID, fk.MAIN[:2]))
+    for name, kext in (("a folder", k_new), ("a tar", tar(k_new))):
+        json.dump({"kext": {"validated_builds": ["25C56"], "binary_sha256": sha_of(drv())}}, open(m, "w"))
+        before = open(m).read()
+        rc, out = mode("--set-builds", m, "--kext", kext, "--plugin-fix", f_old)
+        check(f"set: another driver than the one of binary_sha256 ({name}): stop, the manifest stays as it was",
+              rc != 0 and "is not the driver of this manifest" in out and "Traceback" not in out and open(m).read() == before, out)
+        json.dump({"kext": {"binary_sha256": sha_of(k_new)}}, open(m, "w"))
+        rc, out = mode("--set-builds", m, "--kext", kext, "--plugin-fix", f_old)
+        check(f"set: the driver of binary_sha256 ({name}): both lists",
+              rc == 0 and json.load(open(m))["kext"] == {"binary_sha256": sha_of(k_new), "validated_builds": ["25C56", "25E253"]}, out)
+    refused("a bundle whose --kext-sha is another driver's",
+            bundle(drv(), fix(), "--kext-sha", sha_of(k_new)), "is not the driver of this manifest")
+    d = fresh("other")
+    shutil.copytree(good[3], d)
+    with open(os.path.join(d, "kext/UniqVGPU.kext/Contents/MacOS/UniqVGPU"), "ab") as f:
+        f.write(b"\0")
+    rc, out = mode("--check-builds", d, "--plugin-fix", f_old)
+    check("check: another driver with the same table fails", rc != 0 and "is not the driver of this manifest" in out, out)
 
     print("[what cannot be read is refused, never an empty or a shorter list]")
     refused("no --plugin-fix", bundle(drv(), None), "--plugin-fix is required")
@@ -141,14 +169,25 @@ def main():
         UUID, [b for b, _ in fk.MAIN], change=lambda raw: put(3 * R, b"\0" * 8)(put(R, b"\0" * 8)(raw))))), "the build table of PVGPluginFix")
     refused("no build in both tables", bundle(drv(), fix(fk.plugin(UUID, ["25H100"]))), "no macOS build is in both tables")
 
-    print("[the video driver: from its table once it has one, before that the typed list, said so]")
+    print("[the video driver: as the graphics driver; only the one binary from before the table has a typed list]")
     video = lambda b: drv(b, "dev.uniqvgpu.video", "AppleVideoToolboxParavirtualization")
     r = bundle(video(fk.driver(UUID, symbol=fk.VIDEO)), fix())
     check("with a table: as the graphics driver", r[0] == 0 and r[2]["validated_builds"] == OLD, r[1])
-    r = bundle(video(fk.macho(UUID)), fix(), *typed("25C56", "25G342"))
-    check("without a table: the typed list, marked as not checked",
+    refused("without a table, any other binary: a typed list does not help",
+            bundle(video(fk.macho(UUID)), fix(), *typed("25C56", "25G342")), "has no build table")
+    refused("the table is there, its symbol is not: a typed list does not help",
+            bundle(video(fk.driver(UUID, symbol="_elsewhere")), fix(), *typed("25C56", "25G342")), "has no build table")
+    old_video = video(fk.macho(UUID))
+    source = open(g.MKBUNDLE).read()
+    shipped = "4aaca53977dfaceb1e34e031503f85f9cff6b2451ac3ccdfbbac9de9cdd10a14"
+    check("the exception is one binary, named once", source.count(shipped) == 1)
+    tool = fresh("mkbundle")      # the shipped binary is not in this repository: a copy of the tool that names the made-up one
+    with open(tool, "w") as f:
+        f.write(source.replace(shipped, sha_of(old_video)))
+    r = bundle(old_video, fix(), *typed("25C56", "25G342"), tool=tool)
+    check("the one binary: the typed list, marked as not checked",
           r[0] == 0 and r[2]["validated_builds"] == ["25C56", "25G342"] and "typed list, NOT checked" in r[1], r[1])
-    refused("without a table and without a list", bundle(video(fk.macho(UUID)), fix()), "no list was given")
+    refused("the one binary without a list", bundle(old_video, fix(), tool=tool), "no list was given")
 
     print("[the installer]")
     root = g.make_root(tmp, "inst")
@@ -172,7 +211,17 @@ def main():
     check("a build nobody knows: the general stop, nothing changed",
           rc == 2 and "build 25H100 not in validated set (25C56 25E253 25G342)" in out and "kmutil" not in log and not os.listdir(ext), out)
     rc, out, _ = install(good[3], "25G450", "--dry-run", "--force-build")
-    check("--force-build goes on", rc == 0 and "DRY-RUN" in out, out)
+    check("--force-build goes on, and the dry run says that the build was not checked",
+          rc == 0 and "checks passed (id, sha, uuid, SIP; build not checked: --force-build); no changes" in out, out)
+    rc, out, _ = install(good[3], "25C56", "--dry-run")
+    check("a dry run that compared everything says so", rc == 0 and "checks passed (id, sha, uuid, build, SIP); no changes" in out, out)
+    csrutil = os.path.join(root, "usr/bin/csrutil")
+    before = open(csrutil).read()
+    g.write(csrutil, "#!/bin/sh\necho 'Kext Signing: enabled'\n", 0o755)
+    rc, out, _ = install(good[3], "25C56", "--dry-run")
+    check("Kext Signing enabled and --yes: the dry run does not call SIP passed",
+          rc == 0 and "checks passed (id, sha, uuid, build; Kext Signing is enabled, accepted by --yes); no changes" in out, out)
+    g.write(csrutil, before, 0o755)
     nolist = fresh("nolist")
     shutil.copytree(good[3], nolist)
     m = json.load(open(os.path.join(nolist, MANIFEST)))
@@ -208,6 +257,12 @@ def main():
     check("the bare kext with the lists, 25G450: stop with the reason", rc == 2 and "has no entry for it" in out, out)
     rc, out, _ = install(bare, "25G342", "--dry-run", *opts)
     check("the bare kext with the lists, 25G342: goes on", rc == 0 and "build 25G342 in validated set" in out, out)
+    for alone in (["--builds", ""], ["--builds-no-fix", "25G450"]):
+        rc, out, _ = install(bare, "25G450", "--dry-run", *alone)
+        check(f"the bare kext with {alone[0]} alone, no build allowed: stop", rc == 2 and "does not say for which macOS builds" in out, out)
+    rc, out, _ = install(bare, "25H100", "--dry-run")
+    check("the bare kext without any option: goes on as before, and the dry run names what was not checked", rc == 0 and
+          "checks passed (id, SIP; sha not checked: none given; uuid not checked: none given; build not checked: no list given)" in out, out)
     check("apply with a manifest without a list says so", tool._builds_gate({}) == " --builds '' --builds-no-fix ''", tool._builds_gate({}))
     rc, out, _ = install(bare, "25G342", "--dry-run", "--builds", "", "--builds-no-fix", "")
     check("the bare kext with an empty list: stop", rc == 2 and "does not say for which macOS builds" in out, out)
