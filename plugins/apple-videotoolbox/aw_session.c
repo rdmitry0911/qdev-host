@@ -123,6 +123,7 @@ typedef struct aw_dsession {
      * arrival order (the per-session queue-1 order of the synchronous engine). */
     struct aw_held { uint8_t *msg; size_t len; } *held;
     unsigned     held_n, held_cap;
+    int          orphaned;      /* aw_engine_reset while a job ran: the job's result goes nowhere */
 } aw_dsession;
 #define AW_HELD_MAX 256u                  /* per session                               */
 #define AW_HELD_BYTES_MAX (64u << 20)      /* per engine, all sessions (a dfrm carries its AU) */
@@ -154,7 +155,11 @@ struct aw_engine {
     int            destroying;    /* aw_engine_destroy: close waits for no job     */
     size_t         held_bytes;    /* worker mode: bytes of all held messages      */
     int            dsta_sync_wait; /* only while a dsta opens its decoder          */
+    int            quiet;         /* nobody listens (reset, discard, destroy): emit nothing */
+    uint64_t       full;          /* +dec refused because every place was taken   */
 };
+
+static void emit_rels(aw_engine *e, uint64_t mapping_id);
 
 #define AW_WM(e) ((e)->cfg.submit_job != NULL)
 
@@ -444,6 +449,7 @@ static void close_session(aw_engine *e, aw_dsession *s)
     }
     for (unsigned i = 0; i < s->held_n; i++) { e->held_bytes -= s->held[i].len; free(s->held[i].msg); }
     free(s->held);
+    if (s->pend_state == AW_FRM_AWAIT_DEMT) emit_rels(e, s->pend_buf.mapping_id); /* no Demt reply will release it */
     if ((s->pend_state == AW_FRM_AWAIT_DEMT || s->pend_state == AW_FRM_LANDING) && e->cfg.put_buffer)
         e->cfg.put_buffer(e->cfg.buf_ctx, &s->pend_buf); /* let a held buffer go */
     if (s->pend_au) free(s->pend_au);
@@ -473,9 +479,27 @@ void aw_engine_destroy(aw_engine *e)
 {
     if (!e) return;
     e->destroying = 1;
+    e->quiet = 1;
     for (unsigned i = 0; i < AW_MAX_SESSIONS; i++)
         if (e->sess[i].used) close_session(e, &e->sess[i]);
     free(e);
+}
+
+unsigned aw_engine_reset(aw_engine *e)
+{
+    unsigned n = 0;
+    if (!e) return 0;
+    e->quiet = 1;
+    for (unsigned i = 0; i < AW_MAX_SESSIONS; i++) {
+        aw_dsession *s = &e->sess[i];
+        if (!s->used) continue;
+        if (!s->close_pending) n++;
+        drop_held(e, s);
+        s->orphaned = 1;
+        close_or_defer(e, s);
+    }
+    e->quiet = 0;
+    return n;
 }
 
 unsigned aw_engine_open_sessions(const aw_engine *e)
@@ -513,7 +537,7 @@ static aw_dsession *alloc_session(aw_engine *e, const uint8_t uuid[16])
 
 static void emit(aw_engine *e, const uint8_t *msg, size_t len)
 {
-    if (e->cfg.emit) e->cfg.emit(e->cfg.emit_ctx, msg, len);
+    if (e->cfg.emit && !e->quiet) e->cfg.emit(e->cfg.emit_ctx, msg, len);
 }
 
 /* A reply to a guest request: echoes the request's type, UUID and reply-id,
@@ -597,7 +621,15 @@ static int32_t handle_opendec(aw_engine *e, const aw_msg_view *v)
     if (find_session(e, v->uuid))
         return AW_ERR_MALFORMED;     /* a UUID that already has one: -19093, no reply */
     aw_dsession *s = alloc_session(e, v->uuid);
-    if (!s) return AW_ERR_MALFORMED;
+    if (!s && e->cfg.note) {             /* the 1st, 2nd, 4th, 8th ... refusal: a guest may try for ever */
+        char line[128];
+        e->full++;
+        if ((e->full & (e->full - 1)) == 0) {
+            snprintf(line, sizeof line, "no place for another decoder: all %u sessions are open (refused %llu so far)",
+                     AW_MAX_SESSIONS, (unsigned long long)e->full);
+            e->cfg.note(e->cfg.note_ctx, line);
+        }
+    }
 
     uint8_t buf[256];
     aw_builder b;
@@ -605,7 +637,7 @@ static int32_t handle_opendec(aw_engine *e, const aw_msg_view *v)
     uint8_t hin[128];
     size_t hin_len = build_hin_plist(hin, sizeof hin);
     aw_build_header(&b, v->type, AW_FLAG_HOST_REPLY, v->uuid, v->reply_id);
-    aw_put_s32(&b, AW_KEY_ERR, AW_NOERR);  /* codec creation status (deferred to dsta) */
+    aw_put_s32(&b, AW_KEY_ERR, s ? AW_NOERR : AW_ERR_NOT_AVAILABLE_NOW); /* (the codec itself opens at dsta) */
     aw_put_u32(&b, AW_KEY_VER, reply_ver(v));
     aw_put_bytes(&b, AW_KEY_HIN, AW_VT_PLS, hin, hin_len); /* {VTHostBuildVersion} */
     size_t n = aw_build_finalize(&b);
@@ -1355,6 +1387,22 @@ static int hold_msg(aw_engine *e, aw_dsession *s, const uint8_t *msg, size_t len
     return 0;
 }
 
+/* A Dbuf reply that was refused: nobody will write into its surface, so let it go. Not if a frame holds that same
+ * surface (a second reply to one Dbuf): then the frame's own rels releases it. */
+static void let_go_refused_lend(aw_engine *e, const aw_msg_view *v, const uint8_t *msg, size_t len)
+{
+    uint64_t ids[AW_SUBS_IDS];
+    if (v->type != AW_MSG_DBUF || !(v->flags & AW_FLAG_GUEST_REPLY) || aw_subs_read(msg, len, ids) != AW_PARSE_OK || !ids[0])
+        return;
+    for (unsigned i = 0; i < AW_MAX_SESSIONS; i++) {
+        const aw_dsession *s = &e->sess[i];
+        if (s->used && ((s->pend_state == AW_FRM_LANDING && s->land_mapid == ids[0]) ||
+                        (s->pend_state == AW_FRM_AWAIT_DEMT && s->pend_buf.mapping_id == ids[0])))
+            return;
+    }
+    emit_rels(e, ids[0]);
+}
+
 /* Deliver the held messages in arrival order, until the session lands a frame again
  * (the rest waits for that landing) or is closed. Completion context, device lock held. */
 static void deliver_held(aw_engine *e, aw_dsession *s)
@@ -1370,11 +1418,13 @@ static void deliver_held(aw_engine *e, aw_dsession *s)
                 (v.type == AW_MSG_MDEC || v.type == AW_MSG_MUUI || v.type == AW_MSG_DINV);
             if (closes) drop_held(e, s);           /* nothing reaches it after a close  */
             if (v.type == AW_MSG_MDEC || v.type == AW_MSG_MUUI) close_or_defer(e, s);
-            else (void)dispatch_session(e, s, &v, m.msg, m.len);
+            else if (dispatch_session(e, s, &v, m.msg, m.len) != AW_NOERR) let_go_refused_lend(e, &v, m.msg, m.len);
         }
         free(m.msg);
     }
 }
+
+static int32_t deliver(aw_engine *e, const aw_msg_view *vp, const uint8_t *msg, size_t len);
 
 int32_t aw_engine_deliver(aw_engine *e, const uint8_t *msg, size_t len)
 {
@@ -1383,6 +1433,14 @@ int32_t aw_engine_deliver(aw_engine *e, const uint8_t *msg, size_t len)
     aw_msg_view v;
     if (aw_parse(msg, len, &v) != AW_PARSE_OK)
         return AW_ERR_MALFORMED;
+    const int32_t st = deliver(e, &v, msg, len);
+    if (st != AW_NOERR) let_go_refused_lend(e, &v, msg, len);
+    return st;
+}
+
+static int32_t deliver(aw_engine *e, const aw_msg_view *vp, const uint8_t *msg, size_t len)
+{
+    const aw_msg_view v = *vp;
 
     switch (v.type) {
     /* session-less */
@@ -1451,6 +1509,7 @@ void aw_job_work(aw_engine *e, aw_job *j)
 int aw_job_complete(aw_engine *e, aw_job *j)
 {
     aw_dsession *s = job_session(e, j);
+    if (s && s->orphaned) { aw_job_discard(e, j); return 0; }
     if (s && j->kind == AW_JOB_AHEAD) {
         if (s->ahead_frame == j->frame) s->ahead_frame = 0;
         if (j->frame == s->frame_seq) {
@@ -1508,8 +1567,11 @@ void aw_job_discard(aw_engine *e, aw_job *j)
         }
         if (s->jobs) s->jobs--;
         if (s->close_pending && !s->jobs) {
+            const int quiet = e->quiet;
             drop_held(e, s);
-            close_session(e, s);          /* no emission: close puts back and frees only */
+            e->quiet = 1;                 /* no emission: close puts back and frees only */
+            close_session(e, s);
+            e->quiet = quiet;
         }
     }
     free_job(j);

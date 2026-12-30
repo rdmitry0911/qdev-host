@@ -186,6 +186,12 @@ $(BUILD)/test-vt-hevc10: test_vt_hevc10.c test_lavc_util.c test_lavc_util.h $(BU
 	    -o $@ test_vt_hevc10.c test_lavc_util.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c \
 	    $(PLUGIN_LAVC_SRC) $(LAVC_LIBS) $(FMT_LIBS) $(VA_LIBS) -L$(VFU_LIBDIR) -lvfio-user -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
 
+# A dead driver's video sessions end with the device's reset (VIDEO-SESSION-LEAK-16): the plugin's own setup, registers and ops.
+$(BUILD)/test-vt-reset: test_vt_reset.c $(BUILD)/apple-videotoolbox.so | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-unused-parameter -Wno-unused-function $(QDP_INC) $(VFU_INC) $(VA_CFLAGS) $(PLUGIN_LAVC_CFLAGS) \
+	    -o $@ test_vt_reset.c $(AW_CORE) vt_submit.c vt_worker.c $(BACKEND) vtpv_nvdec.c $(BRIDGE_DIR)/pvg-intx.c $(PLUGIN_LAVC_SRC) \
+	    $(VA_LIBS) $(if $(PLUGIN_LAVC_SRC),$(LAVC_LIBS)) -L$(VFU_LIBDIR) -lvfio-user -Wl,-rpath,$(abspath $(VFU_LIBDIR)) -lpthread -ldl
+
 # The supported no-libavcodec configuration (VT_LAVC=0, no VTPV_HAVE_LAVC): it must build, and the same identity test
 # on it requires backend=sw to leave the device without codecs (QMAC ruling 20261202T121730Z, VT-SW-ARGS-01).
 .PHONY: test-vt-identity-nolavc
@@ -236,6 +242,8 @@ ifeq ($(HAVE_VA),1)
 	@echo "== PCI identity + irq modes (106b:1a03 for arm64, INTx) =="; \
 	 VT_TEST_EXPECT_LAVC=$(if $(filter 1,$(HAVE_LAVC)),1,0) $(BUILD)/test-vt-identity $(BUILD)/apple-videotoolbox.so
 	@$(MAKE) --no-print-directory test-vt-identity-nolavc
+	@$(MAKE) --no-print-directory $(BUILD)/test-vt-reset
+	@echo "== a dead driver's video sessions end with the reset =="; $(BUILD)/test-vt-reset
 ifeq ($(HAVE_LAVC),1)
 	@$(MAKE) --no-print-directory $(BUILD)/test-lavc $(BUILD)/test-aw-replay-lavc $(BUILD)/test-lavc-land \
 	   $(BUILD)/test-lavc-payload $(BUILD)/gva-payload $(BUILD)/test-vt-land-lavc $(BUILD)/test-lavc-hevc10

@@ -48,6 +48,10 @@ void vt_worker_wait(void *w);
 /* Discard every queued job (device reset or teardown; device lock held). The queue is taken under the
  * queue lock and discarded without it (a discard may reach the engine, which may submit). */
 void vt_worker_discard(vt_worker *w);
+/* VIDEO-SESSION-LEAK-16, the guest's driver is gone (device lock held): aw_engine_reset, discard the queue, and wait for the
+ * job that still runs, so that no landing writes into the memory of the next macOS. `quiesced`: the caller holds `mem`
+ * exclusively, so no job runs and none is waited for. Returns the number of sessions the guest had open. */
+unsigned vt_worker_reset(vt_worker *w, int quiesced);
 /* Stop and join (teardown; device lock NOT held): no job starts after stop; the one in progress is discarded
  * (no emission, no post hook, no follow-up job), then whatever is queued. */
 void vt_worker_stop(vt_worker *w);

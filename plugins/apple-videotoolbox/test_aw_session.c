@@ -1032,6 +1032,114 @@ static void test_sync_wait_report(void) {
     aw_engine_destroy(e);
 }
 
+/* ---- VIDEO-SESSION-LEAK-16: places, refusals, dead clients, resets ---- *
+ * Oracle: VideoToolbox 25C56 (macOS 26.2, x86_64). VTParavirtualizationHostSessionDeliverMessageFromGuest 0x7ff8151562da,
+ * +dec -> 0x7ff81519283c: a decoder that cannot be created is answered with the ordinary reply (,err = the error, ,ver, ,hin)
+ * and status 0. The guest's decoder selection (0x7ff81515bb30) goes on to its next decoder after any ,err but 0;
+ * VTIsHardwareDecodeSupported (0x7ff814b5dcf3) reads -12913 alone as "there is one, not now".
+ * Guest kext 15.0.0 (arm64e): sendForgetUUIDMessageToHost 0x884b2a0 sends the bare 48-byte header; a lent surface stays the
+ * host's until a rels names it. */
+static char g_note[8][160]; static int g_notes;
+static void cap_note(void *c, const char *l) { (void)c; if (g_notes < 8) snprintf(g_note[g_notes], sizeof g_note[0], "%s", l); g_notes++; }
+static aw_engine *mk_note(void) {
+    aw_session_cfg cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.be = &MOCK; cfg.emit = cap_emit;
+    cfg.resolve_buffer = mock_resolve; cfg.copy_frame = mock_copy; cfg.put_buffer = mock_putbuf;
+    cfg.note = cap_note;
+    g_notes = 0; ereset();
+    return aw_engine_create(&cfg);
+}
+/* the 48 bytes of Apple's driver: size, 'vtpv', '-uui', flags 0, UUID, 16 bytes 0 */
+static size_t forget(uint8_t *m, const uint8_t *u) {
+    static const uint8_t h[16] = { 0,0,0,48, 'v','t','p','v', '-','u','u','i', 0,0,0,0 };
+    memset(m, 0, 48); memcpy(m, h, 16); memcpy(m + 16, u, 16);
+    return 48;
+}
+static const uint8_t *uid(unsigned i) { static uint8_t u[16]; memset(u, 0, 16); u[0] = 0xd0; u[1] = (uint8_t)i; u[15] = 1; return u; }
+static int32_t opendec(aw_engine *e, unsigned i) { uint8_t m[512]; ereset(); return aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uid(i))); }
+static int32_t open_err(void) { aw_msg_view v; int32_t x = 1; if (g_ne == 1 && e_type(0, &v) == AW_PARSE_OK && v.type == AW_MSG_PDEC) aw_get_s32(&v, AW_KEY_ERR, &x); return x; }
+/* rels boxes in the capture; *id = the last one's only id */
+static int rels_seen(uint64_t *id) {
+    int n = 0; uint64_t ids[8]; unsigned k = 0;
+    for (int i = 0; i < g_ne && i < MAXE; i++)
+        if (e_is_rels(i)) { n++; if (aw_rels_read(g_e[i], g_el[i], ids, 8, &k) == AW_PARSE_OK && k == 1 && id) *id = ids[0]; }
+    return n;
+}
+/* a started session; frames: 0 none, 1 its Dbuf is out, 2 its Demt is out (surface `map`) */
+static void upto(aw_engine *e, unsigned i, int state, uint64_t map) {
+    uint8_t m[512]; const uint8_t au[8] = { 0,0,0,4, 0x65, 1, 2, 3 };
+    opendec(e, i);
+    aw_engine_deliver(e, m, build_dsta(m, uid(i)));
+    if (state >= 1) aw_engine_deliver(e, m, build_dfrm_n(m, uid(i), 40, 801, au, sizeof au));
+    if (state >= 2) aw_engine_deliver(e, m, build_dbuf_reply(m, uid(i), map));
+    ereset();
+}
+static void test_places(void) {
+    uint8_t m[512], ok[2048]; size_t okn; aw_msg_view v; uint64_t id = 0;
+    printf("-- VIDEO-SESSION-LEAK-16 --\n");
+
+    /* VSL-01: a full table is answered, and its reply differs from a good one in ,err alone */
+    aw_engine *e = mk_note();
+    for (unsigned i = 0; i < 16; i++) CHECK(opendec(e, i) == AW_NOERR && open_err() == 0, "VSL-01: open %u", i);
+    CHECK(g_notes == 0, "VSL-01: no line while there are places");
+    okn = g_el[0]; memcpy(ok, g_e[0], okn);
+    CHECK(opendec(e, 16) == AW_NOERR && g_ne == 1 && open_err() == -12913, "VSL-01: the 17th: status 0, a reply, ,err -12913 (got %d)", open_err());
+    {
+        int at = -1, diff = 0;
+        CHECK(e_type(0, &v) == AW_PARSE_OK && !memcmp(v.uuid, uid(16), 16) && v.reply_id == 7 && (v.flags & AW_FLAG_HOST_REPLY), "VSL-01: it answers that request");
+        for (size_t k = 48; k < okn && okn == g_el[0]; k++) if (ok[k] != g_e[0][k]) { diff++; if (at < 0) at = (int)k; }
+        CHECK(okn == g_el[0] && diff && diff <= 4 && at >= 48, "VSL-01: ,ver and ,hin as in a good reply (%d bytes differ from %d)", diff, at);
+    }
+    CHECK(aw_engine_deliver(e, m, build_dsta(m, uid(16))) == AW_ERR_UNKNOWN_UUID, "VSL-01: a refused UUID has no session");
+    CHECK(g_notes == 1 && strstr(g_note[0], "16") != NULL, "VSL-02: one line names the limit (%d: %s)", g_notes, g_notes ? g_note[0] : "");
+    for (unsigned i = 17; i < 116; i++) opendec(e, i);
+    CHECK(g_notes == 7, "VSL-02: 100 refusals: lines at 1 2 4 8 16 32 64 (got %d)", g_notes);
+
+    /* VSL-03: the guest's bare -uui frees the place; again, and for an unknown UUID: 0 */
+    ereset();
+    CHECK(aw_engine_deliver(e, m, forget(m, uid(3))) == AW_NOERR && aw_engine_open_sessions(e) == 15 && g_ne == 0, "VSL-03: -uui closes, silently");
+    CHECK(aw_engine_deliver(e, m, forget(m, uid(3))) == AW_NOERR && aw_engine_deliver(e, m, forget(m, uid(200))) == AW_NOERR &&
+          aw_engine_open_sessions(e) == 15, "VSL-03: an unknown UUID is 0");
+    CHECK(opendec(e, 200) == AW_NOERR && open_err() == 0, "VSL-03: the place is free again");
+    ereset();
+    CHECK(aw_engine_reset(e) == 16 && aw_engine_open_sessions(e) == 0 && g_ne == 0, "VSL-04: a reset closes all 16, silently");
+    CHECK(aw_engine_reset(e) == 0 && opendec(e, 0) == AW_NOERR && open_err() == 0, "VSL-04: and they open again");
+    aw_engine_destroy(e);
+
+    /* VSL-05: a dead client in each state of a picture: every surface is named exactly once */
+    e = mk_note();
+    upto(e, 1, 1, 0); aw_engine_deliver(e, m, forget(m, uid(1)));
+    CHECK(rels_seen(NULL) == 0, "VSL-05: Dbuf unanswered: no surface yet");
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(1), 0x7100)) == AW_ERR_UNKNOWN_UUID && rels_seen(&id) == 1 && id == 0x7100,
+          "VSL-05: the late lend goes back at once (%d, %#llx)", rels_seen(NULL), (unsigned long long)id);
+    g_putbuf_calls = g_close_calls = 0;
+    upto(e, 2, 2, 0x7200); aw_engine_deliver(e, m, forget(m, uid(2)));
+    CHECK(rels_seen(&id) == 1 && id == 0x7200 && g_putbuf_calls == 1 && g_close_calls == 1, "VSL-05: Demt unanswered: its surface goes back with the close");
+    CHECK(aw_engine_deliver(e, m, build_demt_reply(m, uid(2))) == AW_ERR_UNKNOWN_UUID && rels_seen(NULL) == 1, "VSL-05: a late Demt reply adds none");
+    upto(e, 3, 2, 0x7300);
+    aw_engine_deliver(e, m, build_demt_reply(m, uid(3))); aw_engine_deliver(e, m, forget(m, uid(3)));
+    CHECK(rels_seen(&id) == 1 && id == 0x7300, "VSL-05: picture done, then closed: one rels");
+
+    /* VSL-06: refused lends */
+    upto(e, 4, 2, 0x7400);
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0x7400)) == AW_ERR_MALFORMED && rels_seen(NULL) == 0,
+          "VSL-06: the same surface twice: its picture still holds it");
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0x7401)) == AW_ERR_MALFORMED && rels_seen(&id) == 1 && id == 0x7401,
+          "VSL-06: another surface nobody asked for goes back");
+    aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0));
+    CHECK(rels_seen(NULL) == 1, "VSL-06: no surface, no rels");
+    aw_engine_deliver(e, m, build_demt_reply(m, uid(4)));
+    CHECK(rels_seen(&id) == 2 && id == 0x7400, "VSL-06: the picture's own rels follows its Demt");
+
+    /* VSL-07: a reset in each state: nothing is sent, buffers and decoders are given back */
+    upto(e, 5, 1, 0); upto(e, 6, 2, 0x7600);
+    g_putbuf_calls = g_close_calls = 0;
+    CHECK(aw_engine_reset(e) == 3 && g_ne == 0 && g_putbuf_calls == 1 && g_close_calls == 3, "VSL-07: silent; buffers %d, decoders %d", g_putbuf_calls, g_close_calls);
+    aw_engine_destroy(e);
+    e = mk_note(); upto(e, 7, 2, 0x7700); aw_engine_destroy(e);
+    CHECK(g_ne == 0, "VSL-08: the end of the engine sends nothing");
+}
+
 int main(void) {
     test_sbuf();
     test_listlike_routing();
@@ -1045,6 +1153,7 @@ int main(void) {
     test_lend_failure();
     test_p1_decode_ahead();
     test_sync_wait_report();
+    test_places();
     if (g_fail) { printf("FAILED: %d check(s)\n", g_fail); return 1; }
     printf("OK: all aw_session checks passed\n");
     return 0;

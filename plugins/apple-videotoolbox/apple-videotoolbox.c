@@ -835,6 +835,18 @@ static void set64_part(uint64_t *field, unsigned byte, size_t w, uint64_t val)
     *field = f;
 }
 
+/* The guest's driver is gone (QEMU's reset, or status 0 written by the driver that starts): its messages go first, so that
+ * nothing reaches its queue, then its sessions (VIDEO-SESSION-LEAK-16). Called under d->m. */
+static void vt_end_sessions(vt_dev *d, const char *why)
+{
+    d->pend_head = d->pend_count = 0;
+    const unsigned n = d->worker_on ? vt_worker_reset(&d->worker, d->quiesced) : aw_engine_reset(d->engine);
+    if (n) vt_log(d, 1, "%s: closed %u video session%s the guest had left open", why, n, n == 1 ? "" : "s");
+}
+
+/* The engine's own lines (cfg.note). */
+static void vt_note(void *ctx, const char *line) { vt_log((vt_dev *)ctx, 1, "%s", line); }
+
 /* Common-config register file (virtio_pci_common_cfg). off is within [0,0x40). */
 static void vt_common_cfg(vt_dev *d, uint64_t off, char *buf, size_t n, bool wr)
 {
@@ -856,7 +868,7 @@ static void vt_common_cfg(vt_dev *d, uint64_t off, char *buf, size_t n, bool wr)
         break;
     case 0x10: if (wr) d->msix_config = (uint16_t)v; else RD(d->msix_config); break;
     case 0x12: RD(VT_QUEUES); break;                       /* num_queues (RO) */
-    case 0x14: if (wr) { d->device_status = (uint8_t)v; if (!v) { d->needs_reset = 0; d->isr = 0; } } else RD(d->device_status); break;
+    case 0x14: if (wr) { d->device_status = (uint8_t)v; if (!v) { d->needs_reset = 0; d->isr = 0; vt_end_sessions(d, "device status 0"); } } else RD(d->device_status); break;
     case 0x15: RD(d->config_generation); break;            /* config_generation (RO) */
     case 0x16: if (wr) { if (v < VT_QUEUES) d->queue_select = (uint16_t)v; } else RD(d->queue_select); break;
     case 0x18: if (wr && vq) { if (v && v <= VTPV_VQ_MAX_SIZE) vq->size = (uint16_t)v; } else RD(vq ? vq->size : 0); break;
@@ -1293,6 +1305,7 @@ static int vt_setup(vfu_ctx_t *ctx, const char *args, const qdp_host_env *env,
         cfg.copy_frame = vt_copy_frame;
         cfg.put_buffer = vt_put_buffer;
         cfg.buf_ctx = d;
+        cfg.note = vt_note; cfg.note_ctx = d;
         /* VT-DECODE-WORKER: on with a decoding backend (vt_worker_wanted); `worker=0` / `worker=1` decide explicitly. */
         {
             int nv = d->nvdec != NULL;
@@ -1446,8 +1459,7 @@ static int vt_reset(void *priv, vfu_reset_type_t type)
     d->msix_config = VT_MSIX_NO_VECTOR;
     d->isr = 0;
     pvg_irq_line_reset(&d->line);       /* INTx starts again from the client's enable */
-    d->pend_head = d->pend_count = 0;   /* drop any undelivered host->guest backlog */
-    if (d->worker_on) vt_worker_discard(&d->worker); /* quiesced: no job is running */
+    vt_end_sessions(d, "device reset"); /* with the undelivered host->guest backlog and the queued jobs */
     for (i = 0; i < VT_QUEUES; i++) {
         vtpv_virtq *vq = &d->queues[i];
         vq->ready = 0; vq->desc = vq->avail = vq->used = 0;

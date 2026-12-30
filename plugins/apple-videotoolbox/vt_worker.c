@@ -122,6 +122,14 @@ void vt_worker_discard(vt_worker *w)
     pthread_cond_broadcast(&w->done);
 }
 
+unsigned vt_worker_reset(vt_worker *w, int quiesced)
+{
+    const unsigned n = aw_engine_reset(w->e);
+    vt_worker_discard(w);
+    while (!quiesced && w->running && aw_engine_jobs(w->e)) vt_worker_wait(w);
+    return n;
+}
+
 void vt_worker_stop(vt_worker *w)
 {
     if (!w || !w->running) return;
