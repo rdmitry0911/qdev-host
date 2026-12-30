@@ -2513,8 +2513,7 @@ int main(int argc, char **argv)
         snprintf(vs, sizeof(vs), "%s/121-gpu0r/dev.sock", dir);
         bool sock121 = wait_path(vs, 3000);
         L = latched_run("121", NULL, "panel take", "ph35");
-        for (double tw = now_ms(); M->holder != p121 && now_ms() - tw < 3000;) usleep(20000);
-        usleep(100000);
+        (void)wait_owner("121\n", 8000);           /* the take is over once the record names it */
         check_latched(&L, "PH-35", "start's take", "standby", sock121);
         check(M->holder == p121 && M->scan == p121 && !strcmp(status("121"), "owner") && !strcmp(owner(), "121\n"),
               "PH-35 then the start holds the panel: master %d (121 is %d), scan %d, display-owner '%s'", M->holder, p121,
@@ -2527,8 +2526,7 @@ int main(int argc, char **argv)
         snprintf(vs, sizeof(vs), "%s/127-gpu0r/dev.sock", dir);
         bool sock127 = wait_path(vs, 3000);
         L = latched_run("127", NULL, "panel take", "ph57b");
-        for (double tw = now_ms(); M->holder != p127 && now_ms() - tw < 3000;) usleep(20000);
-        usleep(100000);
+        (void)wait_owner("127\n", 8000);
         check_latched(&L, "PH-57b", "start's present (SETCRTC)", "standby", sock127);
         check(L.entered && M->holder == p127 && M->scan == p127 && !strcmp(status("127"), "owner") &&
               !strcmp(owner(), "127\n"), "PH-57b then the start holds the panel (entered %d): master %d (127 is %d), "
@@ -2599,8 +2597,7 @@ int main(int argc, char **argv)
         char gone_r[PANEL_REPLY_MAX];
         async_result(gone, gone_r, sizeof(gone_r));
         latch_open();
-        for (double tw = now_ms(); M->holder != p120 && now_ms() - tw < 3000;) usleep(20000);
-        usleep(100000);
+        (void)wait_owner("120\n", 8000);
         check(ent && !strcmp(gone_r, "(no answer)") && M->holder == p120 && !strcmp(status("120"), "owner") &&
               !strcmp(owner(), "120\n"), "PH-38b a client gone during the take ('%s'): master %d (120 is %d), status %s, "
               "display-owner '%s'", gone_r, M->holder, p120, status("120"), owner());
@@ -2636,8 +2633,8 @@ int main(int argc, char **argv)
         log_to[0] = 0;
         with_mode64 = false;
         snprintf(vs, sizeof(vs), "%s/125-gpu0r/dev.sock", dir);
-        bool up125 = wait_answer("125", "gpu0r") && wait_path(vs, 3000);
-        for (double tw = now_ms(); M->holder != p125 && now_ms() - tw < 3000;) usleep(20000);
+        /* the record: the start's take is over (as PH-13), so the latch below meets the guest's mode set, not its own */
+        bool up125 = wait_answer("125", "gpu0r") && wait_path(vs, 3000) && wait_owner("125\n", 8000);
         bool held125 = M->holder == p125;
         latch_arm(p125, KP_LATCH_SETCRTC);
         snprintf(wlog, sizeof(wlog), "%s/ph50-scanout.log", dir);
@@ -2696,8 +2693,7 @@ int main(int argc, char **argv)
         log_to[0] = 0;
         with_mode64 = false;
         snprintf(vs, sizeof(vs), "%s/128-gpu0r/dev.sock", dir);
-        bool up128 = wait_answer("128", "gpu0r") && wait_path(vs, 3000);
-        for (double tw = now_ms(); M->holder != p128 && now_ms() - tw < 3000;) usleep(20000);
+        bool up128 = wait_answer("128", "gpu0r") && wait_path(vs, 3000) && wait_owner("128\n", 8000);   /* as 125 */
         bool held128 = M->holder == p128;
         latch_arm(p128, KP_LATCH_SETCRTC);
         snprintf(wlog128, sizeof(wlog128), "%s/ph50n-scanout.log", dir);
