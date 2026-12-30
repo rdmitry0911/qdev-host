@@ -1,6 +1,6 @@
 #!/bin/bash
 # L178 OUTPUT-ON-DEMAND: build and run tools/output-on-demand-test.c (production qdev-host.c: Display1 server, control
-# socket, dumps, panel transitions; kms-sink.c on the DRM doubles of tools/kms-panel-test.c) in front of a qdp v7 plugin
+# socket, dumps, panel transitions; kms-sink.c on the DRM doubles of tools/kms-panel-test.c) in front of a qdp v8 plugin
 # double.  Linked as tools/run-display1-slot-test.sh links its harness.  No plugin, device, guest or monitor.
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail

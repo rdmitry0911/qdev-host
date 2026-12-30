@@ -384,7 +384,7 @@ typedef struct PvgScanout {
     uint64_t settle_log_count;   /* receipt lines of returned destinations (rate-limited) */
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
-    /* L178 OUTPUT-ON-DEMAND (qdp v7 output_wanted, under lock).  unwatched: the host said that nobody takes port 0's
+    /* L178 OUTPUT-ON-DEMAND (qdp v8 output_wanted, under lock).  unwatched: the host said that nobody takes port 0's
      * picture: the guest's new-frame signals start no copy; output_skipped counts them.  wakes: how often somebody came
      * after nobody.  A copy remembers the value it began under (PvgFrameJob.wake, owed_wake with owed_frame, begun_wake:
      * the last copy begun), and its pixels take it to the front (front_wake; 0: a black mode surface, or a picture whose

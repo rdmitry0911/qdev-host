@@ -393,10 +393,11 @@ static struct {
 static struct {
     bool (*get_cursor_port)(void *, uint32_t, qdp_cursor *);
 } v6;
-/* v7 fields (L178 OUTPUT-ON-DEMAND), likewise zero for an older plugin */
+/* v8 fields (L178 OUTPUT-ON-DEMAND; both or none), likewise zero for an older plugin */
 static struct {
     int (*output_wanted)(void *, uint32_t, bool);
-} v7;
+    bool (*get_scanout_state)(void *, qdp_scanout *, qdp_scanout_state *);
+} v8;
 
 /* counters shown by SIGUSR2/--stats-interval and the control socket "stats";
  * the irq ones are bumped from plugin threads (atomics) */
@@ -613,7 +614,13 @@ static void adopt_plugin_ops(const qdp_device_ops *o)
     if (abi >= 4) { v2.reload = ops->reload; v2.backend_report = ops->backend_report; }
     if (abi >= 5) v5.get_scanout_port = ops->get_scanout_port;
     if (abi >= 6) v6.get_cursor_port = ops->get_cursor_port;
-    if (abi >= 7) v7.output_wanted = ops->output_wanted;
+    if (abi >= 8 && ops->output_wanted && ops->get_scanout_state) {
+        v8.output_wanted = ops->output_wanted; v8.get_scanout_state = ops->get_scanout_state;
+    }
+}
+static bool plugin_abi_known(uint32_t v)
+{
+    return v >= QDP_ABI_VERSION_MIN && v <= QDP_ABI_VERSION && v != QDP_ABI_VERSION_VOID;
 }
 
 static void load_plugin(void)
@@ -623,8 +630,9 @@ static void load_plugin(void)
     qdp_plugin_v1_fn fn = (qdp_plugin_v1_fn)dlsym(h, QDP_PLUGIN_SYMBOL);
     if (!fn) { LOG("%s: no %s symbol", opt.plugin, QDP_PLUGIN_SYMBOL); host_log_exit(1); }
     const qdp_device_ops *o = fn();
-    if (!o || o->abi_version < QDP_ABI_VERSION_MIN || o->abi_version > QDP_ABI_VERSION) {
-        LOG("%s: ABI %u, host supports %u..%u", opt.plugin, o ? o->abi_version : 0, QDP_ABI_VERSION_MIN, QDP_ABI_VERSION);
+    if (!o || !plugin_abi_known(o->abi_version)) {
+        LOG("%s: ABI %u, host supports %u..%u without %u", opt.plugin, o ? o->abi_version : 0, QDP_ABI_VERSION_MIN,
+            QDP_ABI_VERSION, QDP_ABI_VERSION_VOID);
         host_log_exit(1);
     }
     adopt_plugin_ops(o);
@@ -819,14 +827,17 @@ static uint64_t slot_cursor_drops;                        /* L152: cursor_change
 static void disp_presented(uint64_t seq);
 static bool ctl_shots_pending(void);
 
-/* L178 OUTPUT-ON-DEMAND (qdp v7): port 0's picture is copied to host memory only while somebody takes it: a Display1
+/* L178 OUTPUT-ON-DEMAND (qdp v8): port 0's picture is copied to host memory only while somebody takes it: a Display1
  * listener, the --kms panel (held, or a transition of it under way), a screendump or SIGUSR1 dump that waits.
  * output_by() is the one place that says who does; output_update() tells the plugin when "nobody" becomes "somebody"
  * and back: before every wait of the main loop (output_source), and wherever somebody who came would be given something.
- * From "somebody" on the display waits until a picture was fetched whose copy began after it (out.waiting): the plugin
- * is asked before each fetch and, for a copy that failed, every OUTPUT_ASK_MS.  Meanwhile a viewer is sent nothing, a
+ * From "somebody" on the display waits (out.waiting) until a picture whose copy began after it was fetched, mapped and
+ * delivered.  Only what comes with the fetched buffer says that it is that one (qdp_scanout_state); it ends the wait, no
+ * answer of the plugin does.  Every OUTPUT_ASK_MS the plugin is asked, whether or not the scanout may be fetched now: a
+ * copy that failed is made again, a stopped device is noticed, and a picture that is ready is fetched, also without its
+ * frame_ready() (it was not seen yet, or the picture could not be mapped before).  Meanwhile a viewer is sent nothing, a
  * panel take stands at its beginning, a dump waits.  After OUTPUT_WAIT_MS, or from a stopped device, the viewers and
- * the panel get what there is (out.late), and the current picture as soon as it comes; a dump, each with an
+ * the panel get what there is (out.late, once), and the current picture as soon as it can be had; a dump, each with an
  * OUTPUT_WAIT_MS of its own, fails.  Whoever comes while the pictures are copied anyway gets what he always got.
  * Main loop only. */
 enum { OUT_VIEWER = 1, OUT_PANEL = 2, OUT_DUMP = 4, OUT_START = 8 };
@@ -836,7 +847,7 @@ static struct {
     bool ready;                    /* the plugin copies on demand; false: every frame, whoever takes it */
     bool waiting, late;
     bool stopped;                  /* the plugin's last answer: the device makes no pictures */
-    bool unmapped;                 /* the picture was fetched but not mapped: fetched again without a frame_ready() */
+    uint64_t early;                /* the last publication delivered without its frame_ready(), which may follow; 0: none */
     unsigned by;                   /* who took it at the last update (OUT_*); OUT_START: the plugin's initial state */
     double t0;                     /* waiting since */
     guint tick;
@@ -852,9 +863,14 @@ static bool output_awaited(void);
 
 static void *disp_mmap(void *ud, int fd, size_t aligned, size_t len)
 {
+    static int said;               /* L178: tried again and again: one line for the same error in a row */
     (void)ud;
     uint8_t *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, aligned);
-    if (m == MAP_FAILED) { LOG("mmap scanout: %s", strerror(errno)); return NULL; }
+    if (m == MAP_FAILED) {
+        if (errno != said) { said = errno; LOG("mmap scanout: %s", strerror(said)); }
+        return NULL;
+    }
+    said = 0;
     return m;
 }
 static void disp_munmap(void *ud, void *base, size_t len) { (void)ud; munmap(base, len); }
@@ -931,9 +947,14 @@ static bool disp_set_mode(const qdp_scanout *now)
         }
         return false;
     }
+    const qdp_scanout was = disp.cur;
     disp_unmap();
     disp.cur = *now;
-    if (now->enabled && !disp_map(now)) disp.cur.enabled = false;
+    if (now->enabled && !disp_map(now)) {
+        disp.cur.enabled = false;
+        /* L178: again not mapped: the sinks were told */
+        if (!was.enabled && was.width == now->width && was.height == now->height) return true;
+    }
     LOG("scanout %s %ux%u stride %u fmt 0x%x", disp.cur.enabled ? "on" : "off",
         now->width, now->height, now->stride, now->pixman_format);
     disp_notify_scanout();
@@ -1009,19 +1030,26 @@ static gboolean disp_tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-/* plugin damage path (QDP_F_PLUGIN_DAMAGE): one batch of frame_ready() calls.  false: no scanout, or it was not mapped */
-static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+/* plugin damage path (QDP_F_PLUGIN_DAMAGE): the scanout to the sinks, after a batch of frame_ready() calls (its seq) or
+ * without one (L178).  false: no scanout, or it was not mapped: nothing was delivered.  *st: what was fetched; a plugin
+ * before v8 does not say it: the batch's seq, not fresh */
+static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, qdp_scanout_state *st)
 {
     qdp_scanout now;
-    hstat.frames++;
-    if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
+    *st = (qdp_scanout_state){ .seq = seq };
+    if (v8.get_scanout_state) {
+        if (!v8.get_scanout_state(priv, &now, st)) return false;
+        if (!out.waiting && out.early && st->seq == out.early) return true;   /* its frame_ready(), after the delivery */
+    } else if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
     if (disp_set_mode(&now)) full = true;
-    if (!disp.cur.enabled) return !now.enabled;
+    if (now.enabled && !disp.cur.enabled) return false;
+    hstat.frames++;
+    if (!now.enabled) return true;
     uint32_t W = disp.cur.width, H = disp.cur.height;
     if (full) { x0 = 0; y0 = 0; x1 = W; y1 = H; }
     x1 = MIN(x1, W); y1 = MIN(y1, H);
     if (x0 < x1 && y0 < y1) disp_feed(x0, y0, x1 - x0, y1 - y0);
-    disp_presented(seq);
+    disp_presented(st->seq);
     return true;
 }
 
@@ -1819,7 +1847,7 @@ static int host_ui_info(uint32_t w, uint32_t h, uint16_t wmm, uint16_t hmm, cons
  * Line protocol on a unix stream socket, one reply line per command, for test
  * harnesses (QMP screendump cannot see the display of an external device):
  *   screendump FILE  wait for the next presented frame (at most 1 s), write the
- *                    scanout as PPM P6 -> "ok <seq> <w>x<h>".  L178 (plugin ABI v7), when no pictures were copied until
+ *                    scanout as PPM P6 -> "ok <seq> <w>x<h>".  L178 (plugin ABI v8), when no pictures were copied until
  *                    now: it waits for the guest's current one, at most 3 s, else "err no current picture: ..."
  *   frame            -> "ok <seq> <w>x<h> stride <n> format 0x<pixman>" or "ok <seq> off"
  *   stats            -> "ok key=value ..."; L178 OUTPUT-ON-DEMAND: output=on|idle|always (every frame copied to host
@@ -3901,7 +3929,7 @@ static void output_update(void)
     const unsigned by = output_by(), was = out.by;
     out.by = by;
     if (!by == !was) return;
-    const int r = v7.output_wanted(priv, 0, by != 0);
+    const int r = v8.output_wanted(priv, 0, by != 0);
     if (r == QDP_OUTPUT_ALWAYS || r == -ENOTSUP) {
         LOG("output: the plugin copies every frame to host memory, taken or not");
         out.ready = false;
@@ -3909,8 +3937,8 @@ static void output_update(void)
     }
     if ((by | was) & ~OUT_DUMP)
         LOG("output: %s", by ? "taken" : "nobody takes the picture: not copied to host memory");
-    out.waiting = by && r != QDP_OUTPUT_FRESH;
-    out.late = out.unmapped = false;
+    out.waiting = by != 0;
+    out.late = false;
     out.stopped = r == -ESHUTDOWN;
     if (!out.waiting) return;
     out.waits++;
@@ -3919,11 +3947,12 @@ static void output_update(void)
 }
 /* whoever takes the picture is shown nothing yet */
 static bool output_awaited(void) { output_update(); return out.waiting && !out.late; }
-/* the plugin, asked (again): whether its scanout has the picture that is waited for */
-static bool output_fresh(void)
+/* the plugin, asked again while the picture is waited for: whether it is ready.  A look only: nothing is fetched, and
+ * what a fetch then brings may be something newer */
+static bool output_look(void)
 {
     if (!out.waiting) return false;
-    const int r = v7.output_wanted(priv, 0, true);
+    const int r = v8.output_wanted(priv, 0, true);
     out.stopped = r == -ESHUTDOWN;
     return r == QDP_OUTPUT_FRESH;
 }
@@ -3946,11 +3975,13 @@ static void output_end(void)
     if (out.usr1) { out.usr1 = false; usr1_dump(); }
     ctl_shots_answer();
 }
-/* it did not come in time, or it will not come.  While the fetch is shut (a flip up to its vblank, a transition, a
- * viewer's reply) it may be there already: as long again */
-static void output_overdue(void)
+/* nothing may be fetched now: a flip up to its vblank, a transition, a viewer's reply */
+static bool output_held(void) { return disp_fetch_shut() || port0_listener_held(); }
+/* it did not come in time, or it will not come.  Only one that is ready and may not be fetched is waited for as long
+ * again */
+static void output_overdue(bool ready)
 {
-    const double t = now_s() - (disp_fetch_shut() || port0_listener_held() ? 2 : 1) * OUTPUT_WAIT_MS / 1e3;
+    const double t = now_s() - (ready && output_held() ? 2 : 1) * OUTPUT_WAIT_MS / 1e3;
     const char *why = out.stopped ? "the device is stopped" : "it was not copied in time";
     if (!out.late && (out.stopped || out.t0 <= t)) {
         out.late = true;
@@ -3971,13 +4002,15 @@ static void output_overdue(void)
         i = (guint)-1;
     }
 }
+static void disp_fetch(bool ready);
 /* while it waits */
 static gboolean output_tick(gpointer data)
 {
     (void)data;
     output_update();
-    disp_take_frame();                             /* asks the plugin again */
-    if (out.waiting) output_overdue();
+    const bool ready = output_look();
+    disp_fetch(ready);
+    if (out.waiting) output_overdue(ready);
     if (out.waiting) return G_SOURCE_CONTINUE;
     out.tick = 0;
     return G_SOURCE_REMOVE;
@@ -4001,7 +4034,7 @@ static void output_start(void)
 {
     const char *e = getenv("QDEV_HOST_OUTPUT_ALWAYS");
     out.by = OUT_START;
-    out.ready = v7.output_wanted && PLUGIN_DAMAGE;
+    out.ready = v8.output_wanted && PLUGIN_DAMAGE;
     if (e && !strcmp(e, "1")) {
         LOG("output: QDEV_HOST_OUTPUT_ALWAYS=1 (test setting): every frame is copied to host memory, taken or not");
         out.ready = false;
@@ -4013,25 +4046,24 @@ static void output_start(void)
 }
 
 /* the batched frame_ready() calls; KMS-ZC-FLIP-01: while a zero-copy flip is in flight they stay batched in hs (latest
- * seq, union of the damage) and disp_fetch_ready() takes them */
-static void disp_take_frame(void)
+ * seq, union of the damage) and disp_fetch_ready() takes them.
+ * L178, ready: the picture that is waited for is there (output_look), so the scanout is fetched without a batch too */
+static void disp_fetch(bool ready)
 {
-    if (disp_fetch_shut() || port0_listener_held()) return;
+    if (output_held()) return;
     pthread_mutex_lock(&hs_lock);
     bool frame = hs.frame, full = hs.full;
     uint64_t seq = hs.seq; uint32_t x0 = hs.x0, y0 = hs.y0, x1 = hs.x1, y1 = hs.y1;
     hs.frame = hs.full = false;
     pthread_mutex_unlock(&hs_lock);
-    /* L178: asked after the batch was taken: the frame_ready() of a picture that gets there later is still to come */
-    const bool fresh = output_fresh();
-    if (frame || (fresh && out.unmapped && !out.late)) {
-        if (PLUGIN_DAMAGE) {
-            const bool got = disp_frame(seq, full || out.waiting, x0, y0, x1, y1);
-            out.unmapped = fresh && !got;
-            if (fresh && got) output_end();
-        } else DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE");
-    }
+    if (!frame && !ready) return;
+    if (!PLUGIN_DAMAGE) { DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE"); return; }
+    qdp_scanout_state st;
+    if (!disp_frame(seq, full || out.waiting, x0, y0, x1, y1, &st)) return;
+    if (!frame) out.early = st.seq;
+    if (out.waiting && st.fresh) output_end();
 }
+static void disp_take_frame(void) { disp_fetch(false); }
 
 static void slots_take_frames(void);
 static void slots_take_cursors(void);

@@ -2520,7 +2520,7 @@ static void pvg_output_fresh_call(void *opaque)
     pvg_schedule_start_bh(opaque, PVG_INGRESS_FRAME_SIGNAL, pvg_output_fresh_bh, opaque, pvg_start_discard_none);
 }
 
-/* qdp v7 output_wanted (qdp.h), host main loop: port 0 only; a slot's frames are always copied (pvg_slot_kick).  The
+/* qdp v8 output_wanted (qdp.h), host main loop: port 0 only; a slot's frames are always copied (pvg_slot_kick).  The
  * plugin's own frame diagnostics (pvg_frame_diagnostics) read every picture: with one of them set all are copied. */
 static int pvg_output_wanted(void *priv, uint32_t port, bool wanted)
 {
@@ -5575,7 +5575,9 @@ static int pvg_reset(void *priv, vfu_reset_type_t type)
     return 0;
 }
 
-static bool pvg_get_scanout(void *priv, qdp_scanout *out)
+/* qdp v8 get_scanout_state: the buffer, its publication's number and whether it is the picture the host waits for (L178:
+ * front_wake), all of one moment: a new mode or a newer frame is before all three or after them */
+static bool pvg_get_scanout_state(void *priv, qdp_scanout *out, qdp_scanout_state *state)
 {
     PvgState *s = priv;
     PvgScanout *sc = &s->scan;
@@ -5583,7 +5585,10 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     uint32_t last = 0;
 
     memset(out, 0, sizeof(*out));
+    memset(state, 0, sizeof(*state));
     pthread_mutex_lock(&sc->lock);
+    state->seq = sc->seq;
+    state->fresh = sc->front_wake == sc->wakes;
     out->fd = sc->fd;
     /* DISP-SLEEP-HANDLER-01 R3: an asleep display has no surface (pvg_display_sleep); custody stays as fetched. */
     if (sc->front >= 0 && sc->width && sc->height && !sc->sleeping) {
@@ -5608,6 +5613,13 @@ static bool pvg_get_scanout(void *priv, qdp_scanout *out)
     pthread_mutex_unlock(&sc->lock);
     pvg_scanout_log_freed(s, freed, last);
     return true;
+}
+
+static bool pvg_get_scanout(void *priv, qdp_scanout *out)
+{
+    qdp_scanout_state state;
+
+    return pvg_get_scanout_state(priv, out, &state);
 }
 
 /* D-CURSOR-1X-EDGE (apple-virgl L61, UVG-CURSOR-SPACE-01), host main loop: the display mode the PG cursor position is
@@ -8731,7 +8743,8 @@ static const qdp_device_ops ops = {
     .display_detach = pvg_display_detach,
     .get_scanout_port = pvg_get_scanout_port,            /* qdp v5 (L118 U6b-1) */
     .get_cursor_port = pvg_get_cursor_port,              /* qdp v6 (L152 DISP-SLOT-CURSOR-01) */
-    .output_wanted = pvg_output_wanted,                  /* qdp v7 (L178 OUTPUT-ON-DEMAND) */
+    .output_wanted = pvg_output_wanted,                  /* qdp v8 (L178 OUTPUT-ON-DEMAND) */
+    .get_scanout_state = pvg_get_scanout_state,
 };
 
 __attribute__((visibility("default")))

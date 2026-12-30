@@ -233,7 +233,7 @@ display-verb-test: $(VFU_DEP) dbus/dbus-display1.h
 display1-slot-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-display1-slot-test.sh
 # L178 OUTPUT-ON-DEMAND: port 0's picture only while a viewer, the panel or a dump takes it (production qdev-host.c before
-# a qdp v7 plugin double, the Display1 client above and the DRM doubles)
+# a qdp v8 plugin double, the Display1 client above and the DRM doubles)
 .PHONY: output-on-demand-test
 output-on-demand-test: $(VFU_DEP) dbus/dbus-display1.h
 	VFU_PREFIX=$(VFU_PREFIX) tools/run-output-on-demand-test.sh
@@ -498,7 +498,7 @@ uniq-vgpu-slot-export-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-slot-export-test needs QMETAL_INCLUDE" >&2; exit 1; }
 	QMETAL_SOURCE=$(QMETAL_INCLUDE)/.. VFU_PREFIX=$(VFU_PREFIX) plugins/uniq-vgpu/run_slot_export_test.sh
 # L178 OUTPUT-ON-DEMAND: production uniq-vgpu.c as the maker of port 0's picture, told by the host whether anybody takes
-# it (qdp v7 output_wanted), before QMetal and host doubles.
+# it (qdp v8 output_wanted), before QMetal and host doubles.
 .PHONY: uniq-vgpu-output-wanted-test
 uniq-vgpu-output-wanted-test: $(VFU_DEP)
 	@test -n "$(QMETAL_INCLUDE)" || { echo "uniq-vgpu-output-wanted-test needs QMETAL_INCLUDE" >&2; exit 1; }

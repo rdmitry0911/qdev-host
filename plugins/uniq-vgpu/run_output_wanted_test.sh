@@ -1,6 +1,6 @@
 #!/bin/bash
 # L178 OUTPUT-ON-DEMAND: the production uniq-vgpu.c as the maker of port 0's picture, told by the host whether anybody
-# takes it (qdp v7 output_wanted).  QMetal's display calls and the host's frame_ready are boundary doubles; no GPU.
+# takes it (qdp v8 output_wanted).  QMetal's display calls and the host's frame_ready are boundary doubles; no GPU.
 # QMETAL_SOURCE is a QMetal tree whose include/ matches this plugin (e.g. main).
 # SPDX-License-Identifier: LicenseRef-osxpve-binary
 set -euo pipefail

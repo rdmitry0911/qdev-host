@@ -3,21 +3,25 @@
  *
  * Production code under test: qdev-host.c compiled in (through tools/display1-slot-test.c, whose Display1 client - a
  * forked GDBus process -, plugin double's buffers and host start are used), with its Display1 server, control socket,
- * dumps and panel transitions; kms-sink.c on the DRM doubles of tools/kms-panel-test.c.  In front of it a qdp v7 plugin
- * double.  No GPU, guest, monitor or vfio-user: not E2E evidence.
+ * dumps and panel transitions; kms-sink.c on the DRM doubles of tools/kms-panel-test.c.  In front of it a qdp v8 plugin
+ * double. No GPU, guest, monitor or vfio-user: not E2E evidence.
  * The guest is one number, its current frame's pixel value.  The double copies each frame while it is wanted; while it is
  * not, it only counts it.  A copy the host asks for ends when the case says so (copy_end) or after auto_ms.
  *
- * Oracle (not derived from qdev-host.c): qdp.h v7 (output_wanted: false: no frame is copied; true: FRESH, the scanout has
+ * Oracle (not derived from qdev-host.c): qdp.h v8 (output_wanted: false: no frame is copied; true: FRESH, the scanout has
  * a picture whose copy began after somebody came; NOT_YET, a frame_ready follows it; a copy that failed or was discarded
  * is made again when asked again; ALWAYS, every frame is copied whatever the host says; -ENOTSUP the same;
- * -ESHUTDOWN stopped), and the unit's requirement (apple-virgl L178, 2026-12-30): no copy while there is no viewer, no
- * panel in use and no waiting screenshot; when one of them appears, one fresh picture at once, before that viewer gets
+ * -ESHUTDOWN stopped; get_scanout_state: what the fetched buffer is, whatever was answered before), and the unit's
+ * requirement (apple-virgl L178, 2026-12-30): no copy while there is no viewer, no panel in use and no waiting
+ * screenshot; when one of them appears, one fresh picture at once, before that viewer gets
  * its first frame; never an older picture as the current one; a panel take that waits in vain takes the monitor after
  * 3 s all the same and shows what there is; one test-only setting keeps the copy on, and the state is readable (control
  * "stats").  Rulings 20261230T104905Z and T115206Z: each taker has its own deadline (3 s), begun once; what is there is
  * taken before a wait is ended as too long; a dump names its own frame; a picture that could not be mapped is not
- * delivered; a stopped device brings nothing again and again; the log says what the plugin does.
+ * delivered; a stopped device brings nothing again and again; the log says what the plugin does.  Ruling 20261230T130219Z:
+ * a picture is given as the current one only by what came with its buffer; one that is ready is retried until it is
+ * mapped, also after the 3 s, and counts as delivered only then; only a picture proved ready, whose fetch is held, is
+ * waited for longer; a device that stops is noticed whoever holds the fetch.
  *
  *  OD-01 nobody: the plugin is told so once; 100 guest frames: none copied, none fetched; stats output=idle
  *        output_by=none
@@ -58,11 +62,21 @@
  *  OD-23 a plugin that copies every frame for its own diagnostics: stats output=always, and the log never says that
  *        nothing is copied
  *  OD-24 a connected viewer and a still guest: no question to the plugin and no fetch in 1.2 s
- *  OD-25 a take from standby: one mode set, in the guest's mode, one look at the connector, as before v7; the mode set
+ *  OD-25 a take from standby: one mode set, in the guest's mode, one look at the connector, as before v8; the mode set
  *        shows the guest's current frame
  *  OD-27 the same with a panel that may scan the plugin's buffers (zero-copy)
  *  OD-28 "panel take" with a card that hangs (no copy ever ends): after 3..4.5 s the monitor is taken all the same and
  *        shows the last picture there is; with a stopped device within 1 s
+ *  OD-30 a new mode puts its black surface over the picture after "fresh" was said and before the fetch, for a viewer, for
+ *        a dump, and with both announced late: never given as the current picture; that one follows
+ *  OD-31 the picture is in the scanout and its frame_ready has not come when the 3 s are over: given, under its own number;
+ *        the frame_ready that comes then delivers nothing twice
+ *  OD-32 the picture cannot be mapped for over 3 s, a viewer and a panel take wait, the guest is still: the panel is taken
+ *        after 3 s; once it can be mapped both get it, with no new copy or announcement; one frame is counted, not before;
+ *        the tries in between tell the viewer and the log once
+ *  OD-33 the fetch is held throughout.  No picture: 3 s, not longer.  The device stops: noticed within 1 s.  The picture is
+ *        ready: 6 s, then given up
+ *  OD-34 a plugin with the ABI number 7 is not loaded
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define D1S_LIB
 #include "display1-slot-test.c"
@@ -79,10 +93,10 @@ void kpt_vblank(kms_t *k);
 #if QDP_ABI_VERSION >= 7
 #define V7 1
 #else
-#define V7 0                               /* a host before v7: the double can only bring every frame */
+#define V7 0                               /* main before this unit (ABI 6): the double can only bring every frame */
 #endif
 
-/* ------------------------------------------------------------------ the qdp v7 plugin double (port 0) */
+/* ------------------------------------------------------------------ the qdp v8 plugin double (port 0) */
 static struct {
     bool wanted, unable, force, dead;
     uint32_t guest;                        /* the guest's current frame */
@@ -92,9 +106,17 @@ static struct {
     int auto_ms;                           /* a copy ends by itself after so long; < 0: not */
     int fail;                              /* so many copies fail (they end after 10 ms, with nothing) */
     bool stuck;                            /* the guest's own frames are not copied either: no copy ends */
+    bool quiet;                            /* what gets into the scanout is not announced yet: announce() does it */
+    bool cover;                            /* a new mode puts its black surface over the next fresh picture: right after the
+                                            * plugin said "fresh", or right before the fetch of it, whichever is first */
     unsigned brought, copies, told, asked;
     GString *said;                         /* the host's changes of mind: 'F' nobody, 'T' somebody, 'E' refused */
 } o;
+static void announce(void)
+{
+    qdp_frame_info f = { .seq = pp[0].seq };
+    host_ops.frame_ready(host_ops.host, &f);
+}
 static void present(uint32_t v, unsigned wake)   /* a picture into the scanout, announced */
 {
     pport_t *p = &pp[0];
@@ -104,8 +126,8 @@ static void present(uint32_t v, unsigned wake)   /* a picture into the scanout, 
     p->front = buf;
     o.front = wake;
     o.brought++;
-    qdp_frame_info f = { .seq = ++p->seq };
-    host_ops.frame_ready(host_ops.host, &f);
+    p->seq++;
+    if (!o.quiet) announce();
 }
 static void copy_end(void)
 {
@@ -126,6 +148,7 @@ static void new_mode(uint32_t w, uint32_t h)    /* the copy under way is discard
     o.making = 0;
     present(0, 0);
 }
+static void cover(void) { if (o.cover && o.front == o.wakes) { o.cover = false; new_mode(40, 20); } }
 #if V7
 static int d_output_wanted(void *c, uint32_t port, bool w)
 {
@@ -136,14 +159,25 @@ static int d_output_wanted(void *c, uint32_t port, bool w)
     if (o.force) return QDP_OUTPUT_ALWAYS;
     if (!w) return 0;
     if (o.dead) return -ESHUTDOWN;
-    if (o.front == o.wakes) return QDP_OUTPUT_FRESH;
+    if (o.front == o.wakes) { cover(); return QDP_OUTPUT_FRESH; }
     if (o.making == o.wakes) return QDP_OUTPUT_NOT_YET;
     o.making = o.wakes; o.making_v = o.guest;
     o.copies++;
     if (o.fail || o.auto_ms >= 0) g_timeout_add(o.fail ? 10 : (guint)o.auto_ms, copy_end_cb, GUINT_TO_POINTER(o.making));
     return QDP_OUTPUT_NOT_YET;
 }
+#if QDP_ABI_VERSION >= 8
+static bool d_get_scanout_state(void *c, qdp_scanout *s, qdp_scanout_state *st)
+{
+    cover();
+    const bool r = d_get_scanout(c, s);
+    *st = (qdp_scanout_state){ .seq = pp[0].seq, .fresh = o.front == o.wakes };
+    return r;
+}
+#define V7_OPS .output_wanted = d_output_wanted, .get_scanout = d_get_scanout, .get_scanout_state = d_get_scanout_state
+#else                                      /* the third version (experimental ABI 7): the answer and the fetch are two calls */
 #define V7_OPS .output_wanted = d_output_wanted, .get_scanout = d_get_scanout
+#endif
 #else
 #define V7_OPS .get_scanout = d_get_scanout
 #endif
@@ -416,6 +450,137 @@ static int case_unmapped(void)
           "then no question any more (%u): %s", o.asked - k0, q2);
     return done("unmapped");
 }
+/* OD-32: the picture is ready and cannot be mapped before the time is over; then it can, and the guest is still */
+static int case_late_map(void)
+{
+    od_start(&dplugin7, PANEL_STANDBY);
+    client_start();
+    guest_frame(0x00a50001);
+    disp.maps.map = map_or_not;
+    map_fail = 100000;
+    g_autofree char *c0 = viewer("p1");
+    req_t q = ctl_send("panel take");
+    pump(60);
+    const uint64_t f0 = hstat.frames;
+    copy_end();
+    double ms;
+    g_autofree char *r = ctl_wait(q, 1, 8000, &ms);
+    pump(700);
+    g_autofree char *d0 = ask("end\n", "dump");
+    const unsigned c1 = o.copies, b0 = o.brought;
+    const uint64_t f1 = hstat.frames;
+    const int tried = 100000 - map_fail;
+    map_fail = 0;
+    const uint32_t px = panel_px(700);
+    g_autofree char *d1 = ask("end\n", "dump");
+    check(!strncmp(r, "ok taken", 8) && ms >= 2950 && ms < 4500 && !has(d0, "px=00a50001"), "OD-32 the picture cannot be mapped "
+          "for over 3 s: the panel is taken all the same (\"%s\" after %.0f ms), the viewer: %s", r, ms, sent(d0));
+    check(has(d1, "px=00a50001") && px == 0xa50001 && o.copies == c1 && o.brought == b0, "OD-32 it can be mapped now, no new copy "
+          "(%u) and no new announcement (%u): the viewer gets it: %s; the panel too: %06x", o.copies - c1, o.brought - b0, d1, px);
+    check(f1 == f0 && hstat.frames == f0 + 1, "OD-32 only the delivery counts as a frame: %u before it, %u with it",
+          (unsigned)(f1 - f0), (unsigned)(hstat.frames - f0));
+    g_autofree char *log = log_text();
+    check(tried >= 10 && occurrences(d0, "Disable") == 1 && occurrences(log, "scanout off 32x24") == 1 &&
+          occurrences(log, "screen blanked") == 1, "OD-32 tried %d times: the viewer was told once that there is nothing (%u), the "
+          "log says it once (%u), the panel was blanked once (%u)", tried, occurrences(d0, "Disable"),
+          occurrences(log, "scanout off 32x24"), occurrences(log, "screen blanked"));
+    return done("late-map");
+}
+/* the answer "fresh", the buffer and its announcement come from two threads: every order of them */
+static int case_orders(void)
+{
+    od_start(&dplugin7, PANEL_NONE);
+    client_start();
+    double ms;
+    guest_frame(0x00e50001);
+    g_autofree char *c0 = viewer("p1");
+    pump(60);
+    o.cover = true;
+    copy_end();
+    pump(400);
+    g_autofree char *d0 = ask("end\n", "dump");
+    copy_end();
+    pump(100);
+    g_autofree char *d1 = ask("end\n", "dump");
+    check(!o.cover && !has(d0, "ScanoutMap") && !strncmp(d1, "p1 ScanoutMap", 13) && has(d1, "w=40 h=20") &&
+          has(d1, "px=00e50001") && !has(d1, "px=00000000"), "OD-30 a new mode's black surface between \"fresh\" and the fetch, a "
+          "viewer: %s; then: %s", sent(d0), d1);
+    g_autofree char *x0 = ask("\n", "close p1");
+    pump(60);
+    guest_frame(0x00e50002);
+    o.cover = true;
+    req_t q = shot_send("a.ppm");
+    pump(60);
+    copy_end();
+    pump(400);
+    copy_end();
+    g_autofree char *r = ctl_wait(q, 1, 8000, &ms);
+    check(!o.cover && own_seq(r) && ppm_px("a.ppm") == 0xe50002, "OD-30 the same, a dump: \"%s\" (%u), %06x", r,
+          (unsigned)pp[0].seq, ppm_px("a.ppm"));
+    pump(60);
+    guest_frame(0x00e50012);
+    o.cover = o.quiet = true;              /* the picture and the surface over it: neither is announced yet */
+    req_t qq = shot_send("aq.ppm");
+    pump(60);
+    copy_end();
+    pump(400);
+    o.quiet = false;
+    announce();
+    pump(300);
+    copy_end();
+    g_autofree char *rq = ctl_wait(qq, 1, 8000, &ms);
+    check(!o.cover && own_seq(rq) && ppm_px("aq.ppm") == 0xe50012, "OD-30 the same, and both are announced late: \"%s\" (%u), "
+          "%06x", rq, (unsigned)pp[0].seq, ppm_px("aq.ppm"));
+    pump(60);
+
+    guest_frame(0x00e50003);
+    o.quiet = true;
+    req_t q1 = shot_send("b.ppm");
+    pump(2800);
+    g_usleep(400000);
+    copy_end();                            /* in the scanout; the plugin's thread has not called frame_ready() yet */
+#if V7
+    output_tick(NULL);
+#endif
+    g_autofree char *r1 = ctl_wait(q1, 1, 8000, &ms);
+    const uint64_t f1 = hstat.frames;
+    o.quiet = false;
+    announce();
+    pump(60);
+    check(hstat.frames == f1, "OD-31 its announcement comes after it was given: no second delivery (%u)",
+          (unsigned)(hstat.frames - f1));
+    check(ms >= 2950 && own_seq(r1) && ppm_px("b.ppm") == 0xe50003, "OD-31 the picture is ready and not announced yet when the "
+          "time is over: \"%s\" (%u) after %.0f ms: %06x", r1, (unsigned)pp[0].seq, ms, ppm_px("b.ppm"));
+
+    o.stuck = true;
+    guest_frame(0x00e50004);
+    disp.zc_wait = true;                   /* a flip in flight that does not end: nothing can be fetched */
+    g_autofree char *c1 = viewer("p2");
+    req_t q2 = shot_send("c.ppm");
+    g_autofree char *r2 = ctl_wait(q2, 1, 8000, &ms);
+    pump(100);
+    g_autofree char *d2 = ask("end\n", "dump");
+    g_autofree char *p2 = only(d2, "p2");
+    check(failed_in_time(r2, ms) && !strncmp(p2, "ScanoutMap", 10) && has(p2, "px=00e50003"), "OD-33 no picture, and the fetch is "
+          "shut: the dump ends after %.0f ms (\"%s\"), the viewer has the last one there is: %s", ms, r2, p2);
+    g_autofree char *x1 = ask("\n", "close p2");
+    pump(60);
+    req_t q3 = shot_send("d.ppm");
+    pump(400);
+    o.dead = true; o.making = 0;
+    g_autofree char *r3 = ctl_wait(q3, 1, 8000, &ms);
+    check(!strncmp(r3, "err no current picture", 22) && has(r3, "stopped") && ms < 1000, "OD-33 the device stops while the fetch "
+          "is shut: \"%s\" after %.0f ms", r3, ms);
+    o.dead = false;
+    req_t q4 = shot_send("e.ppm");
+    pump(100);
+    copy_end();
+    g_autofree char *r4 = ctl_wait(q4, 1, 9000, &ms);
+    check(!strncmp(r4, "err no current picture", 22) && ms >= 5950 && ms < 7500 && ppm_px("e.ppm") == UINT32_MAX, "OD-33 the "
+          "picture is ready and the fetch stays shut: given up after %.0f ms (\"%s\")", ms, r4);
+    disp_fetch_ready(NULL);
+    return done("orders");
+}
 
 static int case_dump(void)
 {
@@ -607,6 +772,13 @@ static int case_unable(void)
     g_autofree char *s = ctl_ask("stats", 1, 2000, NULL);
     check(!o.said->len && !o.asked && o.brought == 10 && has(s, " output=always output_by=none "), "OD-12 an ABI-6 plugin: "
           "never asked (\"%s\", %u), %u of 10 brought, stats: %s", o.said->str, o.asked, o.brought, s);
+#if QDP_ABI_VERSION >= 8
+    const bool only7 = plugin_abi_known(1) && plugin_abi_known(6) && !plugin_abi_known(7) && plugin_abi_known(8) &&
+                       !plugin_abi_known(9) && !plugin_abi_known(0);
+#else
+    const bool only7 = false;
+#endif
+    check(only7, "OD-34 the ABI numbers 1..6 and 8 are taken at load, 7 (experiments with two layouts) is refused");
     return done("abi6");
 }
 static int case_enotsup(void)
@@ -723,7 +895,7 @@ static int case_hang(void)
           "picture there is (f50002): %06x", r3, ms, last);
     return done("hang");
 }
-/* the take from standby (coordinator 2026-12-30: not dark longer than before v7): one mode set, which shows the picture */
+/* the take from standby (coordinator 2026-12-30: not dark longer than before v8): one mode set, which shows the picture */
 static int take_back(bool zero_copy)
 {
     int s0, s1, s2, w, h, p0, p1, p2;
@@ -769,7 +941,8 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     static const struct { const char *name; int (*fn)(void); } c[] = {
-        { "viewer", case_viewer }, { "unmapped", case_unmapped }, { "dump", case_dump }, { "deadline", case_deadline },
+        { "viewer", case_viewer }, { "unmapped", case_unmapped }, { "late-map", case_late_map }, { "orders", case_orders },
+        { "dump", case_dump },{ "deadline", case_deadline },
         { "mode", case_mode }, { "stopped", case_stopped }, { "always", case_always }, { "forced", case_forced },
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
         { "take-back", case_take_back }, { "take-zc", case_take_zc }, { "panel-start", case_panel_start },

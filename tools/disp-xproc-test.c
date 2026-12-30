@@ -113,8 +113,8 @@
  * qdp v5 tree), the production binaries of both versions:
  *   XP-V1 this (v6) qdev-host with the v5 plugin: loaded ("ABI 5"), served: the receiver registers and scans its slot,
  *         a new frame is fetched and scanned; no cursor reaches the sink
- *   XP-V2 the v5 qdev-host with this plugin (qdp v7): refused at load with the defined error
- *         ("ABI 7, host supports 1..5"), exit status 1, no socket served
+ *   XP-V2 the v5 qdev-host with this plugin (qdp v8): refused at load with the defined error
+ *         ("ABI 8, host supports 1..5"), exit status 1, no socket served
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #define KCT_DEVICE_MEMORY 1
@@ -1151,7 +1151,7 @@ int main(int argc, char **argv)
         host_stop();
         plugin_path = new_plugin;
         int st = host_exit_status(argv[3], new_plugin);
-        const char *want_err = "ABI 7, host supports 1..5";      /* (this file is built without qdp.h) */
+        const char *want_err = "ABI 8, host supports 1..5";     /* (this file is built without qdp.h) */
         bool defined = host_has(want_err);
         CHECK(st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 1 && defined && access(sock, F_OK) != 0,
               "XP-V2 the v5 qdev-host %s with this plugin: refused at load with the defined error \"%s\" (%d), exit "

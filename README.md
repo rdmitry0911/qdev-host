@@ -416,7 +416,7 @@ commands from that client remain ordered. A full output queue or an I/O failure
 returns an error. SIGUSR1 framebuffer and copied KMS dumps use the same worker;
 their success or failure is logged when output finishes.
 
-**Pictures are copied to host memory only while somebody takes them** (plugin ABI v7
+**Pictures are copied to host memory only while somebody takes them** (plugin ABI v8
 `output_wanted()`): a Display1 viewer of the primary display, the `--kms` panel in use, a
 `screendump` or a SIGUSR1 dump. With none of them the guest runs as before, but its
 frames cost no copy; `frames` and `seq` then stand still. Whoever comes gets the
@@ -424,9 +424,11 @@ guest's current picture first, never an older one: until it is there a viewer is
 sent nothing, and `panel take` leaves the monitor as it is. Without it within 3 s (or
 from a stopped device) a dump fails with an error that says so; a viewer is shown
 the last picture there is, the panel is taken and shows it too, and both get the
-current one as soon as it is made. `stats` tells the state: `output=on` (copied),
+current one as soon as it can be had. (Only a picture that is ready and may not be
+read yet, because the panel or a viewer still holds the buffers, is waited for up to
+6 s.) `stats` tells the state: `output=on` (copied),
 `idle` (nobody takes them, not copied), `always` (every frame is copied, taken or
-not: a polling plugin, one older than ABI v7, the plugin's frame diagnostics, or
+not: a polling plugin, one older than ABI v8, the plugin's frame diagnostics, or
 `QDEV_HOST_OUTPUT_ALWAYS=1`); `output_by=viewer,panel,dump` or `none`; `output_waits`
 and `output_wait_ms_max`: how often, and at most how long, somebody waited for that
 first picture; `output_skipped`: the guest's frames not copied. A speed measurement
@@ -530,8 +532,9 @@ hookscript-free path for VMs whose firmware already reserves enough window space
 
 ## Plugin ABI
 
-`qdp.h`, versions 1 to 7 (`QDP_ABI_VERSION_MIN` .. `QDP_ABI_VERSION`; the header
-describes each version, versions 1 to 3 are shown here). A plugin
+`qdp.h`, versions 1 to 8 (`QDP_ABI_VERSION_MIN` .. `QDP_ABI_VERSION`; the header
+describes each version, versions 1 to 3 are shown here; 7 was never released and is
+refused at load). A plugin
 is a shared object exporting one symbol (the name stays `qdp_plugin_v1` for every
 version):
 

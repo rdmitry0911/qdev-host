@@ -1,5 +1,5 @@
 /* L178 OUTPUT-ON-DEMAND: port 0's picture is copied to host memory only while the host says somebody takes it, and once
- * more, without a new guest frame, when somebody comes (qdp v7 output_wanted).
+ * more, without a new guest frame, when somebody comes (qdp v8 output_wanted, get_scanout_state).
  *
  * The production uniq-vgpu.c is compiled in.  Boundary doubles: QMetal's owned display frames (prepare, encode, the
  * terminal copy), its host work and frame-signal acknowledgement, and the host's frame_ready.  The device loop and the
@@ -10,10 +10,11 @@
  * writes its value.
  *
  * Oracle (not derived from this implementation):
- *  - qdp.h v7: a device starts wanted; not wanted: no copy and no frame_ready for a guest frame, a new mode still
+ *  - qdp.h v8: a device starts wanted; not wanted: no copy and no frame_ready for a guest frame, a new mode still
  *    published; wanted after not wanted: the current frame is copied once more; FRESH: the scanout has a picture whose
  *    copy began after that; NOT_YET: a frame_ready follows it; a copy that failed or was discarded is made again when
  *    the host asks again; -ESHUTDOWN a stopped device; -ENOTSUP a port it is not done for; ALWAYS from the first call.
+ *    get_scanout_state: the buffer, the number its frame_ready has and whether it is that picture, of one instant.
  *  - "told FRESH" and "an old value shown" never go together: every case looks at both (told()).
  *  - The guest notices nothing.  QMetal include/qmu/qmetal_unified.h: qmu_vk_consume_current_frame_signal must finish
  *    in every delivery of new_frame_signal; the guest's own completions (schedule_display_completion) run in order.
@@ -22,7 +23,7 @@
  *  - QMetal host work: qmu_session_current_host_work exists only inside a Session scope; a call from outside takes a
  *    root (qmu_session_acquire_host_work).  A nonpositive encode owes no callback.
  *
- *  OW-01 a device starts wanted: every frame is copied, as before v7; FRESH at once
+ *  OW-01 a device starts wanted: every frame is copied, as before v8; FRESH at once
  *  OW-02 nobody: 100 frames: none prepared, copied or announced; all 100 signals acknowledged, 100 guest completions
  *        run in order; the report counts output_skipped=100
  *  OW-03 somebody again: NOT_YET, exactly one picture is made and announced, FRESH, the guest's newest frame
@@ -47,6 +48,10 @@
  *  OW-21 a compatibility producer's picture is of no known age: never FRESH
  *  OW-22 a signal is acknowledged and its handler has not run yet when somebody comes: FRESH only with that frame
  *  OW-23 somebody comes, goes and comes back while the first copy runs: that copy does not answer the second
+ *  OW-24 one fetch brings the buffer, its number and whether it is fresh: before its frame_ready arrived (the same number
+ *        then), after a new mode (the black surface, the next number, not fresh), with an older picture in front
+ *  OW-25 a guest that changes mode and draws all the time, 1.5 s of fetches: what is called fresh is always a whole frame
+ *        of the guest in the fetched geometry, and one number is one picture
  * SPDX-License-Identifier: LicenseRef-osxpve-binary */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
@@ -78,7 +83,15 @@ static __thread int scope;                 /* inside a Session's host work */
 
 static void set(bool *v, bool to) { pthread_mutex_lock(&qlock); *v = to; pthread_mutex_unlock(&qlock); }
 static bool is(bool *v) { pthread_mutex_lock(&qlock); bool b = *v; pthread_mutex_unlock(&qlock); return b; }
-static void d_ready(void *h, const qdp_frame_info *f) { (void)h; (void)f; pthread_mutex_lock(&qlock); ready++; pthread_mutex_unlock(&qlock); }
+static bool ready_gate;                    /* the host's frame_ready() is on its way and has not arrived */
+static unsigned announcing;                /* the seq it was called with last */
+static void d_ready(void *h, const qdp_frame_info *f)
+{
+    (void)h;
+    pthread_mutex_lock(&qlock); announcing = (unsigned)f->seq; pthread_mutex_unlock(&qlock);
+    while (is(&ready_gate)) g_usleep(500);
+    pthread_mutex_lock(&qlock); ready++; pthread_mutex_unlock(&qlock);
+}
 static qdp_host_ops hops = { .size = sizeof(qdp_host_ops), .frame_ready = d_ready };
 static unsigned q(unsigned *v) { pthread_mutex_lock(&qlock); unsigned n = *v; pthread_mutex_unlock(&qlock); return n; }
 
@@ -233,7 +246,7 @@ typedef struct { PvgState *s; uint32_t w, h; } ModeArg;
 static void mode_call(void *o) { ModeArg *a = o; pvg_mode_change(a->s, a->w, a->h, 0, 0); }
 static void set_mode(PvgState *s, uint32_t w, uint32_t h) { ModeArg m = { s, w, h }; pvg_loop_run_sync(s, mode_call, &m); }
 
-/* the host's side.  Before v7 it cannot say or ask anything */
+/* the host's side.  Before v8 (and the experiments under the number 7) it cannot say or ask anything */
 #if QDP_ABI_VERSION >= 7
 #define FRESH QDP_OUTPUT_FRESH
 #define NOT_YET QDP_OUTPUT_NOT_YET
@@ -263,6 +276,22 @@ static uint32_t told(PvgState *s, int *asked)
         follow(s);
     }
     return 0xbad;
+}
+/* the fetch that says what it brings.  Before v8 there is none: the answer, then the fetch, no number */
+typedef struct { qdp_scanout o; uint64_t seq; bool fresh; uint32_t v; } fetched_t;
+static fetched_t fetched(PvgState *s)
+{
+    fetched_t f = { .v = 0xdeadbeef };
+#if QDP_ABI_VERSION >= 8
+    qdp_scanout_state st;
+    qdp_plugin_v1()->get_scanout_state(s, &f.o, &st);
+    f.seq = st.seq; f.fresh = st.fresh;
+#else
+    f.fresh = somebody(s) == FRESH;
+    pvg_get_scanout(s, &f.o);
+#endif
+    if (f.o.enabled && pread(f.o.fd, &f.v, 4, f.o.offset) != 4) f.v = 0xdeadbeef;
+    return f;
 }
 static bool report_has(PvgState *s, const char *t)
 {
@@ -421,10 +450,94 @@ static void case_mode(void)
     (void)somebody(s);
     settle(s);
     set_mode(s, 128, 64);
+    set(&hold, true);                                  /* the copy asked for now does not end before the look at the front */
     const int over = somebody(s);
     const uint32_t now = shown(s, &o);
+    turn(s);
+    complete_held(false);
     check(over == NOT_YET && now == 0 && told(s, &n) == 0x77, "OW-07 a new mode covers a fresh picture nobody fetched: %d with "
           "the black one (%u), then the guest's frame", over, now);
+}
+
+static bool racing;
+static void *modes_thread(void *p)          /* the guest changes its mode and draws, again and again */
+{
+    PvgState *s = p;
+    for (uint32_t i = 1; is(&racing); i++) {
+        set_mode(s, i & 1 ? 48 : 32, 40);
+        guest_present(s, i & 1 ? 0x480000 + i : 0x320000 + i);
+        g_usleep(300);
+    }
+    return NULL;
+}
+static void case_one_fetch(void)
+{
+    PvgState *s = create_state();
+    fetched_t f;
+    int n;
+
+    guest_present(s, 1); follow(s);
+    (void)nobody(s);
+    guest_present(s, 5);
+    set(&ready_gate, true);
+    const unsigned a0 = q(&announcing);
+    unsigned a = a0;
+    const int in = somebody(s);
+    for (int i = 0; i < 2000 && a == a0; i++) { g_usleep(1000); a = q(&announcing); }
+    const int look = somebody(s);
+    f = fetched(s);
+    check(in == NOT_YET && look == FRESH && f.fresh && f.v == 5 && f.seq == a && a == a0 + 1, "OW-24 the picture is published "
+          "(%u) and its frame_ready has not arrived: FRESH (%d), the fetch brings %u, number %u, fresh %d", a, look, f.v,
+          (unsigned)f.seq, f.fresh);
+    set(&ready_gate, false);
+    settle(s);
+    check(q(&announcing) == a, "OW-24 the frame_ready that arrives then has the same number (%u)", q(&announcing));
+
+    set_mode(s, 48, 40);
+    turn(s);
+    f = fetched(s);
+    check(!f.fresh && f.v == 0 && f.o.width == 48 && f.seq == q(&announcing) && f.seq == a + 1, "OW-24 a new mode since: the "
+          "fetch brings the black surface (%u, %u wide), its own number %u, fresh %d", f.v, f.o.width, (unsigned)f.seq, f.fresh);
+    (void)told(s, &n);
+    (void)nobody(s);
+    set(&hold, true);
+    (void)somebody(s);
+    turn(s);
+    f = fetched(s);
+    const bool old = f.fresh;
+    complete_held(false);
+    follow(s);
+    f = fetched(s);
+    check(!old && f.fresh && f.v == 5 && f.seq == q(&announcing), "OW-24 somebody new while the older picture is in front: "
+          "fresh %d; then %d", old, f.fresh);
+
+    pthread_t t;
+    unsigned fresh = 0, stale = 0, bad = 0, moved = 0;
+    fetched_t was = f;
+    set(&racing, true);
+    if (pthread_create(&t, NULL, modes_thread, s)) { perror("pthread_create"); exit(2); }
+    for (const gint64 end = g_get_monotonic_time() + 1500000; g_get_monotonic_time() < end;) {
+        (void)wanted(s, 0, false);
+        (void)somebody(s);
+        for (int i = 0; i < 40; i++) {
+            f = fetched(s);
+            if (f.fresh) fresh++; else stale++;
+            /* fresh: a frame of the guest (its last one in the new size too, OW-15), never the black surface, whole in
+             * the fetched geometry; one number: one picture */
+            uint32_t end = 0;
+            if (pread(f.o.fd, &end, 4, f.o.offset + (off_t)f.o.stride * (f.o.height - 1) + 4 * (f.o.width - 1)) != 4) end = 0;
+            bad += f.fresh && (!f.v || f.v == 0xdeadbeef || f.v != end);
+            moved += f.seq == was.seq && (f.v != was.v || f.o.offset != was.o.offset || f.o.width != was.o.width);
+            moved += f.seq < was.seq;
+            was = f;
+            g_usleep(100);
+        }
+    }
+    set(&racing, false);
+    pthread_join(t, NULL);
+    check(fresh > 100 && stale > 20 && !bad && !moved && was.seq > 100, "OW-25 modes and frames race with %u fetches: %u fresh, "
+          "%u of them not a whole frame of the guest; %u with another picture under the same number", fresh + stale, fresh,
+          bad, moved);
 }
 
 /* a guest whose display sleeps: its frames stop, and a viewer that comes gets no new one from it */
@@ -698,7 +811,7 @@ int main(void)
 {
     int r = run(case_nobody) | run(case_mid_frame) | run(case_mode) | run(case_asleep) | run(case_failures) |
             run(case_late_rejection) | run(case_no_buffer) | run(case_loop_latch) | run(case_compat_picture) |
-            run(case_diagnostics);
+            run(case_diagnostics) | run(case_one_fetch);
     printf("RESULT %s\n", r ? "FAIL" : "PASS");
     return r;
 }

@@ -1,5 +1,5 @@
 /*
- * qdp.h - qdev-host plugin ABI, versions 1 to 7
+ * qdp.h - qdev-host plugin ABI, versions 1 to 8 (without 7)
  *
  * A plugin implements one PCI device for a stock QEMU through vfio-user.
  * The host owns the libvfio-user context, the socket, the main loop and the
@@ -35,10 +35,13 @@
  * plugin at load ("ABI 6, host supports 1..5") and exits.  A v6 plugin uses cursor_changed_port() only when the host's
  * qdp_host_ops covers it (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT).
  *
- * Version 7 (lane L178 OUTPUT-ON-DEMAND) adds output_wanted(): the host says whether anybody takes the primary display's
- * picture (a viewer, the --kms panel, a screendump), so the plugin copies no pictures to host memory for nobody.  The
- * host calls it only for abi_version >= 7; an older plugin copies every frame as before.  A host of an older header
- * refuses a v7 plugin at load ("ABI 7, host supports 1..6") and exits.
+ * Version 7 was never released: two experiments used the number with different layouts.  A host refuses it at load.
+ *
+ * Version 8 (lane L178 OUTPUT-ON-DEMAND) adds output_wanted(): the host says whether anybody takes the primary display's
+ * picture (a viewer, the --kms panel, a screendump), so the plugin copies no pictures to host memory for nobody; and
+ * get_scanout_state(): get_scanout() that also says which publication it handed over and whether that is the picture the
+ * host waits for.  The host calls them only for abi_version >= 8; an older plugin copies every frame as before.  A host
+ * of an older header refuses a v8 plugin at load ("ABI 8, host supports 1..6") and exits.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -50,8 +53,9 @@
 #include <stdint.h>
 #include "libvfio-user.h"
 
-#define QDP_ABI_VERSION 7
+#define QDP_ABI_VERSION 8
 #define QDP_ABI_VERSION_MIN 1
+#define QDP_ABI_VERSION_VOID 7   /* never released (above) */
 
 /* ---------------------------------------------------------------- ABI v5
  * Version 5 (lane L118 U6a) adds optional guest display slots: ports 1..N-1 of
@@ -94,6 +98,12 @@ typedef struct qdp_scanout {
     uint32_t stride;
     uint32_t pixman_format;      /* e.g. 0x20020888 = PIXMAN_x8r8g8b8 */
 } qdp_scanout;
+
+/* v8 (L178): the publication that get_scanout_state() handed over */
+typedef struct qdp_scanout_state {
+    uint64_t seq;                /* its number: the seq of its frame_ready(), which may still be on its way */
+    bool     fresh;              /* its copy began after the last output_wanted(false) ended; a mode's black surface: false */
+} qdp_scanout_state;
 
 /* ---------------------------------------------------------------- ABI v2 */
 
@@ -430,22 +440,25 @@ typedef struct qdp_device_ops {
      * that slot's later listeners; pixels stay valid until the next get_cursor_port(port) call. */
     bool (*get_cursor_port)(void *priv, uint32_t port, qdp_cursor *out);
 
-    /* ------------------------------------------------------------ v7 (L178 OUTPUT-ON-DEMAND)
-     * (optional, host main loop; the host calls it only when abi_version >= 7 and QDP_F_PLUGIN_DAMAGE is set) Whether
-     * anybody takes display `port`'s picture.  A device starts with every display wanted.
+    /* ------------------------------------------------------------ v8 (L178 OUTPUT-ON-DEMAND)
+     * (both or none; host main loop; the host calls them only when abi_version >= 8 and QDP_F_PLUGIN_DAMAGE is set)
+     * output_wanted: whether anybody takes display `port`'s picture.  A device starts with every display wanted.
      * wanted false: the plugin need not copy the guest's new frames into the scanout (no frame_ready()).  The guest
      * notices nothing: its frames are accepted and completed as before.  The scanout stays readable with the last
      * picture there was; a new mode is still published.  The return value says nothing but QDP_OUTPUT_ALWAYS and errors.
      * wanted true: every new frame is copied again.  After a "false" the plugin also copies the guest's current frame
-     * once, without waiting for a new one.  Whether that is done is the answer:
-     *   QDP_OUTPUT_FRESH    the scanout has a picture whose copy began after the last "false" ended; its frame_ready()
-     *                       was called, or is about to be
+     * once, without waiting for a new one: the picture is then "fresh", its copy began after the last "false" ended.
+     * The answer is a look, at any time and without a fetch:
+     *   QDP_OUTPUT_FRESH    a fresh picture is in the scanout; it may be fetched before its frame_ready() was seen
      *   QDP_OUTPUT_NOT_YET  not yet: a frame_ready() follows the picture.  A copy that failed, or that a new mode
      *                       discarded, is made again when the host asks again: it does so while it waits
      *   -ESHUTDOWN          the device is stopped and makes no pictures
+     * The next publication may come right after the look: what a fetched buffer is, only get_scanout_state() says.
      * QDP_OUTPUT_ALWAYS: the plugin copies every frame whatever it is told (its own diagnostics read them), -ENOTSUP:
      * it cannot do without for this port; either is the answer to the first call already, and stays. */
     int (*output_wanted)(void *priv, uint32_t port, bool wanted);
+    /* get_scanout() of the primary display, and in *state, of the same instant, what was handed over */
+    bool (*get_scanout_state)(void *priv, qdp_scanout *out, qdp_scanout_state *state);
 } qdp_device_ops;
 
 /* output_wanted()'s answers */
