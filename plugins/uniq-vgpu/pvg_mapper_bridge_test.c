@@ -85,6 +85,7 @@ static int test_misses_and_limits(pvg_mapper_bridge *b) {
     info.plane_count = 1; info.planes[0].bytes_per_row = 4;
     CHECK(pvg_mapper_bridge_publish(b, 0, &info) == -1);   /* publishing id 0 refused */
 
+    info.pixel_format = 0x34323076; /* '420v' */
     info.page_count = PVG_BRIDGE_MAX_PAGES + 1;            /* too many pages for a slot */
     CHECK(pvg_mapper_bridge_publish(b, 5, &info) == -1);
     printf("ok  id-0 and unmapped miss, publish limits\n");
@@ -126,14 +127,16 @@ static int test_4k_p010(pvg_mapper_bridge *b) {
 /* BRIDGE-VERSION-01: a region written by a writer of another layout version (a stale shm of the
  * 4096-page v1 bridge) is not valid for this reader (the reader then must not trust its slots). */
 static int test_version(void) {
-    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    pvg_mapper_bridge *b = calloc(1, pvg_mapper_bridge_bytes());
     if (!b) return 1;
     pvg_mapper_bridge_init(b, 4096);
-    CHECK(PVG_BRIDGE_VERSION == 2u && pvg_mapper_bridge_valid(b));
-    b->version = 1;
-    CHECK(!pvg_mapper_bridge_valid(b));
+    CHECK(PVG_BRIDGE_VERSION == 3u && pvg_mapper_bridge_valid(b));
+    for (uint32_t old = 1; old < 3; old++) {
+        b->version = old;
+        CHECK(!pvg_mapper_bridge_valid(b));
+    }
     free(b);
-    printf("ok  layout version 2; a v1 region is refused\n");
+    printf("ok  layout version 3; a v1 or v2 region is refused\n");
     return 0;
 }
 
@@ -146,7 +149,7 @@ static int test_version(void) {
  * reader must see 16384, so the pages cover the surface; an x86 publish (4096) or one that does
  * not state its page size (0) leaves 4096. */
 static int test_guest_page_size(void) {
-    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    pvg_mapper_bridge *b = calloc(1, pvg_mapper_bridge_bytes());
     if (!b) return 1;
     pvg_mapper_bridge_init(b, 4096);                     /* as uniq-vgpu's pvg_bridge_get */
     enum { N = 191 };
@@ -187,7 +190,7 @@ static int test_guest_page_size(void) {
  * bridge: frame not landed" x10. Here: 64 non-video publishes take no slot, the '420v' one resolves; every in-scope
  * format is stored; an id re-published as another format no longer resolves (it names another surface now). */
 static int test_scope(void) {
-    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    pvg_mapper_bridge *b = calloc(1, pvg_mapper_bridge_bytes());
     if (!b) return 1;
     pvg_mapper_bridge_init(b, 4096);
     uint64_t pages[191];
@@ -197,7 +200,7 @@ static int test_scope(void) {
     info.width = 352; info.height = 352; info.plane_count = 1; info.alloc_size = 61 * 16384;
     info.page_count = 61; info.gpa_pages = pages; info.page_size = 16384;
     const uint32_t other[2] = { 0x52476841 /* 'RGhA' */, 0x42475241 /* 'BGRA' */ };
-    for (uint32_t i = 0; i < PVG_BRIDGE_SLOTS; i++) {
+    for (uint32_t i = 0; i < 64; i++) {
         info.pixel_format = other[i & 1];
         CHECK(pvg_mapper_bridge_publish(b, 100 + i, &info) == 1);     /* not a decode-output surface: not stored */
     }
@@ -221,8 +224,49 @@ static int test_scope(void) {
     return 0;
 }
 
+/* MAPPER-BRIDGE-FULL-IS-SILENT: the guest has 8191 mapping numbers and may use any of them, all at the same time; the
+ * 65th surface used to find no place, and its pictures were dropped while the guest was told that the MAP had worked.
+ * Every number has its own place now.  What cannot be stored (a surface of more pages than a place holds: an 8K film)
+ * is known beforehand, so that the MAP can be refused. */
+static int test_every_number_has_a_place(void) {
+    pvg_mapper_bridge *b = calloc(1, pvg_mapper_bridge_bytes());
+    pvg_bridge_resolved *r = malloc(sizeof *r);
+    uint64_t *pages = calloc(PVG_BRIDGE_MAX_PAGES + 1, sizeof *pages);
+    if (!b || !r || !pages) return 1;
+    pvg_mapper_bridge_init(b, 4096);
+    pvg_bridge_publish_info info;
+    memset(&info, 0, sizeof info);
+    info.pixel_format = 0x34323076; info.width = 32; info.height = 32; info.plane_count = 2; info.alloc_size = 4096;
+    info.page_count = 1; info.gpa_pages = pages;
+    for (uint32_t id = 1; id < 8192; id += id < 300 ? 1 : 263) {
+        pages[0] = 0x100000ull + (uint64_t)id * 4096u;
+        CHECK(pvg_mapper_bridge_has_place(b, id, info.pixel_format, 1) == 1);
+        CHECK(pvg_mapper_bridge_publish(b, id, &info) == 0);
+    }
+    for (uint32_t id = 1; id < 8192; id += id < 300 ? 1 : 263)
+        CHECK(pvg_mapper_bridge_lookup(b, id, r) == 0 && r->mapping_id == id && r->gpa_pages[0] == 0x100000ull + (uint64_t)id * 4096u);
+    pvg_mapper_bridge_retract(b, 150);
+    CHECK(pvg_mapper_bridge_lookup(b, 150, r) == -1 && pvg_mapper_bridge_lookup(b, 151, r) == 0);
+
+    /* has_place says beforehand what publish will do */
+    CHECK(pvg_mapper_bridge_has_place(b, 0, info.pixel_format, 1) == 0);
+    CHECK(pvg_mapper_bridge_has_place(b, 8192, info.pixel_format, 1) == 0 && pvg_mapper_bridge_publish(b, 8192, &info) == -1);
+    CHECK(pvg_mapper_bridge_lookup(b, 8192, r) == -1);
+    info.page_count = 12150;                                          /* 7680x4320 '420v' in 4 KiB pages */
+    CHECK(pvg_mapper_bridge_has_place(b, 7, info.pixel_format, info.page_count) == 0);
+    CHECK(pvg_mapper_bridge_publish(b, 7, &info) == -1);
+    CHECK(pvg_mapper_bridge_lookup(b, 7, r) == -1);                   /* the number names another surface now */
+    info.pixel_format = 0x42475241;                                   /* BGRA is never stored, so its size does not matter */
+    CHECK(pvg_mapper_bridge_has_place(b, 8, info.pixel_format, info.page_count) == 1);
+    CHECK(pvg_mapper_bridge_publish(b, 8, &info) == 1 && pvg_mapper_bridge_lookup(b, 8, r) == -1);
+    CHECK(pvg_mapper_bridge_has_place(NULL, 1, 0x34323076, 1) == 0);
+    free(pages); free(r); free(b);
+    printf("ok  every mapping number has a place of its own; a surface that is too large is known beforehand\n");
+    return 0;
+}
+
 int main(void) {
-    pvg_mapper_bridge *b = malloc(pvg_mapper_bridge_bytes());
+    pvg_mapper_bridge *b = calloc(1, pvg_mapper_bridge_bytes());
     if (!b) return 2;
     pvg_mapper_bridge_init(b, 4096);
     int rc = 0;
@@ -233,6 +277,7 @@ int main(void) {
     rc |= test_version();
     rc |= test_guest_page_size();
     rc |= test_scope();
+    rc |= test_every_number_has_a_place();
     free(b);
     if (rc == 0) printf("ALL BRIDGE TESTS PASSED\n");
     return rc;

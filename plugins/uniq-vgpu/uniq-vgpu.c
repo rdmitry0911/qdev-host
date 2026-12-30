@@ -218,6 +218,7 @@ bool pvg_qmu_vt_bind(struct pvg_qmu_vt *vt, void *handle, long lmid, const char 
         { "qmu_get_private_ordinary_physical_comparison_v1",  (void **)&vt->get_private_ordinary_physical_comparison_v1 },
         { "qmu_get_private_ordinary_task_memory_v1",          (void **)&vt->get_private_ordinary_task_memory_v1 },
         { "qmu_display_set_mode_list",                        (void **)&vt->display_set_mode_list },
+        { "qmu_set_mapper_admit",                             (void **)&vt->set_mapper_admit },
         { "qmu_display_frame_attach_destination_notify",      (void **)&vt->display_frame_attach_destination_notify },
         { "qmu_display_attach",                               (void **)&vt->display_attach },
         { "qmu_display_detach",                               (void **)&vt->display_detach },
@@ -4752,10 +4753,17 @@ static pvg_mapper_bridge *pvg_bridge_get(void)
     if (fd < 0) return NULL;
     if (ftruncate(fd, (off_t)pvg_mapper_bridge_bytes()) != 0) { close(fd); return NULL; }
     void *p = mmap(NULL, pvg_mapper_bridge_bytes(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    pvg_mapper_bridge *b = p == MAP_FAILED ? NULL : (pvg_mapper_bridge *)p;
+    if (b && !pvg_mapper_bridge_valid(b)) {
+        /* init needs zeroes: give back what a plugin of another layout left in a region of this name */
+        if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, (off_t)pvg_mapper_bridge_bytes()) == 0) {
+            pvg_mapper_bridge_init(b, 4096);
+        } else {
+            munmap(p, pvg_mapper_bridge_bytes());
+            b = NULL;
+        }
+    }
     close(fd);
-    if (p == MAP_FAILED) return NULL;
-    pvg_mapper_bridge *b = (pvg_mapper_bridge *)p;
-    if (!pvg_mapper_bridge_valid(b)) pvg_mapper_bridge_init(b, 4096);
     g_pvg_bridge = b;
     return b;
 }
@@ -4784,6 +4792,14 @@ static void pvg_mapper_publish(void *ctx, const qmu_mapper_surface_pub *pub)
     info.gpa_pages = pub->gpa_pages;
     info.page_size = pub->page_size;
     (void)pvg_mapper_bridge_publish(b, pub->mapping_id, &info);
+}
+
+/* QMetal asks this before it tells the guest that a MAP worked (MAPPER-ADMIT-01): 0 = pvg_mapper_publish would find no
+ * place for the surface, so the video process could never write a picture into it. */
+static int pvg_mapper_admit(void *ctx, const qmu_mapper_surface_pub *pub)
+{
+    (void)ctx;
+    return pub && pvg_mapper_bridge_has_place(pvg_bridge_get(), pub->mapping_id, pub->pixel_format, pub->page_count);
 }
 
 static void pvg_mapper_retract(void *ctx, uint32_t mapping_id)
@@ -4835,13 +4851,11 @@ static bool pvg_declares_eee1(const PvgState *s)
     return s->pci_device_id == PVG_PERSONALITY_EEE1_DEVICE_ID;
 }
 
-/* The one Session creation (realize and a reload's re-creation, both through pvg_create_session, on the instance
- * pvg_qvt names).  eee1 on an instance that exports qmu_create_extended_with_personality: that entry with the EEE1
+/* The creation entry of the instance pvg_qvt names.  eee1 on an instance that exports qmu_create_extended_with_personality: that entry with the EEE1
  * record (and the per-port record when the slots export frames, else NULL = qmu_create_extended).  Otherwise, as
  * before: undeclared. */
-static void *pvg_create_qmu_session(void *arg)
+static qmu_session *pvg_call_create_entry(struct pvg_create_args *a)
 {
-    struct pvg_create_args *a = arg;
 #if defined(QMU_GUEST_PERSONALITY_ABI_MAGIC) && defined(QMU_DISPLAY_PORT_CALLBACKS_ABI_MAGIC)
     if (pvg_declares_eee1(a->s) && pvg_qvt->create_extended_with_personality) {
         const qmu_guest_personality personality = {
@@ -4863,6 +4877,18 @@ static void *pvg_create_qmu_session(void *arg)
 #else
     return qmu_create_extended(a->config, a->callbacks);
 #endif
+}
+
+/* The one Session creation (realize and a reload's re-creation, both through pvg_create_session, on the instance
+ * pvg_qvt names).  The mapper admission is set here, before the guest or a restore can map anything. */
+static void *pvg_create_qmu_session(void *arg)
+{
+    qmu_session *dev = pvg_call_create_entry(arg);
+
+    if (dev && pvg_qvt->set_mapper_admit) {
+        pvg_qvt->set_mapper_admit(dev, pvg_mapper_admit);
+    }
+    return dev;
 }
 
 static int pvg_create_session(PvgState *s)

@@ -40,10 +40,12 @@
 /* v2 (GVA cycle 3): 8192 pages a slot. A 3840x2160 'x420' 10-bit surface (two bytes a sample, the
  * HEVC Main 10 aerial wallpaper's pool) needs 6075 4 KiB pages; v1's 4096 (a 4K NV12 surface, ~3038)
  * made the writer refuse its publish. The slot layout changes, so the version does: a reader and a
- * writer of different versions see each other's region as invalid (no bridge), never as slots. */
-#define PVG_BRIDGE_VERSION   2u
-#define PVG_BRIDGE_SLOTS     64u    /* concurrent mapped decode-output surfaces (pools are small; see
-                                      * pvg_mapper_bridge_decode_output_format) */
+ * writer of different versions see each other's region as invalid (no bridge), never as slots.
+ * v3 (MAPPER-BRIDGE-FULL-IS-SILENT): one slot for every mapping number of the guest (QMetal MAPPING_ID_COUNT), found by
+ * the number.  v2 had 64 slots for any number; the 65th surface found no place and its pictures were lost.  The region
+ * is about 540 MiB of address space, but memory only where a slot was used: about 50 KiB for a 4K surface. */
+#define PVG_BRIDGE_VERSION   3u
+#define PVG_BRIDGE_SLOTS     8192u  /* slots[mapping_id]; slot 0 stays empty */
 #define PVG_BRIDGE_MAX_PAGES 8192u  /* up to 32 MiB: a 4K x420 surface (6075 4 KiB pages) */
 #define PVG_BRIDGE_MAX_PLANES 4u
 
@@ -114,9 +116,9 @@ typedef struct pvg_bridge_publish_info {
 
 static inline size_t pvg_mapper_bridge_bytes(void) { return sizeof(pvg_mapper_bridge); }
 
-/* Writer: one-time init of a fresh region (uniq-vgpu, at device create). */
+/* Writer: one-time init of a region that reads as zero (a new shm object, or one whose pages were given back).  Only
+ * the head is written, so that the empty slots take no memory. */
 static inline void pvg_mapper_bridge_init(pvg_mapper_bridge *b, uint64_t page_size) {
-    memset(b, 0, sizeof *b);
     b->magic = PVG_BRIDGE_MAGIC;
     b->version = PVG_BRIDGE_VERSION;
     b->slot_count = PVG_BRIDGE_SLOTS;
@@ -128,16 +130,11 @@ static inline int pvg_mapper_bridge_valid(const pvg_mapper_bridge *b) {
            b->slot_count == PVG_BRIDGE_SLOTS;
 }
 
-/* Find the slot holding mapping_id, or -1. (Linear scan over a small table.) */
+/* The slot holding mapping_id, or -1. */
 static inline int pvg_bridge_find(const pvg_mapper_bridge *b, uint32_t mapping_id) {
-    for (uint32_t i = 0; i < PVG_BRIDGE_SLOTS; i++)
-        if (b->slots[i].state == 1 && b->slots[i].mapping_id == mapping_id) return (int)i;
-    return -1;
-}
-static inline int pvg_bridge_find_free(const pvg_mapper_bridge *b) {
-    for (uint32_t i = 0; i < PVG_BRIDGE_SLOTS; i++)
-        if (b->slots[i].state == 0) return (int)i;
-    return -1;
+    if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return -1;
+    const pvg_bridge_slot *s = &b->slots[mapping_id];
+    return s->state == 1 && s->mapping_id == mapping_id ? (int)mapping_id : -1;
 }
 
 /* Writer: retract a mapping_id (on unmap / teardown). */
@@ -159,28 +156,35 @@ static inline void pvg_mapper_bridge_retract(pvg_mapper_bridge *b, uint32_t mapp
  * formats the video device lands into ('420v'/'420f' 8-bit, 'x420'/'xf20' 10-bit:
  * apple-videotoolbox vt_land_bpp; Apple's host asks for its pool in these, Dpba). The mapper
  * publishes every surface the guest maps; on an arm64 guest that is every IOSurface (the stock
- * driver maps all of them), which filled the 64 slots and left the video pool's surfaces out. */
+ * driver maps all of them), which filled v2's 64 slots and left the video pool's surfaces out. */
 static inline int pvg_mapper_bridge_decode_output_format(uint32_t pixel_format) {
     return pixel_format == 0x34323076u /* '420v' */ || pixel_format == 0x34323066u /* '420f' */ ||
            pixel_format == 0x78343230u /* 'x420' */ || pixel_format == 0x78663230u /* 'xf20' */;
 }
 
+/* Writer: will publish find a place for this surface?  1 = yes, also for a surface that it does not store because the
+ * video device never writes into it; 0 = no.  Asked before the guest is told that its MAP worked. */
+static inline int pvg_mapper_bridge_has_place(const pvg_mapper_bridge *b, uint32_t mapping_id,
+                                              uint32_t pixel_format, uint32_t page_count) {
+    if (!pvg_mapper_bridge_valid(b) || mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return 0;
+    return !pvg_mapper_bridge_decode_output_format(pixel_format) || page_count <= PVG_BRIDGE_MAX_PAGES;
+}
+
 /* Writer: publish mapping_id -> info. Returns 0 (stored), 1 (not a decode-output surface: not
- * stored, and a slot the id held before is dropped - the id names another surface now), or -1
- * if the table is full or the surface has too many pages for a slot. Idempotent on the
- * mapping_id (re-publish updates in place). */
+ * stored), or -1 if has_place says no. In both of these cases a surface that the id held before
+ * is dropped: the id names another surface now. Idempotent on the mapping_id (re-publish updates
+ * in place). */
 static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mapping_id,
                                             const pvg_bridge_publish_info *info) {
-    if (!pvg_mapper_bridge_valid(b) || mapping_id == 0) return -1;
-    if (info->page_count > PVG_BRIDGE_MAX_PAGES) return -1;
+    if (!pvg_mapper_bridge_has_place(b, mapping_id, info->pixel_format, info->page_count)) {
+        pvg_mapper_bridge_retract(b, mapping_id);
+        return -1;
+    }
     if (!pvg_mapper_bridge_decode_output_format(info->pixel_format)) {
         pvg_mapper_bridge_retract(b, mapping_id);
         return 1;
     }
-    int idx = pvg_bridge_find(b, mapping_id);
-    if (idx < 0) idx = pvg_bridge_find_free(b);
-    if (idx < 0) return -1;
-    pvg_bridge_slot *s = &b->slots[idx];
+    pvg_bridge_slot *s = &b->slots[mapping_id];
 
     /* VT-ARM64-BRIDGE-PAGESIZE-01: the region's page_size is the size of the pages in gpa_pages,
      * which readers use for every slot (apple-videotoolbox's coverage check and landing). The

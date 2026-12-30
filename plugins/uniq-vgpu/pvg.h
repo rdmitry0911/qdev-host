@@ -105,6 +105,10 @@ struct pvg_qmu_vt {
     /* Optional (newer than the first qdev package's QMetal): NULL when the
      * instance does not export it, exactly like the private getters. */
     __typeof__(qmu_display_set_mode_list)                             *display_set_mode_list;
+    /* Optional (QMetal MAPPER-ADMIT-01): the plugin's answer whether a surface finds a place in the mapper bridge.  A plain
+     * pointer type, so the plugin builds against an older QMetal include; NULL on an instance that does not export it ->
+     * a surface without a place is mapped all the same, as before. */
+    int (*set_mapper_admit)(qmu_session *, int (*admit)(void *, const qmu_mapper_surface_pub *));
     /* Optional (L118 U6a, QMetal DISP-PORT-ATTACH-01): the guest display slots' client attach/detach. */
     __typeof__(qmu_display_attach)                                    *display_attach;
     __typeof__(qmu_display_detach)                                    *display_detach;

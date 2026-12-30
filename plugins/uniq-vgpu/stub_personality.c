@@ -10,6 +10,17 @@
 #include "qmu/qmetal_unified.h"
 
 unsigned stub_personality_calls;
+
+/* QMetal MAPPER-ADMIT-01: records the callback and the Session it was set on */
+int (*stub_mapper_admit)(void *, const qmu_mapper_surface_pub *);
+qmu_session *stub_mapper_admit_session;
+qmu_status qmu_set_mapper_admit(qmu_session *s, int (*admit)(void *, const qmu_mapper_surface_pub *))
+{
+    stub_mapper_admit = admit;
+    stub_mapper_admit_session = s;
+    return QMU_OK;
+}
+
 qmu_guest_personality stub_personality_record;
 const void *stub_personality_cfg, *stub_personality_cb, *stub_personality_port_cb;
 const void *stub_personality_record_ptr;

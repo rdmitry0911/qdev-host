@@ -25,7 +25,12 @@
  *          declared; the legacy creation.
  *   PD-04  reload: a successor library bound after the predecessor (a second instance) gets the same declaration on
  *          the re-creation; the predecessor is not called again.  A successor without the entry: undeclared.
- * Each library is a separate file (unique SONAME). */
+ * Each library is a separate file (unique SONAME).
+ *
+ * MA-01..03 (MAPPER-BRIDGE-FULL-IS-SILENT; QMetal MAPPER-ADMIT-01, qmetal_unified.h qmu_set_mapper_admit): every new
+ * Session gets the plugin's answer to "is there a place for this surface?", from the same creation call.  Oracle: 0
+ * exactly for a surface that pvg_mapper_publish cannot put into the bridge region that the video process reads.  The
+ * region is a real shm object of this test's own name (PVG_MAPPER_BRIDGE_SHM). */
 #define _GNU_SOURCE
 #include "uniq-vgpu.c"
 
@@ -91,6 +96,59 @@ static bool lib_bind(Lib *l, const char *name)
     return true;
 }
 
+typedef int (*AdmitFn)(void *, const qmu_mapper_surface_pub *);
+
+/* does the video process find the surface after the plugin published it? */
+static bool video_finds(const pvg_mapper_bridge *v, const qmu_mapper_surface_pub *pub)
+{
+    static pvg_bridge_resolved r;
+
+    pvg_mapper_publish(NULL, pub);
+    return pvg_mapper_bridge_lookup(v, pub->mapping_id, &r) == 0 && r.width == pub->width &&
+           r.page_count == pub->page_count && r.gpa_pages[pub->page_count - 1] == pub->gpa_pages[pub->page_count - 1];
+}
+
+static void mapper_admission(AdmitFn admit, const char *shm)
+{
+    static uint64_t pages[12150];
+    qmu_mapper_surface_pub pub = { .pixel_format = 0x34323076 /* '420v' */, .width = 1920, .height = 1080,
+                                   .plane_count = 2, .page_count = 760, .page_size = 4096, .gpa_pages = pages };
+    struct stat sb;
+    bool all = true, zero;
+    int fd = shm_open(shm, O_CREAT | O_RDWR, 0600);
+    uint32_t junk[1024];
+
+    /* what a plugin of the 64-slot layout left behind: its version, and slots at other places */
+    for (size_t i = 0; i < G_N_ELEMENTS(junk); i++) junk[i] = 1;
+    for (int i = 0; i < 1024; i++) if (pwrite(fd, junk, sizeof(junk), (off_t)i * 4096) < 0) all = false;
+    for (size_t i = 0; i < G_N_ELEMENTS(pages); i++) pages[i] = 0x100000000ull + i * 4096;
+    for (uint32_t id = 1; id <= 100; id++) {
+        pub.mapping_id = id;
+        all = all && admit(NULL, &pub);
+        pvg_mapper_publish(NULL, &pub);
+    }
+    const pvg_mapper_bridge *v = mmap(NULL, pvg_mapper_bridge_bytes(), PROT_READ, MAP_SHARED, fd, 0);
+    zero = v != MAP_FAILED && pvg_mapper_bridge_valid(v);
+    for (uint32_t id = 1; zero && id <= 100; id++) zero = pvg_bridge_find(v, id) == (int)id;
+    check(all && zero, "MA-01 100 surfaces at a time: each is admitted and the video process finds each");
+    for (uint32_t id = 101; zero && id < 200; id++) zero = pvg_bridge_find(v, id) == -1;
+    check(zero && fstat(fd, &sb) == 0 && (uint64_t)sb.st_blocks * 512 < 100ull * 16384 + 1048576,
+          "MA-01 the old region's content is gone, and memory is used only for the slots in use");
+
+    pub.mapping_id = 7000;
+    check(admit(NULL, &pub) && video_finds(v, &pub), "MA-02 number 7000: admitted and found");
+    pub.mapping_id = 7001;
+    pub.width = 7680;
+    pub.height = 4320;
+    pub.page_count = 12150;
+    check(!admit(NULL, &pub) && !video_finds(v, &pub), "MA-02 7680x4320 '420v': not admitted, and indeed not found");
+    pub.pixel_format = 0x42475241;   /* BGRA: only the GPU uses it, the video process never writes into it */
+    check(admit(NULL, &pub), "MA-02 the same size in BGRA: admitted");
+    check(!admit(NULL, NULL), "MA-02 no record: not admitted");
+    if (v != MAP_FAILED) munmap((void *)v, pvg_mapper_bridge_bytes());
+    close(fd);
+}
+
 static PvgState st;
 static qmu_extended_config cfg;
 static qmu_extended_callbacks cbs;
@@ -127,6 +185,9 @@ int main(int argc, char **argv)
         return 2;
     }
     dir = argv[1];
+    char shm[64];
+    snprintf(shm, sizeof(shm), "/pvg-personality-test-%d", (int)getpid());
+    setenv("PVG_MAPPER_BRIDGE_SHM", shm, 1);
     if (!lib_bind(&a, "pd_pred.so") || !lib_bind(&b, "pd_succ.so") || !lib_bind(&n, "pd_old.so")) {
         return 1;
     }
@@ -136,7 +197,11 @@ int main(int argc, char **argv)
     cbs.abi_magic = QMU_EXTENDED_CALLBACKS_ABI_MAGIC;
 
     /* PD-01 */
+    AdmitFn *a_admit = dlsym(a.h, "stub_mapper_admit");
+    void **a_admit_session = dlsym(a.h, "stub_mapper_admit_session");
     void *dev = create_on(&a, 0xeee1, 12, false);
+    check(*a_admit && *a_admit_session == dev, "MA-03 the new Session gets the plugin's mapper admission");
+    if (*a_admit) mapper_admission(*a_admit, shm);
     check(*a.calls == 1 && dev == (void *)a.calls, "PD-01 eee1: qmu_create_extended_with_personality called once, its "
           "Session returned");
     check(record_is_eee1(a.record), "PD-01 eee1: the record is {QMU_GUEST_PERSONALITY_ABI_MAGIC, version 1, "
@@ -177,7 +242,9 @@ int main(int argc, char **argv)
 
     /* PD-04 */
     const unsigned pred_before = *a.calls;
+    AdmitFn *b_admit = dlsym(b.h, "stub_mapper_admit");
     dev = create_on(&b, 0xeee1, 12, false);
+    check(*b_admit && *b_admit == *a_admit, "MA-03 reload: the successor's Session gets it too");
     check(*b.calls == 1 && record_is_eee1(b.record) && *b.cfg == &cfg && *b.port_cb == NULL &&
           dev == (void *)b.calls && *a.calls == pred_before && legacy_calls == 0,
           "PD-04 reload: the successor instance's re-creation declares the same EEE1 record; the predecessor is not "
@@ -187,6 +254,10 @@ int main(int argc, char **argv)
     check(legacy_calls == 1 && dev == (void *)&legacy_token && *b.calls == succ_before,
           "PD-04 reload to a successor without the entry: undeclared (the legacy creation)");
 
+    *a_admit = NULL;
+    create_on(&a, 0xeeee, 14, false);
+    check(*a_admit != NULL, "MA-03 the arm64 stock personality, through the legacy creation: gets it too");
+    shm_unlink(shm);
     printf("pvg_personality_test: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }
