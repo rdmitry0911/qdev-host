@@ -1049,13 +1049,18 @@ static aw_engine *mk_note(void) {
     g_notes = 0; ereset();
     return aw_engine_create(&cfg);
 }
+/* the next calloc fails (Makefile: --wrap=calloc): the host has no memory for one more place */
+static int g_no_memory;
+void *__real_calloc(size_t n, size_t z);
+void *__wrap_calloc(size_t n, size_t z);
+void *__wrap_calloc(size_t n, size_t z) { if (g_no_memory) { g_no_memory = 0; return NULL; } return __real_calloc(n, z); }
 /* the 48 bytes of Apple's driver: size, 'vtpv', '-uui', flags 0, UUID, 16 bytes 0 */
 static size_t forget(uint8_t *m, const uint8_t *u) {
     static const uint8_t h[16] = { 0,0,0,48, 'v','t','p','v', '-','u','u','i', 0,0,0,0 };
     memset(m, 0, 48); memcpy(m, h, 16); memcpy(m + 16, u, 16);
     return 48;
 }
-static const uint8_t *uid(unsigned i) { static uint8_t u[16]; memset(u, 0, 16); u[0] = 0xd0; u[1] = (uint8_t)i; u[15] = 1; return u; }
+static const uint8_t *uid(unsigned i) { static uint8_t u[16]; memset(u, 0, 16); u[0] = 0xd0; u[1] = (uint8_t)i; u[2] = (uint8_t)(i >> 8); u[15] = 1; return u; }
 static int32_t opendec(aw_engine *e, unsigned i) { uint8_t m[512]; ereset(); return aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uid(i))); }
 static int32_t open_err(void) { aw_msg_view v; int32_t x = 1; if (g_ne == 1 && e_type(0, &v) == AW_PARSE_OK && v.type == AW_MSG_PDEC) aw_get_s32(&v, AW_KEY_ERR, &x); return x; }
 /* rels boxes in the capture; *id = the last one's only id */
@@ -1078,12 +1083,12 @@ static void test_places(void) {
     uint8_t m[512], ok[2048]; size_t okn; aw_msg_view v; uint64_t id = 0;
     printf("-- VIDEO-SESSION-LEAK-16 --\n");
 
-    /* VSL-01: a full table is answered, and its reply differs from a good one in ,err alone */
+    /* VSL-01: no memory for one more: answered, and the reply differs from a good one in ,err alone */
     aw_engine *e = mk_note();
     for (unsigned i = 0; i < 16; i++) CHECK(opendec(e, i) == AW_NOERR && open_err() == 0, "VSL-01: open %u", i);
-    CHECK(g_notes == 0, "VSL-01: no line while there are places");
     okn = g_el[0]; memcpy(ok, g_e[0], okn);
-    CHECK(opendec(e, 16) == AW_NOERR && g_ne == 1 && open_err() == -12913, "VSL-01: the 17th: status 0, a reply, ,err -12913 (got %d)", open_err());
+    g_no_memory = 1;
+    CHECK(opendec(e, 16) == AW_NOERR && g_ne == 1 && open_err() == -12913 && !g_no_memory, "VSL-01: refused: status 0, a reply, ,err -12913 (got %d)", open_err());
     {
         int at = -1, diff = 0;
         CHECK(e_type(0, &v) == AW_PARSE_OK && !memcmp(v.uuid, uid(16), 16) && v.reply_id == 7 && (v.flags & AW_FLAG_HOST_REPLY), "VSL-01: it answers that request");
@@ -1091,9 +1096,27 @@ static void test_places(void) {
         CHECK(okn == g_el[0] && diff && diff <= 4 && at >= 48, "VSL-01: ,ver and ,hin as in a good reply (%d bytes differ from %d)", diff, at);
     }
     CHECK(aw_engine_deliver(e, m, build_dsta(m, uid(16))) == AW_ERR_UNKNOWN_UUID, "VSL-01: a refused UUID has no session");
-    CHECK(g_notes == 1 && strstr(g_note[0], "16") != NULL, "VSL-02: one line names the limit (%d: %s)", g_notes, g_notes ? g_note[0] : "");
-    for (unsigned i = 17; i < 116; i++) opendec(e, i);
+    CHECK(g_notes == 1 && strstr(g_note[0], "16 sessions are open and there is no memory"), "VSL-02: one line names the reason (%d: %s)", g_notes, g_notes ? g_note[0] : "");
+    CHECK(opendec(e, 16) == AW_NOERR && open_err() == 0 && aw_engine_deliver(e, m, build_dsta(m, uid(16))) == AW_NOERR, "VSL-01: with memory again it opens and starts");
+    aw_engine_destroy(e);
+
+    /* VSL-09: the table grows (Apple's host has no limit); every session keeps its own state while it does */
+    e = mk_note();
+    upto(e, 0, 2, 0x9900);
+    for (unsigned i = 1; i < 1024; i++) if (opendec(e, i) != AW_NOERR || open_err() != 0) { CHECK(0, "VSL-09: open %u: %d", i, open_err()); break; }
+    CHECK(aw_engine_open_sessions(e) == 1024 && g_notes == 0, "VSL-09: 1024 open, no line (%u, %d)", aw_engine_open_sessions(e), g_notes);
+    ereset();
+    CHECK(aw_engine_deliver(e, m, build_demt_reply(m, uid(0))) == AW_NOERR && rels_seen(&id) == 1 && id == 0x9900, "VSL-09: the first one's picture goes on");
+    CHECK(aw_engine_deliver(e, m, build_dsta(m, uid(1023))) == AW_NOERR, "VSL-09: the last one starts");
+    CHECK(opendec(e, 1024) == AW_NOERR && open_err() == -12913, "VSL-10: the bound against a broken guest: ,err -12913 (got %d)", open_err());
+    CHECK(g_notes == 1 && strstr(g_note[0], "1024 sessions are open (refused 1"), "VSL-10: %s", g_notes ? g_note[0] : "");
+    for (unsigned i = 1; i < 100; i++) opendec(e, 1024 + i);
     CHECK(g_notes == 7, "VSL-02: 100 refusals: lines at 1 2 4 8 16 32 64 (got %d)", g_notes);
+    aw_engine_deliver(e, m, forget(m, uid(500)));
+    CHECK(opendec(e, 1024) == AW_NOERR && open_err() == 0 && aw_engine_open_sessions(e) == 1024, "VSL-09: a closed place is used again");
+    aw_engine_destroy(e);
+    e = mk_note();
+    for (unsigned i = 0; i < 16; i++) opendec(e, i);
 
     /* VSL-03: the guest's bare -uui frees the place; again, and for an unknown UUID: 0 */
     ereset();

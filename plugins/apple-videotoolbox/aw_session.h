@@ -108,7 +108,7 @@ typedef struct aw_session_cfg {
     void                *note_ctx;
 } aw_session_cfg;
 
-/* ,err of a +dec when every place is taken: kVTVideoDecoderNotAvailableNowErr */
+/* ,err of a +dec that gets no place (no memory, or AW_PLACES_MAX are open): kVTVideoDecoderNotAvailableNowErr */
 #define AW_ERR_NOT_AVAILABLE_NOW (-12913)
 
 typedef struct aw_engine aw_engine;

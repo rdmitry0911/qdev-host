@@ -50,7 +50,7 @@ $(BUILD)/test-aw-wire: aw_wire.c aw_wire.h test_aw_wire.c | $(BUILD)
 # routing/status + decode-exchange wire ordering with a mock backend. No libva.
 AW_CORE := aw_wire.c aw_sbuf.c aw_bplist.c aw_session.c vt_scatter.c vt_land.c
 $(BUILD)/test-aw-session: $(AW_CORE) vt_guest_facts.h test_aw_session.c | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(AW_CORE) test_aw_session.c
+	$(CC) $(CFLAGS) -Wl,--wrap=calloc -o $@ $(AW_CORE) test_aw_session.c
 
 # VT-DECODE-WORKER: drain + engine + decode worker on a synthetic ring, slow-decode / latched-landing
 # doubles, SYNC vs WORKER. TSan: make build/test-vt-worker-tsan. No libva/GPU/guest.

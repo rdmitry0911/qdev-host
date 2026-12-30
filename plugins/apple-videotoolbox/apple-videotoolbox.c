@@ -155,7 +155,10 @@ struct virtio_pci_notify_cap {
  * kVTVideoDecoderNotAvailableNowErr (-12906). Biggest host->guest message is a
  * codec-list reply (<=2 KiB); 4 KiB slots give headroom. */
 #define VT_PENDING_MSG_MAX 4096u
-#define VT_PENDING_MAX     256u
+/* The ring grows with the need: a lost message leaves its decoder waiting for ever. Only a guest that takes nothing for ever
+ * reaches this bound, 8 messages for each of the engine's 1024 places (a picture has at most 5 of them on the way). */
+#define VT_PENDING_MAX     8192u
+typedef struct { uint32_t len; uint8_t buf[]; } vt_pending;
 
 typedef struct vt_dev {
     const qdp_host_ops *host;
@@ -193,7 +196,8 @@ typedef struct vt_dev {
     uint8_t msix_bar[VT_BAR2_SIZE];
 
     /* host->guest pending-message ring (FIFO; see VT_PENDING_* above). */
-    struct { uint32_t len; uint8_t buf[VT_PENDING_MSG_MAX]; } pending[VT_PENDING_MAX];
+    vt_pending **pending; /* pend_cap entries, each its own allocation while it is pending */
+    unsigned pend_cap;
     unsigned pend_head;   /* index of the oldest pending message */
     unsigned pend_count;  /* number of pending messages */
     uint64_t pend_dropped;/* diagnostics: messages lost to a full ring */
@@ -328,6 +332,34 @@ static void vt_msg_fourcc(const uint8_t *msg, size_t len, char fc[5])
     }
 }
 
+/* The oldest pending message goes. */
+static void vt_pending_pop(vt_dev *d)
+{
+    free(d->pending[d->pend_head]);
+    d->pend_head = (d->pend_head + 1) % d->pend_cap;
+    d->pend_count--;
+}
+
+/* Append a message; when the ring is full it doubles, the oldest first. 0, or -1: at the bound, or no memory. */
+static int vt_pending_push(vt_dev *d, const uint8_t *msg, size_t len)
+{
+    if (d->pend_count == d->pend_cap) {
+        const unsigned cap = d->pend_cap ? d->pend_cap * 2 : 256;
+        vt_pending **p = cap <= VT_PENDING_MAX ? malloc(cap * sizeof(*p)) : NULL;
+        if (!p) return -1;
+        for (unsigned i = 0; i < d->pend_count; i++) p[i] = d->pending[(d->pend_head + i) % d->pend_cap];
+        free(d->pending);
+        d->pending = p; d->pend_cap = cap; d->pend_head = 0;
+    }
+    vt_pending *m = malloc(sizeof(*m) + len);
+    if (!m) return -1;
+    m->len = (uint32_t)len;
+    memcpy(m->buf, msg, len);
+    d->pending[(d->pend_head + d->pend_count) % d->pend_cap] = m;
+    d->pend_count++;
+    return 0;
+}
+
 /* Deliver as many pending host->guest messages as queue 1 has posted buffers,
  * oldest first (FIFO, preserving the host's emit order). Stops at the first
  * message with no buffer available, leaving it and the rest pending for the
@@ -338,8 +370,8 @@ static void vt_flush_pending(vt_dev *d)
     unsigned delivered = 0;
     while (d->pend_count) {
         unsigned i = d->pend_head;
-        const uint8_t *msg = d->pending[i].buf;
-        uint32_t len = d->pending[i].len;
+        const uint8_t *msg = d->pending[i]->buf;
+        uint32_t len = d->pending[i]->len;
         uint16_t head = 0; uint32_t written = 0;
         int rc = vtpv_virtq_put_writable(hq, vt_map, d, msg, len, &head, &written);
         if (rc == 0) break;                      /* no posted buffer yet: keep it */
@@ -354,8 +386,7 @@ static void vt_flush_pending(vt_dev *d)
             vt_log(d, 1, "q1 '%s' truncated %u/%u (guest buffer too small)", fc, written, len);
         else
             vt_log(d, 3, "q1 '%s' (%u B) -> guest", fc, len);
-        d->pend_head = (d->pend_head + 1) % VT_PENDING_MAX;
-        d->pend_count--;
+        vt_pending_pop(d);
         delivered++;
     }
     if (delivered) vt_raise(d, 1);
@@ -393,17 +424,13 @@ static void vt_emit(void *ctx, const uint8_t *msg, size_t len)
         vt_log(d, 1, "q1 '%s' DROPPED: %zu B exceeds pending slot %u", fc, len, VT_PENDING_MSG_MAX);
         return;
     }
-    if (d->pend_count >= VT_PENDING_MAX) { /* backlog overflow: drop oldest, log */
+    if (vt_pending_push(d, msg, len) != 0) { /* at the bound, or no memory: the oldest gives way, in the log */
+        const int had = d->pend_count != 0;
         d->pend_dropped++;
-        vt_log(d, 1, "q1 pending ring full (%u): dropping oldest to queue '%s'",
-               VT_PENDING_MAX, fc);
-        d->pend_head = (d->pend_head + 1) % VT_PENDING_MAX;
-        d->pend_count--;
+        vt_log(d, 1, "q1 backlog of %u messages cannot grow: '%s' takes the place of the oldest", d->pend_count, fc);
+        if (had) vt_pending_pop(d);
+        if (!had || vt_pending_push(d, msg, len) != 0) vt_log(d, 1, "q1 '%s' DROPPED: no memory", fc);
     }
-    unsigned tail = (d->pend_head + d->pend_count) % VT_PENDING_MAX;
-    d->pending[tail].len = (uint32_t)len;
-    memcpy(d->pending[tail].buf, msg, len);
-    d->pend_count++;
     vt_flush_pending(d);                  /* deliver now if a buffer is posted */
 }
 
@@ -839,7 +866,7 @@ static void set64_part(uint64_t *field, unsigned byte, size_t w, uint64_t val)
  * nothing reaches its queue, then its sessions (VIDEO-SESSION-LEAK-16). Called under d->m. */
 static void vt_end_sessions(vt_dev *d, const char *why)
 {
-    d->pend_head = d->pend_count = 0;
+    while (d->pend_count) vt_pending_pop(d);
     const unsigned n = d->worker_on ? vt_worker_reset(&d->worker, d->quiesced) : aw_engine_reset(d->engine);
     if (n) vt_log(d, 1, "%s: closed %u video session%s the guest had left open", why, n, n == 1 ? "" : "s");
 }
@@ -1440,6 +1467,8 @@ static void vt_teardown(void *priv)
     VT_LAVC_CLOSE(d);
     if (d->nvdec) vtpv_nvdec_close(d->nvdec);
     if (d->va) vtpv_vaapi_close(d->va);
+    while (d->pend_count) vt_pending_pop(d);
+    free(d->pending);
     pthread_mutex_destroy(&d->m);
     free(d);
 }

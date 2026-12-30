@@ -10,6 +10,8 @@
  * VTR-02 QEMU's reset does the same
  * VTR-03 neither says anything when no session is open; a status other than 0 closes nothing
  * VTR-04 an open that is refused reaches the host's log
+ * VTR-05 as many replies as decoders wait for a guest that is slow to take them, in order, none lost
+ * VTR-06 the bound for a guest that takes nothing for ever
  * (No ring is set up here: the replies stay in the device, and it logs a ring error for each. The checks name their own lines.)
  */
 #include "apple-videotoolbox.c"
@@ -75,18 +77,30 @@ static void run(const char *args, const char *sock)
     CHECK(ops->quiesce(priv) == 0 && ops->reset(priv, VFU_RESET_DEVICE) == 0 && !g_log[0], "VTR-03 %s: reset, nothing open: %s", args, g_log);
     ops->resume(priv);
 
-    open_sessions(d, 16);
-    CHECK(!strstr(g_log, "no place"), "VTR-04 %s: no such line while there are places: %s", args, g_log);
+    open_sessions(d, 1024);
+    CHECK(!strstr(g_log, "no place") && !strstr(g_log, "backlog") && d->pend_count == 1024, "VTR-05 %s: 1024 replies wait, none lost (%u)", args, d->pend_count);
+    for (unsigned i = 0, bad = 0; i < d->pend_count; i++) {
+        aw_msg_view v; const vt_pending *p = d->pending[(d->pend_head + i) % d->pend_cap];
+        bad += aw_parse(p->buf, p->len, &v) != AW_PARSE_OK || v.reply_id != 100 + i;
+        if (i + 1 == d->pend_count) CHECK(!bad, "VTR-05 %s: %u out of order", args, bad);
+    }
     {
         uint8_t m[256], u[16] = { 0xef };
         aw_builder b;
         aw_builder_init(&b, m, sizeof m);
         aw_build_header(&b, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, u, 1);
+        g_log[0] = 0;
         pthread_mutex_lock(&d->m);
         (void)aw_engine_deliver(d->engine, m, aw_build_finalize(&b));
+        CHECK(strstr(g_log, "no place for another decoder: 1024 sessions") != NULL, "VTR-04 %s: %s", args, g_log);
+        while (d->pend_count < VT_PENDING_MAX) vt_emit(d, m, 48);
+        const vt_pending *second = d->pending[(d->pend_head + 1) % d->pend_cap];
+        g_log[0] = 0;
+        vt_emit(d, m, 48);
+        CHECK(d->pend_count == VT_PENDING_MAX && d->pending[d->pend_head] == second && strstr(g_log, "backlog of 8192 messages cannot grow"),
+              "VTR-06 %s: at the bound the oldest gives way, in the log (%u): %s", args, d->pend_count, g_log);
         pthread_mutex_unlock(&d->m);
     }
-    CHECK(strstr(g_log, "no place for another decoder") != NULL, "VTR-04 %s: %s", args, g_log);
     ops->teardown(priv);
     vfu_destroy_ctx(ctx);
 }
