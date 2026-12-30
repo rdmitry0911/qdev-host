@@ -110,6 +110,9 @@ int vtpv_lavc_coded_size(const vtpv_lavc_dec *d, uint32_t *cw, uint32_t *ch);
  * not decode it. Applies to decoders opened afterwards. Returns the effective
  * state (1 = Main 10 opens). */
 int  vtpv_lavc_set_hevc10(vtpv_lavc *v, int on);
+/* With Main 10 on: asked for each Main 10 decoder before it opens, never for another stream; 0 refuses it as on = 0 does.
+ * NULL (the default) = no question. */
+void vtpv_lavc_set_hevc10_gate(vtpv_lavc *v, int (*admit)(void *ctx), void *ctx);
 /* Software core only (VTPV_LAVC_HW_NONE): libavcodec slice threads for decoders
  * opened afterwards. n = 1 decodes on the calling thread (the default), 0 lets
  * libavcodec pick (CPU count), 2..VTPV_LAVC_MAX_THREADS that many. Slice threads
