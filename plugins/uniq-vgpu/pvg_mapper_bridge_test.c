@@ -259,7 +259,10 @@ static int test_every_number_has_a_place(void) {
     info.pixel_format = 0x42475241;                                   /* BGRA is never stored, so its size does not matter */
     CHECK(pvg_mapper_bridge_has_place(b, 8, info.pixel_format, info.page_count) == 1);
     CHECK(pvg_mapper_bridge_publish(b, 8, &info) == 1 && pvg_mapper_bridge_lookup(b, 8, r) == -1);
+    /* no table at all: only the surfaces that belong into it are refused */
     CHECK(pvg_mapper_bridge_has_place(NULL, 1, 0x34323076, 1) == 0);
+    CHECK(pvg_mapper_bridge_has_place(NULL, 1, 0x42475241, 1) == 1);
+    CHECK(pvg_mapper_bridge_publish(NULL, 1, &info) == -1);
     free(pages); free(r); free(b);
     printf("ok  every mapping number has a place of its own; a surface that is too large is known beforehand\n");
     return 0;

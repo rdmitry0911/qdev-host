@@ -163,19 +163,22 @@ static inline int pvg_mapper_bridge_decode_output_format(uint32_t pixel_format) 
 }
 
 /* Writer: will publish find a place for this surface?  1 = yes, also for a surface that it does not store because the
- * video device never writes into it; 0 = no.  Asked before the guest is told that its MAP worked. */
+ * video device never writes into it, even if there is no table (b NULL); 0 = no.  Asked before the guest is told that
+ * its MAP worked. */
 static inline int pvg_mapper_bridge_has_place(const pvg_mapper_bridge *b, uint32_t mapping_id,
                                               uint32_t pixel_format, uint32_t page_count) {
-    if (!pvg_mapper_bridge_valid(b) || mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return 0;
-    return !pvg_mapper_bridge_decode_output_format(pixel_format) || page_count <= PVG_BRIDGE_MAX_PAGES;
+    if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return 0;
+    return !pvg_mapper_bridge_decode_output_format(pixel_format) ||
+           (pvg_mapper_bridge_valid(b) && page_count <= PVG_BRIDGE_MAX_PAGES);
 }
 
 /* Writer: publish mapping_id -> info. Returns 0 (stored), 1 (not a decode-output surface: not
- * stored), or -1 if has_place says no. In both of these cases a surface that the id held before
- * is dropped: the id names another surface now. Idempotent on the mapping_id (re-publish updates
- * in place). */
+ * stored), or -1 if has_place says no or there is no table. In the first two of these cases a
+ * surface that the id held before is dropped: the id names another surface now. Idempotent on
+ * the mapping_id (re-publish updates in place). */
 static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mapping_id,
                                             const pvg_bridge_publish_info *info) {
+    if (!pvg_mapper_bridge_valid(b)) return -1;
     if (!pvg_mapper_bridge_has_place(b, mapping_id, info->pixel_format, info->page_count)) {
         pvg_mapper_bridge_retract(b, mapping_id);
         return -1;
