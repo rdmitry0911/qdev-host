@@ -21,6 +21,8 @@ output for a no-gl bundle must be byte-identical (no-gl path unchanged).
 """
 import hashlib, io, json, os, shutil, stat, struct, subprocess, sys, tarfile, tempfile, textwrap
 
+import fake_kexts
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.environ.get("UNIQVGPU_BIN_DIR") or os.path.abspath(os.path.join(HERE, "..", "..", "bin"))
 MKBUNDLE = os.path.join(BIN_DIR, "uniq-vgpu-mkbundle")
@@ -90,7 +92,7 @@ def make_kext(d, binary=None):
     write(os.path.join(k, "Contents", "Info.plist"),
           "<plist><dict>\n<key>CFBundleIdentifier</key><string>dev.uniqvgpu.driver</string>\n"
           "<key>CFBundleExecutable</key><string>UniqVGPU</string>\n</dict></plist>\n")
-    write(os.path.join(k, "Contents", "MacOS", "UniqVGPU"), macho_thin(KUUID) if binary is None else binary, 0o755)
+    write(os.path.join(k, "Contents", "MacOS", "UniqVGPU"), fake_kexts.driver(KUUID) if binary is None else binary, 0o755)
     tarp = os.path.join(d, "UniqVGPU.kext.tar")
     with tarfile.open(tarp, "w") as t:
         t.add(k, arcname="UniqVGPU.kext")
@@ -305,6 +307,9 @@ def main():
     src = os.path.join(tmp, "src")
     os.makedirs(src)
     kext, ktar, ksha = make_kext(src)
+    # the PVGPluginFix of the same package: it has every build of the driver but the last
+    FIX = ["--plugin-fix", fake_kexts.kext(src, "PVGPluginFix", "dev.uniqvgpu.PVGPluginFix",
+                                          fake_kexts.plugin(KUUID, ["25C56", "25E253", "25G342"]))]
     gl, glsha = make_gl(src)
     inst = os.path.join(src, "install-gpu-bundle.sh")
     write(inst, FAKE_GL_INSTALLER, 0o755)
@@ -316,8 +321,8 @@ def main():
     # ================================================================ mkbundle
     print("[mkbundle: no --gl-bundle -> no gl block, SHA256SUMS over every file]")
     b0 = os.path.join(tmp, "b-nogl")
-    rc, out = mkb(MKBUNDLE, b0, *base, "--backing", backing, "--kext", ktar,
-                  "--kext-sha", ksha, "--kext-uuid", KUUID, "--kext-build", "25C56")
+    rc, out = mkb(MKBUNDLE, b0, *base, "--backing", backing, "--kext", ktar, *FIX,
+                  "--kext-sha", ksha, "--kext-uuid", KUUID)
     m0 = json.load(open(os.path.join(b0, "uniq-vgpu-bundle.json"))) if rc == 0 else {}
     check("no-gl mkbundle rc 0", rc == 0, out)
     check("no-gl manifest keys unchanged",
@@ -326,17 +331,17 @@ def main():
           rc == 0 and set(sums(b0)) == files_of(b0)
           and all(sha_file(os.path.join(b0, r)) == h for r, h in sums(b0).items()), out)
     if REF_BIN:
-        bref = os.path.join(tmp, "b-nogl-ref")
-        rrc, rout = mkb(os.path.join(REF_BIN, "uniq-vgpu-mkbundle"), bref, *base, "--backing", backing,
-                        "--kext", ktar, "--kext-sha", ksha, "--kext-uuid", KUUID, "--kext-build", "25C56")
-        same = rrc == 0 and files_of(bref) | {"./SHA256SUMS"} == files_of(b0) | {"./SHA256SUMS"} and all(
-            open(os.path.join(bref, r), "rb").read() == open(os.path.join(b0, r), "rb").read()
-            for r in files_of(b0) | {"./SHA256SUMS"})
-        check("no-gl bundle byte-identical to the reference (pre-change) mkbundle", same, rout)
+        bref, b0r = os.path.join(tmp, "b-nogl-ref"), os.path.join(tmp, "b-nokext")
+        rrc, rout = mkb(os.path.join(REF_BIN, "uniq-vgpu-mkbundle"), bref, *base, "--backing", backing)
+        mkb(MKBUNDLE, b0r, *base, "--backing", backing)
+        same = rrc == 0 and files_of(bref) | {"./SHA256SUMS"} == files_of(b0r) | {"./SHA256SUMS"} and all(
+            open(os.path.join(bref, r), "rb").read() == open(os.path.join(b0r, r), "rb").read()
+            for r in files_of(b0r) | {"./SHA256SUMS"})
+        check("bundle without a kext byte-identical to the reference (pre-change) mkbundle", same, rout)
 
     print("[mkbundle: --gl-bundle DIR -> gl block + gl/ payload in SHA256SUMS]")
     b1 = os.path.join(tmp, "b-gl")
-    rc, out = mkb(MKBUNDLE, b1, *base, "--kext", ktar, "--kext-sha", ksha, *GLARGS, "--gl-origin", "test origin")
+    rc, out = mkb(MKBUNDLE, b1, *base, "--kext", ktar, *FIX, "--kext-sha", ksha, *GLARGS, "--gl-origin", "test origin")
     m1 = json.load(open(os.path.join(b1, "uniq-vgpu-bundle.json"))) if rc == 0 else {}
     check("gl mkbundle rc 0", rc == 0, out)
     check("gl manifest block exact", m1.get("gl") == {
@@ -358,7 +363,7 @@ def main():
           rc == 0 and open(os.path.join(b1, "gl", "install-gpu-bundle.sh")).read() == FAKE_GL_INSTALLER
           and os.stat(os.path.join(b1, "gl", "install-gpu-bundle.sh")).st_mode & 0o111)
     b1b = os.path.join(tmp, "b-gl-again")
-    mkb(MKBUNDLE, b1b, *base, "--kext", ktar, *GLARGS)
+    mkb(MKBUNDLE, b1b, *base, "--kext", ktar, *FIX, *GLARGS)
     check("gl tar deterministic across runs", rc == 0 and os.path.exists(os.path.join(b1b, "gl", "UniqVGPUGL.bundle.tar"))
           and sha_file(os.path.join(b1, "gl", "UniqVGPUGL.bundle.tar"))
           == sha_file(os.path.join(b1b, "gl", "UniqVGPUGL.bundle.tar")))
@@ -385,14 +390,15 @@ def main():
             "validated_builds": ["25C56", "25E253"], "origin": "o", "validation": {"semantics": "s", "25C56": "v"}}
     json.dump({"schema": "uniq-vgpu-bundle/1", "name": "old", "version": "0", "kext": oldk}, open(oldm, "w"))
     b3 = os.path.join(tmp, "b-guestonly")
-    rc, out = mkb(MKBUNDLE, b3, "--name", "new", "--version", "1+gl", "--kext", ktar, "--kext-manifest", oldm, *GLARGS)
+    rc, out = mkb(MKBUNDLE, b3, "--name", "new", "--version", "1+gl", "--kext", ktar, *FIX, "--kext-manifest", oldm, *GLARGS)
     m3 = json.load(open(os.path.join(b3, "uniq-vgpu-bundle.json"))) if rc == 0 else {}
-    want_k = dict(oldk, bundle="kext/UniqVGPU.kext.tar")
+    want_k = dict(oldk, bundle="kext/UniqVGPU.kext.tar", validated_builds=["25C56", "25E253", "25G342"],
+                  builds_without_plugin_fix=["25G450"])   # derived anew, not carried over
     check("guest-only: keys schema,name,version,kext,gl (no envelope/kind)",
           list(m3) == ["schema", "name", "version", "kext", "gl"], m3 or out)
-    check("guest-only: kext block verbatim (order + values; bundle path re-derived)",
+    check("guest-only: kext block verbatim (order + values; bundle path and macOS builds derived anew)",
           list(m3.get("kext", {}).items()) == list(want_k.items()), m3.get("kext"))
-    rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-conflict"), "--name", "n", "--version", "1", "--kext", ktar,
+    rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-conflict"), "--name", "n", "--version", "1", "--kext", ktar, *FIX,
                   "--kext-manifest", oldm, "--kext-sha", "f" * 64)
     check("--kext-manifest conflicting --kext-sha refused", rc != 0 and "conflicts" in out, out)
     rc, out = mkb(MKBUNDLE, os.path.join(tmp, "b-noenv"), "--name", "n", "--version", "1", "--backing", backing)
@@ -402,10 +408,10 @@ def main():
     print("[guest-install fixtures (built with the fixture mkbundle)]")
     fx_nogl = os.path.join(tmp, "fx-nogl")
     fx_gl = os.path.join(tmp, "fx-gl")
-    r1, o1 = mkb(FIX_MKBUNDLE, fx_nogl, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar,
-                 "--kext-sha", ksha, "--kext-uuid", KUUID, "--kext-build", "25C56")
-    r2, o2 = mkb(FIX_MKBUNDLE, fx_gl, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar,
-                 "--kext-sha", ksha, "--kext-uuid", KUUID, "--kext-build", "25C56", *GLARGS)
+    r1, o1 = mkb(FIX_MKBUNDLE, fx_nogl, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar, *FIX,
+                 "--kext-sha", ksha, "--kext-uuid", KUUID)
+    r2, o2 = mkb(FIX_MKBUNDLE, fx_gl, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar, *FIX,
+                 "--kext-sha", ksha, "--kext-uuid", KUUID, *GLARGS)
     check("fixtures built", r1 == 0 and r2 == 0, o1 + o2)
 
     def variant(tag, mutate):
@@ -545,7 +551,7 @@ def main():
     WPARGS = ["--wallpaper-tool", wpd]
     print("[mkbundle: --wallpaper-tool -> wallpaper block + wallpaper/ files in SHA256SUMS]")
     bw = os.path.join(tmp, "b-wp")
-    rc, out = mkb(MKBUNDLE, bw, *base, "--kext", ktar, "--kext-sha", ksha, *GLARGS, *WPARGS, "--wallpaper-origin", "o")
+    rc, out = mkb(MKBUNDLE, bw, *base, "--kext", ktar, *FIX, "--kext-sha", ksha, *GLARGS, *WPARGS, "--wallpaper-origin", "o")
     mw = json.load(open(os.path.join(bw, "uniq-vgpu-bundle.json"))) if rc == 0 else {}
     check("wp mkbundle rc 0", rc == 0, out)
     check("wp manifest block exact (default static picture)", mw.get("wallpaper") == {
@@ -570,8 +576,8 @@ def main():
 
     print("[guest-install: wallpaper step]")
     fx_wp = os.path.join(tmp, "fx-wp")
-    r3, o3 = mkb(FIX_MKBUNDLE, fx_wp, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar,
-                 "--kext-sha", ksha, "--kext-uuid", KUUID, "--kext-build", "25C56", *GLARGS, *WPARGS)
+    r3, o3 = mkb(FIX_MKBUNDLE, fx_wp, "--name", "n", "--version", "1", "--envelope", "e", "--kext", ktar, *FIX,
+                 "--kext-sha", ksha, "--kext-uuid", KUUID, *GLARGS, *WPARGS)
     check("wp fixture built", r3 == 0, o3)
     root = make_root(tmp, "wpdry")
     rc, out, calls = run_install(root, [fx_wp, "--dry-run"])
@@ -673,9 +679,11 @@ def main():
         d = os.path.join(tmp, "src-" + tag); os.makedirs(d)
         _, tp, sh = make_kext(d, binary)
         fx = os.path.join(tmp, "fx-" + tag)
-        rc, o = mkb(FIX_MKBUNDLE, fx, "--name", "n", "--version", "1", "--envelope", "e", "--kext", tp,
-                    "--kext-sha", sh, "--kext-uuid", KUUID, "--kext-build", "25C56")
-        check("fixture " + tag + " built", rc == 0, o)
+        shutil.copytree(fx_nogl, fx)
+        shutil.copyfile(tp, os.path.join(fx, "kext", "UniqVGPU.kext.tar"))
+        mp = os.path.join(fx, "uniq-vgpu-bundle.json")
+        m = json.load(open(mp)); m["kext"]["binary_sha256"] = sh
+        json.dump(m, open(mp, "w"), indent=2)
         return fx
     root = make_root(tmp, "uuid")
     rc, out, _ = run_install(root, [fx_nogl, "--dry-run"])

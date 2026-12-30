@@ -16,7 +16,9 @@
 #   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --no-wallpaper   keep the guest's desktop picture
 #
 # <KEXT> is a .kext directory, a .tar of one, OR a `uniq-vgpu` bundle directory
-# (the manifest's kext block supplies id / expected sha / uuid / validated builds).
+# (the manifest's kext block supplies id / expected sha / uuid / validated builds). A bundle is
+# installed only on a macOS build in that list = the driver's own table less what the PVGPluginFix
+# of the same package does not have (uniq-vgpu-mkbundle); --force-build is for tests.
 #
 # Guest GL bundle: when the bundle manifest has a "gl" block (uniq-vgpu-mkbundle
 # --gl-bundle), gl/UniqVGPUGL.bundle.tar + gl/install-gpu-bundle.sh are STOP-IF
@@ -110,7 +112,7 @@ gl_snapshot() { # TAG PATH
 # ------------------------------------------------------------------ args
 SRC=""
 DO_ROLLBACK=0; DRY_RUN=0; NO_REBOOT=0; ASSUME_YES=0; FORCE_BUILD=0; NO_GL=0; NO_WP=0
-EXPECT_SHA=""; EXPECT_UUID=""; KEXT_ID="$KEXT_ID_DEFAULT"; VALIDATED_BUILDS=""
+EXPECT_SHA=""; EXPECT_UUID=""; KEXT_ID="$KEXT_ID_DEFAULT"; VALIDATED_BUILDS=""; NO_FIX_BUILDS=""; LIST_DUE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rollback)    DO_ROLLBACK=1 ;;
@@ -121,9 +123,11 @@ while [ $# -gt 0 ]; do
     --expect-sha)  EXPECT_SHA="$2"; shift ;;
     --expect-uuid) EXPECT_UUID="$2"; shift ;;
     --id)          KEXT_ID="$2"; shift ;;
+    --builds)        VALIDATED_BUILDS="$2"; LIST_DUE=1; shift ;;   # both from `uniq-vgpu apply`, which sends the kext without its manifest
+    --builds-no-fix) NO_FIX_BUILDS="$2"; shift ;;
     --no-gl)       NO_GL=1 ;;
     --no-wallpaper) NO_WP=1 ;;
-    -h|--help)     sed -n '3,52p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '3,54p' "$0"; exit 0 ;;
     -*)            stop "unknown option: $1" ;;
     *)             SRC="$1" ;;
   esac
@@ -253,7 +257,9 @@ PY
   KREL="$(read_json bundle)";   [ -n "$KREL" ] && KEXTDIR="$SRC/$KREL"
   [ -z "$EXPECT_SHA" ]  && EXPECT_SHA="$(read_json binary_sha256)"
   [ -z "$EXPECT_UUID" ] && EXPECT_UUID="$(read_json uuid)"
-  VALIDATED_BUILDS="$(read_json validated_builds)"
+  VALIDATED_BUILDS="$(read_json validated_builds)"; LIST_DUE=1
+  # builds the driver knows and the PVGPluginFix of the same package does not (uniq-vgpu-mkbundle): only for the reason in STOP-IF 4
+  if grep -q '"builds_without_plugin_fix"[[:space:]]*:' "$MF"; then NO_FIX_BUILDS="$(read_json builds_without_plugin_fix)"; fi
   _id="$(read_json id)"; [ -n "$_id" ] && KEXT_ID="$_id"
   # required kext fields: stop naming every empty one and the reader; never continue with an empty path or a silently skipped check
   MF_EMPTY=""
@@ -384,7 +390,13 @@ fi
 BUILD="$("$ROOT"/usr/bin/sw_vers -buildVersion)"
 PRODVER="$("$ROOT"/usr/bin/sw_vers -productVersion)"
 say "macOS $PRODVER build $BUILD"
+if [ "$LIST_DUE" = 1 ] && [ -z "$VALIDATED_BUILDS" ] && [ "$FORCE_BUILD" != "1" ]; then
+  stop "this bundle does not say for which macOS builds its driver is; take a newer package (--force-build installs anyway, for tests)"
+fi
 if [ -n "$VALIDATED_BUILDS" ] && [ "$FORCE_BUILD" != "1" ]; then
+  if ! echo " $VALIDATED_BUILDS " | grep -q " $BUILD " && echo " $NO_FIX_BUILDS " | grep -q " $BUILD "; then
+    stop "the driver knows macOS build $BUILD, but the PVGPluginFix of this package has no entry for it: the Dock and window repair would be missing. Nothing was changed. Take a package whose PVGPluginFix has $BUILD (--force-build installs anyway, for tests)"
+  fi
   echo " $VALIDATED_BUILDS " | grep -q " $BUILD " \
     || stop "build $BUILD not in validated set ($VALIDATED_BUILDS); re-validate kmutil create for it or pass --force-build"
   ok "build $BUILD in validated set"

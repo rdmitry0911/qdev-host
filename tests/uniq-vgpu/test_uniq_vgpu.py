@@ -11,6 +11,8 @@ e2e-vt-warmswap.sh exercises the same logic against the real inc1 VT harness.
 """
 import json, os, subprocess, sys, tempfile, textwrap
 
+import fake_kexts
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(os.path.join(HERE, "..", "..", "bin", "uniq-vgpu"))
 MKBUNDLE = os.path.abspath(os.path.join(HERE, "..", "..", "bin", "uniq-vgpu-mkbundle"))
@@ -64,19 +66,17 @@ def run(args, env=None, extra_env=None):
 
 
 def mkbundle(outdir, name, version, envelope, backing=None, kind="host-backend",
-             kext=None, kext_uuid=None, kext_sha=None, kext_builds=None):
+             kext=None, kext_uuid=None, kext_sha=None, plugin_fix=None):
     args = [MKBUNDLE, outdir, "--name", name, "--version", version,
             "--envelope", envelope, "--kind", kind]
     if backing:
         args += ["--backing", backing]
     if kext:
-        args += ["--kext", kext]
+        args += ["--kext", kext, "--plugin-fix", plugin_fix]
         if kext_uuid:
             args += ["--kext-uuid", kext_uuid]
         if kext_sha:
             args += ["--kext-sha", kext_sha]
-        for b in (kext_builds or []):
-            args += ["--kext-build", b]
     p = subprocess.run([sys.executable] + args, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return outdir
@@ -231,15 +231,12 @@ def main():
     # ---- apply: host warm + guest kext orchestration -----------------------
     print("[apply: warm host + guest kext (no channel -> print one-liner)]")
     # a fake kext payload with a known uuid
-    fakekext = os.path.join(tmp, "UniqVGPU.kext")
-    os.makedirs(os.path.join(fakekext, "Contents", "MacOS"), exist_ok=True)
-    open(os.path.join(fakekext, "Contents", "MacOS", "UniqVGPU"), "wb").write(b"\x7fELF fake kext")
-    open(os.path.join(fakekext, "Contents", "Info.plist"), "w").write(
-        "<plist><dict><key>CFBundleIdentifier</key><string>dev.uniqvgpu.driver</string></dict></plist>")
     KUUID = "AACD3BB1-145E-3246-81CD-C70B581D32E5"
+    fakekext = fake_kexts.kext(tmp, "UniqVGPU", "dev.uniqvgpu.driver", fake_kexts.driver(KUUID))
+    fakefix = fake_kexts.kext(tmp, "PVGPluginFix", "dev.uniqvgpu.PVGPluginFix",
+                              fake_kexts.plugin(KUUID, ["25C56", "25E253", "25G342"]))
     bk = mkbundle(os.path.join(tmp, "apply-warm"), "pvg-warm", "0.2-warmswapB",
-                  "pvg-envelope-1", backing, kext=fakekext, kext_uuid=KUUID,
-                  kext_builds=["25G342", "25C56"])
+                  "pvg-envelope-1", backing, kext=fakekext, kext_uuid=KUUID, plugin_fix=fakefix)
     check("mkbundle embeds kext block",
           json.load(open(os.path.join(bk, "uniq-vgpu-bundle.json"))).get("kext", {}).get("uuid") == KUUID)
 
@@ -250,7 +247,8 @@ def main():
                        extra_env={"FAKE_ENVELOPE": "pvg-envelope-1", "FAKE_LOG": os.path.join(tmp, "a1.log")})
     check("apply warm host commits", "COMMITTED" in out, out + err)
     check("apply exit 21 (guest kext install required)", rc == 21, f"rc={rc}\n{out}")
-    check("apply prints guest one-liner", "sudo uniq-vgpu-guest-install UniqVGPU.kext" in out, out)
+    check("apply prints guest one-liner, with the macOS builds of the manifest",
+          "sudo uniq-vgpu-guest-install UniqVGPU.kext --builds '25C56 25E253 25G342' --builds-no-fix 25G450" in out, out)
     check("apply verdict: WARM-UPDATED + guest required",
           "WARM-UPDATED (host, no reboot). GUEST KEXT INSTALL REQUIRED" in out, out)
 
@@ -275,7 +273,7 @@ def main():
 
     print("[apply: envelope changed -> REBOOT required + guest command, NO swap]")
     bkr = mkbundle(os.path.join(tmp, "apply-reboot"), "pvg-next", "1.0-env2",
-                   "pvg-envelope-2", backing, kext=fakekext, kext_uuid=KUUID)
+                   "pvg-envelope-2", backing, kext=fakekext, kext_uuid=KUUID, plugin_fix=fakefix)
     sdr = os.path.join(tmp, "state-apply-reboot")
     alog = os.path.join(tmp, "a3.log")
     rc, out, err = run(["apply", bkr, "--state-dir", sdr, "--health-log", hlog2] + base,

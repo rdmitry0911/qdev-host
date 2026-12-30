@@ -9,12 +9,20 @@ compares against the running resident.
 
   uniq-vgpu-mkbundle OUTDIR --name NAME --version VER --envelope ENV \
       [--kind host-backend] [--backing PATH.so]
-      [--kext KEXT [--kext-manifest OLD.json] ...]
+      [--kext KEXT --plugin-fix PVGPluginFix.kext [--kext-manifest OLD.json] ...]
       [--gl-bundle UniqVGPUGL.bundle --gl-sha SHA --gl-installer install-gpu-bundle.sh]
       [--wallpaper-tool DIR [--wallpaper-picture PATH]]
 
 A GUEST-ONLY bundle (no --envelope, no --backing: a kext and/or the GL bundle)
 carries no envelope/kind; only `uniq-vgpu-guest-install` consumes it.
+
+The macOS builds on which the installer accepts the kext (kext.validated_builds) are read from
+the packed driver and from the PVGPluginFix of the same package (--plugin-fix): a build must be in
+both tables. Builds only the driver knows go to kext.builds_without_plugin_fix, so the installer can
+name the reason. A --kext-build list that differs stops the build. Two modes for scripts that
+write a manifest themselves:
+  uniq-vgpu-mkbundle --set-builds MANIFEST --kext KEXT --plugin-fix PVGPluginFix.kext   (writes both lists)
+  uniq-vgpu-mkbundle --check-builds BUNDLEDIR --plugin-fix PVGPluginFix.kext            (fails if they differ)
 
 The optional guest GL bundle (UniqVGPUGL.bundle, H-SANDBOX-GPUBUNDLES option A)
 is shipped as gl/UniqVGPUGL.bundle.tar + gl/install-gpu-bundle.sh (the apple-virgl
@@ -31,7 +39,8 @@ Example (VT host-backend warm bundle from increment 1's backing):
   uniq-vgpu-mkbundle /tmp/vt-hevc --name vt-hevc --version 0.3-warmswapB \
       --envelope vtpv-envelope-1 --backing .../build/backing_B.so
 """
-import argparse, hashlib, json, os, shutil, sys, tarfile
+import argparse, hashlib, json, os, plistlib, re, shutil, struct, sys, tarfile
+from xml.parsers.expat import ExpatError
 
 MANIFEST = "uniq-vgpu-bundle.json"
 SCHEMA = "uniq-vgpu-bundle/1"
@@ -98,7 +107,207 @@ def add_gl(out, src, want_sha):
     return got
 
 
+# ---- the macOS builds a driver may be installed on ------------------------------------------------------------------
+# They come from the packed binaries, not from a list somebody types: the driver's own table (apple-virgl
+# include/avgl/avgl_os_abi_registry.h, avgl_osabi_builds[]; the driver refuses to start on any other build) and the table
+# of the PVGPluginFix in the same package (pvgc_tables.h, pvgc_builds[]: the Dock and window repair). Allowed = in both.
+# Whatever cannot be read, or does not look like the table this code knows, is an error, never an empty or a shorter list.
+BUILD_RE = re.compile(r"[0-9]{2}[A-Z][0-9]{1,4}[a-z]?")
+UUID_RE = re.compile(r"[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}")
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+VIDEO_ID = "dev.uniqvgpu.video"
+NO_FIX_KEY = "builds_without_plugin_fix"     # in the driver's table, not in PVGPluginFix's: the installer names the reason
+
+
+class Unreadable(Exception):
+    pass
+
+
+class MachO:
+    """what is needed of a thin x86_64 Mach-O to read a constant table by its symbol"""
+
+    def __init__(self, data):
+        self.data, self.segments, self.sections, self.symbols = data, [], [], None
+        if len(data) < 32 or struct.unpack_from("<II", data) != (0xfeedfacf, 0x01000007):
+            raise Unreadable("not a thin x86_64 Mach-O")
+        at = 32
+        for _ in range(struct.unpack_from("<I", data, 16)[0]):
+            cmd, size = struct.unpack_from("<II", data, at)
+            if size < 8:
+                raise Unreadable("damaged load commands")
+            if cmd == 0x19:                                          # LC_SEGMENT_64
+                self.segments.append(struct.unpack_from("<QQQQ", data, at + 24))
+                for i in range(struct.unpack_from("<I", data, at + 64)[0]):
+                    self.sections.append(struct.unpack_from("<QQ", data, at + 72 + 80 * i + 32))
+            elif cmd == 0x2:                                         # LC_SYMTAB
+                symoff, count, stroff, strsize = struct.unpack_from("<IIII", data, at + 8)
+                strings, self.symbols = data[stroff:stroff + strsize], []
+                for i in range(count):
+                    strx, kind, _, _, value = struct.unpack_from("<IBBHQ", data, symoff + 16 * i)
+                    if not kind & 0xe0 and kind & 0x0e == 0x0e:      # defined in a section, not a debug entry
+                        self.symbols.append((value, strings[strx:strings.index(b"\0", strx)].decode()))
+            at += size
+        if not self.symbols:
+            raise Unreadable("no symbols (stripped)")
+
+    def read(self, addr, size):
+        for vmaddr, _, offset, filesize in self.segments:
+            if vmaddr <= addr and addr + size <= vmaddr + filesize:
+                return self.data[offset + addr - vmaddr:offset + addr - vmaddr + size]
+        raise Unreadable(f"address {addr:#x} is not in the file")
+
+    def text(self, addr):
+        out = b""
+        while len(out) < 512:
+            c = self.read(addr + len(out), 1)
+            if c == b"\0":
+                return out.decode("ascii")
+            out += c
+        raise Unreadable(f"no text at {addr:#x}")
+
+    def table(self, name):
+        """(address, bytes) of a file-local table, up to the next symbol or the end of its section; None = no such symbol"""
+        hits = [v for v, n in self.symbols if n in (f"_{name}", f"__ZL{len(name)}{name}")]
+        if not hits:
+            return None
+        if len(hits) != 1:
+            raise Unreadable(f"{len(hits)} symbols {name}")
+        start = hits[0]
+        ends = [a + s for a, s in self.sections if a <= start < a + s]
+        if len(ends) != 1:
+            raise Unreadable(f"{name} is in no section")
+        return start, self.read(start, min([v for v, _ in self.symbols if v > start] + ends) - start)
+
+
+def driver_table(macho):
+    """[(build, the driver starts on it)] in the driver's order; None = this driver has no table"""
+    found = macho.table("avgl_osabi_builds")
+    if found is None:
+        return None
+    raw, rows = found[1], []
+    while len(raw) - 40 * len(rows) >= 40:
+        name, major, _, bit, _, enabled, pad, evidence = struct.unpack_from("<QIIIIIIQ", raw, 40 * len(rows))
+        build = macho.text(name)
+        if (not BUILD_RE.fullmatch(build) or not 20 <= major < 100 or bit != 1 << len(rows) or enabled > 1 or pad
+                or not macho.text(evidence)):
+            raise Unreadable(f"row {len(rows)} of the driver's build table is not one this tool knows")
+        rows.append((build, bool(enabled)))
+    if not rows or any(raw[40 * len(rows):]) or len({b for b, _ in rows}) != len(rows):
+        raise Unreadable("the driver's build table is not one this tool knows")
+    return rows
+
+
+def plugin_table(macho):
+    """the builds of PVGPluginFix. A row's size depends on the plugin's version: it is taken from the rows themselves,
+    each of which starts with three texts (build, UUID, sha256)"""
+    found = macho.table("pvgc_builds")
+    if found is None:
+        raise Unreadable("no table pvgc_builds")
+    raw, texts = found[1], []                 # (offset, which of the three, text): all of them, so half a row is noticed
+    for at in range(0, len(raw) - 7, 8):
+        try:
+            text = macho.text(struct.unpack_from("<Q", raw, at)[0])
+        except (Unreadable, UnicodeDecodeError):
+            continue
+        texts += [(at, i, text) for i, form in enumerate((BUILD_RE, UUID_RE, SHA_RE)) if form.fullmatch(text)]
+    names = [t for _, i, t in texts if i == 0]
+    size = texts[3][0] if len(texts) > 3 else len(raw)
+    if (not names or [(at, i) for at, i, _ in texts] != [(size * n + 8 * i, i) for n in range(len(names)) for i in range(3)]
+            or len(set(names)) != len(names) or not 0 <= len(raw) - size * len(names) < 32 or any(raw[size * len(names):])):
+        raise Unreadable("the build table of PVGPluginFix is not one this tool knows")
+    return names
+
+
+def kext_binary(path):
+    """(CFBundleIdentifier, the executable's bytes) of a .kext directory or a tar with exactly one .kext"""
+    if os.path.isdir(path):
+        def get(rel):
+            with open(os.path.join(path, rel), "rb") as f:
+                return f.read()
+        info = plistlib.loads(get("Contents/Info.plist"))
+        return info["CFBundleIdentifier"], get(f"Contents/MacOS/{info['CFBundleExecutable']}")
+    with tarfile.open(path) as t:
+        files = {os.path.normpath(m.name): m for m in t.getmembers() if m.isfile()}
+        tops = {n.split("/")[0] for n in files if n.split("/")[0].endswith(".kext")}
+        if len(tops) != 1:
+            raise Unreadable(f"{len(tops)} .kext in the tar")
+        top = tops.pop()
+        info = plistlib.loads(t.extractfile(files[f"{top}/Contents/Info.plist"]).read())
+        return info["CFBundleIdentifier"], t.extractfile(files[f"{top}/Contents/MacOS/{info['CFBundleExecutable']}"]).read()
+
+
+def readable(what, path, f):
+    try:
+        return f()
+    except (Unreadable, OSError, tarfile.TarError, plistlib.InvalidFileException, ExpatError, KeyError, IndexError,
+            ValueError, struct.error) as e:
+        sys.exit(f"{what} cannot be read: {path}: {e if isinstance(e, Unreadable) else repr(e)}")
+
+
+def allowed_builds(kext, plugin_fix):
+    """(allowed, known to the driver only), or None for a video driver from before it had a table"""
+    def driver():
+        ident, data = kext_binary(kext)
+        return ident, driver_table(MachO(data))
+    ident, rows = readable("the driver's build table", kext, driver)
+    if rows is None:
+        if ident != VIDEO_ID:
+            sys.exit(f"this driver has no build table: {kext} ({ident}): it does not say on which macOS it may start")
+        return None
+    if not plugin_fix:
+        sys.exit("--plugin-fix is required with this driver: the PVGPluginFix.kext (or its tar) of the same package")
+    fix = readable("the build table of PVGPluginFix", plugin_fix, lambda: plugin_table(MachO(kext_binary(plugin_fix)[1])))
+    known = [b for b, starts in rows if starts]
+    allowed = [b for b in known if b in fix]
+    if not allowed:
+        sys.exit(f"no macOS build is in both tables: driver {' '.join(known) or 'none'}, PVGPluginFix {' '.join(fix)}")
+    return allowed, [b for b in known if b not in fix]
+
+
+def set_builds(kmeta, kext, plugin_fix):
+    """writes the lists into a manifest's kext block; returns the line that says so"""
+    lists = allowed_builds(kext, plugin_fix)
+    if lists is None:
+        if not kmeta.get("validated_builds"):
+            sys.exit(f"this video driver has no build table, and no list was given (--kext-build): {kext}")
+        return f"macOS builds: {' '.join(kmeta['validated_builds'])} (typed list, NOT checked: this video driver has no table)"
+    kmeta["validated_builds"] = lists[0]
+    kmeta.pop(NO_FIX_KEY, None)
+    if lists[1]:
+        kmeta[NO_FIX_KEY] = lists[1]
+    return (f"macOS builds: {' '.join(lists[0])} (from the tables of the driver and of PVGPluginFix"
+            + (f"; NOT allowed, no entry in PVGPluginFix: {' '.join(lists[1])}" if lists[1] else "") + ")")
+
+
+def manifest_mode(argv):
+    """for scripts that write or change a manifest themselves (see the module text)"""
+    ap = argparse.ArgumentParser(prog="uniq-vgpu-mkbundle " + argv[0])
+    ap.add_argument("path")
+    ap.add_argument("--plugin-fix", required=True)
+    if argv[0] == "--set-builds":
+        ap.add_argument("--kext", required=True)
+    a = ap.parse_args(argv[1:])
+    path = a.path if argv[0] == "--set-builds" else os.path.join(a.path, MANIFEST)
+    with open(path) as f:
+        manifest = json.load(f)
+    kmeta = manifest["kext"]
+    if argv[0] == "--set-builds":
+        line = set_builds(kmeta, a.kext, a.plugin_fix)
+        with open(path, "w") as f:
+            json.dump(manifest, f, indent=2)
+            f.write("\n")
+    else:
+        want = dict(kmeta)
+        line = set_builds(want, os.path.join(a.path, kmeta["bundle"]), a.plugin_fix)
+        for key in ("validated_builds", NO_FIX_KEY):
+            if kmeta.get(key) != want.get(key):
+                sys.exit(f"{path}: kext.{key} is {kmeta.get(key)}, the packed binaries say {want.get(key)}")
+    print(line)
+
+
 def main():
+    if sys.argv[1:2] in (["--set-builds"], ["--check-builds"]):
+        return manifest_mode(sys.argv[1:])
     ap = argparse.ArgumentParser(prog="uniq-vgpu-mkbundle", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("outdir")
@@ -119,13 +328,16 @@ def main():
     ap.add_argument("--kext", help="path to the FIXED resident guest kext (.kext dir or .tar) for `apply`")
     ap.add_argument("--kext-id", help="guest kext CFBundleIdentifier (default dev.uniqvgpu.driver)")
     ap.add_argument("--kext-manifest",
-                    help="an earlier bundle manifest whose kext block (id/sha/uuid/validated_builds/origin/"
-                         "validation/...) is carried over verbatim; only its 'bundle' path is re-derived. "
+                    help="an earlier bundle manifest whose kext block (id/sha/uuid/origin/validation/...) is "
+                         "carried over verbatim; only its 'bundle' path and the macOS builds are derived anew. "
                          "An explicit --kext-* value that differs from it is refused.")
     ap.add_argument("--kext-sha", help="expected kext binary sha256 (STOP-IF gate in the guest)")
     ap.add_argument("--kext-uuid", help="expected kext LC_UUID (guest install verify + apply skip-if-current)")
     ap.add_argument("--kext-build", action="append", default=[],
-                    help="a macOS BuildVersion this kext is validated on (repeatable, e.g. 25G342 25C56)")
+                    help="a macOS BuildVersion the caller expects in the list (repeatable); a set that differs from "
+                         "the packed binaries is refused. Only a video driver without a table takes the list from here")
+    ap.add_argument("--plugin-fix", help="the PVGPluginFix.kext (or a .tar of it) shipped in the same package; "
+                                         "required with --kext")
     ap.add_argument("--gl-bundle", help="guest GL bundle: a UniqVGPUGL.bundle dir or a .tar of one")
     ap.add_argument("--gl-sha", help="sha256 of UniqVGPUGL.bundle/Contents/MacOS/UniqVGPUGL "
                                      "(required with --gl-bundle; STOP-IF gate here and in the guest)")
@@ -154,8 +366,8 @@ def main():
                 ap.error(f"--wallpaper-tool has no {fn}: {a.wallpaper_tool}")
     elif a.wallpaper_picture or a.wallpaper_origin:
         ap.error("--wallpaper-picture/--wallpaper-origin need --wallpaper-tool")
-    if a.kext_manifest and not a.kext:
-        ap.error("--kext-manifest needs --kext")
+    if (a.kext_manifest or a.plugin_fix) and not a.kext:
+        ap.error("--kext-manifest/--plugin-fix need --kext")
     if not a.envelope and (a.backing or not (a.kext or a.gl_bundle or a.wallpaper_tool)):
         ap.error("--envelope is required (only a guest-only bundle: --kext/--gl-bundle/--wallpaper-tool "
                  "without --backing, may omit it)")
@@ -189,8 +401,7 @@ def main():
             kmeta = dict(inherited)          # key order + every field kept verbatim
             kmeta["bundle"] = rel
             for key, val in (("id", a.kext_id), ("binary_sha256", a.kext_sha),
-                             ("uuid", a.kext_uuid.upper() if a.kext_uuid else None),
-                             ("validated_builds", a.kext_build or None)):
+                             ("uuid", a.kext_uuid.upper() if a.kext_uuid else None)):
                 if val is None:
                     continue
                 if key in kmeta and kmeta[key] != val:
@@ -203,8 +414,12 @@ def main():
                 kmeta["binary_sha256"] = a.kext_sha
             if a.kext_uuid:
                 kmeta["uuid"] = a.kext_uuid.upper()
-            if a.kext_build:
-                kmeta["validated_builds"] = a.kext_build
+        if a.kext_build:
+            kmeta["validated_builds"] = a.kext_build
+        builds_line = set_builds(kmeta, src, a.plugin_fix)
+        if a.kext_build and sorted(a.kext_build) != sorted(kmeta["validated_builds"]):
+            sys.exit(f"--kext-build {' '.join(a.kext_build)} differs from the packed binaries: "
+                     f"{' '.join(kmeta['validated_builds'])}")
         manifest["kext"] = kmeta
 
     if a.gl_bundle:
@@ -262,6 +477,7 @@ def main():
     if a.kext:
         print(f"  kext={manifest['kext']['bundle']} id={manifest['kext']['id']}"
               + (f" uuid={manifest['kext'].get('uuid')}" if manifest['kext'].get('uuid') else ""))
+        print(f"  {builds_line}")
     if a.gl_bundle:
         print(f"  gl={manifest['gl']['bundle']} installer={manifest['gl']['installer']} "
               f"sha={manifest['gl']['binary_sha256']}")

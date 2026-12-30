@@ -14,7 +14,7 @@
 #   WARM_DIR=~/warm-4080 \
 #   CTL=/dev/shm/uniqvgpu-warm-4080/ctl.sock \
 #   GUEST_SSH='-p 3342 devops@127.0.0.1' \
-#   KEXT_TAR=~/UniqVGPU.kext.tar \
+#   KEXT_TAR=~/UniqVGPU.kext.tar PLUGIN_FIX=~/PVGPluginFix.kext.tar \
 #   tests/uniq-vgpu/e2e-apply-pvg-warmswap.sh
 #
 # Env (all have 4080-stand defaults):
@@ -37,16 +37,18 @@ QDEVCTL="$WARM_DIR/pkg/qdev/tools/qdevctl"
 BACKING_B="$WARM_DIR/pkg/qdev/plugins/uniq-vgpu/backing_B.so"
 BACKING_A="$WARM_DIR/pkg/qdev/plugins/uniq-vgpu/backing_A.so"
 OUT=${OUT:-/tmp/uniq-vgpu-apply-e2e-$$}; mkdir -p "$OUT"
-KSHA=43118cc09d51951e5c28c04c518a59f655234d2c99b0f4332ae6fbc3852c1c93
-KUUID=AACD3BB1-145E-3246-81CD-C70B581D32E5
+# the driver in KEXT_TAR (default: apple-virgl main 6bd4d08adf; an older one without a build table is not packed any more)
+KSHA=${KSHA:-0d112bdd8685669b053ca2fd6e8d4605c0b6a977fd71246fdabd07555c0a4e62}
+KUUID=${KUUID:-3E600EAE-105A-3A55-ACFB-B4B12628A926}
+PLUGIN_FIX=${PLUGIN_FIX:-$WARM_DIR/pkg/guest/esp-kexts/PVGPluginFix.kext.tar}   # of the same package
 SSHO="-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new"
 pass=0; fail=0
 ok(){ echo "  PASS $*"; pass=$((pass+1)); }
 no(){ echo "  FAIL $*"; fail=$((fail+1)); }
 say(){ echo "=== $* ==="; }
 
-for f in "$QDEVCTL" "$BACKING_B" "$BACKING_A" "$KEXT_TAR"; do
-  [ -e "$f" ] || { echo "MISSING: $f (set WARM_DIR / KEXT_TAR)"; exit 2; }
+for f in "$QDEVCTL" "$BACKING_B" "$BACKING_A" "$KEXT_TAR" "$PLUGIN_FIX"; do
+  [ -e "$f" ] || { echo "MISSING: $f (set WARM_DIR / KEXT_TAR / PLUGIN_FIX)"; exit 2; }
 done
 
 # small, fast health probe over the standing guest's (large, live) qdev-host.log
@@ -66,11 +68,11 @@ WS0=$(timeout 15 ssh $SSHO $GUEST_SSH 'pgrep -x WindowServer' 2>/dev/null | head
 
 say "mkbundle: host backing_B + resident kext (envelope pvg-envelope-1)"
 python3 "$BIN/uniq-vgpu-mkbundle" "$OUT/b-warm" --name pvg-gpu --version 0.2-warmswapB \
-  --envelope pvg-envelope-1 --backing "$BACKING_B" --kext "$KEXT_TAR" \
-  --kext-sha "$KSHA" --kext-uuid "$KUUID" --kext-build 25G342 --kext-build 25C56 >/dev/null \
+  --envelope pvg-envelope-1 --backing "$BACKING_B" --kext "$KEXT_TAR" --plugin-fix "$PLUGIN_FIX" \
+  --kext-sha "$KSHA" --kext-uuid "$KUUID" >/dev/null \
   && ok "warm bundle built" || no "mkbundle warm"
 python3 "$BIN/uniq-vgpu-mkbundle" "$OUT/b-reboot" --name pvg-next --version 1.0-env2 \
-  --envelope pvg-envelope-2 --backing "$BACKING_B" --kext "$KEXT_TAR" --kext-uuid "$KUUID" >/dev/null \
+  --envelope pvg-envelope-2 --backing "$BACKING_B" --kext "$KEXT_TAR" --plugin-fix "$PLUGIN_FIX" --kext-uuid "$KUUID" >/dev/null \
   && ok "reboot bundle built (pvg-envelope-2)" || no "mkbundle reboot"
 
 T=(--control "$CTL" --qdevctl "$QDEVCTL" --state-dir "$OUT/state" --health-cmd "$OUT/hp.sh")

@@ -28,7 +28,7 @@ envelope (read live via `qdevctl device-abi`). SAME envelope => WARM path (even
 if the bundle ADDS commands/capabilities); DIFFERENT envelope => REBOOT required
 (the frozen conduit/handshake changed) -- staged, never silently rebooted.
 """
-import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, shlex, shutil, subprocess, sys, tempfile, time
 
 BUNDLE_MANIFEST = "uniq-vgpu-bundle.json"
 BUNDLE_SCHEMA = "uniq-vgpu-bundle/1"
@@ -698,7 +698,7 @@ def cmd_apply(args):
                     f"({k.get('id')} {want_uuid or ''})")
 
             # the exact one-liner the user runs IN the guest (kext relpath in bundle)
-            guest_oneliner = f"sudo uniq-vgpu-guest-install {os.path.basename(kp)}"
+            guest_oneliner = f"sudo uniq-vgpu-guest-install {os.path.basename(kp)}{_builds_gate(k)}"
 
             if args.dry_run:
                 log(f"  DRY-RUN: would {'push+install over ' + channel.desc() if channel and not args.no_guest_exec else 'print the guest one-liner'}")
@@ -758,6 +758,12 @@ def cmd_apply(args):
     return EX_OK
 
 
+def _builds_gate(kmeta):
+    """the manifest's macOS builds as installer options: only the kext goes to the guest, not the manifest"""
+    return "".join(f" {opt} {shlex.quote(' '.join(kmeta.get(key) or []))}" for opt, key in
+                   (("--builds", "validated_builds"), ("--builds-no-fix", "builds_without_plugin_fix")))
+
+
 def _push_and_install_guest(channel, kext_payload, kmeta, args):
     """Push the kext payload + the guest-install script and run it under sudo,
     forwarding the bundle's expected sha/uuid/id so the guest STOP-IF gates fire."""
@@ -772,6 +778,7 @@ def _push_and_install_guest(channel, kext_payload, kmeta, args):
         gate += f" --expect-uuid {kmeta['uuid']}"
     if kmeta.get("id"):
         gate += f" --id {kmeta['id']}"
+    gate += _builds_gate(kmeta)
     try:
         channel.push(kext_payload, rpayload)
         if os.path.exists(installer):
