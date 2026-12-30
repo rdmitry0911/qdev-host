@@ -566,9 +566,10 @@ static void case_asleep(void)
     const int in = somebody(s);
     follow(s);
     const int dark = somebody(s);
-    (void)shown(s, &o);
-    check(in == NOT_YET && dark == FRESH && !o.enabled && q(&ready) == r1 + 1, "OW-20 asleep: %d, then %d with its frame_ready "
-          "(%u); the scanout is off (%d)", in, dark, q(&ready) - r1, o.enabled);
+    const fetched_t asleep = fetched(s);
+    check(in == NOT_YET && dark == NOT_YET && !asleep.o.enabled && !asleep.fresh && q(&ready) == r1 + 1,
+          "OW-20 asleep: %d, then %d with its frame_ready (%u); enabled %d, fresh %d",
+          in, dark, q(&ready) - r1, asleep.o.enabled, asleep.fresh);
     set_mode(s, 64, 32);                               /* the wake: the mode again, then the current frame's signal */
     guest_signal(s); follow(s);
     check(shown(s, &o) == 0x66 && o.enabled, "OW-20 after the wake: the guest's newest frame (%x)", shown(s, &o));
@@ -628,6 +629,13 @@ static void case_failures(void)
           q(&prepares) - p1, q(&roots) - w1);
     __atomic_store_n(&s->device_unavailable, false, __ATOMIC_RELEASE);
     check(told(s, &n) == 4, "OW-09 it runs again: asked again, made (%u)", shown(s, &o));
+    __atomic_store_n(&s->device_unavailable, true, __ATOMIC_RELEASE);
+    const int stopped_with_front = somebody(s);
+    const fetched_t fallback = fetched(s);
+    check(stopped_with_front == -ESHUTDOWN && !fallback.fresh && fallback.o.enabled && fallback.v == 4,
+          "OW-09 a published front stays available for fallback after stop: status %d, fresh %d, pixels %u",
+          stopped_with_front, fallback.fresh, fallback.v);
+    __atomic_store_n(&s->device_unavailable, false, __ATOMIC_RELEASE);
 
     /* OW-10: the display is torn down and made again in the same mode; every buffer is held, so the old picture still is
      * the front, and the new Session has not presented yet when the viewer comes */

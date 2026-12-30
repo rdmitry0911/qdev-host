@@ -2522,6 +2522,11 @@ static void pvg_output_fresh_call(void *opaque)
 
 /* qdp v8 output_wanted (qdp.h), host main loop: port 0 only; a slot's frames are always copied (pvg_slot_kick).  The
  * plugin's own frame diagnostics (pvg_frame_diagnostics) read every picture: with one of them set all are copied. */
+static bool pvg_output_stopped(const PvgState *s)
+{
+    return !s->qmu_dev || s->retired || __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE);
+}
+
 static int pvg_output_wanted(void *priv, uint32_t port, bool wanted)
 {
     PvgState *s = priv;
@@ -2529,7 +2534,7 @@ static int pvg_output_wanted(void *priv, uint32_t port, bool wanted)
     const char *dir = getenv("AGFX_FRAME_CAPTURE_DIR_ALL");
     PvgHostWork owner;
     uint64_t skipped;
-    bool changed, fresh;
+    bool changed, copied, enabled;
 
     if (port != 0) {
         return -ENOTSUP;
@@ -2541,20 +2546,18 @@ static int pvg_output_wanted(void *priv, uint32_t port, bool wanted)
     changed = sc->unwatched == wanted;
     sc->unwatched = !wanted;
     sc->wakes += changed && wanted;
-    fresh = sc->front_wake == sc->wakes;
+    copied = sc->front >= 0 && sc->front_wake == sc->wakes;
+    enabled = sc->width && sc->height && !sc->sleeping;
     skipped = sc->output_skipped;
     pthread_mutex_unlock(&sc->lock);
     if (changed && pvg_log_should_emit(&sc->output_log_count)) {
         pvg_log(s, "[uniq-vgpu-ml] output_wanted: port 0 %s (%" PRIu64 " frame(s) not copied so far)\n",
                 wanted ? "taken" : "taken by nobody", skipped);
     }
-    if (!wanted || fresh) {
-        return wanted ? QDP_OUTPUT_FRESH : QDP_OUTPUT_NOT_YET;
-    }
+    if (!wanted) return QDP_OUTPUT_NOT_YET;
     /* (no refusal is counted: the host asks, it does not enter the Session) */
-    if (!s->qmu_dev || s->retired || __atomic_load_n(&s->device_unavailable, __ATOMIC_ACQUIRE)) {
-        return -ESHUTDOWN;
-    }
+    if (pvg_output_stopped(s)) return -ESHUTDOWN;
+    if (copied) return enabled ? QDP_OUTPUT_FRESH : QDP_OUTPUT_NOT_YET;
     owner = pvg_host_work_ref(s, true);
     if (!owner.work) {
         return -ESHUTDOWN;
@@ -5588,7 +5591,6 @@ static bool pvg_get_scanout_state(void *priv, qdp_scanout *out, qdp_scanout_stat
     memset(state, 0, sizeof(*state));
     pthread_mutex_lock(&sc->lock);
     state->seq = sc->seq;
-    state->fresh = sc->front_wake == sc->wakes;
     out->fd = sc->fd;
     /* DISP-SLEEP-HANDLER-01 R3: an asleep display has no surface (pvg_display_sleep); custody stays as fetched. */
     if (sc->front >= 0 && sc->width && sc->height && !sc->sleeping) {
@@ -5602,6 +5604,7 @@ static bool pvg_get_scanout_state(void *priv, qdp_scanout *out, qdp_scanout_stat
             pvg_scanout_queue_owed_locked(s);  /* the one fetched before prev_held is free now */
         }
         out->enabled = true;
+        state->fresh = sc->front_wake == sc->wakes && !pvg_output_stopped(s);
         out->offset = (uint32_t)((size_t)sc->front * sc->slot_size);
         out->width = sc->width;
         out->height = sc->height;

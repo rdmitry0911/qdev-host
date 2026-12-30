@@ -1039,7 +1039,10 @@ static bool disp_frame(uint64_t seq, bool full, uint32_t x0, uint32_t y0, uint32
     *st = (qdp_scanout_state){ .seq = seq };
     if (v8.get_scanout_state) {
         if (!v8.get_scanout_state(priv, &now, st)) return false;
-        if (!out.waiting && out.early && st->seq == out.early) return true;   /* its frame_ready(), after the delivery */
+        /* Its notice may arrive after delivery. A mode change still has to reach the sinks. */
+        if (!out.waiting && out.early && st->seq == out.early &&
+            qdp_scanout_classify(&disp.cur, &now) == QDP_SC_SAME) return true;
+        if (st->seq != seq) full = true;   /* the batch's damage describes a different publication */
     } else if (!ops->get_scanout || !ops->get_scanout(priv, &now)) return false;
     if (disp_set_mode(&now)) full = true;
     if (now.enabled && !disp.cur.enabled) return false;
@@ -4060,8 +4063,8 @@ static void disp_fetch(bool ready)
     if (!PLUGIN_DAMAGE) { DBG("frame_ready ignored: the plugin did not set QDP_F_PLUGIN_DAMAGE"); return; }
     qdp_scanout_state st;
     if (!disp_frame(seq, full || out.waiting, x0, y0, x1, y1, &st)) return;
-    if (!frame) out.early = st.seq;
-    if (out.waiting && st.fresh) output_end();
+    if (!frame || st.seq != seq) out.early = st.seq;
+    if (out.waiting && st.fresh && disp.cur.enabled) output_end();
 }
 static void disp_take_frame(void) { disp_fetch(false); }
 

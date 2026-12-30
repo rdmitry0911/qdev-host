@@ -582,6 +582,28 @@ static int case_orders(void)
     return done("orders");
 }
 
+static int case_old_notice(void)
+{
+    od_start(&dplugin7, PANEL_NONE);
+    req_t shot = shot_send("old-notice.ppm");
+    pump(60);
+    guest_frame(0x00e60001);
+    o.quiet = true;
+    guest_frame(0x00e60002);
+#if V7
+    output_tick(NULL);
+#endif
+    g_autofree char *reply = ctl_wait(shot, 1, 2000, NULL);
+    const uint64_t delivered = hstat.frames;
+    o.quiet = false;
+    announce();
+    pump(60);
+    check(own_seq(reply) && ppm_px("old-notice.ppm") == 0xe60002 && hstat.frames == delivered,
+          "OD-35 an older notice fetches the latest picture (%s); its own notice adds %u frames",
+          reply, (unsigned)(hstat.frames - delivered));
+    return done("old-notice");
+}
+
 static int case_dump(void)
 {
     od_start(&dplugin7, PANEL_NONE);
@@ -942,6 +964,7 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     static const struct { const char *name; int (*fn)(void); } c[] = {
         { "viewer", case_viewer }, { "unmapped", case_unmapped }, { "late-map", case_late_map }, { "orders", case_orders },
+        { "old-notice", case_old_notice },
         { "dump", case_dump },{ "deadline", case_deadline },
         { "mode", case_mode }, { "stopped", case_stopped }, { "always", case_always }, { "forced", case_forced },
         { "abi6", case_unable }, { "enotsup", case_enotsup }, { "panel", case_panel }, { "hang", case_hang },
