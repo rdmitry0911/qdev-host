@@ -802,6 +802,31 @@ int main(void)
         finish();
     }
 
+    printf("-- W-23: VIDEO-SESSION-LEAK-16: +dec with the same UUID while the closed session still lands --\n");
+    {
+        start(1);
+        open_session(UA, 1);
+        latch(1);
+        POST(build_dbuf_reply(g_m, UA, 0xA100)); drain();
+        (void)wait_landing(1000);
+        const unsigned c = POST(msg0(g_m, AW_MSG_MUUI, 0, UA));
+        const unsigned o = POST(msg0(g_m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, UA));
+        drain();
+        pthread_mutex_lock(&g_dm);
+        const int early = rels_of(0xA100), held = landing_now();
+        pthread_mutex_unlock(&g_dm);
+        latch(0); idle();
+        const unsigned s = POST(build_dsta(g_m, UA)); drain(); idle();   /* (opening a decoder waits for the landing's backend lock) */
+        CHECK(stat_of(c) == AW_NOERR && stat_of(o) == AW_NOERR && stat_of(s) == AW_NOERR, "W-23: statuses %d %d %d", stat_of(c), stat_of(o), stat_of(s));
+        CHECK(held && !early && rels_of(0xA100) == 1 && g_puts == 1 && g_closes == 1 && aw_engine_open_sessions(g_e) == 1, "W-23: the old one lands and goes (rels %d then %d, decoders closed %d), the new one stays (%u open)",
+              early, rels_of(0xA100), g_closes, aw_engine_open_sessions(g_e));
+        POST(build_dfrm(g_m, UA, 60, 901, 5, 1)); drain(); idle();
+        POST(build_dbuf_reply(g_m, UA, 0xA200)); drain(); idle();
+        POST(build_demt_reply(g_m, UA)); drain(); idle();
+        CHECK(g_landings == 2 && rels_of(0xA200) == 1, "W-23: and decodes: %d landings, rels %d", g_landings, rels_of(0xA200));
+        finish();
+    }
+
     printf("-- W-18: the device's worker default: on with every decoding backend (D-VT-WORKER-NVDEC closed) --\n");
     CHECK(vt_worker_wanted(NULL, 1, 1) == 1 && vt_worker_wanted("backend=nvdec", 1, 1) == 1,
           "W-18: NVIDIA backend, no worker= arg: decode worker");

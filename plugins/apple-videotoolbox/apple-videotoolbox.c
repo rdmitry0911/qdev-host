@@ -136,6 +136,8 @@ struct virtio_pci_notify_cap {
     uint32_t notify_off_multiplier;   /* little-endian                           */
 } __attribute__((packed));
 
+#define VIRTIO_CONFIG_S_DRIVER_OK 4u  /* device_status: the driver is ready       */
+
 #define VT_BAR2_SIZE       0x1000u    /* MSI-X table + PBA                       */
 #define VT_MSIX_TABLE_OFF  0x0u
 #define VT_MSIX_PBA_OFF    0x800u
@@ -155,10 +157,9 @@ struct virtio_pci_notify_cap {
  * kVTVideoDecoderNotAvailableNowErr (-12906). Biggest host->guest message is a
  * codec-list reply (<=2 KiB); 4 KiB slots give headroom. */
 #define VT_PENDING_MSG_MAX 4096u
-/* The ring grows with the need: a lost message leaves its decoder waiting for ever. Only a guest that takes nothing for ever
- * reaches this bound, 8 messages for each of the engine's 1024 places (a picture has at most 5 of them on the way). */
+/* 8 messages for each of the engine's 1024 places (a picture has at most 5 on the way). It is there from the start and never
+ * grows; a page of it costs memory once a message has lain in it. It cannot overflow: queue 0 waits before that (vt_q0_room). */
 #define VT_PENDING_MAX     8192u
-typedef struct { uint32_t len; uint8_t buf[]; } vt_pending;
 
 typedef struct vt_dev {
     const qdp_host_ops *host;
@@ -196,11 +197,12 @@ typedef struct vt_dev {
     uint8_t msix_bar[VT_BAR2_SIZE];
 
     /* host->guest pending-message ring (FIFO; see VT_PENDING_* above). */
-    vt_pending **pending; /* pend_cap entries, each its own allocation while it is pending */
-    unsigned pend_cap;
+    struct { uint32_t len; uint8_t buf[VT_PENDING_MSG_MAX]; } pending[VT_PENDING_MAX];
     unsigned pend_head;   /* index of the oldest pending message */
     unsigned pend_count;  /* number of pending messages */
     uint64_t pend_dropped;/* diagnostics: messages lost to a full ring */
+    int      q0_waits;    /* requests may lie in queue 0 until the ring has room */
+    uint64_t q0_waited;   /* how often that began */
 
     /* VT-DECODE-WORKER (D-AGVA-TIMEOUT-UNDER-LOAD): the engine's decode / landing jobs run on
      * this worker, so a queue-0 status never waits for them. `mem` guards guest memory against
@@ -332,46 +334,22 @@ static void vt_msg_fourcc(const uint8_t *msg, size_t len, char fc[5])
     }
 }
 
-/* The oldest pending message goes. */
-static void vt_pending_pop(vt_dev *d)
-{
-    free(d->pending[d->pend_head]);
-    d->pend_head = (d->pend_head + 1) % d->pend_cap;
-    d->pend_count--;
-}
-
-/* Append a message; when the ring is full it doubles, the oldest first. 0, or -1: at the bound, or no memory. */
-static int vt_pending_push(vt_dev *d, const uint8_t *msg, size_t len)
-{
-    if (d->pend_count == d->pend_cap) {
-        const unsigned cap = d->pend_cap ? d->pend_cap * 2 : 256;
-        vt_pending **p = cap <= VT_PENDING_MAX ? malloc(cap * sizeof(*p)) : NULL;
-        if (!p) return -1;
-        for (unsigned i = 0; i < d->pend_count; i++) p[i] = d->pending[(d->pend_head + i) % d->pend_cap];
-        free(d->pending);
-        d->pending = p; d->pend_cap = cap; d->pend_head = 0;
-    }
-    vt_pending *m = malloc(sizeof(*m) + len);
-    if (!m) return -1;
-    m->len = (uint32_t)len;
-    memcpy(m->buf, msg, len);
-    d->pending[(d->pend_head + d->pend_count) % d->pend_cap] = m;
-    d->pend_count++;
-    return 0;
-}
+static int vt_driver_ok(const vt_dev *d) { return (d->device_status & VIRTIO_CONFIG_S_DRIVER_OK) != 0; }
 
 /* Deliver as many pending host->guest messages as queue 1 has posted buffers,
  * oldest first (FIFO, preserving the host's emit order). Stops at the first
  * message with no buffer available, leaving it and the rest pending for the
- * next queue-1 repost. Called under d->m. */
+ * next queue-1 repost. A queue the driver has not set up yet is one without a
+ * buffer. Called under d->m. */
 static void vt_flush_pending(vt_dev *d)
 {
     vtpv_virtq *hq = &d->queues[1];
     unsigned delivered = 0;
+    if (!vt_driver_ok(d) || !hq->ready) return;
     while (d->pend_count) {
         unsigned i = d->pend_head;
-        const uint8_t *msg = d->pending[i]->buf;
-        uint32_t len = d->pending[i]->len;
+        const uint8_t *msg = d->pending[i].buf;
+        uint32_t len = d->pending[i].len;
         uint16_t head = 0; uint32_t written = 0;
         int rc = vtpv_virtq_put_writable(hq, vt_map, d, msg, len, &head, &written);
         if (rc == 0) break;                      /* no posted buffer yet: keep it */
@@ -386,7 +364,7 @@ static void vt_flush_pending(vt_dev *d)
             vt_log(d, 1, "q1 '%s' truncated %u/%u (guest buffer too small)", fc, written, len);
         else
             vt_log(d, 3, "q1 '%s' (%u B) -> guest", fc, len);
-        vt_pending_pop(d);
+        d->pend_head = --d->pend_count ? (d->pend_head + 1) % VT_PENDING_MAX : 0;   /* empty: the same few pages again */
         delivered++;
     }
     if (delivered) vt_raise(d, 1);
@@ -424,13 +402,15 @@ static void vt_emit(void *ctx, const uint8_t *msg, size_t len)
         vt_log(d, 1, "q1 '%s' DROPPED: %zu B exceeds pending slot %u", fc, len, VT_PENDING_MSG_MAX);
         return;
     }
-    if (vt_pending_push(d, msg, len) != 0) { /* at the bound, or no memory: the oldest gives way, in the log */
-        const int had = d->pend_count != 0;
+    if (d->pend_count >= VT_PENDING_MAX) { /* vt_q0_room rules it out: the guard of the array */
         d->pend_dropped++;
-        vt_log(d, 1, "q1 backlog of %u messages cannot grow: '%s' takes the place of the oldest", d->pend_count, fc);
-        if (had) vt_pending_pop(d);
-        if (!had || vt_pending_push(d, msg, len) != 0) vt_log(d, 1, "q1 '%s' DROPPED: no memory", fc);
+        vt_log(d, 1, "q1 '%s' DROPPED: the ring is full (%u)", fc, VT_PENDING_MAX);
+        return;
     }
+    unsigned tail = (d->pend_head + d->pend_count) % VT_PENDING_MAX;
+    d->pending[tail].len = (uint32_t)len;
+    memcpy(d->pending[tail].buf, msg, len);
+    d->pend_count++;
     vt_flush_pending(d);                  /* deliver now if a buffer is posted */
 }
 
@@ -831,17 +811,37 @@ static void vt_q0_served(void *ctx, const uint8_t *msg, size_t len, int32_t stat
     vt_log((vt_dev *)ctx, 3, "q0 '%s' (%zu B, flags %#x) -> status %d", fc, len,
            (aw_parse(msg, len, &mv) == AW_PARSE_OK) ? mv.flags : 0, status);
 }
+/* May the next request leave queue 0? Only while the ring has room for all it can send, now or after a landing, besides what
+ * waits and what the requests before it still owe. Otherwise it stays in the guest's queue, and vt_q0_resume takes it later. */
+static int vt_q0_room(void *ctx)
+{
+    vt_dev *d = ctx;
+    const unsigned owed = aw_engine_owes(d->engine);
+    if (d->pend_count + owed + AW_MSG_OWES <= VT_PENDING_MAX) { d->q0_waits = 0; return 1; }
+    if (!d->q0_waits) d->q0_waited++;
+    if (!d->q0_waits && (d->q0_waited & (d->q0_waited - 1)) == 0)        /* a line at the 1st, 2nd, 4th, 8th ... time */
+        vt_log(d, 1, "q0 waits: the guest has not taken %u messages, up to %u more follow (%llu times so far)", d->pend_count, owed, (unsigned long long)d->q0_waited);
+    d->q0_waits = 1;
+    return 0;
+}
 static void vt_process_submission(vt_dev *d)
 {
     static uint8_t msg[VTPV_MAX_SAMPLE_BYTES + 4096];
+    if (!vt_driver_ok(d) || !d->queues[0].ready) return;
     const vt_submit_io io = {
         .sq = &d->queues[0], .map = vt_map, .map_ctx = d, .engine = d->engine,
         .buf = msg, .buf_cap = sizeof(msg), .ctx = d,
-        .raise = vt_q0_raise, .flush = vt_q0_flush, .rx = vt_q0_rx, .served = vt_q0_served,
+        .raise = vt_q0_raise, .flush = vt_q0_flush, .rx = vt_q0_rx, .served = vt_q0_served, .room = vt_q0_room,
     };
     /* bound the drain: 2 x VT_QUEUE_MAX chains, 4 further decode-ahead rounds */
     if (vt_submit_process(&io, 2 * VT_QUEUE_MAX, 4) < 0)
         d->needs_reset = 1; /* malformed ring */
+}
+/* The guest posted queue-1 buffers, or a landing ended: what waits goes out, then the requests that waited for room. Under d->m. */
+static void vt_q0_resume(vt_dev *d)
+{
+    vt_flush_pending(d);
+    if (d->q0_waits) vt_process_submission(d);
 }
 
 /* ---- BAR0: virtio-modern common config + notify --------------------- */
@@ -862,11 +862,25 @@ static void set64_part(uint64_t *field, unsigned byte, size_t w, uint64_t val)
     *field = f;
 }
 
-/* The guest's driver is gone (QEMU's reset, or status 0 written by the driver that starts): its messages go first, so that
- * nothing reaches its queue, then its sessions (VIDEO-SESSION-LEAK-16). Called under d->m. */
-static void vt_end_sessions(vt_dev *d, const char *why)
+/* The guest's driver is gone (QEMU's reset, or status 0 written by the driver that starts). First everything through which it
+ * was served or reached: its registers, queues, vectors, the interrupt's cause and the messages for it. Then its sessions
+ * (VIDEO-SESSION-LEAK-16); that may wait for the worker, which takes d->m meanwhile. Called under d->m. */
+static void vt_driver_gone(vt_dev *d, const char *why)
 {
-    while (d->pend_count) vt_pending_pop(d);
+    d->driver_features = 0;
+    d->device_feature_select = d->driver_feature_select = 0;
+    d->device_status = 0;
+    d->queue_select = 0;
+    d->needs_reset = 0;
+    d->msix_config = VT_MSIX_NO_VECTOR;
+    for (unsigned i = 0; i < VT_QUEUES; i++) {
+        d->queues[i] = (vtpv_virtq){ .size = VT_QUEUE_MAX };
+        d->queue_msix[i] = VT_MSIX_NO_VECTOR;
+    }
+    d->isr = 0;
+    pvg_intx_ack(&d->line.intx, PVG_INTX_ACK_GPU);   /* as a read of ISR does: the client's unmask does not raise it again */
+    d->pend_head = d->pend_count = 0;
+    d->q0_waits = 0;
     const unsigned n = d->worker_on ? vt_worker_reset(&d->worker, d->quiesced) : aw_engine_reset(d->engine);
     if (n) vt_log(d, 1, "%s: closed %u video session%s the guest had left open", why, n, n == 1 ? "" : "s");
 }
@@ -895,7 +909,7 @@ static void vt_common_cfg(vt_dev *d, uint64_t off, char *buf, size_t n, bool wr)
         break;
     case 0x10: if (wr) d->msix_config = (uint16_t)v; else RD(d->msix_config); break;
     case 0x12: RD(VT_QUEUES); break;                       /* num_queues (RO) */
-    case 0x14: if (wr) { d->device_status = (uint8_t)v; if (!v) { d->needs_reset = 0; d->isr = 0; vt_end_sessions(d, "device status 0"); } } else RD(d->device_status); break;
+    case 0x14: if (wr) { if (v) d->device_status = (uint8_t)v; else vt_driver_gone(d, "device status 0"); } else RD(d->device_status); break;
     case 0x15: RD(d->config_generation); break;            /* config_generation (RO) */
     case 0x16: if (wr) { if (v < VT_QUEUES) d->queue_select = (uint16_t)v; } else RD(d->queue_select); break;
     case 0x18: if (wr && vq) { if (v && v <= VTPV_VQ_MAX_SIZE) vq->size = (uint16_t)v; } else RD(vq ? vq->size : 0); break;
@@ -953,7 +967,7 @@ static ssize_t vt_bar0(vfu_ctx_t *ctx, char *buf, size_t count, loff_t off,
         if (is_write) {
             uint16_t qn = (uint16_t)((off - VT_CFG_NOTIFY) / 4);
             if (qn == 0) vt_process_submission(d);  /* drain guest->host submissions */
-            else if (qn == 1) vt_flush_pending(d);  /* guest reposted q1 buffers: deliver backlog */
+            else if (qn == 1) vt_q0_resume(d);      /* guest reposted q1 buffers: deliver backlog */
         }
     } else if (!is_write) {
         memset(buf, 0, count);
@@ -1071,7 +1085,7 @@ static int vt_copy_frame_locked(void *ctx, const vtpv_decoded_frame *f, const aw
 }
 
 /* After a worker completion (under d->m): deliver what it emitted on queue 1. */
-static void vt_worker_post(void *ctx) { vt_flush_pending((vt_dev *)ctx); }
+static void vt_worker_post(void *ctx) { vt_q0_resume((vt_dev *)ctx); }
 
 /* The client's INTx MASK/UNMASK (libvfio-user IRQ-state callback, host vfio-user thread).  UNMASK = the client's
  * EOI: the line re-asserts while a raise is unacknowledged (pvg-intx.h). */
@@ -1467,8 +1481,6 @@ static void vt_teardown(void *priv)
     VT_LAVC_CLOSE(d);
     if (d->nvdec) vtpv_nvdec_close(d->nvdec);
     if (d->va) vtpv_vaapi_close(d->va);
-    while (d->pend_count) vt_pending_pop(d);
-    free(d->pending);
     pthread_mutex_destroy(&d->m);
     free(d);
 }
@@ -1476,25 +1488,11 @@ static void vt_teardown(void *priv)
 static int vt_reset(void *priv, vfu_reset_type_t type)
 {
     vt_dev *d = priv;
-    unsigned i;
     (void)type;
     if (!d) return 0;
     pthread_mutex_lock(&d->m);
-    d->driver_features = 0;
-    d->device_feature_select = d->driver_feature_select = 0;
-    d->device_status = 0;
-    d->queue_select = 0;
-    d->needs_reset = 0;
-    d->msix_config = VT_MSIX_NO_VECTOR;
-    d->isr = 0;
     pvg_irq_line_reset(&d->line);       /* INTx starts again from the client's enable */
-    vt_end_sessions(d, "device reset"); /* with the undelivered host->guest backlog and the queued jobs */
-    for (i = 0; i < VT_QUEUES; i++) {
-        vtpv_virtq *vq = &d->queues[i];
-        vq->ready = 0; vq->desc = vq->avail = vq->used = 0;
-        vq->last_avail = vq->used_idx = 0; vq->size = VT_QUEUE_MAX;
-        d->queue_msix[i] = VT_MSIX_NO_VECTOR;
-    }
+    vt_driver_gone(d, "device reset");
     pthread_mutex_unlock(&d->m);
     return 0;
 }

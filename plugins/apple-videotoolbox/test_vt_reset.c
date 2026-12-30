@@ -11,10 +11,45 @@
  * VTR-03 neither says anything when no session is open; a status other than 0 closes nothing
  * VTR-04 an open that is refused reaches the host's log
  * VTR-05 as many replies as decoders wait for a guest that is slow to take them, in order, none lost
- * VTR-06 the bound for a guest that takes nothing for ever
- * (No ring is set up here: the replies stay in the device, and it logs a ring error for each. The checks name their own lines.)
+ * VTR-06 the ring is full: the request stays in the guest's queue, untouched, until the guest takes a message; none is lost
+ * VTR-07 a reset takes the old driver's queues, vectors and interrupt cause away, and does so before it ends the sessions: a late
+ *        notify finds nothing, and the old rings stay as they were
+ * VTR-08 no queue is served before the new driver has enabled it and set DRIVER_OK; then the exchange starts at index 0.
+ *        (Apple's transport: updateStatus 1, 2, 8, 4 in performDeviceInitialization, notifyQueue returns while bit 4 is clear,
+ *        reset writes 0 and reads until 0. AppleVirtIO 25C56 x86_64, 0x1ff7e and AppleVirtIOPCITransport.)
+ * VTR-09 room is counted with what a landing and the messages held behind it still send; the end of the landing takes the waiting
+ *        request without a notify
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "aw_session.h"
+#include "vt_worker.h"
+#include "aw_sbuf.h"
+static void probe(void);
+#define vt_worker_reset(w, q) (probe(), vt_worker_reset(w, q))
+#define aw_engine_reset(e) (probe(), aw_engine_reset(e))
+/* a decoder that opens, instead of force_h264's that refuses */
+static const aw_session_cfg *with_decoder(const aw_session_cfg *c);
+#define aw_engine_create(c) aw_engine_create(with_decoder(c))
 #include "apple-videotoolbox.c"
+static int g_opened, g_closed;
+static int dec_open(void *c, uint32_t codec, uint32_t w, uint32_t h, const uint8_t *x, size_t n, void **dec)
+{ (void)c; (void)codec; (void)w; (void)h; (void)x; (void)n; *dec = &g_opened; g_opened++; return 0; }
+static void dec_close(void *dec) { (void)dec; g_closed++; }
+static int g_hold;      /* the decoder takes that long */
+static int dec_decode(void *dec, const uint8_t *s, size_t n, vtpv_decoded_frame *f)
+{ (void)dec; (void)s; (void)n; (void)f; while (__atomic_load_n(&g_hold, __ATOMIC_ACQUIRE)) usleep(200); return 0; }
+static int lend(void *c, const uint8_t u[16], uint64_t id, uint32_t w, uint32_t h, aw_out_buffer *o)
+{ (void)c; (void)w; (void)h; memcpy(o->uuid, u, 16); o->mapping_id = id; return 0; }
+static int land(void *c, const vtpv_decoded_frame *f, const aw_out_buffer *b) { (void)c; (void)f; (void)b; return 0; }
+static const aw_session_cfg *with_decoder(const aw_session_cfg *c)
+{
+    static vtpv_decoder_backend be; static aw_session_cfg mine;
+    mine = *c; be = *c->be; be.open_decoder = dec_open; be.close_decoder = dec_close; be.decode = dec_decode; mine.be = &be;
+    mine.resolve_buffer = lend; mine.copy_frame = land;
+    return &mine;
+}
 
 static int g_fail, g_checks;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -30,24 +65,242 @@ static void cap_log(void *host, int level, const char *fmt, ...)
     vsnprintf(g_log + n, sizeof g_log - n, fmt, ap);
     va_end(ap);
 }
-static int no_irq(void *host, uint32_t sub) { (void)host; (void)sub; return 0; }
+static int g_irqs;
+static int no_irq(void *host, uint32_t sub) { (void)host; (void)sub; g_irqs++; return 0; }
 static const qdp_host_ops g_host = { .size = sizeof(qdp_host_ops), .irq_trigger = no_irq, .log = cap_log };
+
+/* ---- the guest's side: two rings of 8 in its memory, set up through the registers ---- */
+#define RAM 0x100000u              /* where it lies in the guest */
+static _Alignas(4096) uint8_t g_ram[0x10000];
+enum { R_DESC = 0, R_AVAIL = 0x400, R_USED = 0x800, R_BUF = 0x1000, R_Q = 0x8000 };   /* queue 1 lies R_Q further */
+static void reg(unsigned off, unsigned n, uint64_t v) { (void)vt_bar0(NULL, (char *)&v, n, VT_CFG_COMMON + off, true); }
+static uint64_t rreg(unsigned off, unsigned n) { uint64_t v = 0; (void)vt_bar0(NULL, (char *)&v, n, VT_CFG_COMMON + off, false); return v; }
+static void notify(unsigned q) { uint16_t v = (uint16_t)q; (void)vt_bar0(NULL, (char *)&v, 2, VT_CFG_NOTIFY + 4 * q, true); }
+static void set_queues(void)
+{
+    memset(g_ram, 0, sizeof g_ram);
+    reg(0x10, 2, 2);
+    for (unsigned q = 0; q < 2; q++) {
+        reg(0x16, 2, q); reg(0x18, 2, 8); reg(0x1a, 2, q);
+        reg(0x20, 8, RAM + q * R_Q + R_DESC); reg(0x28, 8, RAM + q * R_Q + R_AVAIL); reg(0x30, 8, RAM + q * R_Q + R_USED);
+        reg(0x1c, 2, 1);
+    }
+}
+static uint16_t *avail(unsigned q) { return (uint16_t *)(void *)(g_ram + q * R_Q + R_AVAIL); }
+static uint16_t used(unsigned q) { return ((uint16_t *)(void *)(g_ram + q * R_Q + R_USED))[1]; }
+static vtpv_vq_desc *desc(unsigned q) { return (vtpv_vq_desc *)(void *)(g_ram + q * R_Q + R_DESC); }
+static void post(unsigned q, unsigned head) { avail(q)[2 + avail(q)[1] % 8] = (uint16_t)head; avail(q)[1]++; }
+static void post_receiver(void) { desc(1)[0] = (vtpv_vq_desc){ RAM + R_Q + R_BUF, 0x1000, VTPV_VQ_DESC_F_WRITE, 0 }; post(1, 0); }
+static size_t pdec(uint8_t *m, unsigned i, uint64_t id)
+{
+    uint8_t u[16] = { 0xe0, (uint8_t)i, (uint8_t)(i >> 8), 1 };
+    aw_builder b;
+    aw_builder_init(&b, m, 256);
+    aw_build_header(&b, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, u, id);
+    return aw_build_finalize(&b);
+}
+static int32_t *send_open(unsigned i)          /* a +dec in queue 0; returns where its status will be */
+{
+    int32_t *st = (int32_t *)(void *)(g_ram + R_BUF + 0x800);
+    desc(0)[0] = (vtpv_vq_desc){ RAM + R_BUF, (uint32_t)pdec(g_ram + R_BUF, i, 100 + i), VTPV_VQ_DESC_F_NEXT, 1 };
+    desc(0)[1] = (vtpv_vq_desc){ RAM + R_BUF + 0x800, 4, VTPV_VQ_DESC_F_WRITE, 0 };
+    *st = 0x5a5a5a5a;
+    post(0, 0);
+    return st;
+}
+
+/* called where the device ends the sessions: is the old driver's way in and out closed by then? */
+static int g_probes, g_open_way;
+static void probe(void)
+{
+    const vt_dev *d = g_dev;
+    g_probes++;
+    g_open_way += d->device_status || d->queues[0].ready || d->queues[1].ready || d->pend_count || d->isr ||
+                  d->msix_config != VT_MSIX_NO_VECTOR || d->queue_msix[0] != VT_MSIX_NO_VECTOR || d->queue_msix[1] != VT_MSIX_NO_VECTOR;
+}
 
 static void status(uint8_t v) { char b = (char)v; g_log[0] = 0; (void)vt_bar0(NULL, &b, 1, VT_CFG_COMMON + 0x14, true); }
 static void open_sessions(vt_dev *d, unsigned n)
 {
     pthread_mutex_lock(&d->m);
     for (unsigned i = 0; i < n; i++) {
-        uint8_t m[256], u[16] = { 0xe0, (uint8_t)i, (uint8_t)(i >> 8), 1 };
-        aw_builder b;
-        aw_builder_init(&b, m, sizeof m);
-        aw_build_header(&b, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, u, 100 + i);
-        CHECK(aw_engine_deliver(d->engine, m, aw_build_finalize(&b)) == AW_NOERR, "open %u", i);
+        uint8_t m[256];
+        CHECK(aw_engine_deliver(d->engine, m, pdec(m, i, 100 + i)) == AW_NOERR, "open %u", i);
     }
     pthread_mutex_unlock(&d->m);
 }
 
-static void run(const char *args, const char *sock)
+static int32_t open_one(vt_dev *d, unsigned i)
+{
+    uint8_t m[256];
+    pthread_mutex_lock(&d->m);
+    const int32_t st = aw_engine_deliver(d->engine, m, pdec(m, i, 100 + i));
+    pthread_mutex_unlock(&d->m);
+    return st;
+}
+
+/* the exchange a new driver starts: a receiver, a +dec, its status and its reply */
+static void exchange(vt_dev *d, unsigned i, const char *what)
+{
+    aw_msg_view v;
+    int32_t *st;
+    const uint16_t u0 = used(0), u1 = used(1);
+    const unsigned open = aw_engine_open_sessions(d->engine);
+    post_receiver(); notify(1);
+    st = send_open(i); notify(0);
+    CHECK(*st == AW_NOERR && used(0) == u0 + 1 && used(1) == u1 + 1 && aw_engine_open_sessions(d->engine) == open + 1 && d->pend_count == 0 &&
+          aw_parse(g_ram + R_Q + R_BUF, aw_get_be32(g_ram + R_Q + R_BUF), &v) == AW_PARSE_OK && v.reply_id == 100 + i, "%s: status %d, used %u %u", what, *st, used(0), used(1));
+}
+
+static void rings(vt_dev *d, void *priv, const qdp_device_ops *ops, const char *args)
+{
+    uint8_t was[sizeof g_ram];
+    d->regions[0] = (qdp_dma_region){ .iova = RAM, .len = sizeof g_ram, .vaddr = g_ram };
+    d->n_regions = 1;
+    for (int how = 0; how < 2; how++) {
+        const char *w = how ? "device reset" : "status 0";
+        /* VTR-08: enabled queues wait for DRIVER_OK, DRIVER_OK for enabled queues */
+        status(0); status(1); status(3); status(11);
+        set_queues();
+        CHECK(open_one(d, 9) == AW_NOERR && d->pend_count == 1, "a reply waits");
+        post_receiver(); (void)send_open(1);
+        memcpy(was, g_ram, sizeof was); g_irqs = 0; g_log[0] = 0;
+        notify(1); notify(0);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0] && aw_engine_open_sessions(d->engine) == 1 && d->pend_count == 1, "VTR-08 %s %s: served before DRIVER_OK: %s", args, w, g_log);
+        status(15);
+        notify(1); post_receiver(); notify(0);
+        CHECK(used(0) == 1 && used(1) == 2 && g_irqs == 3 && aw_engine_open_sessions(d->engine) == 2, "VTR-08 %s %s: after DRIVER_OK what waited is served (%u %u, %d interrupts)", args, w, used(0), used(1), g_irqs);
+        exchange(d, 2, "VTR-08 the exchange goes on");
+        /* VTR-07 */
+        post_receiver(); (void)send_open(3);
+        d->isr = 1; pvg_intx_raise(&d->line.intx);
+        memcpy(was, g_ram, sizeof was); g_irqs = 0; g_probes = g_open_way = 0;
+        if (how) { CHECK(ops->quiesce(priv) == 0 && ops->reset(priv, VFU_RESET_DEVICE) == 0, "reset"); ops->resume(priv); }
+        else status(0);
+        CHECK(g_probes == 1 && !g_open_way, "VTR-07 %s %s: the queues went after the sessions (%d %d)", args, w, g_probes, g_open_way);
+        g_log[0] = 0;
+        notify(0); notify(1);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0] && aw_engine_open_sessions(d->engine) == 0, "VTR-07 %s %s: a late notify was served: %s", args, w, g_log);
+        status(15);
+        notify(0); notify(1);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0], "VTR-07 %s %s: DRIVER_OK brought the old queues back: %s", args, w, g_log);
+        for (unsigned q = 0; q < 2; q++) {
+            reg(0x16, 2, q);
+            CHECK(!rreg(0x1c, 2) && !rreg(0x20, 8) && !rreg(0x28, 8) && !rreg(0x30, 8) && rreg(0x1a, 2) == 0xffff && rreg(0x10, 2) == 0xffff,
+                  "VTR-07 %s %s: queue %u's registers", args, w, q);
+        }
+        /* DRIVER_OK and vectors, but no queue: a message waits without an error line, and a notify raises nothing */
+        for (unsigned q = 0; q < 2; q++) { reg(0x16, 2, q); reg(0x1a, 2, q); }
+        CHECK(open_one(d, 8) == AW_NOERR && d->pend_count == 1, "VTR-08 %s %s: it waits", args, w);
+        notify(0); notify(1);
+        CHECK(d->pend_count == 1 && !g_irqs && !g_log[0], "VTR-08 %s %s: a queue that is not enabled was served: %d interrupts, %s", args, w, g_irqs, g_log);
+        CHECK(!pvg_intx_set_mask(&d->line.intx, false), "VTR-07 %s %s: the line comes up again for the old driver's interrupt", args, w);
+    }
+    status(0);
+}
+
+static int32_t start_dec(vt_dev *d, unsigned i)      /* the dsta of session i */
+{
+    static const uint8_t avcc[7] = { 0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00 };
+    uint8_t fds[160], m[512], u[16] = { 0xe0, (uint8_t)i, (uint8_t)(i >> 8), 1 };
+    aw_builder b;
+    aw_builder_init(&b, m, sizeof m);
+    aw_build_header(&b, AW_MSG_DSTA, AW_FLAG_GUEST_REQ, u, 5000 + i);
+    aw_put_bytes(&b, AW_KEY_FDS, AW_VT_FDS, fds, aw_imgdesc_build(fds, sizeof fds, AW_4CC('a','v','c','1'), 640, 480, AW_4CC('a','v','c','C'), avcc, sizeof avcc));
+    pthread_mutex_lock(&d->m);
+    const int32_t st = aw_engine_deliver(d->engine, m, aw_build_finalize(&b));
+    pthread_mutex_unlock(&d->m);
+    return st;
+}
+/* the i-th message that waits: its type, or the bare rels box */
+static uint32_t type_of(const vt_dev *d, unsigned i)
+{
+    const unsigned k = (d->pend_head + i) % VT_PENDING_MAX;
+    aw_msg_view v;
+    if (aw_get_be32(d->pending[k].buf + 4) == AW_ATOM_RELS) return AW_ATOM_RELS;
+    return aw_parse(d->pending[k].buf, d->pending[k].len, &v) == AW_PARSE_OK ? v.type : 0;
+}
+
+static void full_ring(vt_dev *d, const char *args)
+{
+    unsigned n = 0, bad = 0;
+    aw_msg_view v;
+    status(0); set_queues(); status(15);
+    for (; n < 2 * VT_PENDING_MAX; n++) {        /* no receiver: each request leaves one message */
+        const uint16_t u = used(0);
+        const int32_t *st = send_open(n);
+        notify(0);
+        if (used(0) == u) { CHECK(*st == 0x5a5a5a5a, "VTR-06 %s: an untaken request got status %d", args, *st); break; }
+        bad += *st != AW_NOERR;
+    }
+    CHECK(!bad && n == VT_PENDING_MAX - AW_MSG_OWES + 1 && d->pend_count == n && aw_engine_open_sessions(d->engine) == 1024, "VTR-06 %s: %u requests taken, %u messages wait, %u refused", args, n, d->pend_count, bad);
+    CHECK(strstr(g_log, "q0 waits: the guest has not taken 8174 messages, up to 0 more follow (1 times") && !strstr(g_log, "DROPPED"), "VTR-06 %s: %s", args, g_log);
+    notify(0); notify(1);
+    CHECK(used(0) == n && d->pend_count == n && !strstr(g_log, "(2 times"), "VTR-06 %s: a notify alone changes nothing: %s", args, g_log);
+    for (unsigned i = 0; i <= n; i++) {          /* the guest takes them: the first makes room for the request */
+        post_receiver(); notify(1);
+        bad += used(1) != i + 1 || aw_parse(g_ram + R_Q + R_BUF, aw_get_be32(g_ram + R_Q + R_BUF), &v) != AW_PARSE_OK || v.reply_id != 100 + i;
+        if (!i) CHECK(used(0) == n + 1 && d->pend_count == n && !d->q0_waits, "VTR-06 %s: one taken: the request follows (%u, %u)", args, used(0), d->pend_count);
+    }
+    CHECK(!bad && d->pend_count == 0 && d->pend_head == 0 && d->pend_dropped == 0, "VTR-06 %s: %u of %u replies missing or out of order", args, bad, n + 1);
+    status(0);
+}
+
+static int32_t give(vt_dev *d, uint32_t type, uint32_t flags, uint64_t id)      /* session 1: a dfrm, or the Dbuf reply */
+{
+    static const uint8_t au[8] = { 0, 0, 0, 4, 0x65, 1, 2, 3 };
+    uint8_t m[512], sbf[256], u[16] = { 0xe0, 1, 0, 1 }, buffer[16] = { 0xb0 };
+    uint64_t ids[AW_SUBS_IDS] = { 0x7700 };
+    aw_builder b;
+    size_t at = type == AW_MSG_DBUF ? aw_subs_write(m, sizeof m, ids) : 0;
+    aw_builder_init(&b, m + at, sizeof m - at);
+    aw_build_header(&b, type, flags, u, id);
+    if (type == AW_MSG_DBUF) aw_put_uui(&b, AW_KEY_UUI, buffer);
+    else aw_put_bytes(&b, AW_KEY_SBF, AW_VT_SBF, sbf, aw_sbuf_write(sbf, sizeof sbf, NULL, au, sizeof au));
+    at += aw_build_finalize(&b);
+    pthread_mutex_lock(&d->m);
+    const int32_t st = aw_engine_deliver(d->engine, m, at);
+    pthread_mutex_unlock(&d->m);
+    return st;
+}
+static void owed_room(vt_dev *d, const char *args)
+{
+    static const uint32_t want[] = { AW_MSG_DEMT, AW_ATOM_RELS, AW_MSG_DFRM, AW_MSG_DBUF };
+    for (unsigned over = 0; over < 2; over++) {
+        status(0); set_queues(); status(15);
+        CHECK(open_one(d, 1) == AW_NOERR && start_dec(d, 1) == AW_NOERR, "VTR-09 %s: started", args);
+        __atomic_store_n(&g_hold, 1, __ATOMIC_RELEASE);
+        /* a synchronous picture lands, and the guest gives it up: the next dfrm is held, and will send rels, a reply, Dbuf */
+        CHECK(give(d, AW_MSG_DFRM, AW_FLAG_GUEST_REQ, 901) == AW_NOERR && give(d, AW_MSG_DBUF, AW_FLAG_GUEST_REPLY, 100) == AW_NOERR && give(d, AW_MSG_DFRM, AW_FLAG_GUEST_REQ, 902) == AW_NOERR, "VTR-09 %s: held", args);
+        pthread_mutex_lock(&d->m);
+        const unsigned owed = aw_engine_owes(d->engine);
+        const unsigned at = VT_PENDING_MAX - AW_MSG_OWES - owed + over;
+        uint8_t m[48] = { 0 };
+        while (d->pend_count < at) vt_emit(d, m, sizeof m);
+        pthread_mutex_unlock(&d->m);
+        CHECK(owed >= 4, "VTR-09 %s: the landing and the held dfrm owe %u", args, owed);
+        const int32_t *st = send_open(2);
+        notify(0);
+        CHECK(used(0) == !over && (*st == AW_NOERR) == !over, "VTR-09 %s: %u wait, %u owed: the request is%s taken", args, at, owed, over ? " not" : "");
+        __atomic_store_n(&g_hold, 0, __ATOMIC_RELEASE);
+        for (int t = 0; t < 5000; t++) {         /* no notify from here on */
+            pthread_mutex_lock(&d->m);
+            const int done = !aw_engine_jobs(d->engine) && used(0) == 1;
+            pthread_mutex_unlock(&d->m);
+            if (done) break;
+            usleep(1000);
+        }
+        pthread_mutex_lock(&d->m);
+        CHECK(used(0) == 1 && *st == AW_NOERR && d->pend_count == at + 5 && d->pend_dropped == 0 && aw_engine_owes(d->engine) == 0,
+              "VTR-09 %s: after the landing (used %u, %u wait, %llu lost)", args, used(0), d->pend_count, (unsigned long long)d->pend_dropped);
+        for (unsigned i = 0; i < 4; i++) CHECK(type_of(d, at + !over + i) == want[i], "VTR-09 %s: message %u after the landing", args, i);
+        CHECK(type_of(d, over ? at + 4 : at) == AW_MSG_PDEC, "VTR-09 %s: the reply of the request", args);
+        pthread_mutex_unlock(&d->m);
+    }
+    status(0);
+}
+
+static void run(const char *args, const char *sock, int fresh)   /* fresh: the exchange with a guest */
 {
     const qdp_device_ops *ops = qdp_plugin_v1();
     qdp_host_env env = { .size = sizeof env, .host_ops = &g_host };
@@ -55,6 +308,14 @@ static void run(const char *args, const char *sock)
     vfu_ctx_t *ctx = vfu_create_ctx(VFU_TRANS_SOCK, sock, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || ops->setup(ctx, args, &env, &priv) != 0) { CHECK(0, "%s: setup", args); return; }
     vt_dev *d = priv;
+    if (fresh) {
+        rings(d, priv, ops, args);
+        full_ring(d, args);
+        if (d->worker_on) owed_room(d, args);
+        ops->teardown(priv);
+        vfu_destroy_ctx(ctx);
+        return;
+    }
 
     status(0);
     CHECK(!g_log[0], "VTR-03 %s: status 0, nothing open: no line: %s", args, g_log);
@@ -78,10 +339,10 @@ static void run(const char *args, const char *sock)
     ops->resume(priv);
 
     open_sessions(d, 1024);
-    CHECK(!strstr(g_log, "no place") && !strstr(g_log, "backlog") && d->pend_count == 1024, "VTR-05 %s: 1024 replies wait, none lost (%u)", args, d->pend_count);
+    CHECK(!strstr(g_log, "no place") && !strstr(g_log, "DROPPED") && d->pend_count == 1024, "VTR-05 %s: 1024 replies wait, none lost (%u)", args, d->pend_count);
     for (unsigned i = 0, bad = 0; i < d->pend_count; i++) {
-        aw_msg_view v; const vt_pending *p = d->pending[(d->pend_head + i) % d->pend_cap];
-        bad += aw_parse(p->buf, p->len, &v) != AW_PARSE_OK || v.reply_id != 100 + i;
+        aw_msg_view v; const unsigned k = (d->pend_head + i) % VT_PENDING_MAX;
+        bad += aw_parse(d->pending[k].buf, d->pending[k].len, &v) != AW_PARSE_OK || v.reply_id != 100 + i;
         if (i + 1 == d->pend_count) CHECK(!bad, "VTR-05 %s: %u out of order", args, bad);
     }
     {
@@ -93,12 +354,6 @@ static void run(const char *args, const char *sock)
         pthread_mutex_lock(&d->m);
         (void)aw_engine_deliver(d->engine, m, aw_build_finalize(&b));
         CHECK(strstr(g_log, "no place for another decoder: 1024 sessions") != NULL, "VTR-04 %s: %s", args, g_log);
-        while (d->pend_count < VT_PENDING_MAX) vt_emit(d, m, 48);
-        const vt_pending *second = d->pending[(d->pend_head + 1) % d->pend_cap];
-        g_log[0] = 0;
-        vt_emit(d, m, 48);
-        CHECK(d->pend_count == VT_PENDING_MAX && d->pending[d->pend_head] == second && strstr(g_log, "backlog of 8192 messages cannot grow"),
-              "VTR-06 %s: at the bound the oldest gives way, in the log (%u): %s", args, d->pend_count, g_log);
         pthread_mutex_unlock(&d->m);
     }
     ops->teardown(priv);
@@ -110,8 +365,10 @@ int main(void)
     char dir[] = "/tmp/vt-reset-XXXXXX", sock[64];
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     snprintf(sock, sizeof sock, "%s/s", dir);
-    run("force_h264=1,render_node=/nonexistent,worker=1", sock);
-    run("force_h264=1,render_node=/nonexistent,worker=0", sock);
+    for (int fresh = 0; fresh < 2; fresh++) {
+        run("force_h264=1,render_node=/nonexistent,worker=1", sock, fresh);
+        run("force_h264=1,render_node=/nonexistent,worker=0", sock, fresh);
+    }
     unlink(sock); rmdir(dir);
     if (g_fail) { printf("FAILED: %d of %d checks\n", g_fail, g_checks); return 1; }
     printf("OK: %d checks of the reset passed\n", g_checks);

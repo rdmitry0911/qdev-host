@@ -1452,6 +1452,13 @@ static int32_t deliver(aw_engine *e, const aw_msg_view *vp, const uint8_t *msg, 
 {
     const aw_msg_view v = *vp;
 
+    if (v.flags & AW_FLAG_GUEST_REPLY)
+        switch (v.type) {                /* the host never asks these: no reply to one, and no request either */
+        case AW_MSG_DECS: case AW_MSG_ENCS: case AW_MSG_DCAP: case AW_MSG_PDEC: case AW_MSG_MDEC: case AW_MSG_MUUI: case AW_MSG_MALL:
+            return AW_ERR_MALFORMED;
+        default: break;
+        }
+
     switch (v.type) {
     /* session-less */
     case AW_MSG_DECS: return handle_decs(e, &v);
@@ -1584,6 +1591,23 @@ void aw_job_discard(aw_engine *e, aw_job *j)
         }
     }
     free_job(j);
+}
+
+/* What one message from queue 0 sends: a dfrm 3 (rels and the late reply of a picture given up, Dbuf), a Dbuf reply 1 and then
+ * its landing, a Demt reply rels, the reply, 15 replies of parked units given up and the Dbuf of the last; the others at most 2. */
+#define OWES_LANDING 4u                       /* Demt, Dfub, rels, reply (finish_lend; no unit is parked while a picture lands) */
+#define OWES_HELD    (2u + AW_PARK_MAX)
+_Static_assert(AW_MSG_OWES == OWES_HELD + 1, "a held close: its own, and the rels of the closed session");
+
+unsigned aw_engine_owes(const aw_engine *e)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; e && i < e->n_sess; i++) {
+        const aw_dsession *s = e->sess[i];
+        if (!s->used || s->orphaned) continue;
+        n += s->held_n * OWES_HELD + (s->pend_state == AW_FRM_LANDING ? OWES_LANDING : 0) + (s->close_pending ? 1 : 0);
+    }
+    return n;
 }
 
 unsigned aw_engine_jobs(const aw_engine *e)

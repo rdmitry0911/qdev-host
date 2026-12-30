@@ -124,6 +124,12 @@ int aw_engine_dsta_sync_wait(const aw_engine *e);
 void aw_job_work(aw_engine *e, aw_job *job);
 int  aw_job_complete(aw_engine *e, aw_job *job);
 void aw_job_discard(aw_engine *e, aw_job *job);
+/* The most messages the engine may still emit without another message from queue 0: for the pictures that land, the messages held
+ * behind them and the sessions that close after them. A message from queue 0 adds at most AW_MSG_OWES to it, counting what it emits
+ * at once. So with room for aw_engine_owes + AW_MSG_OWES before each message, no emission finds a full ring. Device lock held. */
+#define AW_MSG_OWES 19u
+unsigned aw_engine_owes(const aw_engine *e);
+
 /* Jobs submitted and not yet completed or discarded (device lock held). */
 unsigned aw_engine_jobs(const aw_engine *e);
 
