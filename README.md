@@ -398,7 +398,7 @@ per line and one reply line per command, answered in order.
 
 | Command | Reply |
 |---|---|
-| `screendump FILE` | waits for the next presented frame, at most 1 s, then writes the current scanout to `FILE` as binary PPM (`P6`, written as `FILE.tmp` and renamed) and replies `ok <seq> <w>x<h>`. When nobody took the display's pictures before (see `output` below), the next frame is a fresh picture made for it; without one within 3 s: `err no fresh picture ...` |
+| `screendump FILE` | waits for the next presented frame, at most 1 s, then writes the current scanout to `FILE` as binary PPM (`P6`, written as `FILE.tmp` and renamed) and replies `ok <seq> <w>x<h>`. With a plugin of ABI v7 it writes instead the guest's current frame of that moment or a newer one, as soon as it is there (see `output` below); without one within 3 s: `err no picture of the guest's current frame: ...` |
 | `frame` | `ok <seq> <w>x<h> stride <bytes> format 0x<pixman>`, or `ok <seq> off` |
 | `stats` | `ok key=value ...`: `seq`, `mode`, `frames`, `frame_calls`, `ticks`, `damaged`, `idle_s`, `irqs`, `irqs_dropped`, `dma_regions`, `dma_mib`, `dma_maps`, `dma_unmaps`, `quiesce`, `cursor_calls`, `cursor_sent`, `listeners`, `output`, `output_by`, `output_waits`, `output_wait_ms_max`, `attached`, `cpu_s`, and the plugin's own counters (`output_skipped`, ...) |
 | `display-reconnect` | (L130 PANEL-MODES-01) the `--kms` panel's guest list as its probe read it (the connector's modes, preferred first; its mm; the EDID's serial and name; `panel-modes.h`) to the plugin's primary display again (qdp v5 `display_attach` on port 0), as at start: a stale guest list is replaced at runtime, without a guest reboot (a changed list re-arms the guest's display; an identical one changes nothing). Replies `ok reconnected N mode(s) ...`, `err no panel: ...`, `err unsupported: ...` (plugin ABI < 5, an older plugin, or its configuration does not take it), `err stopped`, `err invalid: ...` |
@@ -417,15 +417,19 @@ returns an error. SIGUSR1 framebuffer and copied KMS dumps use the same worker;
 their success or failure is logged when output finishes.
 
 **Pictures are copied to host memory only while somebody takes them** (plugin ABI v7
-`output_wanted()`): a Display1 viewer of the primary display, the `--kms` panel in
+`output_wanted()`, `output_bring()`): a Display1 viewer of the primary display, the `--kms` panel in
 use, a `screendump` or a SIGUSR1 dump. With none of them the guest runs as before,
 but its frames cost no copy; `frames` and `seq` then stand still. Whoever comes gets
-a fresh picture first, never the older one (a panel is black until it is there).
+the guest's current picture first, never an older one: a viewer is sent nothing and
+a panel is black, in the guest's mode, until it is there. Without it within 3 s (or
+from a stopped device) a dump fails with an error that says so; a viewer and the
+panel are then shown the newest there is, and the current one as soon as it is made.
 `stats` tells the state: `output=on` (copied), `idle` (nobody takes them, not
-copied), `always` (`QDEV_HOST_OUTPUT_ALWAYS=1`), `fixed` (the plugin copies every
-frame: polling, or older than ABI v7); `output_by=viewer,panel,dump` or `none`;
-`output_waits` and `output_wait_ms_max`: the fresh pictures waited for;
-`output_skipped`: the frames not copied. A speed measurement has to name `output`
+copied), `always` (`QDEV_HOST_OUTPUT_ALWAYS=1`, or the plugin's frame diagnostics),
+`fixed` (the plugin copies every frame: polling, or older than ABI v7);
+`output_by=viewer,panel,dump` or `none`; `output_waits` and `output_wait_ms_max`:
+how often, and at most how long, somebody waited for that first picture;
+`output_skipped`: the guest's frames not copied. A speed measurement has to name `output`
 and `output_by`: a result with the copy and one without it are not comparable. The
 environment variable `QDEV_HOST_OUTPUT_ALWAYS=1` (tests only) keeps the copy on for
 a comparison with older measurements.

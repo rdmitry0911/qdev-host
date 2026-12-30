@@ -35,10 +35,12 @@
  * plugin at load ("ABI 6, host supports 1..5") and exits.  A v6 plugin uses cursor_changed_port() only when the host's
  * qdp_host_ops covers it (QDP_HOST_OPS_HAS_CURSOR_CHANGED_PORT).
  *
- * Version 7 (lane L178 OUTPUT-ON-DEMAND) adds output_wanted(): the host says whether anybody takes a display's
- * picture (a viewer, the --kms panel, a screendump), so the plugin does not copy pictures to host memory for nobody.
- * The host calls it only for abi_version >= 7; an older plugin copies every frame as before.  A host of an older
- * header refuses a v7 plugin at load ("ABI 7, host supports 1..6") and exits.
+ * Version 7 (lane L178 OUTPUT-ON-DEMAND) adds output_wanted() and output_bring(): the host says whether anybody takes a
+ * display's picture (a viewer, the --kms panel, a screendump), so the plugin does not copy pictures to host memory for
+ * nobody, and asks for a picture that is new enough when somebody comes.  qdp_scanout.gen (new last field) says how new
+ * the scanout's picture is.  The host uses them only for abi_version >= 7; an older plugin copies every frame as
+ * before.  A host of an older header refuses a v7 plugin at load ("ABI 7, host supports 1..6") and exits, so a v7
+ * plugin never fills a shorter qdp_scanout.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -93,6 +95,11 @@ typedef struct qdp_scanout {
     uint32_t height;
     uint32_t stride;
     uint32_t pixman_format;      /* e.g. 0x20020888 = PIXMAN_x8r8g8b8 */
+    /* v7 (L178 OUTPUT-ON-DEMAND): the picture's generation: how many of the guest's frames of this display had been
+     * signalled when the copy of this picture began (output_wanted()'s count; the picture shows them all).  A surface
+     * that is no guest picture (black, a new mode) has a lower one.  0 from an older plugin and for the ports
+     * output_wanted() does not serve. */
+    uint64_t gen;
 } qdp_scanout;
 
 /* ---------------------------------------------------------------- ABI v2 */
@@ -436,14 +443,19 @@ typedef struct qdp_device_ops {
      * wanted false: the plugin need not bring the guest's new frames into the scanout (no copy, no frame_ready()).
      * The guest notices nothing: its frames are accepted and completed as before.  The scanout stays readable; it may
      * then show an older frame.  A new mode is still published.
-     * wanted true: the plugin brings every frame again.  Returns 1 while the scanout is older than the guest's current
-     * frame and a fresh picture is under way; the host may call again with true at any time to ask.  Once it returns 0,
-     * a get_scanout() made after that call gives the guest's current picture, or the newest the plugin can make (it is
-     * stopped, or the picture could not be made).  A frame_ready() follows the fresh picture.  1 and 0 are about the
-     * frames that were not brought: one signalled while wanted and still under way follows with its own frame_ready(),
-     * as always.
-     * Returns -ENOTSUP for a port it does not do this for: that display's frames are always brought. */
-    int (*output_wanted)(void *priv, uint32_t port, bool wanted);
+     * wanted true: the plugin brings every new frame again; the current one only for output_bring().
+     * *frames: how many of the guest's frames were signalled so far, brought or not: the qdp_scanout.gen a picture needs
+     * to be the guest's current one now.  May be called again at any time, to read it.
+     * Returns 0; 1: the plugin brings every frame whatever the host says (its own diagnostics read them);
+     * -ENOTSUP for a port it does not do this for: that display's frames are always brought. */
+    int (*output_wanted)(void *priv, uint32_t port, bool wanted, uint64_t *frames);
+    /* (with output_wanted, same thread; while wanted) A picture of generation gen or newer is needed.
+     * 1: the scanout has it: get_scanout() gives it (qdp_scanout.gen >= gen), if no new mode comes in between.
+     * 0: it is under way: a copy that began late enough is running, waits for a free buffer, or was started by this
+     *    call.  A frame_ready() follows it.  A copy that fails, or that a new mode discards, is not made again by
+     *    itself: the host asks again after a while, for as long as it needs the picture.
+     * -ESHUTDOWN: the device is stopped and makes no pictures: the scanout has the last one there was. */
+    int (*output_bring)(void *priv, uint32_t port, uint64_t gen);
 } qdp_device_ops;
 
 /* The single exported symbol of a plugin shared object. */

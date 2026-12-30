@@ -220,8 +220,10 @@ static int kp_drop_master(int fd)
     kp_latch(id, KP_LATCH_DROP_DONE);          /* R7: master gone, the caller not yet returned */
     return 0;
 }
+static int kp_setcrtcs;                            /* L178: this process's, with a picture (kpt_modesets) */
 static void kp_setcrtc(uint32_t fb)
 {
+    kp_setcrtcs += fb != 0;
     M->scan = !fb ? -1 : fb == 777 ? -2 : M->last;
     if (!fb) kp_lev('P', 37);
 }
@@ -1382,6 +1384,11 @@ void kpt_card_fail(int e) { kp_card_errno = e; }
 /* kpt_vblank: the page flips queued so far complete (this process's main loop only; no transition under way) */
 void kpt_vblank(kms_t *k) { settle(k); }
 uint32_t kpt_middle_px(void) { return T.scan_fb ? scr_mode(NULL, kmw() / 2, kmh() / 2) & 0xffffff : UINT32_MAX; }
+/* the SETCRTCs with a picture so far, the last one's mode, and the looks at the connector that probe it */
+void kpt_modesets(int *sets, int *w, int *h, int *probes)
+{
+    *sets = kp_setcrtcs; *w = T.ack_w; *h = T.ack_h; *probes = T.n_conn_forced;
+}
 kms_t *kpt_sink(void)
 {
     kpt_memory();

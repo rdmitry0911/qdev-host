@@ -385,11 +385,14 @@ typedef struct PvgScanout {
     struct { uint32_t gen; int fd; uint8_t *map; size_t len; bool used; } retired[8];
     uint64_t seq;
     /* L178 OUTPUT-ON-DEMAND (under lock): unwatched: the host said nobody takes port 0's picture (qdp v7
-     * output_wanted): the guest's new-frame signals start no copy, each one counted in output_skipped.  output_shown:
-     * the output_skipped value at the start of the newest frame that is in (or newer than) the front.  The front is
-     * older than the guest's current frame while the two differ.  owed_gen: the owed frame's (with owed_frame). */
+     * output_wanted): the guest's new-frame signals start no copy, each one counted in output_skipped.
+     * A picture's generation (qdp_scanout.gen) is the value of `signalled` - the guest's new-frame signals so far,
+     * brought or not - when its copy began.  It goes with the picture: the frame job, owed_gen (with owed_frame),
+     * front_gen; only pixels that become the front change front_gen.  black_gen: that of a black mode surface (0; after
+     * a display ended, its last frame's: nothing of the guest is newer than the black).  started_gen: of the last copy
+     * begun.  bring_gen: the newest one the host needs (qdp v7 output_bring). */
     bool unwatched;
-    uint64_t output_skipped, output_shown, owed_gen;
+    uint64_t signalled, output_skipped, front_gen, owed_gen, black_gen, started_gen, bring_gen;
     uint64_t output_log_count;
     /* DISP-SLEEP-HANDLER-01 R3: QMetal delivered the PGDisplay sleepHandler (mode_change 0x0) and no wake (a nonzero
      * mode_change) since; get_scanout() reads as disabled meanwhile (the reference VZ client shows no surface).  Frames
