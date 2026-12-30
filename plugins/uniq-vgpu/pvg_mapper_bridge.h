@@ -221,6 +221,8 @@ static inline int pvg_mapper_bridge_reserve(pvg_mapper_bridge *b, int fd, uint32
     errno = EINVAL;
     if (mapping_id == 0 || mapping_id >= PVG_BRIDGE_SLOTS) return 0;
     if (!pvg_mapper_bridge_decode_output_format(pixel_format)) return 1;
+    errno = EFAULT;             /* a surface without guest pages (a host-only one): nobody can write a picture into it */
+    if (page_count == 0) return 0;
     errno = EFBIG;
     if (page_count > PVG_BRIDGE_MAX_PAGES) return 0;
     errno = ENODEV;
@@ -233,8 +235,8 @@ static inline int pvg_mapper_bridge_reserve(pvg_mapper_bridge *b, int fd, uint32
 }
 
 /* Writer: publish mapping_id -> info. Returns 0 (stored), 1 (not a decode-output surface: not
- * stored), or -1 (no table, no such number, or nothing reserved for that many pages). In the
- * last two cases a surface that the id held before is dropped: the id names another surface now.
+ * stored), or -1 (no table, no such number, no pages or no list of them, or nothing reserved for
+ * that many pages). In the last two cases a surface that the id held before is dropped: the id names another surface now.
  * Idempotent on the mapping_id (re-publish updates in place). */
 static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mapping_id,
                                             const pvg_bridge_publish_info *info) {
@@ -243,7 +245,7 @@ static inline int pvg_mapper_bridge_publish(pvg_mapper_bridge *b, uint32_t mappi
         pvg_mapper_bridge_retract(b, mapping_id);
         return 1;
     }
-    if (PVG_ATOMIC_LOAD(&b->room[mapping_id]) <= info->page_count) {
+    if (info->page_count == 0 || !info->gpa_pages || PVG_ATOMIC_LOAD(&b->room[mapping_id]) <= info->page_count) {
         pvg_mapper_bridge_retract(b, mapping_id);
         return -1;
     }

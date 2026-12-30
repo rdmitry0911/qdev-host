@@ -269,7 +269,14 @@ static int test_every_number_has_a_place(void) {
     CHECK(pvg_mapper_bridge_reserve(b, g_fd, 0, info.pixel_format, 1) == 0);
     CHECK(pvg_mapper_bridge_reserve(b, g_fd, 8192, info.pixel_format, 1) == 0 && put(b, 8192, &info) == -1);
     CHECK(pvg_mapper_bridge_lookup(b, 8192, r) == -1);
-    info.page_count = 12150;                                          /* 7680x4320 '420v' in 4 KiB pages */
+    /* A host-only surface has no guest pages.  A QMetal that nobody asks before a MAP says so with a count but no list. */
+    CHECK(pvg_mapper_bridge_reserve(b, g_fd, 5, info.pixel_format, 0) == 0 && errno == EFAULT);
+    CHECK(pvg_mapper_bridge_reserve(b, g_fd, 5, 0x42475241, 0) == 1);
+    info.gpa_pages = NULL;
+    CHECK(put(b, 5, &info) == -1 && pvg_mapper_bridge_lookup(b, 5, r) == -1);
+    info.gpa_pages = pages; info.page_count = 0;
+    CHECK(put(b, 6, &info) == -1 && pvg_mapper_bridge_lookup(b, 6, r) == -1);
+    info.page_count = 12150;                                         /* 7680x4320 '420v' in 4 KiB pages */
     CHECK(pvg_mapper_bridge_reserve(b, g_fd, 7, info.pixel_format, info.page_count) == 0);
     CHECK(put(b, 7, &info) == -1);
     CHECK(pvg_mapper_bridge_lookup(b, 7, r) == -1);                   /* the number names another surface now */
