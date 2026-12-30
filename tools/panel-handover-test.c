@@ -576,13 +576,14 @@ static pid_t bar0_guest(const char *id, int start_ms, int rounds, int bound_ms, 
     free(av);
     return p;
 }
-/* PH-50: the guest sets its scanout (test-v2 BAR0 0x4c: W << 16 | H) through tools/vfu-test-client; its exit status */
-static int guest_scanout(const char *id, uint32_t w, uint32_t h, const char *out)
+/* the guest writes a register of its test-v2 device (BAR0) through tools/vfu-test-client; its exit status */
+static int guest_write(const char *id, const char *reg, uint32_t v, const char *out)
 {
-    char sock[400], val[24];
+    char sock[400], val[24], at[16];
     snprintf(sock, sizeof(sock), "%s/%s-gpu0r/dev.sock", dir, id);
-    snprintf(val, sizeof(val), "%#x", w << 16 | h);
-    char *av[] = { vfu_client, sock, "w32", "bar0", "0x4c", val, NULL };
+    snprintf(val, sizeof(val), "%#x", v);
+    snprintf(at, sizeof(at), "%s", reg);
+    char *av[] = { vfu_client, sock, "w32", "bar0", at, val, NULL };
     fflush(NULL);
     pid_t p = fork();
     if (p == 0) {
@@ -597,6 +598,11 @@ static int guest_scanout(const char *id, uint32_t w, uint32_t h, const char *out
     for (int i = 0; i < 300 && !(done = waitpid(p, &st, WNOHANG) == p); i++) usleep(10000);
     if (!done) { kill(p, SIGKILL); waitpid(p, &st, 0); return 128; }
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+/* PH-50: the guest sets its scanout (0x4c: W << 16 | H) */
+static int guest_scanout(const char *id, uint32_t w, uint32_t h, const char *out)
+{
+    return guest_write(id, "0x4c", w << 16 | h, out);
 }
 static unsigned long long frame_seq(const char *reply)   /* "ok SEQ ..." of "frame" */
 {
@@ -1218,15 +1224,18 @@ static unsigned long long plugin_frame(const char *id)
     char r[PANEL_REPLY_MAX] = "";
     return request_within(id, "frame", r, sizeof(r), 3000) && strstr(r, " 128x128 ") ? frame_seq(r) : 0;
 }
-/* id's instance p without a mode, master kept: its "panel release" with DROP_MASTER refused (reply in rel).  The guest
- * goes on drawing (test-v2, 30 frames/s): a frame fetched while the release runs is owed to the sink, which rightly
- * lights the mode again after the refusal.  So the plugin's first picture is awaited (a change of size, owed as a mode
- * set), and the release is asked again until no frame came between the "frame" before it and the one after it.  That
- * is told by the frame's number, not by time: the later "frame" is answered after kx_done, where owed frames go to the
- * sink, and a release waits for such a mode set under way. */
+/* id's instance p without a mode, master kept: its "panel release" with DROP_MASTER refused (reply in rel).  A frame
+ * fetched while the release runs is owed to the sink, which rightly lights the mode again after the refusal.  So the
+ * plugin's first picture is awaited (a change of size, owed as a mode set), and the guest (test-v2, 30 frames/s, BAR0
+ * 0x2c) pauses for the release.  A frame that was still on its way is told by its number, not by time: the release is
+ * asked again until the "frame" before it and the one after it are the same.  The later one is answered after kx_done,
+ * where owed frames go to the sink, and a release waits for such a mode set under way. */
 static void refused_release(const char *id, pid_t p, char *rel, size_t n)
 {
+    char log[400];
+    snprintf(log, sizeof(log), "%s/%s-pause.log", dir, id);
     for (double t0 = now_ms(); now_ms() - t0 < 10000 && !plugin_frame(id); usleep(5000)) {}
+    if (guest_write(id, "0x2c", 0, log)) printf("NOTE %s's guest did not pause (%s)\n", id, log);
     bool quiet = false;
     for (double t0 = now_ms(); now_ms() - t0 < 10000 && !quiet;) {
         const unsigned long long before = plugin_frame(id);
@@ -1235,6 +1244,7 @@ static void refused_release(const char *id, pid_t p, char *rel, size_t n)
         M->refuse_drop = -1;
         quiet = before && plugin_frame(id) == before;
     }
+    if (guest_write(id, "0x2c", 30, log)) printf("NOTE %s's guest did not go on (%s)\n", id, log);
 }
 /* D-PANEL-REOFFER R2 (PH-63d..h): id's instance p in the owner-origin state of PH-63 (master held and recorded, no
  * mode): its "panel release" with DROP_MASTER refused */
@@ -1318,7 +1328,9 @@ int main(int argc, char **argv)
 
     /* PH-01 */
     pid_t p102 = spawn("102", "gpu0r", 1, true);
-    bool up = wait_answer("102", "gpu0r");
+    /* a --kms start takes the panel on its own thread: "frame" is answered meanwhile, the record names 102 once it is
+     * done (here and at every start whose take a case builds on) */
+    bool up = wait_answer("102", "gpu0r") && wait_owner("102\n", 8000);
     check(up && !strcmp(status("102"), "owner") && !strcmp(owner(), "102\n") && M->holder == p102 && M->scan == p102,
           "PH-01 first --kms start: status %s, display-owner '%s', master %d (102 is %d), scan %d", status("102"),
           owner(), M->holder, p102, M->scan);
@@ -1396,7 +1408,6 @@ int main(int argc, char **argv)
     /* PH-13 */
     ev0 = M->nev;
     pid_t p105 = spawn("105", "gpu0r", 1, true);
-    /* the start's take runs on its own thread: "frame" is answered meanwhile, the record names 105 once it is done */
     up = wait_answer("105", "gpu0r") && wait_owner("105\n", 8000);
     int d103 = ev_find(ev0, 'D', p103), s105 = ev_find(ev0, 'S', p105);
     check(up && !strcmp(owner(), "105\n") && M->holder == p105 && M->scan == p105 && !strcmp(status("103"), "standby") &&
@@ -1821,7 +1832,7 @@ int main(int argc, char **argv)
 
         /* PH-40/44 SIGTERM of the owner: the previous owner (142), not the ring's next (141), takes it */
         pid_t p140 = spawn("140", "gpu0r", 1, true);
-        bool up40 = wait_answer("140", "gpu0r");
+        bool up40 = wait_answer("140", "gpu0r") && wait_owner("140\n", 8000);
         pid_t p141 = spawn("141", "gpu0r", 2, true);
         pid_t p142 = spawn("142", "gpu0r", 2, true);
         up40 = up40 && wait_answer("141", "gpu0r") && wait_answer("142", "gpu0r");
