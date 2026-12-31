@@ -148,6 +148,7 @@ typedef struct usc_dev {
     uint8_t  msix_bar[USC_BAR2_SIZE];
 
     int        irq_mode;
+    uint64_t   irqs_off_said;      /* line.msi_disabled_raises at the last reset's line */
     PvgIrqLine line;
     uint8_t    isr;              /* bit 0 queue, bit 1 config (INTx only) */
 
@@ -203,7 +204,9 @@ static void usc_raise(usc_dev *d, bool config)
         return;
     }
     uint16_t vec = config ? d->msix_config : d->queue_msix;
-    if (d->host && d->host->irq_trigger && vec != USC_NO_VECTOR) (void)d->host->irq_trigger(d->host->host, vec);
+    /* A client that has MSI-X off gets no interrupt, and that is no error (pvg_irq_line_raise, D-PVG-MSI-DISABLED-RAISE). QEMU's
+     * reset switches it off before it sends DEVICE_RESET, while the worker may still finish a transform. */
+    if (d->host && d->host->irq_trigger && vec != USC_NO_VECTOR) (void)pvg_irq_line_raise(&d->line, vec, NULL);
 }
 
 /* Device-needs-reset.  Port of S5 VirtualMachine.arm64e 25C56 FUN_10025ae2c (decompile
@@ -708,6 +711,9 @@ static int usc_reset(void *priv, vfu_reset_type_t type)
     pthread_mutex_lock(&d->m);
     usc_device_reset_locked(d);
     pvg_irq_line_reset(&d->line);
+    const uint64_t off = d->line.msi_disabled_raises - d->irqs_off_said;
+    d->irqs_off_said = d->line.msi_disabled_raises;
+    if (off) usc_log(d, 2, "device reset: %llu interrupt%s not raised, the client had switched them off", (unsigned long long)off, off == 1 ? "" : "s");
     pthread_mutex_unlock(&d->m);
     return 0;
 }
