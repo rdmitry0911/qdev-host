@@ -204,9 +204,14 @@ static void usc_raise(usc_dev *d, bool config)
         return;
     }
     uint16_t vec = config ? d->msix_config : d->queue_msix;
-    /* A client that has MSI-X off gets no interrupt, and that is no error (pvg_irq_line_raise, D-PVG-MSI-DISABLED-RAISE). QEMU's
-     * reset switches it off before it sends DEVICE_RESET, while the worker may still finish a transform. */
-    if (d->host && d->host->irq_trigger && vec != USC_NO_VECTOR) (void)pvg_irq_line_raise(&d->line, vec, NULL);
+    if (d->host && d->host->irq_trigger && vec != USC_NO_VECTOR) {
+        /* In MSI-X-only mode the helper can withhold a raise after the client switched MSI-X off.
+         * AUTO uses the branch selected above. An INTx raise here would bypass the ISR update. */
+        if (d->irq_mode == PVG_IRQ_MODE_MSI)
+            (void)pvg_irq_line_raise(&d->line, vec, NULL);
+        else
+            (void)d->host->irq_trigger(d->host->host, vec);
+    }
 }
 
 /* Device-needs-reset.  Port of S5 VirtualMachine.arm64e 25C56 FUN_10025ae2c (decompile

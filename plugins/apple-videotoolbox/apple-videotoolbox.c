@@ -319,11 +319,15 @@ static void vt_raise(vt_dev *d, unsigned queue)
         (void)pvg_irq_line_raise(&d->line, 0, NULL);
         return;
     }
-    /* A client that has MSI-X off gets no interrupt, and that is no error (pvg_irq_line_raise, D-PVG-MSI-DISABLED-RAISE). QEMU's
-     * reset switches it off before it sends DEVICE_RESET, while the worker may still finish pictures. */
     uint16_t vec = queue < VT_QUEUES ? d->queue_msix[queue] : d->msix_config;
-    if (d->host && d->host->irq_trigger && vec != VT_MSIX_NO_VECTOR)
-        (void)pvg_irq_line_raise(&d->line, vec, NULL);
+    if (d->host && d->host->irq_trigger && vec != VT_MSIX_NO_VECTOR) {
+        /* In MSI-X-only mode the helper can withhold a raise after the client switched MSI-X off.
+         * AUTO uses the branch selected above. An INTx raise here would bypass the ISR update. */
+        if (d->irq_mode == PVG_IRQ_MODE_MSI)
+            (void)pvg_irq_line_raise(&d->line, vec, NULL);
+        else
+            (void)d->host->irq_trigger(d->host->host, vec);
+    }
 }
 
 /* name a host->guest message's FourCC for logging (rels box or vtpv type). */
