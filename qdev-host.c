@@ -1788,8 +1788,8 @@ static int panel_modes_offer(const char *why, char *out, size_t len)
     int r = attach_op(priv, 0, &a);
     panel_offer_owed = r == -ENODEV;
     if (r == 0)
-        snprintf(out, len, "ok reconnected %u mode(s) to the primary display (first %ux%u@%.3f)", n, m[0].width,
-                 m[0].height, m[0].refresh_hz);
+        snprintf(out, len, "ok the plugin took the panel's list of %u mode(s) (the panel's first %ux%u@%.3f; its log has the "
+                 "guest's timing)", n, m[0].width, m[0].height, m[0].refresh_hz);
     else if (r == -ENOTSUP)
         snprintf(out, len, "err unsupported: the plugin does not take the panel's list (display-modes=fixed, "
                  "panel-modes=off or no qmu_display_set_mode_list; see its log)");
@@ -1798,7 +1798,7 @@ static int panel_modes_offer(const char *why, char *out, size_t len)
     else if (r == -ENODEV) snprintf(out, len, "err stopped");
     else if (r == -EINVAL) snprintf(out, len, "err invalid: no mode of the panel the plugin can offer");
     else snprintf(out, len, "err %s", strerror(r < 0 ? -r : EINVAL));
-    LOG("kms: the panel's list to the primary display (%s): %u mode(s), first %ux%u@%.3f, %ux%u mm, serial %s%u, "
+    LOG("kms: the panel's own list to the plugin (%s): %u mode(s), first %ux%u@%.3f, %ux%u mm, serial %s%u, "
         "name '%s': %s", why, n, m[0].width, m[0].height, m[0].refresh_hz, a.width_mm, a.height_mm,
         a.has_serial ? "" : "none ", a.serial, a.name, out);
     return r;

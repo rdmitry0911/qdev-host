@@ -68,6 +68,10 @@ bool pvg_display_hz_parse(const char *v, double *hz);
  * malformed request. */
 int pvg_display_panel_hz(const qdp_display_attach *a, uint32_t w, uint32_t h, double *hz);
 
+/* The mode the panel itself runs in while the guest shows w x h pixels (kms-sink.c scanout_set: its fastest mode of
+ * that size, else its preferred mode), at the panel's own rate: not capped, not rounded to 60.  0, or -EINVAL. */
+int pvg_display_panel_shows(const qdp_display_attach *a, uint32_t w, uint32_t h, qdp_display_mode *m);
+
 /* The configured list (xres x yres, 1440x1080, 1280x1024) at hz; returns
  * PVG_DISPLAY_CONFIGURED_MODES. */
 uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, double hz, qmu_display_mode *modes);

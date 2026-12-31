@@ -344,6 +344,23 @@ int pvg_display_panel_hz(const qdp_display_attach *a, uint32_t w, uint32_t h, do
     return 0;
 }
 
+int pvg_display_panel_shows(const qdp_display_attach *a, uint32_t w, uint32_t h, qdp_display_mode *m)
+{
+    bool exact = false;
+
+    if (!pvg_display_attach_valid(a)) {
+        return -EINVAL;
+    }
+    *m = a->modes[0];
+    for (uint32_t i = 0; i < a->nmodes; i++) {
+        if (a->modes[i].width == w && a->modes[i].height == h && (!exact || a->modes[i].refresh_hz > m->refresh_hz)) {
+            *m = a->modes[i];
+            exact = true;
+        }
+    }
+    return 0;
+}
+
 int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes, uint32_t *count,
                             qmu_display_settings *settings, uint32_t *dropped)
 {

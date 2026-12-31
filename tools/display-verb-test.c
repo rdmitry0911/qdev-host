@@ -21,7 +21,7 @@
  *   DV-06 a plugin of ABI 4, and an ABI-5 plugin without the operations: "err unsupported", nothing called
  *   DV-07 (L130 PANEL-MODES-01) "display-reconnect": the --kms panel's guest list (its probe's, panel-modes.h) to
  *         display_attach(0) - the primary display's monitor (qdp.h v5) - with the panel's mm, EDID serial and name;
- *         "ok reconnected <n> mode(s) ..."; no panel: "err no panel..." and nothing called; plugin results -ENOTSUP
+ *         "ok the plugin took the panel's list of <n> mode(s) ..."; no panel: "err no panel..." and nothing called; plugin results -ENOTSUP
  *         and -ENOENT (a plugin from before: port 0 is no slot) "err unsupported...", -ENODEV "err stopped", -EINVAL
  *         "err invalid..."; ABI 4: "err unsupported"; a reload in progress: "err busy..." (as swap); extra words:
  *         "err usage: ..."
@@ -279,7 +279,7 @@ int main(void)
     CHECK(TP.attaches == 1 && TP.port == 0 && TP.a.size >= sizeof(qdp_display_attach) && TP.a.nmodes == 3 &&
           mode_is(0, 3840, 2160, 30.0) && mode_is(1, 2560, 1440, 59.951) && mode_is(2, 1920, 1080, 60.0) &&
           TP.a.width_mm == 600 && TP.a.height_mm == 340 && TP.a.has_serial && TP.a.serial == 16909060u &&
-          !strcmp(TP.a.name, "DELL U2720Q") && starts(r, "ok reconnected 3 mode(s)"),
+          !strcmp(TP.a.name, "DELL U2720Q") && starts(r, "ok the plugin took the panel's list of 3 mode(s)"),
           "DV-07 display_attach(%u) with %u modes, %ux%u mm, serial %u, name '%s'; reply '%s'", TP.port, TP.a.nmodes,
           TP.a.width_mm, TP.a.height_mm, TP.a.serial, TP.a.name, r);
     static const struct { int ret; const char *want; } res[] = {
@@ -338,7 +338,7 @@ int main(void)
           TP.a.width_mm == 600 && TP.a.height_mm == 340 && TP.a.has_serial && !strcmp(TP.a.name, "DELL U2720Q"),
           "DV-09a the recovering reload re-offers the refused list: reloads %d, display_attach calls %d (port %u, %u "
           "modes)", TP.reloads, TP.attaches, TP.port, TP.a.nmodes);
-    CHECK(starts(r, "ok reloaded /x/b.so (recovery)") && strstr(r, "(panel re-offered: ok reconnected 3 mode(s)"),
+    CHECK(starts(r, "ok reloaded /x/b.so (recovery)") && strstr(r, "(panel re-offered: ok the plugin took the panel's list of 3 mode(s)"),
           "DV-09a reply '%s'", r);
 
     /* b */
@@ -425,7 +425,7 @@ int main(void)
           "re-offers once (reloads %d, display_attach calls %d), the job done (%s)", TP.reloads, TP.attaches,
           reload_job ? "still set" : "cleared");
     CHECK(starts(r, "ok reloaded /x/b.so (vCPUs already stopped ") &&
-          strstr(r, " ms) (panel re-offered: ok reconnected 3 mode(s)"), "DV-09h reply '%s'", r);
+          strstr(r, " ms) (panel re-offered: ok the plugin took the panel's list of 3 mode(s)"), "DV-09h reply '%s'", r);
     DV09_SETTLE();
     jc.busy = true;
     j = g_new0(reload_job_t, 1);

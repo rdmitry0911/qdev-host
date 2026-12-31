@@ -269,6 +269,99 @@ int main(void)
     check(s == NULL, "PM-22 display-hz=59 refused at parsing");
     free(s);
 
+    /* DISPLAY-RATES-01 R2 (QMAC 20261231T012222Z), PM-23..27.  The oracle for a size's rate is the panel's own list
+     * read as kms-sink.c scanout_set does: the fastest mode of that size, else the preferred (first) mode. */
+    const qdp_ui_info fhd = { .size = sizeof(fhd), .width = 1920, .height = 1080 };
+    s = dev("xres=2880,yres=1800,display-ppi=212");
+    r = pvg_display_attach(s, 0, &fast);         /* 2880x1800@119.99, 1920x1080@60 */
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_ui_info(s, &fhd);
+    snprintf(what, sizeof(what), "PM-23 a resize to a size the panel lists at 60 only: %d, %ux%u@%g", r,
+             ML.modes[0].width, ML.modes[0].height, ML.modes[0].refresh_hz);
+    check(r == 0 && ML.modes[0].width == 1920 && ML.modes[0].refresh_hz == 60.0, what);
+    r = pvg_ui_info(s, &win);
+    check(r == 0 && ML.modes[0].width == 1600 && ML.modes[0].refresh_hz == 119.99,
+          "PM-23 a resize to a size the panel does not list: the preferred mode's 119.99");
+    r = pvg_ui_info(s, &fhd);
+
+    /* PM-24: the configured size keeps its rate, the UI size in force gets another one */
+    static const qdp_display_mode fast2_m[] = { { 2880, 1800, 119.99 }, { 1920, 1080, 60.0 }, { 1920, 1080, 99.9 } };
+    qdp_display_attach fast2 = fast;
+    fast2.modes = fast2_m;
+    memset(&ML, 0, sizeof(ML));
+    ML.ret = QMU_ERROR;
+    r = pvg_display_attach(s, 0, &fast2);
+    ML.ret = QMU_OK;
+    rr = pvg_reinstall_ui_info_mode_list(s, "pm-24 successor");
+    snprintf(what, sizeof(what), "PM-24 QMetal refuses the reoffered rate of the UI size: %d (want -EIO), a re-created "
+             "Session still gets %ux%u@%g", r, ML.modes[0].width, ML.modes[0].height, ML.modes[0].refresh_hz);
+    check(r == -EIO && rr == 0 && ML.modes[0].width == 1920 && ML.modes[0].refresh_hz == 60.0, what);
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_display_attach(s, 0, &fast2);
+    snprintf(what, sizeof(what), "PM-24 reoffer, only the UI size's rate changed: %d, x%u, %ux%u@%g", r, ML.calls,
+             ML.modes[0].width, ML.modes[0].height, ML.modes[0].refresh_hz);
+    check(r == 0 && ML.calls == 1 && ML.modes[0].width == 1920 && ML.modes[0].refresh_hz == 99.9, what);
+    r = pvg_display_attach(s, 0, &fast2);
+    check(r == 0 && ML.calls == 1, "PM-24 the same reoffer again: nothing installed");
+    free(s);
+
+    /* PM-25: "60" and "the display's rate" ask for the same mode on a 60 Hz panel and are not the same request */
+    const qdp_ui_info at60 = { .size = sizeof(at60), .width = 1600, .height = 1000, .refresh_mhz = 60000 };
+    for (int pin = 0; pin < 2; pin++) {
+        s = dev("xres=2880,yres=1800,display-ppi=212");
+        r0 = pvg_display_attach(s, 0, &panel);
+        r = pvg_ui_info(s, pin ? &win : &at60);
+        memset(&ML, 0, sizeof(ML));
+        ru = pvg_ui_info(s, pin ? &at60 : &win);
+        const unsigned same = ML.calls;
+        rr = pvg_display_attach(s, 0, &fast);
+        const unsigned n = ML.calls;
+        rq = pvg_reinstall_ui_info_mode_list(s, "pm-25 successor");
+        snprintf(what, sizeof(what), "PM-25 %s: unchanged (%d, %u calls); a 120 Hz panel then: %u install(s), in force "
+                 "@%g", pin ? "the display's rate, then 60" : "60, then the display's rate", ru, same, n,
+                 ML.modes[0].refresh_hz);
+        check(r0 == 0 && r == 0 && ru == QDP_UI_INFO_UNCHANGED && same == 0 && rr == 0 && rq == 0 &&
+              n == (pin ? 0u : 1u) && ML.modes[0].width == 1600 && ML.modes[0].refresh_hz == (pin ? 60.0 : 119.99), what);
+        free(s);
+    }
+
+    /* PM-26: an x86 guest's scaled sizes: each at the panel's rate for that size, unless the request names one */
+    s = dev("xres=2880,yres=1800,display-ppi=212");
+    s->guest_page_shift = 12;
+    r = pvg_display_attach(s, 0, &fast);
+    const qdp_ui_info qhd = { .size = sizeof(qhd), .width = 2560, .height = 1440 };
+    r = pvg_ui_info(s, &qhd);
+    double hz_fhd = 0, hz_720 = 0;
+    for (uint32_t i = 1; i < ML.count; i++) {
+        if (ML.modes[i].width == 1920) hz_fhd = ML.modes[i].refresh_hz;
+        if (ML.modes[i].width == 1280) hz_720 = ML.modes[i].refresh_hz;
+    }
+    snprintf(what, sizeof(what), "PM-26 x86 scaled sizes: 2560x1440@%g, 1920x1080@%g (listed at 60), 1280x720@%g",
+             ML.modes[0].refresh_hz, hz_fhd, hz_720);
+    check(r == 0 && ML.modes[0].refresh_hz == 119.99 && hz_fhd == 60.0 && hz_720 == 119.99, what);
+    free(s);
+
+    /* PM-27: a panel faster than the guest's cap: offered and physical rate are two facts */
+    static const qdp_display_mode f240[] = { { 2560, 1440, 240.0 }, { 2560, 1440, 144.0 }, { 1920, 1080, 239.8 } };
+    qdp_display_attach fast3 = panel;
+    fast3.nmodes = 3;
+    fast3.modes = f240;
+    qdp_display_mode shows = { 0 };
+    check(pvg_display_panel_shows(&fast3, 2560, 1440, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0 &&
+          pvg_display_panel_shows(&fast3, 1920, 1080, &shows) == 0 && shows.refresh_hz == 239.8 &&
+          pvg_display_panel_shows(&fast3, 1600, 1000, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0,
+          "PM-27 what the panel itself runs at for a listed, a listed-above-the-cap-only and an unlisted size");
+    s = dev("xres=2560,yres=1440,display-ppi=110");
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_display_attach(s, 0, &fast3);
+    char *line = pvg_panel_rate_text(s, 2560, 1440, 144.0);
+    snprintf(what, sizeof(what), "PM-27 offered @%g; log: '%s'", ML.modes[0].refresh_hz, line);
+    check(r == 0 && ML.modes[0].refresh_hz == 144.0 &&
+          !strcmp(line, "2560x1440 @ 144.000 Hz; the panel shows it at 2560x1440 @ 240.000 Hz (above the guest's cap of "
+                  "200 Hz)"), what);
+    g_free(line);
+    free(s);
+
     printf("SUMMARY pvg_panel_modes_test: %u checks, %u failure(s)\n", checks, failures);
     return failures ? 1 : 0;
 }

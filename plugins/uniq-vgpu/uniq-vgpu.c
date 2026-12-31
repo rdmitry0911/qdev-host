@@ -4439,10 +4439,28 @@ static bool pvg_parse_u32(const char *v, uint32_t *out)
     return true;
 }
 
-/* DISPLAY-RATES-01: the rate of the display the guest's configured picture goes to (pvg-display-size.h) */
+/* DISPLAY-RATES-01: the accepted panel's list as a request (pvg-display-size.h takes one) */
+static qdp_display_attach pvg_panel_rates(const PvgState *s)
+{
+    return (qdp_display_attach){ .size = sizeof(qdp_display_attach), .nmodes = s->panel_nrates, .modes = s->panel_rates };
+}
+
+/* DISPLAY-RATES-01: the rate a timing of w x h is offered at, on the display its picture goes to (pvg-display-size.h) */
+static double pvg_display_size_rate(const PvgState *s, uint32_t w, uint32_t h)
+{
+    const qdp_display_attach a = pvg_panel_rates(s);
+    double hz;
+
+    if (pvg_display_panel_hz(&a, w, h, &hz) == 0) {
+        return hz;
+    }
+    return s->display_hz > 0.0 ? s->display_hz : PVG_DISPLAY_HZ_DEFAULT;
+}
+
+/* that of the configured size */
 static double pvg_display_hz(const PvgState *s)
 {
-    return s->panel_hz > 0.0 ? s->panel_hz : s->display_hz > 0.0 ? s->display_hz : PVG_DISPLAY_HZ_DEFAULT;
+    return pvg_display_size_rate(s, s->display_width, s->display_height);
 }
 
 static int pvg_parse_args(PvgState *s, const char *args)
@@ -5965,15 +5983,54 @@ static int pvg_install_configured_mode_list(PvgState *s)
     return 0;
 }
 
-/* a request as the guest's list takes it: no rate asked = the display's (DISPLAY-RATES-01) */
+/* a request as the guest's list takes it: no rate asked = the display's for the size asked (DISPLAY-RATES-01) */
 static qdp_ui_info pvg_ui_info_resolved(const PvgState *s, const qdp_ui_info *in)
 {
     qdp_ui_info r = *in;
 
     if (!r.refresh_mhz) {
-        r.refresh_mhz = (uint32_t)(pvg_display_hz(s) * 1000.0 + 0.5);
+        r.refresh_mhz = (uint32_t)(pvg_display_size_rate(s, r.width, r.height) * 1000.0 + 0.5);
     }
     return r;
+}
+
+/* The guest's list for a request as asked.  Without a rate in it each of an x86 guest's scaled sizes has the display's
+ * rate for that size, as the first mode has.  Returns the count, 0 as pvg_ui_info_mode_list_for_guest. */
+static uint32_t pvg_ui_info_list(const PvgState *s, const qdp_ui_info *asked, qmu_display_mode *modes,
+                                 qmu_display_settings *settings)
+{
+    const qdp_ui_info req = pvg_ui_info_resolved(s, asked);
+    const uint32_t n = pvg_ui_info_mode_list_for_guest(&req, s->display_ppi, pvg_ui_info_x86_scaled(s), modes, settings);
+
+    for (uint32_t i = 1; i < n && !asked->refresh_mhz; i++) {
+        modes[i].refresh_hz = (uint32_t)(pvg_display_size_rate(s, modes[i].width, modes[i].height) * 1000.0 + 0.5) / 1000.0;
+    }
+    return n;
+}
+
+static bool pvg_mode_lists_equal(const PvgModeListCall *a, const PvgModeListCall *b)
+{
+    for (uint32_t i = 0; i < a->count && a->count == b->count; i++) {
+        const qmu_display_mode *x = &a->modes[i], *y = &b->modes[i];
+
+        if (x->width != y->width || x->height != y->height || x->refresh_hz != y->refresh_hz || x->flags != y->flags) {
+            return false;
+        }
+    }
+    return a->count == b->count;
+}
+
+/* what is offered for w x h and what the accepted panel does with it: two facts (the cap, 59.94 offered as 60) */
+static char *pvg_panel_rate_text(const PvgState *s, uint32_t w, uint32_t h, double hz)
+{
+    const qdp_display_attach a = pvg_panel_rates(s);
+    qdp_display_mode m;
+
+    if (pvg_display_panel_shows(&a, w, h, &m) != 0) {
+        return g_strdup_printf("%ux%u @ %.3f Hz; no panel", w, h, hz);
+    }
+    return g_strdup_printf("%ux%u @ %.3f Hz; the panel shows it at %ux%u @ %.3f Hz%s", w, h, hz, m.width, m.height,
+                           m.refresh_hz, m.refresh_hz > PVG_DISPLAY_HZ_MAX ? " (above the guest's cap of 200 Hz)" : "");
 }
 
 /* The client's mode list and settings for a normalized, accepted request:
@@ -6028,8 +6085,7 @@ static int pvg_reinstall_ui_info_mode_list(PvgState *s, const char *who)
         return -ENOSYS;
     }
     last = pvg_ui_info_resolved(s, &s->ui_info_last);
-    call.count = pvg_ui_info_mode_list_for_guest(&last, s->display_ppi, pvg_ui_info_x86_scaled(s),
-                                                 call.modes, &call.settings);
+    call.count = pvg_ui_info_list(s, &s->ui_info_last, call.modes, &call.settings);
     if (!call.count) {
         call.count = 1;   /* not reached: the request was accepted with the same inputs */
     }
@@ -6083,8 +6139,7 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     }
     reason = pvg_ui_info_refusal(&req);
     if (!reason) {
-        call.count = pvg_ui_info_mode_list_for_guest(&req, s->display_ppi, pvg_ui_info_x86_scaled(s), call.modes,
-                                                     &call.settings);
+        call.count = pvg_ui_info_list(s, &asked, call.modes, &call.settings);
         if (!call.count) {
             reason = "a physical size above the display page's 65535 mm at display-ppi";
         }
@@ -6096,7 +6151,13 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
     }
     last = pvg_ui_info_resolved(s, &s->ui_info_last);
     if (s->ui_info_accepted && !memcmp(&req, &last, sizeof(req))) {
-        return QDP_UI_INFO_UNCHANGED;
+        PvgModeListCall now = { .state = s };
+
+        now.count = pvg_ui_info_list(s, &s->ui_info_last, now.modes, &now.settings);
+        if (pvg_mode_lists_equal(&now, &call)) {
+            s->ui_info_last = asked;   /* the same list; "60" and "the display's rate" part at the next panel */
+            return QDP_UI_INFO_UNCHANGED;
+        }
     }
     if (!qmu_display_set_mode_list) {
         pvg_log(s, "[uniq-vgpu-ml][display][WARN] ui_info %ux%u refused: this libmlapi has "
@@ -6125,6 +6186,12 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
             req.width, req.height, req.refresh_mhz, (double)call.settings.size_mm_width,
             (double)call.settings.size_mm_height,
             mm_given ? "" : s->display_ppi ? " (display-ppi)" : " (4.8 px/mm policy)");
+    if (s->panel_nrates) {
+        char *text = pvg_panel_rate_text(s, req.width, req.height, call.modes[0].refresh_hz);
+
+        pvg_log(s, "[uniq-vgpu-ml][display] ui_info: the timing in force: %s\n", text);
+        g_free(text);
+    }
     if (call.count > 1) {
         pvg_log(s, "[uniq-vgpu-ml][display] ui_info: + %u x86 scaled sizes %ux%u .. %ux%u (X86-SCALED-MODES-01)\n",
                 call.count - 1, call.modes[1].width, call.modes[1].height, call.modes[call.count - 1].width,
@@ -6442,14 +6509,30 @@ static void pvg_slots_kept_settle(PvgState *s, bool served, const char *stage)
     }
 }
 
-/* DISPLAY-RATES-01: with display-ppi the guest keeps VZ's one timing (D-ARM64-DISPLAY-SINGLE-TIMING), or the one size a
- * UI request made of it; the panel gives it only its rate.  An unchanged rate installs nothing; a changed one installs
- * the list in force again at the new rate, and every re-created Session gets it (pvg_install_configured_mode_list,
- * pvg_reinstall_ui_info_mode_list).  Returns as pvg_panel_attach. */
+/* DISPLAY-RATES-01: the list in force with display-ppi: an accepted UI request's, else VZ's one timing */
+static void pvg_display_ppi_list(const PvgState *s, PvgModeListCall *call)
+{
+    if (s->ui_info_accepted) {
+        call->count = pvg_ui_info_list(s, &s->ui_info_last, call->modes, &call->settings);
+    } else {
+        (void)pvg_display_configured_install(s->display_width, s->display_height, s->display_ppi, pvg_display_hz(s),
+                                             call->modes, &call->count, &call->settings);
+    }
+}
+
+/* DISPLAY-RATES-01: with display-ppi the guest keeps VZ's one timing (D-ARM64-DISPLAY-SINGLE-TIMING), or the size a UI
+ * request made of it; the panel gives it only its rate.  The panel's list is kept, so that a later UI size takes the
+ * panel's rate for that size.  The list in force is worked out again, whichever it is: unchanged installs nothing,
+ * changed is installed, and every re-created Session gets it (pvg_install_configured_mode_list,
+ * pvg_reinstall_ui_info_mode_list).  Returns as pvg_panel_attach; a refused one keeps the panel's list before it. */
 static int pvg_panel_rate(PvgState *s, const qdp_display_attach *a)
 {
-    const double before = pvg_display_hz(s), kept = s->panel_hz;
+    PvgModeListCall before = { .state = s }, now = { .state = s };
+    qdp_display_mode kept[QDP_DISPLAY_MODES_MAX];
+    const uint32_t nkept = s->panel_nrates;
     double hz;
+    bool changed;
+    char *text;
     int r;
 
     if (pvg_display_panel_hz(a, s->display_width, s->display_height, &hz) != 0) {
@@ -6462,17 +6545,25 @@ static int pvg_panel_rate(PvgState *s, const qdp_display_attach *a)
     if (pvg_ingress_refused(s, PVG_INGRESS_PANEL_ATTACH) || s->retired || !s->qmu_dev) {
         return -ENODEV;
     }
-    s->panel_hz = hz;
-    if (hz != before) {
+    pvg_display_ppi_list(s, &before);
+    memcpy(kept, s->panel_rates, sizeof(kept));
+    memcpy(s->panel_rates, a->modes, sizeof(a->modes[0]) * a->nmodes);
+    s->panel_nrates = a->nmodes;
+    pvg_display_ppi_list(s, &now);
+    changed = !pvg_mode_lists_equal(&now, &before);
+    if (changed) {
         r = s->ui_info_accepted ? pvg_reinstall_ui_info_mode_list(s, "the panel's rate")
                                 : pvg_install_configured_mode_list(s);
         if (r < 0) {
-            s->panel_hz = kept;
+            memcpy(s->panel_rates, kept, sizeof(kept));
+            s->panel_nrates = nkept;
             return r;
         }
     }
-    pvg_log(s, "[uniq-vgpu-ml][display] the panel's rate for the one timing %ux%u (display-ppi): %.3f Hz%s\n",
-            s->display_width, s->display_height, hz, hz != before ? "" : ", as before");
+    text = pvg_panel_rate_text(s, now.modes[0].width, now.modes[0].height, now.modes[0].refresh_hz);
+    pvg_log(s, "[uniq-vgpu-ml][display] the panel's list (%u mode(s)) gives the one timing (display-ppi) its rate: %s%s\n",
+            a->nmodes, text, changed ? "" : ", as before");
+    g_free(text);
     return 0;
 }
 
@@ -6532,6 +6623,14 @@ static int pvg_panel_attach(PvgState *s, const qdp_display_attach *a)
     pvg_log(s, "[uniq-vgpu-ml][display] the panel's list: %u mode(s) (of %u; %u outside the guest's limits), "
             "first %ux%u @ %.3f Hz, %.1fx%.1f mm\n", call.count, a->nmodes, dropped, call.modes[0].width,
             call.modes[0].height, call.modes[0].refresh_hz, (double)call.settings.size_mm_width, (double)call.settings.size_mm_height);
+    for (uint32_t i = 0; i < call.count; i++) {
+        qdp_display_mode m;
+
+        if (pvg_display_panel_shows(a, call.modes[i].width, call.modes[i].height, &m) == 0 && m.refresh_hz > PVG_DISPLAY_HZ_MAX) {
+            pvg_log(s, "[uniq-vgpu-ml][display] the panel's list: %ux%u is offered at %.3f Hz, the panel itself runs it at "
+                    "%.3f Hz (above the guest's cap of 200 Hz)\n", m.width, m.height, call.modes[i].refresh_hz, m.refresh_hz);
+        }
+    }
     return 0;
 }
 
