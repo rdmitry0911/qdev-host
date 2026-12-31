@@ -6020,16 +6020,16 @@ static bool pvg_mode_lists_equal(const PvgModeListCall *a, const PvgModeListCall
     return a->count == b->count;
 }
 
-/* what is offered for w x h and what the accepted panel does with it: two facts (the cap, 59.94 offered as 60) */
+/* Guest offer and a candidate from the accepted panel list. The KMS sink reports active scanout. */
 static char *pvg_panel_rate_text(const PvgState *s, uint32_t w, uint32_t h, double hz)
 {
     const qdp_display_attach a = pvg_panel_rates(s);
     qdp_display_mode m;
 
-    if (pvg_display_panel_shows(&a, w, h, &m) != 0) {
+    if (pvg_display_panel_listed_mode(&a, w, h, &m) != 0) {
         return g_strdup_printf("%ux%u @ %.3f Hz; no panel", w, h, hz);
     }
-    return g_strdup_printf("%ux%u @ %.3f Hz; the panel shows it at %ux%u @ %.3f Hz%s", w, h, hz, m.width, m.height,
+    return g_strdup_printf("%ux%u @ %.3f Hz; panel list candidate %ux%u @ %.3f Hz%s", w, h, hz, m.width, m.height,
                            m.refresh_hz, m.refresh_hz > PVG_DISPLAY_HZ_MAX ? " (above the guest's cap of 200 Hz)" : "");
 }
 
@@ -6149,16 +6149,6 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
                 req.width, req.height, req.width_mm, req.height_mm, req.refresh_mhz, reason);
         return -EINVAL;
     }
-    last = pvg_ui_info_resolved(s, &s->ui_info_last);
-    if (s->ui_info_accepted && !memcmp(&req, &last, sizeof(req))) {
-        PvgModeListCall now = { .state = s };
-
-        now.count = pvg_ui_info_list(s, &s->ui_info_last, now.modes, &now.settings);
-        if (pvg_mode_lists_equal(&now, &call)) {
-            s->ui_info_last = asked;   /* the same list; "60" and "the display's rate" part at the next panel */
-            return QDP_UI_INFO_UNCHANGED;
-        }
-    }
     if (!qmu_display_set_mode_list) {
         pvg_log(s, "[uniq-vgpu-ml][display][WARN] ui_info %ux%u refused: this libmlapi has "
                 "no qmu_display_set_mode_list\n", req.width, req.height);
@@ -6168,6 +6158,16 @@ static int pvg_ui_info(void *priv, const qdp_ui_info *info)
      * nothing accepted */
     if (pvg_ingress_refused(s, PVG_INGRESS_UI_INFO) || s->retired || !s->qmu_dev) {
         return -ENODEV;
+    }
+    last = pvg_ui_info_resolved(s, &s->ui_info_last);
+    if (s->ui_info_accepted && !memcmp(&req, &last, sizeof(req))) {
+        PvgModeListCall now = { .state = s };
+
+        now.count = pvg_ui_info_list(s, &s->ui_info_last, now.modes, &now.settings);
+        if (pvg_mode_lists_equal(&now, &call)) {
+            s->ui_info_last = asked;   /* the same list; "60" and "the display's rate" part at the next panel */
+            return QDP_UI_INFO_UNCHANGED;
+        }
     }
     owner = pvg_host_work_ref(s, true);
     if (!owner.work) {
@@ -6626,8 +6626,8 @@ static int pvg_panel_attach(PvgState *s, const qdp_display_attach *a)
     for (uint32_t i = 0; i < call.count; i++) {
         qdp_display_mode m;
 
-        if (pvg_display_panel_shows(a, call.modes[i].width, call.modes[i].height, &m) == 0 && m.refresh_hz > PVG_DISPLAY_HZ_MAX) {
-            pvg_log(s, "[uniq-vgpu-ml][display] the panel's list: %ux%u is offered at %.3f Hz, the panel itself runs it at "
+        if (pvg_display_panel_listed_mode(a, call.modes[i].width, call.modes[i].height, &m) == 0 && m.refresh_hz > PVG_DISPLAY_HZ_MAX) {
+            pvg_log(s, "[uniq-vgpu-ml][display] the panel's list: %ux%u is offered at %.3f Hz, panel list candidate "
                     "%.3f Hz (above the guest's cap of 200 Hz)\n", m.width, m.height, call.modes[i].refresh_hz, m.refresh_hz);
         }
     }

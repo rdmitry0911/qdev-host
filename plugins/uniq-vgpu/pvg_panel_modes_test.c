@@ -341,25 +341,42 @@ int main(void)
     check(r == 0 && ML.modes[0].refresh_hz == 119.99 && hz_fhd == 60.0 && hz_720 == 119.99, what);
     free(s);
 
-    /* PM-27: a panel faster than the guest's cap: offered and physical rate are two facts */
+    /* PM-27 distinguishes the guest offer from a panel candidate above the guest cap. */
     static const qdp_display_mode f240[] = { { 2560, 1440, 240.0 }, { 2560, 1440, 144.0 }, { 1920, 1080, 239.8 } };
     qdp_display_attach fast3 = panel;
     fast3.nmodes = 3;
     fast3.modes = f240;
     qdp_display_mode shows = { 0 };
-    check(pvg_display_panel_shows(&fast3, 2560, 1440, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0 &&
-          pvg_display_panel_shows(&fast3, 1920, 1080, &shows) == 0 && shows.refresh_hz == 239.8 &&
-          pvg_display_panel_shows(&fast3, 1600, 1000, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0,
-          "PM-27 what the panel itself runs at for a listed, a listed-above-the-cap-only and an unlisted size");
+    check(pvg_display_panel_listed_mode(&fast3, 2560, 1440, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0 &&
+          pvg_display_panel_listed_mode(&fast3, 1920, 1080, &shows) == 0 && shows.refresh_hz == 239.8 &&
+          pvg_display_panel_listed_mode(&fast3, 1600, 1000, &shows) == 0 && shows.width == 2560 && shows.refresh_hz == 240.0,
+          "PM-27 panel candidates for a listed, a listed-above-the-cap-only and an unlisted size");
     s = dev("xres=2560,yres=1440,display-ppi=110");
     memset(&ML, 0, sizeof(ML));
     r = pvg_display_attach(s, 0, &fast3);
     char *line = pvg_panel_rate_text(s, 2560, 1440, 144.0);
     snprintf(what, sizeof(what), "PM-27 offered @%g; log: '%s'", ML.modes[0].refresh_hz, line);
     check(r == 0 && ML.modes[0].refresh_hz == 144.0 &&
-          !strcmp(line, "2560x1440 @ 144.000 Hz; the panel shows it at 2560x1440 @ 240.000 Hz (above the guest's cap of "
+          !strcmp(line, "2560x1440 @ 144.000 Hz; panel list candidate 2560x1440 @ 240.000 Hz (above the guest's cap of "
                   "200 Hz)"), what);
     g_free(line);
+    free(s);
+
+    /* A request with the same resolved rate cannot change intent while the device is unavailable. */
+    s = dev("xres=2880,yres=1800,display-ppi=212");
+    memset(&ML, 0, sizeof(ML));
+    r0 = pvg_display_attach(s, 0, &panel);
+    r = pvg_ui_info(s, &at60);
+    const unsigned before_unavailable = ML.calls;
+    __atomic_store_n(&s->device_unavailable, true, __ATOMIC_RELEASE);
+    ru = pvg_ui_info(s, &win);
+    const unsigned after_unavailable = ML.calls;
+    __atomic_store_n(&s->device_unavailable, false, __ATOMIC_RELEASE);
+    rr = pvg_display_attach(s, 0, &fast);
+    rq = pvg_reinstall_ui_info_mode_list(s, "pm-28 successor");
+    check(r0 == 0 && r == 0 && ru == -ENODEV && before_unavailable == after_unavailable &&
+          rr == 0 && rq == 0 && ML.modes[0].refresh_hz == 60.0,
+          "PM-28 unavailable device refuses same-mode intent change and retains 60 Hz on recovery");
     free(s);
 
     printf("SUMMARY pvg_panel_modes_test: %u checks, %u failure(s)\n", checks, failures);

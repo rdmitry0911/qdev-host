@@ -344,7 +344,7 @@ int pvg_display_panel_hz(const qdp_display_attach *a, uint32_t w, uint32_t h, do
     return 0;
 }
 
-int pvg_display_panel_shows(const qdp_display_attach *a, uint32_t w, uint32_t h, qdp_display_mode *m)
+int pvg_display_panel_listed_mode(const qdp_display_attach *a, uint32_t w, uint32_t h, qdp_display_mode *m)
 {
     bool exact = false;
 
