@@ -266,6 +266,25 @@ mouse, clipboard and audio to it automatically. A real monitor: `--kms
 Logs: `journalctl -u qdev-host-device@VMID-ID`. Requirements: q35 machine type,
 `pve-qemu-kvm` ≥ 10.1 (vfio-user-pci), a storage with `snippets` content.
 
+## Boot devices (`--addr`)
+
+From 0.6.10. A device that must be there when the VM starts, such as a GPU whose option ROM draws the firmware's
+screen, gets a slot of its own on `pcie.0` instead of a hot-plug port:
+
+```
+qdevctl add 109 pvg0 --plugin uniq-vgpu --addr 0x5 --rom /path/gpu.rom --msg-timeout 60000 --args 'xres=1920,yres=1080'
+```
+
+- The device is in the VM's `args`; the hookscript starts its process before QEMU and waits up to 30 s for it. The VM
+  does not start without it.
+- It is never hot-plugged or unplugged: a changed setting applies at the next VM start.
+- Boot devices start in the order they were added. A `uniq-vgpu` GPU goes in before its `apple-videotoolbox`.
+- `add` refuses a slot that another device in `args` or the TB bus (slot 0x9) has. An entry in `args` with the same id
+  (a VM set up by hand) is taken over.
+- A drop-in for `qdev-host-device@VMID-ID.service` still sets the process's own program and environment. A name in a
+  plugin's sidecar `env` wins over the drop-in's.
+- When the sidecars name a mapper bridge of the VM's own (`/uniqvgpu-{vmid}-mapper`), it is new at every start.
+
 ## TB bus (hot-plug ports with Thunderbolt properties)
 
 A VM can get a **TB bus**: hot-plug PCIe root ports `qdev-tb0..3` (`pcie.0` slot

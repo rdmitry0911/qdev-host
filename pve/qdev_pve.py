@@ -14,6 +14,7 @@ CONF_DIR = Path("/etc/qdev-host/vms")
 UNIT_DIR = Path("/etc/qdev-host/units")
 RUN_DIR = Path("/run/qdev-host")
 STATE_DIR = Path("/var/lib/qdev-host")
+SHM_DIR = Path("/dev/shm")
 PLUGIN_DIR = Path("/usr/lib/qdev-host/plugins")
 SHARE_DIR = Path("/usr/share/qdev-host")
 HOOK_SRC = SHARE_DIR / "pve" / "qdev-host-hook.pl"
@@ -941,15 +942,20 @@ def write_unit_env(vmid: int, dev: dict) -> None:
     p.chmod(0o640)
 
 def start_process(vmid: int, dev: dict) -> None:
+    if is_boot(dev):
+        fresh_mapper_bridge(vmid, dev)
     write_unit_env(vmid, dev)
     unit = dev_unit(vmid, dev)
     run(["systemctl", "reset-failed", unit], check=False)
     run(["systemctl", "start", unit])
     sock = gpu_socket(vmid, dev["id"]) if dev_kind(dev) == "vhost-user-gpu" else device_socket(vmid, dev["id"])
-    for _ in range(50):
+    # a boot device may be a GPU whose driver comes up first; it fails at once when its unit does
+    for _ in range(BOOT_START_S * 10 if is_boot(dev) else 50):
         if sock.exists():
             return
         time.sleep(0.1)
+        if is_boot(dev) and run(["systemctl", "is-active", unit], check=False).stdout.strip() in ("failed", "inactive"):
+            break
     raise QdevError(f"{unit} did not create {sock}; see journalctl -u {unit}")
 
 def stop_process(vmid: int, dev_id: str, kind: str = "vfio-user") -> None:
@@ -1595,6 +1601,11 @@ def attach(vmid: int, dev: dict) -> str:
         if vm_running(vmid) and device_present(vmid, dev["id"]):
             return f"{dev['id']}: attached"
         return f"{dev['id']}: present from the next VM start"
+    if is_boot(dev):
+        # on the QEMU command line, at its own slot: never hot-plugged
+        if vm_running(vmid) and device_present(vmid, dev["id"]):
+            return f"{dev['id']}: attached"
+        return f"{dev['id']}: present from the next VM start"
     if not process_active(vmid, dev["id"]):
         start_process(vmid, dev)
     if device_present(vmid, dev["id"]):
@@ -1616,6 +1627,11 @@ def detach(vmid: int, dev: dict, keep_process: bool) -> str:
         if vm_running(vmid):
             return f"{dev['id']}: stays in the running VM until it stops"
         stop_process(vmid, dev["id"], "vhost-user-gpu")
+        return f"{dev['id']}: process stopped"
+    if is_boot(dev):
+        if vm_running(vmid):
+            return f"{dev['id']}: stays in the running VM until it stops"
+        stop_process(vmid, dev["id"])
         return f"{dev['id']}: process stopped"
     gone = True
     if vm_running(vmid):
@@ -1776,6 +1792,81 @@ def vug_patterns(dev_id: str) -> list[str]:
     i = re.escape(dev_id)
     return [rf"-chardev\s+socket,id=qdev-{i},\S*", rf"-device\s+vhost-user-(?:vga|gpu-pci),id={i},\S*"]
 
+# ------------------------------------------------------------ boot devices
+# A vfio-user device with an "addr" sits at that slot of pcie.0 from the VM's start: a GPU whose option ROM draws the
+# firmware's screen, a device the guest only takes at boot.  It is on QEMU's command line (args), so its process
+# listens before QEMU starts (pre-start) and it is never hot-plugged or unplugged.
+BOOT_BUS = "pcie.0"
+BOOT_ADDR_RE = re.compile(r"^0x(0?[1-9a-fA-F]|1[0-9a-fA-F])$")
+ROM_RE = re.compile(r"^/[A-Za-z0-9_./+@-]+$")
+BOOT_START_S = 30
+
+def is_boot(dev: dict) -> bool:
+    return bool(dev.get("addr")) and dev_kind(dev) == "vfio-user"
+
+def boot_pattern(dev_id: str) -> str:
+    return r"""-device\s+'\{"driver":"vfio-user-pci","id":"%s",[^']*\}'""" % re.escape(dev_id)
+
+def boot_group(vmid: int, dev: dict) -> str:
+    opts = {"driver": "vfio-user-pci", "id": dev["id"], "bus": BOOT_BUS, "addr": dev["addr"]}
+    if dev.get("msg_timeout"):
+        opts["x-msg-timeout"] = int(dev["msg_timeout"])
+    opts["socket"] = {"type": "unix", "path": str(device_socket(vmid, dev["id"]))}
+    if dev.get("rom"):
+        opts["romfile"] = dev["rom"]
+    return "-device '" + json.dumps(opts, separators=(",", ":")) + "'"
+
+def boot_slots(args: str) -> dict[int, str]:
+    """Slots of pcie.0 the VM's args use, in either -device form: {slot: device id}."""
+    out = {}
+    for o in re.findall(r"-device\s+('[^']*'|\S+)", args or ""):
+        o = o.strip("'")
+        if o.startswith("{"):
+            try:
+                p = json.loads(o)
+            except ValueError:
+                continue
+        else:
+            p = dict(x.split("=", 1) for x in o.split(",") if "=" in x)
+        if p.get("bus") == BOOT_BUS and p.get("addr"):
+            try:
+                out[int(str(p["addr"]).split(".")[0], 16)] = str(p.get("id") or "a device of the VM's args")
+            except ValueError:
+                pass
+    return out
+
+def check_boot(vmid: int, conf: dict, cfg: dict[str, str], dev: dict) -> None:
+    """Refuses what would keep the VM from starting: a taken slot, a missing option ROM."""
+    import qdev_tb
+    if dev_kind(dev) != "vfio-user":
+        raise QdevError(f"{dev['plugin']} takes no slot of its own (--addr)")
+    if dev["bus"] != BOOT_BUS:
+        raise QdevError(f"a device with a slot of its own (--addr) is on {BOOT_BUS}, not on {dev['bus']}")
+    if not BOOT_ADDR_RE.match(dev["addr"]):
+        raise QdevError("the slot must be 0x1 to 0x1f, e.g. 0x5")
+    slot = int(dev["addr"], 16)
+    if slot == qdev_tb.TB_SLOT:
+        raise QdevError(f"slot {dev['addr']} is the TB bus's (its ports are 09.0 to 09.7): take another one, e.g. 0x7")
+    used = {s: i for s, i in boot_slots(cfg.get("args", "")).items() if i != dev["id"]}
+    used.update({int(d["addr"], 16): d["id"] for d in conf["devices"] if is_boot(d) and d["id"] != dev["id"]})
+    if slot in used:
+        raise QdevError(f"slot {dev['addr']} of {BOOT_BUS} already holds {used[slot]}: take another one")
+    if dev.get("rom"):
+        if not ROM_RE.match(dev["rom"]):
+            raise QdevError("the option ROM must be an absolute path without spaces")
+        if not Path(dev["rom"]).is_file():
+            raise QdevError(f"no option ROM file {dev['rom']}")
+    if dev.get("msg_timeout") is not None and not 1 <= int(dev["msg_timeout"]) <= 3600000:
+        raise QdevError("the message timeout is 1 to 3600000 ms")
+
+def fresh_mapper_bridge(vmid: int, dev: dict) -> None:
+    """The GPU and the video device of a VM meet in a shared memory object that the GPU makes, or goes on with when
+    an earlier process left one.  A new VM start needs a new one: removed before the GPU starts, when the name is this
+    VM's own (/uniqvgpu-VMID-mapper); one name for the whole node may be another VM's."""
+    name = plugin_env(vmid, dev).get("PVG_MAPPER_BRIDGE_SHM", "")
+    if dev["plugin"] == "uniq-vgpu" and re.match(rf"^/[A-Za-z_-]+-{vmid}(-[A-Za-z_-]+)?$", name):
+        (SHM_DIR / name[1:]).unlink(missing_ok=True)
+
 # The VM's RAM as a shared memfd: the object is in MEM_DIR/VMID.cfg (-readconfig), written again from the VM's
 # memory at every start, so a changed memory size needs nothing else.  Before 0.6.8 the object, with its size,
 # was in args (SHARED_MEM_OBJECT); such args are still recognised and rewritten.
@@ -1884,7 +1975,7 @@ def apply_vug_args(vmid: int, conf: dict, cfg: dict[str, str], gpu_notes: bool =
     args = cfg.get("args", "")
     had_mem = has_qdev_mem(args)
     for dev in conf["devices"]:
-        for pat in vug_patterns(dev["id"]):
+        for pat in vug_patterns(dev["id"]) + [boot_pattern(dev["id"])]:
             args = _drop(args, pat)
     for pat in SHARED_MEM_PATTERNS:
         args = _drop(args, pat)
@@ -1920,6 +2011,7 @@ def apply_vug_args(vmid: int, conf: dict, cfg: dict[str, str], gpu_notes: bool =
             mem_cfg_path(vmid).unlink(missing_ok=True)
     else:
         mem_cfg_path(vmid).unlink(missing_ok=True)
+    args = " ".join(x for x in (args, *(boot_group(vmid, d) for d in conf["devices"] if is_boot(d))) if x)
     qm_set(vmid, "args", args or None)
     # the VM's own display device would come first, so QSM would not show the GPU
     vga_now = cfg.get("vga")
@@ -1981,14 +2073,18 @@ def list_kms_outputs() -> list[dict]:
 # ------------------------------------------------------------- operations
 def add_device(vmid: int, dev_id: str, plugin: str, args: str = "", bus: str = "", display: bool = True,
                kms: str | None = None, persistent: bool = False, port_addr: str | None = None,
-               extra: list[str] | None = None) -> list[str]:
+               extra: list[str] | None = None, addr: str | None = None, rom: str | None = None,
+               msg_timeout: int | None = None) -> list[str]:
     """Define a device for VMID (and hot-plug it if the VM runs). Returns status lines.
 
     BUS "" or "tb" puts the device on a free port of the VM's TB bus (from 0.6.0);
-    qdev-rp0 (the root port of earlier versions) and PVE's ports stay possible."""
+    qdev-rp0 (the root port of earlier versions) and PVE's ports stay possible.
+    ADDR makes it a boot device: at that slot of pcie.0 from the VM's start (from 0.6.10)."""
     import qdev_tb
     msgs = []
-    bus = bus or "tb"
+    if (rom or msg_timeout is not None) and not addr:
+        raise QdevError("an option ROM and a message timeout are for a device with a slot of its own (--addr)")
+    bus = bus or (BOOT_BUS if addr else "tb")
     validate_device(dev_id, plugin, args or "", bus, kms)
     if port_addr and not ADDR_RE.match(port_addr):
         raise QdevError("port address must be like 0x08")
@@ -2020,8 +2116,13 @@ def add_device(vmid: int, dev_id: str, plugin: str, args: str = "", bus: str = "
     check_editable(vmid)
     snippets_dir()
     if plugin_kind(plugin) == "vhost-user-gpu":
+        if addr:
+            raise QdevError(f"{plugin} takes no slot of its own (--addr)")
         return add_vug_device(vmid, conf, cfg, dev, had_tb)
     clamp_to_fields(dev)
+    if addr:
+        dev.update(addr=addr, rom=rom or None, msg_timeout=msg_timeout, persistent=False)
+        return add_boot_device(vmid, conf, cfg, dev)
     shared = needs_shared_memory(dev)
     if shared:
         shared_memory_groups(vmid, cfg)    # refuses NUMA/memory hot-plug without hugepages/virtiofs
@@ -2098,6 +2199,29 @@ def add_vug_device(vmid: int, conf: dict, cfg: dict[str, str], dev: dict, had_tb
     msgs.append("the GPU is present from the next VM start" + (": stop and start the VM" if vm_running(vmid) else ""))
     return msgs
 
+def add_boot_device(vmid: int, conf: dict, cfg: dict[str, str], dev: dict) -> list[str]:
+    check_boot(vmid, conf, cfg, dev)
+    if needs_shared_memory(dev):
+        shared_memory_groups(vmid, cfg)    # refuses NUMA/memory hot-plug without hugepages/virtiofs
+    had_devices = bool(conf["devices"])
+    try:
+        ensure_hookscript(vmid, cfg, conf)
+        conf["devices"].append(dev)
+        notes = apply_vug_args(vmid, conf, vm_config(vmid), gpu_notes=False)
+    except Exception:
+        conf["devices"] = [d for d in conf["devices"] if d["id"] != dev["id"]]
+        if not had_devices:
+            try:
+                restore_hookscript(vmid, conf)
+            except Exception as e:  # report the first error, not the cleanup's
+                log(f"cleanup after a failed add: {e}")
+        raise
+    save_conf(conf)
+    write_unit_env(vmid, dev)
+    return ([f"VM {vmid}: device {dev['id']} ({dev['plugin']}) defined at slot {dev['addr']} of {BOOT_BUS}"]
+            + [f"note: {n}" for n in notes]
+            + ["the device is present from the next VM start" + (": stop and start the VM" if vm_running(vmid) else "")])
+
 def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | None = None,
                   display: bool | None = None, persistent: bool | None = None,
                   extra: list[str] | None = None) -> list[str]:
@@ -2137,6 +2261,17 @@ def update_device(vmid: int, dev_id: str, args: str | None = None, kms: str | No
         save_conf(conf)
         write_unit_env(vmid, new)
         return ([f"VM {vmid}: GPU {dev_id} updated"] + [f"note: {n}" for n in notes] +
+                ["the change applies at the next VM start" + (": stop and start the VM" if vm_running(vmid) else "")])
+    if is_boot(new):
+        # QEMU holds the device from its start: new settings, and a new process, come with the next one
+        new["persistent"] = False
+        check_editable(vmid)
+        check_boot(vmid, conf, vm_config(vmid), new)
+        conf["devices"] = [replaced(d) for d in conf["devices"]]
+        notes = apply_vug_args(vmid, conf, vm_config(vmid), gpu_notes=False)
+        save_conf(conf)
+        write_unit_env(vmid, new)
+        return ([f"VM {vmid}: device {dev_id} updated"] + [f"note: {n}" for n in notes] +
                 ["the change applies at the next VM start" + (": stop and start the VM" if vm_running(vmid) else "")])
     # a vfio-user device gets a new process; a running VM sees an unplug and a replug
     notes = []
@@ -2182,6 +2317,17 @@ def remove_device(vmid: int, dev_id: str, keep_process: bool = False, purge_port
             msgs.append(f"{dev_id}: removed from the VM config; the running VM keeps the GPU until it stops")
         else:
             stop_process(vmid, dev_id, "vhost-user-gpu")
+            msgs.append(f"{dev_id}: removed")
+    elif is_boot(dev):
+        running = vm_running(vmid)
+        cfg = vm_config(vmid)
+        cfg["args"] = _drop(cfg.get("args", ""), boot_pattern(dev_id))
+        conf["devices"] = [d for d in conf["devices"] if d["id"] != dev_id]
+        apply_vug_args(vmid, conf, cfg, gpu_notes=False)
+        if running:
+            msgs.append(f"{dev_id}: removed from the VM config; the running VM keeps the device until it stops")
+        else:
+            stop_process(vmid, dev_id)
             msgs.append(f"{dev_id}: removed")
     else:
         msgs.append(detach(vmid, dev, keep_process))
@@ -2295,10 +2441,11 @@ def describe_vm(vmid: int) -> dict:
             state = "process"
         else:
             state = "stopped"
-        restart = (d["id"] not in present) if kind == "vhost-user-gpu" else (d["bus"] not in buses)
+        restart = (d["id"] not in present) if kind == "vhost-user-gpu" or is_boot(d) else (d["bus"] not in buses)
         rest, options = split_extra(d.get("extra"))
         devices.append({**{k: d.get(k) for k in ("id", "plugin", "args", "bus", "display", "kms", "persistent")},
                         "kind": kind, "state": state, "process_active": active, "pci": present.get(d["id"]),
+                        "addr": d.get("addr"), "rom": d.get("rom"),
                         "needs_restart": bool(running and restart), "extra": " ".join(rest), "options": options,
                         "warning": mismatch if kind == "vhost-user-gpu" else None})
     return {"vmid": vmid, "node": me, "local": True, "running": running, "q35": is_pcie_machine(cfg),

@@ -1,3 +1,17 @@
+qdev-host (0.6.10) unstable; urgency=medium
+
+  * qdevctl add --addr SLOT [--rom FILE] [--msg-timeout MS]: boot devices. A
+    plugin device at a slot of its own on pcie.0 is there from the VM's start
+    (in args), its process listens before QEMU starts, and it is never
+    hot-plugged. For a GPU whose option ROM draws the firmware's screen: a
+    uniq-vgpu GPU is now in qdevctl's list and in the Hardware panel like the
+    VM's other devices. An entry with the same id that was put into args by
+    hand is taken over; a taken slot is refused.
+  * A mapper bridge named for the VM (/uniqvgpu-{vmid}-mapper in the sidecars)
+    is new at every VM start.
+
+ -- Dmitry R <29107637+rdmitry0911@users.noreply.github.com>  Thu, 31 Dec 2026 12:40:00 +0200
+
 qdev-host (0.6.9) unstable; urgency=medium
 
   * Hardware panel: every per-VM setting of qdevctl. Add/Edit take the port

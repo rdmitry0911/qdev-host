@@ -136,6 +136,10 @@
             if (dev.needs_restart) { return 'defined, present from the next VM start'; }
             return dev.state === 'process' ? 'GPU process running' : 'starts with the VM';
         }
+        if (dev.addr) {
+            if (dev.needs_restart) { return 'defined, present from the next VM start'; }
+            return dev.state === 'process' ? 'process running' : 'starts with the VM';
+        }
         if (dev.state === 'process') {
             return dev.needs_restart ? 'process running, root port appears after the next VM start'
                 : 'process running, not attached';
@@ -149,6 +153,7 @@
         }
         let text = dev.plugin;
         if (/^qdev-tb\d$/.test(dev.bus || '')) { text += `, TB port ${dev.bus}`; }
+        if (dev.addr) { text += `, slot ${dev.addr}`; }
         if (dev.args) { text += `, ${dev.args}`; }
         if (dev.kms) { text += `, kms=${dev.kms}`; }
         if (dev.display === false && dev.kind !== 'vhost-user-gpu') { text += ', no Display1'; }
@@ -810,9 +815,9 @@
                     if (!info || !info.local) { return; }
                     const dev = selected();
                     const enable = (id, on) => menuBtn.menu.down(`#${id}`).setDisabled(!on);
-                    const plugs = !!dev && dev.kind !== 'vhost-user-gpu' && info.running;
+                    const plugs = !!dev && dev.kind !== 'vhost-user-gpu' && !dev.addr && info.running;
                     enable('qdevAttach', plugs && dev.state !== 'attached');
-                    enable('qdevDetach', !!dev && (dev.state === 'process' || (plugs && dev.state === 'attached')));
+                    enable('qdevDetach', !!dev && ((dev.state === 'process' && !(dev.addr && info.running)) || (plugs && dev.state === 'attached')));
                     enable('qdevDisk', info.may_extra && info.running && info.tb && info.tb.in_vm);
                     enable('qdevBusEdit', info.q35);
                     enable('qdevBusRemove', info.tb && (info.tb.enabled || info.tb.in_args) && info.tb.free && info.tb.free.length === info.tb.ports);
