@@ -221,6 +221,7 @@ typedef struct vt_dev {
     int              irq_mode;     /* PVG_IRQ_MODE_MSI = MSI-X only (default), _INTX, _AUTO */
     PvgIrqLine       line;
     uint8_t          isr;          /* virtio ISR status: bit 0 queue, bit 1 config (INTx only) */
+    uint64_t         irqs_off_said;   /* line.msi_disabled_raises at the last reset's line */
     aw_session_cfg   engine_cfg;   /* setup only: the engine's configuration */
 } vt_dev;
 
@@ -318,9 +319,11 @@ static void vt_raise(vt_dev *d, unsigned queue)
         (void)pvg_irq_line_raise(&d->line, 0, NULL);
         return;
     }
+    /* A client that has MSI-X off gets no interrupt, and that is no error (pvg_irq_line_raise, D-PVG-MSI-DISABLED-RAISE). QEMU's
+     * reset switches it off before it sends DEVICE_RESET, while the worker may still finish pictures. */
     uint16_t vec = queue < VT_QUEUES ? d->queue_msix[queue] : d->msix_config;
     if (d->host && d->host->irq_trigger && vec != VT_MSIX_NO_VECTOR)
-        (void)d->host->irq_trigger(d->host->host, vec);
+        (void)pvg_irq_line_raise(&d->line, vec, NULL);
 }
 
 /* name a host->guest message's FourCC for logging (rels box or vtpv type). */
@@ -1481,6 +1484,9 @@ static int vt_reset(void *priv, vfu_reset_type_t type)
     pthread_mutex_lock(&d->m);
     pvg_irq_line_reset(&d->line);       /* INTx starts again from the client's enable */
     vt_driver_gone(d, "device reset");
+    const uint64_t off = d->line.msi_disabled_raises - d->irqs_off_said;
+    d->irqs_off_said = d->line.msi_disabled_raises;
+    if (off) vt_log(d, 2, "device reset: %llu interrupt%s not raised, the client had switched them off", (unsigned long long)off, off == 1 ? "" : "s");
     pthread_mutex_unlock(&d->m);
     return 0;
 }

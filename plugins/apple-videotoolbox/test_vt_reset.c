@@ -59,21 +59,25 @@ static const aw_session_cfg *with_decoder(const aw_session_cfg *c)
 static int g_fail, g_checks;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-static char g_log[8192];
+static char g_log[8192], g_info[512];      /* errors and warnings; the last line of level 2 */
 static void cap_log(void *host, int level, const char *fmt, ...)
 {
     size_t n = strlen(g_log);
     va_list ap;
     (void)host;
-    if (level > 1) return;
     va_start(ap, fmt);
-    vsnprintf(g_log + n, sizeof g_log - n, fmt, ap);
+    if (level <= 1) vsnprintf(g_log + n, sizeof g_log - n, fmt, ap);
+    else if (level == 2) vsnprintf(g_info, sizeof g_info, fmt, ap);
     va_end(ap);
 }
 static int g_irqs;
 static vfu_ctx_t *g_real;          /* VTR-10: the interrupts go to its client, as host_irq_trigger does */
 static int no_irq(void *host, uint32_t sub) { (void)host; g_irqs++; return g_real && vfu_irq_trigger(g_real, sub) < 0 ? -EINVAL : 0; }
 static const qdp_host_ops g_host = { .size = sizeof(qdp_host_ops), .irq_trigger = no_irq, .log = cap_log };
+/* the device's raises since irqs_from(): called for, or withheld because no client has MSI-X on (every test without a client) */
+static uint64_t g_off_from;
+static void irqs_from(const vt_dev *d) { g_irqs = 0; g_off_from = d->line.msi_disabled_raises; }
+static int raises(const vt_dev *d) { return g_irqs + (int)(d->line.msi_disabled_raises - g_off_from); }
 
 /* ---- the guest's side: two rings of 8 in its memory, set up through the registers ---- */
 #define RAM 0x100000u              /* where it lies in the guest */
@@ -170,26 +174,26 @@ static void rings(vt_dev *d, void *priv, const qdp_device_ops *ops, const char *
         set_queues();
         CHECK(open_one(d, 9) == AW_NOERR && d->pend_count == 1, "a reply waits");
         post_receiver(); (void)send_open(1);
-        memcpy(was, g_ram, sizeof was); g_irqs = 0; g_log[0] = 0;
+        memcpy(was, g_ram, sizeof was); irqs_from(d); g_log[0] = 0;
         notify(1); notify(0);
-        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0] && aw_engine_open_sessions(d->engine) == 1 && d->pend_count == 1, "VTR-08 %s %s: served before DRIVER_OK: %s", args, w, g_log);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !raises(d) && !g_log[0] && aw_engine_open_sessions(d->engine) == 1 && d->pend_count == 1, "VTR-08 %s %s: served before DRIVER_OK: %s", args, w, g_log);
         status(15);
         notify(1); post_receiver(); notify(0);
-        CHECK(used(0) == 1 && used(1) == 2 && g_irqs == 3 && aw_engine_open_sessions(d->engine) == 2, "VTR-08 %s %s: after DRIVER_OK what waited is served (%u %u, %d interrupts)", args, w, used(0), used(1), g_irqs);
+        CHECK(used(0) == 1 && used(1) == 2 && raises(d) == 3 && aw_engine_open_sessions(d->engine) == 2, "VTR-08 %s %s: after DRIVER_OK what waited is served (%u %u, %d interrupts)", args, w, used(0), used(1), raises(d));
         exchange(d, 2, "VTR-08 the exchange goes on");
         /* VTR-07 */
         post_receiver(); (void)send_open(3);
         d->isr = 1; pvg_intx_raise(&d->line.intx);
-        memcpy(was, g_ram, sizeof was); g_irqs = 0; g_probes = g_open_way = 0;
+        memcpy(was, g_ram, sizeof was); irqs_from(d); g_probes = g_open_way = 0;
         if (how) { CHECK(ops->quiesce(priv) == 0 && ops->reset(priv, VFU_RESET_DEVICE) == 0, "reset"); ops->resume(priv); }
         else status(0);
         CHECK(g_probes == 1 && !g_open_way, "VTR-07 %s %s: the queues went after the sessions (%d %d)", args, w, g_probes, g_open_way);
         g_log[0] = 0;
         notify(0); notify(1);
-        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0] && aw_engine_open_sessions(d->engine) == 0, "VTR-07 %s %s: a late notify was served: %s", args, w, g_log);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !raises(d) && !g_log[0] && aw_engine_open_sessions(d->engine) == 0, "VTR-07 %s %s: a late notify was served: %s", args, w, g_log);
         status(15);
         notify(0); notify(1);
-        CHECK(!memcmp(was, g_ram, sizeof was) && !g_irqs && !g_log[0], "VTR-07 %s %s: DRIVER_OK brought the old queues back: %s", args, w, g_log);
+        CHECK(!memcmp(was, g_ram, sizeof was) && !raises(d) && !g_log[0], "VTR-07 %s %s: DRIVER_OK brought the old queues back: %s", args, w, g_log);
         for (unsigned q = 0; q < 2; q++) {
             reg(0x16, 2, q);
             CHECK(!rreg(0x1c, 2) && !rreg(0x20, 8) && !rreg(0x28, 8) && !rreg(0x30, 8) && rreg(0x1a, 2) == 0xffff && rreg(0x10, 2) == 0xffff,
@@ -199,7 +203,7 @@ static void rings(vt_dev *d, void *priv, const qdp_device_ops *ops, const char *
         for (unsigned q = 0; q < 2; q++) { reg(0x16, 2, q); reg(0x1a, 2, q); }
         CHECK(open_one(d, 8) == AW_NOERR && d->pend_count == 1, "VTR-08 %s %s: it waits", args, w);
         notify(0); notify(1);
-        CHECK(d->pend_count == 1 && !g_irqs && !g_log[0], "VTR-08 %s %s: a queue that is not enabled was served: %d interrupts, %s", args, w, g_irqs, g_log);
+        CHECK(d->pend_count == 1 && !raises(d) && !g_log[0], "VTR-08 %s %s: a queue that is not enabled was served: %d interrupts, %s", args, w, raises(d), g_log);
         CHECK(!pvg_intx_set_mask(&d->line.intx, false), "VTR-07 %s %s: the line comes up again for the old driver's interrupt", args, w);
     }
     status(0);
@@ -439,7 +443,11 @@ static void interrupts_off(const char *args, const char *path)
     picture(d, 902, fds[1], false);
     CHECK(!take(fds[0]) && !take(fds[1]) && !g_log[0], "VTR-10: with MSI-X off a finished picture is no error: %s", g_log);
     g_log[0] = 0;
+    const unsigned long long off = d->line.msi_disabled_raises;
+    char said[96];
+    snprintf(said, sizeof said, "device reset: %llu interrupt%s not raised, the client had switched them off", off, off == 1 ? "" : "s");
     CHECK(xfer(VFIO_USER_DEVICE_RESET, NULL, 0, NULL, 0, NULL, 0) == 0 && !strcmp(g_log, "device reset: closed 1 video session the guest had left open"), "VTR-10: reset: %s", g_log);
+    CHECK(off && !strcmp(g_info, said), "VTR-10: the reset says what was not raised: %s", g_info);
     /* the next driver has its interrupts again */
     CHECK(msix(fds) == 0, "VTR-10: MSI-X on again");
     status(0); set_queues(); status(15); g_log[0] = 0;
