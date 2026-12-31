@@ -19,6 +19,9 @@
  *        reset writes 0 and reads until 0. AppleVirtIO 25C56 x86_64, 0x1ff7e and AppleVirtIOPCITransport.)
  * VTR-09 room is counted with what a landing and the messages held behind it still send; the end of the landing takes the waiting
  *        request without a notify
+ * VTR-10 QEMU's reset switches MSI-X off before it resets the device (vfio_user_pci_reset: vfio_pci_pre_reset, then DEVICE_RESET). A
+ *        picture that is finished in between raises nothing and is no error; with MSI-X on the same picture raises vector 1. Here with a
+ *        real libvfio-user client and libvfio-user's own error lines. As D-PVG-MSI-DISABLED-RAISE for the graphics device.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,6 +36,8 @@ static void probe(void);
 static const aw_session_cfg *with_decoder(const aw_session_cfg *c);
 #define aw_engine_create(c) aw_engine_create(with_decoder(c))
 #include "apple-videotoolbox.c"
+#include "../uniq-vgpu/vfu_mini_client.h"
+#include <sys/eventfd.h>
 static int g_opened, g_closed;
 static int dec_open(void *c, uint32_t codec, uint32_t w, uint32_t h, const uint8_t *x, size_t n, void **dec)
 { (void)c; (void)codec; (void)w; (void)h; (void)x; (void)n; *dec = &g_opened; g_opened++; return 0; }
@@ -66,7 +71,8 @@ static void cap_log(void *host, int level, const char *fmt, ...)
     va_end(ap);
 }
 static int g_irqs;
-static int no_irq(void *host, uint32_t sub) { (void)host; (void)sub; g_irqs++; return 0; }
+static vfu_ctx_t *g_real;          /* VTR-10: the interrupts go to its client, as host_irq_trigger does */
+static int no_irq(void *host, uint32_t sub) { (void)host; g_irqs++; return g_real && vfu_irq_trigger(g_real, sub) < 0 ? -EINVAL : 0; }
 static const qdp_host_ops g_host = { .size = sizeof(qdp_host_ops), .irq_trigger = no_irq, .log = cap_log };
 
 /* ---- the guest's side: two rings of 8 in its memory, set up through the registers ---- */
@@ -300,12 +306,12 @@ static void owed_room(vt_dev *d, const char *args)
     status(0);
 }
 
-static void run(const char *args, const char *sock, int fresh)   /* fresh: the exchange with a guest */
+static void run(const char *args, const char *path, int fresh)   /* fresh: the exchange with a guest */
 {
     const qdp_device_ops *ops = qdp_plugin_v1();
     qdp_host_env env = { .size = sizeof env, .host_ops = &g_host };
     void *priv = NULL;
-    vfu_ctx_t *ctx = vfu_create_ctx(VFU_TRANS_SOCK, sock, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
+    vfu_ctx_t *ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
     if (!ctx || ops->setup(ctx, args, &env, &priv) != 0) { CHECK(0, "%s: setup", args); return; }
     vt_dev *d = priv;
     if (fresh) {
@@ -360,16 +366,107 @@ static void run(const char *args, const char *sock, int fresh)   /* fresh: the e
     vfu_destroy_ctx(ctx);
 }
 
+/* VTR-10 */
+static const qdp_device_ops *g_ops;
+static void vfu_line(vfu_ctx_t *ctx, int level, const char *msg) { (void)ctx; if (level <= LOG_ERR) cap_log(NULL, 0, "libvfio-user error: %s", msg); }
+static int client_reset(vfu_ctx_t *ctx, vfu_reset_type_t type)
+{
+    void *priv = g_dev;
+    (void)ctx;
+    if (type != VFU_RESET_DEVICE) return 0;
+    const int rc = g_ops->quiesce(priv) || g_ops->reset(priv, type);
+    g_ops->resume(priv);
+    return rc;
+}
+static int g_stop;
+static void *serve(void *arg)
+{
+    vfu_ctx_t *ctx = arg;
+    while (vfu_attach_ctx(ctx) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) usleep(500);
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) if (vfu_run_ctx(ctx) <= 0) usleep(500);
+    return NULL;
+}
+static int msix(const int *fds)          /* two vectors, or none: the client switches MSI-X off */
+{
+    struct vfio_irq_set s = { .argsz = sizeof s, .index = VFIO_PCI_MSIX_IRQ_INDEX, .count = fds ? 2 : 0,
+                              .flags = VFIO_IRQ_SET_ACTION_TRIGGER | (fds ? VFIO_IRQ_SET_DATA_EVENTFD : VFIO_IRQ_SET_DATA_NONE) };
+    return xfer(VFIO_USER_DEVICE_SET_IRQS, &s, sizeof s, fds, fds ? 2 : 0, NULL, 0);
+}
+static void picture(vt_dev *d, uint64_t id, int fd, bool on)     /* a picture that is being decoded; !on: MSI-X goes off meanwhile */
+{
+    while ((uint16_t)(avail(1)[1] - used(1)) < 8) post_receiver();
+    __atomic_store_n(&g_hold, 1, __ATOMIC_RELEASE);
+    CHECK(give(d, AW_MSG_DFRM, AW_FLAG_GUEST_REQ, id) == AW_NOERR && give(d, AW_MSG_DBUF, AW_FLAG_GUEST_REPLY, 100) == AW_NOERR, "VTR-10: picture %u", (unsigned)id);
+    pthread_mutex_lock(&d->m);
+    CHECK(aw_engine_jobs(d->engine) == 1, "VTR-10: it is being decoded");
+    pthread_mutex_unlock(&d->m);
+    if (!on) CHECK(msix(NULL) == 0, "VTR-10: MSI-X off");
+    (void)take(fd);
+    const uint16_t u = used(1);
+    const int n = g_irqs;
+    __atomic_store_n(&g_hold, 0, __ATOMIC_RELEASE);
+    for (int t = 0, done = 0; t < 5000 && !done; t++) {
+        pthread_mutex_lock(&d->m);
+        done = !aw_engine_jobs(d->engine);
+        pthread_mutex_unlock(&d->m);
+        if (!done) usleep(1000);
+    }
+    CHECK(used(1) != u, "VTR-10: the finished picture reached the guest's queue");
+    CHECK((g_irqs != n) == on, "VTR-10: MSI-X %s: %d interrupts asked for", on ? "on" : "off", g_irqs - n);
+}
+static void interrupts_off(const char *args, const char *path)
+{
+    qdp_host_env env = { .size = sizeof env, .host_ops = &g_host };
+    const int fds[2] = { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+    void *priv = NULL;
+    pthread_t th;
+    g_ops = qdp_plugin_v1();
+    vfu_ctx_t *ctx = vfu_create_ctx(VFU_TRANS_SOCK, path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
+    if (!ctx || vfu_setup_log(ctx, vfu_line, LOG_ERR) < 0 || g_ops->setup(ctx, args, &env, &priv) != 0 ||
+        vfu_setup_device_reset_cb(ctx, client_reset) < 0 || vfu_realize_ctx(ctx) < 0) { CHECK(0, "VTR-10 setup: %s", strerror(errno)); return; }
+    vt_dev *d = priv;
+    d->regions[0] = (qdp_dma_region){ .iova = RAM, .len = sizeof g_ram, .vaddr = g_ram };
+    d->n_regions = 1;
+    g_real = ctx;
+    pthread_create(&th, NULL, serve, ctx);
+    vfu_mini_connect(path);
+    CHECK(msix(fds) == 0 && vfu_irq_trigger_index(ctx) == VFU_DEV_MSIX_IRQ, "VTR-10: MSI-X on");
+    status(0); set_queues(); status(15);
+    CHECK(open_one(d, 1) == AW_NOERR && start_dec(d, 1) == AW_NOERR, "VTR-10: started");
+    g_log[0] = 0; (void)take(fds[1]);
+    picture(d, 901, fds[1], true);
+    CHECK(take(fds[1]) && !g_log[0], "VTR-10: with MSI-X on the picture raises vector 1: %s", g_log);
+    picture(d, 902, fds[1], false);
+    CHECK(!take(fds[0]) && !take(fds[1]) && !g_log[0], "VTR-10: with MSI-X off a finished picture is no error: %s", g_log);
+    g_log[0] = 0;
+    CHECK(xfer(VFIO_USER_DEVICE_RESET, NULL, 0, NULL, 0, NULL, 0) == 0 && !strcmp(g_log, "device reset: closed 1 video session the guest had left open"), "VTR-10: reset: %s", g_log);
+    /* the next driver has its interrupts again */
+    CHECK(msix(fds) == 0, "VTR-10: MSI-X on again");
+    status(0); set_queues(); status(15); g_log[0] = 0;
+    post_receiver();
+    CHECK(open_one(d, 2) == AW_NOERR && take(fds[1]) == 1 && !g_log[0], "VTR-10: after the reset a reply raises vector 1: %s", g_log);
+    status(0);
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+    g_real = NULL;
+    close(sock);
+    g_ops->teardown(priv);
+    vfu_destroy_ctx(ctx);
+    close(fds[0]); close(fds[1]);
+}
+
 int main(void)
 {
-    char dir[] = "/tmp/vt-reset-XXXXXX", sock[64];
+    char dir[] = "/tmp/vt-reset-XXXXXX", path[64];
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-    snprintf(sock, sizeof sock, "%s/s", dir);
+    snprintf(path, sizeof path, "%s/s", dir);
     for (int fresh = 0; fresh < 2; fresh++) {
-        run("force_h264=1,render_node=/nonexistent,worker=1", sock, fresh);
-        run("force_h264=1,render_node=/nonexistent,worker=0", sock, fresh);
+        run("force_h264=1,render_node=/nonexistent,worker=1", path, fresh);
+        run("force_h264=1,render_node=/nonexistent,worker=0", path, fresh);
     }
-    unlink(sock); rmdir(dir);
+    unlink(path);
+    interrupts_off("force_h264=1,render_node=/nonexistent,worker=1", path);
+    unlink(path); rmdir(dir);
     if (g_fail) { printf("FAILED: %d of %d checks\n", g_fail, g_checks); return 1; }
     printf("OK: %d checks of the reset passed\n", g_checks);
     return 0;
