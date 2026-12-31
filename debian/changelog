@@ -9,6 +9,8 @@ qdev-host (0.6.10) unstable; urgency=medium
     hand is taken over; a taken slot is refused.
   * A mapper bridge named for the VM (/uniqvgpu-{vmid}-mapper in the sidecars)
     is new at every VM start.
+  * uniq-vgpu-guest-install: a macOS build that is not in the package's list is
+    refused with what to do about it (take a newer package).
 
  -- Dmitry R <29107637+rdmitry0911@users.noreply.github.com>  Thu, 31 Dec 2026 12:40:00 +0200
 

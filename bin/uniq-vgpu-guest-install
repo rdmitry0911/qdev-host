@@ -401,7 +401,7 @@ if [ -n "$VALIDATED_BUILDS" ] && [ "$FORCE_BUILD" != "1" ]; then
     stop "the driver knows macOS build $BUILD, but the PVGPluginFix of this package has no entry for it: the Dock and window repair would be missing. Nothing was changed. Take a package whose PVGPluginFix has $BUILD (--force-build installs anyway, for tests)"
   fi
   echo " $VALIDATED_BUILDS " | grep -q " $BUILD " \
-    || stop "build $BUILD not in validated set ($VALIDATED_BUILDS); re-validate kmutil create for it or pass --force-build"
+    || stop "build $BUILD not in validated set ($VALIDATED_BUILDS): this package's driver was not checked on it. Nothing was changed. Take a newer package, which may have $BUILD (--force-build installs anyway, for tests)"
   ok "build $BUILD in validated set"; CHECKED="$CHECKED, build"
 elif [ "$FORCE_BUILD" = "1" ]; then
   UNCHECKED="$UNCHECKED; build not checked: --force-build"
