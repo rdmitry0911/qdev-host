@@ -45,29 +45,53 @@ bool pvg_display_ppi_parse(const char *v, uint32_t *ppi);
  * conversion. False for px or ppi 0, or more than the page's 65535 mm. */
 bool pvg_display_mm_at_ppi(uint32_t px, uint32_t ppi, float *mm);
 
-/* The configured list (xres x yres, 1440x1080, 1280x1024, 60 Hz); returns
+/* DISPLAY-RATES-01 (L177): the refresh rate a guest display is offered.
+ *
+ * The rate is a fact about the display the guest's picture goes to, stated by whoever knows it:
+ * - the --kms panel's own list (display_attach on port 0): each size at the fastest rate the panel lists for it, the
+ *   mode kms-sink.c scanout_set picks for that size; a size the panel does not list is scaled into its preferred
+ *   mode, so it has that mode's rate;
+ * - else display-hz=, the operator's statement for a display qdev-host cannot see (as display-ppi= is for its density);
+ * - else 60 Hz, as Virtualization and the reference QEMU device always offer.
+ * A rate up to 61 Hz is offered as 60 exactly, as before (59.94, 59.95 and 60.3 Hz are the 60 Hz modes of real panels);
+ * a rate above 200 Hz is not offered: the eee1 kext's VBL timer takes periods from 5 ms (AppleVirgl.cpp
+ * updateVBLPeriod), and falls back to 60 Hz below that.  A size keeps 60 Hz when none of its rates can be offered. */
+#define PVG_DISPLAY_HZ_DEFAULT 60.0
+#define PVG_DISPLAY_HZ_MIN 60u
+#define PVG_DISPLAY_HZ_60_BELOW 61.0
+#define PVG_DISPLAY_HZ_MAX 200u
+
+/* display-hz=: a decimal integer, 60..200. */
+bool pvg_display_hz_parse(const char *v, double *hz);
+
+/* The rate of a display of w x h pixels shown on the panel of a display_attach request (above).  0, or -EINVAL for a
+ * malformed request. */
+int pvg_display_panel_hz(const qdp_display_attach *a, uint32_t w, uint32_t h, double *hz);
+
+/* The configured list (xres x yres, 1440x1080, 1280x1024) at hz; returns
  * PVG_DISPLAY_CONFIGURED_MODES. */
-uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes);
+uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, double hz, qmu_display_mode *modes);
 
 /* D-ARM64-DISPLAY-SINGLE-TIMING: VZ's list, the one mode xres x yres at
- * 60 Hz, flags 0 (Virtualization VM service 25C56 arm64e 0x100162cbc-
+ * hz (VZ: 60), flags 0 (Virtualization VM service 25C56 arm64e 0x100162cbc-
  * 0x100162d2c and 0x1001641bc-0x10016422c: one PGDisplayMode
  * initWithSizeInPixels:(w | h << 16) refreshRateInHz:60.0, an NSArray of
  * count 1, setModeList:). Every guest resolution is then a scaled mode of the
  * one timing; with more timings, a guest that switched timing kept placing the
  * cursor inside the boot timing's pixels (VM 102, 2026-12-05). Returns 1. */
-uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes);
+uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, double hz, qmu_display_mode *modes);
 
 /* The Session's list at creation (qmu_extended_config): VZ's single mode with
  * display-ppi (ppi != 0), else the configured apple-gfx.m list. Returns the
  * count, at most PVG_DISPLAY_CONFIGURED_MODES. */
-uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, qmu_display_mode *modes);
+uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, double hz, qmu_display_mode *modes);
 
 /* What a new Session gets beyond qmu_extended_config:
- * 0 - nothing (no display-ppi): QMetal's configured list and default size stand;
+ * 0 - nothing (no display-ppi, 60 Hz): QMetal's configured list and default size stand;
+ * 1 - without display-ppi at another rate: the configured list at hz, QMetal's default 400 x 300 mm;
  * 1 - VZ's single mode in modes[0..*count) (*count 1) with settings at ppi;
  * -ERANGE - display-ppi gives xres x yres a size the page cannot hold. */
-int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
+int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi, double hz,
                                    qmu_display_mode *modes, uint32_t *count,
                                    qmu_display_settings *settings);
 
@@ -124,12 +148,12 @@ void pvg_display_mode_point_to_scanout(uint32_t mode_w, uint32_t mode_h, uint32_
 
 /* NULL when the guest can be offered one mode of w x h pixels at refresh_mhz (millihertz), else the reason: the
  * guest limits a UI size request is held to (uniq-vgpu.c pvg_ui_info_refusal documents their reference sources):
- * each side 1..16384, at most 16777216 pixels, the guest edidInit pixel clock, and 60 Hz only (design debt E1). */
+ * each side 1..16384, at most 16777216 pixels, the guest edidInit pixel clock, and 60..200 Hz (DISPLAY-RATES-01). */
 const char *pvg_display_mode_refusal(uint32_t w, uint32_t h, uint32_t refresh_mhz);
 
 /* L130 PANEL-MODES-01: port 0's list from the host's description of the primary display's monitor (qdp v5
  * display_attach on port 0: the --kms panel).  Each size of the request once, in its order (the preferred mode
- * first), at 60 Hz, those pvg_display_mode_refusal refuses left out (*dropped counts them), at most
+ * first), at the panel's rate for it (DISPLAY-RATES-01), those pvg_display_mode_refusal refuses left out (*dropped counts them), at most
  * QMU_DISPLAY_MODE_LIST_MAX; settings: the request's mm when it gives both, else the first mode at the UI path's
  * 4.8 px/mm; serial 1, no origin, scale 0 (the primary display keeps its identity).  Returns 0, or -EINVAL for a
  * malformed request or one without a size the guest can take (nothing is changed then). */

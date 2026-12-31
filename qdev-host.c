@@ -1742,7 +1742,8 @@ static char kms_probe_why[300];
  * (panel_modes_ready), and again on the control verb "display-reconnect" - re-installing the list at runtime, without
  * a guest reboot, the way the plugin installs any list (qmu_display_set_mode_list: a changed list re-arms the guest's
  * display; an identical one changes nothing).  The plugin decides what the guest is offered (uniq-vgpu: each size once
- * at 60 Hz, within the guest's limits; not with display-modes=fixed, display-ppi or panel-modes=off).  The list is the
+ * at the panel's rate for it, within the guest's limits; with display-ppi only that rate; not with display-modes=fixed
+ * or panel-modes=off).  The list is the
  * probe's: a monitor exchanged on the connector while this instance runs is not re-read (debt D-PANEL-MODES-REPROBE). */
 
 /* D-L165-PANEL-REOFFER (coordinator GO 2026-12-20): the last offer was refused because the device was stopped
@@ -1791,7 +1792,7 @@ static int panel_modes_offer(const char *why, char *out, size_t len)
                  m[0].height, m[0].refresh_hz);
     else if (r == -ENOTSUP)
         snprintf(out, len, "err unsupported: the plugin does not take the panel's list (display-modes=fixed, "
-                 "display-ppi, panel-modes=off or no qmu_display_set_mode_list; see its log)");
+                 "panel-modes=off or no qmu_display_set_mode_list; see its log)");
     else if (r == -ENOENT)                         /* a plugin from before PANEL-MODES-01: port 0 is no slot */
         snprintf(out, len, "err unsupported: the plugin takes no list for the primary display (older plugin)");
     else if (r == -ENODEV) snprintf(out, len, "err stopped");

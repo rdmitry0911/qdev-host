@@ -1923,10 +1923,10 @@ int main(int argc, char **argv)
      * _PGDisplayMode init without a size check; guest edidInit u16 (w-1),(h-1),
      * validateDetailedTiming active < 0x10000), at most 16777216 pixels (64 MiB
      * IOFBMemorySize), the guest edidInit pixel clock ((h+10000)(w+10000)*
-     * refresh16 + 0x270fffff) / 0x27100000 <= 0x1000000, flags 0, and 60 Hz only
-     * (design debt E1). The clock cases: 16384x1024 (the largest clock within
+     * refresh16 + 0x270fffff) / 0x27100000 <= 0x1000000, flags 0, and 60..200 Hz
+     * (DISPLAY-RATES-01). The clock cases: 16384x1024 (the largest clock within
      * the side and pixel bounds) is 1745144 units at 60 Hz, 16777197 at
-     * 576.819 Hz (in bounds, then refused as not 60 Hz) and 16777227 at
+     * 576.819 Hz (in bounds, then refused as above 200 Hz) and 16777227 at
      * 576.820 Hz (above the clock limit). */
     {
         qdp_ui_info ui = { .size = sizeof(ui), .width = 1600, .height = 900 };
@@ -1943,9 +1943,9 @@ int main(int argc, char **argv)
             { 16384, 1024, 576820, 0, "16384x1024 @ 576.820 Hz (clock 16777227 > 0x1000000)",
               "refused: pixel clock above the guest EDID limit" },
             { 16384, 1024, 576819, 0, "16384x1024 @ 576.819 Hz (clock 16777197, in bounds)",
-              "refused: only 60 Hz is offered" },
-            { 1600, 900, 59940, 0, "1600x900 @ 59.94 Hz", "refused: only 60 Hz is offered" },
-            { 1600, 900, 120000, 0, "1600x900 @ 120 Hz", "refused: only 60 Hz is offered" },
+              "refused: a refresh rate outside 60..200 Hz" },
+            { 1600, 900, 59940, 0, "1600x900 @ 59.94 Hz", "refused: a refresh rate outside 60..200 Hz" },
+            { 1600, 900, 200001, 0, "1600x900 @ 200.001 Hz", "refused: a refresh rate outside 60..200 Hz" },
             { 1600, 900, 0, 1, "1600x900 flag 1", "refused: unknown flags" },
         };
         /* accepted: the VM118 window sizes, the 1x1 minimum, the former 800x600

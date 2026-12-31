@@ -72,13 +72,13 @@ static void test_unset(void)
     uint32_t count = 99, n;
     int r;
 
-    n = pvg_display_configured_modes(1920, 1080, modes);
+    n = pvg_display_configured_modes(1920, 1080, 60.0, modes);
     check(n == 3 && modes[0].width == 1920 && modes[0].height == 1080 && modes[1].width == 1440 &&
           modes[1].height == 1080 && modes[2].width == 1280 && modes[2].height == 1024 &&
           modes[0].refresh_hz == 60.0 && modes[2].refresh_hz == 60.0 && !modes[0].flags,
           "configured list: 1920x1080, 1440x1080, 1280x1024 at 60 Hz (apple-gfx.m:45-49)");
     memset(&st, 0x5a, sizeof(st));
-    r = pvg_display_configured_install(1920, 1080, 0, modes, &count, &st);
+    r = pvg_display_configured_install(1920, 1080, 0, 60.0, modes, &count, &st);
     check(r == 0 && count == 0,
           "display-ppi unset: nothing installed (%d, %u modes): QMetal's 400 x 300 mm stands", r, count);
 }
@@ -93,7 +93,7 @@ static void test_configured(uint32_t ppi, double want_w, double want_h, unsigned
 
     memset(&st, 0, sizeof(st));
     memset(modes, 0x5a, sizeof(modes));
-    r = pvg_display_configured_install(1920, 1080, ppi, modes, &count, &st);
+    r = pvg_display_configured_install(1920, 1080, ppi, 60.0, modes, &count, &st);
     /* D-ARM64-DISPLAY-SINGLE-TIMING: VZ's one mode, the configured pixels at 60 Hz (VM service 25C56
      * arm64e 0x100162cbc-0x100162d2c: one PGDisplayMode initWithSizeInPixels:(w | h << 16)
      * refreshRateInHz:60.0, arrayWithObjects:count:1, setModeList:) */
@@ -131,7 +131,7 @@ static void test_single_timing(void)
 
     memset(modes, 0x5a, sizeof(modes));
     memset(&st, 0, sizeof(st));
-    r = pvg_display_configured_install(2880, 1800, 212, modes, &count, &st);
+    r = pvg_display_configured_install(2880, 1800, 212, 60.0, modes, &count, &st);
     /* not in the receipt: the receipt's float32 sequence gives 345.87170 x 216.16982 mm */
     check(r == 1 && count == 1 && modes[0].width == 2880 && modes[0].height == 1800 &&
           modes[0].refresh_hz == 60.0 && modes[0].flags == 0 && fabs(st.size_mm_width - 345.87170) < 1e-4 &&
@@ -143,12 +143,12 @@ static void test_single_timing(void)
           guest_cm(st.size_mm_height));
 
     memset(modes, 0x5a, sizeof(modes));
-    n = pvg_display_session_modes(2880, 1800, 212, modes);
+    n = pvg_display_session_modes(2880, 1800, 212, 60.0, modes);
     check(n == 1 && modes[0].width == 2880 && modes[0].height == 1800 && modes[0].refresh_hz == 60.0 &&
           modes[0].flags == 0,
           "realize with display-ppi=212: the Session is created with the one timing too (%u modes)", n);
     memset(modes, 0x5a, sizeof(modes));
-    n = pvg_display_session_modes(2880, 1800, 0, modes);
+    n = pvg_display_session_modes(2880, 1800, 0, 60.0, modes);
     check(n == 3 && modes[0].width == 2880 && modes[0].height == 1800 && modes[1].width == 1440 &&
           modes[1].height == 1080 && modes[2].width == 1280 && modes[2].height == 1024,
           "realize without display-ppi: the apple-gfx.m list 2880x1800, 1440x1080, 1280x1024 (%u modes)", n);
@@ -157,7 +157,7 @@ static void test_single_timing(void)
 static void test_reference_default_is_4_3(void)
 {
     qmu_display_mode modes[PVG_DISPLAY_CONFIGURED_MODES];
-    uint32_t n = pvg_display_configured_modes(1920, 1080, modes);
+    uint32_t n = pvg_display_configured_modes(1920, 1080, 60.0, modes);
 
     /* the SMOKE-14 divergence: 400 x 300 mm (40 x 30 cm) is nearest 1440x1080 */
     check(nearest_aspect(modes, n, 40.0 / 30.0) == 1,
@@ -219,7 +219,7 @@ static void test_mm_bounds(void)
           (double)mm);
     check(!pvg_display_mm_at_ppi(2575, 1, &mm), "2575 px at 1 ppi (65559.5 mm) does not fit the page");
     check(!pvg_display_mm_at_ppi(0, 72, &mm) && !pvg_display_mm_at_ppi(1920, 0, &mm), "0 px or 0 ppi: no size");
-    r = pvg_display_configured_install(16384, 1024, 1, modes, &count, &st);
+    r = pvg_display_configured_install(16384, 1024, 1, 60.0, modes, &count, &st);
     check(r == -ERANGE && count == 0, "display-ppi=1 with 16384x1024: -ERANGE (%d), nothing installed", r);
 }
 
@@ -293,8 +293,8 @@ static void test_slot_attach(void)
 /* L130 PANEL-MODES-01: port 0's list from the attached panel's (a qdp v5 display_attach(0)).  Oracles:
  * - the guest limits the plugin already applies to a UI size (pvg_ui_info_refusal, from the reference: VZ
  *   validateWithError: 1..16384 per side; 16777216 pixels, the 64 MiB IOFBMemorySize; the guest edidInit pixel clock
- *   ((h+10000)(w+10000)*refresh16 + 0x270fffff) / 0x27100000 <= 0x1000000) and its 60 Hz rule (design debt E1: another
- *   rate needs the eee1 VBL period port) - so every panel size is offered once, at 60 Hz;
+ *   ((h+10000)(w+10000)*refresh16 + 0x270fffff) / 0x27100000 <= 0x1000000); every panel size is offered once; on this
+ *   60 Hz panel at 60 Hz (faster panels: test_rates);
  * - qmetal_unified.h qmu_display_set_mode_list: the first mode is the preferred one; at most
  *   QMU_DISPLAY_MODE_LIST_MAX (128) are published (-[_PGDisplayNub testUpdateModeList:]: at most 0x80 entries);
  * - the settings: QMetal's declared default serial 1, origin 0xffff,0xffff (none), scale 0 (pvg_display_settings_base,
@@ -363,8 +363,101 @@ static void test_panel_modes(void)
     const char *r1 = pvg_display_mode_refusal(16385, 1024, 60000), *r2 = pvg_display_mode_refusal(4097, 4096, 60000),
                *r3 = pvg_display_mode_refusal(16384, 1024, 576820), *r4 = pvg_display_mode_refusal(1920, 1080, 30000);
     check(r1 && strstr(r1, "a side outside 1..16384") && r2 && strstr(r2, "more than 16777216 pixels") && r3 &&
-          strstr(r3, "pixel clock above the guest EDID limit") && r4 && strstr(r4, "only 60 Hz is offered"),
+          strstr(r3, "pixel clock above the guest EDID limit") && r4 && strstr(r4, "a refresh rate outside 60..200 Hz"),
           "PM-05 refusals: '%s', '%s', '%s', '%s'", r1 ? r1 : "-", r2 ? r2 : "-", r3 ? r3 : "-", r4 ? r4 : "-");
+}
+
+/* DISPLAY-RATES-01 (L177): the rate is the panel's.  Oracles:
+ * - kms-sink.c scanout_set: a guest size the connector lists is driven in the fastest mode of that size; any other size
+ *   is scaled into the preferred mode;
+ * - a 60 Hz panel is offered exactly what it was before (60.0), whatever its 60 Hz modes measure;
+ * - both guest drivers take the VBL period from the offered mode: Apple's x86 AppleParavirtFramebuffer::setVBLTimer
+ *   (25C56 0x5804), the eee1 kext's updateVBLPeriod (5..40 ms, else 60 Hz), so nothing above 200 Hz. */
+static double rate_of(const qdp_display_mode *m, uint32_t n, uint32_t w, uint32_t h)
+{
+    qdp_display_attach a = { .size = sizeof(a), .nmodes = n, .modes = m };
+    double hz = -1.0;
+
+    return pvg_display_panel_hz(&a, w, h, &hz) == 0 ? hz : -2.0;
+}
+
+static void test_rates(void)
+{
+    static const qdp_display_mode fast[] = {     /* a 2880x1800 laptop panel with 60 and 120 Hz, its smaller sizes */
+        { 2880, 1800, 60.0 }, { 2880, 1800, 119.99 }, { 1920, 1200, 119.99 }, { 1920, 1200, 60.0 }, { 1920, 1080, 60.0 },
+    };
+    static const qdp_display_mode slow[] = {
+        { 2560, 1440, 59.951 }, { 1920, 1080, 60.0 }, { 1920, 1080, 59.94 }, { 800, 600, 60.317 }, { 1920, 1080, 50.0 },
+        { 720, 400, 30.0 },
+    };
+    static const qdp_display_mode wild[] = {     /* a 240 Hz panel, one with nothing between 60 and 240 at a size */
+        { 2560, 1440, 239.97 }, { 2560, 1440, 164.8 }, { 2560, 1440, 59.95 }, { 1920, 1080, 240.0 }, { 1280, 720, NAN },
+        { 1024, 768, 200.0 }, { 1280, 1024, 75.025 },
+    };
+    qdp_display_attach a = { .size = sizeof(a), .nmodes = 5, .modes = fast };
+    qmu_display_mode out[QMU_DISPLAY_MODE_LIST_MAX], c[PVG_DISPLAY_CONFIGURED_MODES];
+    qmu_display_settings st;
+    uint32_t n = 0, dropped = 0, count = 0;
+    double hz = 0.0;
+
+    int r = pvg_display_panel_modes(&a, out, &n, &st, &dropped);
+    check(r == 0 && n == 3 && out[0].width == 2880 && out[0].refresh_hz == 119.99 && out[1].width == 1920 &&
+          out[1].height == 1200 && out[1].refresh_hz == 119.99 && out[2].height == 1080 && out[2].refresh_hz == 60.0,
+          "HZ-01 a 120 Hz panel: each size once, at its own fastest rate: %u modes, %g %g %g", n, out[0].refresh_hz,
+          out[1].refresh_hz, out[2].refresh_hz);
+
+    a.modes = slow; a.nmodes = 6;
+    r = pvg_display_panel_modes(&a, out, &n, &st, &dropped);
+    bool sixty = r == 0 && n == 4;
+    for (uint32_t i = 0; i < n; i++) sixty = sixty && out[i].refresh_hz == 60.0;
+    check(sixty, "HZ-02 a 60 Hz panel (59.951, 59.94, 60.317, 50 and 30 Hz modes): every size at 60 exactly, as before");
+
+    a.modes = wild; a.nmodes = 7;
+    r = pvg_display_panel_modes(&a, out, &n, &st, &dropped);
+    check(r == 0 && n == 5 && out[0].refresh_hz == 164.8 && out[1].refresh_hz == 60.0 && out[2].refresh_hz == 60.0 &&
+          out[3].refresh_hz == 200.0 && out[4].refresh_hz == 75.025, "HZ-03 above 200 Hz is not offered: 2560x1440 at %g "
+          "(not 239.97), 1920x1080 with 240 alone at %g; no number: %g; 200: %g; 75.025: %g", out[0].refresh_hz,
+          out[1].refresh_hz, out[2].refresh_hz, out[3].refresh_hz, out[4].refresh_hz);
+
+    check(rate_of(fast, 5, 2880, 1800) == 119.99 && rate_of(fast, 5, 1920, 1080) == 60.0,
+          "HZ-04 display-ppi's one timing at the panel's size: 2880x1800 %g; a size the panel lists at 60 only: %g",
+          rate_of(fast, 5, 2880, 1800), rate_of(fast, 5, 1920, 1080));
+    check(rate_of(fast + 1, 4, 1600, 1000) == 119.99 && rate_of(fast, 5, 1600, 1000) == 60.0,
+          "HZ-05 a size the panel does not list is scaled into the preferred mode: that mode's rate (%g, %g)",
+          rate_of(fast + 1, 4, 1600, 1000), rate_of(fast, 5, 1600, 1000));
+    a.nmodes = 0;
+    check(pvg_display_panel_hz(&a, 1920, 1080, &hz) == -EINVAL && pvg_display_panel_hz(NULL, 1, 1, &hz) == -EINVAL,
+          "HZ-05 a malformed request: -EINVAL");
+
+    r = pvg_display_configured_install(1920, 1080, 110, 120.0, c, &count, &st);
+    check(r == 1 && count == 1 && c[0].width == 1920 && c[0].refresh_hz == 120.0,
+          "HZ-06 display-ppi with 120 Hz: one timing 1920x1080 @ %g", c[0].refresh_hz);
+    r = pvg_display_configured_install(1920, 1080, 0, 120.0, c, &count, &st);
+    check(r == 1 && count == 3 && c[0].refresh_hz == 120.0 && c[1].width == 1440 && c[2].refresh_hz == 120.0 &&
+          st.size_mm_width == 400.0f && st.size_mm_height == 300.0f && st.serial_num == 1,
+          "HZ-06 without display-ppi 120 Hz needs an installed list: 3 modes at %g, QMetal's default %gx%g mm (%d)",
+          c[0].refresh_hz, (double)st.size_mm_width, (double)st.size_mm_height, r);
+
+    check(!pvg_display_mode_refusal(1920, 1080, 120000) && !pvg_display_mode_refusal(16384, 1024, 200000) &&
+          pvg_display_mode_refusal(1920, 1080, 200001) && pvg_display_mode_refusal(1920, 1080, 59940),
+          "HZ-07 a UI request: 120 and 200 Hz taken, 200.001 and 59.94 Hz refused");
+
+    static const struct { const char *v; double want; } p[] = {
+        { "60", 60 }, { "120", 120 }, { "200", 200 }, { "59", 0 }, { "201", 0 }, { "0", 0 }, { "120.0", 0 }, { "", 0 },
+        { "-120", 0 }, { "120Hz", 0 }, { NULL, 0 },
+    };
+    for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
+        hz = 0.0;
+        bool ok = pvg_display_hz_parse(p[i].v, &hz);
+        check(ok == (p[i].want != 0) && hz == p[i].want, "HZ-08 display-hz='%s': %s", p[i].v ? p[i].v : "(none)",
+              ok ? "taken" : "refused");
+    }
+
+    qdp_ui_info req = { .size = sizeof(req), .width = 3840, .height = 2160, .refresh_mhz = 120000 };
+    n = pvg_ui_info_mode_list_for_guest(&req, 0, true, out, &st);
+    bool all = n == 14;
+    for (uint32_t i = 0; i < n; i++) all = all && out[i].refresh_hz == 120.0;
+    check(all, "HZ-09 x86: the request's 13 scaled sizes have its 120 Hz (%u modes)", n);
 }
 
 /* X86-SCALED-MODES-01 (L177): an x86 guest's UI list = the request, then the widths of Tahoe 25C56
@@ -480,6 +573,7 @@ int main(void)
     test_ui();
     test_mm_bounds();
     test_parse();
+    test_rates();
     test_x86_scaled();
     printf("SUMMARY pvg_display_size_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

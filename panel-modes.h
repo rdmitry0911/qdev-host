@@ -10,7 +10,7 @@
  *   - the physical size: the connector's mmWidth x mmHeight; from the EDID (EDID 1.4, at least 128 bytes) the ID
  *     serial number (bytes 12..15, little-endian) and the product name (display descriptor tag 0xFC, up to 13 bytes,
  *     ended by 0x0A, trailing spaces dropped).
- * What a guest port then makes of the list (e.g. port 0: each size once at 60 Hz) is the plugin's.
+ * What a guest port then makes of the list (e.g. port 0: each size once, at the panel's fastest rate for it) is the plugin's.
  * Header only, no GLib and no qdp.h: shared by qdev-host, qdev-disp and their native tests.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef PANEL_MODES_H

@@ -27,6 +27,17 @@ bool pvg_display_ppi_parse(const char *v, uint32_t *ppi)
     return true;
 }
 
+bool pvg_display_hz_parse(const char *v, double *hz)
+{
+    uint32_t n;
+
+    if (!pvg_display_ppi_parse(v, &n) || n < PVG_DISPLAY_HZ_MIN || n > PVG_DISPLAY_HZ_MAX) {
+        return false;
+    }
+    *hz = n;
+    return true;
+}
+
 /* Virtualization's conversion (hold H1 closed: VM service 25C56, arm64e
  * 0x1001626e8, x86_64 0x1000fd080; apple-virgl evidence/runs/
  * arm64-display-physical-size-h1-20261130/RECEIPT.txt), float32 throughout:
@@ -54,7 +65,7 @@ bool pvg_display_mm_at_ppi(uint32_t px, uint32_t ppi, float *mm)
     return true;
 }
 
-uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes)
+uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, double hz, qmu_display_mode *modes)
 {
     static const uint32_t fixed[PVG_DISPLAY_CONFIGURED_MODES - 1][2] = { { 1440, 1080 }, { 1280, 1024 } };
 
@@ -66,7 +77,7 @@ uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_
         modes[i].height = fixed[i - 1][1];
     }
     for (uint32_t i = 0; i < PVG_DISPLAY_CONFIGURED_MODES; i++) {
-        modes[i].refresh_hz = 60.0;   /* QMetal's configured rate, 60 << 16 */
+        modes[i].refresh_hz = hz;
         modes[i].flags = 0;
     }
     return PVG_DISPLAY_CONFIGURED_MODES;
@@ -75,20 +86,21 @@ uint32_t pvg_display_configured_modes(uint32_t xres, uint32_t yres, qmu_display_
 /* VM service 25C56 arm64e 0x100162cbc: objc_alloc(PGDisplayMode); x2 = (w & 0xffff) | (h << 16);
  * d0 = 0x404e000000000000 (60.0); initWithSizeInPixels:refreshRateInHz:; arrayWithObjects:count: with
  * w3 = 1; setModeList: (0x100162d2c). The same at 0x1001641bc-0x10016422c. setSupportsEDR:/
- * setSupports10bpc: YES follow only for an HDR display (not described by display-ppi): flags 0. */
-uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, qmu_display_mode *modes)
+ * setSupports10bpc: YES follow only for an HDR display (not described by display-ppi): flags 0.
+ * DISPLAY-RATES-01: hz is 60.0 as VZ's unless the display behind it is known to be faster (pvg-display-size.h). */
+uint32_t pvg_display_vz_modes(uint32_t xres, uint32_t yres, double hz, qmu_display_mode *modes)
 {
     memset(modes, 0, sizeof(*modes));
     modes[0].width = xres;
     modes[0].height = yres;
-    modes[0].refresh_hz = 60.0;
+    modes[0].refresh_hz = hz;
     modes[0].flags = 0;
     return 1;
 }
 
-uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, qmu_display_mode *modes)
+uint32_t pvg_display_session_modes(uint32_t xres, uint32_t yres, uint32_t ppi, double hz, qmu_display_mode *modes)
 {
-    return ppi ? pvg_display_vz_modes(xres, yres, modes) : pvg_display_configured_modes(xres, yres, modes);
+    return ppi ? pvg_display_vz_modes(xres, yres, hz, modes) : pvg_display_configured_modes(xres, yres, hz, modes);
 }
 
 /* serial 1, no origin, scale 0: what QMetal's default and the UI path use */
@@ -115,18 +127,27 @@ static bool pvg_display_settings_at_ppi(uint32_t width, uint32_t height, uint32_
     return true;
 }
 
-int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi,
+int pvg_display_configured_install(uint32_t xres, uint32_t yres, uint32_t ppi, double hz,
                                    qmu_display_mode *modes, uint32_t *count,
                                    qmu_display_settings *settings)
 {
     *count = 0;
     if (!ppi) {
-        return 0;
+        if (hz == PVG_DISPLAY_HZ_DEFAULT) {
+            return 0;
+        }
+        /* DISPLAY-RATES-01: QMetal's own configured list has no rate field (60 << 16): the same list at hz, with the
+         * size QMetal's default states */
+        pvg_display_settings_base(settings);
+        settings->size_mm_width = 400.0f;
+        settings->size_mm_height = 300.0f;
+        *count = pvg_display_configured_modes(xres, yres, hz, modes);
+        return 1;
     }
     if (!pvg_display_settings_at_ppi(xres, yres, ppi, settings)) {
         return -ERANGE;
     }
-    *count = pvg_display_vz_modes(xres, yres, modes);
+    *count = pvg_display_vz_modes(xres, yres, hz, modes);
     return 1;
 }
 
@@ -276,10 +297,51 @@ const char *pvg_display_mode_refusal(uint32_t w, uint32_t h, uint32_t refresh_mh
     if (clock > 0x1000000u) {
         return "pixel clock above the guest EDID limit";
     }
-    if (refresh_mhz != 60000) {
-        return "only 60 Hz is offered (eee1 VBL period port E1 pending)";
+    if (refresh_mhz < PVG_DISPLAY_HZ_MIN * 1000u || refresh_mhz > PVG_DISPLAY_HZ_MAX * 1000u) {
+        return "a refresh rate outside 60..200 Hz";
     }
     return NULL;
+}
+
+/* DISPLAY-RATES-01: what a listed rate is offered as for w x h (pvg-display-size.h) */
+static double pvg_display_offered_hz(uint32_t w, uint32_t h, double hz)
+{
+    if (!isfinite(hz) || hz <= PVG_DISPLAY_HZ_60_BELOW || hz > PVG_DISPLAY_HZ_MAX ||
+        pvg_display_mode_refusal(w, h, (uint32_t)(hz * 1000.0 + 0.5))) {
+        return PVG_DISPLAY_HZ_DEFAULT;
+    }
+    return hz;
+}
+
+/* the fastest rate the list offers for w x h; 0 when it has no such size */
+static double pvg_display_size_hz(const qdp_display_attach *a, uint32_t w, uint32_t h)
+{
+    double best = 0.0;
+
+    for (uint32_t i = 0; i < a->nmodes; i++) {
+        if (a->modes[i].width == w && a->modes[i].height == h) {
+            const double hz = pvg_display_offered_hz(w, h, a->modes[i].refresh_hz);
+            best = hz > best ? hz : best;
+        }
+    }
+    return best;
+}
+
+static bool pvg_display_attach_valid(const qdp_display_attach *a)
+{
+    return a && a->size >= sizeof(qdp_display_attach) && a->modes && a->nmodes != 0 && a->nmodes <= QDP_DISPLAY_MODES_MAX;
+}
+
+int pvg_display_panel_hz(const qdp_display_attach *a, uint32_t w, uint32_t h, double *hz)
+{
+    if (!pvg_display_attach_valid(a)) {
+        return -EINVAL;
+    }
+    *hz = pvg_display_size_hz(a, w, h);
+    if (*hz == 0.0) {
+        *hz = pvg_display_offered_hz(w, h, a->modes[0].refresh_hz);
+    }
+    return 0;
 }
 
 int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes, uint32_t *count,
@@ -289,7 +351,7 @@ int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes
 
     *count = 0;
     *dropped = 0;
-    if (!a || a->size < sizeof(qdp_display_attach) || !a->modes || a->nmodes == 0 || a->nmodes > QDP_DISPLAY_MODES_MAX) {
+    if (!pvg_display_attach_valid(a)) {
         return -EINVAL;
     }
     for (uint32_t i = 0; i < a->nmodes && n < QMU_DISPLAY_MODE_LIST_MAX; i++) {
@@ -306,7 +368,7 @@ int pvg_display_panel_modes(const qdp_display_attach *a, qmu_display_mode *modes
             out++;
             continue;
         }
-        modes[n++] = (qmu_display_mode){ w, h, 60.0, 0 };
+        modes[n++] = (qmu_display_mode){ w, h, pvg_display_size_hz(a, w, h), 0 };
     }
     *dropped = out;
     if (!n) {

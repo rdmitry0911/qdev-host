@@ -28,6 +28,7 @@
  * SPDX-License-Identifier: LicenseRef-osxpve-binary
  */
 #include "uniq-vgpu.c"
+#include <math.h>
 
 static unsigned char session_token, work_token;
 static struct {
@@ -174,7 +175,7 @@ int main(void)
 
     /* PM-15 */
     static const struct { const char *args; bool follows; } off[] = {
-        { "display-modes=fixed", false }, { "display-ppi=72", true }, { "panel-modes=off", true },
+        { "display-modes=fixed", false }, { "panel-modes=off", true }, { "display-ppi=72,panel-modes=off", true },
     };
     for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
         s = dev(off[i].args);
@@ -218,6 +219,54 @@ int main(void)
     snprintf(what, sizeof(what), "PM-17 detach(0) %d (want -ENOENT); a list with no usable size %d (want -EINVAL), "
              "%u calls", rd0, rb, ML.calls);
     check(rd0 == -ENOENT && rb == -EINVAL && ML.calls == 0, what);
+    free(s);
+
+    /* DISPLAY-RATES-01, PM-18..22: the rate of the one timing (display-ppi) and of requests that name none */
+    static const qdp_display_mode fast_m[] = { { 2880, 1800, 119.99 }, { 2880, 1800, 60.0 }, { 1920, 1080, 60.0 } };
+    qdp_display_attach fast = panel;
+    fast.nmodes = 3;
+    fast.modes = fast_m;
+    s = dev("xres=2880,yres=1800,display-ppi=212");
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_display_attach(s, 0, &fast);
+    snprintf(what, sizeof(what), "PM-18 display-ppi, a 120 Hz panel: %d, x%u, %u mode(s) %ux%u@%g, %.1f mm", r, ML.calls,
+             ML.count, ML.modes[0].width, ML.modes[0].height, ML.modes[0].refresh_hz, (double)ML.settings.size_mm_width);
+    check(r == 0 && ML.calls == 1 && ML.count == 1 && ML.modes[0].width == 2880 && ML.modes[0].refresh_hz == 119.99 &&
+          fabs(ML.settings.size_mm_width - 345.87170) < 1e-4, what);
+    r = pvg_display_attach(s, 0, &fast);
+    check(r == 0 && ML.calls == 1, "PM-18 the same panel again: nothing installed");
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_install_configured_mode_list(s);
+    check(r >= 0 && ML.count == 1 && ML.modes[0].refresh_hz == 119.99, "PM-19 a re-created Session gets the timing at the panel's rate");
+    const qdp_ui_info win = { .size = sizeof(win), .width = 1600, .height = 1000 };
+    r = pvg_ui_info(s, &win);
+    bool at120 = r == 0 && ML.count == 1 && ML.modes[0].width == 1600 && ML.modes[0].refresh_hz == 119.99;
+    r = pvg_ui_info(s, &win);
+    check(at120 && r == QDP_UI_INFO_UNCHANGED, "PM-20 a UI request without a rate has the panel's; the same again: unchanged");
+    r = pvg_display_attach(s, 0, &panel);        /* now a 60 Hz panel */
+    snprintf(what, sizeof(what), "PM-21 the panel is now a 60 Hz one: %d, the UI size in force %ux%u@%g", r,
+             ML.modes[0].width, ML.modes[0].height, ML.modes[0].refresh_hz);
+    check(r == 0 && ML.modes[0].width == 1600 && ML.modes[0].refresh_hz == 60.0, what);
+    free(s);
+    s = dev("display-ppi=110,display-hz=120");
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_install_configured_mode_list(s);
+    bool alone = r >= 0 && ML.count == 1 && ML.modes[0].width == 1920 && ML.modes[0].refresh_hz == 120.0;
+    r = pvg_display_attach(s, 0, &panel);
+    check(alone && r == 0 && ML.modes[0].refresh_hz == 60.0, "PM-22 display-hz=120 without a panel: 120; a 60 Hz panel wins: 60");
+    ML.ret = QMU_ERROR;
+    r = pvg_display_attach(s, 0, &fast);         /* 1920x1080: 60 there too, nothing to install */
+    int rq = pvg_display_attach(s, 0, &(qdp_display_attach){ .size = sizeof(fast), .nmodes = 1, .modes = fast_m });
+    ML.ret = QMU_OK;
+    check(r == 0 && rq == -EIO && pvg_display_hz(s) == 60.0, "PM-22 QMetal refuses the new rate: -EIO, the old rate stays");
+    free(s);
+    s = dev(NULL);
+    memset(&ML, 0, sizeof(ML));
+    r = pvg_install_configured_mode_list(s);
+    check(r == 0 && ML.calls == 0, "PM-22 neither: nothing installed, as before");
+    free(s);
+    s = dev("display-hz=59");
+    check(s == NULL, "PM-22 display-hz=59 refused at parsing");
     free(s);
 
     printf("SUMMARY pvg_panel_modes_test: %u checks, %u failure(s)\n", checks, failures);

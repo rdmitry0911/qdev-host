@@ -118,6 +118,8 @@ PLUGIN_ARGS = {
          "choices": [["", "plugin default"], ["msi", "MSI"], ["intx", "INTx"], ["auto", "MSI, INTx until the guest enables it"]]},
         {"name": "display-ppi", "label": "Display density (ppi)", "type": "int", "min": 1,
          "hint": "pixels per inch of the guest's display; an arm64 macOS guest takes its native mode from it"},
+        {"name": "display-hz", "label": "Display refresh rate (Hz)", "type": "int", "min": 60, "max": 200,
+         "hint": "rate of the display the picture goes to when the VM has no KMS output; empty: 60"},
         {"name": "display-modes", "label": "Display modes", "type": "choice",
          "choices": [["", "plugin default"], ["follow", "follow the console's size"], ["fixed", "fixed"]]},
         {"name": "panel-modes", "label": "Modes of the KMS monitor", "type": "choice", "choices": ON_OFF,

@@ -576,7 +576,8 @@ for a console without `ui_info`; `-EINVAL` (outside the device's mode limits;
 the plugin logs which) answers `org.qemu.Display1.Error.Invalid`; any other
 error `org.qemu.Display1.Error.Failed`. A request with a zero side completes
 without reaching the plugin. uniq-vgpu's limits are the reference's: 1..16384
-pixels per side (Virtualization.framework's display validation), at most 16777216 pixels, the guest EDID's pixel clock, 60 Hz.
+pixels per side (Virtualization.framework's display validation), at most 16777216 pixels, the guest EDID's pixel clock, 60..200 Hz
+(`refresh_mhz` 0: the display's rate, uniq-vgpu's `display-hz=` or 60).
 
 Version 1:
 

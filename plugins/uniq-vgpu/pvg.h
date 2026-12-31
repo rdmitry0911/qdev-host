@@ -543,8 +543,12 @@ typedef struct PvgState {
     /* display-ppi=: the display's density (pixels per inch, >= 1); 0 = not
      * given, QMetal's default physical size (D-ARM64-DISPLAY-PHYSICAL-SIZE) */
     uint32_t display_ppi;
+    /* DISPLAY-RATES-01 (pvg-display-size.h): display-hz= (0 = not given), and with display-ppi the rate of the --kms
+     * panel the one timing is shown on (0 = no panel; host main loop only) */
+    double display_hz;
+    double panel_hz;
 
-    /* last accepted UI size request (host main loop only) */
+    /* last accepted UI size request, as asked: refresh_mhz 0 = the display's rate (host main loop only) */
     bool ui_info_accepted;
     qdp_ui_info ui_info_last;
     /* L130 PANEL-MODES-01: panel-modes=on (default) | off.  The host's description of the primary display's monitor
