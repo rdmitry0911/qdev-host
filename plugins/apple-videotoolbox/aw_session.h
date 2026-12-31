@@ -104,7 +104,12 @@ typedef struct aw_session_cfg {
     aw_submit_job_fn     submit_job;  /* NULL: synchronous (decode / land inside deliver) */
     aw_wait_jobs_fn      wait_jobs;
     void                *job_ctx;
+    void               (*note)(void *ctx, const char *line); /* a line for the host's log; may be NULL */
+    void                *note_ctx;
 } aw_session_cfg;
+
+/* ,err of a +dec that gets no place (no memory, or AW_PLACES_MAX are open): kVTVideoDecoderNotAvailableNowErr */
+#define AW_ERR_NOT_AVAILABLE_NOW (-12913)
 
 typedef struct aw_engine aw_engine;
 
@@ -119,6 +124,12 @@ int aw_engine_dsta_sync_wait(const aw_engine *e);
 void aw_job_work(aw_engine *e, aw_job *job);
 int  aw_job_complete(aw_engine *e, aw_job *job);
 void aw_job_discard(aw_engine *e, aw_job *job);
+/* The most messages the engine may still emit without another message from queue 0: for the pictures that land, the messages held
+ * behind them and the sessions that close after them. A message from queue 0 adds at most AW_MSG_OWES to it, counting what it emits
+ * at once. So with room for aw_engine_owes + AW_MSG_OWES before each message, no emission finds a full ring. Device lock held. */
+#define AW_MSG_OWES 19u
+unsigned aw_engine_owes(const aw_engine *e);
+
 /* Jobs submitted and not yet completed or discarded (device lock held). */
 unsigned aw_engine_jobs(const aw_engine *e);
 
@@ -126,9 +137,16 @@ aw_engine *aw_engine_create(const aw_session_cfg *cfg);
 /* In worker mode the worker must be stopped first (no job in flight). */
 void       aw_engine_destroy(aw_engine *e);
 
+/* The guest's driver is gone (device reset): close every session without emitting anything. In worker mode a session
+ * whose job still runs closes when that job completes; its result goes nowhere. Returns the number of sessions the
+ * guest had open. Device lock held. */
+unsigned   aw_engine_reset(aw_engine *e);
+
 /* Deliver one queue-0 guest->host message. Returns the i32 device status the
  * device writes to the chain's writable tail (0 noErr, or an AW_ERR_* code).
- * Replies and host->guest requests go out through cfg.emit on queue 1. */
+ * Replies and host->guest requests go out through cfg.emit on queue 1.
+ * VIDEO-SESSION-LEAK-16: the guest's driver keeps a lent surface until a rels names it, whatever the status says. So a
+ * refused Dbuf reply gets its rels at once, and a session that closes while a Demt is unanswered gets it then. */
 int32_t aw_engine_deliver(aw_engine *e, const uint8_t *msg, size_t len);
 
 unsigned aw_engine_open_sessions(const aw_engine *e);

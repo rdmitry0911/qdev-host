@@ -1032,6 +1032,239 @@ static void test_sync_wait_report(void) {
     aw_engine_destroy(e);
 }
 
+/* ---- VIDEO-SESSION-LEAK-16: places, refusals, dead clients, resets ---- *
+ * Oracle: VideoToolbox 25C56 (macOS 26.2, x86_64). VTParavirtualizationHostSessionDeliverMessageFromGuest 0x7ff8151562da,
+ * +dec -> 0x7ff81519283c: a decoder that cannot be created is answered with the ordinary reply (,err = the error, ,ver, ,hin)
+ * and status 0. The guest's decoder selection (0x7ff81515bb30) goes on to its next decoder after any ,err but 0;
+ * VTIsHardwareDecodeSupported (0x7ff814b5dcf3) reads -12913 alone as "there is one, not now".
+ * Guest kext 15.0.0 (arm64e): sendForgetUUIDMessageToHost 0x884b2a0 sends the bare 48-byte header; a lent surface stays the
+ * host's until a rels names it. */
+static char g_note[8][160]; static int g_notes;
+static void cap_note(void *c, const char *l) { (void)c; if (g_notes < 8) snprintf(g_note[g_notes], sizeof g_note[0], "%s", l); g_notes++; }
+static aw_engine *mk_note(void) {
+    aw_session_cfg cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.be = &MOCK; cfg.emit = cap_emit;
+    cfg.resolve_buffer = mock_resolve; cfg.copy_frame = mock_copy; cfg.put_buffer = mock_putbuf;
+    cfg.note = cap_note;
+    g_notes = 0; ereset();
+    return aw_engine_create(&cfg);
+}
+/* the next calloc fails (Makefile: --wrap=calloc): the host has no memory for one more place */
+static int g_no_memory;
+void *__real_calloc(size_t n, size_t z);
+void *__wrap_calloc(size_t n, size_t z);
+void *__wrap_calloc(size_t n, size_t z) { if (g_no_memory) { g_no_memory = 0; return NULL; } return __real_calloc(n, z); }
+/* the 48 bytes of Apple's driver: size, 'vtpv', '-uui', flags 0, UUID, 16 bytes 0 */
+static size_t forget(uint8_t *m, const uint8_t *u) {
+    static const uint8_t h[16] = { 0,0,0,48, 'v','t','p','v', '-','u','u','i', 0,0,0,0 };
+    memset(m, 0, 48); memcpy(m, h, 16); memcpy(m + 16, u, 16);
+    return 48;
+}
+static const uint8_t *uid(unsigned i) { static uint8_t u[16]; memset(u, 0, 16); u[0] = 0xd0; u[1] = (uint8_t)i; u[2] = (uint8_t)(i >> 8); u[15] = 1; return u; }
+static int32_t opendec(aw_engine *e, unsigned i) { uint8_t m[512]; ereset(); return aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uid(i))); }
+static int32_t open_err(void) { aw_msg_view v; int32_t x = 1; if (g_ne == 1 && e_type(0, &v) == AW_PARSE_OK && v.type == AW_MSG_PDEC) aw_get_s32(&v, AW_KEY_ERR, &x); return x; }
+/* rels boxes in the capture; *id = the last one's only id */
+static int rels_seen(uint64_t *id) {
+    int n = 0; uint64_t ids[8]; unsigned k = 0;
+    for (int i = 0; i < g_ne && i < MAXE; i++)
+        if (e_is_rels(i)) { n++; if (aw_rels_read(g_e[i], g_el[i], ids, 8, &k) == AW_PARSE_OK && k == 1 && id) *id = ids[0]; }
+    return n;
+}
+/* a started session; frames: 0 none, 1 its Dbuf is out, 2 its Demt is out (surface `map`) */
+static void upto(aw_engine *e, unsigned i, int state, uint64_t map) {
+    uint8_t m[512]; const uint8_t au[8] = { 0,0,0,4, 0x65, 1, 2, 3 };
+    opendec(e, i);
+    aw_engine_deliver(e, m, build_dsta(m, uid(i)));
+    if (state >= 1) aw_engine_deliver(e, m, build_dfrm_n(m, uid(i), 40, 801, au, sizeof au));
+    if (state >= 2) aw_engine_deliver(e, m, build_dbuf_reply(m, uid(i), map));
+    ereset();
+}
+static void test_places(void) {
+    uint8_t m[512], ok[2048]; size_t okn; aw_msg_view v; uint64_t id = 0;
+    printf("-- VIDEO-SESSION-LEAK-16 --\n");
+
+    /* VSL-01: no memory for one more: answered, and the reply differs from a good one in ,err alone */
+    aw_engine *e = mk_note();
+    for (unsigned i = 0; i < 16; i++) CHECK(opendec(e, i) == AW_NOERR && open_err() == 0, "VSL-01: open %u", i);
+    okn = g_el[0]; memcpy(ok, g_e[0], okn);
+    g_no_memory = 1;
+    CHECK(opendec(e, 16) == AW_NOERR && g_ne == 1 && open_err() == -12913 && !g_no_memory, "VSL-01: refused: status 0, a reply, ,err -12913 (got %d)", open_err());
+    {
+        int at = -1, diff = 0;
+        CHECK(e_type(0, &v) == AW_PARSE_OK && !memcmp(v.uuid, uid(16), 16) && v.reply_id == 7 && (v.flags & AW_FLAG_HOST_REPLY), "VSL-01: it answers that request");
+        for (size_t k = 48; k < okn && okn == g_el[0]; k++) if (ok[k] != g_e[0][k]) { diff++; if (at < 0) at = (int)k; }
+        CHECK(okn == g_el[0] && diff && diff <= 4 && at >= 48, "VSL-01: ,ver and ,hin as in a good reply (%d bytes differ from %d)", diff, at);
+    }
+    CHECK(aw_engine_deliver(e, m, build_dsta(m, uid(16))) == AW_ERR_UNKNOWN_UUID, "VSL-01: a refused UUID has no session");
+    CHECK(g_notes == 1 && strstr(g_note[0], "16 sessions are open and there is no memory"), "VSL-02: one line names the reason (%d: %s)", g_notes, g_notes ? g_note[0] : "");
+    CHECK(opendec(e, 16) == AW_NOERR && open_err() == 0 && aw_engine_deliver(e, m, build_dsta(m, uid(16))) == AW_NOERR, "VSL-01: with memory again it opens and starts");
+    aw_engine_destroy(e);
+
+    /* VSL-09: the table grows (Apple's host has no limit); every session keeps its own state while it does */
+    e = mk_note();
+    upto(e, 0, 2, 0x9900);
+    for (unsigned i = 1; i < 1024; i++) if (opendec(e, i) != AW_NOERR || open_err() != 0) { CHECK(0, "VSL-09: open %u: %d", i, open_err()); break; }
+    CHECK(aw_engine_open_sessions(e) == 1024 && g_notes == 0, "VSL-09: 1024 open, no line (%u, %d)", aw_engine_open_sessions(e), g_notes);
+    ereset();
+    CHECK(aw_engine_deliver(e, m, build_demt_reply(m, uid(0))) == AW_NOERR && rels_seen(&id) == 1 && id == 0x9900, "VSL-09: the first one's picture goes on");
+    CHECK(aw_engine_deliver(e, m, build_dsta(m, uid(1023))) == AW_NOERR, "VSL-09: the last one starts");
+    CHECK(opendec(e, 1024) == AW_NOERR && open_err() == -12913, "VSL-10: the bound against a broken guest: ,err -12913 (got %d)", open_err());
+    CHECK(g_notes == 1 && strstr(g_note[0], "1024 sessions are open (refused 1"), "VSL-10: %s", g_notes ? g_note[0] : "");
+    for (unsigned i = 1; i < 100; i++) opendec(e, 1024 + i);
+    CHECK(g_notes == 7, "VSL-02: 100 refusals: lines at 1 2 4 8 16 32 64 (got %d)", g_notes);
+    aw_engine_deliver(e, m, forget(m, uid(500)));
+    CHECK(opendec(e, 1024) == AW_NOERR && open_err() == 0 && aw_engine_open_sessions(e) == 1024, "VSL-09: a closed place is used again");
+    aw_engine_destroy(e);
+    e = mk_note();
+    for (unsigned i = 0; i < 16; i++) opendec(e, i);
+
+    /* VSL-03: the guest's bare -uui frees the place; again, and for an unknown UUID: 0 */
+    ereset();
+    CHECK(aw_engine_deliver(e, m, forget(m, uid(3))) == AW_NOERR && aw_engine_open_sessions(e) == 15 && g_ne == 0, "VSL-03: -uui closes, silently");
+    CHECK(aw_engine_deliver(e, m, forget(m, uid(3))) == AW_NOERR && aw_engine_deliver(e, m, forget(m, uid(200))) == AW_NOERR &&
+          aw_engine_open_sessions(e) == 15, "VSL-03: an unknown UUID is 0");
+    CHECK(opendec(e, 200) == AW_NOERR && open_err() == 0, "VSL-03: the place is free again");
+    ereset();
+    CHECK(aw_engine_reset(e) == 16 && aw_engine_open_sessions(e) == 0 && g_ne == 0, "VSL-04: a reset closes all 16, silently");
+    CHECK(aw_engine_reset(e) == 0 && opendec(e, 0) == AW_NOERR && open_err() == 0, "VSL-04: and they open again");
+    aw_engine_destroy(e);
+
+    /* VSL-05: a dead client in each state of a picture: every surface is named exactly once */
+    e = mk_note();
+    upto(e, 1, 1, 0); aw_engine_deliver(e, m, forget(m, uid(1)));
+    CHECK(rels_seen(NULL) == 0, "VSL-05: Dbuf unanswered: no surface yet");
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(1), 0x7100)) == AW_ERR_UNKNOWN_UUID && rels_seen(&id) == 1 && id == 0x7100,
+          "VSL-05: the late lend goes back at once (%d, %#llx)", rels_seen(NULL), (unsigned long long)id);
+    g_putbuf_calls = g_close_calls = 0;
+    upto(e, 2, 2, 0x7200); aw_engine_deliver(e, m, forget(m, uid(2)));
+    CHECK(rels_seen(&id) == 1 && id == 0x7200 && g_putbuf_calls == 1 && g_close_calls == 1, "VSL-05: Demt unanswered: its surface goes back with the close");
+    CHECK(aw_engine_deliver(e, m, build_demt_reply(m, uid(2))) == AW_ERR_UNKNOWN_UUID && rels_seen(NULL) == 1, "VSL-05: a late Demt reply adds none");
+    upto(e, 3, 2, 0x7300);
+    aw_engine_deliver(e, m, build_demt_reply(m, uid(3))); aw_engine_deliver(e, m, forget(m, uid(3)));
+    CHECK(rels_seen(&id) == 1 && id == 0x7300, "VSL-05: picture done, then closed: one rels");
+
+    /* VSL-06: refused lends */
+    upto(e, 4, 2, 0x7400);
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0x7400)) == AW_ERR_MALFORMED && rels_seen(NULL) == 0,
+          "VSL-06: the same surface twice: its picture still holds it");
+    CHECK(aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0x7401)) == AW_ERR_MALFORMED && rels_seen(&id) == 1 && id == 0x7401,
+          "VSL-06: another surface nobody asked for goes back");
+    aw_engine_deliver(e, m, build_dbuf_reply(m, uid(4), 0));
+    CHECK(rels_seen(NULL) == 1, "VSL-06: no surface, no rels");
+    aw_engine_deliver(e, m, build_demt_reply(m, uid(4)));
+    CHECK(rels_seen(&id) == 2 && id == 0x7400, "VSL-06: the picture's own rels follows its Demt");
+
+    /* VSL-07: a reset in each state: nothing is sent, buffers and decoders are given back */
+    upto(e, 5, 1, 0); upto(e, 6, 2, 0x7600);
+    g_putbuf_calls = g_close_calls = 0;
+    CHECK(aw_engine_reset(e) == 3 && g_ne == 0 && g_putbuf_calls == 1 && g_close_calls == 3, "VSL-07: silent; buffers %d, decoders %d", g_putbuf_calls, g_close_calls);
+    aw_engine_destroy(e);
+    e = mk_note(); upto(e, 7, 2, 0x7700); aw_engine_destroy(e);
+    CHECK(g_ne == 0, "VSL-08: the end of the engine sends nothing");
+
+    /* VSL-11: a reply nobody waits for is no request either: refused before anything changes */
+    e = mk_note(); opendec(e, 1); ereset();
+    static const uint32_t none[] = { AW_MSG_DECS, AW_MSG_ENCS, AW_MSG_DCAP, AW_MSG_PDEC, AW_MSG_MDEC, AW_MSG_MUUI, AW_MSG_MALL };
+    for (unsigned i = 0; i < sizeof none / sizeof *none; i++)
+        CHECK(aw_engine_deliver(e, m, msg0(m, none[i], AW_FLAG_GUEST_REPLY, uid(none[i] == AW_MSG_PDEC ? 9 : 1))) == AW_ERR_MALFORMED && g_ne == 0 && aw_engine_open_sessions(e) == 1,
+              "VSL-11: type %u as a reply: %d sent, %u open", i, g_ne, aw_engine_open_sessions(e));
+    aw_engine_destroy(e);
+}
+
+/* VSL-12: what aw_engine_owes promises, on which the device's ring relies: a message from queue 0 emits at once at most what it
+ * does not add to the debt, AW_MSG_OWES together; the end of a job never emits more than the debt it takes away. A guest that
+ * sends anything at any time, a worker whose jobs end at any time (single-threaded: the queue is this array). */
+static aw_job *g_job[4096]; static unsigned g_jobs, g_refuse;
+static uint64_t g_req[2]; static unsigned g_sent;
+static int take_job(void *c, aw_job *j) { (void)c; if (g_refuse || g_jobs == 4096) return -1; g_job[g_jobs++] = j; return 0; }
+static void count_emit(void *c, const uint8_t *m, size_t n)
+{
+    aw_msg_view v; (void)c; g_sent++;
+    if (aw_get_be32(m + 4) == AW_ATOM_VTPV && aw_parse(m, n, &v) == AW_PARSE_OK && (v.type == AW_MSG_DBUF || v.type == AW_MSG_DEMT)) g_req[v.type == AW_MSG_DEMT] = v.reply_id;
+}
+static unsigned rnd(unsigned n) { static uint32_t x = 2463534242u; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x % n; }
+static void end_job(aw_engine *e)
+{
+    aw_job *j = g_job[0];
+    memmove(g_job, g_job + 1, --g_jobs * sizeof *g_job);
+    do aw_job_work(e, j); while (aw_job_complete(e, j));
+}
+static aw_engine *mk_jobs(void)
+{
+    aw_session_cfg cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.be = &MOCK; cfg.emit = count_emit; cfg.submit_job = take_job;
+    cfg.resolve_buffer = mock_resolve; cfg.copy_frame = mock_copy; cfg.put_buffer = mock_putbuf;
+    g_jobs = g_refuse = g_sent = 0;
+    return aw_engine_create(&cfg);
+}
+static void test_owes(void)
+{
+    static const uint8_t au[8] = { 0,0,0,4, 0x65, 1, 2, 3 };
+    uint8_t m[512]; unsigned most_at_once = 0, most_job = 0, most_debt = 0, bad = 0;
+    printf("-- VSL-12 --\n");
+    aw_engine *e = mk_jobs();
+    for (unsigned step = 0; step < 600000 && bad < 5; step++) {
+        const unsigned owed = aw_engine_owes(e), a = rnd(100);
+        const uint8_t *u = uid(rnd(3));
+        g_sent = 0; g_resolve_fail = rnd(4) == 0; g_refuse = rnd(50) == 0;
+        g_decode_fail_at = rnd(6) ? -1 : g_decode_calls; g_decode_drop_at = rnd(6) ? -1 : g_decode_calls;
+        const uint64_t map = rnd(5) ? 0x9000 + step : 0;
+        size_t n;
+        if (a < 26 && g_jobs) {
+            end_job(e);
+            if (g_sent > most_job) most_job = g_sent;
+            if (g_sent + aw_engine_owes(e) > owed) { bad++; CHECK(0, "VSL-12: step %u: a job's end: %u sent, debt %u -> %u", step, g_sent, owed, aw_engine_owes(e)); }
+            continue;
+        }
+        if (a < 30)      n = msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, u);
+        else if (a < 36) n = build_dsta(m, u);
+        else if (a < 60) n = build_dfrm_f(m, u, step, step, au, sizeof au, rnd(8) != 0);
+        else if (a < 76) n = build_dbuf_reply_id(m, u, map, rnd(8) ? g_req[0] : g_req[0] - 1);
+        else if (a < 88) n = build_demt_reply_id(m, u, rnd(8) ? g_req[1] : g_req[1] - 1);
+        else if (a < 89) n = msg0(m, rnd(2) ? AW_MSG_MDEC : AW_MSG_DINV, 0, u);
+        else if (a < 90) n = rnd(4) ? forget(m, u) : msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REPLY, u);
+        else { static const uint32_t t[] = { AW_MSG_DCAN, AW_MSG_DFIN, AW_MSG_DSUP, AW_MSG_DSET, AW_MSG_DECS, AW_MSG_ENCS, AW_MSG_DCAP, AW_MSG_MALL, AW_MSG_DCOP };
+               n = msg0(m, t[rnd(9)], AW_FLAG_GUEST_REQ, u); }
+        aw_engine_deliver(e, m, n);
+        const unsigned now = aw_engine_owes(e);
+        if (g_sent > most_at_once) most_at_once = g_sent;
+        if (now > most_debt) most_debt = now;
+        if (g_sent + now > owed + AW_MSG_OWES) { bad++; CHECK(0, "VSL-12: step %u, type %.4s: %u sent, debt %u -> %u", step, (const char *)m, g_sent, owed, now); }
+    }
+    g_refuse = 0; g_resolve_fail = 0; g_decode_fail_at = g_decode_drop_at = -1;
+    while (g_jobs) end_job(e);
+    CHECK(aw_engine_owes(e) == 0, "VSL-12: no job, no debt (%u)", aw_engine_owes(e));
+    printf("   at once at most %u, at a job's end %u, debt up to %u\n", most_at_once, most_job, most_debt);
+    CHECK(most_at_once > 4 && most_job > 4 && most_debt > 3 * AW_MSG_OWES, "VSL-12: the run reached parked units and several held messages");
+    aw_engine_destroy(e);
+
+    /* the most one message sends: a Demt reply with 16 units parked behind its picture */
+    e = mk_jobs();
+    aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uid(1))); aw_engine_deliver(e, m, build_dsta(m, uid(1)));
+    aw_engine_deliver(e, m, build_dfrm_f(m, uid(1), 1, 1, au, sizeof au, 1));
+    aw_engine_deliver(e, m, build_dbuf_reply_id(m, uid(1), 0x9100, g_req[0]));
+    CHECK(aw_engine_owes(e) == 4, "VSL-12: a landing owes 4 (%u)", aw_engine_owes(e));
+    while (g_jobs) end_job(e);
+    for (unsigned i = 0; i < 16; i++) aw_engine_deliver(e, m, build_dfrm_f(m, uid(1), 2 + i, 2 + i, au, sizeof au, 1));
+    g_sent = 0; aw_engine_deliver(e, m, build_demt_reply_id(m, uid(1), g_req[1]));
+    CHECK(g_sent == 17, "VSL-12: rels, 15 replies, Dbuf (%u)", g_sent);
+    while (g_jobs) aw_job_discard(e, g_job[--g_jobs]);       /* as the worker does before the engine goes */
+    aw_engine_destroy(e);
+
+    /* a client that dies while a unit given up on still decodes: the close waits for it, and sends the rels then */
+    e = mk_jobs();
+    aw_engine_deliver(e, m, msg0(m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, uid(1))); aw_engine_deliver(e, m, build_dsta(m, uid(1)));
+    aw_engine_deliver(e, m, build_dfrm_f(m, uid(1), 1, 1, au, sizeof au, 1));
+    aw_engine_deliver(e, m, build_dbuf_reply_id(m, uid(1), 0x9200, g_req[0]));
+    while (g_jobs) end_job(e);
+    for (unsigned i = 0; i < 17; i++) aw_engine_deliver(e, m, build_dfrm_f(m, uid(1), 2 + i, 2 + i, au, sizeof au, 1));
+    g_sent = 0; aw_engine_deliver(e, m, forget(m, uid(1)));
+    CHECK(g_jobs == 1 && g_sent == 0 && aw_engine_owes(e) == 1, "VSL-12: closing: %u jobs, %u sent, owes %u", g_jobs, g_sent, aw_engine_owes(e));
+    end_job(e);
+    CHECK(g_sent == 1 && aw_engine_owes(e) == 0 && aw_engine_open_sessions(e) == 0, "VSL-12: closed: its rels (%u)", g_sent);
+    aw_engine_destroy(e);
+}
+
 int main(void) {
     test_sbuf();
     test_listlike_routing();
@@ -1045,6 +1278,8 @@ int main(void) {
     test_lend_failure();
     test_p1_decode_ahead();
     test_sync_wait_report();
+    test_places();
+    test_owes();
     if (g_fail) { printf("FAILED: %d check(s)\n", g_fail); return 1; }
     printf("OK: all aw_session checks passed\n");
     return 0;

@@ -31,6 +31,7 @@ typedef struct vt_submit_io {
     /* optional debug hooks: before delivery, and after it with the status */
     void (*rx)(void *ctx, const uint8_t *msg, size_t len);
     void (*served)(void *ctx, const uint8_t *msg, size_t len, int32_t status);
+    int (*room)(void *ctx);         /* asked before a chain is taken; 0: it stays in the queue. NULL: always */
 } vt_submit_io;
 
 /* Drain queue 0 (at most `budget` chains in total), then decode ahead and repeat while

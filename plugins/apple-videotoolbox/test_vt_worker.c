@@ -278,6 +278,41 @@ static void open_session(const uint8_t *u, uint8_t unit)
     drain(); idle();
 }
 
+/* rels boxes on queue 1 that name this mapping id */
+static int rels_of(uint64_t id)
+{
+    int n = 0;
+    for (int i = 0; i < g_nwire && i < 96; i++) {
+        uint64_t ids[8]; unsigned k = 0;
+        if (aw_rels_read(g_wire[i], g_wirel[i], ids, 8, &k) != AW_PARSE_OK) continue;
+        for (unsigned j = 0; j < k && j < 8; j++) n += ids[j] == id;
+    }
+    return n;
+}
+/* the request ids of the first and the last Dbuf the host sent, and a reply to a given one */
+static uint64_t dbuf_req(int last)
+{
+    uint64_t r = 0; int n = 0;
+    for (int i = 0; i < g_nwire && i < 96; i++) {
+        aw_msg_view v;
+        if (aw_parse(g_wire[i], g_wirel[i], &v) == AW_PARSE_OK && v.type == AW_MSG_DBUF && (last || !n++)) r = v.reply_id;
+    }
+    return r;
+}
+static uint64_t first_dbuf(void) { return dbuf_req(0); }
+static uint64_t last_dbuf(void) { return dbuf_req(1); }
+static size_t build_dbuf_reply_to(uint8_t *m, const uint8_t *uuid, uint64_t mapid, uint64_t req)
+{
+    uint64_t ids[AW_SUBS_IDS] = { mapid, 0, 0, 0, 0 };
+    size_t sl = aw_subs_write(m, 256, ids);
+    uint8_t bu[16]; memset(bu, 0xB0, 16);
+    aw_builder b; aw_builder_init(&b, m + sl, 256 - sl);
+    aw_build_header(&b, AW_MSG_DBUF, AW_FLAG_GUEST_REPLY, uuid, req);
+    aw_put_s32(&b, AW_KEY_ERR, 0);
+    aw_put_uui(&b, AW_KEY_UUI, bu);
+    return sl + aw_build_finalize(&b);
+}
+
 /* W-01: a chain behind a Dbuf reply is retired while that frame still lands */
 static int w01(int worker)
 {
@@ -675,6 +710,122 @@ int main(void)
         idle();
     }
     finish();
+
+    printf("-- W-19: VIDEO-SESSION-LEAK-16: reset by the driver (status 0, not quiesced) while a frame lands --\n");
+    {
+        start(1);
+        open_session(UA, 1);
+        open_session(UB, 2);
+        latch(1);
+        POST(build_dbuf_reply(g_m, UA, 0xA100)); drain();    /* A lands (held)                     */
+        (void)wait_landing(1000);
+        POST(build_dbuf_reply(g_m, UB, 0xB100));             /* B's landing is queued behind it    */
+        POST(build_dfrm(g_m, UA, 41, 802, 3, 1));            /* A's next unit is held              */
+        POST(msg0(g_m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, UC)); /* a third session                    */
+        drain();
+        const int wire0 = g_nwire, dec0 = g_decodes;
+        pthread_t rt; pthread_create(&rt, NULL, release_after, (void *)(uintptr_t)100000);
+        pthread_mutex_lock(&g_dm);
+        const unsigned n = vt_worker_reset(&g_w, 0);
+        const int landing = landing_now(), lands = g_landings;
+        const unsigned jobs = aw_engine_jobs(g_e), open = aw_engine_open_sessions(g_e);
+        const int puts = g_puts, closes = g_closes;
+        pthread_mutex_unlock(&g_dm);
+        pthread_join(rt, NULL);
+        CHECK(n == 3 && open == 0 && jobs == 0, "W-19: closed %u sessions, %u open, %u jobs", n, open, jobs);
+        CHECK(!landing && lands == 1, "W-19: it returns after the running landing ended; the queued one never runs (%d)", lands);
+        CHECK(g_nwire == wire0 && puts == 2 && closes == 2 && g_decodes == dec0,
+              "W-19: %d messages sent, buffers back %d, decoders closed %d, further decodes %d", g_nwire - wire0, puts, closes, g_decodes - dec0);
+        open_session(UA, 4);                                 /* the same UUID, the next driver     */
+        POST(build_dbuf_reply(g_m, UA, 0xA200)); drain(); idle();
+        CHECK(count_type(AW_MSG_DEMT) == 1 && g_landings == 2, "W-19: the next driver's session decodes and lands");
+        finish();
+    }
+
+    printf("-- W-20: VIDEO-SESSION-LEAK-16: reset while quiesced: returns at once --\n");
+    {
+        start(1);
+        open_session(UA, 1);
+        pthread_rwlock_wrlock(&g_mem_lk);
+        POST(build_dbuf_reply(g_m, UA, 0xA100)); drain();    /* its job cannot start               */
+        const int wire0 = g_nwire;
+        pthread_t wd; __atomic_store_n(&g_wd_done, 0, __ATOMIC_RELEASE); pthread_create(&wd, NULL, deadlock_watchdog, "vt_worker_reset");
+        pthread_mutex_lock(&g_dm);
+        const unsigned n = vt_worker_reset(&g_w, 1), jobs = aw_engine_jobs(g_e);
+        pthread_mutex_unlock(&g_dm);
+        __atomic_store_n(&g_wd_done, 1, __ATOMIC_RELEASE); pthread_join(wd, NULL);
+        pthread_rwlock_unlock(&g_mem_lk);
+        CHECK(n == 1 && jobs == 0 && g_landings == 0 && g_puts == 1 && g_nwire == wire0, "W-20: %u closed, %u jobs, %d landings, %d buffers back", n, jobs, g_landings, g_puts);
+        finish();
+    }
+
+    printf("-- W-21: VIDEO-SESSION-LEAK-16: -uui in each state of a picture, one rels per surface --\n");
+    for (int w = 0; w <= 1; w++) {
+        start(w);
+        open_session(UA, 1);                                 /* A: its frame lands when -uui comes */
+        if (w) latch(1);
+        POST(build_dbuf_reply(g_m, UA, 0xA100)); drain();
+        if (w) (void)wait_landing(1000);
+        const unsigned c = POST(msg0(g_m, AW_MSG_MUUI, 0, UA));
+        const unsigned l = POST(build_dbuf_reply(g_m, UA, 0xA101)); /* a lend after the close      */
+        drain();
+        latch(0); idle();
+        CHECK(stat_of(c) == AW_NOERR && stat_of(l) == AW_ERR_UNKNOWN_UUID && rels_of(0xA100) == 1 && rels_of(0xA101) == 1 && g_puts == 1 && g_closes == 1,
+              "W-21 [%s]: landing: rels %d and %d, buffer %d, decoder %d", w ? "WORKER" : "SYNC", rels_of(0xA100), rels_of(0xA101), g_puts, g_closes);
+        finish(); start(w);
+        open_session(UB, 2);                                 /* B: its Dbuf is unanswered          */
+        POST(msg0(g_m, AW_MSG_MUUI, 0, UB)); POST(build_dbuf_reply(g_m, UB, 0xB100)); drain(); idle();
+        CHECK(rels_of(0xB100) == 1 && g_closes == 1, "W-21 [%s]: before the lend: rels %d", w ? "WORKER" : "SYNC", rels_of(0xB100));
+        finish(); start(w);
+        open_session(UC, 3);                                 /* C: its Demt is unanswered          */
+        POST(build_dbuf_reply(g_m, UC, 0xC100)); drain(); idle();
+        POST(msg0(g_m, AW_MSG_MUUI, 0, UC)); POST(build_demt_reply(g_m, UC)); drain(); idle();
+        CHECK(rels_of(0xC100) == 1 && g_closes == 1 && aw_engine_open_sessions(g_e) == 0, "W-21 [%s]: after the Demt: rels %d, decoders closed %d, %u open", w ? "WORKER" : "SYNC", rels_of(0xC100), g_closes, aw_engine_open_sessions(g_e));
+        finish();
+    }
+
+    printf("-- W-22: VIDEO-SESSION-LEAK-16: a held lend that is refused after the landing goes back too --\n");
+    {
+        start(1);
+        open_session(UA, 1);
+        POST(build_dfrm(g_m, UA, 41, 802, 2, 0)); drain(); idle();   /* gives up frame 40: its Dbuf is remembered */
+        latch(1);
+        POST(build_dbuf_reply_to(g_m, UA, 0xA200, last_dbuf())); drain();
+        (void)wait_landing(1000);
+        const uint64_t gone = first_dbuf();
+        const unsigned a = POST(build_dbuf_reply_to(g_m, UA, 0xA100, gone));
+        const unsigned b = POST(build_dbuf_reply_to(g_m, UA, 0xA101, gone));  /* the same request again */
+        drain();
+        latch(0); idle();
+        CHECK(stat_of(a) == AW_NOERR && stat_of(b) == AW_NOERR && rels_of(0xA100) == 1 && rels_of(0xA101) == 1,
+              "W-22: rels %d and %d (status %d, %d)", rels_of(0xA100), rels_of(0xA101), stat_of(a), stat_of(b));
+        finish();
+    }
+
+    printf("-- W-23: VIDEO-SESSION-LEAK-16: +dec with the same UUID while the closed session still lands --\n");
+    {
+        start(1);
+        open_session(UA, 1);
+        latch(1);
+        POST(build_dbuf_reply(g_m, UA, 0xA100)); drain();
+        (void)wait_landing(1000);
+        const unsigned c = POST(msg0(g_m, AW_MSG_MUUI, 0, UA));
+        const unsigned o = POST(msg0(g_m, AW_MSG_PDEC, AW_FLAG_GUEST_REQ, UA));
+        drain();
+        pthread_mutex_lock(&g_dm);
+        const int early = rels_of(0xA100), held = landing_now();
+        pthread_mutex_unlock(&g_dm);
+        latch(0); idle();
+        const unsigned s = POST(build_dsta(g_m, UA)); drain(); idle();   /* (opening a decoder waits for the landing's backend lock) */
+        CHECK(stat_of(c) == AW_NOERR && stat_of(o) == AW_NOERR && stat_of(s) == AW_NOERR, "W-23: statuses %d %d %d", stat_of(c), stat_of(o), stat_of(s));
+        CHECK(held && !early && rels_of(0xA100) == 1 && g_puts == 1 && g_closes == 1 && aw_engine_open_sessions(g_e) == 1, "W-23: the old one lands and goes (rels %d then %d, decoders closed %d), the new one stays (%u open)",
+              early, rels_of(0xA100), g_closes, aw_engine_open_sessions(g_e));
+        POST(build_dfrm(g_m, UA, 60, 901, 5, 1)); drain(); idle();
+        POST(build_dbuf_reply(g_m, UA, 0xA200)); drain(); idle();
+        POST(build_demt_reply(g_m, UA)); drain(); idle();
+        CHECK(g_landings == 2 && rels_of(0xA200) == 1, "W-23: and decodes: %d landings, rels %d", g_landings, rels_of(0xA200));
+        finish();
+    }
 
     printf("-- W-18: the device's worker default: on with every decoding backend (D-VT-WORKER-NVDEC closed) --\n");
     CHECK(vt_worker_wanted(NULL, 1, 1) == 1 && vt_worker_wanted("backend=nvdec", 1, 1) == 1,

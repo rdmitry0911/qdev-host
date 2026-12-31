@@ -15,7 +15,7 @@ static unsigned drain(const vt_submit_io *io, unsigned *budget, int *bad)
 {
     vtpv_virtq *sq = io->sq;
     unsigned n = 0;
-    while (*budget && vtpv_virtq_has_avail(sq, io->map, io->map_ctx) == 1) {
+    while (*budget && vtpv_virtq_has_avail(sq, io->map, io->map_ctx) == 1 && (!io->room || io->room(io->ctx))) {
         (*budget)--;
         size_t len = 0; uint16_t head = 0;
         uint8_t *wptr = NULL; uint32_t wcap = 0;
