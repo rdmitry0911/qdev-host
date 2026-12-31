@@ -179,6 +179,7 @@ static void host_log(void *host, int level, const char *fmt, ...)
         va_end(ap);
     }
 }
+static void vfu_line(vfu_ctx_t *c, int level, const char *msg) { (void)c; host_log(NULL, level, "libvfio-user: %s", msg); }
 static bool log_has(const char *s) { pthread_mutex_lock(&g_log_m); bool r = strstr(g_log, s) != NULL; pthread_mutex_unlock(&g_log_m); return r; }
 static const qdp_host_ops host_ops = { .size = sizeof(qdp_host_ops), .host = NULL, .irq_trigger = host_trigger,
                                        .frame_ready = host_frame, .cursor_changed = host_cursor, .log = host_log };
@@ -220,6 +221,7 @@ static void *srv_main(void *arg)
     g_quiesced = 0;
     g_priv = NULL;
     g_ctx = vfu_create_ctx(VFU_TRANS_SOCK, s->path, LIBVFIO_USER_FLAG_ATTACH_NB, NULL, VFU_DEV_TYPE_PCI);
+    if (g_ctx) vfu_setup_log(g_ctx, vfu_line, LOG_ERR);
     s->rc = g_ctx ? g_ops->setup(g_ctx, s->args, &env, &g_priv) : -errno;
     s->setup_ms = now_ms() - t0;
     if (s->rc == 0) {
@@ -816,6 +818,30 @@ int main(int argc, char **argv)
         t1_at(G_REQ, G_CAPS, USC_CAPS_LEN);
         ok = ok && one_answer(0x20, 0x20, &ul, NULL, 2000);
         check(ok && usc_ld32(G(G_RSP) + 4) == 0, "after reset and bring-up: type 1 served again");
+    }
+    /* T-IRQ-1: QEMU's reset switches MSI-X off before it sends DEVICE_RESET; a transform that ends in between raises nothing,
+     * and that is no error (D-PVG-MSI-DISABLED-RAISE) */
+    {
+        int fds[2] = { efd_q, efd_c };
+        uint16_t want = (uint16_t)(used_seen + 1);
+        uint32_t ul = 0;
+        x_set(X_DELAY, 150, 0);
+        t2_at(G_REQ, 3, 4, 0, 0, false);
+        take(efd_q); take(efd_c);
+        post_simple(0x610, 0x610);
+        usleep(30000);
+        bool ok = TRIGGER(VFIO_PCI_MSIX_IRQ_INDEX, -1) == 0 && used_idx() == used_seen;
+        check(ok, "T-IRQ-1 MSI-X switched off while a transform runs");
+        ok = wait_used(want, 2000);
+        usleep(50000);             /* the raise follows the used index */
+        check(ok && !take(efd_q) && !log_has("no fd for interrupt"), "T-IRQ-1 the transform ends: no interrupt, no error line");
+        check(xfer(VFIO_USER_DEVICE_RESET, NULL, 0, NULL, 0, NULL, 0) == 0 &&
+              log_has("device reset: 1 interrupt not raised, the client had switched them off"), "T-IRQ-1 the reset says so");
+        x_set(X_ANSWER, 0, 0);
+        ok = set_irqs_n(VFIO_PCI_MSIX_IRQ_INDEX, 2, fds) == 0 && bringup();
+        t2_at(G_REQ, 3, 4, 0, 0, false);
+        ok = ok && one_answer(0x610, 0x610, &ul, NULL, 2000);
+        check(ok && efd_wait(efd_q, 500), "T-IRQ-1 the next driver has its interrupts again");
     }
     /* the client's device reset, and a DMA unmap/remap (quiesce path) */
     {
