@@ -13,6 +13,9 @@
 #   sudo uniq-vgpu-guest-install <KEXT> --dry-run          STOP-IF checks only, no change
 #   sudo uniq-vgpu-guest-install --rollback               restore the prior kext + rebuild AuxKC
 #   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --no-gl     kext only: skip the bundle's GL step
+#        (GL-DRIFT-01: an installed UniqVGPUGL must then equal the bundle's gl.binary_sha256, else STOP-IF:
+#        the PVGPluginFix trust gate of the same package admits only that GL; --keep-installed-gl keeps a
+#        different one with a WARNING)
 #   sudo uniq-vgpu-guest-install <BUNDLE-DIR> --no-wallpaper   keep the guest's desktop picture
 #
 # <KEXT> is a .kext directory, a .tar of one, OR a `uniq-vgpu` bundle directory
@@ -111,7 +114,7 @@ gl_snapshot() { # TAG PATH
 
 # ------------------------------------------------------------------ args
 SRC=""
-DO_ROLLBACK=0; DRY_RUN=0; NO_REBOOT=0; ASSUME_YES=0; FORCE_BUILD=0; NO_GL=0; NO_WP=0
+DO_ROLLBACK=0; DRY_RUN=0; NO_REBOOT=0; ASSUME_YES=0; FORCE_BUILD=0; NO_GL=0; NO_WP=0; KEEP_GL=0
 EXPECT_SHA=""; EXPECT_UUID=""; KEXT_ID="$KEXT_ID_DEFAULT"; VALIDATED_BUILDS=""; NO_FIX_BUILDS=""; LIST_DUE=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -126,8 +129,9 @@ while [ $# -gt 0 ]; do
     --builds)        VALIDATED_BUILDS="$2"; LIST_DUE=1; shift ;;   # both from `uniq-vgpu apply`, which sends the kext without its manifest
     --builds-no-fix) NO_FIX_BUILDS="$2"; LIST_DUE=1; shift ;;
     --no-gl)       NO_GL=1 ;;
+    --keep-installed-gl) KEEP_GL=1 ;;
     --no-wallpaper) NO_WP=1 ;;
-    -h|--help)     sed -n '3,54p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '3,57p' "$0"; exit 0 ;;
     -*)            stop "unknown option: $1" ;;
     *)             SRC="$1" ;;
   esac
@@ -442,6 +446,33 @@ fi
 # -- STOP-IF 6: the guest GL bundle (manifest "gl" block), checked before ANY change
 if [ "$GL_PRESENT" = "1" ] && [ "$NO_GL" = "1" ]; then
   say "GL: the bundle ships $GL_NAME but --no-gl was given -> GL step SKIPPED (kext only)"
+  # GL-DRIFT-01: the GL the kext will publish is whatever /Library/GPUBundles/$GL_NAME.bundle resolves to (option A
+  # link or a legacy real directory; else the option-A real path). PVGPluginFix of the same package admits only the
+  # package's GL by cdhash, so a different installed GL is denied at every load: compare before any change.
+  GL_INSTALLED=""
+  for _p in "$GL_LINK" "$GL_REAL"; do
+    if [ -f "$_p/Contents/MacOS/$GL_NAME" ]; then GL_INSTALLED="$_p"; break; fi
+  done
+  if [ -z "$GL_INSTALLED" ]; then
+    say "GL: no installed $GL_NAME bundle; nothing to compare"
+  else
+    GL_HAVE="$("$ROOT"/usr/bin/shasum -a 256 "$GL_INSTALLED/Contents/MacOS/$GL_NAME" 2>/dev/null | awk '{print $1}')"
+    if [ -n "$GL_SHA" ] && [ "$GL_HAVE" = "$GL_SHA" ]; then
+      ok "installed GL bundle $GL_NAME matches the package (sha256 $GL_SHA)"
+    else
+      if [ -n "$GL_SHA" ]; then
+        GL_DRIFT="installed GL bundle $GL_INSTALLED sha256 ${GL_HAVE:-<unreadable>} != the package's gl.binary_sha256 $GL_SHA"
+      else
+        GL_DRIFT="installed GL bundle $GL_INSTALLED sha256 ${GL_HAVE:-<unreadable>} cannot be compared: the manifest's gl.binary_sha256 reads empty (reader $MF_READER)"
+      fi
+      if [ "$KEEP_GL" = "1" ]; then
+        say "  WARNING: $GL_DRIFT; kept by --keep-installed-gl (PVGPluginFix's trust gate will deny it unless its cdhash is pinned)"
+        UNCHECKED="$UNCHECKED; installed GL differs from the package's, kept by --keep-installed-gl"
+      else
+        stop "$GL_DRIFT; PVGPluginFix's trust gate admits only the package's GL, so this one is denied at every load. Drop --no-gl to install the package's GL, or pass --keep-installed-gl to keep it (GL-DRIFT-01)"
+      fi
+    fi
+  fi
 elif [ "$GL_PRESENT" = "1" ]; then
   [ -n "$GL_MNAME" ] && [ -n "$GL_SHA" ] && [ -n "$GL_TAR_REL" ] && [ -n "$GL_INST_REL" ] \
     || stop "manifest gl block lacks$([ -n "$GL_MNAME" ] || printf ' gl.name'; [ -n "$GL_SHA" ] || printf ' gl.binary_sha256'; [ -n "$GL_TAR_REL" ] || printf ' gl.bundle'; [ -n "$GL_INST_REL" ] || printf ' gl.installer') (reader $MF_READER$([ "$MF_READER" = grep ] && printf ': the grep fallback reads the kext block only')); --no-gl installs the kext only"
