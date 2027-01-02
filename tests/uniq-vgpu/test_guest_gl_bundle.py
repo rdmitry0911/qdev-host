@@ -456,6 +456,60 @@ def main():
     check("gl dry-run: installer missing -> STOP-IF (rc 2)", rc == 2 and "STOP-IF: GL installer missing" in out, out)
     rc, out, _ = run_install(root, [fx_badsha, "--dry-run", "--no-gl"])
     check("--no-gl skips the GL gate (kext only)", rc == 0 and "GL step SKIPPED" in out, out)
+
+    # GL-DRIFT-01 (L182 2027-01-02, VM 104): --no-gl kept a stale UniqVGPUGL (cdhash 9172a7bb, the v40 bundle)
+    # next to a PVGPluginFix whose compiled trust floor admits only the package's GL (8f1864f5), so every load
+    # of the stale bundle was an in-family deny (admits 0). Under --no-gl the installer must compare the
+    # INSTALLED Contents/MacOS/UniqVGPUGL with the manifest's gl.binary_sha256 before any change.
+    print("[guest-install --no-gl: the installed GL bundle is compared with the package's (GL-DRIFT-01)]")
+    def put_gl(root, payload, layout="A"):
+        """layout A = real bundle + absolute link (option A); L = a real directory at /Library/GPUBundles only."""
+        real = os.path.join(root, "Library/Apple/System/Library/PrivateFrameworks/UniqVGPUGL.bundle")
+        link = os.path.join(root, "Library/GPUBundles/UniqVGPUGL.bundle")
+        where = real if layout == "A" else link
+        write(os.path.join(where, "Contents", "MacOS", "UniqVGPUGL"), payload, 0o755)
+        if layout == "A":
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(real, link)
+        return sha(payload)
+    stale = b"\xcf\xfa\xed\xfe stale v40 UniqVGPUGL"
+    root = make_root(tmp, "drift-stale")
+    stale_sha = put_gl(root, stale)
+    rc, out, calls = run_install(root, [fx_gl, "--dry-run", "--no-gl"])
+    check("D1 --no-gl + stale installed GL -> STOP-IF (rc 2) naming both sha256 and the way out",
+          rc == 2 and "STOP-IF: installed GL bundle" in out and stale_sha in out and glsha in out
+          and "--keep-installed-gl" in out and "glinst" not in calls, out)
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--no-gl", "--keep-installed-gl"])
+    check("D2 --keep-installed-gl keeps it with a named WARNING (rc 0)",
+          rc == 0 and "WARNING: installed GL bundle" in out and stale_sha in out and "GL step SKIPPED" in out, out)
+    root = make_root(tmp, "drift-same")
+    put_gl(root, b"\xcf\xfa\xed\xfe fake UniqVGPUGL proxy")
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--no-gl"])
+    check("D3 --no-gl + installed GL == the package's -> OK (rc 0)",
+          rc == 0 and f"OK  installed GL bundle UniqVGPUGL matches the package (sha256 {glsha})" in out, out)
+    root = make_root(tmp, "drift-none")
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--no-gl"])
+    check("D4 --no-gl + no installed GL -> nothing to compare (rc 0)",
+          rc == 0 and "GL: no installed UniqVGPUGL bundle; nothing to compare" in out, out)
+    root = make_root(tmp, "drift-legacy")
+    put_gl(root, stale, layout="L")
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--no-gl"])
+    check("D5 legacy layout (real dir at /Library/GPUBundles) is compared too -> STOP-IF",
+          rc == 2 and "STOP-IF: installed GL bundle" in out and stale_sha in out, out)
+    root = make_root(tmp, "drift-live")
+    put_gl(root, stale)
+    rc, out, calls = run_install(root, [fx_gl, "--no-gl", "--no-reboot", "--yes"])
+    check("D6 real install with --no-gl + stale GL stops before any change (no kext, no GL call)",
+          rc == 2 and "STOP-IF: installed GL bundle" in out and "glinst" not in calls
+          and not os.path.exists(os.path.join(root, "Library/Extensions/UniqVGPU.kext")), out)
+    root = make_root(tmp, "drift-noreader")
+    put_gl(root, stale)
+    rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--no-gl", "--force-build"], no_python=True)
+    check("D7 --no-gl, gl.binary_sha256 unreadable, a GL installed -> STOP-IF (fail closed, not a silent skip)",
+          rc == 2 and "STOP-IF: installed GL bundle" in out and "cannot be compared" in out, out)
+    rc, out, _ = run_install(root, [fx_nogl, "--dry-run", "--no-gl"])
+    check("D8 a manifest without a gl block: --no-gl compares nothing (rc 0, as before)",
+          rc == 0 and "installed GL bundle" not in out, out)
     # without python3 the (pre-existing) kext grep fallback cannot read the validated_builds
     # list, so STOP-IF 4 is bypassed with --force-build to reach the GL gate
     rc, out, _ = run_install(root, [fx_gl, "--dry-run", "--force-build"], no_python=True)
